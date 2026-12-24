@@ -36,23 +36,42 @@ pub(crate) struct PrFacts {
     pub auto_merge_enabled: bool,
 }
 
+/// Zero-allocation comparison against a lowercase hyphenated token (`_`/`-` and ASCII case folded).
+#[inline]
+fn eq_folded(state: Option<&str>, target: &str) -> bool {
+    let Some(raw) = state else {
+        return target.is_empty();
+    };
+    let a = raw.as_bytes();
+    let b = target.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).all(|(&x, &y)| {
+        let fx = if x == b'_' { b'-' } else { x.to_ascii_lowercase() };
+        fx == y
+    })
+}
+
 impl PrFacts {
     pub fn of(pr: &PullRequestEntry) -> Self {
-        let checks = folded(pr.checks_state.as_deref());
-        let review = folded(pr.review_decision.as_deref());
-        let merge = folded(Some(&pr.mergeability));
+        let checks = pr.checks_state.as_deref();
+        let review = pr.review_decision.as_deref();
+        let merge = Some(pr.mergeability.as_str());
         let merge_queued = pr.merge_queue.is_some();
         let merge_queue_unmergeable = pr.merge_queue.as_ref().is_some_and(|mq| mq.is_unmergeable());
         Self {
-            checks_failing: matches!(checks.as_str(), "failing" | "failure" | "error"),
-            checks_pending: checks == "pending",
-            checks_passing: matches!(checks.as_str(), "passing" | "success"),
-            changes_requested: review == "changes-requested",
-            review_required: review == "review-required",
-            approved: review == "approved",
-            conflicting: matches!(merge.as_str(), "conflicting" | "dirty"),
-            behind: pr.rebase_required == Some(true) || merge == "behind",
-            blocked: merge == "blocked",
+            checks_failing: eq_folded(checks, "failing")
+                || eq_folded(checks, "failure")
+                || eq_folded(checks, "error"),
+            checks_pending: eq_folded(checks, "pending"),
+            checks_passing: eq_folded(checks, "passing") || eq_folded(checks, "success"),
+            changes_requested: eq_folded(review, "changes-requested"),
+            review_required: eq_folded(review, "review-required"),
+            approved: eq_folded(review, "approved"),
+            conflicting: eq_folded(merge, "conflicting") || eq_folded(merge, "dirty"),
+            behind: pr.rebase_required == Some(true) || eq_folded(merge, "behind"),
+            blocked: eq_folded(merge, "blocked"),
             merge_queued,
             merge_queue_unmergeable,
             auto_merge_enabled: merge_queued || pr.auto_merge_enabled == Some(true),
@@ -127,10 +146,11 @@ impl PrLane {
 }
 
 pub(crate) fn classify_pr_lane(s: &AppState, pr: &PullRequestEntry) -> PrLane {
-    match folded(Some(&pr.state)).as_str() {
-        "merged" => return PrLane::Merged,
-        "closed" => return PrLane::Closed,
-        _ => {}
+    if eq_folded(Some(&pr.state), "merged") {
+        return PrLane::Merged;
+    }
+    if eq_folded(Some(&pr.state), "closed") {
+        return PrLane::Closed;
     }
     let f = PrFacts::of(pr);
     let fixable = f.checks_failing
@@ -304,8 +324,8 @@ fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_numb
         }
     }
 
-    // Pure total-order sort key so `sort_by_key` is guaranteed strictly transitive.
-    prs.sort_by_key(|pr| {
+    // Pure total-order sort key so `sort_by_cached_key` computes lowercased repo once per PR.
+    prs.sort_by_cached_key(|pr| {
         let repo_lower = pr.repository.to_ascii_lowercase();
         let sk = stack_key(pr);
         let (anchor_created, anchor_num) = sk

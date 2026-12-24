@@ -2772,7 +2772,7 @@ pub(super) fn render_completed_work_group(
         || !read_live.is_empty()
         || group_items.iter().any(|item| holds_current_match(s, item));
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::ui::theme::FastHasher::new();
     (dark, s.persisted.compact_chat).hash(&mut hasher);
     (expanded, &read_live).hash(&mut hasher);
     group_items.len().hash(&mut hasher);

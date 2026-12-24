@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
+
 use rune::{Block, Key, KeyEvent, Mark, MarkRange, Span, TextEdit};
 use rune_kit::Kit;
 use rune_kit::syntax::{Highlighter, SyntaxTheme};
+
+use crate::ui::theme::{FastHasher, is_dark};
 
 /// Markdown inline marks allowed inside T3 Code's chat composers.
 /// Omitting `Mark::Underline` matches Markdown storage and keeps `⌘U` free for the Usage shortcut.
@@ -717,9 +722,16 @@ pub fn code_block_highlight_spans(edit: &TextEdit, k: &Kit) -> Vec<Span> {
     if edit.is_plain() || !edit.blocks().contains(&Block::Code) {
         return Vec::new();
     }
-    let theme = SyntaxTheme::from_kit(k);
+    thread_local! {
+        static THEMES: RefCell<(Option<SyntaxTheme>, Option<SyntaxTheme>)> =
+            const { RefCell::new((None, None)) };
+        static LAST: RefCell<Option<(u64, Vec<Span>)>> = const { RefCell::new(None) };
+    }
+    let dark = is_dark(k);
     let paras = edit.paragraphs();
-    let mut out = Vec::new();
+    let mut h = FastHasher::new();
+    dark.hash(&mut h);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < paras.len() {
         if paras[i].block == Block::Code {
@@ -730,13 +742,40 @@ pub fn code_block_highlight_spans(edit: &TextEdit, k: &Kit) -> Vec<Span> {
                 end = paras[i].range.end;
             }
             if let Some(code) = edit.text.get(start..end) {
-                let lang = infer_code_language(code);
-                let ranges = Highlighter::builtin().highlight(lang, code);
-                out.extend(theme.spans(&ranges, start));
+                (start, end).hash(&mut h);
+                code.hash(&mut h);
+                ranges.push((start, end));
             }
         }
         i += 1;
     }
+    let key = h.finish();
+    if let Some(hit) = LAST.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, spans)| spans.clone())
+    }) {
+        return hit;
+    }
+    let out = THEMES.with(|themes| {
+        let mut slot = themes.borrow_mut();
+        let theme = if dark {
+            slot.0.get_or_insert_with(|| SyntaxTheme::from_kit(k))
+        } else {
+            slot.1.get_or_insert_with(|| SyntaxTheme::from_kit(k))
+        };
+        let mut out = Vec::new();
+        for (start, end) in ranges {
+            if let Some(code) = edit.text.get(start..end) {
+                let lang = infer_code_language(code);
+                let hl = Highlighter::builtin().highlight(lang, code);
+                out.extend(theme.spans(&hl, start));
+            }
+        }
+        out
+    });
+    LAST.with(|c| *c.borrow_mut() = Some((key, out.clone())));
     out
 }
 

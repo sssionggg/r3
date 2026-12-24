@@ -53,20 +53,39 @@ pub fn format_relative_time(iso: &str) -> String {
     format_relative_time_at(iso, epoch_secs_now())
 }
 
+#[inline]
+fn parse_2_digits(bytes: &[u8], idx: usize) -> Option<u32> {
+    let a = bytes[idx].wrapping_sub(b'0');
+    let b = bytes[idx + 1].wrapping_sub(b'0');
+    (a <= 9 && b <= 9).then(|| u32::from(a) * 10 + u32::from(b))
+}
+
+#[inline]
+fn parse_4_digits(bytes: &[u8], idx: usize) -> Option<i32> {
+    let hi = parse_2_digits(bytes, idx)?;
+    let lo = parse_2_digits(bytes, idx + 2)?;
+    Some((hi * 100 + lo) as i32)
+}
+
 pub fn parse_iso8601_utc_secs(iso: &str) -> Option<i64> {
-    if iso.len() < 19 {
-        return None;
-    }
     let bytes = iso.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+    if bytes.len() < 19 {
         return None;
     }
-    let y: i32 = iso.get(0..4)?.parse().ok()?;
-    let m: u32 = iso.get(5..7)?.parse().ok()?;
-    let d: u32 = iso.get(8..10)?.parse().ok()?;
-    let hh: i64 = iso.get(11..13)?.parse().ok()?;
-    let mm: i64 = iso.get(14..16)?.parse().ok()?;
-    let ss: i64 = iso.get(17..19)?.parse().ok()?;
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let y = parse_4_digits(bytes, 0)?;
+    let m = parse_2_digits(bytes, 5)?;
+    let d = parse_2_digits(bytes, 8)?;
+    let hh = i64::from(parse_2_digits(bytes, 11)?);
+    let mm = i64::from(parse_2_digits(bytes, 14)?);
+    let ss = i64::from(parse_2_digits(bytes, 17)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
@@ -77,18 +96,18 @@ pub fn parse_iso8601_utc_secs(iso: &str) -> Option<i64> {
 /// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.mmm)?Z`) into epoch milliseconds.
 pub fn parse_iso8601_utc_ms(iso: &str) -> Option<i64> {
     let secs = parse_iso8601_utc_secs(iso)?;
+    let bytes = iso.as_bytes();
     let mut millis: i64 = 0;
-    if let Some(rest) = iso.get(19..)
-        && let Some(frac) = rest.strip_prefix('.')
-    {
-        let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            let mut padded = digits;
-            while padded.len() < 3 {
-                padded.push('0');
+    if bytes.get(19) == Some(&b'.') {
+        let mut mul = 100i64;
+        for &b in &bytes[20..] {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
             }
-            if let Ok(ms) = padded[..3].parse::<i64>() {
-                millis = ms;
+            if mul > 0 {
+                millis += i64::from(d) * mul;
+                mul /= 10;
             }
         }
     }
@@ -315,24 +334,7 @@ pub fn local_iana_timezone() -> &'static str {
 
 pub fn local_utc_offset_secs() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        let Ok(out) = std::process::Command::new("date").arg("+%z").output() else {
-            return 0;
-        };
-        let raw = String::from_utf8_lossy(&out.stdout);
-        let s = raw.trim();
-        if s.len() != 5 {
-            return 0;
-        }
-        let sign = match s.as_bytes()[0] {
-            b'+' => 1i64,
-            b'-' => -1i64,
-            _ => return 0,
-        };
-        let hh: i64 = s[1..3].parse().unwrap_or(0);
-        let mm: i64 = s[3..5].parse().unwrap_or(0);
-        sign * (hh * 3600 + mm * 60)
-    })
+    *OFFSET.get_or_init(|| i64::from(jiff::Zoned::now().offset().seconds()))
 }
 
 /// Longest selectable Usage window, including the current local day.

@@ -1252,6 +1252,12 @@ pub(super) fn commit_connected_session(
         queued_run_ids: HashSet::new(),
         shell_sequence,
         last_inbound_at: Instant::now(),
+        last_activity_at: Instant::now(),
+        ws_read_timeout: if sink.only_threads {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(5)
+        },
         first_ping_sent_at: None,
         last_ping_sent_at: None,
         wake_probe_deadline: None,

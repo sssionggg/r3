@@ -42,7 +42,7 @@ impl SocketFrameAssembler {
     /// Feeds one incoming WebSocket text frame.
     /// Returns `Some(complete_message)` when a complete message is ready to parse,
     /// or `None` when the frame was a held-back prefix chunk (or overflowed).
-    pub fn push_frame<'a>(&'a mut self, frame: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    pub fn push_frame<'f>(&mut self, frame: &'f str) -> Option<std::borrow::Cow<'f, str>> {
         if let Some(part) = frame.strip_prefix(SOCKET_FRAME_PART_PREFIX) {
             if !self.overflowed {
                 if self.buf.len().saturating_add(part.len()) > MAX_ASSEMBLED_WS_FRAME_BYTES {

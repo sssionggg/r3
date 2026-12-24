@@ -2319,6 +2319,15 @@ impl AppState {
                     TimelineItem::CommandExecution { running: false, .. }
                 )
                 .then(|| item.id().to_owned());
+                let may_have_media = match &item {
+                    TimelineItem::HtmlArtifact { .. } => true,
+                    TimelineItem::ToolCall { viewed_image_path, .. } => viewed_image_path.is_some(),
+                    TimelineItem::UserMessage { text, attachments, .. } => {
+                        attachments.iter().any(|a| a.is_image()) || text.contains("![")
+                    }
+                    TimelineItem::AssistantMessage { text, .. } => text.contains("!["),
+                    _ => false,
+                };
                 upsert_by(items, item, |a, b| a.id() == b.id());
                 if question || user_msg {
                     crate::protocol::collapse_answered_question_echo_messages(items);
@@ -2340,7 +2349,7 @@ impl AppState {
                 {
                     self.refresh_active_diff();
                 }
-                if self.is_conversation_open(&thread_id) {
+                if may_have_media && self.is_conversation_open(&thread_id) {
                     self.prefetch_thread_media(&thread_id);
                 }
             }
@@ -2460,7 +2469,7 @@ impl AppState {
                 let maybe_completed_image = done || (target == "message" && chunk.contains(')'));
                 let items = self.timelines.entry(thread_id.clone()).or_default();
                 let lookup_id = mirror_item_id.as_deref().unwrap_or(id.as_str());
-                if let Some(existing) = items.iter_mut().find(|it| {
+                if let Some(existing) = items.iter_mut().rev().find(|it| {
                     it.id() == lookup_id
                         || matches!(it, TimelineItem::AssistantMessage { message_id, .. } if message_id == &id)
                 }) {

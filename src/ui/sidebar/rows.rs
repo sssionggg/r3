@@ -468,7 +468,7 @@ pub(super) fn thread_status_or_time(
 }
 
 #[inline]
-pub(super) fn hash_thread_shell_meta(thread: &ThreadShell, hasher: &mut std::collections::hash_map::DefaultHasher) {
+pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &mut H) {
     thread.id.hash(hasher);
     thread.project_id.hash(hasher);
     thread.title.hash(hasher);
@@ -515,7 +515,7 @@ pub(super) fn hash_thread_shell_meta(thread: &ThreadShell, hasher: &mut std::col
 }
 
 /// The parts of a waiting subagent or side chat that its parent's row shows.
-pub(super) fn hash_child_ask(child: Option<&ThreadShell>, hasher: &mut std::collections::hash_map::DefaultHasher) {
+pub(super) fn hash_child_ask<H: Hasher>(child: Option<&ThreadShell>, hasher: &mut H) {
     child
         .map(|t| (&t.id, t.pending_runtime_request.as_ref().map(|r| &r.request_kind)))
         .hash(hasher);
@@ -588,7 +588,7 @@ pub(super) fn lab_thread_card_inner(
     let sc_collapsed = !show_nested_side_chats || s.is_parent_side_chats_collapsed(&thread.id);
     let active_sc_id = s.active_right_panel_side_chat_id();
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::ui::theme::FastHasher::new();
     dark.hash(&mut hasher);
     selected.hash(&mut hasher);
     hovered.hash(&mut hasher);
@@ -1122,7 +1122,7 @@ pub(super) fn lab_slim_row(
     let project_title = index.project_title(&thread.project_id).unwrap_or("No project");
     let child_ask = index.child_ask(s, &thread.id);
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::ui::theme::FastHasher::new();
     is_dark(k).hash(&mut hasher);
     renaming.hash(&mut hasher);
     if renaming {
@@ -1439,7 +1439,11 @@ fn listed_side_chats<'a>(
 
 /// Tight per-row height estimate for `sidebar-active-vlist` so off-screen rows never introduce
 /// cumulative height drift or scroll jumps when settling or selecting rows.
-pub(super) fn estimate_lab_virtual_entry_height(s: &AppState, entry: &LabVirtualEntry) -> f32 {
+pub(super) fn estimate_lab_virtual_entry_height(
+    s: &AppState,
+    entry: &LabVirtualEntry,
+    index: &SidebarIndex,
+) -> f32 {
     match entry {
         LabVirtualEntry::PinnedHeader { .. } => 22.0,
         LabVirtualEntry::Divider => 9.0,
@@ -1450,13 +1454,15 @@ pub(super) fn estimate_lab_virtual_entry_height(s: &AppState, entry: &LabVirtual
             if s.sidebar_snooze_menu_thread.as_deref() == Some(thread_id.as_str()) {
                 h += 32.0;
             }
-            let (listed, hidden) =
-                listed_side_chats(s, thread_id, &s.thread_side_chats(thread_id));
-            if !listed.is_empty() {
-                // A gap above and below, a row for each, and one that says how many are left out.
-                h += 4.0 + listed.len() as f32 * 28.0;
-                if hidden > 0 {
-                    h += 24.0;
+            if index.has_side_chats(thread_id) {
+                let side_chats = index.side_chats(s, thread_id);
+                let (listed, hidden) = listed_side_chats(s, thread_id, &side_chats);
+                if !listed.is_empty() {
+                    // A gap above and below, a row for each, and one that says how many are left out.
+                    h += 4.0 + listed.len() as f32 * 28.0;
+                    if hidden > 0 {
+                        h += 24.0;
+                    }
                 }
             }
             h
@@ -2583,6 +2589,7 @@ mod tests {
     /// Every row on screen, what it was taken to be tall and how tall it is.
     fn heights(rt: &Runtime<AppState>) -> Vec<(String, f32, f32)> {
         let s = &rt.state;
+        let index = s.sidebar_index();
         let parts = s.partition_lab_threads();
         let mut entries = Vec::new();
         collect_lab_section_entries(s, SidebarListSection::Pinned, &parts.pinned, true, &mut entries);
@@ -2594,7 +2601,11 @@ mod tests {
             .filter_map(|entry| {
                 let key = entry.key();
                 let el = shown.iter().find(|e| e.key.as_deref() == Some(&*key))?;
-                Some((key.into_owned(), estimate_lab_virtual_entry_height(s, entry), el.rect[3]))
+                Some((
+                    key.into_owned(),
+                    estimate_lab_virtual_entry_height(s, entry, &index),
+                    el.rect[3],
+                ))
             })
             .collect()
     }

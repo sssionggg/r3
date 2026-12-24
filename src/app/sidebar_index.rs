@@ -19,6 +19,7 @@ const MAX_LINEAGE_DEPTH: usize = 16;
 #[derive(Debug, Default)]
 pub struct SidebarIndex {
     place: HashMap<String, usize>,
+    archived_place: HashMap<String, usize>,
     side_chats: HashMap<String, Vec<String>>,
     asks: HashMap<String, String>,
     project_titles: HashMap<String, String>,
@@ -38,14 +39,36 @@ impl SidebarIndex {
             .or_else(|| s.threads.iter().find(|t| t.id == id))
     }
 
+    pub fn archived_thread<'a>(&self, s: &'a AppState, id: &str) -> Option<&'a ThreadShell> {
+        self.archived_place
+            .get(id)
+            .and_then(|i| s.archived_threads.get(*i))
+            .filter(|t| t.id == id)
+            .or_else(|| s.archived_threads.iter().find(|t| t.id == id))
+    }
+
+    #[inline]
+    pub fn has_any_side_chats(&self) -> bool {
+        !self.side_chats.is_empty()
+    }
+
+    #[inline]
+    pub fn has_side_chats(&self, parent_id: &str) -> bool {
+        self.side_chats.get(parent_id).is_some_and(|v| !v.is_empty())
+    }
+
     /// The side chats under a thread, in the order [`AppState::thread_side_chats`] gives.
     pub fn side_chats<'a>(&self, s: &'a AppState, parent_id: &str) -> Vec<&'a ThreadShell> {
-        self.side_chats
-            .get(parent_id)
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.thread(s, id))
-            .collect()
+        let Some(ids) = self.side_chats.get(parent_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(t) = self.thread(s, id) {
+                out.push(t);
+            }
+        }
+        out
     }
 
     /// The subagent or side chat of a listed thread that is waiting on the user.
@@ -112,6 +135,12 @@ impl AppState {
         let own = |id: &str| id.to_owned();
         SidebarIndex {
             place: self.threads.iter().enumerate().map(|(i, t)| (own(&t.id), i)).collect(),
+            archived_place: self
+                .archived_threads
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (own(&t.id), i))
+                .collect(),
             side_chats: self
                 .side_chats_by_parent()
                 .into_iter()

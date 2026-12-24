@@ -477,6 +477,15 @@ impl TimelineItem {
     }
 
     pub fn from_turn_item_value(val: &Value, messages: &[ConversationMessage]) -> Option<Self> {
+        Self::from_turn_item_value_with_lookup(val, |message_id| {
+            messages.iter().find(|m| m.id == message_id)
+        })
+    }
+
+    fn from_turn_item_value_with_lookup<'a>(
+        val: &Value,
+        find_message: impl FnOnce(&str) -> Option<&'a ConversationMessage>,
+    ) -> Option<Self> {
         let obj = val.as_object()?;
         let kind = str_ref(obj, "type")?;
         let id = str_or(obj, "id", "item");
@@ -499,7 +508,7 @@ impl TimelineItem {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
                 let mut context = obj.get("context");
-                if let Some(msg) = messages.iter().find(|m| m.id == message_id) {
+                if let Some(msg) = find_message(&message_id) {
                     if text.is_empty() {
                         text = msg.text.clone();
                     }
@@ -521,7 +530,7 @@ impl TimelineItem {
                 let message_id = str_or(obj, "messageId", &id);
                 let mut text = str_or(obj, "text", "");
                 if text.is_empty()
-                    && let Some(msg) = messages.iter().find(|m| m.id == message_id)
+                    && let Some(msg) = find_message(&message_id)
                 {
                     text = msg.text.clone();
                 }
@@ -1279,13 +1288,20 @@ fn collect_turn_items<'a>(
     messages: &[ConversationMessage],
     hidden_runs: &std::collections::HashMap<&str, &str>,
 ) -> (Vec<TimelineItem>, std::collections::HashMap<String, String>) {
+    let mut message_by_id: std::collections::HashMap<&str, &ConversationMessage> =
+        std::collections::HashMap::with_capacity(messages.len());
+    for msg in messages {
+        message_by_id.entry(msg.id.as_str()).or_insert(msg);
+    }
     let mut items = Vec::new();
     let mut run_ids = std::collections::HashMap::new();
     for raw in raw_items {
         if !is_turn_item_visible_for_runs(raw, hidden_runs) {
             continue;
         }
-        if let Some(item) = TimelineItem::from_turn_item_value(raw, messages) {
+        if let Some(item) = TimelineItem::from_turn_item_value_with_lookup(raw, |id| {
+            message_by_id.get(id).copied()
+        }) {
             if let Some(rid) = raw.as_object().and_then(|o| str_non_empty(o, "runId")) {
                 run_ids.insert(item.id().to_owned(), rid);
             }
