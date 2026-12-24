@@ -35,7 +35,7 @@ pub(crate) fn chat_kit<'a>(s: &AppState, k: &'a Kit) -> Cow<'a, Kit> {
 /// columns cleanly and scroll horizontally when wider than the column, plus compact chat spacing
 /// when enabled. `k` is the [`chat_kit`].
 pub(super) fn markdown_style(s: &AppState, text_w: f32, k: &Kit) -> MarkdownStyle {
-    let heading = |size: f32, lh: f32| TextStyle::new(size, 600.0).lh(lh);
+    let heading = |size: f32, lh: f32| TextStyle { size, weight: 600.0, line_height: lh, ..k.ty.body };
     let mut style = MarkdownStyle::from_kit(k)
         .text_width(text_w)
         .table_shrink(TableShrink::WidestFirst)

@@ -1091,7 +1091,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         if show_recaps {
             header = header
                 .child(recap_group())
-                .child(v_hairline(k).h(16.0).shrink_by(0.0));
+                .child(v_hairline(k).key("usage-recap-div").h(16.0).shrink_by(0.0));
         }
         if !showing_limits {
             header = header.child(window_toggle());
@@ -1605,8 +1605,10 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                                 .truncate(),
                         ),
                 );
-                if bar > 0.0 {
-                    // Shares of the column, so bars still compare where it is narrow.
+                let fill_frac = share.map_or(bar, |s| s as f32).clamp(0.0, 1.0);
+                if fill_frac > 0.0 {
+                    // Scale bars to actual share of total against a full-width track so 37% reads
+                    // honestly as 37% rather than a full bar.
                     model_cell = model_cell.child(
                         row()
                             .w_full()
@@ -1616,7 +1618,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                             .fill(c.layer_02)
                             .clip_rounded(2.0)
                             .child(
-                                el().w_frac(bar.min(1.0))
+                                el().w_frac(fill_frac)
                                     .min_w(4.0)
                                     .h(4.0)
                                     .radius(2.0)

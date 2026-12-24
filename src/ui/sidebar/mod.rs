@@ -855,7 +855,8 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 working_hdr = working_hdr
                     .child(el().grow(1.0))
                     .child(status_dot(c.text_accent));
-                shelf_rows = shelf_rows.child(h_hairline(k)).child(working_hdr);
+                shelf_rows =
+                    shelf_rows.child(h_hairline(k).key("shelf-working-div")).child(working_hdr);
 
                 if s.working_shelf_open {
                     let mut working_list = col().gap(2.0);
@@ -908,7 +909,9 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 if total == 0 {
                     return target;
                 }
-                target = target.child(h_hairline(k)).child(lab_shelf_header(
+                target = target
+                    .child(h_hairline(k).key(format!("{}-div", keys.0)))
+                    .child(lab_shelf_header(
                     keys.0,
                     label,
                     Some(total),

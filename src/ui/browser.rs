@@ -234,6 +234,25 @@ fn chrome(s: &AppState, shown: Option<&BrowserTab>, show_new_tab: bool, k: &Kit)
             Placement::Bottom,
         )
     });
+    let single_tab_close = (show_new_tab).then_some(shown).flatten().map(|tab| {
+        let id_close = tab.tab_id.clone();
+        let label = tab.label();
+        icon_tooltip(
+            IconButton::new(&ICON_CLOSE)
+                .label(format!("Close {label}"))
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::GhostMuted)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.close_browser_tab(&id_close);
+                    s.apply_pending_layout_effects(tx);
+                })
+                .build(k),
+            format!("browser-tab-close/{}", tab.tab_id),
+            "Close tab",
+            Some("⌘W"),
+            Placement::Bottom,
+        )
+    });
     row()
         .key("browser-chrome")
         .w_full()
@@ -265,6 +284,7 @@ fn chrome(s: &AppState, shown: Option<&BrowserTab>, show_new_tab: bool, k: &Kit)
         .child(address(s, shown, k))
         .children(outside)
         .children(show_new_tab.then(|| new_tab_button(shown.is_some(), k)))
+        .children(single_tab_close)
         .children(release)
 }
 

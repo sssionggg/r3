@@ -145,8 +145,7 @@ pub(super) fn tooltip_side(s: &AppState) -> Placement {
 pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
     let c = &k.c;
     let beside = tooltip_side(s);
-    let disconnected =
-        matches!(s.connection, ConnectionState::Disconnected) || s.needs_connection();
+    let disconnected = s.needs_connection();
     let page = |key: &'static str,
                 ic: &'static rune::Icon,
                 label: &'static str,

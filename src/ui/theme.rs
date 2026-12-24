@@ -886,7 +886,11 @@ pub fn apply_t3_elevation(k: &mut Kit) {
 
 fn apply_shadow_layers(mut e: El, layers: &[Shadow]) -> El {
     for &s in layers.iter().rev() {
-        e = e.box_shadow(s);
+        e = if s.inset || s.spread != 0.0 {
+            e.box_shadow(s)
+        } else {
+            e.drop_shadow(s.x, s.y, s.blur, s.color)
+        };
     }
     e
 }

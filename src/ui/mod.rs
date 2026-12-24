@@ -1032,8 +1032,10 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
         } else {
             0.0
         };
-        // Leave the sticky prompt and its fade clear in the chat timeline.
-        let prompt = if s.selected_thread.is_some() { 42.0 } else { 0.0 };
+        // Leave the sticky prompt and its fade clear when a sticky prompt is visible.
+        let has_sticky = s.selected_thread.is_some()
+            && s.visible_user_prompts.iter().any(|k| k.starts_with("passed/"));
+        let prompt = if has_sticky { 42.0 } else { 0.0 };
         let top = below_panel_top.map_or(toolbar + prompt, |more| toolbar * 2.0 + more)
             + 10.0
             + find_offset;
@@ -1504,7 +1506,13 @@ mod tests {
 
     #[test]
     fn a_short_notice_fits_its_message_below_the_sticky_prompt() {
-        let rt = scene_at_minimum_size("composer-dense");
+        let mut rt = scene_at_minimum_size("composer-dense");
+        // Advance frames so intersection observers report the offscreen prompt.
+        for i in 1..=4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        rt.settle_all();
+        rt.frame(5.0 / 60.0);
         let [_, prompt_y, _, prompt_h] = rect(&rt, "timeline-sticky-prompt");
         let [x, y, w, _] = rect(&rt, "banner-notice");
         assert!(y >= prompt_y + prompt_h);

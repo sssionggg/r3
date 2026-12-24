@@ -322,7 +322,15 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
     let show_title = !in_right_panel && win_w >= TITLE_W;
     let tabs = s.terminal_tabs();
     let focused = s.terminal_focused;
-    let well_bg = c.bg_base;
+    // Harmonize r3's own dark VT default (`rgb(10, 10, 10)`) with the dark canvas, while keeping
+    // light mode's calibrated white surface (preserving ANSI green/yellow >= 4.5:1 contrast) and
+    // any OSC 11 program background override intact.
+    let dark_vt_default = Color::srgba_u8(10, 10, 10, 255);
+    let well_bg = if dark && color_bits(snap.default_bg) == color_bits(dark_vt_default) {
+        c.bg_base
+    } else {
+        snap.default_bg
+    };
 
     let mut header_h = DefaultHasher::new();
     (

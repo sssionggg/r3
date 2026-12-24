@@ -202,7 +202,7 @@ pub(super) fn elsewhere_card(
         } else {
             None
         };
-        let style = if width < 340.0 || badge.is_some() {
+        let style = if width < 300.0 || badge.is_some() {
             StatusStyle::Timer
         } else {
             StatusStyle::Full

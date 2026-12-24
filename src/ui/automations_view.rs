@@ -726,7 +726,6 @@ fn task_row(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
         .px(16.0)
         .py(12.0)
         .gap(5.0)
-        .hover_fill(c.hover)
         .child(
             row()
                 .w_full()
@@ -1174,7 +1173,6 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
                     .px(16.0)
                     .py(11.0)
                     .gap(4.0)
-                    .hover_fill(c.hover)
                     .child(top);
 
                 if let Some(detail) = run.detail.as_deref().filter(|d| !d.is_empty()) {

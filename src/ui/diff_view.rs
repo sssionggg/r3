@@ -18,7 +18,7 @@ use crate::ui::line_notes::note_card;
 use crate::ui::theme::{
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_MAXIMIZE, SCROLL_FADE,
     TabStop as _, centered_status, count_label, diff_kit, elevate_floating, group_digits,
-    h_hairline, is_dark, meta_font, meta_medium_font, mono_small, num, pressable,
+    h_hairline, is_dark, meta_font, meta_medium_font, mono_small, mono_tiny, num, pressable,
     refresh_icon_button, segmented, small_button, status_text, v_hairline,
 };
 
@@ -106,7 +106,7 @@ fn chip_width(leaf: &str, additions: usize, deletions: usize) -> f32 {
         (a, b) => a + b,
     };
     let letters = leaf.chars().count() + stats;
-    letters as f32 * 6.8 + 24.0
+    letters as f32 * 7.3 + 28.0
 }
 
 /// How many of the chips fit in `CHIP_LINES` lines of `room`, with the button for the rest.
@@ -114,13 +114,20 @@ fn chips_that_fit(widths: impl Iterator<Item = f32> + Clone, room: f32) -> usize
     let fit = |last_line: f32| {
         let (mut line, mut x, mut n) = (1, 0.0, 0);
         for w in widths.clone() {
-            // A chip wider than the panel still gets a line of its own.
-            if x > 0.0 && x + w > if line == CHIP_LINES { last_line } else { room } {
+            let limit = if line == CHIP_LINES { last_line } else { room };
+            if x + w > limit {
                 if line == CHIP_LINES {
                     break;
                 }
-                line += 1;
-                x = 0.0;
+                if x > 0.0 {
+                    line += 1;
+                    x = 0.0;
+                    if w > last_line {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             x += w + CHIP_GAP;
             n += 1;
@@ -128,7 +135,16 @@ fn chips_that_fit(widths: impl Iterator<Item = f32> + Clone, room: f32) -> usize
         n
     };
     let all = widths.clone().count();
-    if fit(room) == all { all } else { fit(room - MORE_W).max(1) }
+    if all == 0 {
+        return 0;
+    }
+    if fit(room) == all {
+        all
+    } else if all == 1 {
+        1
+    } else {
+        fit((room - MORE_W).max(0.0))
+    }
 }
 
 /// The changed files after the first `skip`, over the diff, and what closes them on a press beside
@@ -304,6 +320,8 @@ fn commit_button(s: &AppState, k: &Kit) -> El {
     let active = matches!(s.diff_scope, DiffScope::Commit(_));
     let label = if active { s.diff_scope.title() } else { "Commit".to_owned() };
     let chevron = if open { &ICON_CHEVRON_UP } else { &ICON_CHEVRON_DOWN };
+    let mut btn_k = k.clone();
+    btn_k.ty.small_medium = meta_medium_font(k);
     small_button("diff-commit", label, scope_variant(active || open))
         .trailing_with(move |color| icon(chevron, 10.0).color(color))
         .on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -312,7 +330,7 @@ fn commit_button(s: &AppState, k: &Kit) -> El {
                 tx.focus("diff-commits-menu", false);
             }
         })
-        .build(k)
+        .build(&btn_k)
         .shrink_by(0.0)
         .a11y_selected(active)
 }
@@ -532,7 +550,20 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
             let path = file.path().to_owned();
             let leaf = leaf_of(&path).to_owned();
             let dir = path[..path.len() - leaf.len()].trim_end_matches('/').to_owned();
+            let renamed_from = file
+                .old_path
+                .as_deref()
+                .filter(|old| !old.is_empty() && *old != path.as_str())
+                .map(str::to_owned);
+            let mode_change = match (&file.old_mode, &file.new_mode) {
+                (Some(a), Some(b)) if a != b => Some(format!("{a} → {b}")),
+                _ => None,
+            };
             let drag_path = path.clone();
+            let toggle_label = format!(
+                "{} {path}",
+                if collapsed { "Expand" } else { "Collapse" }
+            );
             let adds = file.additions();
             let dels = file.deletions();
             let status_badge = match file.status {
@@ -542,13 +573,18 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
                 FileStatus::Copied => Some(("Copied", c.text_muted)),
                 FileStatus::Modified => None,
             };
+            let has_line_stats = adds > 0 || dels > 0;
             col()
+                .key(format!("diff-file-header/{path}"))
                 .w_full()
                 .h_full()
                 .fill(c.layer_01)
                 .border_sides([if f > 0 { 1.0 } else { 0.0 }, 0.0, 1.0, 0.0], c.border_weak)
                 .child(
                     row()
+                        .role("button")
+                        .label(toggle_label)
+                        .expanded(!collapsed)
                         .w_full()
                         .grow(1.0)
                         .min_w(0.0)
@@ -558,9 +594,13 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.hover)
                         .drag_out(move |s: &AppState| s.drag_item_for_workspace_file(&drag_path))
-                        .on_press(move |s: &mut AppState| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            let stuck = s.diff_state.sticky_file() == Some(f);
                             let next = !s.diff_state.collapsed(f);
                             s.diff_state.set_collapsed(f, next);
+                            if stuck {
+                                s.diff_state.scroll_to_file(f, tx);
+                            }
                         })
                         .child(
                             icon(
@@ -571,6 +611,14 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
                             .shrink_by(0.0),
                         )
                         .child(icon(file_icon(&leaf), 13.0).color(c.icon_muted).shrink_by(0.0))
+                        .children(renamed_from.map(|old| {
+                            text(format!("{old} →"))
+                                .font(meta_font(&header_kit))
+                                .color(c.text_faint)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate_head()
+                        }))
                         .child(
                             text(leaf)
                                 .font(mono_small(&header_kit))
@@ -591,8 +639,14 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
                                 .color(col)
                                 .shrink_by(0.0)
                         }))
+                        .children(mode_change.map(|modes| {
+                            text(modes)
+                                .font(mono_tiny(&header_kit))
+                                .color(c.text_faint)
+                                .shrink_by(0.0)
+                        }))
                         .child(el().grow(1.0))
-                        .child(compact_diff_stat(adds, dels, &header_kit)),
+                        .children(has_line_stats.then(|| compact_diff_stat(adds, dels, &header_kit))),
                 )
         })
         .marks(|s, file, at| {
@@ -745,10 +799,10 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
         header = header.child(scope);
         if file_count > 0 {
             header = header
-                .child(v_hairline(k).h(14.0).shrink_by(0.0))
+                .child(v_hairline(k).key("diff-scope-div").h(14.0).shrink_by(0.0))
                 .child(files_summary_or_btn)
                 .children(
-                    (!narrow_chips && panel_w >= 680.0).then(|| compact_diff_stat(adds, dels, k)),
+                    (!narrow_chips && panel_w >= 560.0).then(|| compact_diff_stat(adds, dels, k)),
                 );
         }
     } else {
@@ -774,6 +828,7 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
             small_button("diff-expand-split", "Expand", ButtonVariant::Outline)
                 .icon(&ICON_MAXIMIZE)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.wide_diff_mode = Some(DiffMode::Split);
                     s.toggle_right_panel_maximized();
                     s.apply_pending_layout_effects(tx);
                 })
@@ -901,7 +956,11 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                         }
                     })
                     .child(
-                        text(format!("+{}", more_files(more)))
+                        text(if shown == 0 {
+                            more_files(more)
+                        } else {
+                            format!("+{}", more_files(more))
+                        })
                             .font(meta_medium_font(k))
                             .color(c.text_muted),
                     )
@@ -982,8 +1041,10 @@ mod tests {
         assert_eq!(chips_that_fit(hundred(5), 430.0), 3);
         assert_eq!(chips_that_fit(hundred(400), 430.0), 3);
         assert_eq!(chips_that_fit(hundred(400), f32::INFINITY), 400);
-        // However narrow the panel is, it names a file.
-        assert_eq!(chips_that_fit(hundred(3), 80.0), 1);
+        // When even a single chip cannot fit alongside the overflow menu, fall back to the menu.
+        assert_eq!(chips_that_fit(hundred(3), 80.0), 0);
+        // A lone file still renders its chip.
+        assert_eq!(chips_that_fit(hundred(1), 80.0), 1);
         assert_eq!(chips_that_fit(hundred(0), 80.0), 0);
     }
 
