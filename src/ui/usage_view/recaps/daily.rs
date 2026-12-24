@@ -287,7 +287,7 @@ fn daily_hero(
             .child(hero_num(group_digits(total_threads as u64), c.text_strong)),
         sub_text(threads_sub),
         (total_threads > 0)
-            .then(|| StatBar::Progress(settled as f32 / total_threads as f32, c.success.fg)),
+            .then_some(StatBar::Progress(settled as f32 / total_threads as f32, c.success.fg)),
         k,
     );
 

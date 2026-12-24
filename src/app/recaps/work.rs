@@ -23,7 +23,7 @@ pub struct WorkStats {
 impl WorkStats {
     pub fn ratio(self) -> Option<f64> {
         (self.human_ms > 0 && self.agent_ms > 0)
-            .then(|| self.agent_ms as f64 / self.human_ms as f64)
+            .then_some(self.agent_ms as f64 / self.human_ms as f64)
     }
 
     fn add_prompt(&mut self, prompt: Prompt) {
