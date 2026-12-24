@@ -24,10 +24,6 @@ fn about(number: u64, reason: &str) -> ClientEvent {
 
 /// What r3 asks for once `seconds` have gone by: `view` with or without comments, `checks`, or
 /// `lists`.
-fn asked(rt: &mut Runtime<AppState>, sent: &Receiver<ClientCommand>, seconds: f64) -> Vec<&'static str> {
-    asked_at(rt, sent, Instant::now() + Duration::from_secs_f64(seconds))
-}
-
 fn asked_at(
     rt: &mut Runtime<AppState>,
     sent: &Receiver<ClientCommand>,
@@ -50,6 +46,10 @@ fn asked_at(
         .collect();
     asked.dedup();
     asked
+}
+
+fn asked(rt: &mut Runtime<AppState>, sent: &Receiver<ClientCommand>, seconds: f64) -> Vec<&'static str> {
+    asked_at(rt, sent, Instant::now() + Duration::from_secs_f64(seconds))
 }
 
 fn with_checks(status: &str, observed_at: f64) -> Box<PullRequestDetail> {
@@ -85,10 +85,10 @@ fn a_change_to_the_open_pull_request_is_read_a_moment_later() {
     assert!(rt.state.is_active_pr_on_screen());
     apply(&mut rt, about(1, "mutation"));
     assert_eq!(asked(&mut rt, &sent, 10.0), ["lists"], "another one, so only the lists");
-    let notified_at = Instant::now();
-    apply(&mut rt, about(3795, "turn"));
+    let before = Instant::now();
+    rt.update(|s, _| s.apply_event(about(3795, "turn")));
     assert_eq!(
-        asked_at(&mut rt, &sent, notified_at + Duration::from_secs_f64(0.1)),
+        asked_at(&mut rt, &sent, before + Duration::from_millis(100)),
         Vec::<&str>::new(),
         "r3 may be reading it already"
     );
@@ -97,14 +97,18 @@ fn a_change_to_the_open_pull_request_is_read_a_moment_later() {
     assert_eq!(asked(&mut rt, &sent, 20.0), Vec::<&str>::new());
 
     // Reading it for another reason does as well.
-    apply(&mut rt, about(3795, "turn"));
-    rt.update(|s, _| s.refresh_active_pr_detail());
+    rt.update(|s, _| {
+        s.apply_event(about(3795, "turn"));
+        s.refresh_active_pr_detail();
+    });
     commands(&sent);
     assert_eq!(asked(&mut rt, &sent, 10.0), Vec::<&str>::new());
 
     // Out of sight it waits.
-    apply(&mut rt, about(3795, "turn"));
-    rt.update(|s, _| s.close_right_panel());
+    rt.update(|s, _| {
+        s.apply_event(about(3795, "turn"));
+        s.close_right_panel();
+    });
     assert!(!rt.state.is_active_pr_on_screen());
     assert_eq!(asked(&mut rt, &sent, 10.0), Vec::<&str>::new());
 }
