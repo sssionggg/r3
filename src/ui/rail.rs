@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use rune::{Color, Cursor, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, El, TextStyle, Tx, col, el, icon, row};
 use rune_kit::{Kit, Placement};
 
 use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
@@ -8,7 +8,7 @@ use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
     ICON_BELL, ICON_CHART, ICON_GEAR, ICON_PR, ICON_SERVER, ICON_THREADS, ICON_ZAP, TabStop as _,
-    icon_tooltip,
+    icon_tooltip, neutral_selection_fill, num,
 };
 
 pub const RAIL_W: f32 = 52.0;
@@ -16,60 +16,51 @@ const TILE: f32 = 36.0;
 
 pub(super) fn tile(ic: &'static rune::Icon, label: &str, active: bool, k: &Kit) -> El {
     let c = &k.c;
+    let selection = neutral_selection_fill(k);
     row()
         .role("button")
         .label(label.to_owned())
         .a11y_selected(active)
         .size(TILE, TILE)
-        .radius(9.0)
+        .radius(k.radius.md)
         .center()
         .cursor(Cursor::Pointer)
         .tab_stop(k)
         .fill(if active {
-            c.bg_accent.alpha(0.17)
+            selection
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(if active {
-            c.bg_accent.alpha(0.24)
-        } else {
-            c.layer_02
-        })
-        .border(
-            1.0,
-            if active {
-                c.bg_accent.alpha(0.34)
-            } else {
-                Color::TRANSPARENT
-            },
-        )
+        .hover_fill(if active { selection } else { c.layer_02 })
         .child(icon(ic, 20.0).color(if active { c.icon_accent } else { c.icon_muted }))
 }
 
-fn count_badge(n: usize, k: &Kit) -> Option<El> {
+fn count_badge(n: usize, blocking: bool, k: &Kit) -> Option<El> {
+    if n == 0 {
+        return None;
+    }
     let c = &k.c;
-    (n > 0).then(|| {
-        row()
-            .pin(None, Some(-3.0), Some(-4.0), None)
-            .h(16.0)
-            .min_w(16.0)
-            .px(4.0)
-            .radius(8.0)
-            .center()
-            .fill(c.warning.fg)
-            .border(1.5, c.bg_base)
-            .child(
-                text(if n > 99 {
-                    "99+".to_owned()
-                } else {
-                    n.to_string()
-                })
-                .font(TextStyle {
-                    size: 10.0,
-                    ..k.ty.small_medium
-                })
-                .color(c.bg_base),
-            )
+    let label = if n > 99 {
+        "99+".to_owned()
+    } else {
+        n.to_string()
+    };
+    let font = TextStyle::new(10.0, 500.0).lh(12.0);
+    let badge = row()
+        .pin(None, Some(0.0), Some(0.0), None)
+        .h(15.0)
+        .min_w(15.0)
+        .px(3.0)
+        .radius(7.5)
+        .center();
+    Some(if blocking {
+        // Composite over the rail so the glyph beneath never bleeds through the count.
+        badge
+            .fill(rune_kit::over(c.warning.fg.alpha(0.18), c.bg_base))
+            .border(1.0, c.warning.fg.alpha(0.30))
+            .child(num(label, font, c.warning.fg))
+    } else {
+        badge.fill(c.layer_03).child(num(label, font, c.text_base))
     })
 }
 
@@ -82,7 +73,7 @@ fn attention_badge(s: &AppState, beside: Placement, k: &Kit) -> Option<El> {
         if waiting == 1 { "thread" } else { "threads" }
     );
     Some(icon_tooltip(
-        count_badge(waiting, k)?
+        count_badge(waiting, true, k)?
             .role("button")
             .label(said)
             .tab_stop(k)
@@ -154,18 +145,24 @@ pub(super) fn tooltip_side(s: &AppState) -> Placement {
 pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
     let c = &k.c;
     let beside = tooltip_side(s);
+    let disconnected =
+        matches!(s.connection, ConnectionState::Disconnected) || s.needs_connection();
     let page = |key: &'static str,
                 ic: &'static rune::Icon,
                 label: &'static str,
                 shortcut: &'static str,
                 tab: WorkspaceTab| {
+        let button = tile(ic, label, !disconnected && s.active_tab == tab, k);
+        let button = if disconnected {
+            button.opacity(0.48)
+        } else {
+            button
+        };
         icon_tooltip(
-            tile(ic, label, s.active_tab == tab, k).on_press(
-                move |s: &mut AppState, tx: &mut Tx| {
-                    s.switch_tab(tab);
-                    s.apply_pending_layout_effects(tx);
-                },
-            ),
+            button.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.switch_tab(tab);
+                s.apply_pending_layout_effects(tx);
+            }),
             key,
             label,
             Some(shortcut),
@@ -180,17 +177,29 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
     } else {
         ("Show thread list", "⌘B")
     };
+    // Keep the glyph clear of its count without moving the tile or its hit target.
+    let with_count = |tile: El, badge: Option<El>| match badge {
+        Some(badge) => tile.pr(4.0).pt(4.0).child(badge),
+        None => tile,
+    };
     let threads = icon_tooltip(
-        tile(&ICON_THREADS, action, s.on_threads_page(), k)
-            .children(attention_badge(s, beside, k))
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if s.on_threads_page() {
-                    s.toggle_thread_list();
-                } else {
-                    s.switch_tab(WorkspaceTab::Chat);
-                    s.apply_pending_layout_effects(tx);
-                }
-            }),
+        with_count(
+            tile(
+                &ICON_THREADS,
+                action,
+                !disconnected && s.on_threads_page(),
+                k,
+            ),
+            attention_badge(s, beside, k),
+        )
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            if s.on_threads_page() {
+                s.toggle_thread_list();
+            } else {
+                s.switch_tab(WorkspaceTab::Chat);
+                s.apply_pending_layout_effects(tx);
+            }
+        }),
         "rail-threads",
         action,
         Some(shortcut),
@@ -202,8 +211,8 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         "Pull requests & issues",
         "⌘2",
         WorkspaceTab::PullRequests,
-    )
-    .children(count_badge(s.prs_waiting_on_user(), k));
+    );
+    let prs = with_count(prs, count_badge(s.prs_waiting_on_user(), false, k));
 
     let (dot, connection) = connection_status(s, k);
     let server = icon_tooltip(

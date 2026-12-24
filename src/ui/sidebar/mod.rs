@@ -31,10 +31,10 @@ use crate::app::{
 use crate::protocol::{ThreadPrBadge, ThreadShell};
 use crate::ui::custom::{list_row, memo};
 use crate::ui::theme::{
-    Button, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_COMPOSE,
+    Button, CONTROL_H_MD, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_COMPOSE,
     ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, SCROLL_FADE, TabStop as _,
-    close_icon_btn, h_rule, hash_unordered, icon_tile, icon_tooltip, is_dark, loading_spinner,
-    pr_look, project_hue, status_dot,
+    close_icon_btn, h_hairline, hash_unordered, icon_tile, icon_tooltip, is_dark, loading_spinner,
+    meta_font, meta_medium_font, num, pr_look, project_hue, status_dot,
 };
 
 
@@ -126,11 +126,7 @@ pub(super) fn pr_badge_el(thread_id: &str, badge: &ThreadPrBadge, k: &Kit) -> El
             s.open_thread_pr(Some(tid.clone()), pr.clone());
         })
         .child(icon(look.icon, 11.5).color(look.color))
-        .child(
-            text(badge.text.clone())
-                .font(k.ty.small)
-                .color(c.text_muted),
-        )
+        .child(num(badge.text.clone(), k.ty.small, c.text_muted))
 }
 
 fn empty_thread_hint(s: &AppState) -> &'static str {
@@ -202,7 +198,7 @@ fn shelf_heights(room: f32, wanted: &[f32], mins: &[f32]) -> Vec<f32> {
     heights
 }
 
-pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
+pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
     let is_searching = !s.search.text.trim().is_empty();
@@ -222,7 +218,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             .tab_stop(k)
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
-            .size(28.0, 28.0)
+            .size(CONTROL_H_MD, CONTROL_H_MD)
             .radius(k.radius.sm)
             .center()
             .fill(if s.project_scope_menu_open {
@@ -244,11 +240,13 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                     IconButtonVariant::GhostMuted
                 })
                 .control_size(ControlSize::Regular)
+                .side(CONTROL_H_MD)
                 .label("Filter by project")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     crate::ui::native_menus::open_project_scope_menu(s, tx);
                 })
-                .build(k),
+                .build(k)
+                .radius(k.radius.sm),
             "project-scope-trigger",
             "Filter by project",
             None,
@@ -260,7 +258,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
     // button (highlighted when active) + explicit working `×` clear button inside the same pill.
     let search_input = TextInput::new(&s.search)
         .plain()
-        .placeholder(if s.sidebar.width() < 245.0 {
+        .placeholder(if width < 245.0 {
             "Search"
         } else {
             "Search threads"
@@ -328,11 +326,11 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .h(32.0)
+        .h(CONTROL_H_MD)
         .pl(8.0)
         .pr(4.0)
         .gap(4.0)
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
         .fill(c.layer_01)
         .border(
@@ -340,7 +338,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             if s.search.focused || show_recent_searches {
                 c.border_focus
             } else {
-                c.border_base
+                c.border_weak
             },
         )
         .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
@@ -375,12 +373,14 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             IconButton::new(&ICON_COMPOSE)
                 .variant(IconButtonVariant::Neutral)
                 .control_size(ControlSize::Regular)
+                .side(CONTROL_H_MD)
                 .label("Create new thread")
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.start_new_draft_thread();
                     s.apply_pending_layout_effects(tx);
                 })
-                .build(k),
+                .build(k)
+                .radius(k.radius.sm),
             "new-thread-btn",
             "Create new thread",
             Some("⌘N"),
@@ -479,7 +479,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             if s.search.focused
                 && !results.is_empty()
                 && !s.thread_search_pending
-                && s.sidebar.width() >= 245.0
+                && width >= 245.0
             {
                 status = status.child(
                     text("↑↓ Move   ↩ Open")
@@ -580,6 +580,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             list_body = list_body.child(search_vlist);
         }
     } else {
+        let cards = CardLayout { width, now_secs };
         let parts = s.partition_lab_threads();
         let others = s.threads_elsewhere();
         let pinned = parts.pinned;
@@ -715,7 +716,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                     move |_st: &AppState, i| entries_key[i].key(),
                     move |st: &AppState, i| {
                         let entry = &entries_build[i];
-                        let row = lab_entry_row(st, entry, &index_rows, now_secs, &k_cloned);
+                        let row = lab_entry_row(st, entry, &index_rows, cards, &k_cloned);
                         list_row("sidebar-active-vlist", &entry.key(), row)
                     },
                 );
@@ -795,7 +796,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
             let room = win_h
                 - SIDEBAR_CHROME_H
                 - MIN_THREAD_LIST_H
-                - headers * (SHELF_HEADER_H + 2.0)
+                - headers * (SHELF_HEADER_H + 1.0)
                 - if kept_working_row { WORKING_ROW_H } else { 0.0 };
             let shelf_mins = [
                 WORKING_ROW_H + (WORKING_ROW_H * 0.35).round(),
@@ -839,8 +840,8 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 .key("sidebar-sticky-shelves")
                 .w_full()
                 .px(6.0)
-                .py(4.0)
-                .gap(2.0);
+                .pt(2.0)
+                .pb(4.0);
 
             if total_working_count > 0 {
                 let mut working_hdr = lab_shelf_header(
@@ -854,22 +855,22 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 working_hdr = working_hdr
                     .child(el().grow(1.0))
                     .child(status_dot(c.text_accent));
-                shelf_rows = shelf_rows.child(working_hdr);
+                shelf_rows = shelf_rows.child(h_hairline(k)).child(working_hdr);
 
                 if s.working_shelf_open {
                     let mut working_list = col().gap(2.0);
                     for row in &working {
                         working_list = working_list.child(match row {
-                            ShelfRow::Here(thr) => lab_thread_card_inner(
+                            ShelfRow::Here(thr) => lab_thread_card(
                                 s,
                                 thr,
                                 show_project_name,
                                 false,
                                 &index,
-                                now_secs,
+                                cards,
                                 k,
                             ),
-                            ShelfRow::Elsewhere(it) => elsewhere_card(s, it, now_secs, k),
+                            ShelfRow::Elsewhere(it) => elsewhere_card(s, it, cards, k),
                         });
                     }
                     shelf_rows = shelf_rows.child(bounded_shelf_list(
@@ -883,13 +884,13 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 } else if let Some(sel_id) = s.selected_thread.as_deref()
                     && let Some(sel_thr) = parts.working.iter().find(|t| t.id == sel_id)
                 {
-                    shelf_rows = shelf_rows.child(lab_thread_card_inner(
+                    shelf_rows = shelf_rows.child(lab_thread_card(
                         s,
                         sel_thr,
                         show_project_name,
                         false,
                         &index,
-                        now_secs,
+                        cards,
                         k,
                     ));
                 }
@@ -907,7 +908,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 if total == 0 {
                     return target;
                 }
-                target = target.child(lab_shelf_header(
+                target = target.child(h_hairline(k)).child(lab_shelf_header(
                     keys.0,
                     label,
                     Some(total),
@@ -998,7 +999,6 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                     .key("sidebar-sticky-shelves-wrap")
                     .w_full()
                     .shrink_by(0.0)
-                    .child(col().w_full().px(6.0).child(h_rule(k)))
                     .child(shelf_rows),
             );
         }
@@ -1068,7 +1068,6 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
         .min_h(0.0)
         .child(scroll_area);
     if dragging_grouped {
-        let dark = is_dark(k);
         let ungroup_bar = col()
             .key("sidebar-ungroup-drop-zone")
             .pin(Some(8.0), None, Some(8.0), Some(6.0))
@@ -1088,7 +1087,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 s.drop_sidebar_drag(drag, SidebarDropTarget::Ungroup);
                 s.blur_for_sidebar_action(tx);
             })
-            .child(
+            .child(crate::ui::theme::elevate_floating(
                 row()
                     .w_full()
                     .h(30.0)
@@ -1109,12 +1108,6 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                             c.border_strong.alpha(0.85)
                         },
                     )
-                    .drop_shadow(
-                        0.0,
-                        4.0,
-                        14.0,
-                        Color::BLACK.alpha(if dark { 0.45 } else { 0.14 }),
-                    )
                     .child(icon(&ICON_CLOSE, 11.5).color(if ungroup_hovered {
                         c.text_accent
                     } else {
@@ -1130,7 +1123,8 @@ pub(super) fn build_lab_sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                             })
                             .truncate(),
                     ),
-            );
+                k,
+            ));
         scroll_stage = scroll_stage.child(ungroup_bar);
     }
     let mut body = col()
@@ -1179,10 +1173,10 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
 
     let mut search_bar = row()
         .w_full()
-        .h(30.0)
+        .h(CONTROL_H_MD)
         .px(8.0)
         .gap(5.0)
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
         .fill(c.layer_01)
         .border(
@@ -1190,7 +1184,7 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
             if s.search.focused {
                 c.border_focus
             } else {
-                c.border_base
+                c.border_weak
             },
         )
         .child(icon(&ICON_SEARCH, 13.0).color(c.text_faint))
@@ -1467,11 +1461,11 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
     })
 }
 
-pub(super) fn sidebar_memo_version(s: &AppState, win_h: f32, k: &Kit) -> u64 {
+pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     is_dark(k).hash(&mut h);
     s.boring_sidebar_enabled.hash(&mut h);
-    (s.sidebar.width() < 245.0).hash(&mut h);
+    width.to_bits().hash(&mut h);
     s.connection.is_live().hash(&mut h);
     s.can("orchestration:operate").hash(&mut h);
     s.can_organize_threads().hash(&mut h);
@@ -1644,8 +1638,8 @@ pub(super) fn sidebar_memo_version(s: &AppState, win_h: f32, k: &Kit) -> u64 {
     h.finish()
 }
 
-pub fn sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
-    let version = sidebar_memo_version(s, win_h, k);
+pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
+    let version = sidebar_memo_version(s, width, win_h, k);
     memo("sidebar-shell", version, || {
         let inner = if s.boring_sidebar_enabled {
             col()
@@ -1660,7 +1654,7 @@ pub fn sidebar(s: &AppState, win_h: f32, k: &Kit) -> El {
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .child(build_lab_sidebar(s, win_h, k))
+                .child(build_lab_sidebar(s, width, win_h, k))
         };
         col().w_full().h_full().min_h(0.0).child(inner)
     })
@@ -1713,9 +1707,9 @@ mod tests {
         let k = crate::ui::theme::t3_kit(true);
         let ticks = |s: &mut AppState, elapsed| {
             s.last_working_tick_sec = start + elapsed;
-            let before = sidebar_memo_version(s, 800.0, &k);
+            let before = sidebar_memo_version(s, s.sidebar.width(), 800.0, &k);
             s.last_working_tick_sec += 1;
-            sidebar_memo_version(s, 800.0, &k) != before
+            sidebar_memo_version(s, s.sidebar.width(), 800.0, &k) != before
         };
         assert!(ticks(&mut s, 10));
         assert!(!ticks(&mut s, 70));
@@ -1738,7 +1732,7 @@ mod tests {
             s.last_working_tick_sec = 1_781_000_000;
             s
         };
-        let version = |s: &AppState| sidebar_memo_version(s, 860.0, &k);
+        let version = |s: &AppState| sidebar_memo_version(s, s.sidebar.width(), 860.0, &k);
         let before = version(&start());
         assert_eq!(before, version(&start()), "the same state has the same version");
 
