@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use rune::{
     Color, Cursor, El, ElementShader, Icon, ShaderSpec, Span, SurfaceFit, TextEdit, TextHighlight,
-    Tx, col, el, icon, row, text,
+    TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     ButtonVariant, Callout, CalloutVariant, ControlSize, Kit, TextInput, over,
@@ -27,14 +27,50 @@ use crate::ui::theme::{
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CIRCLE_STOP, ICON_CLOSE,
     ICON_COMPOSE, ICON_COPY, ICON_DIFF, ICON_EYE, ICON_EYE_OFF, ICON_HAMMER, ICON_KEY,
     ICON_LIST_TODO, ICON_MINIMIZE, ICON_QUOTE, ICON_SEND, ICON_SERVER, ICON_SHIELD, ICON_SPARK,
-    ICON_TERMINAL, SCROLL_FADE, count_label, diff_stat, group_digits, h_rule, is_dark,
-    loading_spinner, provider_badge_mark, sentence_case, small_button, small_prose, status_label,
-    v_rule,
+    ICON_TERMINAL, SCROLL_FADE, count_label, diff_stat, flush_end, group_digits, h_hairline,
+    is_dark, loading_spinner, meta_font, meta_medium_font, mono_small, num, provider_badge_mark,
+    sentence_case, small_button, small_prose, status_label, v_rule,
 };
 
 use super::*;
 use super::command_output::{command_output, detail_failed, holds_current_match};
 use super::markdown::*;
+
+/// How far in the words of a reply start, and with them every row between replies.
+const TEXT_INSET: f32 = 4.0;
+/// Width of the icon a row starts with, and the space after it, so that the words line up.
+const LEAD_W: f32 = 16.0;
+const LEAD_GAP: f32 = 8.0;
+
+fn lead(glyph: El) -> El {
+    row().w(LEAD_W).center().shrink_by(0.0).child(glyph)
+}
+
+/// The card that a command's output or a changed file opens into: bars on the card's own fill
+/// above and below, and between them a sunken [`disclosure_well`] with the lines themselves.
+pub(super) fn disclosure_card(k: &Kit) -> El {
+    col()
+        .w_full()
+        .radius(k.radius.lg)
+        .clip_rounded(k.radius.lg)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_weak)
+}
+
+/// The line above or below the lines of a [`disclosure_card`]. A borderless button at its end
+/// brings its own padding.
+pub(super) fn disclosure_bar(min_h: f32) -> El {
+    row().w_full().min_h(min_h).pl(12.0).pr(4.0).gap(8.0).center_y()
+}
+
+pub(super) fn disclosure_well(k: &Kit) -> El {
+    col().w_full().py(8.0).fill(if is_dark(k) { k.c.bg_base } else { k.c.bg_deep })
+}
+
+/// What a [`disclosure_card`] says where there are no lines to show.
+pub(super) fn disclosure_note(words: &str, k: &Kit) -> El {
+    text(words.to_owned()).px(12.0).py(9.0).font(meta_font(k)).color(k.c.text_faint).wrap()
+}
 
 fn track_timeline_hover(el: El, id: &str) -> El {
     let hover_id = id.to_owned();
@@ -255,17 +291,17 @@ fn live_activity_row(
     let mut r = row()
         .key(key.into())
         .w_full()
-        .px(4.0)
+        .px(TEXT_INSET)
         .py(1.5)
-        .gap(6.0)
+        .gap(LEAD_GAP)
         .center_y()
-        .child(icon(glyph, 12.5).color(c.text_muted))
+        .child(lead(icon(glyph, 13.0).color(c.text_muted)))
         .child(
             text(label)
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_muted)
                 .truncate(),
         );
@@ -278,38 +314,21 @@ fn live_activity_row(
 /// What opens below a command: all of it, what it is for, and what it printed.
 fn command_details(s: &AppState, item: &TimelineItem, k: &Kit) -> El {
     let c = &k.c;
-    let mut details = col()
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak);
+    let mut details = disclosure_card(k);
     let TimelineItem::CommandExecution { id, command, description, output_from, .. } = item else {
         return details;
     };
-    if command.contains('\n') || command.len() > 80 {
-        details = details.child(
-            col()
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(k.radius.sm)
-                .fill(c.layer_02.alpha(0.55))
-                .border(1.0, c.border_weak)
-                .child(
-                    text(command.trim().to_owned())
-                        .font(k.ty.small.mono())
-                        .color(c.text_base)
-                        .wrap(),
-                ),
-        );
-    }
-    if let Some(desc) = description.as_deref()
-        && !desc.is_empty()
-    {
-        details = details.child(text(desc.to_owned()).font(k.ty.small).color(c.text_faint));
+    // The row above has room for the start of one line.
+    let whole = (command.contains('\n') || command.len() > 80).then(|| {
+        text(command.trim().to_owned()).font(mono_small(k)).color(c.text_base).wrap()
+    });
+    let purpose = description.as_deref().filter(|desc| !desc.is_empty()).map(|desc| {
+        text(desc.to_owned()).font(small_prose(k)).color(c.text_faint).wrap()
+    });
+    if whole.is_some() || purpose.is_some() {
+        details = details
+            .child(col().w_full().px(12.0).py(9.0).gap(4.0).children(whole).children(purpose))
+            .child(h_hairline(k));
     }
     details = details.key(format!("cmd-details/{id}")).child(command_output(s, item, k));
     if let Some(thread_id) = output_from.clone() {
@@ -928,21 +947,21 @@ pub(super) fn render_timeline_item_content(
             let mut block = col()
                 .key(format!("item/{id}"))
                 .w_full()
-                .px(2.0)
                 .gap(4.0)
                 .child(
                     row()
                         .role("button")
                         .label("Toggle reasoning details")
                         .w_full()
+                        .px(TEXT_INSET)
                         .py(2.0)
-                        .gap(8.0)
-                        .radius(5.0)
+                        .gap(LEAD_GAP)
+                        .radius(k.radius.sm)
                         .center_y()
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_01)
                         .on_press(move |s: &mut AppState| s.toggle_reasoning(&id_toggle))
-                        .child(icon(&ICON_BRAIN, 14.0).color(c.text_faint))
+                        .child(lead(icon(&ICON_BRAIN, 14.0).color(c.text_faint)))
                         .child(
                             text(if trimmed.is_empty() || *streaming && summary.is_empty() {
                                 "Thinking".to_owned()
@@ -955,19 +974,21 @@ pub(super) fn render_timeline_item_content(
                             .color(if *streaming { c.text_base } else { c.text_muted })
                             .truncate(),
                         )
-                        .child(
-                            text(if expanded { "Hide" } else { "" })
-                                .font(k.ty.small)
-                                .color(c.text_faint),
-                        ),
+                        .children((!trimmed.is_empty()).then(|| {
+                            let glyph =
+                                if expanded { &ICON_CHEVRON_DOWN } else { &ICON_CHEVRON_RIGHT };
+                            icon(glyph, 11.0).color(c.text_faint).shrink_by(0.0)
+                        })),
                 );
 
             if expanded && !trimmed.is_empty() {
                 block = block.child(
                     row()
                         .w_full()
-                        .pl(22.0)
-                        .gap(10.0)
+                        // The line runs down from the middle of the icon.
+                        .pl(TEXT_INSET + LEAD_W * 0.5)
+                        .pr(TEXT_INSET)
+                        .gap(LEAD_W * 0.5 + LEAD_GAP - 1.0)
                         .child(v_rule(k))
                         .child(
                             text(body.clone())
@@ -1015,42 +1036,44 @@ pub(super) fn render_timeline_item_content(
             let mut block = col()
                 .key(format!("item/{id}"))
                 .w_full()
-                .px(4.0)
                 .gap(6.0)
                 .child(
                     row()
                         .role("button")
                         .label("Toggle command output")
                         .w_full()
+                        .px(TEXT_INSET)
                         .py(2.0)
-                        .gap(8.0)
-                        .radius(5.0)
+                        .gap(LEAD_GAP)
+                        .radius(k.radius.sm)
                         .center_y()
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_01)
                         .on_press(move |s: &mut AppState| s.toggle_command(&id_toggle))
-                        .child(icon(&ICON_TERMINAL, 13.5).color(if *running {
+                        .child(lead(icon(&ICON_TERMINAL, 13.5).color(if *running {
                             c.text_muted
                         } else {
                             c.text_faint
-                        }))
+                        })))
                         .child(
                             text(display_cmd)
                                 .grow(1.0)
                                 .shrink()
-                                .font(if *running { k.ty.ui } else { k.ty.small.mono() })
+                                .font(if *running { k.ty.ui } else { mono_small(k) })
                                 .color(if *running { c.text_base } else { c.text_muted })
                                 .truncate(),
                         )
                         .children((!*running).then(|| {
                             text(status_label)
-                                .font(k.ty.small.mono())
+                                .font(mono_small(k))
                                 .color(status_color)
+                                .shrink_by(0.0)
                         })),
                 );
 
             if expanded {
-                block = block.child(command_details(s, item, k));
+                block = block
+                    .child(col().w_full().px(TEXT_INSET).child(command_details(s, item, k)));
             }
 
             block
@@ -1070,18 +1093,17 @@ pub(super) fn render_timeline_item_content(
                     s.open_thread_diff(owner.as_deref(), Some(path.clone()), tx);
                 }
             };
-            let mut header = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
+            let mut header = disclosure_bar(36.0)
                 .child(icon(&ICON_DIFF, 14.0).color(c.icon_muted))
                 .child(
                     text(file_name.clone())
-                        .font(k.ty.small_medium.mono())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(TextStyle { weight: 500.0, ..mono_small(k) })
                         .color(c.text_base)
                         .truncate(),
-                )
-                .child(el().grow(1.0));
+                );
 
             if *additions + *deletions > 0 {
                 header = header.child(diff_stat(*additions, *deletions, k));
@@ -1092,29 +1114,23 @@ pub(super) fn render_timeline_item_content(
                     .build(k),
             );
 
-            let mut card = col()
-                .key(format!("item/{id}"))
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
-                .child(header);
+            let mut card = disclosure_card(k).child(header);
 
             let change = s.file_change_of(item);
             if !change.is_empty() {
                 let (lines, more) = diff_preview(change.old, change.new, change.patch);
-                card = card.child(render_diff_lines(lines, k));
+                card = card
+                    .child(h_hairline(k))
+                    .child(disclosure_well(k).children(diff_line_rows(lines, k)));
                 if more > 0 {
                     let label = format!(
                         "+{} {} · Open diff",
                         group_digits(more as u64),
                         if more == 1 { "line" } else { "lines" }
                     );
-                    card = card.child(
-                        row().child(
+                    card = card.child(h_hairline(k)).child(
+                        // The button's own padding puts its words where the bar's would be.
+                        disclosure_bar(30.0).pl(4.0).child(
                             Button::new(label)
                                 .control_size(ControlSize::Small)
                                 .variant(ButtonVariant::Ghost)
@@ -1127,16 +1143,20 @@ pub(super) fn render_timeline_item_content(
             } else if let Some(detail) = s.item_details.get(id) {
                 match &detail.status {
                     DetailStatus::Failed(error) => {
-                        card = card.child(detail_failed("Couldn’t load the change.", error, id, k));
+                        card = card
+                            .child(h_hairline(k))
+                            .child(detail_failed("Couldn’t load the change.", error, id, k));
                     }
                     DetailStatus::Loading => {
-                        card = card.child(
-                            text("Loading the change…").font(k.ty.small).color(c.text_faint),
-                        );
+                        card = card
+                            .child(h_hairline(k))
+                            .child(disclosure_note("Loading the change…", k));
                     }
                     DetailStatus::Unasked | DetailStatus::Live | DetailStatus::Loaded => {}
                 }
             }
+            let mut card =
+                col().key(format!("item/{id}")).w_full().px(TEXT_INSET).child(card);
             if let Some(thread_id) = diff_from.clone() {
                 let (added, seen, removed) = (id.clone(), id.clone(), id.clone());
                 card = card
@@ -1163,15 +1183,15 @@ pub(super) fn render_timeline_item_content(
             let tool_icon = tool_activity_icon(kind);
             let mut row_el = row()
                 .w_full()
-                .px(4.0)
+                .px(TEXT_INSET)
                 .py(2.0)
-                .gap(8.0)
+                .gap(LEAD_GAP)
                 .center_y()
-                .child(icon(tool_icon, 13.5).color(if *running {
+                .child(lead(icon(tool_icon, 13.5).color(if *running {
                     c.text_muted
                 } else {
                     c.text_faint
-                }))
+                })))
                 .child(
                     text(title.clone())
                         .font(k.ty.ui)
@@ -1187,7 +1207,7 @@ pub(super) fn render_timeline_item_content(
                 if !title.contains(short) {
                     row_el = row_el.child(
                         text(short.to_owned())
-                            .font(k.ty.small.mono())
+                            .font(mono_small(k))
                             .color(c.text_faint)
                             .truncate()
                             .shrink(),
@@ -1217,7 +1237,7 @@ pub(super) fn render_timeline_item_content(
                         176.0,
                         k,
                     )
-                    .ml(24.0),
+                    .ml(TEXT_INSET + LEAD_W + LEAD_GAP),
                 );
             }
             block
@@ -1389,20 +1409,20 @@ pub(super) fn render_timeline_item_content(
                         .role("button")
                         .label(summary_label.clone())
                         .w_full()
-                        .px(4.0)
+                        .px(TEXT_INSET)
                         .py(1.5)
-                        .gap(6.0)
-                        .radius(5.0)
+                        .gap(LEAD_GAP)
+                        .radius(k.radius.sm)
                         .center_y()
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_01)
                         .on_press(move |s: &mut AppState| s.toggle_todo(&id_toggle))
-                        .child(icon(&ICON_LIST_TODO, 12.5).color(c.text_faint))
+                        .child(lead(icon(&ICON_LIST_TODO, 13.0).color(c.text_faint)))
                         .child(
                             text(summary_label)
                                 .grow(1.0)
                                 .shrink()
-                                .font(k.ty.small)
+                                .font(meta_font(k))
                                 .color(c.text_muted)
                                 .truncate(),
                         )
@@ -1419,7 +1439,12 @@ pub(super) fn render_timeline_item_content(
                         ),
                 );
             if expanded && !steps.is_empty() {
-                let mut list = col().w_full().pl(26.0).pr(4.0).py(2.0).gap(4.0);
+                let mut list = col()
+                    .w_full()
+                    .pl(TEXT_INSET + LEAD_W + LEAD_GAP)
+                    .pr(TEXT_INSET)
+                    .py(2.0)
+                    .gap(4.0);
                 for (i, step) in steps.iter().enumerate() {
                     let (marker, ink) = match step.status.as_str() {
                         "completed" | "done" => ("✓", c.success.fg),
@@ -1432,12 +1457,12 @@ pub(super) fn render_timeline_item_content(
                             .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(text(marker).font(k.ty.small_medium).color(ink))
+                            .child(text(marker).font(meta_medium_font(k)).color(ink))
                             .child(
                                 text(step.step.clone())
                                     .grow(1.0)
                                     .shrink()
-                                    .font(k.ty.small)
+                                    .font(meta_font(k))
                                     .color(if step.status == "completed" || step.status == "done" {
                                         c.text_muted
                                     } else {
@@ -1465,9 +1490,9 @@ pub(super) fn render_timeline_item_content(
             .px(14.0)
             .py(12.0)
             .gap(10.0)
-            .radius(k.radius.md)
+            .radius(k.radius.lg)
             .fill(c.layer_01)
-            .border(1.0, c.border_base)
+            .border(1.0, c.border_weak)
             .child(
                 row()
                     .w_full()
@@ -1575,39 +1600,53 @@ pub(super) fn render_timeline_item_content(
             row()
                 .key(format!("item/{id}"))
                 .w_full()
-                .px(4.0)
+                .px(TEXT_INSET)
                 .py(2.0)
-                .gap(8.0)
+                .gap(LEAD_GAP)
                 .center_y()
-                .child(icon(&ICON_CHECKPOINT, 12.0).color(c.text_faint))
+                .child(lead(icon(&ICON_CHECKPOINT, 12.5).color(c.text_faint)))
                 .child(
                     text(format!(
                         "Checkpoint · Turn {turn_count} ({files_count} {})",
                         if *files_count == 1 { "file" } else { "files" }
                     ))
-                    .font(k.ty.small)
-                    .color(c.text_faint),
+                    .font(meta_font(k))
+                    .color(c.text_faint)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
                 )
-                .child(el().grow(1.0).h(1.0).fill(c.border_muted))
+                .child(el().grow(1.0).min_w(12.0).h(1.0).fill(c.border_muted))
                 .child(
-                    // Every change so far, not this turn's.
-                    small_button(
-                        format!("chk-diff-{id}"),
-                        "View thread diff",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_thread_diff(diff_owner.as_deref(), None, tx);
-                    })
-                    .build(k),
-                )
-                .child(
-                    small_button(format!("chk-rb-{id}"), "Roll back", ButtonVariant::Ghost)
-                        .disabled(!can_roll_back)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.ask_rollback(target.clone(), tx);
-                        })
-                        .build(k),
+                    row()
+                        .gap(2.0)
+                        .center_y()
+                        .shrink_by(0.0)
+                        .child(
+                            // Every change so far, not this turn's.
+                            small_button(
+                                format!("chk-diff-{id}"),
+                                "View thread diff",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.open_thread_diff(diff_owner.as_deref(), None, tx);
+                            })
+                            .build(k),
+                        )
+                        .child(flush_end(
+                            small_button(
+                                format!("chk-rb-{id}"),
+                                "Roll back",
+                                ButtonVariant::Ghost,
+                            )
+                            .disabled(!can_roll_back)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.ask_rollback(target.clone(), tx);
+                            })
+                            .build(k),
+                            k,
+                        )),
                 )
         }
 
@@ -1830,22 +1869,23 @@ pub(super) fn render_timeline_item_content(
                 "Context compacted"
             };
             let lead_icon = if is_failed {
-                icon(&ICON_ALERT, 13.0).color(c.danger.fg).shrink_by(0.0)
+                icon(&ICON_ALERT, 13.0).color(c.danger.fg)
             } else if is_active {
-                loading_spinner(12.5, c.text_muted)
+                loading_spinner(13.0, c.text_muted)
             } else {
-                icon(&ICON_MINIMIZE, 12.5).color(c.icon_muted).shrink_by(0.0)
+                icon(&ICON_MINIMIZE, 13.0).color(c.icon_muted)
             };
             let mut r = row()
                 .key(format!("item/{id}"))
                 .w_full()
+                .px(TEXT_INSET)
                 .py(3.0)
-                .gap(7.0)
+                .gap(LEAD_GAP)
                 .center_y()
-                .child(lead_icon)
+                .child(lead(lead_icon))
                 .child(
                     text(label)
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(if is_failed { c.danger.fg } else { c.text_muted })
                         .shrink_by(0.0),
                 );
@@ -1853,17 +1893,15 @@ pub(super) fn render_timeline_item_content(
                 && !is_failed
                 && let (Some(before), Some(after)) = (before_tokens, after_tokens)
             {
-                r = r.child(
-                    text(format!(
+                r = r.child(num(
+                    format!(
                         "({} → {} tokens)",
                         format_compact_tok(*before),
                         format_compact_tok(*after)
-                    ))
-                    .font(k.ty.small)
-                    .font_features([(*b"tnum", 1)])
-                    .color(c.text_faint)
-                    .shrink_by(0.0),
-                );
+                    ),
+                    meta_font(k),
+                    c.text_faint,
+                ));
             }
             if is_failed
                 && let Some(reason) = summary.as_deref().filter(|s| !s.is_empty())
@@ -1873,8 +1911,8 @@ pub(super) fn render_timeline_item_content(
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(c.danger.fg.alpha(0.82))
+                        .font(meta_font(k))
+                        .color(c.danger.fg)
                         .wrap_anywhere(),
                 );
             }
@@ -1909,15 +1947,17 @@ pub(super) fn render_timeline_item_content(
                 let mut block = col().key(format!("item/{id}")).w_full().gap(4.0);
                 let mut header = row()
                     .w_full()
+                    .px(TEXT_INSET)
                     .py(2.0)
-                    .gap(7.0)
+                    .gap(LEAD_GAP)
+                    .radius(k.radius.sm)
                     .center_y()
-                    .child(icon(notice_icon, 12.5).color(c.text_faint))
+                    .child(lead(icon(notice_icon, 13.0).color(c.text_faint)))
                     .child(
                         text(primary.to_owned())
                             .grow(1.0)
                             .shrink()
-                            .font(k.ty.small)
+                            .font(meta_font(k))
                             .color(c.text_muted)
                             .truncate(),
                     );
@@ -1925,6 +1965,7 @@ pub(super) fn render_timeline_item_content(
                     let toggle_id = id.clone();
                     header = header
                         .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_01)
                         .on_press(move |s: &mut AppState| s.toggle_work_group(&toggle_id))
                         .child(
                             icon(
@@ -1941,20 +1982,14 @@ pub(super) fn render_timeline_item_content(
                 block = block.child(header);
                 if expanded && let Some(detail) = secondary {
                     block = block.child(
-                        col()
-                            .w_full()
-                            .ml(19.0)
-                            .px(10.0)
-                            .py(6.0)
-                            .radius(8.0)
-                            .fill(c.layer_01)
-                            .border(1.0, c.border_weak)
-                            .child(
+                        col().w_full().px(TEXT_INSET).child(
+                            disclosure_card(k).px(12.0).py(9.0).child(
                                 text(detail.to_owned())
-                                    .font(k.ty.small)
+                                    .font(small_prose(k))
                                     .color(c.text_muted)
                                     .wrap(),
                             ),
+                        ),
                     );
                 }
                 block
@@ -2248,18 +2283,8 @@ pub(super) fn render_subagent_row(
     });
 
     let leading_icon = match effective_driver {
-        Some(drv) if !drv.is_empty() => row()
-            .w(20.0)
-            .h(20.0)
-            .center()
-            .shrink_by(0.0)
-            .child(provider_badge_mark(drv, 15.0, dark, k)),
-        _ => row()
-            .w(20.0)
-            .h(20.0)
-            .center()
-            .shrink_by(0.0)
-            .child(icon(&ICON_SPARK, 13.5).color(c.icon_accent)),
+        Some(drv) if !drv.is_empty() => lead(provider_badge_mark(drv, 15.0, dark, k)),
+        _ => lead(icon(&ICON_SPARK, 13.5).color(c.icon_accent)),
     };
 
     let mut label_row = row()
@@ -2277,10 +2302,15 @@ pub(super) fn render_subagent_row(
         );
     if let Some(att) = attention {
         label_row = label_row.child(
-            text(att)
-                .font(k.ty.small_medium)
-                .color(c.warning.fg)
-                .shrink_by(0.0),
+            row()
+                .key(format!("subagent-asks/{id}"))
+                .h(18.0)
+                .px(6.0)
+                .radius(k.radius.xs)
+                .center()
+                .shrink_by(0.0)
+                .fill(c.warning.fg.alpha(0.14))
+                .child(text(att).font(k.ty.small_medium).color(c.warning.fg)),
         );
     } else if let Some(detail) = detail_preview {
         label_row = label_row.child(
@@ -2294,9 +2324,9 @@ pub(super) fn render_subagent_row(
         );
     }
 
-    // What needs a look comes before how the task went.
+    // What needs a look comes before how the task went, and is said beside the title already.
     let status_glyph = if attention.is_some() {
-        icon(&ICON_ALERT, 13.0).color(c.warning.fg).key(format!("subagent-asks/{id}"))
+        icon(&ICON_CHEVRON_RIGHT, 12.0).color(c.icon_muted)
     } else if failed {
         icon(&ICON_CLOSE, 13.0).color(c.danger.fg).key(format!("subagent-failed/{id}"))
     } else if live_status == "completed" {
@@ -2309,23 +2339,18 @@ pub(super) fn render_subagent_row(
 
     let mut trailing = row().gap(8.0).center_y().shrink_by(0.0);
     if let Some(elapsed) = elapsed_label {
-        trailing = trailing.child(
-            text(elapsed)
-                .font(k.ty.small)
-                .font_features([(*b"tnum", 1)])
-                .color(c.text_muted),
-        );
+        trailing = trailing.child(num(elapsed, meta_font(k), c.text_muted));
     }
-    trailing = trailing.child(status_glyph);
+    trailing = trailing.child(row().w(14.0).center().child(status_glyph));
 
     let mut work_row = row()
         .key(format!("item/{id}"))
         .w_full()
         .min_h(26.0)
-        .px(4.0)
+        .px(TEXT_INSET)
         .py(2.0)
-        .gap(8.0)
-        .radius(6.0)
+        .gap(LEAD_GAP)
+        .radius(k.radius.sm)
         .center_y()
         .child(leading_icon)
         .child(label_row)
@@ -2463,7 +2488,8 @@ pub(super) fn render_subagent_group(
         block = block.child(
             row()
                 .w_full()
-                .pl(28.0)
+                // The button's own padding puts its words under the titles.
+                .pl(TEXT_INSET + LEAD_W + LEAD_GAP - 6.0)
                 .pt(1.0)
                 .child(
                     row()
@@ -2478,7 +2504,7 @@ pub(super) fn render_subagent_group(
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_01.alpha(0.7))
                         .on_press(move |s: &mut AppState| s.toggle_work_group(&toggle_id))
-                        .child(text(label).font(k.ty.small_medium).color(c.text_muted))
+                        .child(text(label).font(meta_medium_font(k)).color(c.text_muted))
                         .child(icon(chev, 11.5).color(c.text_muted)),
                 ),
         );
@@ -2629,7 +2655,7 @@ pub(super) fn render_live_preview_row(
             let line = line
                 .role("button")
                 .label(label)
-                .radius(5.0)
+                .radius(k.radius.sm)
                 .cursor(Cursor::Pointer)
                 .hover_fill(k.c.layer_01)
                 .on_press(move |s: &mut AppState| s.toggle_live_command(&toggle_id))
@@ -2642,7 +2668,9 @@ pub(super) fn render_live_preview_row(
                 .w_full()
                 .gap(4.0)
                 .child(line)
-                .children(open.then(|| command_details(s, item, k)))
+                .children(open.then(|| {
+                    col().w_full().px(TEXT_INSET).child(command_details(s, item, k))
+                }))
         }
         TimelineItem::ToolCall {
             id,
@@ -2683,20 +2711,20 @@ pub(super) fn render_active_work_summary_group(
         .role("button")
         .label(label.clone())
         .w_full()
-        .px(4.0)
+        .px(TEXT_INSET)
         .py(1.5)
-        .gap(6.0)
-        .radius(5.0)
+        .gap(LEAD_GAP)
+        .radius(k.radius.sm)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_fill(c.layer_01)
         .on_press(move |s: &mut AppState| s.toggle_command_group(&toggle_id, &read_live))
-        .child(icon(icon_ref, 12.5).color(c.text_faint))
+        .child(lead(icon(icon_ref, 13.0).color(c.text_faint)))
         .child(
             text(label)
                 .grow(1.0)
                 .shrink()
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_muted)
                 .truncate(),
         );
@@ -2725,7 +2753,8 @@ pub(super) fn render_active_work_summary_group(
             }
         }
         if !read_imgs.is_empty() {
-            let mut img_stack = col().w_full().gap(10.0).pt(2.0);
+            let mut img_stack =
+                col().w_full().pl(TEXT_INSET + LEAD_W + LEAD_GAP).gap(10.0).pt(2.0);
             for (idx, (path, img)) in read_imgs.into_iter().enumerate() {
                 let open_key = AppState::media_preview_key(tid, path);
                 let open_name = std::path::Path::new(path)
@@ -2748,7 +2777,8 @@ pub(super) fn render_active_work_summary_group(
     }
 
     if expanded {
-        let mut steps = col().w_full().pl(16.0).gap(4.0).pt(2.0);
+        // Their icons go under the group's words.
+        let mut steps = col().w_full().pl(LEAD_W + LEAD_GAP).gap(4.0).pt(2.0).pb(4.0);
         for item in group_items {
             steps = steps.child(render_timeline_item(s, feed, item, k));
         }
@@ -2824,10 +2854,10 @@ pub(super) fn render_completed_work_group(
             .role("button")
             .label(heading_label.clone())
             .w_full()
-            .px(4.0)
+            .px(TEXT_INSET)
             .py(4.0)
-            .gap(5.0)
-            .radius(6.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
             .center_y()
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_01)
@@ -2837,7 +2867,7 @@ pub(super) fn render_completed_work_group(
         if !expanded && step_count > 1 && duration_secs.is_some() {
             header = header.child(
                 text(format!("· {step_count} steps"))
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_faint),
             );
         }
@@ -2856,7 +2886,7 @@ pub(super) fn render_completed_work_group(
         let mut section = col().w_full().gap(6.0).child(header);
 
         if expanded {
-            section = section.child(h_rule(k));
+            section = section.child(h_hairline(k));
             let mut steps = col().w_full().gap(4.0).pt(2.0);
             for item in group_items {
                 steps = steps.child(render_timeline_item(s, feed, item, k));
@@ -2929,14 +2959,14 @@ pub(super) fn render_working_turn_header(
         .pt(4.0)
         .pb(6.0)
         .child(
-            row().w_full().px(4.0).child(
+            row().w_full().px(TEXT_INSET).child(
                 text(label)
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .font_features([(*b"tnum", 1)])
                     .color(if waits_for_you { c.warning.fg } else { c.text_muted }),
             ),
         )
-        .child(h_rule(k))
+        .child(h_hairline(k))
 }
 
 pub(super) fn append_completed_timeline_slice(
@@ -3343,7 +3373,7 @@ pub(super) fn request_card(id: &str, pending: bool, k: &Kit) -> El {
         .px(14.0)
         .py(12.0)
         .gap(8.0)
-        .radius(k.radius.md)
+        .radius(k.radius.lg)
         // On the kit's background, not on whatever the page has, so that the words can be read.
         .fill(if pending { over(c.warning.bg.alpha(0.14), c.bg_deep) } else { c.layer_01 })
         .border(1.0, if pending { c.warning.border } else { c.border_weak })

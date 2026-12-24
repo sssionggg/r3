@@ -12,9 +12,10 @@ use crate::app::{AppState, RefreshTarget};
 use crate::protocol::{ModelSelection, ProviderOptionDescriptor, ThreadShell};
 use crate::ui::theme::{
     ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE,
-    ICON_PLUS, ICON_SHIELD, ICON_ZAP, SCROLL_FADE, TabStop, h_rule, icon_tile, icon_tooltip,
-    is_dark, menu_option_row, pill_segment, pill_track, provider_badge_mark, refresh_icon_button,
-    selection_fill, small_prose, v_rule,
+    CONTROL_H_TOOLBAR, ICON_PLUS, ICON_SEARCH, ICON_SHIELD, ICON_ZAP, SCROLL_FADE, TabStop,
+    elevate_floating, h_hairline, icon_tile, icon_tooltip, is_dark, menu_option_row, meta_font,
+    meta_medium_font, neutral_selection_fill, num, pill_segment, pill_track, provider_badge_mark,
+    refresh_icon_button, selection_fill, small_prose, v_hairline,
 };
 
 pub(super) fn is_speed_descriptor(desc: &ProviderOptionDescriptor) -> bool {
@@ -70,13 +71,26 @@ pub(super) fn current_bool_value(desc: &ProviderOptionDescriptor, active: Option
 const HEADER_H: f32 = 42.0;
 
 /// Height of a row in each column, so the columns' rows line up with each other.
-const ROW_H: f32 = 28.0;
+const ROW_H: f32 = 30.0;
+
+/// The gap between rows, and the padding above and below them.
+const ROW_GAP: f32 = 2.0;
+const LIST_PAD: f32 = 6.0;
+
+/// How tall the columns get. Between the two they are as tall as the longest list in them.
+const BODY_H: std::ops::RangeInclusive<f32> = 160.0..=300.0;
+
+/// The height of the columns with `rows` in the longest of them, and `extra` above those.
+fn body_height(rows: usize, extra: f32) -> f32 {
+    let rows = rows as f32 * (ROW_H + ROW_GAP) - ROW_GAP + 2.0 * LIST_PAD;
+    (HEADER_H + 1.0 + rows + extra).clamp(*BODY_H.start(), *BODY_H.end())
+}
 
 /// A column's top strip and the rule under it.
 fn column_header(content: El, k: &Kit) -> [El; 2] {
     [
         content.w_full().h(HEADER_H).shrink_by(0.0).center_y(),
-        h_rule(k).shrink_by(0.0),
+        h_hairline(k).shrink_by(0.0),
     ]
 }
 
@@ -88,8 +102,8 @@ fn column_list(key: String) -> El {
         .grow(1.0)
         .min_h(0.0)
         .px(6.0)
-        .py(6.0)
-        .gap(2.0)
+        .py(LIST_PAD)
+        .gap(ROW_GAP)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
@@ -115,7 +129,7 @@ pub(super) fn render_effort_column(
     let title = |label: &str| {
         text(label.to_owned())
             .shrink()
-            .font(k.ty.small_medium)
+            .font(meta_medium_font(k))
             .color(c.text_muted)
             .truncate()
     };
@@ -145,7 +159,7 @@ pub(super) fn render_effort_column(
     for (idx, desc) in column_descs.iter().enumerate() {
         if idx > 0 {
             col_el = col_el
-                .child(h_rule(k).shrink_by(0.0).my(5.0))
+                .child(h_hairline(k).shrink_by(0.0).my(5.0))
                 .child(row().px(8.0).pb(3.0).shrink_by(0.0).child(title(&desc.label)));
         }
         if desc.kind == "select" && !desc.options.is_empty() {
@@ -163,7 +177,7 @@ pub(super) fn render_effort_column(
                     k,
                 )
                 .gap(6.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .hover_fill(c.layer_02)
                 .on_press(move |s: &mut AppState| {
                     if let Some(tid) = target_owned.as_deref() {
@@ -176,11 +190,7 @@ pub(super) fn render_effort_column(
                     text(choice.label.clone())
                         .grow(1.0)
                         .shrink()
-                        .font(if is_selected {
-                            k.ty.small_medium
-                        } else {
-                            k.ty.small
-                        })
+                        .font(if is_selected { k.ty.ui_medium } else { k.ty.ui })
                         .color(if is_selected {
                             c.text_base
                         } else {
@@ -191,7 +201,7 @@ pub(super) fn render_effort_column(
                 if is_selected {
                     r = r.child(icon(&ICON_CHECK, 12.0).color(c.bg_accent));
                 } else if choice.is_default == Some(true) {
-                    r = r.child(text("Default").font(k.ty.small).color(c.text_faint));
+                    r = r.child(text("Default").font(meta_font(k)).color(c.text_faint));
                 }
                 col_el = col_el.child(r);
             }
@@ -213,7 +223,7 @@ pub(super) fn render_effort_column(
                     k,
                 )
                 .gap(6.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .hover_fill(c.layer_02)
                 .on_press(move |s: &mut AppState| {
                     if let Some(tid) = target_owned.as_deref() {
@@ -225,7 +235,7 @@ pub(super) fn render_effort_column(
                 .child(
                     text(if enabled { "On" } else { "Off" })
                         .grow(1.0)
-                        .font(k.ty.small_medium)
+                        .font(k.ty.ui)
                         .color(if enabled { c.text_base } else { c.text_muted }),
                 )
                 .children(enabled.then(|| icon(&ICON_CHECK, 12.0).color(c.bg_accent))),
@@ -369,10 +379,10 @@ pub(super) fn render_picker_footer(
             .key(format!("{kp}picker-permissions-toggle"))
             .role("button")
             .label(format!("Permissions: {perm_label}"))
-            .h(26.0)
+            .h(CONTROL_H_TOOLBAR)
             .px(8.0)
             .gap(5.0)
-            .radius(6.0)
+            .radius(k.radius.md)
             .center_y()
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
@@ -391,7 +401,7 @@ pub(super) fn render_picker_footer(
             }))
             .child(
                 text(perm_label)
-                    .font(k.ty.small_medium)
+                    .font(meta_medium_font(k))
                     .color(if runtime_mode == "full-access" {
                         c.text_muted
                     } else {
@@ -425,19 +435,12 @@ pub(super) fn render_picker_footer(
                 .px(8.0)
                 .py(6.0)
                 .gap(6.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
-                .fill(if checked { c.layer_02 } else { c.layer_01 })
-                .border(
-                    1.0,
-                    if checked {
-                        c.border_strong
-                    } else {
-                        c.border_weak
-                    },
-                )
+                .fill(if checked { neutral_selection_fill(k) } else { Color::TRANSPARENT })
+                .border(1.0, if checked { c.border_base } else { c.border_weak })
                 .on_press(move |s: &mut AppState| {
                     if let Some(tid) = target_owned.as_deref() {
                         s.set_thread_runtime_mode(tid, mode);
@@ -452,12 +455,12 @@ pub(super) fn render_picker_footer(
                         .gap(1.0)
                         .child(
                             text(label)
-                                .font(k.ty.small_medium)
+                                .font(meta_medium_font(k))
                                 .color(if checked { c.text_base } else { c.text_muted }),
                         )
                         .child(
                             text(desc)
-                                .font(k.ty.small)
+                                .font(meta_font(k))
                                 .color(c.text_faint)
                                 .truncate(),
                         ),
@@ -465,7 +468,7 @@ pub(super) fn render_picker_footer(
                 .children(checked.then(|| icon(&ICON_CHECK, 12.0).color(c.bg_accent)))
         };
         wrapper = wrapper
-            .child(h_rule(k))
+            .child(h_hairline(k))
             .child(
                 row()
                     .key(format!("{kp}picker-permissions-menu"))
@@ -553,10 +556,10 @@ pub(super) fn render_model_picker_popover(
             ROW_H,
             k,
         )
-        .radius(7.0)
+        .radius(k.radius.sm)
         .hover_fill(c.layer_02)
         .fill(if fav_selected {
-            selection_fill(k)
+            neutral_selection_fill(k)
         } else {
             Color::TRANSPARENT
         })
@@ -569,11 +572,7 @@ pub(super) fn render_model_picker_popover(
             text("Favorites")
                 .grow(1.0)
                 .shrink()
-                .font(if fav_selected {
-                    k.ty.small_medium
-                } else {
-                    k.ty.small
-                })
+                .font(if fav_selected { k.ty.ui_medium } else { k.ty.ui })
                 .color(if fav_selected {
                     c.text_base
                 } else {
@@ -582,9 +581,7 @@ pub(super) fn render_model_picker_popover(
                 .truncate(),
         )
         .children((fav_count > 0).then(|| {
-            text(fav_count.to_string())
-                .font(k.ty.small.mono())
-                .color(c.text_faint)
+            num(fav_count.to_string(), meta_font(k), c.text_faint)
         })),
     );
     let mut providers = column_list(format!("{kp}model-picker-providers"));
@@ -606,10 +603,10 @@ pub(super) fn render_model_picker_popover(
                 ROW_H,
                 k,
             )
-            .radius(7.0)
+            .radius(k.radius.sm)
             .hover_fill(c.layer_02)
             .fill(if selected {
-                selection_fill(k)
+                neutral_selection_fill(k)
             } else {
                 Color::TRANSPARENT
             })
@@ -619,11 +616,7 @@ pub(super) fn render_model_picker_popover(
                 text(prov.label().to_owned())
                     .grow(1.0)
                     .shrink()
-                    .font(if selected {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.small
-                    })
+                    .font(if selected { k.ty.ui_medium } else { k.ty.ui })
                     .color(if selected { c.text_base } else { c.text_muted })
                     .truncate(),
             )
@@ -639,7 +632,7 @@ pub(super) fn render_model_picker_popover(
 
     let rail = col()
         .key(format!("{kp}model-picker-rail"))
-        .w(if compact { 126.0 } else { 148.0 })
+        .w(if compact { 138.0 } else { 156.0 })
         .shrink_by(0.0)
         .h_full()
         .children(column_header(favorites, k))
@@ -748,20 +741,13 @@ pub(super) fn render_model_picker_popover(
             })
             .a11y_selected(is_selected)
             .cursor(Cursor::Pointer)
-            .hover_fill(c.layer_02)
             .grow(1.0)
             .min_w(0.0)
             .shrink()
             .h(ROW_H)
             .px(8.0)
             .gap(6.0)
-            .radius(7.0)
             .center_y()
-            .fill(if highlighted {
-                selection_fill(k)
-            } else {
-                Color::TRANSPARENT
-            })
             .on_press(move |s: &mut AppState| {
                 s.model_picker_cursor = Some(idx);
                 if let Some(tid) = target_owned.as_deref() {
@@ -774,16 +760,8 @@ pub(super) fn render_model_picker_popover(
                 text(m.name.to_owned())
                     .grow(1.0)
                     .shrink()
-                    .font(if is_selected {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.small
-                    })
-                    .color(if is_selected {
-                        c.text_base
-                    } else {
-                        c.text_muted
-                    })
+                    .font(if is_selected { k.ty.ui_medium } else { k.ty.ui })
+                    .color(if is_selected { c.text_strong } else { c.text_base })
                     .truncate(),
             );
 
@@ -793,9 +771,11 @@ pub(super) fn render_model_picker_popover(
         {
             main_btn = main_btn.child(
                 row()
+                    .h(16.0)
                     .px(5.0)
-                    .py(1.0)
-                    .radius(4.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .radius(k.radius.xs)
                     .fill(c.bg_accent.alpha(0.18))
                     .child(
                         text(badge.to_ascii_uppercase())
@@ -806,7 +786,7 @@ pub(super) fn render_model_picker_popover(
         }
         if show_provider_tag && let Some(why) = m.blocked {
             main_btn = main_btn
-                .child(text(why).font(k.ty.small).color(c.warning.fg).nowrap().shrink_by(0.0));
+                .child(text(why).font(meta_font(k)).color(c.warning.fg).nowrap().shrink_by(0.0));
         }
         if show_provider_tag {
             main_btn = main_btn.child(if compact {
@@ -815,7 +795,7 @@ pub(super) fn render_model_picker_popover(
                 text(m.provider_label.to_owned())
                     .max_w(92.0)
                     .truncate()
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_muted)
             });
         }
@@ -830,15 +810,15 @@ pub(super) fn render_model_picker_popover(
         };
         let star_btn = icon_tooltip(
             row()
-                .size(26.0, 26.0)
+                .size(24.0, 24.0)
                 .shrink_by(0.0)
-                .radius(6.0)
+                .radius(k.radius.xs)
                 .center()
                 .role("button")
                 .label(star_label)
                 .tab_stop(k)
                 .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
+                .hover_fill(c.pressed)
                 .on_press(move |s: &mut AppState| s.toggle_model_favorite(&fav_inst, &fav_slug))
                 .child(
                     text(if is_fav { "★" } else { "☆" })
@@ -854,9 +834,18 @@ pub(super) fn render_model_picker_popover(
         let mut model_row = row()
             .key(format!("{kp}model-row/{}/{}", m.instance_id, m.slug))
             .w_full()
+            .h(ROW_H)
             .shrink_by(0.0)
+            .pr(3.0)
             .gap(2.0)
+            .radius(k.radius.sm)
             .center_y()
+            .fill(if highlighted {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if highlighted { selection_fill(k) } else { c.layer_02 })
             .child(main_btn);
         if target_tid.is_none() {
             let in_fanout = s
@@ -875,14 +864,15 @@ pub(super) fn render_model_picker_popover(
                 format!("Compare: also send to {}", m.name)
             };
             let compare_tile = icon_tile(
-                26.0,
-                6.0,
+                24.0,
+                k.radius.xs,
                 compare_label.clone(),
                 if in_fanout { &ICON_CHECK } else { &ICON_PLUS },
                 12.0,
                 if in_fanout { c.info.fg } else { c.icon_muted },
                 k,
             )
+            .hover_fill(c.pressed)
             .fill(if in_fanout {
                 c.bg_accent.alpha(0.22)
             } else {
@@ -915,6 +905,7 @@ pub(super) fn render_model_picker_popover(
         .then(|| usable_providers.iter().find(|p| p.instance_id == active_rail))
         .flatten()
         .and_then(|p| p.picker_problem());
+    let problem_room = if shown_problem.is_some() { 3.0 * ROW_H } else { 0.0 };
     if let Some((health, why)) = shown_problem {
         list = list.child(
             col()
@@ -924,7 +915,7 @@ pub(super) fn render_model_picker_popover(
                 .px(10.0)
                 .py(8.0)
                 .gap(4.0)
-                .radius(8.0)
+                .radius(k.radius.md)
                 .fill(c.warning.bg)
                 .child(
                     row()
@@ -935,7 +926,7 @@ pub(super) fn render_model_picker_popover(
                         .child(
                             text(health.label())
                                 .grow(1.0)
-                                .font(k.ty.small_medium)
+                                .font(meta_medium_font(k))
                                 .color(c.text_base),
                         )
                         .child(refresh_icon_button(
@@ -976,7 +967,7 @@ pub(super) fn render_model_picker_popover(
                 .w_full()
                 .py(28.0)
                 .items_center()
-                .child(text(empty_msg).font(k.ty.small).color(c.text_muted)),
+                .child(text(empty_msg).font(meta_font(k)).color(c.text_muted)),
         );
     } else {
         for m in &primary_rows {
@@ -994,7 +985,7 @@ pub(super) fn render_model_picker_popover(
                     k,
                 )
                 .gap(5.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .on_press(|s: &mut AppState| {
                     s.model_picker_show_legacy = !s.model_picker_show_legacy;
                 })
@@ -1011,7 +1002,7 @@ pub(super) fn render_model_picker_popover(
                 )
                 .child(
                     text(format!("Legacy models · {legacy_count}"))
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(c.text_muted),
                 ),
             );
@@ -1026,10 +1017,14 @@ pub(super) fn render_model_picker_popover(
 
     let target = target_tid.map(str::to_owned);
     let search_bar = row()
-        .px(8.0)
-        .gap(6.0)
+        // The icon stands over the names of the models.
+        .pl(14.0)
+        .pr(8.0)
+        .gap(8.0)
+        .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted).shrink_by(0.0))
         .child(
             TextInput::new(&s.model_picker_search)
+                .plain()
                 .width(None)
                 .placeholder("Search models…")
                 .on_edit(|s: &mut AppState| &mut s.model_picker_search)
@@ -1088,20 +1083,43 @@ pub(super) fn render_model_picker_popover(
         .children(column_header(search_bar, k))
         .child(list);
 
+    // As tall as the longest list any provider brings, so that going from one to the next, or
+    // searching them, doesn't move the picker about.
+    let model_rows = usable_providers
+        .iter()
+        .map(|p| {
+            let legacy = p.models.iter().filter(|m| m.is_legacy.unwrap_or(false)).count();
+            let shown = if s.model_picker_show_legacy { p.models.len() } else { p.models.len() - legacy };
+            shown + usize::from(legacy > 0)
+        })
+        .max()
+        .unwrap_or(0);
+    let effort_rows = option_descriptors
+        .iter()
+        .filter(|d| !is_speed_descriptor(d))
+        // Each group after the first has its name and a rule above it.
+        .map(|d| 1 + d.options.len().max(1))
+        .sum::<usize>()
+        .saturating_sub(1);
+    let body_h = body_height(
+        model_rows.max(usable_providers.len()).max(effort_rows),
+        problem_room,
+    );
+
     let effort_pane = render_effort_column(target_tid, option_descriptors, active, compact, k);
     let footer_pane = render_picker_footer(s, target_tid, option_descriptors, active, k);
 
     // Electron 3-pane Model + Effort + Settings Popover (`ProviderModelPicker` + `ComposerEffortColumn` + `ComposerPickerFooter`).
     let dismiss_side_tid = target_tid.map(str::to_owned);
-    col()
+    let drawer = col()
         .key(format!("{kp}model-picker-drawer"))
         .w_full()
         .max_w(640.0)
-        .radius(12.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .drop_shadow(0.0, 8.0, 26.0, Color::BLACK.alpha(0.2))
-        .clip_rounded(12.0)
+        .radius(k.radius.lg)
+        .fill(c.surface_float)
+        .border(1.0, c.border_weak)
+        .clip_rounded(k.radius.lg);
+    elevate_floating(drawer, k)
         .on_any_press(
             move |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
                 if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
@@ -1124,16 +1142,16 @@ pub(super) fn render_model_picker_popover(
         .child(
             row()
                 .w_full()
-                .h(292.0)
+                .h(body_h)
                 .shrink()
                 .min_h(0.0)
                 .child(rail)
-                .child(v_rule(k))
+                .child(v_hairline(k))
                 .child(middle_pane)
-                .child(v_rule(k))
+                .child(v_hairline(k))
                 .child(effort_pane),
         )
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(footer_pane)
 }
 

@@ -55,8 +55,8 @@ use crate::ui::composer::{attach_composer_file_drop, composer, composer_popover}
 use crate::ui::theme::{
     Button, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
     ICON_COMPOSE, ICON_COPY, ICON_MIC, ICON_MONITOR, ICON_PAPERCLIP, ICON_QUOTE, ICON_SEARCH,
-    ICON_TERMINAL, centered_status, close_icon_btn, hash_unordered, icon_tile, is_dark,
-    loading_spinner, pr_look, project_hue, scroll_pane, small_button, v_rule,
+    ICON_TERMINAL, centered_status, close_icon_btn, elevate_raised, hash_unordered, icon_tile,
+    is_dark, loading_spinner, meta_font, pr_look, project_hue, scroll_pane, small_button, v_rule,
     voice_listening_pill,
 };
 
@@ -397,7 +397,7 @@ pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collect
     s.selected_thread.hash(h);
     // Rows act on the thread they belong to, and can't until its details have loaded.
     s.active_thread().is_some().hash(h);
-    s.is_chat_composer_on_screen().hash(h);
+    s.is_chat_composer_mounted().hash(h);
     s.active_pending_user_input()
         .map(|(key, ..)| key)
         .hash(h);
@@ -710,34 +710,80 @@ fn append_active_timeline_slice(
     container
 }
 
-fn observed_user_prompt(turn_id: &str, scroll_root_key: &str, child: El) -> El {
-    let prompt_id_obs = turn_id.to_owned();
-    let prompt_id_unmount = turn_id.to_owned();
+const STICKY_PROMPT_H: f32 = 28.0;
+const STICKY_PROMPT_PAD: (f32, f32) = (4.0, 3.0);
+
+/// Room the Find bar takes above the sticky prompt.
+fn sticky_prompt_top(s: &AppState) -> f32 {
+    if s.thread_find_open { 44.0 } else { 0.0 }
+}
+
+/// How much of the top of the timeline the sticky prompt covers.
+fn sticky_prompt_band(s: &AppState) -> f32 {
+    let (above, below) = STICKY_PROMPT_PAD;
+    sticky_prompt_top(s) + above + STICKY_PROMPT_H + below
+}
+
+/// What `visible_user_prompts` holds for a prompt that is all the way under the
+/// bar at the top. A prompt in neither state hasn't been drawn yet, and saying it
+/// twice for a frame would be a flash.
+fn passed_prompt(turn_id: &str) -> String {
+    format!("passed/{turn_id}")
+}
+
+/// Watches a prompt go under the bar that repeats it at the top, so that the bar
+/// comes only once nothing of the prompt itself can be read.
+fn observed_user_prompt(s: &AppState, turn_id: &str, scroll_root_key: &str, child: El) -> El {
+    // Far enough up for a prompt above any answer.
+    const FAR: f32 = 1.0e6;
+    let band = sticky_prompt_band(s);
+    let (moved, mounted, gone) = (turn_id.to_owned(), turn_id.to_owned(), turn_id.to_owned());
+    let place = |s: &mut AppState, turn_id: &str, on_screen: bool, passed: bool, tx: &mut Tx| {
+        let mark = passed_prompt(turn_id);
+        // Only the bar shows any of this, and it asks for nothing else.
+        if s.visible_user_prompts.contains(&mark) == passed {
+            tx.live_only();
+        }
+        s.set_user_prompt_visible(turn_id, on_screen);
+        s.set_user_prompt_visible(&mark, passed);
+    };
+    let watched = col()
+        .w_full()
+        .on_intersection(
+            IntersectionSpec::new()
+                .root(scroll_root_key.to_owned())
+                .root_margin([-band, 0.0, 0.0, 0.0])
+                .threshold(0.0),
+            move |s: &mut AppState, entry, tx| {
+                let above = entry.target_rect[1] < entry.root_rect[1];
+                place(s, &moved, entry.is_intersecting, !entry.is_intersecting && above, tx);
+            },
+        )
+        .on_unmount(move |s: &mut AppState, tx| place(s, &gone, false, false, tx))
+        .child(child);
+    // One that is out of sight from the start never leaves, so the watch above
+    // says nothing about it. This one always speaks once.
     col()
         .w_full()
         .on_intersection(
             IntersectionSpec::new()
                 .root(scroll_root_key.to_owned())
-                .thresholds(&[0.0, 0.5, 1.0]),
-            move |s: &mut AppState, entry, _| {
-                let visible = entry.is_intersecting
-                    && (entry.target_rect[1] >= entry.root_rect[1] - 4.0
-                        || entry.intersection_ratio >= 0.5);
-                s.set_user_prompt_visible(&prompt_id_obs, visible);
+                .root_margin([FAR, 0.0, 0.0, 0.0])
+                .threshold(0.0),
+            move |s: &mut AppState, entry, tx| {
+                let bar_bottom = entry.root_rect[1] + FAR + band;
+                let passed = entry.target_rect[1] + entry.target_rect[3] <= bar_bottom;
+                place(s, &mounted, entry.is_intersecting && !passed, passed, tx);
             },
         )
-        .on_unmount(move |s: &mut AppState, _| {
-            s.set_user_prompt_visible(&prompt_id_unmount, false);
-        })
-        .child(child)
+        .child(watched)
 }
 
 fn render_sticky_prompt_bar(
     s: &AppState,
     items: &[TimelineItem],
     user_positions: &[usize],
-    lane: f32,
-    dark: bool,
+    (gutter, lane): (f32, f32),
     k: &Kit,
 ) -> Option<El> {
     if s.minimap_visible_turns.is_empty() {
@@ -763,7 +809,7 @@ fn render_sticky_prompt_bar(
     else {
         return None;
     };
-    if s.visible_user_prompts.contains(id) {
+    if !s.visible_user_prompts.contains(&passed_prompt(id)) {
         return None;
     }
 
@@ -791,31 +837,23 @@ fn render_sticky_prompt_bar(
         compact
     };
     let jump_turn_id = id.clone();
-    let find_open = s.thread_find_open;
-    let sticky_top = if find_open { 44.0 } else { 0.0 };
     let ground = c.bg_deep;
 
-    let mut pill = row()
+    let pill = row()
         .key("timeline-sticky-prompt")
         .role("button")
         .label(format!("Jump to prompt: {display_text}"))
         .w_full()
         .max_w(crate::ui::custom::chat_column_w())
-        .h(28.0)
-        .px(9.0)
-        .gap(7.0)
-        .radius(7.0)
+        .h(STICKY_PROMPT_H)
+        .px(10.0)
+        .gap(8.0)
+        .radius(k.radius.sm)
         .center_y()
-        .fill(c.layer_02.alpha(if dark { 0.94 } else { 0.97 }))
-        .border(1.0, c.border_base.alpha(if dark { 0.82 } else { 0.8 }))
-        .drop_shadow(
-            0.0,
-            2.0,
-            10.0,
-            Color::BLACK.alpha(if dark { 0.34 } else { 0.08 }),
-        )
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
         .cursor(Cursor::Pointer)
-        .hover_fill(c.layer_03)
+        .hover_fill(c.layer_02)
         .wheel_passes_below()
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             let inset = if s.thread_find_open {
@@ -839,11 +877,12 @@ fn render_sticky_prompt_bar(
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .font(k.ty.small)
-                .color(c.text_base)
+                .font(meta_font(k))
+                .color(c.text_muted)
                 .truncate()
                 .help_when_truncated(display_text),
         );
+    let mut pill = elevate_raised(pill, k);
 
     if !attachments.is_empty() && !cleaned.trim().is_empty() {
         let count_lbl = if attachments.len() == 1 {
@@ -875,15 +914,15 @@ fn render_sticky_prompt_bar(
         col()
             .key("timeline-sticky-prompt-wrap")
             // A little wider than the messages, so that nothing of them shows beside it.
-            .pin(Some(STAGE_GUTTER - 8.0), Some(0.0), Some(lane - 8.0), None)
+            .pin(Some(gutter - 8.0), Some(0.0), Some(lane - 8.0), None)
             .wheel_passes_below()
             .child(
                 col()
                     .key("timeline-sticky-prompt-strip")
                     .w_full()
                     .px(8.0)
-                    .pt(sticky_top + 4.0)
-                    .pb(3.0)
+                    .pt(sticky_prompt_top(s) + STICKY_PROMPT_PAD.0)
+                    .pb(STICKY_PROMPT_PAD.1)
                     .items_center()
                     .fill(ground)
                     .wheel_passes_below()
@@ -892,7 +931,7 @@ fn render_sticky_prompt_bar(
             .child(
                 el().key("timeline-sticky-prompt-fade")
                     .w_full()
-                    .h(14.0)
+                    .h(8.0)
                     .gradient(ground, ground.alpha(0.0))
                     .wheel_passes_below(),
             ),
@@ -928,7 +967,7 @@ fn render_turn_block(
     let prompt = || {
         let row = render_timeline_item(s, feed, turn_item, k);
         if feed.main {
-            observed_user_prompt(turn_id, scroll_root_key, row)
+            observed_user_prompt(s, turn_id, scroll_root_key, row)
         } else {
             row
         }
@@ -978,7 +1017,11 @@ fn render_turn_block(
     })
 }
 
-pub(super) const STAGE_GUTTER: f32 = 36.0;
+/// Space beside the messages where the Thread Details card has a lane of its own.
+const STAGE_GUTTER: f32 = 36.0;
+/// Space beside the messages otherwise: what the composer has, so that in a stage too narrow for
+/// the whole column (beside a docked panel) both are equally wide.
+const CHAT_GUTTER: f32 = 20.0;
 
 /// Right inset that keeps the chat column clear of the Thread Details card, or `None` when the
 /// stage is too narrow to show both. Same rule as the web app's `threadDetailsCardLayout.ts`.
@@ -1022,7 +1065,7 @@ fn connect_welcome(s: &AppState, k: &Kit) -> El {
     }
 
     let option = |key: &'static str, glyph, title: &'static str, detail: &'static str| {
-        row()
+        let card = row()
             .key(key)
             .role("button")
             .label(format!("{title}. {detail}"))
@@ -1032,7 +1075,7 @@ fn connect_welcome(s: &AppState, k: &Kit) -> El {
             .px(15.0)
             .py(13.0)
             .gap(13.0)
-            .radius(12.0)
+            .radius(k.radius.lg)
             .center_y()
             .fill(c.layer_01)
             .hover_fill(c.layer_02)
@@ -1042,7 +1085,7 @@ fn connect_welcome(s: &AppState, k: &Kit) -> El {
                 row()
                     .size(34.0, 34.0)
                     .center()
-                    .radius(9.0)
+                    .radius(k.radius.md)
                     .fill(crate::ui::theme::selection_fill(k))
                     .child(icon(glyph, 19.0).color(c.icon_accent)),
             )
@@ -1055,7 +1098,8 @@ fn connect_welcome(s: &AppState, k: &Kit) -> El {
                     .child(text(title).font(k.ty.ui_medium).color(c.text_strong))
                     .child(text(detail).font(k.ty.ui).color(c.text_muted).wrap()),
             )
-            .child(icon(&ICON_CHEVRON_RIGHT, 14.0).color(c.icon_muted))
+            .child(icon(&ICON_CHEVRON_RIGHT, 14.0).color(c.icon_muted));
+        elevate_raised(card, k)
     };
     let discovered = s.local_server_running || !s.discovered_local_servers.is_empty();
     let (local_title, local_detail) = if discovered {
@@ -1075,8 +1119,21 @@ fn connect_welcome(s: &AppState, k: &Kit) -> El {
             .max_w(456.0)
             .gap(10.0)
             .child(
+                elevate_raised(
+                    row()
+                        .size(44.0, 44.0)
+                        .center()
+                        .radius(k.radius.lg)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_weak),
+                    k,
+                )
+                .child(icon(&crate::ui::theme::ICON_SERVER, 22.0).color(c.icon_muted)),
+            )
+            .child(
                 text("Connect to T3 Code")
-                    .font(rune::TextStyle::new(25.0, 550.0).lh(32.0))
+                    .pt(6.0)
+                    .font(rune::TextStyle::new(24.0, 600.0).lh(32.0))
                     .color(c.text_strong),
             )
             .child(
@@ -1150,13 +1207,13 @@ fn empty_workspace(s: &AppState, k: &Kit) -> El {
             row()
                 .size(44.0, 44.0)
                 .center()
-                .radius(12.0)
+                .radius(k.radius.lg)
                 .fill(crate::ui::theme::selection_fill(k))
                 .child(icon(&crate::ui::theme::ICON_FOLDER, 23.0).color(k.c.icon_accent)),
         )
         .child(
             text(title)
-                .font(rune::TextStyle::new(22.0, 550.0).lh(30.0))
+                .font(rune::TextStyle::new(22.0, 600.0).lh(30.0))
                 .color(k.c.text_strong),
         )
         .child(
@@ -1194,11 +1251,13 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     if s.threads.is_empty() && s.active_thread().is_none() && !s.has_active_project() {
         return empty_workspace(s, k);
     }
-    let lane = if s.thread_card_fits.get() && s.thread_card_shown() && s.active_thread().is_some() {
-        thread_card_lane(stage_w).unwrap_or(STAGE_GUTTER)
-    } else {
-        STAGE_GUTTER
-    };
+    let card_lane = (s.thread_card_fits.get()
+        && s.thread_card_shown()
+        && s.active_thread().is_some())
+    .then(|| thread_card_lane(stage_w))
+    .flatten();
+    let (gutter, lane) =
+        card_lane.map_or((CHAT_GUTTER, CHAT_GUTTER), |lane| (STAGE_GUTTER, lane));
     if s.is_active_thread_draft_hero() && s.can("orchestration:operate") {
         return attach_composer_file_drop(
             row()
@@ -1215,7 +1274,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     let items = s.active_timeline();
     let user_positions = turn_starts(items);
     let chat_k = chat_kit(s, k);
-    let feed_w = (stage_w - STAGE_GUTTER - lane)
+    let feed_w = (stage_w - gutter - lane)
         .min(crate::ui::custom::chat_column_w())
         .max(200.0)
         .floor();
@@ -1416,7 +1475,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .pl(STAGE_GUTTER)
+        .pl(gutter)
         .pr(lane)
         // The find bar floats over the top of the timeline, so leave it room there.
         .pt(if s.thread_find_open { 20.0 + 36.0 } else { 20.0 })
@@ -1473,13 +1532,24 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         .min_h(0.0)
         .child(scroll_with_bar);
 
-    if let Some(sticky_prompt) = render_sticky_prompt_bar(s, items, &user_positions, lane, dark, k)
+    if let Some(sticky_prompt) =
+        render_sticky_prompt_bar(s, items, &user_positions, (gutter, lane), k)
     {
         timeline_stage = timeline_stage.child(sticky_prompt);
     }
 
     if let Some(minimap) = render_timeline_minimap(s, items, k) {
-        timeline_stage = timeline_stage.child(minimap);
+        // Its ticks were placed for the wider gutter. In the narrow one they
+        // move over, to stay in the middle between the edge and the words.
+        let missing =
+            (STAGE_GUTTER - (stage_w - feed_w) * 0.5).clamp(0.0, STAGE_GUTTER - CHAT_GUTTER);
+        timeline_stage = timeline_stage.child(if missing > 0.0 && lane == gutter {
+            el().pin(Some(-missing * 0.5), Some(0.0), None, Some(0.0))
+                .wheel_passes_below()
+                .child(minimap)
+        } else {
+            minimap
+        });
     }
 
     let away_from_end = s.timeline_away_from_bottom && !items.is_empty();
@@ -1497,8 +1567,8 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             .gap(6.0)
             .center_y()
             .radius(999.0)
-            .fill(c.layer_01)
-            .border(1.0, c.border_base)
+            .fill(c.surface_float)
+            .border(1.0, c.border_weak)
             .drop_shadow(0.0, 4.0, 14.0, Color::BLACK.alpha(if dark { 0.4 } else { 0.12 }))
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
@@ -1530,7 +1600,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
         timeline_stage = timeline_stage.child(
             row()
                 .key("scroll-to-bottom-wrap")
-                .pin(Some(0.0), None, Some(lane - STAGE_GUTTER), Some(JUMP_PILL_BOTTOM))
+                .pin(Some(0.0), None, Some(lane - gutter), Some(JUMP_PILL_BOTTOM))
                 .justify_center()
                 .child(jump_btn),
         );
@@ -1573,16 +1643,16 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             tid,
             has_selection_anchor,
             true,
-            lane - STAGE_GUTTER,
+            lane - gutter,
             bottom,
             k,
         ));
     }
 
 
-    // The composer pads itself by 20. Match the 36-point text inset beside the details card.
-    let extra = if lane > STAGE_GUTTER { 16.0 } else { 0.0 };
-    let composer_w = stage_w - (lane - STAGE_GUTTER) - 2.0 * extra;
+    // The composer pads itself by the chat's gutter. Beside the details card the messages have more.
+    let extra = if lane > gutter { STAGE_GUTTER - CHAT_GUTTER } else { 0.0 };
+    let composer_w = stage_w - (lane - gutter) - 2.0 * extra;
     let chat_column = col()
         .key("chat-main-column")
         .grow(1.0)
@@ -1594,7 +1664,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             row()
                 .w_full()
                 .pl(extra)
-                .pr(lane - STAGE_GUTTER + extra)
+                .pr(lane - gutter + extra)
                 .child(composer(s, composer_w, k)),
         );
 

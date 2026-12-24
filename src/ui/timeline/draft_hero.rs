@@ -8,7 +8,8 @@ use crate::ui::composer::{composer, composer_width};
 use crate::ui::sidebar::project_monogram_badge;
 use crate::ui::theme::{
     ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_MONITOR, ICON_SEARCH,
-    ICON_SHIELD, SCROLL_FADE, close_icon_btn, h_rule, icon_tooltip, menu_option_row, pill_segment,
+    CONTROL_H_LG, CONTROL_H_MD, ICON_SHIELD, SCROLL_FADE, close_icon_btn, h_rule, icon_tooltip,
+    menu_option_row, pill_segment,
     pill_track, pr_look, selection_fill,
 };
 
@@ -434,14 +435,14 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
         .label(format!("Choose project, {label}"))
         .focusable(true)
         .focus_ring(2.0, 1.0, c.border_focus)
-        .h(34.0)
+        .h(CONTROL_H_LG)
         .px(10.0)
         .gap(7.0)
         .center_y()
-        .radius(9.0)
+        .radius(k.radius.md)
         .cursor(Cursor::Pointer)
         .fill(if open { c.layer_02 } else { c.layer_01 })
-        .border(1.0, if open { c.border_focus } else { c.border_base })
+        .border(1.0, if open { c.border_strong } else { c.border_weak })
         .hover_fill(c.layer_02)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             crate::ui::native_menus::open_draft_project_menu(s, key, tx);
@@ -449,7 +450,7 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
         .child(if scratch {
             icon(&ICON_FOLDER, 15.0).color(c.icon_muted)
         } else {
-            project_monogram_badge(label, 19.0, k)
+            project_monogram_badge(label, 18.0, k)
         })
         .child(
             text(label.to_owned())
@@ -463,7 +464,7 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
     let mut choices = row()
         .key("draft-project-choice")
         .center_y()
-        .gap(8.0)
+        .gap(6.0)
         .child(trigger);
     if scratch {
         if let Some(folder) = &s.scratch_workspace_root {
@@ -476,34 +477,30 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
             );
         }
     } else if s.scratch_workspace_root.is_some() {
-        choices = choices
-            .child(text("or").font(k.ty.ui).color(c.text_faint))
-            .child(
-                row()
-                    .key("draft-hero-no-project-btn")
-                    .role("button")
-                    .label("Start without a project")
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, c.border_focus)
-                    .press_on_return()
-                    .h(30.0)
-                    .px(10.0)
-                    .center_y()
-                    .radius(9.0)
-                    .fill(c.layer_01)
-                    .border(1.0, c.border_base)
-                    .hover_fill(c.layer_02)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        s.set_draft_thread_project(None);
-                        s.apply_pending_layout_effects(tx);
-                    })
-                    .child(
-                        text("start without a project")
-                            .font(k.ty.ui)
-                            .color(c.text_base),
-                    ),
-            );
+        choices = choices.child(
+            row()
+                .key("draft-hero-no-project-btn")
+                .role("button")
+                .label("Start without a project")
+                .focusable(true)
+                .focus_ring(2.0, 1.0, c.border_focus)
+                .press_on_return()
+                .h(CONTROL_H_LG)
+                .px(10.0)
+                .center_y()
+                .radius(k.radius.md)
+                .hover_fill(c.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.set_draft_thread_project(None);
+                    s.apply_pending_layout_effects(tx);
+                })
+                .child(
+                    text("Start without a project")
+                        .font(k.ty.ui)
+                        .color(c.text_muted),
+                ),
+        );
     }
     choices
 }
@@ -546,12 +543,12 @@ fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
                 .label(format!("Choose the base branch, currently {base}"))
                 .focusable(true)
                 .focus_ring(2.0, 1.0, c.border_focus)
-                .h(30.0)
-                .px(7.0)
+                .h(CONTROL_H_MD)
+                .px(8.0)
                 .gap(5.0)
                 .center_y()
-                .radius(7.0)
-                .hover_fill(c.layer_02)
+                .radius(k.radius.md)
+                .hover_fill(c.hover)
                 .cursor(Cursor::Pointer)
                 .fill(if s.draft_hero_base_menu_open {
                     c.layer_02
@@ -615,10 +612,10 @@ fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
             .label(format!("{mode}. {help}"))
             .focusable(true)
             .focus_ring(2.0, 1.0, c.border_focus)
-            .h(30.0)
+            .h(CONTROL_H_MD)
             .px(9.0)
             .gap(6.0)
-            .radius(8.0)
+            .radius(k.radius.md)
             .center_y()
             .cursor(Cursor::Pointer)
             .fill(c.layer_01)
@@ -660,7 +657,7 @@ pub(super) fn render_new_thread_hero_canvas(s: &AppState, stage_w: f32, k: &Kit)
         .child(
             text("What should we work on?")
                 .key("draft-hero-heading")
-                .font(rune::TextStyle::new(if width < 520.0 { 23.0 } else { 27.0 }, 550.0).lh(34.0))
+                .font(rune::TextStyle::new(if width < 520.0 { 23.0 } else { 27.0 }, 600.0).lh(34.0))
                 .color(k.c.text_strong),
         )
         .child(project_choice(s, width, k));

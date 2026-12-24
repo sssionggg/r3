@@ -18,8 +18,9 @@ use crate::ui::prs_issues_view::folded;
 use crate::ui::theme::{
     ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
     ICON_CODE_EDITOR, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR, ICON_PR,
-    ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat, group_label, h_rule,
-    icon_tile, icon_tooltip, loading_spinner, merged_color, pr_look, pr_state_rank,
+    CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat,
+    elevate_floating, group_label, h_hairline, icon_tile, icon_tooltip, loading_spinner,
+    merged_color, meta_font, meta_medium_font, num, pr_look, pr_state_rank,
 };
 
 /// A commit on its line, for the menu of Git actions.
@@ -209,6 +210,30 @@ fn pr_list_height(rows: &[PrListRow], max_h: f32) -> f32 {
     if natural <= max_h { natural } else { cut }
 }
 
+/// The height of a row that does something.
+const ROW_H: f32 = CONTROL_H_LG;
+/// The size of the glyph at the end of a row.
+const TRAILING_GLYPH: f32 = 12.0;
+
+/// What is left of a row's padding after a button of `size` at its end, so that the glyph in the
+/// button is under those that stand in the rows on their own.
+fn trailing_pad(size: f32) -> f32 {
+    8.0 + (TRAILING_GLYPH - size) * 0.5
+}
+
+/// What has become of a pull request, in a word.
+fn pr_state_badge(state: &str, k: &Kit) -> El {
+    let look = pr_look(Some(state), false, k);
+    row()
+        .h(18.0)
+        .px(6.0)
+        .radius(k.radius.xs)
+        .center()
+        .shrink_by(0.0)
+        .fill(look.color.alpha(0.12))
+        .child(text(look.label).font(meta_medium_font(k)).color(look.color))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn card_toggle_row(
     key: &'static str,
@@ -226,10 +251,10 @@ fn card_toggle_row(
         .role("button")
         .label(aria_label)
         .w_full()
-        .h(32.0)
+        .h(ROW_H)
         .px(8.0)
         .gap(10.0)
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_fill(c.layer_02)
@@ -247,7 +272,7 @@ fn card_toggle_row(
         .child(
             icon(
                 if open { &ICON_CHEVRON_UP } else { &ICON_CHEVRON_DOWN },
-                12.0,
+                TRAILING_GLYPH,
             )
             .color(c.text_faint),
         )
@@ -261,7 +286,7 @@ fn card_list_section(
     list: El,
     k: &Kit,
 ) -> El {
-    card.child(h_rule(k).key(divider_key)).child(
+    card.child(h_hairline(k).key(divider_key)).child(
         col()
             .key(section_key)
             .w_full()
@@ -317,27 +342,28 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     top_section = top_section.child(
         row()
             .w_full()
-            .h(30.0)
-            .px(8.0)
+            .h(ROW_H)
+            .pl(8.0)
+            .pr(trailing_pad(24.0))
             .gap(10.0)
             .center_y()
-            .child(icon(&ICON_MONITOR, 14.0).color(c.text_muted))
+            .child(icon(&ICON_MONITOR, 14.0).color(c.icon_muted))
             .child(
                 text(env_label)
                     .grow(1.0)
                     .shrink()
-                    .font(k.ty.ui)
-                    .color(c.text_muted)
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
                     .truncate(),
             )
             .child(
                 icon_tile(
                     24.0,
-                    6.0,
+                    k.radius.sm,
                     "Browse workspace files",
                     &ICON_FOLDER_GIT,
                     14.0,
-                    c.text_muted,
+                    c.icon_muted,
                     k,
                 )
                 .key("card-open-files")
@@ -350,10 +376,11 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     top_section = top_section.child(
         row()
             .w_full()
-            .h(32.0)
-            .px(8.0)
+            .h(ROW_H)
+            .pl(8.0)
+            .pr(trailing_pad(22.0))
             .gap(10.0)
-            .radius(8.0)
+            .radius(k.radius.md)
             .center_y()
             .fill(if editor_open {
                 c.layer_02
@@ -384,19 +411,18 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .child(
                 icon_tile(
                     22.0,
-                    5.0,
+                    k.radius.xs,
                     "Choose editor",
                     if editor_open {
                         &ICON_CHEVRON_UP
                     } else {
                         &ICON_CHEVRON_DOWN
                     },
-                    12.0,
+                    TRAILING_GLYPH,
                     c.text_faint,
                     k,
                 )
                 .key("card-editor-menu-toggle")
-                .mr(-5.0)
                 .hover_fill(c.layer_03)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     crate::ui::native_menus::open_workspace_card_menu(s, ThreadCardMenu::Editor, tx);
@@ -428,10 +454,10 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         row()
             .key("card-branch-toggle")
             .w_full()
-            .h(32.0)
+            .h(ROW_H)
             .px(8.0)
             .gap(10.0)
-            .radius(8.0)
+            .radius(k.radius.md)
             .center_y()
             .child(if wt_setup_failed {
                 icon(&ICON_ALERT_TRIANGLE, 14.0).color(c.danger.fg)
@@ -475,7 +501,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .w_full()
             .px(6.0)
             .py(6.0)
-            .radius(8.0)
+            .radius(k.radius.md)
             .fill(c.bg_deep)
             .border(1.0, c.border_weak)
             .child(
@@ -500,21 +526,32 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     };
     let linked_prs = thr.active_pull_requests();
     let branch_pr = s.vcs_pull_request();
+    let branch_pr_apart = !linked_prs.is_empty()
+        && branch_pr.as_ref().is_some_and(|pr| !linked_prs.iter().any(|p| same_pr(p, pr)));
     if let Some(pr) = branch_pr.clone() {
         let pr = linked_prs
             .iter()
             .find(|p| same_pr(p, &pr))
             .cloned()
             .unwrap_or(pr);
-        let state = s
-            .vcs_status
-            .as_ref()
-            .and_then(|status| status.pr.as_ref())
-            .map(|pr| pr.state.as_str())
-            .filter(|state| !state.is_empty())
-            .unwrap_or("open");
-        let label = format!("PR #{} · {state}", pr.number);
-        let (pr_icon, pr_color, _) = pr_health_visual(s, Some(thr), &pr, k);
+        let (pr_icon, pr_color, health) = pr_health_visual(s, Some(thr), &pr, k);
+        let state = match health {
+            "Merged" | "Closed" | "Draft" => health,
+            _ => s
+                .vcs_status
+                .as_ref()
+                .and_then(|status| status.pr.as_ref())
+                .map(|pr| pr.state.as_str())
+                .filter(|state| !state.is_empty())
+                .unwrap_or("open"),
+        };
+        let badge = pr_state_badge(state, k);
+        // Beside others linked to the thread, it says whose it is.
+        let label = if branch_pr_apart {
+            format!("Branch PR #{}", pr.number)
+        } else {
+            format!("PR #{}", pr.number)
+        };
         let tid = thr.id.clone();
         git_section = git_section.child(
             row()
@@ -523,10 +560,10 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                 .label(format!("Open pull request #{}", pr.number))
                 .tab_stop(k)
                 .w_full()
-                .h(32.0)
+                .h(ROW_H)
                 .px(8.0)
                 .gap(10.0)
-                .radius(8.0)
+                .radius(k.radius.md)
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
@@ -543,7 +580,8 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                         .color(c.text_base)
                         .truncate(),
                 )
-                .child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(c.text_faint)),
+                .child(badge)
+                .child(icon(&ICON_CHEVRON_RIGHT, TRAILING_GLYPH).color(c.text_faint)),
         );
     }
 
@@ -574,10 +612,10 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .role("button")
             .label("View thread changes")
             .w_full()
-            .h(32.0)
+            .h(ROW_H)
             .px(8.0)
             .gap(10.0)
-            .radius(8.0)
+            .radius(k.radius.md)
             .center_y()
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
@@ -586,21 +624,21 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                 s.apply_pending_layout_effects(tx);
             })
             .child(icon(&ICON_DIFF, 14.0).color(c.text_muted))
-            .child(text("Changes").font(k.ty.ui).color(c.text_base))
+            .child(text("Changes").font(k.ty.ui).color(c.text_base).shrink_by(0.0))
             .child(
                 text(changes_base_label)
                     .grow(1.0)
                     .shrink()
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_faint)
                     .truncate(),
             )
             .child(if ins + del > 0 {
                 diff_stat(ins, del, k)
             } else if preparing_wt {
-                text("Pending").font(k.ty.small).color(c.text_faint).shrink_by(0.0)
+                text("Pending").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
             } else {
-                text("None").font(k.ty.small).color(c.text_faint).shrink_by(0.0)
+                text("None").font(meta_font(k)).color(c.text_faint).shrink_by(0.0)
             }),
     );
 
@@ -610,12 +648,12 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         // In a short window the lists give up height before the card runs off the page.
         .shrink()
         .min_h(0.0)
-        .clip_rounded(16.0)
-        .radius(16.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .clip_rounded(k.radius.lg)
+        .radius(k.radius.lg)
+        .fill(c.surface_float)
+        .border(1.0, c.border_weak)
         .child(top_section)
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(git_section);
 
     if !linked_prs.is_empty() {
@@ -653,15 +691,21 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .pb(4.0)
             .gap(6.0)
             .center_y()
-            .child(if linked_prs.len() == 1 {
-                group_label("Pull request", None, k)
-            } else {
-                group_label("Pull requests", Some(linked_prs.len()), k)
+            .child({
+                let count = linked_prs.len();
+                let label = match (count, branch_pr_apart) {
+                    (1, false) => "Pull request",
+                    (1, true) => "Linked pull request",
+                    (_, false) => "Pull requests",
+                    (_, true) => "Linked pull requests",
+                };
+                // The counts of each state beside it say more than how many there are.
+                group_label(label, (count > 1 && active_group_count < 2).then_some(count), k)
             });
         if active_group_count > 1 {
             pr_header = pr_header.child(el().grow(1.0)).child(
                 text(summary_parts.join(" · "))
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_faint)
                     .truncate(),
             );
@@ -693,7 +737,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                     .shrink_by(0.0)
                     .px(8.0)
                     .gap(5.0)
-                    .radius(5.0)
+                    .radius(k.radius.xs)
                     .center_y();
                 if collapsible {
                     g_hdr = g_hdr
@@ -744,7 +788,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                         .shrink_by(0.0)
                         .px(8.0)
                         .gap(7.0)
-                        .radius(7.0)
+                        .radius(k.radius.sm)
                         .center_y()
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_02)
@@ -753,15 +797,13 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                         })
                         .child(icon(pr_ic, 12.5).color(pr_color))
                         .child(
-                            text(format!("#{}", pr.number))
-                                .font(k.ty.small_medium.mono())
-                                .color(pr_color),
+                            num(format!("#{}", pr.number), meta_medium_font(k), pr_color),
                         )
                         .child(
                             text(pr_row_title)
                                 .grow(1.0)
                                 .shrink()
-                                .font(k.ty.small)
+                                .font(meta_font(k))
                                 .color(c.text_base)
                                 .truncate(),
                         );
@@ -813,7 +855,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .child(label)
             .children((running_count > 0).then(|| {
                 row().grow(1.0).justify_end().child(
-                    text(format!("{running_count} running")).font(k.ty.small).color(c.text_accent),
+                    text(format!("{running_count} running")).font(meta_font(k)).color(c.text_accent),
                 )
             }));
         let sc_list_h =
@@ -849,7 +891,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                 .shrink_by(0.0)
                 .px(8.0)
                 .gap(7.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
@@ -862,7 +904,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
                     text(sc_title)
                         .grow(1.0)
                         .shrink()
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(c.text_base)
                         .truncate(),
                 );
@@ -881,7 +923,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         );
     }
 
-    Some(card_col)
+    Some(elevate_floating(card_col, k))
 }
 
 #[cfg(test)]

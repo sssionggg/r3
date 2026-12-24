@@ -14,11 +14,12 @@ use crate::protocol::ProviderHealth;
 use crate::ui::sidebar::project_monogram_badge;
 use crate::storage::{AlertWhen, QuitConfirmationMode};
 use crate::ui::theme::{
-    Button, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_FOLDER_GIT, ICON_GEAR, ICON_INFO,
+    Button, CONTROL_H_MD, ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_FOLDER_GIT, ICON_GEAR, ICON_INFO,
     ICON_KEYBOARD, ICON_PLUS, ICON_SEARCH, ICON_SERVER, ICON_SHIELD, ICON_SPARK, ICON_THEME,
-    TabStop, h_rule, is_dark, key_cap, meta_text, platform_label, pressable, provider_badge_mark,
+    TabStop, elevate_overlay, h_hairline, is_dark, key_cap, meta_font, meta_medium_font,
+    meta_text, neutral_selection_fill, num, platform_label, pressable, provider_badge_mark,
     refresh_text_button, segmented, sentence_case, small_button, small_prose, status_dot,
-    status_label, toggle, v_rule,
+    status_label, toggle, v_hairline,
 };
 
 
@@ -65,22 +66,29 @@ pub(in crate::ui) fn settings_section(
 
 /// What a card says when it has no rows.
 pub(in crate::ui) fn empty_row(message: &str, k: &Kit) -> El {
-    row().w_full().px(14.0).py(14.0).child(
+    row().w_full().px(CARD_PAD_X).py(14.0).child(
         text(message.to_owned()).font(small_prose(k)).color(k.c.text_muted).wrap(),
     )
 }
+
+/// Left and right inset of the rows of a card, which the lines between them start and end at.
+const CARD_PAD_X: f32 = 14.0;
+
+/// The narrowest a setting's description gets beside its control. With less, the control goes
+/// under it.
+const DESCRIPTION_W: f32 = 240.0;
 
 pub(in crate::ui) fn settings_card(rows: Vec<El>, k: &Kit) -> El {
     let c = &k.c;
     let mut card = col()
         .w_full()
-        .radius(10.0)
+        .radius(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
-        .clip_rounded(10.0);
+        .clip_rounded(k.radius.lg);
     for (idx, item) in rows.into_iter().enumerate() {
         if idx > 0 {
-            card = card.child(h_rule(k).fill(c.border_weak.alpha(0.65)));
+            card = card.child(row().w_full().px(CARD_PAD_X).child(h_hairline(k)));
         }
         card = card.child(item);
     }
@@ -91,15 +99,16 @@ pub(in crate::ui) fn settings_row(title: &str, desc: &str, control: El, k: &Kit)
     let c = &k.c;
     row()
         .w_full()
-        .px(14.0)
+        .px(CARD_PAD_X)
         .py(11.0)
-        .gap(14.0)
+        .gap(12.0)
         .center_y()
+        .flex_wrap()
         .child(
             col()
+                .w(DESCRIPTION_W)
+                .min_w(DESCRIPTION_W)
                 .grow(1.0)
-                .shrink()
-                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(title.to_owned())
@@ -126,7 +135,7 @@ fn card_list_row(
     row()
         .key(key)
         .w_full()
-        .px(14.0)
+        .px(CARD_PAD_X)
         .py(10.0)
         .gap(10.0)
         .center_y()
@@ -153,7 +162,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
             status_dot(dot),
             text(title).font(k.ty.ui_medium).color(c.text_base).truncate(),
             (!meta.is_empty())
-                .then(|| text(meta).font(k.ty.small).color(c.text_muted).truncate()),
+                .then(|| text(meta).font(meta_font(k)).color(c.text_muted).truncate()),
             trailing,
         )
     };
@@ -215,7 +224,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
     // Pair a new device
     let mut pair = col()
         .w_full()
-        .px(14.0)
+        .px(CARD_PAD_X)
         .py(12.0)
         .gap(10.0)
         .child(
@@ -229,7 +238,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
                         .placeholder("Device name")
                         .on_edit(|s: &mut AppState| &mut s.pairing_label_input)
                         .on_submit(|s: &mut AppState, _| s.create_pairing_code())
-                        .build(k)
+                        .build(&super::dialog_kit(k))
                         .key("pairing-label-input")
                         .grow(1.0)
                         .shrink()
@@ -260,7 +269,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
         let cred_copy = created.credential.clone();
         pair = pair
             .child(
-                text("Copy it now. It isn't shown again.").font(k.ty.small).color(c.success.fg),
+                text("Copy it now. It isn't shown again.").font(meta_font(k)).color(c.success.fg),
             )
             .child(
                 TextInput::new(&credential)
@@ -274,7 +283,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
                         );
                         s.set_notice_banner("Copied pairing code");
                     })
-                    .build(k),
+                    .build(&super::dialog_kit(k)),
             );
     }
     page = page.child(settings_section(
@@ -438,7 +447,7 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
             k,
         )
     } else {
-        row().w_full().px(14.0).py(12.0).gap(6.0).flex_wrap().children(scopes.into_iter().map(
+        row().w_full().px(CARD_PAD_X).py(12.0).gap(6.0).flex_wrap().children(scopes.into_iter().map(
             |scope| {
                 Badge::new(scope.to_string()).variant(BadgeVariant::Neutral).mono().build(k)
             },
@@ -454,17 +463,21 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
     ))
 }
 
+/// Height of the bar over a settings page, and of the search over the list of pages beside it.
+const HEADER_H: f32 = 48.0;
+
 /// Height of the window's title bar, where macOS draws the traffic lights over the content.
 const TITLE_BAR_H: f32 = 48.0;
 
 /// Left and right inset shared by the settings header and the page below it.
 const PANE_PAD_X: f32 = 28.0;
 
-/// How dark the window goes behind settings. When little of the window shows around the dialog,
+/// What goes over the window behind settings. When little of the window shows around the dialog,
 /// what's left is slivers of text and controls, so they fade further than a full view would.
-fn scrim_alpha((win_w, win_h): (f32, f32), (modal_w, modal_h): (f32, f32)) -> f32 {
+fn scrim((win_w, win_h): (f32, f32), (modal_w, modal_h): (f32, f32), k: &Kit) -> Color {
     let spare = ((win_w - modal_w) / 2.0).min((win_h - modal_h) / 2.0);
-    if spare < 60.0 { 0.82 } else { 0.6 }
+    let scrim = k.c.scrim;
+    if spare < 60.0 { scrim.alpha((scrim.a * 1.45).min(1.0)) } else { scrim }
 }
 
 /// Settings' `(width, height, top)`: full size when the window has room, otherwise shrunk to
@@ -944,7 +957,7 @@ pub(super) fn mount_settings(
                         row()
                             .key(format!("settings-key/{title}/{index}"))
                             .w_full()
-                            .px(14.0)
+                            .px(CARD_PAD_X)
                             .py(8.0)
                             .gap(12.0)
                             .center_y()
@@ -995,7 +1008,7 @@ pub(super) fn mount_settings(
                             .child(
                                 text(p.label().to_owned()).font(k.ty.ui_medium).color(c.text_base),
                             )
-                            .child(text(models).font(k.ty.small).color(c.text_faint)),
+                            .child(text(models).font(meta_font(k)).color(c.text_faint)),
                         match problem {
                             Some(why) => Some(
                                 text(why)
@@ -1006,7 +1019,7 @@ pub(super) fn mount_settings(
                                     .wrap(),
                             ),
                             None => (!preview_models.is_empty()).then(|| {
-                                text(preview_models).font(k.ty.small).color(c.text_muted).truncate()
+                                text(preview_models).font(meta_font(k)).color(c.text_muted).truncate()
                             }),
                         },
                         status_label(
@@ -1333,7 +1346,8 @@ pub(super) fn mount_settings(
         .grow(1.0)
         .min_h(0.0)
         .px(10.0)
-        .py(8.0)
+        .pt(4.0)
+        .pb(8.0)
         .gap(12.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -1351,25 +1365,30 @@ pub(super) fn mount_settings(
                 text(*heading)
                     .px(8.0)
                     .pb(2.0)
-                    .font(k.ty.small_medium)
+                    .font(meta_medium_font(k))
                     .color(c.text_faint),
             );
         } else if group_idx > 0 {
-            grp = grp.child(h_rule(k).my(2.0).fill(c.border_weak.alpha(0.75)));
+            grp = grp.child(h_hairline(k).my(2.0));
         }
         for (tab, ic, label, badge_count) in *entries {
             let first = matches.iter().find(|hit| hit.tab == *tab).map(|hit| hit.target.clone());
             let tab_val = *tab;
             let active = s.settings_tab == tab_val;
-            let mut item_row = pressable(row(), active, k)
+            let mut item_row = pressable(row(), active, k);
+            if active {
+                let fill = neutral_selection_fill(k);
+                item_row = item_row.fill(fill).hover_fill(fill);
+            }
+            item_row = item_row
                 .key(format!("settings-nav-{label}"))
                 .role("button")
                 .label(format!("{label} settings"))
                 .w_full()
-                .h(30.0)
+                .h(CONTROL_H_MD)
                 .px(8.0)
                 .gap(8.0)
-                .radius(7.0)
+                .radius(k.radius.md)
                 .center_y()
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if let Some(target) = &first {
@@ -1393,11 +1412,7 @@ pub(super) fn mount_settings(
             if let Some(cnt) = badge_count
                 && *cnt > 0
             {
-                item_row = item_row.child(
-                    text(cnt.to_string())
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                );
+                item_row = item_row.child(num(cnt.to_string(), meta_font(k), c.text_faint));
             }
             grp = grp.child(item_row);
             for hit in matches.iter().filter(|hit| hit.tab == tab_val) {
@@ -1411,7 +1426,7 @@ pub(super) fn mount_settings(
                         .w_full()
                         .pl(16.0)
                         .py(5.0)
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(c.text_base)
                         .wrap()
                         .hover_fill(c.layer_02)
@@ -1424,22 +1439,24 @@ pub(super) fn mount_settings(
     }
     if !any_match {
         nav_list = nav_list.child(
-            text("No settings match").px(8.0).font(k.ty.small).color(c.text_faint),
+            text("No settings match").px(8.0).font(meta_font(k)).color(c.text_faint),
         );
     }
 
+    // As tall as the page's header beside it, so that both sit on one line.
     let search_box = row()
         .w_full()
+        .h(HEADER_H)
         .px(10.0)
-        .pt(12.0)
-        .pb(6.0)
+        .center_y()
+        .shrink_by(0.0)
         .child(
             row()
                 .w_full()
-                .h(30.0)
+                .h(CONTROL_H_MD)
                 .px(8.0)
                 .gap(6.0)
-                .radius(7.0)
+                .radius(k.radius.md)
                 .center_y()
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
@@ -1507,13 +1524,13 @@ pub(super) fn mount_settings(
                 .gap(1.0)
                 .child(
                     text(nav_footer_label)
-                        .font(k.ty.small_medium)
+                        .font(meta_medium_font(k))
                         .color(c.text_base)
                         .truncate(),
                 )
                 .children(s.persisted.cloud_account.as_ref().map(|acc| {
                     text(acc.email.clone())
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(c.text_faint)
                         .truncate()
                 })),
@@ -1527,14 +1544,14 @@ pub(super) fn mount_settings(
         .fill(c.bg_base)
         .child(search_box)
         .child(nav_list)
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(nav_footer);
 
     // Right header with Electron breadcrumb (`Settings › Section`) + contextual action + Close (`✕`).
     let mut header = row()
         .key("settings-header")
         .w_full()
-        .h(48.0)
+        .h(HEADER_H)
         .px(PANE_PAD_X)
         .gap(8.0)
         .center_y()
@@ -1610,11 +1627,11 @@ pub(super) fn mount_settings(
         .h_full()
         .fill(c.bg_deep)
         .child(header)
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(content_scroll);
 
     let (modal_w, modal_h, modal_top) = settings_frame(window);
-    let modal_shell = row()
+    let modal_shell = elevate_overlay(row(), k)
         .key("settings")
         .role("dialog")
         .label("Settings")
@@ -1624,19 +1641,19 @@ pub(super) fn mount_settings(
         })
         .w(modal_w)
         .h(modal_h)
-        .radius(16.0)
-        .fill(c.bg_deep)
-        .border(1.0, c.border_base)
-        .clip_rounded(16.0)
+        .radius(k.radius.xl)
+        .fill(c.surface_float)
+        .border(1.0, c.border_weak)
+        .clip_rounded(k.radius.xl)
         .child(sidebar_nav)
-        .child(v_rule(k))
+        .child(v_hairline(k))
         .child(content_pane);
 
     layer.push(
         col()
             .key("settings-scrim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(scrim_alpha(window, (modal_w, modal_h))))
+            .fill(scrim(window, (modal_w, modal_h), k))
             .pt(modal_top)
             .items_center()
             .child(modal_shell),

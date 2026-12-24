@@ -11,23 +11,38 @@ pub(in crate::ui) mod settings;
 
 
 use add_project::mount_add_project;
-pub use commit::mount_confirm_commit;
 use connect::*;
 use palette::*;
 use settings::*;
 
 
-use rune::{El, Tx, col, el, row, text};
-use rune_kit::{
-    ButtonVariant,
-    Dialog, Kit, TextInput,
-};
+use rune::{El, TextStyle, Tx, col, el, row, text};
+use rune_kit::{ButtonVariant, Dialog, DialogMetrics, Kit, TextInput};
 use crate::app::{ActiveModal, AppState};
-use crate::ui::theme::{Button, field_kit, loading_spinner, small_prose};
+use crate::ui::theme::{
+    Button, elevate_overlay, field_kit, h_rule, loading_spinner, meta_font, meta_medium_font,
+    small_prose,
+};
+
+/// The kit for everything over the scrim: dialogs stand on the floating surface behind a quiet
+/// rim, with the corners of r3's other large panels. The fields in them are filled like the main
+/// pane, where the sidebar's color would be a hole in the dialog.
+pub(super) fn dialog_kit(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    k.c.bg_base = k.c.bg_deep;
+    k.metrics.dialog = Some(DialogMetrics {
+        radius: k.radius.lg,
+        fill: Some(k.c.surface_float),
+        border_width: 1.0,
+        border_color: Some(k.c.border_weak),
+        ..DialogMetrics::kit(&k)
+    });
+    k
+}
 
 pub(super) fn field_label(label: &str, k: &Kit) -> El {
     text(label)
-        .font(k.ty.small_medium)
+        .font(meta_medium_font(k))
         .color(k.c.text_muted)
 }
 
@@ -61,15 +76,14 @@ pub(super) fn mount_palette_overlay(
         .max_w((k.ty.ui.size * 46.0).clamp(600.0, 900.0))
         .min_h(0.0)
         .shrink()
-        .radius(14.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .drop_shadow(0.0, 16.0, 40.0, rune::Color::BLACK.alpha(0.24))
-        .clip_rounded(14.0)
+        .radius(k.radius.lg)
+        .fill(c.surface_float)
+        .border(1.0, c.border_weak)
+        .clip_rounded(k.radius.lg)
         .child(header.shrink_by(0.0))
-        .child(el().key(format!("{key}-header-div")).w_full().h(1.0).fill(c.border_weak))
+        .child(h_rule(k).key(format!("{key}-header-div")))
         .child(body.min_h(0.0).shrink())
-        .child(el().key(format!("{key}-footer-div")).w_full().h(1.0).fill(c.border_weak))
+        .child(h_rule(k).key(format!("{key}-footer-div")))
         .child(
             footer
                 .shrink_by(0.0)
@@ -86,12 +100,19 @@ pub(super) fn mount_palette_overlay(
         .px(16.0)
         .pt(rune_kit::shell::toolbar_height(k) + 12.0)
         .pb(16.0)
-        .child(card);
+        .child(elevate_overlay(card, k));
 
     layer.push(scrim);
 }
 
+pub fn mount_confirm_commit(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    commit::mount_confirm_commit(s, &dialog_kit(k), layer);
+}
+
 pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<El>) {
+    // Settings has panes of its own, like the window's.
+    let window_kit = k;
+    let k = &dialog_kit(k);
     if let Some((switching, body)) = s.disconnect_prompt() {
         let (title, action) = if switching {
             ("Switch servers and discard unsaved work?", "Discard & switch")
@@ -167,7 +188,7 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
     mount_new_thread(s, k, layer);
     mount_add_project(s, k, layer);
     mount_connect(s, k, layer);
-    mount_settings(s, k, window, layer);
+    mount_settings(s, window_kit, window, layer);
 }
 
 /// Asks before a thread, project, or scheduled task is deleted. Sits over whatever asked.
@@ -177,6 +198,7 @@ pub fn mount_confirm_delete(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let Some(prompt) = s.delete_prompt() else {
         return;
     };
+    let k = &dialog_kit(k);
     let mut footer = row().gap(8.0).child(
         Button::new(if prompt.action.is_some() { "Cancel" } else { "Close" })
             .variant(ButtonVariant::Neutral)
@@ -224,6 +246,7 @@ pub fn mount_confirm_rollback(
     let Some(prompt) = s.rollback_prompt().filter(|_| here) else {
         return;
     };
+    let k = &dialog_kit(k);
     let enabled = s.can_respond();
     // None of these is the bright default button: Return cancels, and that button would promise
     // it reverts. The one that also overwrites files on disk is red, and last as in a delete.
@@ -323,7 +346,7 @@ fn mount_guest_share_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> bool 
         } else {
             body = body.child(
                 text("A guest link is active for this thread. Its URL is only shown when created; create a new link to replace it, or revoke access now.")
-                    .font(k.ty.small)
+                    .font(small_prose(k))
                     .color(k.c.text_muted)
                     .wrap(),
             );
@@ -441,9 +464,10 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
     if popout.is_some() && review_key.is_none() {
         return;
     }
+    let k = &dialog_kit(k);
     let request = review_key.and_then(|key| s.pending_request(key));
     let popout_owned = popout.map(str::to_owned);
-    let mut body = col().w_full().gap(10.0);
+    let mut body = col().w_full().gap(12.0);
     let mut footer = row().w_full().center_y().gap(8.0);
     if let Some(
         item @ crate::protocol::TimelineItem::ApprovalRequest {
@@ -456,6 +480,8 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
         },
     ) = request
     {
+        // Where it comes from, close above what it is.
+        let mut asks = col().w_full().gap(4.0);
         if let Some(thread) = review_key.and_then(|rk| s.thread_by_id(&rk.thread_id)) {
             let project = s
                 .project_for(&thread.project_id)
@@ -467,20 +493,22 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                 Some(proj) => format!("{proj} · {title}"),
                 None => title,
             };
-            body = body.child(
+            asks = asks.child(
                 text(where_from)
                     .key("approval-review-source")
                     .w_full()
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(k.c.text_faint)
                     .truncate(),
             );
         }
         body = body
             .child(
-                text(crate::ui::timeline::approval_title(request_kind))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_muted),
+                asks.child(
+                    text(crate::ui::timeline::approval_title(request_kind))
+                        .font(TextStyle { weight: 600.0, ..k.ty.body_medium })
+                        .color(k.c.text_strong),
+                ),
             )
             .child(
                 col()
@@ -489,11 +517,16 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                     .py(10.0)
                     .radius(k.radius.md)
                     .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_weak)
                     .child(
                         text(prompt.clone())
                             .key("review-command")
                             .selectable(true)
-                            .font(k.ty.ui.mono())
+                            .font(TextStyle {
+                                size: k.ty.ui.size,
+                                line_height: k.ty.ui.line_height,
+                                ..k.ty.mono
+                            })
                             .color(k.c.text_base)
                             .wrap(),
                     ),
