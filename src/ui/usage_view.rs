@@ -4,7 +4,10 @@ mod activity;
 mod chart;
 pub(super) mod recaps;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::{
     Color, Cursor, El, LineCap, ScrollSpec, Shape, canvas_with, col, el, icon, row, text,
@@ -21,9 +24,10 @@ use crate::protocol::{
     format_resets_in, iso8601_utc_from_epoch_secs, local_utc_offset_secs, parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
-    ICON_GAUGE, ICON_REFRESH, centered_status, group_digits, h_rule, is_dark, loading_spinner,
-    meta_text, provider_badge_mark, provider_color, provider_display_name, refresh_icon_button,
-    refresh_text_button, scroll_pane, segmented, small_button, usage_colors,
+    FastHasher, ICON_GAUGE, ICON_REFRESH, centered_status, group_digits, h_rule, hash_unordered,
+    is_dark, loading_spinner, meta_text, provider_badge_mark, provider_color,
+    provider_display_name, refresh_icon_button, refresh_text_button, scroll_pane, segmented,
+    small_button, usage_colors,
 };
 
 const PROVIDER_ORDER: &[&str] = &[
@@ -272,15 +276,76 @@ fn provider_sort_rank(provider: &str) -> usize {
         .unwrap_or(PROVIDER_ORDER.len())
 }
 
-fn merge_usage(s: &AppState) -> MergedUsageView {
+fn usage_merge_key(
+    summary: &UsageSummary,
+    hidden: &HashSet<String>,
+    is_tokens: bool,
+    hourly: bool,
+    times: Option<(&str, &str)>,
+) -> u64 {
+    let mut h = FastHasher::new();
+    (is_tokens, hourly, times).hash(&mut h);
+    (&summary.since_day, &summary.until_day, summary.buckets.len()).hash(&mut h);
+    hash_unordered(hidden.len(), hidden, &mut h, |p, ph| p.hash(ph));
+    for b in &summary.buckets {
+        (&b.day, &b.hour_start, &b.provider, &b.model, &b.source_path, &b.cost_source).hash(&mut h);
+        (
+            b.totals.total_tokens(),
+            b.totals.output_tokens,
+            b.totals.cached_input_tokens,
+            b.totals.uncached_input_tokens,
+            b.totals.cache_creation_tokens,
+            b.totals.reasoning_tokens,
+            b.records,
+        )
+            .hash(&mut h);
+        (
+            b.cost_usd.to_bits(),
+            b.cache_savings_usd.to_bits(),
+            b.fast_cost_usd.map(f64::to_bits),
+            b.ultrafast_cost_usd.map(f64::to_bits),
+            b.speed_premium_usd.map(f64::to_bits),
+        )
+            .hash(&mut h);
+        if let Some(cat) = &b.category_cost_usd {
+            (
+                cat.input.to_bits(),
+                cat.cache_read.to_bits(),
+                cat.cache_write.to_bits(),
+                cat.output.to_bits(),
+            )
+                .hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn merge_usage(s: &AppState) -> Rc<MergedUsageView> {
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, Rc<MergedUsageView>)>> = const { RefCell::new(None) };
+    }
     let bounds = &s.usage_bounds;
-    merge_summary(
+    let is_tokens = s.usage_metric == UsageMetric::Tokens;
+    let hourly = s.usage_shown_window().is_hourly();
+    let times = bounds.since_time.as_deref().zip(bounds.until_time.as_deref());
+    let key = usage_merge_key(&s.usage_summary, &s.usage_hidden_providers, is_tokens, hourly, times);
+    if let Some(hit) = CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, v)| Rc::clone(v))
+    }) {
+        return hit;
+    }
+    let merged = Rc::new(merge_summary(
         &s.usage_summary,
         &s.usage_hidden_providers,
-        s.usage_metric == UsageMetric::Tokens,
-        s.usage_shown_window().is_hourly(),
-        bounds.since_time.as_deref().zip(bounds.until_time.as_deref()),
-    )
+        is_tokens,
+        hourly,
+        times,
+    ));
+    CACHE.with(|c| *c.borrow_mut() = Some((key, Rc::clone(&merged))));
+    merged
 }
 
 /// When the hour of a bucket starts. Servers write it with milliseconds, and the hours the app
@@ -969,7 +1034,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
     let load = s.usage_load();
     let has_numbers = matches!(load, UsageLoad::Ready { .. } | UsageLoad::Stale(_));
     let merged = if showing_activity || showing_limits || !has_numbers {
-        MergedUsageView::default()
+        Rc::new(MergedUsageView::default())
     } else {
         merge_usage(s)
     };

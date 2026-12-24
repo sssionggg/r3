@@ -104,16 +104,51 @@ pub fn mount_minimap_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let items = s.active_timeline();
-    let turns = derive_minimap_turns(items);
-    if turns.len() < TIMELINE_MINIMAP_MIN_ITEMS {
+    let user_positions: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, it)| matches!(it, TimelineItem::UserMessage { .. }).then_some(idx))
+        .collect();
+    let turn_count = user_positions.len();
+    if turn_count < TIMELINE_MINIMAP_MIN_ITEMS {
         return;
     }
-    let turn_idx = hovered_turn.min(turns.len() - 1);
-    let Some(turn) = turns.get(turn_idx) else {
+    let turn_idx = hovered_turn.min(turn_count - 1);
+    let idx = user_positions[turn_idx];
+    let TimelineItem::UserMessage {
+        id,
+        text: user_text,
+        attachments,
+        ..
+    } = &items[idx]
+    else {
         return;
     };
-    let mark_count = turns.len().min(TIMELINE_MINIMAP_MAX_MARKS);
-    let anchor_mark = minimap_mark_index(turn_idx, turns.len(), mark_count);
+    let next_user = user_positions.get(turn_idx + 1).copied().unwrap_or(items.len());
+    let mut assistant_text: Option<&str> = None;
+    for next in &items[idx + 1..next_user] {
+        if let TimelineItem::AssistantMessage { text: reply, .. } = next
+            && !reply.trim().is_empty()
+        {
+            assistant_text = Some(reply.as_str());
+        }
+    }
+    let cleaned = clean_user_message_text(user_text);
+    let user_preview = if !cleaned.trim().is_empty() {
+        compact_snippet(&cleaned, 72)
+    } else if !attachments.is_empty() {
+        format!("Attached {}", attachments[0].name)
+    } else {
+        "User message".to_owned()
+    };
+    let assistant_preview = assistant_text.map(|reply| compact_snippet(reply, 160));
+    let turn = MinimapTurn {
+        id: id.clone(),
+        user_preview,
+        assistant_preview,
+    };
+    let mark_count = turn_count.min(TIMELINE_MINIMAP_MAX_MARKS);
+    let anchor_mark = minimap_mark_index(turn_idx, turn_count, mark_count);
 
     let c = &k.c;
     let mut preview = col()
@@ -137,7 +172,7 @@ pub fn mount_minimap_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .min_w(0.0),
                 )
                 .child(
-                    text(format!("{}/{}", turn_idx + 1, turns.len()))
+                    text(format!("{}/{}", turn_idx + 1, turn_count))
                         .font(k.ty.small.mono())
                         .color(c.text_faint),
                 ),
@@ -242,26 +277,24 @@ fn minimap_step_btn(
 /// Left-edge vertical tick rail matching T3 Code's `TimelineMinimap.tsx` with continuous pointer
 /// tracking and press-and-drag scrubbing across all turns.
 pub(super) fn render_timeline_minimap(s: &AppState, items: &[TimelineItem], k: &Kit) -> Option<El> {
-    let user_turn_count = items
-        .iter()
-        .filter(|it| matches!(it, TimelineItem::UserMessage { .. }))
-        .count();
-    if user_turn_count < TIMELINE_MINIMAP_MIN_ITEMS {
-        return None;
-    }
-
     let dark = is_dark(k);
-    let mut mh = std::collections::hash_map::DefaultHasher::new();
-    dark.hash(&mut mh);
-    s.selected_thread.hash(&mut mh);
-    user_turn_count.hash(&mut mh);
+    let mut mh = crate::ui::theme::FastHasher::new();
+    let mut user_turn_count = 0usize;
     for it in items {
         if let TimelineItem::UserMessage { id, text, .. } = it {
+            user_turn_count += 1;
             id.hash(&mut mh);
             text.len().hash(&mut mh);
             fnv1a_str(text).hash(&mut mh);
         }
     }
+    if user_turn_count < TIMELINE_MINIMAP_MIN_ITEMS {
+        return None;
+    }
+
+    dark.hash(&mut mh);
+    s.selected_thread.hash(&mut mh);
+    user_turn_count.hash(&mut mh);
     s.minimap_rail_hovered.hash(&mut mh);
     s.minimap_scrubbing.hash(&mut mh);
     s.minimap_hovered_turn.hash(&mut mh);

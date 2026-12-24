@@ -915,9 +915,10 @@ pub(super) fn toggle_set(set: &mut HashSet<String>, key: &str) {
     }
 }
 
-/// Replaces the first item matching `same(existing, &item)` in place, or pushes `item` to the back.
+/// Replaces the matching item in place (scanning from the tail since live items sit at the end),
+/// or pushes `item` to the back.
 pub(super) fn upsert_by<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
-    if let Some(slot) = items.iter_mut().find(|existing| same(existing, &item)) {
+    if let Some(slot) = items.iter_mut().rev().find(|existing| same(existing, &item)) {
         *slot = item;
     } else {
         items.push(item);
@@ -1911,7 +1912,7 @@ impl AppState {
                 .timelines
                 .get(active_tid)
                 .is_some_and(|items| {
-                    items.iter().any(|it| {
+                    items.iter().rev().any(|it| {
                         matches!(
                             it,
                             TimelineItem::Subagent { status, .. }

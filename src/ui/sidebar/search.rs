@@ -146,6 +146,7 @@ pub(super) fn render_search_result_row(
     s: &AppState,
     thread: &ThreadShell,
     search_match: Option<&ThreadSearchMatch>,
+    project_title_hint: Option<&str>,
     highlighted: bool,
     now_secs: i64,
     k: &Kit,
@@ -154,19 +155,21 @@ pub(super) fn render_search_result_row(
         || (!s.search.focused && s.selected_thread.as_deref() == Some(thread.id.as_str()));
     let hovered = s.sidebar_hovered_thread.as_deref() == Some(thread.id.as_str());
     let settled = thread.is_settled() || thread.is_archived();
-    let project_title = s
-        .project_for(&thread.project_id)
-        .map(|p| p.title.as_str())
+    let project_title = project_title_hint
+        .or_else(|| s.project_for(&thread.project_id).map(|p| p.title.as_str()))
         .unwrap_or("No project");
+    let has_snippet = search_match.is_some_and(|m| !m.snippet.trim().is_empty());
     let current_query = s.search.text.as_str();
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = crate::ui::theme::FastHasher::new();
     is_dark(k).hash(&mut hasher);
     selected.hash(&mut hasher);
     hovered.hash(&mut hasher);
     settled.hash(&mut hasher);
     project_title.hash(&mut hasher);
-    current_query.hash(&mut hasher);
+    if has_snippet {
+        current_query.hash(&mut hasher);
+    }
     let time_bucket = if is_working_sub_minute(thread, now_secs) {
         now_secs
     } else {

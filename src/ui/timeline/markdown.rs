@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::OnceLock;
 
 use rune::{
     Color, El, Span, TextHighlight, Tx, col, el, icon,
@@ -20,46 +19,24 @@ use rune_kit::{
 };
 
 use super::density::markdown_style;
-use crate::custom::fences::find_changes;
+use crate::custom::fences::{find_changes, mentions_change};
 use crate::ui::custom::{card::change_card, memo};
 use crate::app::{AppState, thread_find_word_key};
 use crate::protocol::{
-    ChatAttachmentSummary, format_byte_size,
+    ChatAttachmentSummary, format_byte_size, local_utc_offset_secs,
     parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
-    ICON_CHECK, ICON_COPY, ICON_FILE, ICON_IMAGE, ICON_PLAY, ICON_WRAP_TEXT, SCROLL_FADE,
-    icon_tile, icon_tooltip, is_dark,
+    FastHasher, ICON_CHECK, ICON_COPY, ICON_FILE, ICON_IMAGE, ICON_PLAY, ICON_WRAP_TEXT,
+    SCROLL_FADE, icon_tile, icon_tooltip, is_dark,
 };
 
 
-pub(super) const SYNTAX_SPAN_CACHE_LIMIT: usize = 512;
+pub(super) const SYNTAX_SPAN_CACHE_LIMIT: usize = 1024;
 
 /// Plain text and Markdown fold case the same way, so both mark the same words.
 fn find_case() -> Case {
     Case::Folded(Fold::default())
-}
-
-pub(super) fn local_tz_offset_secs() -> i64 {
-    static OFFSET: OnceLock<i64> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        std::process::Command::new("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| {
-                let t = s.trim();
-                if t.len() < 5 {
-                    return None;
-                }
-                let sign = if t.starts_with('-') { -1i64 } else { 1i64 };
-                let hh: i64 = t[1..3].parse().ok()?;
-                let mm: i64 = t[3..5].parse().ok()?;
-                Some(sign * (hh * 3600 + mm * 60))
-            })
-            .unwrap_or(0)
-    })
 }
 
 /// Formats an ISO-8601 timestamp into Electron's compact local clock time (`2:02 AM`),
@@ -75,7 +52,7 @@ pub(crate) fn format_message_clock_time(ts: &str) -> String {
     let Some(utc_secs) = parse_iso8601_utc_secs(trimmed) else {
         return trimmed.to_owned();
     };
-    let local_secs = utc_secs + local_tz_offset_secs();
+    let local_secs = utc_secs + local_utc_offset_secs();
     let day_secs = local_secs.rem_euclid(86_400);
     let hour24 = (day_secs / 3600) as u32;
     let minute = ((day_secs % 3600) / 60) as u32;
@@ -90,25 +67,68 @@ pub(crate) fn format_message_clock_time(ts: &str) -> String {
 
 #[inline]
 pub(super) fn fnv1a_str(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in s.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+    let mut h = FastHasher::new();
+    h.write(s.as_bytes());
+    h.finish()
 }
 
 type SpanCacheKey = (bool, u64, u64, usize);
 
-pub(super) fn cached_highlight_spans(dark: bool, language: &str, code: &str, k: &Kit) -> Vec<Span> {
+struct SpanCache {
+    tick: u64,
+    entries: HashMap<SpanCacheKey, (u64, Vec<Span>)>,
+}
+
+impl SpanCache {
+    fn new() -> Self {
+        Self {
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &SpanCacheKey) -> Option<Vec<Span>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = tick;
+        Some(entry.1.clone())
+    }
+
+    fn insert(&mut self, key: SpanCacheKey, spans: Vec<Span>) {
+        if self.entries.len() >= SYNTAX_SPAN_CACHE_LIMIT {
+            // Evict the oldest 25% of entries instead of wiping the entire cache.
+            let evict = (SYNTAX_SPAN_CACHE_LIMIT / 4).max(1);
+            let mut ages: Vec<(SpanCacheKey, u64)> =
+                self.entries.iter().map(|(k, (t, _))| (*k, *t)).collect();
+            let mid = evict.min(ages.len().saturating_sub(1));
+            ages.select_nth_unstable_by_key(mid, |(_, t)| *t);
+            for (k, _) in ages.into_iter().take(evict) {
+                self.entries.remove(&k);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, spans));
+    }
+}
+
+pub(super) fn cached_highlight_spans(
+    dark: bool,
+    language: &str,
+    code: &str,
+    code_hash: u64,
+    cacheable: bool,
+    k: &Kit,
+) -> Vec<Span> {
     thread_local! {
         static SYNTAX_THEMES: RefCell<(Option<SyntaxTheme>, Option<SyntaxTheme>)> =
             const { RefCell::new((None, None)) };
-        static SPAN_CACHE: RefCell<HashMap<SpanCacheKey, Vec<Span>>> =
-            RefCell::new(HashMap::new());
+        static SPAN_CACHE: RefCell<SpanCache> = RefCell::new(SpanCache::new());
     }
-    let cache_key = (dark, fnv1a_str(language), fnv1a_str(code), code.len());
-    if let Some(hit) = SPAN_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+    let cache_key = (dark, fnv1a_str(language), code_hash, code.len());
+    if cacheable
+        && let Some(hit) = SPAN_CACHE.with(|c| c.borrow_mut().get(&cache_key))
+    {
         return hit;
     }
     let lang_hint = (!language.is_empty()).then_some(language);
@@ -122,13 +142,9 @@ pub(super) fn cached_highlight_spans(dark: bool, language: &str, code: &str, k: 
         };
         theme.spans(&hl, 0)
     });
-    SPAN_CACHE.with(|c| {
-        let mut map = c.borrow_mut();
-        if map.len() >= SYNTAX_SPAN_CACHE_LIMIT {
-            map.clear();
-        }
-        map.insert(cache_key, spans.clone());
-    });
+    if cacheable {
+        SPAN_CACHE.with(|c| c.borrow_mut().insert(cache_key, spans.clone()));
+    }
     spans
 }
 
@@ -382,11 +398,12 @@ pub(super) fn render_markdown_code_block(
         && !trimmed_cmd.ends_with('\\')
         && !has_unsafe_terminal_control_chars(display_code);
 
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let code_hash = fnv1a_str(display_code);
+    let mut hasher = FastHasher::new();
     (dark, s.persisted.compact_chat).hash(&mut hasher);
     language.hash(&mut hasher);
     title.hash(&mut hasher);
-    fnv1a_str(display_code).hash(&mut hasher);
+    code_hash.hash(&mut hasher);
     display_code.len().hash(&mut hasher);
     wrapped.hash(&mut hasher);
     copied.hash(&mut hasher);
@@ -525,7 +542,14 @@ pub(super) fn render_markdown_code_block(
             .child(el().grow(1.0))
             .child(actions);
 
-        let spans = cached_highlight_spans(dark, language, display_code, k);
+        let spans = cached_highlight_spans(
+            dark,
+            language,
+            display_code,
+            code_hash,
+            !(streaming && !closed),
+            k,
+        );
 
         let mut code_text = text(display_code.to_owned())
             .font(k.ty.mono)
@@ -1062,7 +1086,11 @@ pub(super) fn render_message_markdown(
     let total_segs = segments.len();
     let mut stack = col().key(format!("md/{msg_id}")).w_full().min_w(0.0).gap(6.0);
     let mut fence_idx = 0usize;
-    let changes = if reply.is_some() { find_changes(body) } else { Vec::new() };
+    let changes = if reply.is_some() && mentions_change(body) {
+        find_changes(body)
+    } else {
+        Vec::new()
+    };
     let mut changes_shown = 0usize;
     for (seg_idx, seg) in segments.into_iter().enumerate() {
         let is_last = seg_idx + 1 == total_segs;

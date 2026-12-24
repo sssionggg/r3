@@ -3451,10 +3451,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                             _ => None,
                         };
                         if let Some(frame) = frame
-                            && let Some(full) = s
-                                .frame_assembler
-                                .push_frame(frame)
-                                .map(std::borrow::Cow::into_owned)
+                            && let Some(full) = s.frame_assembler.push_frame(frame)
                         {
                             handle_ws_message(s, &full, &sink);
                         }
@@ -3472,7 +3469,10 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                         if matches!(
                             io_err.kind(),
                             ErrorKind::WouldBlock | ErrorKind::TimedOut
-                        ) => {}
+                        ) =>
+                    {
+                        s.tune_idle_read_timeout(Instant::now());
+                    }
                     Ok(Message::Close(_)) | Err(_) => s.handle_ws_drop(&sink),
                     Ok(_) => {}
                 }

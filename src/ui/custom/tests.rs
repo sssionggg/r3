@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use rune::{Color, Cx, El, Env, Runtime, col, row, text};
-use rune_kit::Kit;
 
 use super::*;
 use crate::custom::spec::{Change, UiDoc};
@@ -114,7 +113,7 @@ fn a_memoized_part_follows_the_look() {
         built: Cell<u32>,
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
-        let k: Kit = s.look.kit(true);
+        let k = s.look.kit_rc(true);
         REV.set(s.look.rev);
         ACTIVE.with_borrow_mut(|active| *active = Some((Rc::clone(&s.look), k)));
         col().w_full().child(memo("part", 1, || {

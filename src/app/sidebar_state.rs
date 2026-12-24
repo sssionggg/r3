@@ -274,7 +274,8 @@ impl AppState {
 
         Self::sort_pinned_lab_threads(&mut pinned);
         let mut active: Vec<&ThreadShell> = active.into_iter().map(|(_, t)| t).collect();
-        let active_places = self.sort_active_lab_threads_with_side_chats(&mut active, &side_chats);
+        let active_places =
+            self.sort_active_lab_threads_with_side_chats(&mut active, &side_chats, &asks);
         working.sort_by(|a, b| latest_working_first(a, b));
         snoozed.sort_by(|a, b| next_to_wake_first(a, b));
         settled.sort_by(|a, b| latest_settled_first(a, b));
@@ -345,6 +346,37 @@ impl AppState {
     }
 
     pub fn sync_window_title(&mut self) {
+        let unchanged = match self.active_tab {
+            WorkspaceTab::PullRequests => self.last_window_title == "Pull requests — r3",
+            WorkspaceTab::Automations => self.last_window_title == "Automations — r3",
+            WorkspaceTab::Usage => self.last_window_title == "Usage — r3",
+            WorkspaceTab::Panel => false,
+            WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
+                match self.active_thread() {
+                    None => self.last_window_title == "r3",
+                    Some(thr) => {
+                        let title = thr.title.trim();
+                        if title.is_empty() {
+                            self.last_window_title == "r3"
+                        } else if let Some(proj) = self
+                            .project_for(&thr.project_id)
+                            .map(|p| p.title.trim())
+                            .filter(|p| !p.is_empty())
+                        {
+                            self.last_window_title
+                                .strip_prefix(proj)
+                                .and_then(|rest| rest.strip_prefix(" / "))
+                                == Some(title)
+                        } else {
+                            self.last_window_title == title
+                        }
+                    }
+                }
+            }
+        };
+        if unchanged {
+            return;
+        }
         let next = self.resolved_window_title();
         if next != self.last_window_title {
             self.last_window_title = next.clone();
@@ -464,8 +496,8 @@ impl AppState {
         &self,
         list: &mut [&ThreadShell],
         side_chats: &HashMap<&str, Vec<&ThreadShell>>,
+        asks: &HashMap<&str, &ThreadShell>,
     ) -> Vec<String> {
-        let asks = self.child_asks();
         let active_ids: HashSet<&str> = list.iter().map(|t| t.id.as_str()).collect();
         let mut latest_group_reorder_ms: HashMap<&str, i64> = HashMap::new();
         for t in list.iter() {
@@ -832,10 +864,17 @@ impl AppState {
     /// The threads a search in the list finds, those of the open server first.
     pub fn sidebar_search_ids(&self) -> Vec<String> {
         let here = self.sidebar_search_results();
-        let mut ids: Vec<String> = here.iter().map(|(t, _)| t.id.clone()).collect();
-        for found in self.search_elsewhere() {
-            if !ids.contains(&found.thread.id) {
-                ids.push(found.thread.id.clone());
+        let mut ids: Vec<String> = Vec::with_capacity(here.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(here.len());
+        for (t, _) in &here {
+            seen.insert(t.id.as_str());
+            ids.push(t.id.clone());
+        }
+        if !self.other_servers.list().is_empty() {
+            for found in self.search_elsewhere() {
+                if seen.insert(found.thread.id.as_str()) {
+                    ids.push(found.thread.id.clone());
+                }
             }
         }
         ids
@@ -904,7 +943,7 @@ impl AppState {
     /// Synchronizes live sidebar search input with server-side `orchestration.searchThreads` so
     /// message context and older settled threads are searched automatically as the user types.
     pub fn sync_sidebar_search(&mut self) -> bool {
-        let query = self.search.text.trim().to_owned();
+        let query = self.search.text.trim();
         if query.is_empty() || self.boring_sidebar_enabled {
             return self.reset_thread_search_state(true);
         }
@@ -917,6 +956,7 @@ impl AppState {
         if query == self.thread_search_last_dispatched {
             return false;
         }
+        let query = query.to_owned();
         // Never offer a message from the previous query as the Enter target.
         self.thread_search_matches.clear();
         self.thread_search_extra_threads.clear();

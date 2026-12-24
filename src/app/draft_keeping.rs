@@ -3,7 +3,6 @@
 //! Keeps everything unsent on disk as it is written, and puts it back when r3 is with that server
 //! again: after a restart, a crash, or a while with another server.
 
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -16,6 +15,7 @@ use crate::protocol::AssistantCitation;
 use crate::saved_drafts::{
     DraftFiles, SavedAttachment, SavedDraft, SavedNewThread, SavedStash, ServerDrafts,
 };
+use crate::ui::theme::FastHasher;
 
 const FILE_GONE: &str = "The file is no longer there. Attach it again.";
 
@@ -51,10 +51,13 @@ impl AppState {
             return;
         }
         let now = Instant::now();
-        let current = self.drafts_fingerprint();
-        if self.draft_keeper.due.is_some_and(|due| now >= due) {
-            self.save_drafts();
-        } else if self.draft_keeper.due.is_none() && current != self.draft_keeper.seen {
+        if let Some(due) = self.draft_keeper.due {
+            if now >= due {
+                self.save_drafts();
+            }
+            return;
+        }
+        if self.drafts_fingerprint() != self.draft_keeper.seen {
             self.draft_keeper.due = Some(now + SAVE_DELAY);
             tx.wake_after(SAVE_DELAY);
         }
@@ -242,13 +245,13 @@ impl AppState {
     /// Changes whenever `unsent` may. It runs on every poll, so it only looks at what the user
     /// types into, and at the size of the rest.
     fn drafts_fingerprint(&self) -> u64 {
-        fn files(attachments: &[ComposerAttachment], h: &mut DefaultHasher) {
+        fn files(attachments: &[ComposerAttachment], h: &mut FastHasher) {
             for a in attachments {
                 a.local_id.hash(h);
                 std::mem::discriminant(&a.status).hash(h);
             }
         }
-        fn content(c: &ComposerContent, h: &mut DefaultHasher) {
+        fn content(c: &ComposerContent, h: &mut FastHasher) {
             c.markdown.len().hash(h);
             files(&c.attachments, h);
             (c.context_threads.len(), c.fanout_models.len()).hash(h);
@@ -256,19 +259,19 @@ impl AppState {
         }
         fn unordered<'a, T: 'a>(
             entries: impl IntoIterator<Item = (&'a String, T)>,
-            h: &mut DefaultHasher,
-            each: impl Fn(T, &mut DefaultHasher),
+            h: &mut FastHasher,
+            each: impl Fn(T, &mut FastHasher),
         ) {
             let mut all = 0_u64;
             for (key, value) in entries {
-                let mut one = DefaultHasher::new();
+                let mut one = FastHasher::new();
                 key.hash(&mut one);
                 each(value, &mut one);
                 all = all.wrapping_add(one.finish());
             }
             all.hash(h);
         }
-        let mut h = DefaultHasher::new();
+        let mut h = FastHasher::new();
         self.selected_thread.hash(&mut h);
         self.composer.hash(&mut h);
         self.prompt_history_cursor.is_some().hash(&mut h);
