@@ -14,9 +14,11 @@ use crate::storage::PrSortOrder;
 use crate::ui::pr_detail_view::{pr_tab_button, view_entry};
 use crate::ui::{issue_view, pr_page};
 use crate::ui::theme::{
-    AccentBadge as _, ICON_ARROW_UP_DOWN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_SEARCH,
-    ICON_SPARK, TabStop as _, centered_status, close_icon_btn, h_rule, icon_tooltip, merged_color,
-    pr_look, pressable, project_hue, refresh_icon_button, scroll_pane, small_button, status_dot,
+    AccentBadge as _, CONTROL_H_MD, CONTROL_H_SM, ICON_ARROW_UP_DOWN, ICON_CHECK,
+    ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_SEARCH, ICON_SPARK, TabStop as _, centered_status,
+    close_icon_btn, elevate_floating, elevate_raised, h_hairline, icon_tooltip, is_dark,
+    merged_color, meta_font, meta_medium_font, num, pr_look, pressable, project_hue,
+    refresh_icon_button, scroll_pane, small_button, status_dot,
 };
 
 /// What a list entry says about a pull request, with each host's spelling folded together.
@@ -879,50 +881,54 @@ pub(crate) fn shown_issues(s: &AppState) -> Vec<&IssueEntry> {
 /// moves when switching between them.
 pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
     let c = &k.c;
+    let dark = is_dark(k);
     let tab = |idx: usize, key: &'static str, label: &'static str, count: usize| {
         pr_tab_button(key, label, Some(count), s.pr_issues_subtab == idx, false, k)
-            .tab_stop(k)
-            .px(9.0)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.set_pr_issues_subtab(idx);
                 s.apply_pending_layout_effects(tx);
             })
     };
     let open_prs = shown_prs(s).filter(|pr| is_queued(s, pr)).count();
-    let tabs = row()
+    let tabs = col()
         .w_full()
-        .gap(2.0)
-        .center_y()
-        .child(tab(0, "pr-subtab-prs", "Pull requests", open_prs))
-        .child(tab(1, "pr-subtab-issues", "Issues", shown_issues(s).len()))
-        .child(el().grow(1.0))
-        .child(refresh_icon_button(
-            "pr-page/refresh",
-            "Refresh",
-            "Refreshing…",
-            s.is_pr_page_refreshing(),
-            |s: &mut AppState| {
-                s.refresh_pr_page();
-                if s.pr_issues_subtab == 1 {
-                    s.refresh_open_issue();
-                }
-            },
-            k,
-        ));
+        .child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(tab(0, "pr-subtab-prs", "Pull requests", open_prs))
+                .child(tab(1, "pr-subtab-issues", "Issues", shown_issues(s).len()))
+                .child(el().grow(1.0))
+                .child(refresh_icon_button(
+                    "pr-page/refresh",
+                    "Refresh",
+                    "Refreshing…",
+                    s.is_pr_page_refreshing(),
+                    |s: &mut AppState| {
+                        s.refresh_pr_page();
+                        if s.pr_issues_subtab == 1 {
+                            s.refresh_open_issue();
+                        }
+                    },
+                    k,
+                )),
+        )
+        .child(h_hairline(k));
 
     let mut search = row()
         .key("pr-search-box")
-        .h(30.0)
+        .h(CONTROL_H_MD)
         .grow(1.0)
         .min_w(0.0)
         .px(8.0)
         .gap(5.0)
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
-        .fill(c.layer_01)
+        .fill(if dark { c.bg_base } else { c.layer_01 })
         .border(
             1.0,
-            if s.pr_search_query.focused { c.border_focus } else { c.border_base },
+            if s.pr_search_query.focused { c.border_focus } else { c.border_weak },
         )
         .child(icon(&ICON_SEARCH, 12.5).color(c.text_faint))
         .child(
@@ -957,80 +963,78 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
     } else {
         "Filters".to_owned()
     };
+    let filter_active = active_filter_count > 0 || s.pr_project_menu_open;
     let filter = row()
         .key("pr-proj-dropdown-btn")
         .role("button")
         .tab_stop(k)
         .label("Filter by project or status")
-        .h(30.0)
+        .h(CONTROL_H_MD)
         .px(9.0)
         .gap(5.0)
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
         .shrink_by(0.0)
         .cursor(Cursor::Pointer)
-        .fill(if active_filter_count > 0 || s.pr_project_menu_open {
+        .fill(if filter_active {
             c.layer_02
+        } else if dark {
+            c.bg_base
         } else {
             c.layer_01
         })
+        .hover_fill(c.layer_02)
         .border(
             1.0,
-            if active_filter_count > 0 || s.pr_project_menu_open {
-                c.border_strong
-            } else {
-                c.border_base
-            },
+            if filter_active { c.border_base } else { c.border_weak },
         )
         .on_press(|s: &mut AppState| s.toggle_pr_project_menu())
         .child(
             text(filter_btn_label)
                 .font(if active_filter_count > 0 {
-                    k.ty.small_medium
+                    meta_medium_font(k)
                 } else {
-                    k.ty.small
+                    meta_font(k)
                 })
                 .color(if active_filter_count > 0 {
                     c.text_strong
                 } else {
-                    c.text_base
+                    c.text_muted
                 }),
         )
-        .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_muted));
+        .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_faint));
 
     let project_chip_label = match selected_project_names.as_slice() {
         [] => "All projects".to_owned(),
         [one] => (*one).to_owned(),
         many => format!("{} projects", many.len()),
     };
+    let proj_filtered = !s.pr_filter_project_ids.is_empty();
     let project_chip = row()
         .key("pr-proj-chip-btn")
         .role("button")
         .tab_stop(k)
         .label("Filter by project")
-        .h(24.0)
+        .h(CONTROL_H_SM)
         .px(8.0)
         .gap(5.0)
-        .radius(6.0)
+        .radius(k.radius.sm)
         .center_y()
         .shrink()
         .min_w(0.0)
         .cursor(Cursor::Pointer)
-        .fill(if !s.pr_filter_project_ids.is_empty() || s.pr_project_menu_open {
+        .fill(if proj_filtered || s.pr_project_menu_open {
             c.layer_02
         } else {
-            c.layer_01
+            Color::TRANSPARENT
         })
+        .hover_fill(c.layer_02)
         .border(
             1.0,
-            if !s.pr_filter_project_ids.is_empty() {
-                c.border_strong
-            } else {
-                c.border_weak
-            },
+            if proj_filtered { c.border_base } else { c.border_muted },
         )
         .on_press(|s: &mut AppState| s.toggle_pr_project_menu())
-        .child(icon(&ICON_FOLDER, 11.5).color(if !s.pr_filter_project_ids.is_empty() {
+        .child(icon(&ICON_FOLDER, 11.5).color(if proj_filtered {
             c.text_accent
         } else {
             c.text_muted
@@ -1039,12 +1043,12 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
             text(project_chip_label)
                 .shrink()
                 .min_w(0.0)
-                .font(if !s.pr_filter_project_ids.is_empty() {
-                    k.ty.small_medium
+                .font(if proj_filtered {
+                    meta_medium_font(k)
                 } else {
-                    k.ty.small
+                    meta_font(k)
                 })
-                .color(if !s.pr_filter_project_ids.is_empty() {
+                .color(if proj_filtered {
                     c.text_strong
                 } else {
                     c.text_muted
@@ -1064,32 +1068,41 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
     if s.pr_issues_subtab == 0 {
         let author_pill = |filter: PrAuthorFilter, key: &'static str| {
             let on = s.pr_filter_author == filter;
-            row()
+            let active_fill = if dark { c.layer_02 } else { c.layer_01 };
+            let mut seg = row()
                 .key(key)
                 .role("button")
                 .tab_stop(k)
                 .label(format!("Filter PRs: {}", filter.label()))
-                .h(22.0)
+                .h(20.0)
                 .px(6.5)
-                .radius(5.0)
+                .radius(k.radius.xs)
                 .center()
                 .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
-                .fill(if on { c.layer_02 } else { Color::TRANSPARENT })
+                .fill(if on { active_fill } else { Color::TRANSPARENT })
+                .hover_fill(if on { active_fill } else { c.hover })
                 .on_press(move |s: &mut AppState| s.set_pr_filter_author(filter))
                 .child(
                     text(filter.label())
-                        .font(if on { k.ty.small_medium } else { k.ty.small })
+                        .font(if on { meta_medium_font(k) } else { meta_font(k) })
                         .color(if on { c.text_strong } else { c.text_muted }),
-                )
+                );
+            if on && !dark {
+                seg = elevate_raised(seg, k);
+            }
+            seg
         };
         quick_bar = quick_bar.child(
             row()
-                .padding(1.0)
+                .h(CONTROL_H_SM)
+                .px(2.0)
+                .py(1.0)
                 .gap(1.0)
-                .radius(6.0)
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
+                .radius(k.radius.sm)
+                .center_y()
+                .fill(if dark { c.bg_base } else { c.layer_02 })
+                .border(1.0, c.border_muted)
                 .shrink_by(0.0)
                 .child(author_pill(PrAuthorFilter::All, "pr-author-filter/all"))
                 .child(author_pill(PrAuthorFilter::Mine, "pr-author-filter/mine"))
@@ -1100,29 +1113,28 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
 
     let sort_btn = (s.pr_issues_subtab == 0).then(|| {
         let custom_sort = s.pr_sort_order != PrSortOrder::Status;
+        let sort_active = custom_sort || s.pr_sort_menu_open;
         let tip = format!("Order: {}", s.pr_sort_order.label());
         icon_tooltip(
             row()
                 .role("button")
                 .label(tip.clone())
-                .size(30.0, 30.0)
-                .radius(8.0)
+                .size(CONTROL_H_MD, CONTROL_H_MD)
+                .radius(k.radius.md)
                 .center()
                 .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
-                .fill(if custom_sort || s.pr_sort_menu_open {
+                .fill(if sort_active {
                     c.layer_02
+                } else if dark {
+                    c.bg_base
                 } else {
                     c.layer_01
                 })
                 .border(
                     1.0,
-                    if custom_sort || s.pr_sort_menu_open {
-                        c.border_strong
-                    } else {
-                        c.border_base
-                    },
+                    if sort_active { c.border_base } else { c.border_weak },
                 )
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     crate::ui::native_menus::open_pr_sort_menu(s, tx);
@@ -1247,7 +1259,7 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
                     .color(if active { c.text_strong } else { c.text_base })
                     .truncate(),
             )
-            .child(text(count.to_string()).font(k.ty.small).color(c.text_faint))
+            .child(num(count.to_string(), meta_font(k), c.text_faint))
     };
     let all_selected = s.pr_filter_project_ids.is_empty();
     let est_menu_h = (projects.len() + 1) as f32 * 30.0 + 4.0;
@@ -1277,7 +1289,7 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
             )
             .on_press(|s: &mut AppState| s.clear_pr_filter_projects()),
         )
-        .child(h_rule(k).fill(c.border_weak.alpha(0.7)));
+        .child(h_hairline(k));
 
     for (proj_key, proj_label, count) in projects {
         let active = s.pr_filter_project_ids.contains(&proj_key);
@@ -1302,17 +1314,19 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
         );
     }
 
-    let mut popover = col()
-        .key("pr-proj-dropdown-menu")
-        .w(284.0)
-        .padding(8.0)
-        .gap(6.0)
-        .radius(10.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_strong)
-        .drop_shadow(0.0, 10.0, 28.0, Color::BLACK.alpha(0.35))
-        .on_press(|_: &mut AppState| {})
-        .child(
+    let mut popover = elevate_floating(
+        col()
+            .key("pr-proj-dropdown-menu")
+            .w(284.0)
+            .padding(8.0)
+            .gap(6.0)
+            .radius(k.radius.lg)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .on_press(|_: &mut AppState| {}),
+        k,
+    )
+    .child(
             row()
                 .w_full()
                 .px(4.0)
@@ -1389,7 +1403,7 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
                     .child(status_row_1)
                     .child(status_row_2),
             )
-            .child(h_rule(k).fill(c.border_weak.alpha(0.7)));
+            .child(h_hairline(k));
     }
 
     popover = popover

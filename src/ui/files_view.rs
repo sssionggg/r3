@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use rune::{Cursor, El, Key, LineFill, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Color, Cursor, El, Key, LineFill, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{
     ButtonVariant, CodeEditor, CodeView, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, Placement, TextInput, Tree, TreeItem, TreeStyle, file_icon,
@@ -9,10 +9,10 @@ use rune_kit::{
 use crate::app::{AppState, FileTreeNode, FolderNote, RefreshTarget};
 use crate::protocol::{format_byte_size, language_for_path};
 use crate::ui::theme::{
-    ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_FILE_TREE, ICON_FOLDER, ICON_IMAGE,
-    ICON_SEARCH, centered_status, code_kit, count_label, group_label, icon_tooltip,
-    loading_spinner, meta_text, pressable, refresh_icon_button, scroll_pane, small_button,
-    status_dot, status_text,
+    CONTROL_H_SM, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_FILE_TREE, ICON_FOLDER,
+    ICON_IMAGE, ICON_PEN, ICON_SEARCH, TabStop as _, centered_status, code_kit, count_label,
+    group_label, icon_tooltip, loading_spinner, meta_font, meta_medium_font, meta_text, num,
+    pressable, refresh_icon_button, scroll_pane, small_button, status_dot, status_text,
 };
 
 #[derive(Clone, Copy)]
@@ -532,6 +532,51 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
         };
 
         let header_drag_path = path.to_owned();
+        let tree_toggle = if tree_shown {
+            icon_tooltip(
+                IconButton::new(&ICON_FILE_TREE)
+                    .label("Hide file tree")
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::Neutral)
+                    .on_press(|s: &mut AppState| s.files_tree_open = Some(false))
+                    .build(k),
+                "files-tree-toggle",
+                "Hide file tree",
+                None,
+                Placement::Bottom,
+            )
+        } else {
+            // Make the collapsed tree toggle clearly discoverable on narrow panels (< 700px).
+            icon_tooltip(
+                row()
+                    .role("button")
+                    .tab_stop(k)
+                    .label("Show file tree")
+                    .h(CONTROL_H_SM)
+                    .px(7.0)
+                    .gap(5.0)
+                    .radius(k.radius.sm)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(c.layer_01)
+                    .hover_fill(c.layer_02)
+                    .press_fill(c.layer_03)
+                    .border(1.0, c.border_weak)
+                    .on_press(|s: &mut AppState| s.files_tree_open = Some(true))
+                    .child(icon(&ICON_FILE_TREE, 13.0).color(c.text_base))
+                    .child(
+                        text("Files")
+                            .font(meta_medium_font(k))
+                            .color(c.text_muted)
+                            .nowrap(),
+                    ),
+                "files-tree-toggle",
+                "Show file tree",
+                None,
+                Placement::Bottom,
+            )
+        };
         let mut file_header = row()
             .w_full()
             .h(36.0)
@@ -540,28 +585,13 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
             .gap(8.0)
             .center_y()
             .fill(c.bg_deep)
-            .child(icon_tooltip(
-                IconButton::new(&ICON_FILE_TREE)
-                    .label(if tree_shown { "Hide file tree" } else { "Show file tree" })
-                    .control_size(ControlSize::Small)
-                    .variant(if tree_shown {
-                        IconButtonVariant::Neutral
-                    } else {
-                        IconButtonVariant::GhostMuted
-                    })
-                    .on_press(move |s: &mut AppState| s.files_tree_open = Some(!tree_shown))
-                    .build(k),
-                "files-tree-toggle",
-                if tree_shown { "Hide file tree" } else { "Show file tree" },
-                None,
-                Placement::Bottom,
-            ))
+            .child(tree_toggle)
             .child(
                 row()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .gap(8.0)
+                    .gap(7.0)
                     .center_y()
                     .drag_out(move |s: &AppState| s.drag_item_for_workspace_file(&header_drag_path))
                     .child(
@@ -575,14 +605,14 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         )
                         .color(c.icon_muted),
                     )
-                    // The name matters more than the folders, so it comes first and gives way last.
+                    // The filename leads strongly; the parent directory sits quieter beside it.
                     .child(
                         text(name.to_owned())
                             .key("file-header-name")
                             .shrink_by(0.01)
                             .min_w(0.0)
-                            .font(k.ty.small_medium)
-                            .color(c.text_base)
+                            .font(k.ty.ui_medium)
+                            .color(c.text_strong)
                             .truncate(),
                     )
                     .children(changed.then(|| {
@@ -598,12 +628,12 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .font(k.ty.small)
-                            .color(c.text_faint)
+                            .font(meta_font(k))
+                            .color(c.text_faint.alpha(0.85))
                             .truncate_head(),
                     ),
             )
-            .child(meta_text(header_meta_label, k));
+            .child(num(header_meta_label, meta_font(k), c.text_faint));
 
         if let Some((start_0, end_0)) = s.selected_file_highlight_lines {
             let label = if start_0 == end_0 {
@@ -691,12 +721,61 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         Placement::Bottom,
                     ));
             } else {
-                file_header = file_header.child(
-                    small_button("file-edit", "Edit", ButtonVariant::Outline)
-                        .disabled(!can_write)
-                        .on_press(|s: &mut AppState| s.start_editing_file())
-                        .build(k),
-                );
+                let edit_tip = if can_write {
+                    "Edit file"
+                } else if s.selected_file_loading {
+                    "Loading file…"
+                } else if s.selected_file_error.is_some() {
+                    "Cannot edit a file that failed to load"
+                } else if s.selected_file_read_only {
+                    "This file is read-only"
+                } else if s.selected_file_truncated {
+                    "Truncated files cannot be edited inline"
+                } else {
+                    "This sign-in cannot edit files"
+                };
+                let mut edit_btn = row()
+                    .role("button")
+                    .label("Edit")
+                    .h(CONTROL_H_SM)
+                    .px(8.0)
+                    .gap(5.0)
+                    .radius(k.radius.sm)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .fill(if can_write { c.layer_01 } else { Color::TRANSPARENT })
+                    .border(1.0, if can_write { c.border_weak } else { c.border_muted })
+                    .child(icon(&ICON_PEN, 11.5).color(if can_write {
+                        c.icon_muted
+                    } else {
+                        c.text_faint.alpha(0.55)
+                    }))
+                    .child(
+                        text("Edit")
+                            .font(meta_medium_font(k))
+                            .color(if can_write {
+                                c.text_base
+                            } else {
+                                c.text_faint.alpha(0.6)
+                            }),
+                    );
+                if can_write {
+                    edit_btn = edit_btn
+                        .tab_stop(k)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .press_fill(c.layer_03)
+                        .on_press(|s: &mut AppState| s.start_editing_file());
+                } else {
+                    edit_btn = edit_btn.disabled(true).cursor(Cursor::Default);
+                }
+                file_header = file_header.child(icon_tooltip(
+                    edit_btn,
+                    "file-edit",
+                    edit_tip,
+                    None,
+                    Placement::Bottom,
+                ));
             }
         }
 

@@ -18,12 +18,14 @@ use crate::protocol::{
     load_failure, short_address, site_of,
 };
 use crate::ui::theme::{
-    Button, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_EXTERNAL, ICON_GLOBE, ICON_PLUS,
-    ICON_POINTER, ICON_REFRESH, SCROLL_FADE, TabStop as _, centered_status, close_icon_btn,
-    group_label, h_rule, icon_tooltip, is_dark, loading_spinner, scroll_pane, small_button,
+    Button, CONTROL_H_SM, CONTROL_H_TOOLBAR, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE,
+    ICON_EXTERNAL, ICON_GLOBE, ICON_PLUS, ICON_POINTER, ICON_REFRESH, SCROLL_FADE, TabStop as _,
+    centered_status, close_icon_btn, elevate_floating, elevate_overlay, group_label, h_hairline,
+    icon_tooltip, is_dark, loading_spinner, meta_font, meta_medium_font, scroll_pane,
+    small_button,
 };
 
-const TABS_H: f32 = 34.0;
+const TABS_H: f32 = 32.0;
 const BAR_H: f32 = 38.0;
 /// How far below the panel's own bar the page begins.
 pub(crate) const ABOVE_PAGE: f32 = TABS_H + BAR_H;
@@ -44,20 +46,44 @@ pub fn browser_surface(s: &AppState, k: &Kit) -> El {
         );
     }
     let shown = s.shown_browser_tab();
+    let tabs = s.browser_tabs();
+    // Collapse the inner tab strip when only a single tab is active (or none are open)
+    // so the page gains ~34px of vertical viewport; keep it when >1 tab or while picking a new tab.
+    let show_tabs = tabs.len() > 1 || (tabs.len() == 1 && shown.is_none());
+    let mut whole = whole;
+    if show_tabs {
+        whole = whole.child(tab_strip(&tabs, shown, k)).child(h_hairline(k));
+    }
     whole
-        .child(tab_strip(s, shown, k))
-        .child(h_rule(k))
-        .child(chrome(s, shown, k))
-        .child(h_rule(k))
+        .child(chrome(s, shown, !show_tabs, k))
+        .child(h_hairline(k))
         .child(match shown {
             Some(tab) => stage(s, tab, k),
             None => new_tab(s, k),
         })
 }
 
-fn tab_strip(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
+fn new_tab_button(enabled: bool, k: &Kit) -> El {
+    icon_tooltip(
+        IconButton::new(&ICON_PLUS)
+            .label("New tab")
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .disabled(!enabled)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.new_browser_tab();
+                s.apply_pending_layout_effects(tx);
+            })
+            .build(k),
+        "browser-new",
+        "New tab",
+        Some("⌘T"),
+        Placement::Bottom,
+    )
+}
+
+fn tab_strip(tabs: &[&BrowserTab], shown: Option<&BrowserTab>, k: &Kit) -> El {
     let c = &k.c;
-    let tabs = s.browser_tabs();
     let mut strip = row()
         .key("browser-tabs")
         .role("tablist")
@@ -71,15 +97,21 @@ fn tab_strip(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
         .scroll_x_wheel(true)
         .scroll_edge_fade(SCROLL_FADE)
         .scroll_margin(SCROLL_FADE);
-    for tab in &tabs {
+    for tab in tabs {
         let on_screen = shown.is_some_and(|shown| shown.tab_id == tab.tab_id);
         let (id, id_close) = (tab.tab_id.clone(), tab.tab_id.clone());
         let label = tab.label();
         let mark = if tab.load == PageLoad::Loading {
             loading_spinner(12.0, c.text_muted)
         } else {
-            icon(&ICON_GLOBE, 12.0).color(c.icon_muted)
+            icon(&ICON_GLOBE, 12.0).color(if on_screen { c.icon_base } else { c.icon_muted })
         };
+        let underline = on_screen.then(|| {
+            el().pin(Some(6.0), None, Some(6.0), Some(0.0))
+                .h(2.0)
+                .radius(1.0)
+                .fill(c.border_strong)
+        });
         strip = strip.child(
             row()
                 .key(format!("browser-tab/{}", tab.tab_id))
@@ -87,16 +119,15 @@ fn tab_strip(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
                 .label(label.clone())
                 .a11y_selected(on_screen)
                 .tab_stop(k)
-                .h(24.0)
+                .h(TABS_H)
                 .pl(8.0)
-                .pr(2.0)
+                .pr(3.0)
                 .gap(6.0)
-                .radius(6.0)
                 .center_y()
                 .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
-                .fill(if on_screen { c.layer_03 } else { Color::TRANSPARENT })
-                .hover_fill(if on_screen { c.layer_03 } else { c.layer_02 })
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.hover)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.show_browser_tab(&id);
                     s.apply_pending_layout_effects(tx);
@@ -105,14 +136,14 @@ fn tab_strip(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
                 .child(
                     text(label.clone())
                         .max_w(150.0)
-                        .font(if on_screen { k.ty.small_medium } else { k.ty.small })
-                        .color(if on_screen { c.text_base } else { c.text_muted })
+                        .font(if on_screen { meta_medium_font(k) } else { meta_font(k) })
+                        .color(if on_screen { c.text_strong } else { c.text_muted })
                         .truncate(),
                 )
                 .child(icon_tooltip(
                     close_icon_btn(20.0, format!("Close {label}"), k)
-                        .hover_fill(c.layer_04)
-                        .opacity(if on_screen { 1.0 } else { 0.7 })
+                        .hover_fill(c.layer_03)
+                        .opacity(if on_screen { 0.85 } else { 0.55 })
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.close_browser_tab(&id_close);
                             s.apply_pending_layout_effects(tx);
@@ -121,29 +152,15 @@ fn tab_strip(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
                     "Close",
                     on_screen.then_some("⌘W"),
                     Placement::Bottom,
-                )),
+                ))
+                .children(underline),
         );
     }
-    strip.child(icon_tooltip(
-        IconButton::new(&ICON_PLUS)
-            .label("New tab")
-            .control_size(ControlSize::Small)
-            .variant(IconButtonVariant::GhostMuted)
-            .disabled(shown.is_none())
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.new_browser_tab();
-                s.apply_pending_layout_effects(tx);
-            })
-            .build(k),
-        "browser-new",
-        "New tab",
-        Some("⌘T"),
-        Placement::Bottom,
-    ))
+    strip.child(new_tab_button(shown.is_some(), k))
 }
 
 /// Back, forward, reload, and where the page is.
-fn chrome(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
+fn chrome(s: &AppState, shown: Option<&BrowserTab>, show_new_tab: bool, k: &Kit) -> El {
     let page = s.browser.page();
     let is_yours = page.is_some_and(OpenPage::is_yours);
     let is_loading = shown.is_some_and(|tab| tab.load == PageLoad::Loading);
@@ -182,10 +199,35 @@ fn chrome(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
         )
     });
     let release = is_yours.then(|| {
+        let c = &k.c;
+        let dark = is_dark(k);
+        let wide = s.browser.room().map_or_else(|| s.right_panel_w.get(), |r| r[0]) >= 460.0;
+        let label = if wide { "Release control" } else { "Release" };
+        let pill = row()
+            .role("button")
+            .label("Release control")
+            .tab_stop(k)
+            .h(CONTROL_H_SM)
+            .px(9.0)
+            .gap(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .radius(k.radius.sm)
+            .fill(c.bg_accent.alpha(if dark { 0.16 } else { 0.10 }))
+            .hover_fill(c.bg_accent.alpha(if dark { 0.24 } else { 0.16 }))
+            .press_fill(c.bg_accent.alpha(if dark { 0.30 } else { 0.22 }))
+            .border(1.0, c.bg_accent.alpha(if dark { 0.42 } else { 0.34 }))
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut AppState| s.release_page())
+            .child(el().size(6.0, 6.0).radius(3.0).fill(c.bg_accent).shrink_by(0.0))
+            .child(
+                text(label)
+                    .font(meta_medium_font(k))
+                    .color(c.text_accent)
+                    .shrink_by(0.0),
+            );
         icon_tooltip(
-            small_button("", "Release", ButtonVariant::Ghost)
-                .on_press(|s: &mut AppState| s.release_page())
-                .build(k),
+            pill,
             "browser-control-release",
             "Let an agent use this page",
             None,
@@ -197,7 +239,7 @@ fn chrome(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
         .w_full()
         .h(BAR_H)
         .px(8.0)
-        .gap(3.0)
+        .gap(4.0)
         .center_y()
         .shrink_by(0.0)
         .children(shown.map(|tab| {
@@ -222,6 +264,7 @@ fn chrome(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
         }))
         .child(address(s, shown, k))
         .children(outside)
+        .children(show_new_tab.then(|| new_tab_button(shown.is_some(), k)))
         .children(release)
 }
 
@@ -229,9 +272,14 @@ fn address(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
     let field = &s.browser.address;
     // While nobody types in it, only the part that says where the page is.
     let short = shown.filter(|_| !field.focused).map(|tab| TextEdit::new(short_address(&tab.url)));
-    TextInput::new(short.as_ref().unwrap_or(field))
+    let mut addr_k = k.clone();
+    let dark = is_dark(k);
+    addr_k.c.bg_base = k.c.layer_02.alpha(if dark { 0.65 } else { 0.70 });
+    addr_k.c.border_base = k.c.border_weak;
+    let input = TextInput::new(short.as_ref().unwrap_or(field))
         .label("Address")
         .width(None)
+        .height(CONTROL_H_TOOLBAR)
         .placeholder("Search or enter an address")
         .select_all_on_focus(true)
         .disabled(!s.can_go_elsewhere())
@@ -253,11 +301,12 @@ fn address(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
             }
             handled
         })
-        .build(k)
+        .build(&addr_k)
         .key(BROWSER_ADDRESS)
         .grow(1.0)
         .shrink()
-        .min_w(0.0)
+        .min_w(0.0);
+    if field.focused { input } else { input.border(1.0, k.c.border_weak) }
 }
 
 fn problem(s: &AppState, k: &Kit) -> Option<El> {
@@ -633,20 +682,21 @@ fn downloaded_file(
 
 /// A note at the bottom of the page.
 fn note(k: &Kit) -> El {
-    let shadow = if is_dark(k) { 0.45 } else { 0.16 };
-    row()
-        // The page is under it.
-        .on_press(|_: &mut AppState| {})
-        .max_w_full()
-        .pl(12.0)
-        .pr(5.0)
-        .h(34.0)
-        .gap(10.0)
-        .center_y()
-        .radius(9.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_strong)
-        .drop_shadow(0.0, 6.0, 18.0, Color::BLACK.alpha(shadow))
+    elevate_floating(
+        row()
+            // The page is under it.
+            .on_press(|_: &mut AppState| {})
+            .max_w_full()
+            .pl(12.0)
+            .pr(5.0)
+            .h(34.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base),
+        k,
+    )
 }
 
 fn at_bottom(key: &'static str, above: f32, note: El) -> El {
@@ -826,20 +876,22 @@ fn select_menu(menu: &PageMenu, fit: (f32, [f32; 2]), room: [f32; 2], k: &Kit) -
             },
         )
     });
-    col()
-        .key("browser-select")
-        .role("listbox")
-        // The page is under it.
-        .on_press(|_: &mut AppState| {})
-        .absolute(left.clamp(4.0, (room[0] - wide - 4.0).max(4.0)), at_y.max(4.0))
-        .size(wide, tall)
-        .padding(4.0)
-        .radius(8.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_strong)
-        .drop_shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(if is_dark(k) { 0.5 } else { 0.18 }))
-        .scroll(ScrollSpec::default())
-        .children(rows)
+    elevate_floating(
+        col()
+            .key("browser-select")
+            .role("listbox")
+            // The page is under it.
+            .on_press(|_: &mut AppState| {})
+            .absolute(left.clamp(4.0, (room[0] - wide - 4.0).max(4.0)), at_y.max(4.0))
+            .size(wide, tall)
+            .padding(4.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .scroll(ScrollSpec::default())
+            .children(rows),
+        k,
+    )
 }
 
 /// What the page asks before it goes on. The answer stays between the user and the page.
@@ -891,41 +943,43 @@ fn dialog_card(page: &OpenPage, dialog: &PageDialog, k: &Kit) -> El {
             .build(k)
             .key(key)
     };
-    let card = col()
-        .key("browser-dialog-card")
-        .role("alertdialog")
-        .label(title)
-        .w(360.0)
-        .max_w_full()
-        .padding(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_strong)
-        .drop_shadow(0.0, 12.0, 32.0, Color::BLACK.alpha(if is_dark(k) { 0.5 } else { 0.2 }))
-        .on_key(|s: &mut AppState, ev, tx: &mut Tx| {
-            let is_escape = ev.key == Key::Escape;
-            if is_escape {
-                s.answer_page(false);
-                s.apply_pending_layout_effects(tx);
-            }
-            is_escape
-        })
-        .child(text(title).font(k.ty.body_medium).color(c.text_base).wrap())
-        .children((!message.is_empty()).then(|| {
-            col().w_full().max_h(180.0).scroll(ScrollSpec::default()).child(
-                text(message.to_owned()).w_full().font(k.ty.ui).color(c.text_muted).wrap(),
-            )
-        }))
-        .children(fields)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .children(no.map(|no| answer("browser-dialog-no", no, false)))
-                .child(answer("browser-dialog-yes", yes, true)),
-        );
+    let card = elevate_overlay(
+        col()
+            .key("browser-dialog-card")
+            .role("alertdialog")
+            .label(title)
+            .w(360.0)
+            .max_w_full()
+            .padding(16.0)
+            .gap(12.0)
+            .radius(k.radius.lg)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .on_key(|s: &mut AppState, ev, tx: &mut Tx| {
+                let is_escape = ev.key == Key::Escape;
+                if is_escape {
+                    s.answer_page(false);
+                    s.apply_pending_layout_effects(tx);
+                }
+                is_escape
+            })
+            .child(text(title).font(k.ty.body_medium).color(c.text_strong).wrap())
+            .children((!message.is_empty()).then(|| {
+                col().w_full().max_h(180.0).scroll(ScrollSpec::default()).child(
+                    text(message.to_owned()).w_full().font(k.ty.ui).color(c.text_muted).wrap(),
+                )
+            }))
+            .children(fields)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .children(no.map(|no| answer("browser-dialog-no", no, false)))
+                    .child(answer("browser-dialog-yes", yes, true)),
+            ),
+        k,
+    );
     col()
         .key("browser-dialog")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

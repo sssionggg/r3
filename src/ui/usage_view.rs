@@ -7,7 +7,8 @@ pub(super) mod recaps;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rune::{
-    Color, Cursor, El, LineCap, ScrollSpec, Shape, canvas_with, col, el, icon, row, text,
+    Color, Cursor, El, LineCap, ScrollSpec, Shape, TextStyle, canvas_with, col, el, icon, row,
+    text,
 };
 use rune_kit::{ButtonVariant, Divider, Kit};
 
@@ -21,9 +22,10 @@ use crate::protocol::{
     format_resets_in, iso8601_utc_from_epoch_secs, local_utc_offset_secs, parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
-    ICON_GAUGE, ICON_REFRESH, centered_status, group_digits, h_rule, is_dark, loading_spinner,
-    meta_text, provider_badge_mark, provider_color, provider_display_name, refresh_icon_button,
-    refresh_text_button, scroll_pane, segmented, small_button, usage_colors,
+    ICON_GAUGE, ICON_REFRESH, centered_status, elevate_raised, faint_meta, group_digits, h_rule,
+    is_dark, loading_spinner, meta_font, meta_medium_font, meta_text, num, provider_badge_mark,
+    provider_chart_color, provider_display_name, refresh_icon_button, refresh_text_button,
+    scroll_pane, segmented, small_button, usage_colors, v_hairline,
 };
 
 const PROVIDER_ORDER: &[&str] = &[
@@ -73,7 +75,13 @@ pub(super) fn num_cell(
         row().grow(1.0).flex_basis(0.0).min_w(0.0)
     };
     cell.justify_end()
-        .child(text(value.into()).font(font).color(color).truncate())
+        .child(
+            text(value.into())
+                .font(font)
+                .color(color)
+                .font_features([(*b"tnum", 1)])
+                .truncate(),
+        )
 }
 
 pub(super) fn table_divider(strong: bool, k: &Kit) -> El {
@@ -569,7 +577,7 @@ fn render_provider_chart(
         .iter()
         .map(|p| ChartSeries {
             name: provider_display_name(&p.provider).to_owned(),
-            color: provider_color(&p.provider, dark),
+            color: provider_chart_color(&p.provider, dark),
             values: merged.periods.iter().map(|col| period_value(col, &p.provider)).collect(),
         })
         .collect();
@@ -602,6 +610,11 @@ fn render_chart(
     // Room for the date and the total comes first, then as many names as still fit.
     let max_named = (((chart_w - 380.0) / 125.0).floor().max(1.0) as usize).min(4);
     let show_total = !hours && series.len() > 1 && chart_w >= 520.0;
+    let axis_w = 54.0;
+    let axis_gap = 8.0;
+    let plot_w = (chart_w - axis_w - axis_gap).max(0.0);
+    let show_all_dates =
+        !labels.is_empty() && labels.len() <= 7 && (plot_w / labels.len() as f32) >= 50.0;
     render_bar_chart(
         BarChart {
             title: chart_title,
@@ -624,12 +637,13 @@ fn render_chart(
             readout_key: "usage-chart-readout",
             y_tick_key_prefix: Some("usage-y-tick"),
             a11y_label: None,
-            axis_w: 54.0,
-            axis_gap: 8.0,
+            axis_w,
+            axis_gap,
             x_axis: XAxisMode::Endpoints {
                 first_key: "usage-x-first",
                 mid_key: "usage-x-mid",
                 last_key: "usage-x-last",
+                show_all: show_all_dates,
             },
             readout: ReadoutStyle::Pill {
                 max_named,
@@ -663,7 +677,7 @@ fn render_share_bar(
     );
     hdr = hdr.child(el().grow(1.0));
     if let Some(aside_text) = aside {
-        hdr = hdr.child(text(aside_text).font(k.ty.small).color(c.text_muted));
+        hdr = hdr.child(faint_meta(aside_text, k));
     }
 
     let mut track = row().w_full().h(8.0).gap(2.0);
@@ -692,12 +706,8 @@ fn render_share_bar(
                 .gap(6.0)
                 .center_y()
                 .child(el().size(8.0, 8.0).radius(2.0).fill(color))
-                .child(text(label).font(k.ty.small).color(c.text_muted))
-                .child(
-                    text(format_fn(value))
-                        .font(k.ty.small.mono())
-                        .color(c.text_base),
-                ),
+                .child(text(label).font(meta_font(k)).color(c.text_muted))
+                .child(num(format_fn(value), meta_medium_font(k), c.text_base)),
         );
     }
 
@@ -715,15 +725,20 @@ fn render_share_bar(
 
 fn minimal_metric(label: &'static str, value: String, k: &Kit) -> El {
     let c = &k.c;
-    let mut val_font = k.ty.body_medium.mono();
-    val_font.size = 18.0;
+    let val_font = TextStyle {
+        size: 18.0,
+        weight: 600.0,
+        line_height: 24.0,
+        tracking: -0.2,
+        ..k.ty.body_medium
+    };
     col()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .gap(4.0)
-        .child(text(label).font(k.ty.small).color(c.text_muted))
-        .child(text(value).font(val_font).color(c.text_base))
+        .child(text(label).font(meta_font(k)).color(c.text_muted))
+        .child(num(value, val_font, c.text_strong))
 }
 
 /// Fills the page when there is nothing to show because it couldn't load.
@@ -829,7 +844,7 @@ fn render_limits_section(s: &AppState, dark: bool, k: &Kit) -> El {
         } else {
             prov.driver.as_str()
         };
-        let color = provider_color(driver_key, dark);
+        let color = provider_chart_color(driver_key, dark);
         let label = prov
             .display_name
             .as_deref()
@@ -936,16 +951,12 @@ fn render_limit_window_row(
                 .center_y()
                 .child(text(win.label.clone()).font(k.ty.ui).color(c.text_base))
                 .child(el().grow(1.0))
-                .child(
-                    text(resets_label)
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                )
-                .child(
-                    text(format!("{remaining_pct:.0}% left"))
-                        .font(k.ty.small_medium)
-                        .color(left_color),
-                ),
+                .child(faint_meta(resets_label, k))
+                .child(num(
+                    format!("{remaining_pct:.0}% left"),
+                    meta_medium_font(k),
+                    left_color,
+                )),
         )
         .child(bar)
 }
@@ -1013,11 +1024,13 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         );
 
     // The controls keep their width. The date range gives way before the workspace's name is cut,
-    // and then the period goes to a second line.
-    const HEADER_CONTROLS_W: f32 = 705.0;
+    // and then the recap & period controls drop to a clean second line.
+    let show_recaps = s.can("orchestration:read");
+    let recaps_w = if show_recaps { 220.0 } else { 0.0 };
+    let header_controls_w: f32 = if showing_limits { 300.0 + recaps_w } else { 705.0 + recaps_w };
     const HEADER_RANGE_W: f32 = 125.0;
     let label_w = (s.environment.label.chars().count() as f32 * 8.0).min(260.0);
-    let wrap_header = !showing_limits && stage_w < HEADER_CONTROLS_W + label_w;
+    let wrap_header = stage_w < header_controls_w + label_w;
     let loading_badge = || {
         row()
             .key("usage-loading-indicator")
@@ -1027,18 +1040,26 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             .child(loading_spinner(12.0, c.text_accent))
             .child(
                 text("Loading…")
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_muted)
                     .nowrap(),
             )
     };
-    if !showing_limits && stage_w >= HEADER_CONTROLS_W + label_w + HEADER_RANGE_W {
+    let recap_group = || {
+        row()
+            .key("usage-recap-actions")
+            .gap(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .child(recaps::buttons(true, "usage", k))
+    };
+    if !showing_limits && stage_w >= header_controls_w + label_w + HEADER_RANGE_W {
         header = header
             .child(text("·").font(k.ty.ui).color(c.text_faint))
             .child(
                 text(window_range.clone())
                     .key("usage-range")
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_faint)
                     .shrink_by(0.0)
                     .nowrap(),
@@ -1066,8 +1087,15 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             k,
         )
     };
-    if !showing_limits && !wrap_header {
-        header = header.child(window_toggle());
+    if !wrap_header {
+        if show_recaps {
+            header = header
+                .child(recap_group())
+                .child(v_hairline(k).h(16.0).shrink_by(0.0));
+        }
+        if !showing_limits {
+            header = header.child(window_toggle());
+        }
     }
 
     header = header
@@ -1100,7 +1128,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             k,
         ));
 
-    if wrap_header {
+    if wrap_header && (!showing_limits || show_recaps) {
         header = col().w_full().child(header).child(
             row()
                 .w_full()
@@ -1108,15 +1136,18 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 .pb(10.0)
                 .gap(10.0)
                 .center_y()
-                .child(
+                .flex_wrap()
+                .children((!showing_limits).then(|| {
                     text(window_range)
-                        .font(k.ty.small)
+                        .key("usage-range")
+                        .font(meta_font(k))
                         .color(c.text_faint)
-                        .truncate(),
-                )
-                .children(s.usage_loading.then(loading_badge))
+                        .truncate()
+                }))
+                .children((!showing_limits && s.usage_loading).then(loading_badge))
                 .child(el().grow(1.0))
-                .child(window_toggle()),
+                .children(show_recaps.then(recap_group))
+                .children((!showing_limits).then(window_toggle)),
         );
     }
 
@@ -1134,40 +1165,61 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         for prov in &merged.all_providers {
             let hidden = s.usage_hidden_providers.contains(prov);
             let p_toggle = prov.clone();
-            let color = provider_color(prov, dark);
-            filter_row = filter_row.child(
-                row()
-                    .key(format!("usage-filter-{prov}"))
-                    .role("button")
-                    .label(format!("Toggle {}", provider_display_name(prov)))
-                    .px(9.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .radius(999.0)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_02)
-                    .fill(if hidden { Color::TRANSPARENT } else { c.layer_01 })
-                    .border(
-                        1.0,
-                        if hidden {
-                            c.border_weak.alpha(0.6)
+            let color = provider_chart_color(prov, dark);
+            let dot = if hidden {
+                el().size(7.0, 7.0)
+                    .radius(3.5)
+                    .fill(Color::TRANSPARENT)
+                    .border(1.25, c.border_strong.alpha(0.65))
+            } else {
+                el().size(7.0, 7.0).radius(3.5).fill(color)
+            };
+            let mut pill = row()
+                .key(format!("usage-filter-{prov}"))
+                .role("button")
+                .label(format!("Toggle {}", provider_display_name(prov)))
+                .a11y_selected(!hidden)
+                .px(10.0)
+                .py(4.0)
+                .gap(6.0)
+                .radius(999.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(if hidden { c.layer_01 } else { c.layer_03 })
+                .fill(if hidden {
+                    Color::TRANSPARENT
+                } else if dark {
+                    c.layer_02
+                } else {
+                    c.layer_01
+                })
+                .border(
+                    1.0,
+                    if hidden {
+                        c.border_muted
+                    } else {
+                        c.border_base
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.toggle_usage_provider(&p_toggle))
+                .child(dot)
+                .child(
+                    text(provider_display_name(prov))
+                        .font(if hidden {
+                            meta_font(k)
                         } else {
-                            c.border_base
-                        },
-                    )
-                    .on_press(move |s: &mut AppState| s.toggle_usage_provider(&p_toggle))
-                    .child(
-                        el().size(7.0, 7.0)
-                            .radius(3.5)
-                            .fill(if hidden { color.alpha(0.3) } else { color }),
-                    )
-                    .child(
-                        text(provider_display_name(prov))
-                            .font(k.ty.small)
-                            .color(if hidden { c.text_faint } else { c.text_base }),
-                    ),
-            );
+                            meta_medium_font(k)
+                        })
+                        .color(if hidden {
+                            c.text_faint.alpha(0.75)
+                        } else {
+                            c.text_strong
+                        }),
+                );
+            if !hidden && !dark {
+                pill = elevate_raised(pill, k);
+            }
+            filter_row = filter_row.child(pill);
         }
         content = content.child(filter_row);
     }
@@ -1237,10 +1289,14 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                     ),
             );
         }
-        // 1. Hero 2-column section: Left total + ranked providers | Right GPU smooth area/line chart.
-        let mut hero_font = k.ty.body_medium.mono();
-        hero_font.size = 36.0;
-        let hero_font = hero_font.lh(42.0);
+        // 1. Hero 2-column section: Left total + ranked providers | Right GPU stacked bar chart.
+        let hero_font = TextStyle {
+            size: 36.0,
+            weight: 600.0,
+            line_height: 42.0,
+            tracking: -0.5,
+            ..k.ty.body_medium
+        };
         let hero_value = if is_tokens {
             format_tokens(merged.total_tokens)
         } else {
@@ -1264,11 +1320,14 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         let left_col = if narrow { col().w_full() } else { col().w(HERO_SUMMARY_W) };
         let mut left_col = left_col.shrink_by(0.0).gap(18.0).child(
             col()
-                .gap(3.0)
-                .child(text(hero_value).font(hero_font).color(c.text_base))
-                .child(text(hero_sub).font(k.ty.small).color(c.text_muted))
+                .gap(4.0)
+                .child(num(hero_value, hero_font, c.text_strong))
+                .child(text(hero_sub).font(meta_font(k)).color(c.text_muted))
                 .children(priced_only.clone().filter(|_| !is_tokens).map(|note| {
-                    text(note).key("usage-priced-only").font(k.ty.small_medium).color(c.text_base)
+                    text(note)
+                        .key("usage-priced-only")
+                        .font(meta_medium_font(k))
+                        .color(c.text_base)
                 })),
         );
 
@@ -1315,16 +1374,17 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                                     .color(c.text_base)
                                     .truncate(),
                             )
-                            .child(text(p_sessions).font(k.ty.small).color(c.text_faint))
+                            .child(faint_meta(p_sessions, k))
                             .child(el().grow(1.0))
-                            .child(
-                                text(right_val)
-                                    .font(k.ty.ui_medium.mono())
-                                    .color(c.text_base),
-                            ),
+                            .child(num(right_val, k.ty.ui_medium, c.text_strong)),
                     )
                     .child(
-                        row().pl(22.0).child(text(subline).font(k.ty.small).color(c.text_muted)),
+                        row().pl(22.0).child(
+                            text(subline)
+                                .font(meta_font(k))
+                                .color(c.text_muted)
+                                .font_features([(*b"tnum", 1)]),
+                        ),
                     ),
             );
         }
@@ -1440,22 +1500,28 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                     shares = shares.child(bar);
                     has_share = true;
                 }
-                if merged.speed_cost.fast + merged.speed_cost.ultrafast > 0.0
-                    && let Some(speed_bar) = render_share_bar(
+                if merged.speed_cost.fast + merged.speed_cost.ultrafast > 0.0 {
+                    let (standard_col, fast_col, ultrafast_col) = if dark {
+                        (Color::srgb(0x5b76c8), Color::srgb(0x14b8a6), Color::srgb(0xa78bfa))
+                    } else {
+                        (Color::srgb(0x4b63b8), Color::srgb(0x0d9488), Color::srgb(0x7c3aed))
+                    };
+                    if let Some(speed_bar) = render_share_bar(
                         "Cost by speed",
                         &[
-                            ("Standard", merged.speed_cost.standard, ink(0.34)),
-                            ("Fast", merged.speed_cost.fast, ink(0.66)),
-                            ("Ultrafast", merged.speed_cost.ultrafast, ink(0.98)),
+                            ("Standard", merged.speed_cost.standard, standard_col),
+                            ("Fast", merged.speed_cost.fast, fast_col),
+                            ("Ultrafast", merged.speed_cost.ultrafast, ultrafast_col),
                         ],
                         format_usd,
-                        (merged.speed_cost.premium > 0.005)
-                            .then(|| format!("+{} speed premium", format_usd(merged.speed_cost.premium))),
+                        (merged.speed_cost.premium > 0.005).then(|| {
+                            format!("+{} speed premium", format_usd(merged.speed_cost.premium))
+                        }),
                         k,
-                    )
-                {
-                    shares = shares.child(speed_bar);
-                    has_share = true;
+                    ) {
+                        shares = shares.child(speed_bar);
+                        has_share = true;
+                    }
                 }
             }
             if has_share {
@@ -1482,8 +1548,8 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             ));
 
         let mut table = col().key("usage-breakdown-table").w_full();
-        let hdr_font = k.ty.small;
-        let num_font = k.ty.ui.mono();
+        let hdr_font = meta_font(k);
+        let num_font = k.ty.ui;
         if s.usage_breakdown == UsageBreakdownMode::Model {
             // A narrow page leaves the ranks and shares to the bars.
             let roomy = content_w >= 560.0;
@@ -1525,7 +1591,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 } else {
                     Some(m.cost_share)
                 };
-                let pcolor = provider_color(&m.provider, dark);
+                let pcolor = provider_chart_color(&m.provider, dark);
                 let mut model_cell = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(
                     row()
                         .w_full()
@@ -1542,9 +1608,20 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 if bar > 0.0 {
                     // Shares of the column, so bars still compare where it is narrow.
                     model_cell = model_cell.child(
-                        row().w_full().max_w(192.0).child(
-                            el().w_frac(bar.min(1.0)).min_w(4.0).h(2.0).radius(1.0).fill(pcolor),
-                        ),
+                        row()
+                            .w_full()
+                            .max_w(192.0)
+                            .h(4.0)
+                            .radius(2.0)
+                            .fill(c.layer_02)
+                            .clip_rounded(2.0)
+                            .child(
+                                el().w_frac(bar.min(1.0))
+                                    .min_w(4.0)
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(pcolor),
+                            ),
                     );
                 }
 
@@ -1563,10 +1640,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                             .gap(12.0)
                             .center_y()
                             .children(roomy.then(|| {
-                                text((idx + 1).to_string())
-                                    .w(24.0)
-                                    .font(k.ty.small.mono())
-                                    .color(c.text_faint)
+                                num((idx + 1).to_string(), meta_font(k), c.text_faint).w(24.0)
                             }))
                             .child(model_cell)
                             .child(num_cell(88.0, cost_txt, cost_color, num_font))

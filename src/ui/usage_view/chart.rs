@@ -4,7 +4,7 @@ use rune::{Color, El, LineCap, Shape, canvas_with, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::app::AppState;
-use crate::ui::theme::{is_dark, meta_text};
+use crate::ui::theme::{is_dark, meta_font, meta_medium_font, meta_text, num};
 
 pub(super) const PLOT_H: f32 = 216.0;
 /// Room above the highest gridline for half of its label.
@@ -30,10 +30,13 @@ pub(super) enum BarLayout {
 #[derive(Clone, Copy)]
 pub(super) enum XAxisMode {
     /// Start, middle, and end labels under their bar slots, with fixed element keys.
+    /// When `show_all` is true, intermediate slots are also labelled while keeping the fixed
+    /// endpoint keys intact.
     Endpoints {
         first_key: &'static str,
         mid_key: &'static str,
         last_key: &'static str,
+        show_all: bool,
     },
     /// One label per bar slot, highlighting the hovered slot.
     Every,
@@ -162,7 +165,8 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
     let y_axis = build_y_axis(&chart, &ticks, scale_max, clustered, k);
     let x_axis = build_x_axis(&chart, hover_idx, k);
 
-    let grid_color = c.border_weak;
+    let grid_color = c.border_muted.alpha(if dark { 0.65 } else { 0.75 });
+    let baseline_color = c.border_weak;
     let hover_band_color = c.text_base.alpha(if clustered || dark { 0.06 } else { 0.045 });
     let bar_series: Vec<(Color, Vec<f64>)> = chart
         .series
@@ -192,7 +196,8 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
         }
         for &tick in &ticks {
             let y = to_y(tick);
-            shape = shape.segment([0.0, y], [w, y], 1.0, LineCap::Butt, grid_color);
+            let stroke = if tick <= 0.0 { baseline_color } else { grid_color };
+            shape = shape.segment([0.0, y], [w, y], 1.0, LineCap::Butt, stroke);
         }
         if period_count == 0 || scale_max <= 0.0 {
             return shape;
@@ -260,9 +265,10 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                             let val = values.get(i).copied().unwrap_or(0.0);
                             let height = baseline_y - to_y(val);
                             if height > 0.0 {
-                                shape = shape.rounded_rect(
+                                let r = radius.min(bw * 0.4).min(height * 0.5);
+                                shape = shape.rounded_rect_corners(
                                     [x + idx as f32 * width, baseline_y - height, bw, height],
-                                    radius.min(bw * 0.4),
+                                    [r, r, 0.0, 0.0],
                                     dim(*color, is_hovered),
                                 );
                             }
@@ -276,7 +282,7 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                             (v > 0.0).then_some((*color, v))
                         })
                         .collect();
-                    let seg_count = active.len();
+                    let mut visible: Vec<(f32, f32, Color)> = Vec::with_capacity(active.len());
                     let mut cum_val = 0.0f64;
                     for (seg_idx, (color, val)) in active.into_iter().enumerate() {
                         let y_bottom = to_y(cum_val);
@@ -289,10 +295,19 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                         let gap = if seg_idx > 0 && raw_h > 3.5 { 1.0 } else { 0.0 };
                         let seg_h = (raw_h - gap).max(1.5);
                         let seg_y = (y_bottom - gap - seg_h).max(PLOT_TOP);
-                        let seg_radius = if seg_idx + 1 == seg_count { radius } else { 1.25 };
-                        shape = shape.rounded_rect(
+                        visible.push((seg_y, seg_h, color));
+                    }
+                    let visible_len = visible.len();
+                    for (idx, (seg_y, seg_h, color)) in visible.into_iter().enumerate() {
+                        let corners = if idx + 1 == visible_len {
+                            let r = radius.min(seg_h * 0.5).min(bar_w * 0.45);
+                            [r, r, 0.0, 0.0]
+                        } else {
+                            [0.0; 4]
+                        };
+                        shape = shape.rounded_rect_corners(
                             [x, seg_y, bar_w, seg_h],
-                            seg_radius,
+                            corners,
                             dim(color, is_hovered),
                         );
                     }
@@ -382,26 +397,21 @@ fn build_header(chart: &BarChart, hover_idx: Option<usize>, k: &Kit) -> El {
 
     let part = |dot: Color, name: String, val: f64| {
         let (gap, dot_size, val_font) = if inline {
-            (5.0, 7.0, k.ty.small_medium.mono())
+            (5.0, 7.0, meta_medium_font(k))
         } else {
-            (4.0, 6.0, k.ty.small.mono())
+            (4.0, 6.0, meta_medium_font(k))
         };
         let label = if inline {
             meta_text(name, k)
         } else {
-            text(name).font(k.ty.small).color(c.text_muted).nowrap()
+            text(name).font(meta_font(k)).color(c.text_muted).nowrap()
         };
         row()
             .gap(gap)
             .center_y()
             .child(el().size(dot_size, dot_size).radius(dot_size * 0.5).fill(dot))
             .child(label)
-            .child(
-                text((chart.format_value)(val))
-                    .font(val_font)
-                    .color(c.text_base)
-                    .nowrap(),
-            )
+            .child(num((chart.format_value)(val), val_font, c.text_base).nowrap())
     };
 
     let (indices, rest, show_total, mut readout) = match chart.readout {
@@ -463,13 +473,8 @@ fn build_header(chart: &BarChart, hover_idx: Option<usize>, k: &Kit) -> El {
             row()
                 .gap(4.0)
                 .center_y()
-                .child(text("Total").font(k.ty.small).color(c.text_muted))
-                .child(
-                    text((chart.format_value)(total))
-                        .font(k.ty.small_medium.mono())
-                        .color(c.text_base)
-                        .nowrap(),
-                ),
+                .child(text("Total").font(meta_font(k)).color(c.text_muted))
+                .child(num((chart.format_value)(total), meta_medium_font(k), c.text_strong).nowrap()),
         );
     }
     header.child(readout)
@@ -501,12 +506,12 @@ fn build_y_axis(
                 row()
                     .h(14.0)
                     .center_y()
-                    .child(text(tick_label(tick)).font(k.ty.small.mono()).color(c.text_faint)),
+                    .child(num(tick_label(tick), meta_font(k), c.text_faint)),
             );
         }
         return axis;
     }
-    let tick_font = k.ty.small.mono();
+    let tick_font = meta_font(k);
     let tick_h = tick_font.line_height;
     let key_prefix = chart.y_tick_key_prefix;
     el().w(chart.axis_w)
@@ -514,9 +519,7 @@ fn build_y_axis(
         .shrink_by(0.0)
         .children(ticks.iter().enumerate().map(|(i, &tick)| {
             let top = plot_y(tick, scale_max, chart.plot_h) - tick_h * 0.5;
-            let mut lbl = text(tick_label(tick))
-                .font(tick_font)
-                .color(c.text_faint)
+            let mut lbl = num(tick_label(tick), tick_font, c.text_faint)
                 .nowrap()
                 .pin(None, Some(top), Some(6.0), None);
             if let Some(prefix) = key_prefix {
@@ -537,6 +540,7 @@ fn build_x_axis(chart: &BarChart, hover_idx: Option<usize>, k: &Kit) -> El {
                 first_key,
                 mid_key,
                 last_key,
+                show_all,
             } => {
                 let key = match i {
                     0 => Some(first_key),
@@ -544,21 +548,26 @@ fn build_x_axis(chart: &BarChart, hover_idx: Option<usize>, k: &Kit) -> El {
                     _ if i == period_count / 2 => Some(mid_key),
                     _ => None,
                 };
-                if let Some(key) = key {
-                    cell = cell.child(
-                        text(label.clone())
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .nowrap()
-                            .shrink_by(0.0)
-                            .key(key),
-                    );
+                if key.is_some() || show_all {
+                    let mut lbl = text(label.clone())
+                        .font(meta_font(k))
+                        .color(if hover_idx == Some(i) {
+                            c.text_base
+                        } else {
+                            c.text_faint
+                        })
+                        .nowrap()
+                        .shrink_by(0.0);
+                    if let Some(key) = key {
+                        lbl = lbl.key(key);
+                    }
+                    cell = cell.child(lbl);
                 }
             }
             XAxisMode::Every => {
                 cell = cell.child(
                     text(label.clone())
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(if hover_idx == Some(i) {
                             c.text_base
                         } else {
