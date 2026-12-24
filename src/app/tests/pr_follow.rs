@@ -25,7 +25,14 @@ fn about(number: u64, reason: &str) -> ClientEvent {
 /// What r3 asks for once `seconds` have gone by: `view` with or without comments, `checks`, or
 /// `lists`.
 fn asked(rt: &mut Runtime<AppState>, sent: &Receiver<ClientCommand>, seconds: f64) -> Vec<&'static str> {
-    let now = Instant::now() + Duration::from_secs_f64(seconds);
+    asked_at(rt, sent, Instant::now() + Duration::from_secs_f64(seconds))
+}
+
+fn asked_at(
+    rt: &mut Runtime<AppState>,
+    sent: &Receiver<ClientCommand>,
+    now: Instant,
+) -> Vec<&'static str> {
     rt.update(move |s, tx| {
         s.poll_pull_requests(now, tx);
     });
@@ -78,8 +85,13 @@ fn a_change_to_the_open_pull_request_is_read_a_moment_later() {
     assert!(rt.state.is_active_pr_on_screen());
     apply(&mut rt, about(1, "mutation"));
     assert_eq!(asked(&mut rt, &sent, 10.0), ["lists"], "another one, so only the lists");
+    let notified_at = Instant::now();
     apply(&mut rt, about(3795, "turn"));
-    assert_eq!(asked(&mut rt, &sent, 0.1), Vec::<&str>::new(), "r3 may be reading it already");
+    assert_eq!(
+        asked_at(&mut rt, &sent, notified_at + Duration::from_secs_f64(0.1)),
+        Vec::<&str>::new(),
+        "r3 may be reading it already"
+    );
     assert_eq!(asked(&mut rt, &sent, 10.0), ["view with comments"]);
     assert!(!active(&rt).loading, "nobody asked, so nothing says that it loads");
     assert_eq!(asked(&mut rt, &sent, 20.0), Vec::<&str>::new());
