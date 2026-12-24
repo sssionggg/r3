@@ -554,6 +554,13 @@ pub static ICON_BELL: Icon = Icon {
     body: r#"<path d="M3.26 15.33A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.67C19.41 13.96 18 12.5 18 8A6 6 0 0 0 6 8c0 4.5-1.41 5.96-2.74 7.33Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.27 21a2 2 0 0 0 3.46 0" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Lucide `Mail` icon.
+pub static ICON_MAIL: Icon = Icon {
+    name: "t3-mail",
+    view: 24.0,
+    body: r#"<rect width="20" height="16" x="2" y="4" rx="2" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Lucide `Share` icon (box with upward arrow).
 pub static ICON_SHARE: Icon = Icon {
     name: "t3-share",

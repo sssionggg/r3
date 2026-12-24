@@ -503,6 +503,7 @@ const GROUPS: [(&str, Shortcuts); 5] = [
             (&["⇧⌘[", "⇧⌘]"], "Previous and next thread in the list"),
             (&["⇧⌘P"], "Pin or unpin this thread"),
             (&["⇧⌘S"], "Settle or reopen this thread"),
+            (&["⇧⌘U"], "Mark this thread unread or read"),
             (&["⌥⌘↑", "⌥⌘↓"], "Move this thread up or down the list"),
             (&["⌘Z", "⇧⌘Z"], "Undo or redo the last sidebar thread change"),
         ],

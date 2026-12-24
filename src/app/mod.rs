@@ -2324,6 +2324,7 @@ impl AppState {
         )
         .min_size((480.0, 420.0))
         .chrome(POPOUT_WINDOW_CHROME)
+        .on_key(crate::ui::popout::handle_popout_key)
         .on_focus(|s, focused, tx| s.handle_popout_focus(focused, tx))
         .on_close(|s, tx| s.handle_popout_closed(tx));
 

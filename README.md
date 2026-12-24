@@ -204,6 +204,7 @@ cargo run -- --snap /tmp/r3-draft.png --size 940x620 --scale 1 --scene draft-nar
 | `⌘\` / `⌥⌘I` | Toggle the right panel |
 | `D` / `F` / `P` / `L` / `S` / `T` / `B` / `G` | Open a side panel while the panel list is showing |
 | `⌥⌘↑` / `⌥⌘↓` | Move the selected thread up or down in the sidebar |
+| `⇧⌘U` | Mark the active thread unread or read |
 | `⇧⌘I` | Open Approvals Inbox (everything waiting on you across threads) |
 | `⇧⌘,` | Connect / Switch Environment |
 | `⌘,` | Settings, Providers & Access Control |

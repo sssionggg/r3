@@ -75,6 +75,14 @@ impl<'a> PaletteCmdBuilder<'a> {
             | SnoozeThreadCustom
             | MoveThread { .. }
             | ForkThread => self.writable && self.in_chat && !self.draft,
+            ToggleUnreadThread => {
+                self.in_chat
+                    && !self.draft
+                    && self
+                        .app
+                        .active_thread()
+                        .is_some_and(|t| self.app.can_toggle_thread_unread(t))
+            }
             ShareGuestLink => self.app.can_share_guest_link() && self.in_chat && !self.draft,
             ToggleModelPicker | TogglePlanMode => self.writable && self.in_chat && self.has_active,
             StashDraft => {
@@ -414,12 +422,14 @@ impl AppState {
             );
             let plan_title = if thr.interaction_mode == "plan" { "Switch to Build mode" } else { "Switch to Plan mode" };
             let settle_title = if thr.is_settled() { "Reopen thread" } else { "Settle thread" };
+            let unread_title = if self.is_thread_unread(thr) { "Mark thread read" } else { "Mark thread unread" };
             let pin_title = if thr.is_pinned() { "Unpin thread" } else { "Pin thread" };
             let archive_title = if thr.is_archived() { "Unarchive thread" } else { "Archive thread" };
             let voice_title = if self.speech_listening { "Stop voice dictation" } else { "Start voice dictation" };
             b.push_group("Current thread", &[
                 cmd("cmd-plan-mode", plan_title, "Toggle between building and planning", Some("⇧⌘A"), TogglePlanMode),
                 cmd("cmd-settle", settle_title, "Move active thread to or from the Settled shelf", Some("⇧⌘S"), ToggleSettleThread),
+                cmd("cmd-mark-unread", unread_title, "Mark this thread as unread or read", Some("⇧⌘U"), ToggleUnreadThread),
                 cmd("cmd-snooze-1h", "Snooze thread for 1 hour", "Hide until later in the Snoozed shelf", None, SnoozeThreadPreset("1h")),
                 cmd("cmd-snooze-tomorrow", "Snooze thread until tomorrow", "Wake tomorrow at 9:00 AM", None, SnoozeThreadPreset("tomorrow")),
                 cmd("cmd-snooze-custom", "Snooze thread until…", "Type a time, such as 1h30m, 14:30 or tomorrow 09:00", None, SnoozeThreadCustom),
@@ -1029,6 +1039,7 @@ impl AppState {
             PaletteAction::ToggleModelPicker => self.toggle_model_picker(),
             PaletteAction::TogglePlanMode => self.toggle_interaction_mode(),
             PaletteAction::ToggleSettleThread => self.toggle_settle_active_thread(),
+            PaletteAction::ToggleUnreadThread => self.toggle_active_thread_unread(),
             PaletteAction::SnoozeThreadPreset(preset) => {
                 if let Some(tid) = self.selected_thread.clone() {
                     self.snooze_thread_preset(&tid, preset);
@@ -1704,6 +1715,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('p') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         s.toggle_file_picker(tx);
         s.apply_pending_layout_effects(tx);
+        return true;
+    }
+    if ev.is_command('u') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if s.on_threads_page() && !tx.key_repeat() {
+            s.toggle_active_thread_unread();
+        }
         return true;
     }
     if ev.is_command('u') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {

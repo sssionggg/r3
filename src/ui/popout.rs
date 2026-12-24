@@ -229,3 +229,23 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         false
     })
 }
+
+pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    let Some(tid) = tx.window_key().and_then(thread_id_from_window_key).map(str::to_owned) else {
+        return false;
+    };
+    if s.pending_rollback
+        .as_ref()
+        .is_some_and(|p| p.in_popout && p.target.thread_id == tid)
+        || s.runtime_requests.popout_reviews.contains_key(&tid)
+    {
+        return false;
+    }
+    if ev.is_command('u') && ev.mods.shift && !ev.mods.alt {
+        if !tx.key_repeat() {
+            s.toggle_thread_unread(&tid);
+        }
+        return true;
+    }
+    false
+}
