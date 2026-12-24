@@ -1,0 +1,1491 @@
+#![forbid(unsafe_code)]
+
+pub mod annotate;
+pub mod automations_view;
+pub mod browser;
+pub mod composer;
+pub mod custom;
+pub mod dialogs;
+pub mod diff_view;
+pub mod files_view;
+pub mod inspector;
+pub(crate) mod issue_view;
+pub(crate) mod line_notes;
+pub mod native_menus;
+pub mod popout;
+pub mod pr_detail_view;
+pub mod pr_page;
+pub mod pr_review;
+pub mod prs_issues_view;
+pub mod rail;
+pub mod right_panel;
+pub mod sidebar;
+pub mod terminal;
+pub mod theme;
+pub mod timeline;
+pub mod usage_view;
+
+use rune::{Color, Cursor, Cx, El, IntoPressHandler, SurfaceFit, Tx, col, el, icon, row, text};
+use rune_kit::shell::{INSPECTOR, SidebarToggle, SplitView, Toolbar};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Tooltip,
+};
+
+use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
+use crate::ui::theme::{
+    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_DOCK_CARD, ICON_IMAGE, ICON_PANEL_BOTTOM,
+    ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, loading_spinner, status_dot,
+};
+
+/// Below this the toolbar's buttons lose their names.
+const TOOLBAR_LABELS_W: f32 = 760.0;
+/// Below this the button of the project's script has no name either, which can be a long one.
+const TOOLBAR_SCRIPT_W: f32 = 960.0;
+
+/// The width the breadcrumb gives a project's name, or `None` when the title needs the room.
+fn breadcrumb_project_w(toolbar_w: f32, script_w: f32, has_parent: bool) -> Option<f32> {
+    // The buttons on both sides, with the names some of them show.
+    let buttons = if toolbar_w >= TOOLBAR_LABELS_W { 430.0 } else { 300.0 };
+    let room = toolbar_w - buttons - script_w;
+    let needed = if has_parent { 330.0 } else { 220.0 };
+    (room >= needed).then(|| (room * 0.35).clamp(80.0, 220.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_icon_btn<M>(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    shortcut: &'static str,
+    active: bool,
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+    k: &Kit,
+) -> El {
+    icon_tooltip(
+        IconButton::new(glyph)
+            .label(label)
+            .control_size(ControlSize::Small)
+            .variant(if active {
+                IconButtonVariant::Neutral
+            } else {
+                IconButtonVariant::GhostMuted
+            })
+            .disabled(disabled)
+            .on_press(on_press)
+            .build(k),
+        key,
+        label,
+        Some(shortcut),
+        Placement::Bottom,
+    )
+}
+
+/// Runs one of the project's scripts, and offers the others.
+fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let script = s.main_script().filter(|_| s.can("terminal:operate"))?;
+    let enabled = s.can_open_terminal();
+    let ink = if enabled { c.icon_muted } else { c.text_faint.alpha(0.45) };
+    let part = |label: String| {
+        let part = row().role("button").label(label).h(26.0).center_y();
+        if enabled {
+            part.tab_stop(k).cursor(Cursor::Pointer).hover_fill(c.layer_02)
+        } else {
+            part.aria_disabled(true)
+        }
+    };
+    let name = (width >= TOOLBAR_SCRIPT_W).then(|| {
+        text(script.name.clone())
+            .max_w(130.0)
+            .font(k.ty.small_medium)
+            .color(if enabled { c.text_muted } else { c.text_faint.alpha(0.6) })
+            .truncate()
+    });
+    let mut run = part(format!("Run {}", script.name))
+        .px(6.0)
+        .gap(5.0)
+        .radius(6.0)
+        .child(icon(&theme::ICON_PLAY, 12.0).color(ink))
+        .children(name);
+    if enabled {
+        let id = script.id.clone();
+        run = run.on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.run_script(&id);
+            s.apply_pending_layout_effects(tx);
+        });
+    }
+    // What a click runs, since only its name is on the button. Flatten multi-line scripts and
+    // strip control characters so hidden lines or escape sequences are visible in the tooltip.
+    let flattened: String = script
+        .command
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ; ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let mut shown: String = flattened.chars().take(160).collect();
+    if shown.len() < flattened.len() {
+        shown.push('…');
+    }
+    let run = icon_tooltip(
+        run,
+        "toolbar-run-script",
+        format!("Run {}: {shown}", script.name),
+        None,
+        Placement::Bottom,
+    );
+    let more = (s.project_scripts().len() > 1).then(|| {
+        let mut more = part("Project scripts".to_owned())
+            .px(3.0)
+            .radius(6.0)
+            .child(icon(&theme::ICON_CHEVRON_DOWN, 11.0).color(ink));
+        if enabled {
+            more = more.on_press(|s: &mut AppState, tx: &mut Tx| {
+                native_menus::open_scripts_menu(s, tx);
+            });
+        }
+        icon_tooltip(more, "toolbar-scripts-menu", "Project scripts", None, Placement::Bottom)
+    });
+    Some(row().key("toolbar-scripts").center_y().shrink_by(0.0).child(run).children(more))
+}
+
+fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
+    let c = &k.c;
+    let active = s.active_thread();
+    let project_name = active
+        .and_then(|t| s.project_for(&t.project_id))
+        .map(|p| p.title.clone());
+    let title = active
+        .map(|t| crate::protocol::single_line_title(&t.title))
+        .or_else(|| {
+            s.selected_thread
+                .as_deref()
+                .and_then(|tid| s.subagent_record_for_child(tid))
+                .and_then(|r| r.title.clone())
+                .map(|t| {
+                    crate::protocol::single_line_title(
+                        &crate::protocol::format_subagent_display_title(&t),
+                    )
+                })
+        })
+        .unwrap_or_else(|| {
+            if s.selected_thread.is_some() {
+                "Loading thread…".to_owned()
+            } else {
+                "r3".to_owned()
+            }
+        });
+
+    let parent_thread = active
+        .and_then(|t| t.lineage.as_ref())
+        .and_then(|l| l.parent_thread_id.as_deref())
+        .and_then(|pid| {
+            s.threads
+                .iter()
+                .chain(s.archived_threads.iter())
+                .find(|t| t.id == pid)
+                .map(|t| (t.id.clone(), crate::protocol::single_line_title(&t.title)))
+        });
+
+    // Electron top-level history navigation (`←` `→`) + `ChatHeader` breadcrumb (`[JR] project / title`).
+    let can_back = s.can_navigate_back();
+    let can_forward = s.can_navigate_forward();
+    let nav_group = row()
+        .gap(2.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(toolbar_icon_btn(
+            "nav-back",
+            &ICON_ARROW_LEFT,
+            "Navigate back",
+            "⌘[",
+            false,
+            !can_back,
+            |s: &mut AppState, tx: &mut Tx| {
+                if s.navigate_thread_back() {
+                    s.apply_pending_layout_effects(tx);
+                }
+            },
+            k,
+        ))
+        .child(toolbar_icon_btn(
+            "nav-forward",
+            &ICON_ARROW_RIGHT,
+            "Navigate forward",
+            "⌘]",
+            false,
+            !can_forward,
+            |s: &mut AppState, tx: &mut Tx| {
+                if s.navigate_thread_forward() {
+                    s.apply_pending_layout_effects(tx);
+                }
+            },
+            k,
+        ));
+
+    let mut leading_group = row()
+        .key("toolbar-leading")
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .child(nav_group)
+        .child(theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0));
+
+    let hub_title = match s.active_tab {
+        WorkspaceTab::PullRequests => Some(("Pull requests & issues".to_owned(), false)),
+        WorkspaceTab::Automations => Some(("Automations".to_owned(), false)),
+        WorkspaceTab::Usage => Some(("Usage".to_owned(), false)),
+        WorkspaceTab::Panel => Some((s.panel_page_title(), true)),
+        WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => None,
+    };
+    if let Some((hub_title, truncate)) = hub_title {
+        let mut label = text(hub_title)
+            .key("toolbar-hub-title")
+            .font(k.ty.ui_medium)
+            .color(c.text_base);
+        if truncate {
+            label = label.truncate();
+        }
+        leading_group = leading_group.child(label);
+        if s.active_tab == WorkspaceTab::Usage && s.can("orchestration:read") {
+            leading_group = leading_group.child(usage_view::recaps::buttons(true, "usage", k));
+        }
+    } else {
+        if let Some(proj) = project_name {
+            leading_group = leading_group.child(
+                sidebar::project_monogram_badge(&proj, 16.0, k).key("toolbar-proj-icon"),
+            );
+            // The monogram already names the project, so in a tight toolbar its name makes way
+            // for the title. Where there is room for it, the title is what shortens.
+            let script_w = match s.main_script() {
+                None => 0.0,
+                Some(_) if width >= TOOLBAR_SCRIPT_W => 180.0,
+                Some(_) => 45.0,
+            };
+            if let Some(max_w) = breadcrumb_project_w(width, script_w, parent_thread.is_some()) {
+                leading_group = leading_group
+                    .child(
+                        text(proj)
+                            .key("toolbar-proj-name")
+                            .max_w(max_w)
+                            .font(k.ty.ui)
+                            .color(c.text_muted)
+                            .truncate()
+                            // After `truncate`, which lets the text shrink.
+                            .shrink_by(0.0),
+                    )
+                    .child(
+                        text("/")
+                            .key("toolbar-proj-sep")
+                            .shrink_by(0.0)
+                            .font(k.ty.ui)
+                            .color(c.text_faint),
+                    );
+            }
+        }
+        if let Some((parent_id, parent_title)) = parent_thread {
+            leading_group = leading_group
+                .child(
+                    row()
+                        .key("toolbar-parent-thread")
+                        .role("button")
+                        .label(format!("Open parent thread: {parent_title}"))
+                        .px(3.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .tab_stop(k)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .shrink()
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.select_thread(parent_id.clone());
+                            s.apply_pending_layout_effects(tx);
+                        })
+                        .child(
+                            text(parent_title)
+                                .max_w((width * 0.18).min(180.0))
+                                .font(k.ty.ui)
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text("/")
+                        .key("toolbar-parent-sep")
+                        .font(k.ty.ui)
+                        .color(c.text_faint),
+                );
+        }
+        leading_group = leading_group.child(
+            text(title)
+                .key("toolbar-thread-title")
+                .min_w(0.0)
+                .shrink()
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .truncate(),
+        );
+        if let Some(thr) = active {
+            let child = s.child_ask_for(&thr.id);
+            if let Some((label, color)) = theme::thread_attention_with(thr, child, k) {
+                leading_group = leading_group.child(
+                    row()
+                        .key("toolbar-thread-status")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .shrink_by(0.0)
+                        .fill(color.alpha(0.12))
+                        .child(text(label).font(k.ty.small_medium).color(color)),
+                );
+            } else if thr.is_busy() {
+                leading_group = leading_group.child(status_dot(c.text_accent));
+            }
+        }
+    }
+
+    let right_panel_open = s.is_right_panel_open();
+
+    // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
+    // Command Palette (⌘K) + Thread Details card (⇧⌘D) + Terminal drawer (⌘J) + Tabbed Right Panel (⌘\).
+    let has_card = active.is_some()
+        && !s.is_active_thread_draft_hero()
+        && matches!(
+            s.active_tab,
+            WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files
+        );
+    let card_toggle = has_card.then(|| {
+        toolbar_icon_btn(
+            "thread-card-toggle",
+            &ICON_DOCK_CARD,
+            "Toggle thread details",
+            "⇧⌘D",
+            s.thread_card_shown(),
+            false,
+            |s: &mut AppState| s.toggle_thread_workspace_card(),
+            k,
+        )
+    });
+    let palette_trigger = row()
+        .role("button")
+        .tab_stop(k)
+        .label("Open command palette")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(7.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .hover_fill(c.layer_02)
+        .on_press(|s: &mut AppState| s.open_modal(ActiveModal::CommandPalette))
+        .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
+        .children(
+            (width >= TOOLBAR_LABELS_W).then(|| text("Commands").font(k.ty.small_medium).color(c.text_base)),
+        )
+        .child(text("⌘K").font(k.ty.small).color(c.text_muted));
+    let workspace_actions = has_card.then(|| {
+        let action = |tab, glyph: &'static rune::Icon, label: &'static str, key, shortcut| {
+            let selected = right_panel_open
+                && s.active_right_panel_surface()
+                    .is_some_and(|surface| surface.id.eq_ignore_ascii_case(label));
+            let mut button = row()
+                .role("button")
+                .tab_stop(k)
+                .label(label)
+                .h(26.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .fill(if selected {
+                    c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.switch_tab(tab);
+                    s.apply_pending_layout_effects(tx);
+                })
+                .child(icon(glyph, 14.0).color(if selected { c.text_base } else { c.icon_muted }));
+            if width >= TOOLBAR_LABELS_W {
+                button = button.child(text(label).font(k.ty.small_medium).color(if selected {
+                    c.text_base
+                } else {
+                    c.text_muted
+                }));
+            }
+            icon_tooltip(button, key, label, Some(shortcut), Placement::Bottom)
+        };
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(action(
+                WorkspaceTab::Diff,
+                &theme::ICON_DIFF,
+                "Diff",
+                "toolbar-diff",
+                "⌘5",
+            ))
+            .child(action(
+                WorkspaceTab::Files,
+                &theme::ICON_FOLDER,
+                "Files",
+                "toolbar-files",
+                "⌘6",
+            ))
+            .child(theme::v_rule(k).key("toolbar-actions-div").h(14.0))
+    });
+    let trailing_group = row()
+        .shrink_by(0.0)
+        .children(workspace_actions)
+        .gap(3.0)
+        .center_y()
+        .child(icon_tooltip(
+            palette_trigger,
+            "palette-toggle",
+            "Open command palette",
+            Some("⌘K"),
+            Placement::Bottom,
+        ));
+    if s.needs_connection() && s.on_threads_page() {
+        return Toolbar::new()
+            .label("Workspace toolbar")
+            .leading(text("r3").font(k.ty.ui_medium).color(c.text_base))
+            .trailing(trailing_group);
+    }
+    let trailing_group = if s.on_threads_page() {
+        trailing_group
+            .children(has_card.then(|| script_button(s, width, k)).flatten())
+            .children(card_toggle)
+            .child(toolbar_icon_btn(
+                "terminal-toggle",
+                &ICON_PANEL_BOTTOM,
+                "Toggle terminal drawer",
+                "⌘J",
+                s.terminal_host().is_some(),
+                false,
+                |s: &mut AppState| s.toggle_terminal(),
+                k,
+            ))
+            .children(s.has_right_panel_page().then(|| {
+                toolbar_icon_btn(
+                    "inspector-toggle",
+                    &INSPECTOR,
+                    "Toggle right panel",
+                    "⌘\\",
+                    right_panel_open,
+                    false,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.toggle_right_panel();
+                        s.apply_pending_layout_effects(tx);
+                    },
+                    k,
+                )
+            }))
+    } else {
+        trailing_group
+    };
+
+    Toolbar::new()
+        .label("Workspace toolbar")
+        .leading(leading_group)
+        .trailing(trailing_group)
+}
+
+fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(tip) = s.active_tooltip.as_ref() else {
+        return;
+    };
+    if let Some(tid) = tip
+        .anchor_key
+        .strip_prefix("side-chat-send/")
+        .or_else(|| tip.anchor_key.strip_prefix("side-chat-model-trigger/"))
+        .or_else(|| tip.anchor_key.strip_prefix("side-chat-add/"))
+        .or_else(|| tip.anchor_key.strip_prefix("side-chat-delete/"))
+        && s.active_right_panel_side_chat_id() != Some(tid)
+    {
+        return;
+    }
+    if let Some(tid) = tip
+        .anchor_key
+        .strip_prefix("row-snooze/")
+        .or_else(|| tip.anchor_key.strip_prefix("row-settle/"))
+        .or_else(|| tip.anchor_key.strip_prefix("row-unsettle/"))
+        .or_else(|| tip.anchor_key.strip_prefix("row-unsnooze/"))
+    {
+        if !s.is_thread_list_visible()
+            || s.sidebar_hovered_thread.as_deref() != Some(tid)
+            || !s.can("orchestration:operate")
+        {
+            return;
+        }
+        let Some(thr) = s.threads.iter().find(|t| t.id == tid) else {
+            return;
+        };
+        let valid_state = if tip.anchor_key.starts_with("row-unsnooze/") {
+            thr.is_snoozed()
+        } else if tip.anchor_key.starts_with("row-unsettle/") {
+            thr.is_settled()
+        } else if tip.anchor_key.starts_with("row-snooze/") {
+            !thr.is_snoozed() && s.can_snooze_thread(thr)
+        } else {
+            !thr.is_snoozed() && !thr.is_settled() && s.can_settle_thread(thr)
+        };
+        if !valid_state {
+            return;
+        }
+    }
+    if tip.anchor_key.starts_with("pr-page/") && s.active_tab != WorkspaceTab::PullRequests {
+        return;
+    }
+    let c = &k.c;
+    let mut content = row().key("icon-tooltip-body").gap(6.0).center_y().child(
+        text(tip.action.clone())
+            .font(k.ty.small_medium)
+            .color(c.text_base),
+    );
+    if let Some(sc) = tip.shortcut {
+        content = content.child(theme::key_cap_mono(sc, k));
+    }
+    Tooltip::new("icon-tooltip")
+        .anchor_key(tip.anchor_key.clone())
+        .placement(tip.placement)
+        .gutter(6.0)
+        .open(true)
+        .child(content)
+        .build_overlay(k, layer);
+}
+
+const LIGHTBOX_BAR_H: f32 = 48.0;
+const LIGHTBOX_PAD: [f32; 2] = [28.0, 24.0];
+
+/// The size an image of `dims` pixels takes at `Fit` in a window: as large as fits under the bar,
+/// never larger than itself. Before it has loaded, the whole room.
+fn lightbox_fit(dims: Option<[u32; 2]>, window: (f32, f32)) -> (f32, f32) {
+    let room_w = (window.0 - LIGHTBOX_PAD[0] * 2.0).max(1.0);
+    let room_h = (window.1 - LIGHTBOX_BAR_H - LIGHTBOX_PAD[1] * 2.0).max(1.0);
+    match dims {
+        Some([w, h]) if w > 0 && h > 0 => {
+            let (w, h) = (w as f32, h as f32);
+            let scale = (room_w / w).min(room_h / h).min(1.0);
+            ((w * scale).max(1.0), (h * scale).max(1.0))
+        }
+        _ => (room_w.min(920.0), room_h.min(620.0)),
+    }
+}
+
+fn mount_image_lightbox(
+    s: &AppState,
+    window: (f32, f32),
+    titlebar_inset: f32,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let Some(lb) = s.image_lightbox.as_ref() else {
+        return;
+    };
+    let c = &k.c;
+    let dims = lb.image.size();
+    let gallery = s.active_thread_lightbox_images();
+    let gallery_pos = gallery.iter().position(|(key, _)| key == &lb.cache_key);
+    let zoom_pct = (lb.zoom * 100.0).round() as u32;
+    let zoomed = (lb.zoom - 1.0).abs() > 0.01;
+
+    let mut top_bar = row()
+        .key("image-lightbox-bar")
+        .w_full()
+        .h(LIGHTBOX_BAR_H)
+        // Clear of the window's own buttons.
+        .pl((titlebar_inset + 8.0).max(16.0))
+        .pr(16.0)
+        .gap(10.0)
+        .center_y()
+        .fill(Color::BLACK)
+        .border(1.0, Color::WHITE.alpha(0.08))
+        .on_press(|_: &mut AppState| {})
+        .child(icon(&ICON_IMAGE, 15.0).color(Color::WHITE.alpha(0.85)))
+        .child(
+            text(lb.title.clone())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.ui_medium)
+                .color(Color::WHITE)
+                .truncate(),
+        );
+
+    if let Some([w, h]) = dims
+        && w > 0
+        && h > 0
+    {
+        top_bar = top_bar.child(
+            text(format!("{w} × {h}"))
+                .font(k.ty.small.mono())
+                .color(Color::WHITE.alpha(0.55)),
+        );
+    }
+
+    let lightbox_btn = |key: &'static str, label: &'static str, square: bool, child: El| {
+        let btn = row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(label)
+            .radius(6.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .fill(Color::WHITE.alpha(0.08))
+            .hover_fill(Color::WHITE.alpha(0.2))
+            .child(child);
+        if square {
+            btn.size(28.0, 28.0)
+        } else {
+            btn.h(28.0).px(8.0)
+        }
+    };
+
+    if let Some(pos) = gallery_pos
+        && gallery.len() >= 2
+    {
+        top_bar = top_bar
+            .child(
+                lightbox_btn(
+                    "image-lightbox-prev",
+                    "Previous image (←)",
+                    true,
+                    icon(&ICON_ARROW_LEFT, 13.0).color(Color::WHITE),
+                )
+                .on_press(|s: &mut AppState| {
+                    s.step_image_lightbox(-1);
+                }),
+            )
+            .child(
+                text(format!("{} / {}", pos + 1, gallery.len()))
+                    .font(k.ty.small.mono())
+                    .color(Color::WHITE.alpha(0.75)),
+            )
+            .child(
+                lightbox_btn(
+                    "image-lightbox-next",
+                    "Next image (→)",
+                    true,
+                    icon(&ICON_ARROW_RIGHT, 13.0).color(Color::WHITE),
+                )
+                .on_press(|s: &mut AppState| {
+                    s.step_image_lightbox(1);
+                }),
+            );
+    }
+
+    top_bar = top_bar
+        .child(
+            lightbox_btn(
+                "image-lightbox-zoom-out",
+                "Zoom out (-)",
+                true,
+                text("−").font(k.ty.ui_medium).color(Color::WHITE),
+            )
+            .on_press(|s: &mut AppState| s.adjust_image_lightbox_zoom(-0.25)),
+        )
+        .child(
+            lightbox_btn(
+                "image-lightbox-zoom-reset",
+                "Reset zoom (0)",
+                false,
+                text(if zoomed {
+                    format!("{zoom_pct}%")
+                } else {
+                    "Fit".to_owned()
+                })
+                .font(k.ty.small.mono())
+                .color(Color::WHITE.alpha(0.9)),
+            )
+            .on_press(|s: &mut AppState| s.reset_image_lightbox_zoom()),
+        )
+        .child(
+            lightbox_btn(
+                "image-lightbox-zoom-in",
+                "Zoom in (+)",
+                true,
+                icon(&ICON_PLUS, 13.0).color(Color::WHITE),
+            )
+            .on_press(|s: &mut AppState| s.adjust_image_lightbox_zoom(0.25)),
+        )
+        .child(
+            lightbox_btn(
+                "image-lightbox-close",
+                "Close image viewer (Esc)",
+                true,
+                icon(&ICON_CLOSE, 14.0).color(Color::WHITE),
+            )
+            .fill(Color::WHITE.alpha(0.12))
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.close_image_lightbox();
+                s.apply_pending_layout_effects(tx);
+            }),
+        );
+
+    let (base_w, base_h) = lightbox_fit(dims, window);
+    let disp_w = base_w * lb.zoom;
+    let disp_h = base_h * lb.zoom;
+
+    // Offset from the centered position, bounded independently on each axis.
+    let center = [(window.0 - disp_w) / 2.0, (window.1 - LIGHTBOX_BAR_H - disp_h) / 2.0];
+    let bounds = center.map(f32::abs);
+    let clamp = move |[x, y]: [f32; 2]| {
+        [x.clamp(-bounds[0], bounds[0]), y.clamp(-bounds[1], bounds[1])]
+    };
+    let pan = clamp(lb.pan);
+    let mut img_frame = col()
+        .key("image-lightbox-frame")
+        .absolute(center[0] + pan[0], center[1] + pan[1])
+        .size(disp_w, disp_h)
+        .radius(10.0)
+        .fill(c.bg_deep)
+        .border(1.0, Color::WHITE.alpha(0.14))
+        .clip_rounded(10.0)
+        .drop_shadow(0.0, 18.0, 48.0, Color::BLACK.alpha(0.65))
+        .on_press(|_: &mut AppState| {})
+        .child(
+            el().key("image-lightbox-pixels")
+                .size(disp_w, disp_h)
+                .pixels_fit(lb.image.pixels(), SurfaceFit::Fit),
+        );
+
+    if lb.zoom > 1.0 {
+        img_frame = img_frame
+            .cursor(Cursor::Grab)
+            .on_drag(move |s: &mut AppState, drag, _| {
+                if let Some(lb) = &mut s.image_lightbox {
+                    if drag.phase == rune::Phase::Down {
+                        drag.data_xy = clamp(lb.pan);
+                    }
+                    lb.pan = clamp([drag.data_xy[0] + drag.dx, drag.data_xy[1] + drag.dy]);
+                }
+            })
+            .on_wheel(move |s: &mut AppState, ev, _| {
+                if let Some(lb) = &mut s.image_lightbox {
+                    let [x, y] = clamp(lb.pan);
+                    lb.pan = clamp([x + ev.dx, y + ev.dy]);
+                }
+                true
+            });
+    }
+    let stage = col()
+        .key("image-lightbox-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .child(img_frame);
+
+    layer.push(
+        col()
+            .key("image-lightbox-scrim")
+            .role("dialog")
+            .label("Image viewer")
+            .modal(false, AppState::close_image_lightbox)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            // Solid: at any opacity under that, the words behind it can be read.
+            .fill(Color::srgb(0x0a0a0c))
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.close_image_lightbox();
+                s.apply_pending_layout_effects(tx);
+            })
+            .child(top_bar)
+            .child(stage),
+    );
+}
+
+/// The ⌘Q hint shown while confirming quit.
+pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
+    let double_click_only =
+        s.quit_mode() == crate::storage::QuitConfirmationMode::DoubleClick;
+    let label = if double_click_only {
+        "Press ⌘Q again to quit"
+    } else {
+        "Hold ⌘Q or press again to quit"
+    };
+    let mut pill = col()
+        .px(18.0)
+        .py(12.0)
+        .gap(6.0)
+        .radius(12.0)
+        .fill(Color::BLACK)
+        .border(1.0, k.c.border_strong.alpha(0.6))
+        .drop_shadow(0.0, 10.0, 32.0, Color::BLACK.alpha(0.5))
+        .child(
+            text(label)
+                .font(k.ty.body_medium)
+                .color(Color::WHITE),
+        );
+    let losses = s.unsaved_work_items(false);
+    let lost = if losses.is_empty() {
+        None
+    } else if losses.len() == 1 && s.unsaved_file_count() > 0 {
+        match s.unsaved_file_count() {
+            1 => Some("Unsaved edits to a file will be lost".to_owned()),
+            n => Some(format!("Unsaved edits to {n} files will be lost")),
+        }
+    } else {
+        Some(AppState::format_unsaved_work_summary(&losses))
+    };
+    pill = pill.children(
+        lost.map(|line| text(line).font(k.ty.ui).color(Color::WHITE.alpha(0.72))),
+    );
+    row()
+        .key("quit-hold-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .inert()
+        .child(pill)
+}
+
+pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &mut Vec<El>) {
+    let c = &k.c;
+    let max_toast_w = (win_w - 32.0).clamp(0.0, 420.0);
+    let shadow_alpha = if theme::is_dark(k) { 0.5 } else { 0.18 };
+    let floating_toast =
+        |key: &'static str, border: Color, gap: f32, leading: El, message: String, wrap: bool| {
+            let msg = text(message)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small_medium)
+                .color(c.text_base);
+            row()
+                .key(key)
+                .on_press(|_: &mut AppState| {})
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(gap)
+                .radius(10.0)
+                .center_y()
+                .fill(c.layer_01)
+                .border(1.0, border)
+                .drop_shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(shadow_alpha))
+                .child(leading)
+                .child(if wrap { msg.wrap() } else { msg.truncate() })
+        };
+    let mut toasts: Vec<El> = Vec::new();
+
+    if s.connection.is_offline_or_reconnecting() {
+        let host_name = match &s.connection {
+            ConnectionState::Offline { label, .. } if !label.trim().is_empty() => label.clone(),
+            _ if !s.environment.label.trim().is_empty() => s.environment.label.clone(),
+            ConnectionState::Connected { base_url, .. } => {
+                crate::ui::theme::compact_host(base_url).to_owned()
+            }
+            _ => "server".to_owned(),
+        };
+        let offline_msg = if s.last_network_online == Some(false) {
+            format!("Offline — reconnecting to {host_name}…")
+        } else {
+            format!("Reconnecting to {host_name}…")
+        };
+        toasts.push(
+            floating_toast(
+                "banner-offline",
+                c.warning.border.alpha(0.75),
+                8.0,
+                loading_spinner(13.0, c.warning.fg),
+                offline_msg,
+                false,
+            )
+            .child(
+                Button::new("Reconnect")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.reconnect_now())
+                    .build(k)
+                    .key("banner-offline-retry"),
+            )
+            .child(
+                Button::new("Switch")
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
+                    .build(k)
+                    .key("banner-offline-connect"),
+            ),
+        );
+    }
+
+    if let Some(err) = s.error_banner.as_ref() {
+        toasts.push(
+            row()
+                .key("banner-error")
+                .on_press(|_: &mut AppState| {})
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(9.0)
+                .radius(10.0)
+                .center_y()
+                .fill(c.layer_01)
+                .border(1.0, c.danger.border.alpha(0.8))
+                .drop_shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(shadow_alpha))
+                .child(status_dot(c.danger.fg).shrink_by(0.0))
+                .child(
+                    col()
+                        .key("banner-error-message")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .max_h(120.0)
+                        .scroll(rune::ScrollSpec::default())
+                        .child(
+                            text(err.clone())
+                                .w_full()
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    theme::small_button("banner-error-copy", "Copy", ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            if let Some(error) = &s.error_banner {
+                                tx.copy(error.clone());
+                            }
+                        })
+                        .build(k),
+                )
+                .child(
+                    theme::close_icon_btn(22.0, "Dismiss error", k)
+                        .key("banner-error-dismiss")
+                        .tab_stop(k)
+                        .on_press(|s: &mut AppState| s.clear_error_banner()),
+                ),
+        );
+    }
+    if let Some(notice) = s.notice_banner.as_ref() {
+        let mut toast = floating_toast(
+            "banner-notice",
+            c.border_strong.alpha(0.75),
+            9.0,
+            status_dot(c.info.fg).shrink_by(0.0),
+            notice.clone(),
+            true,
+        );
+        if let Some(undo_id) = s.notice_banner_undo_id
+            && s.notice_banner_undo_for.as_deref() == Some(notice.as_str())
+            && s.can_undo_sidebar_entry(undo_id)
+        {
+            toast = toast.child(
+                row()
+                    .key("banner-notice-undo")
+                    .role("button")
+                    .tab_stop(k)
+                    .label("Undo sidebar change (⌘Z)")
+                    .h(22.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(c.layer_02)
+                    .hover_fill(c.layer_03)
+                    .border(1.0, c.border_base)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState| {
+                        s.undo_sidebar_entry_by_id(undo_id);
+                    })
+                    .child(
+                        text("Undo")
+                            .font(k.ty.small_medium)
+                            .color(c.text_strong),
+                    ),
+            );
+        }
+        if s.announces_page() {
+            toast = toast.child(
+                theme::small_button("banner-notice-show-page", "Show", ButtonVariant::Outline)
+                    .on_press(|s: &mut AppState| s.open_right_panel_browser())
+                    .build(k),
+            );
+        }
+        toast = toast.child(
+            theme::close_icon_btn(22.0, "Dismiss notice", k)
+                .key("banner-notice-dismiss")
+                .tab_stop(k)
+                .on_press(|s: &mut AppState| s.clear_notice_banner()),
+        );
+        toasts.push(toast);
+    }
+
+    if toasts.is_empty() {
+        return;
+    }
+
+    // Keep toasts clear of modal close buttons, PR/panel top-right actions, Thread Find, and
+    // bottom-right chat/side-chat composers.
+    let toolbar = rune_kit::shell::toolbar_height(k);
+    let mut stack = col()
+        .key("floating-toast-stack")
+        .motion(rune::Spring::NONE)
+        .w(max_toast_w)
+        .gap(8.0)
+        .items_end();
+    // How much of the right panel's top to leave free, where its bottom has a use of its own.
+    let below_panel_top = s
+        .is_right_panel_open()
+        .then(|| s.active_right_panel_surface())
+        .flatten()
+        .and_then(|surf| match surf.kind {
+            crate::app::RightPanelSurfaceKind::SideChat { .. } => Some(0.0),
+            crate::app::RightPanelSurfaceKind::Browser => Some(browser::ABOVE_PAGE),
+            _ => None,
+        });
+    let use_bottom_right = s.has_blocking_modal()
+        || s.active_tab != WorkspaceTab::Chat
+        || (s.is_right_panel_open() && below_panel_top.is_none());
+    if use_bottom_right {
+        stack = stack.pin(None, None, Some(16.0), Some(16.0));
+    } else {
+        let find_offset = if s.on_threads_page() && s.thread_find_open {
+            58.0
+        } else {
+            0.0
+        };
+        let top =
+            below_panel_top.map_or(toolbar, |more| toolbar * 2.0 + more) + 10.0 + find_offset;
+        stack = stack.pin(None, Some(top), Some(16.0), None);
+    }
+    for toast in toasts {
+        stack = stack.child(toast);
+    }
+    // A sibling painted on top of a Rune modal is still inert. Give the stack
+    // to the innermost modal and paint it in a window-sized portal above it.
+    fn top_modal(node: &mut El) -> Option<&mut El> {
+        if node.handlers.modal.is_some() {
+            return Some(node);
+        }
+        node.children.iter_mut().rev().find_map(top_modal)
+    }
+    if let Some(dialog) = layer.iter_mut().rev().find_map(top_modal) {
+        const TARGET: &str = "floating-toast-overlay";
+        *dialog = std::mem::replace(dialog, el()).portal(TARGET, stack);
+        layer.push(el().key("banner-overlay").overlay_target(TARGET)
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+    } else {
+        layer.push(stack);
+    }
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    s.observe_system_dark(cx.env().system_dark);
+    let dark = s.is_dark_theme();
+    let k = custom::begin(s, dark);
+    let c = &k.c;
+    cx.zoom(s.custom.look.spec.layout.zoom.unwrap_or(1.0));
+
+    let mut main_body = col()
+        .key("workspace-main")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.bg_deep);
+
+
+    if s.recaps.notice.is_some() && s.connection.is_live() {
+        main_body = main_body.child(usage_view::recaps::wake_banner(s, &k));
+    }
+
+    // The right panel and terminal drawer are thread-scoped (matching Electron's `ChatView`) and
+    // must never remain open beside full-page views like Usage, Pull Requests, or Automations.
+    let on_threads = s.on_threads_page();
+    let right_panel_visible = on_threads && s.is_right_panel_open();
+    let maximized_right = on_threads && s.is_right_panel_maximized();
+    let (win_w, win_h) = cx.window_size();
+    // Match Electron's right-panel sheet overlay (`<= 980px`) AND prevent docking from ever
+    // squeezing the main chat thread column below 460px.
+    const MIN_STAGE_W: f32 = 460.0;
+    let [rail_left, rail_right] = rail::sides(s);
+    let show_rail_div = rail_left > 0.0 && s.is_thread_list_visible();
+    let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
+    let list_w = if s.is_thread_list_visible() { s.sidebar.width() } else { 0.0 };
+    // What the user's own layout puts around the page, which has a margin of its own.
+    let margin = if list_w > 0.0 { 8.0 } else { 16.0 };
+    let taken = custom::place::taken(
+        s,
+        win_w - rail_left - rail_div_w - rail_right - list_w - margin - MIN_STAGE_W,
+    );
+    let shell_left = rail_left + rail_div_w + taken.left;
+    let right_w = rail_right + taken.right;
+    let page_h = win_h - taken.bottom;
+    let left_w = shell_left + list_w;
+    // Where the chosen width leaves too little page, the docked panel narrows (down to its
+    // minimum) before it gives up and floats over the page.
+    let inspector_w = s.inspector.width().min(win_w - left_w - right_w - MIN_STAGE_W).round();
+    s.inspector_fit_w.set(inspector_w.max(s.inspector.min_width()));
+    let right_panel_overlay = !maximized_right
+        && right_panel_visible
+        && (win_w - right_w - taken.left <= 980.0 || inspector_w < s.inspector.min_width());
+
+    s.right_panel_floats.set(right_panel_overlay);
+
+    let docked_right = !maximized_right && right_panel_visible && !right_panel_overlay;
+    let stage_w = win_w - left_w - right_w - margin - if docked_right { inspector_w } else { 0.0 };
+    // A strip of page too narrow to read is worse than none: a floating panel covers it instead.
+    let sheet_w = s.inspector.width().clamp(420.0, 720.0);
+    let covers_stage = stage_w - sheet_w < MIN_STAGE_W;
+    s.right_panel_w.set(if maximized_right || (right_panel_overlay && covers_stage) {
+        stage_w
+    } else if right_panel_overlay {
+        sheet_w
+    } else {
+        (inspector_w - 16.0).max(0.0)
+    });
+    s.thread_card_fits
+        .set(!right_panel_visible && timeline::thread_card_lane(stage_w).is_some());
+
+    let selection_anchor = if s.selected_assistant_quote.is_some()
+        && s.citation_editor.is_none()
+        && s.on_threads_page()
+    {
+        let rects = cx.selection_rects();
+        if rects.is_empty() {
+            None
+        } else {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for [x, y, w, h] in rects {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + w);
+                max_y = max_y.max(y + h);
+            }
+            Some([
+                min_x,
+                min_y,
+                (max_x - min_x).max(0.0),
+                (max_y - min_y).max(0.0),
+            ])
+        }
+    } else {
+        None
+    };
+
+    if maximized_right {
+        main_body =
+            main_body.child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k));
+    } else {
+        let tab_view = match s.active_tab {
+            WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
+                timeline::chat_workspace(s, stage_w, selection_anchor.is_some(), &k)
+            }
+            WorkspaceTab::PullRequests => {
+                prs_issues_view::prs_issues_workspace(s, stage_w, page_h, &k)
+            }
+            WorkspaceTab::Automations => automations_view::automations_workspace(s, &k),
+            WorkspaceTab::Usage => usage_view::usage_workspace(s, stage_w, &k),
+            WorkspaceTab::Panel => custom::place::page(s, &k),
+        };
+        main_body = main_body.child(tab_view);
+    }
+
+    if on_threads && s.terminal_host() == Some(crate::app::TerminalHost::Drawer) {
+        main_body = main_body.child(terminal::terminal_drawer(s, &k));
+    }
+
+    let mut split = SplitView::new(main_body)
+        .background(Some(c.bg_base))
+        .toolbar(build_toolbar(s, win_w - left_w - right_w, &k))
+        .titlebar_inset((cx.titlebar_inset() - shell_left).max(0.0));
+    if on_threads && !s.needs_connection() {
+        split = split
+            .sidebar(
+                &s.sidebar,
+                |s: &mut AppState| &mut s.sidebar,
+                sidebar::sidebar(s, page_h, &k),
+            )
+            .sidebar_toggle(
+                SidebarToggle::new()
+                    .labels("Toggle thread list", "Toggle thread list")
+                    .shortcut("⌘B"),
+            );
+    } else {
+        s.rename_field_shown.set(false);
+    }
+
+    if !maximized_right && right_panel_visible && !right_panel_overlay {
+        let mut shown = s.inspector;
+        shown.set_width(inspector_w);
+        split = split.inspector(
+            &shown,
+            |s: &mut AppState| {
+                // Dragging starts from the width on screen, not a wider one that didn't fit.
+                let fit = s.inspector_fit_w.get();
+                if s.inspector.width() > fit {
+                    s.inspector.set_width(fit);
+                }
+                &mut s.inspector
+            },
+            el().key("right-panel-frame")
+                .w_full()
+                .h_full()
+                .pl(8.0)
+                .pr(8.0)
+                .pb(8.0)
+                .child(
+                    col()
+                        .key("right-panel-card")
+                        .w_full()
+                        .h_full()
+                        .min_h(0.0)
+                        .radius(k.radius.lg)
+                        .border(1.0, c.border_muted)
+                        .clip_rounded(k.radius.lg)
+                        .child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k)),
+                ),
+        );
+    }
+
+    let toolbar_h = rune_kit::shell::toolbar_height(&k);
+    let app_rail = || rail::rail(s, toolbar_h, &k);
+    // Subtle 1px hairline between the left icon rail and the sidebar, starting below the macOS
+    // traffic lights band (`toolbar_h`) so it never cuts behind the window controls.
+    let rail_div = || {
+        el().key("rail-div")
+            .w(1.0)
+            .mt(toolbar_h)
+            .shrink_by(0.0)
+            .fill(c.border_muted)
+            .a11y_hidden()
+    };
+    let shell_row = row()
+        .key("rail-row")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children((rail_left > 0.0).then(app_rail))
+        .children(show_rail_div.then(rail_div))
+        .children(custom::place::dock(s, custom::place::DOCK_LEFT, &taken, toolbar_h, &k))
+        .child(
+            el().key("rail-content")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(split.build(&k)),
+        )
+        .children(custom::place::dock(s, custom::place::DOCK_RIGHT, &taken, 0.0, &k))
+        .children((rail_right > 0.0).then(app_rail));
+    let shell_view = col()
+        .key("rail-shell")
+        .w_full()
+        .h_full()
+        .fill(c.bg_base)
+        .child(shell_row)
+        .children(custom::place::status_bar(s, &k));
+
+    let mut layer = Vec::new();
+    let kit_dark = theme::is_dark(&k);
+    if right_panel_overlay {
+        layer.push(
+            row()
+                .key("right-panel-overlay-scrim")
+                .pin(Some(left_w), Some(toolbar_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
+                .radius(k.radius.lg)
+                .clip_rounded(k.radius.lg)
+                .children((!covers_stage).then(|| {
+                    el()
+                        .key("right-panel-overlay-backdrop")
+                        .role("button")
+                        .label("Close right panel")
+                        .grow(1.0)
+                        .h_full()
+                        .fill(rune::Color::BLACK.alpha(if kit_dark { 0.34 } else { 0.16 }))
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.close_right_panel();
+                            s.apply_pending_layout_effects(tx);
+                        })
+                }))
+                .child(
+                    col()
+                        .key("right-panel-overlay-sheet")
+                        .w(if covers_stage { stage_w } else { sheet_w })
+                        .h_full()
+                        .shrink_by(0.0)
+                        .radius(k.radius.lg)
+                        .clip_rounded(k.radius.lg)
+                        .fill(c.bg_deep)
+                        .border(1.0, c.border_muted)
+                        .drop_shadow(
+                            -10.0,
+                            0.0,
+                            28.0,
+                            rune::Color::BLACK.alpha(if kit_dark { 0.55 } else { 0.22 }),
+                        )
+                        .child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k)),
+                ),
+        );
+    }
+    if let Some(ed) = s.citation_editor.as_ref()
+        && !ed.marks.is_empty()
+    {
+        cx.mark_texts(ed.marks.iter().cloned());
+    }
+
+    custom::place::floating(s, &taken, &k, &mut layer);
+    sidebar::mount_pr_hover_card(s, &k, &mut layer);
+    timeline::mount_pr_link_hover_card(s, &k, &mut layer);
+    timeline::mount_selection_quote_toolbar(s, selection_anchor, win_w, win_h, &k, &mut layer);
+    timeline::mount_citation_comment_popover(s, win_w, win_h, &k, &mut layer);
+    timeline::mount_minimap_hover_card(s, &k, &mut layer);
+    timeline::mount_draft_hero_base_popover(s, &k, &mut layer);
+    mount_icon_tooltip(s, &k, &mut layer);
+    if let Some(req) = &s.fallback_popup_menu {
+        let _ = rune_kit::Menu::from_popup_menu(
+            "native-popup-fallback",
+            req,
+            |s: &mut AppState, picked, tx: &mut Tx| {
+                s.fallback_popup_menu = None;
+                tx.resolve_popup_menu(picked);
+            },
+        )
+        .build(&k, &mut layer);
+    }
+    let solid = custom::kit::solid(&k);
+    pr_page::mount_merge_menu(s, &solid, &mut layer);
+    dialogs::mount_dialogs(s, &solid, (win_w, win_h), &mut layer);
+    usage_view::recaps::mount(s, &k, &mut layer);
+    annotate::mount_annotate_modal(s, (win_w, win_h), &k, &mut layer);
+    mount_image_lightbox(s, (win_w, win_h), cx.titlebar_inset(), &k, &mut layer);
+    dialogs::mount_confirm_commit(s, &solid, &mut layer);
+    pr_review::mount_pr_review(s, &solid, &mut layer);
+    pr_review::mount_confirm_close_pr(s, &solid, &mut layer);
+    dialogs::mount_confirm_delete(s, &solid, &mut layer);
+    dialogs::mount_confirm_rollback(s, None, &solid, &mut layer);
+    custom::access::mount(s, &solid, &mut layer);
+    mount_floating_toasts(s, win_w, &solid, &mut layer);
+    if s.quit_hold.hint_visible() {
+        layer.push(quit_hint(s, &solid));
+    }
+    let shell_view = custom::finish(s, shell_view, &mut layer, &k);
+    // Keep one lifecycle listener across picker → dialog transitions. Rune
+    // restores the original focus before delivering the final unmount.
+    if s.active_modal != ActiveModal::None || s.image_lightbox.is_some() || s.annotating_image.is_some() {
+        layer.push(el().key("modal-focus-return").absolute(0.0, 0.0)
+            .on_unmount(AppState::after_modal_closed));
+    }
+    // Over everything, and not itself part of what can be changed.
+    custom::pick::mount(s, &k, &mut layer);
+
+    rune_kit::root(shell_view, layer).on_paste_content(|s: &mut AppState, content, tx| {
+        if s.has_blocking_modal() {
+            return;
+        }
+        // In Rune, clipboard paste dispatches to the root handler when focus is not in an
+        // editable TextInput/TextArea. Route it to the focused Ghostty terminal first (works in
+        // both the bottom drawer and a normal/maximized right panel).
+        if s.is_terminal_focused() {
+            if !content.text().is_empty() {
+                s.terminal_handle_paste(content.text());
+            } else if !content.files().is_empty() {
+                let paths = content
+                    .files()
+                    .iter()
+                    .map(|p| shell_escape_path(p))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                s.terminal_handle_paste(&paths);
+            }
+            return;
+        }
+        if s.is_page_focused() {
+            s.paste_into_page(content.text());
+            return;
+        }
+        // Pasting lands in the main chat only while its composer is there to show it.
+        if !s.is_chat_composer_on_screen() {
+            return;
+        }
+        if let Some(img) = content.image() {
+            s.attach_pasted_png(img.png());
+            s.composer.focused = true;
+            tx.focus("composer-input", false);
+        } else if !content.files().is_empty() {
+            let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+            s.attach_files_from_paths(&paths);
+            s.composer.focused = true;
+            tx.focus("composer-input", false);
+        } else if !s.is_any_text_input_focused() && !content.text().is_empty() {
+            if s.fill_pending_secret_paste(content.text(), tx) {
+                return;
+            }
+            if !crate::composer_md::try_paste_markdown(
+                &mut s.composer,
+                content.text(),
+                content.html(),
+            ) {
+                s.composer.insert(content.text());
+            }
+            s.composer.focused = true;
+            tx.focus("composer-input", false);
+        }
+    })
+}
+
+fn shell_escape_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return "''".to_owned();
+    }
+    let safe = raw.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'@' | b'+')
+    });
+    if safe {
+        raw.into_owned()
+    } else {
+        format!("'{}'", raw.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_opened_image_fits_the_window_whole() {
+        for window in [(940.0, 620.0), (1360.0, 860.0), (2560.0, 1440.0)] {
+            for dims in [[4000, 3000], [3000, 4000], [6000, 400], [120, 80]] {
+                let (w, h) = lightbox_fit(Some(dims), window);
+                assert!(w <= window.0 - 2.0 * LIGHTBOX_PAD[0] + 0.01);
+                assert!(h <= window.1 - LIGHTBOX_BAR_H - 2.0 * LIGHTBOX_PAD[1] + 0.01);
+                let aspect = dims[0] as f32 / dims[1] as f32;
+                assert!((w / h - aspect).abs() < 0.01 * aspect, "{dims:?} keeps its shape");
+            }
+        }
+        assert_eq!(lightbox_fit(Some([120, 80]), (940.0, 620.0)), (120.0, 80.0), "never enlarged");
+        let (w, _) = lightbox_fit(Some([4000, 2000]), (2560.0, 1440.0));
+        assert!(w > 1180.0, "a large window shows a large image");
+    }
+
+    #[test]
+    fn the_breadcrumb_shows_a_whole_short_name_or_none() {
+        let mut shown = false;
+        for toolbar_w in (300..2000).step_by(10) {
+            for has_parent in [false, true] {
+                if let Some(w) = breadcrumb_project_w(toolbar_w as f32, 0.0, has_parent) {
+                    assert!(w >= 80.0, "room for a name like \"t3code\" at {toolbar_w}");
+                    shown = true;
+                }
+            }
+        }
+        assert!(shown);
+        assert_eq!(breadcrumb_project_w(420.0, 0.0, false), None, "the title needs a narrow toolbar");
+    }
+}

@@ -1,0 +1,641 @@
+#![forbid(unsafe_code)]
+
+use super::harness::{
+    self, TICK, command, connected, key_ev, press, scene, settle, settle_frames, sized,
+    test_thread,
+};
+use super::*;
+
+fn runtime(state: AppState) -> Runtime<AppState> {
+    sized(state, 940.0, 620.0)
+}
+
+#[test]
+fn sidebar_search_keeps_the_highlighted_thread_when_remote_results_arrive() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    command(&mut rt, 'f', true);
+    assert!(rt.state.search.focused);
+    press(&mut rt, Key::Text("t3code".into()));
+    assert!(rt.find("search-summary").is_some());
+    let target = rt.state.sidebar_search_results()[1].0.id.clone();
+    press(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.search_cursor,
+        Some(SearchCursor::Thread(target.clone()))
+    );
+
+    let past = ThreadShell {
+        settled_at: Some("2026-12-01T00:00:00Z".into()),
+        ..test_thread("past", "proj-t3code", "Past conversation")
+    };
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchResults {
+            query: "t3code".into(),
+            matches: vec![ThreadSearchMatch {
+                thread_id: past.id.clone(),
+                quality: Some(10.0),
+                snippet: "Moved t3code".into(),
+                ..Default::default()
+            }],
+            threads: vec![past],
+        });
+    });
+    rt.frame(TICK);
+    assert_eq!(rt.state.sidebar_search_results()[0].0.id, "past");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected_thread.as_ref(), Some(&target));
+    assert!(rt.state.composer.focused);
+    assert_eq!(rt.state.persisted.recent_searches, ["t3code"]);
+
+    rt.click("search-result/past");
+    rt.click("search-clear-btn");
+    assert!(rt.state.thread_search_extra_threads.is_empty());
+    assert_eq!(rt.state.active_thread().unwrap().id, "past");
+}
+
+#[test]
+fn sidebar_shortcuts_restore_focus_and_history_without_accepting_old_matches() {
+    let mut state = AppState::new_with_fixtures();
+    state.remember_search_query("backpressure");
+    state.remember_search_query("t3code");
+    let mut rt = runtime(state);
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+    command(&mut rt, 'f', true);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.find("sidebar-search-history").is_some());
+    press(&mut rt, Key::Up);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.search.text, "backpressure");
+    assert!(rt.state.search.focused);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchResults {
+            query: "backpressure".into(),
+            matches: vec![ThreadSearchMatch {
+                thread_id: "thr-rune-port".into(),
+                ..Default::default()
+            }],
+            threads: vec![],
+        });
+    });
+    press(&mut rt, Key::Text("x".into()));
+    assert!(rt.state.sidebar_search_results().is_empty());
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.search.text.is_empty());
+    assert!(!rt.state.search.focused);
+    assert!(rt.state.composer.focused);
+    assert!(rt.find("sidebar-search-history").is_none());
+}
+
+fn assert_visible(rt: &mut Runtime<AppState>, key: &str) {
+    settle(rt);
+    let (_, y) = rt.find(key).expect("missing keyboard selection");
+    assert!(
+        (120.0..550.0).contains(&y),
+        "{key} is outside picker at {y}"
+    );
+}
+
+#[test]
+fn palette_keyboard_scrolls_filters_and_returns_to_the_original_search() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    command(&mut rt, 'k', false);
+    assert_eq!(rt.state.active_modal, ActiveModal::CommandPalette);
+    assert!(rt.state.palette_query.focused);
+    press(&mut rt, Key::Up);
+    let items = rt.state.palette_items();
+    assert_eq!(rt.state.palette_selected_idx, items.len() - 1);
+    assert_visible(&mut rt, &items.last().unwrap().id);
+    press(&mut rt, Key::Tab);
+    assert_eq!(rt.state.palette_scope, PaletteScope::Commands);
+    assert_eq!(rt.state.palette_selected_idx, 0);
+    assert_visible(&mut rt, "cmd-new-thread");
+    press(&mut rt, Key::Text("new thread in".into()));
+    assert_eq!(rt.state.palette_items()[0].id, "cmd-new-thread");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::NewThread);
+    assert!(rt.state.new_thread_search.focused);
+    press(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.active_modal, ActiveModal::CommandPalette);
+    assert_eq!(rt.state.palette_query.text, "new thread in");
+    assert_eq!(rt.state.palette_scope, PaletteScope::Commands);
+    command(&mut rt, 'b', false);
+    assert!(rt.state.is_thread_list_visible());
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    press(&mut rt, Key::Text("ready".into()));
+    assert_eq!(rt.state.composer.text, "ready");
+}
+
+#[test]
+fn palette_prioritizes_number_matches_and_recovers_from_empty_results() {
+    let mut state = AppState::new_with_fixtures();
+    let mut other = state
+        .pull_requests
+        .iter()
+        .find(|pr| pr.number == 3795)
+        .unwrap()
+        .clone();
+    for n in 0..35 {
+        other.number = 379500 + n;
+        state.pull_requests.insert(0, other.clone());
+    }
+    let mut rt = runtime(state);
+    command(&mut rt, 'k', false);
+    press(&mut rt, Key::Text("> #3795".into()));
+    assert_eq!(rt.state.effective_palette_scope(), PaletteScope::Commands);
+    assert!(rt.state.palette_items().is_empty());
+    rt.click("palette-reset");
+    assert_eq!(rt.state.palette_query.text, "#3795");
+    assert!(
+        matches!(&rt.state.palette_items()[0].action, PaletteAction::InspectPullRequest(pr) if pr.number == 3795)
+    );
+    rt.click("palette-scope/Threads");
+    assert!(
+        rt.state
+            .palette_items()
+            .iter()
+            .all(|it| matches!(it.action, PaletteAction::SelectThread(_)))
+    );
+    rt.click("picker-clear");
+    assert_eq!(rt.state.palette_scope, PaletteScope::Threads);
+    assert_eq!(rt.state.palette_query.text, "");
+    assert!(rt.state.palette_query.focused);
+}
+
+#[test]
+fn project_picker_keeps_the_selection_visible_and_filters_by_path() {
+    let mut state = AppState::new_with_fixtures();
+    for i in 0..30 {
+        let mut project = state.projects[0].clone();
+        project.id = format!("extra-{i:02}");
+        project.title = format!("Project {i:02}");
+        project.workspace_root = format!("/work/tree-{i:02}");
+        state.projects.push(project);
+    }
+    let mut rt = runtime(state);
+    command(&mut rt, 'o', true);
+    assert_eq!(rt.state.active_modal, ActiveModal::NewThread);
+    press(&mut rt, Key::Up);
+    let last = rt.state.new_thread_picker_entries().len() - 1;
+    assert_eq!(rt.state.new_thread_selected_idx, last);
+    assert_visible(&mut rt, &format!("new-thread-proj-{last}"));
+    press(&mut rt, Key::Text("/work/tree-12".into()));
+    assert_eq!(rt.state.new_thread_selected_idx, 0);
+    assert_visible(&mut rt, "new-thread-proj-0");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_thread().unwrap().project_id, "extra-12");
+    assert!(rt.state.composer.focused);
+}
+
+#[test]
+fn draft_picker_fits_a_small_window_and_returns_keyboard_input_to_the_draft() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    command(&mut rt, 'n', false);
+    let tid = rt.state.selected_thread.clone().unwrap();
+    assert!(rt.state.is_active_thread_draft_hero());
+    rt.click("draft-hero-worktree-toggle");
+    assert!(rt.state.draft_thread_uses_worktree(&tid));
+    rt.click("draft-hero-base-branch-btn");
+    assert!(rt.find("draft-hero-base-opt/main").is_some());
+    rt.click("draft-hero-base-opt/main");
+    rt.click("draft-hero-local-btn");
+    assert!(!rt.state.draft_thread_uses_worktree(&tid));
+    rt.click("composer-plan-toggle");
+    assert_eq!(rt.state.active_thread().unwrap().interaction_mode, "plan");
+    command(&mut rt, 'm', true);
+    assert!(rt.state.model_picker_open);
+    let (_, top) = rt.find("model-picker-search").unwrap();
+    let (_, bottom) = rt.find("model-picker-footer").unwrap();
+    assert!(top > 48.0 && bottom < 610.0 && top < bottom);
+    press(&mut rt, Key::Text("gpt-5.4".into()));
+    assert_eq!(rt.state.model_picker_search.text, "gpt-5.4");
+    assert!(rt.state.composer.text.is_empty());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.active_thread().unwrap().model_selection.model,
+        "gpt-5.4"
+    );
+    assert!(!rt.state.model_picker_open);
+    press(&mut rt, Key::Text("Build".into()));
+    assert_eq!(rt.state.composer.text, "Build");
+}
+
+#[test]
+fn side_chat_shortcuts_change_only_the_focused_conversation() {
+    let state = scene("side-chat");
+    let side = state.active_right_panel_side_chat_id().unwrap().to_owned();
+    let main = state.active_thread().unwrap().clone();
+    let mut rt = harness::runtime(state);
+    let main_y = rt.find("composer-card").unwrap().1;
+    let side_y = rt
+        .find(&format!("side-chat-composer-card/{side}"))
+        .unwrap()
+        .1;
+    assert!((main_y - side_y).abs() <= 2.0);
+    rt.click(&format!("side-chat-input/{side}"));
+    command(&mut rt, 'a', true);
+    assert_eq!(
+        rt.state.thread_by_id(&side).unwrap().interaction_mode,
+        "plan"
+    );
+    assert_eq!(
+        rt.state.active_thread().unwrap().interaction_mode,
+        main.interaction_mode
+    );
+    command(&mut rt, 'm', true);
+    assert!(rt.state.model_picker_search.focused);
+    assert!(!rt.state.model_picker_open);
+    assert!(rt.find("sc-model-picker-search").is_some());
+    press(&mut rt, Key::Text("sonnet".into()));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.side_chat_model_picker_thread.is_none());
+    assert!(
+        rt.state
+            .thread_by_id(&side)
+            .unwrap()
+            .model_selection
+            .model
+            .contains("sonnet")
+    );
+    assert_eq!(
+        rt.state.active_thread().unwrap().model_selection,
+        main.model_selection
+    );
+    press(&mut rt, Key::Text("Only here".into()));
+    assert_eq!(rt.state.side_chat_composers[&side].text, "Only here");
+    assert!(rt.state.composer.text.is_empty());
+}
+
+#[test]
+fn slash_navigation_wraps_and_reveals_the_selection_in_a_centered_draft() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    command(&mut rt, 'n', false);
+    press(&mut rt, Key::Text("/".into()));
+    let (_, items) = rt.state.composer_menu_items().unwrap();
+    assert!(items.len() > 5);
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.composer_menu_index, items.len() - 1);
+    settle(&mut rt);
+    let (_, y) = rt
+        .find(&format!("composer-cmd/{}", items.last().unwrap().id))
+        .unwrap();
+    assert!((58.0..605.0).contains(&y), "offscreen command at {y}");
+    press(&mut rt, Key::Text("plan".into()));
+    assert_eq!(rt.state.composer_menu_index, 0);
+    press(&mut rt, Key::Tab);
+    assert_eq!(rt.state.active_thread().unwrap().interaction_mode, "plan");
+    assert!(rt.state.composer.focused);
+}
+
+#[test]
+fn queue_takes_linked_threads_once_and_the_shortcut_saves_an_edit_in_place() {
+    let mut state = AppState::new_with_fixtures();
+    state.active_thread_mut().unwrap().status = "running".into();
+    state
+        .composer_context_threads
+        .push(("env".into(), "child".into(), "Review".into()));
+    let mut rt = runtime(state);
+    assert!(rt.find("composer-queue-btn").is_some());
+    rt.click("composer-queue-btn");
+    assert!(rt.state.composer_context_threads.is_empty());
+    assert_eq!(rt.state.active_queued_runs().len(), 1);
+    assert!(rt.state.active_thread().unwrap().is_busy());
+    let run_id = rt.state.active_queued_runs()[0].run_id.clone();
+    rt.update(|s, _| s.begin_edit_queued_run(&run_id));
+    rt.frame(TICK);
+    press(&mut rt, Key::Text("Please check the tests".into()));
+    assert!(rt.find("composer-queue-btn").is_none());
+    rt.key(key_ev(Key::Enter, true, true, false));
+    rt.frame(TICK);
+    let queued = rt.state.active_queued_runs();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].run_id, run_id);
+    assert_eq!(queued[0].text, "Please check the tests");
+    assert!(rt.state.editing_queued_run.is_none());
+}
+
+#[test]
+fn upload_and_empty_queue_edits_never_repurpose_send_as_stop() {
+    let mut state = AppState::new_with_fixtures();
+    let tid = state.selected_thread.clone().unwrap();
+    state.active_thread_mut().unwrap().status = "running".into();
+    state.composer_attachments.push(ComposerAttachment {
+        local_id: "working".into(),
+        kind: "file".into(),
+        name: "design.txt".into(),
+        mime_type: "text/plain".into(),
+        size_bytes: 32,
+        status: ComposerAttachmentStatus::Uploading,
+        preview: None,
+        raw_bytes: None,
+    });
+    let mut rt = runtime(state);
+    assert!(rt.find("composer-stop").is_some());
+    assert!(rt.find("composer-queue-btn").is_none());
+    rt.click("composer-send");
+    assert!(rt.state.active_thread().unwrap().is_busy());
+    rt.update(|s, _| {
+        s.composer_attachments.clear();
+        s.editing_queued_run = Some((tid, "queued".into()));
+    });
+    rt.frame(TICK);
+    rt.click("composer-send");
+    assert!(rt.state.active_thread().unwrap().is_busy());
+    assert!(rt.state.editing_queued_run.is_some());
+}
+
+#[test]
+fn read_only_sessions_explain_unavailable_actions_and_block_draft_shortcuts() {
+    let mut state = connected();
+    state.auth_session.permissions = Some(vec!["orchestration:read".into()]);
+    let active = state.selected_thread.clone();
+    let mut rt = runtime(state);
+    assert!(rt.find("composer-read-only").is_some());
+    assert!(rt.find("composer-send").is_none());
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.selected_thread, active);
+    assert!(rt.state.draft_threads.is_empty());
+    command(&mut rt, 'k', false);
+    assert!(rt.find("cmd-new-thread").is_none());
+    assert!(rt.find("cmd-add-project").is_none());
+}
+
+#[test]
+fn scratch_uses_the_server_folder_and_waits_for_both_the_reply_and_project() {
+    for reply_first in [false, true] {
+        let mut state = connected();
+        state.scratch_workspace_root = Some("/managed/scratch".into());
+        state.projects[0].title = "Scratch".into();
+        state.projects[0].workspace_root = "/repo/scratch".into();
+        state.new_thread_worktree = true;
+        let mut rt = runtime(state);
+        command(&mut rt, 'n', false);
+        let tid = rt.state.selected_thread.clone().unwrap();
+        assert!(rt.state.draft_thread_uses_worktree(&tid));
+        press(&mut rt, Key::Text("Keep this prompt".into()));
+        rt.click("draft-hero-no-project-btn");
+        assert_eq!(rt.state.active_modal, ActiveModal::PreparingScratch);
+        let request = rt
+            .state
+            .pending_scratch
+            .as_ref()
+            .unwrap()
+            .request_id
+            .clone();
+        let reply = ClientEvent::ScratchProjectResolved {
+            request_id: request,
+            result: Ok("server-scratch".into()),
+        };
+        let project = ClientEvent::ProjectUpdated(ProjectShell {
+            id: "server-scratch".into(),
+            title: "Notes".into(),
+            workspace_root: "/managed/scratch/".into(),
+            ..Default::default()
+        });
+        let (first, last) = if reply_first {
+            (reply, project)
+        } else {
+            (project, reply)
+        };
+        rt.update(|s, _| s.apply_event(first));
+        rt.frame(TICK);
+        assert_eq!(rt.state.active_modal, ActiveModal::PreparingScratch);
+        assert_eq!(rt.state.active_thread().unwrap().project_id, "proj-t3code");
+        rt.update(|s, _| s.apply_event(last));
+        rt.frame(TICK);
+        assert_eq!(rt.state.active_modal, ActiveModal::None);
+        assert_eq!(rt.state.selected_thread.as_ref(), Some(&tid));
+        assert_eq!(rt.state.composer.text, "Keep this prompt");
+        assert!(rt.state.composer.focused);
+        assert_eq!(
+            rt.state.active_thread().unwrap().project_id,
+            "server-scratch"
+        );
+        assert!(!rt.state.draft_thread_uses_worktree(&tid));
+        assert!(!rt.state.draft_thread_base_ref.contains_key(&tid));
+    }
+}
+
+#[test]
+fn missing_cancelled_and_mismatched_scratch_folders_never_use_the_active_repo() {
+    let mut state = AppState::new_with_fixtures();
+    state.scratch_workspace_root = None;
+    let mut rt = runtime(state);
+    command(&mut rt, 'o', true);
+    assert!(rt.find("new-thread-no-project").is_none());
+    press(&mut rt, Key::Escape);
+    let original = rt.state.selected_thread.clone();
+    rt.update(|s, _| {
+        s.start_new_draft_thread_for_project(None, true);
+        assert!(s.notice_banner.is_some());
+        s.scratch_workspace_root = Some("/managed/scratch".into());
+        s.start_new_draft_thread_for_project(None, true);
+    });
+    rt.frame(TICK);
+    let old = rt
+        .state
+        .pending_scratch
+        .as_ref()
+        .unwrap()
+        .request_id
+        .clone();
+    rt.click("cancel-scratch");
+    assert!(rt.state.pending_scratch.is_none());
+    command(&mut rt, 'o', true);
+    rt.click("new-thread-no-project");
+    let request_id = rt
+        .state
+        .pending_scratch
+        .as_ref()
+        .unwrap()
+        .request_id
+        .clone();
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ScratchProjectResolved {
+            request_id: old,
+            result: Err("stale error".into()),
+        })
+    });
+    rt.frame(TICK);
+    assert_eq!(rt.state.active_modal, ActiveModal::PreparingScratch);
+    assert!(rt.state.error_banner.is_none());
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ScratchProjectResolved {
+            request_id,
+            result: Ok("proj-t3code".into()),
+        })
+    });
+    rt.frame(TICK);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.state.error_banner.is_some());
+    assert_eq!(rt.state.selected_thread, original);
+    assert!(rt.state.draft_threads.is_empty());
+}
+
+#[test]
+fn an_empty_server_offers_an_action_only_when_it_can_be_taken() {
+    let mut state = connected();
+    state.threads.clear();
+    state.selected_thread = None;
+    for project in &mut state.projects {
+        project.archived_at = Some("2026-01-01".into());
+    }
+    let mut rt = runtime(state);
+    assert!(rt.find("composer-input").is_none());
+    rt.click("empty-add-project");
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    assert!(rt.state.add_project.input.focused);
+    rt.click("add-proj-src/0");
+    rt.click("add-project-submit");
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    command(&mut rt, 'o', true);
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    press(&mut rt, Key::Escape);
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_modal, ActiveModal::AddProject);
+    assert!(rt.state.draft_threads.is_empty());
+    press(&mut rt, Key::Escape);
+    rt.update(|s, _| {
+        s.auth_session.permissions = Some(vec!["orchestration:read".into()]);
+    });
+    rt.frame(TICK);
+    assert!(rt.find("empty-workspace").is_some());
+    assert!(rt.find("empty-add-project").is_none());
+    rt.update(|s, _| {
+        s.auth_session.permissions = Some(vec!["orchestration:operate".into()]);
+        s.projects[1].archived_at = None;
+    });
+    rt.frame(TICK);
+    rt.click("empty-new-thread");
+    assert_eq!(
+        rt.state.active_thread().unwrap().project_id,
+        rt.state.projects[1].id
+    );
+    assert!(rt.find("new-thread-hero").is_some());
+}
+
+#[test]
+fn choosing_the_first_project_keeps_an_unsent_prompt_intact() {
+    let mut state = connected();
+    state.threads.clear();
+    state.selected_thread = None;
+    let mut rt = runtime(state);
+    rt.click("composer-input");
+    press(&mut rt, Key::Text("Review the dashboard".into()));
+    rt.click("composer-choose-project");
+    assert!(rt.state.new_thread_prompt.text.is_empty());
+    rt.click("new-thread-proj-0");
+    assert!(rt.state.is_active_thread_draft_hero());
+    assert_eq!(rt.state.composer.text, "Review the dashboard");
+    assert!(rt.state.composer.focused);
+}
+
+#[test]
+fn welcome_focuses_the_chosen_sign_in_or_server_address() {
+    let mut rt = runtime(AppState::new(false));
+    assert!(rt.find("thread-search").is_none());
+    assert!(rt.find("welcome-local").is_some());
+    rt.click("welcome-t3-connect");
+    press(&mut rt, Key::Text("dev@example.com".into()));
+    assert_eq!(rt.state.cloud_email.text, "dev@example.com");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    rt.click("welcome-pair");
+    press(&mut rt, Key::Text("https://server.example.test".into()));
+    assert_eq!(rt.state.server_url.text, "https://server.example.test");
+    rt.click("auth-mode-pairing");
+    assert!(rt.state.credential.focused);
+    press(&mut rt, Key::Escape);
+    rt.click("welcome-local");
+    assert!(rt.find("connection-progress").is_some());
+}
+
+#[test]
+fn sidebar_selection_wraps_to_offscreen_results_and_bold_keeps_the_list_open() {
+    let mut state = AppState::new_with_fixtures();
+    for i in 0..55 {
+        state.threads.push(test_thread(
+            &format!("match-{i}"),
+            "proj-t3code",
+            &format!("Result {i}"),
+        ));
+    }
+    let mut rt = runtime(state);
+    press(&mut rt, Key::Text("selected".into()));
+    command(&mut rt, 'a', false);
+    command(&mut rt, 'b', false);
+    assert!(rt.state.is_thread_list_visible());
+    assert_eq!(
+        crate::composer_md::to_markdown(&rt.state.composer),
+        "**selected**"
+    );
+    command(&mut rt, 'f', true);
+    press(&mut rt, Key::Text("Result ".into()));
+    let last = rt
+        .state
+        .sidebar_search_results()
+        .last()
+        .unwrap()
+        .0
+        .id
+        .clone();
+    press(&mut rt, Key::Up);
+    settle_frames(&mut rt, 30);
+    let (_, y) = rt
+        .find(&format!("search-result/{last}"))
+        .expect("last row should be mounted");
+    assert!((100.0..610.0).contains(&y), "result is offscreen at {y}");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some(last.as_str()));
+}
+
+#[test]
+fn grouped_filter_navigates_inside_collapsed_projects_and_add_targets_its_project() {
+    let mut state = AppState::new_with_fixtures();
+    state.toggle_boring_sidebar();
+    state.collapsed_projects.insert("proj-connect".into());
+    let mut rt = runtime(state);
+    command(&mut rt, 'f', true);
+    press(&mut rt, Key::Text("Graceful QUIC".into()));
+    assert!(rt.find("thread/thr-relay-reconnect").is_some());
+    assert!(rt.state.thread_search_last_dispatched.is_empty());
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.selected_thread.as_deref(),
+        Some("thr-relay-reconnect")
+    );
+    rt.click("search-clear-btn");
+    rt.click("new-in-proj-t3code");
+    assert!(rt.state.is_active_thread_draft_hero());
+    assert_eq!(rt.state.active_thread().unwrap().project_id, "proj-t3code");
+}
+
+#[test]
+fn palette_reveals_the_exact_issue_without_changing_a_compatible_pr_search() {
+    let mut state = AppState::new_with_fixtures();
+    let mut extra = state.issues[0].clone();
+    for n in 100..138 {
+        extra.key = n.to_string();
+        extra.display_key = format!("#{n}");
+        state.issues.insert(0, extra.clone());
+    }
+    state.pr_search_query = TextEdit::new("native");
+    let mut rt = runtime(state);
+    command(&mut rt, 'k', false);
+    press(&mut rt, Key::Text("#392".into()));
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.pr_issues_subtab, 1);
+    assert_eq!(rt.state.pr_search_query.text, "native");
+    assert!(rt.state.pr_filter_project_ids.is_empty());
+    settle_frames(&mut rt, 30);
+    let (_, y) = rt.find("issue-row/pingdotgg/t3code-392").unwrap();
+    assert!(
+        (100.0..600.0).contains(&y),
+        "target issue is off screen at {y}"
+    );
+}

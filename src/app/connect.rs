@@ -1,0 +1,996 @@
+#![forbid(unsafe_code)]
+
+use super::*;
+use std::sync::Arc;
+
+use rune::TextEdit;
+
+use crate::client::{
+    AuthMode, ClientCommand, ConnectConfig, parse_pairing_url,
+};
+use crate::protocol::{AuthSessionState, EnvironmentDescriptor, ScriptSettings};
+use crate::storage::{SavedEnvironment, clear_warm_cache, ensure_dpop_key};
+use crate::t3_connect::{
+    ClerkAuthStep, DpopKeyPair, PersistedCloudAccount,
+};
+
+/// The exact action held until the user decides. Never reconstruct it from edited fields.
+pub(super) enum LeaveServer {
+    Disconnect,
+    Connect(String, ConnectRequest),
+    Cloud { environment_id: String, label: String },
+    StartLocal,
+}
+
+pub(super) fn is_loopback_origin(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(crate::protocol::is_loopback_host))
+        .unwrap_or(false)
+}
+
+impl AppState {
+    /// Unsaved work that will be lost on quit (`leaving_server == false`) or when disconnecting /
+    /// switching servers (`leaving_server == true`). Brand-new unsaved scheduled task forms survive
+    /// a server switch (only edits to an existing server's tasks are dropped), so they count only
+    /// for quitting.
+    pub fn unsaved_work_items(&self, leaving_server: bool) -> Vec<String> {
+        let mut losses = Vec::new();
+        match self.unsaved_file_count() {
+            0 => {}
+            1 => losses.push("1 unsaved file edit".to_owned()),
+            n => losses.push(format!("{n} unsaved file edits")),
+        }
+        let has_drafts = !self.composer_is_empty()
+            || self.composer_drafts.values().any(|draft| !draft.is_empty())
+            || self.composer_aside.as_ref().is_some_and(|draft| !draft.is_empty())
+            || self.returned_messages.values().any(|draft| !draft.is_empty())
+            || !self.composer_stashes.is_empty()
+            || self.composer_citation_drafts.values().any(|citations| !citations.is_empty())
+            || self.side_chat_citations.values().any(|citations| !citations.is_empty())
+            || self
+                .side_chat_composers
+                .values()
+                .chain(self.popout_composers.values())
+                .any(|edit| !edit.text.trim().is_empty());
+        if self.keeps_drafts() {
+            if self.citation_editor.is_some() {
+                losses.push("the comment you’re writing on a quote".to_owned());
+            }
+        } else if has_drafts || self.citation_editor.is_some() {
+            losses.push("unsent drafts and any attached files or citations".to_owned());
+        }
+        if !self.pr_reply.text.trim().is_empty()
+            || self.pr_reply_drafts.values().any(|edit| !edit.text.trim().is_empty())
+        {
+            losses.push("unsent pull request replies".to_owned());
+        }
+        if self.pr_reviews.has_unsent() {
+            losses.push("a pull request review you haven’t sent".to_owned());
+        }
+        if self.pending_commit.as_ref().is_some_and(|p| !p.message.text.trim().is_empty())
+            || !self.commit_message.text.trim().is_empty()
+            || !self.new_branch_name.text.trim().is_empty()
+            || self
+                .git_drafts
+                .values()
+                .any(|draft| {
+                    !draft.commit_message.trim().is_empty()
+                        || !draft.new_branch_name.trim().is_empty()
+                })
+        {
+            losses.push("unsent Git commit or branch notes".to_owned());
+        }
+        let has_partial_answers = self.runtime_requests.drafts.values().any(|qs| {
+            qs.values().any(|draft| match draft {
+                crate::app::QuestionDraft::Selected(values) => !values.is_empty(),
+                crate::app::QuestionDraft::Custom(edit) => !edit.text.trim().is_empty(),
+            })
+        }) || self
+            .runtime_requests
+            .panel_custom_edits
+            .values()
+            .any(|edit| !edit.text.trim().is_empty())
+            || self
+                .workflow_replies
+                .values()
+                .any(|reply| reply.sending.is_none() && !reply.reason.text.trim().is_empty());
+        if has_partial_answers {
+            losses.push("unsubmitted answers".to_owned());
+        }
+        let has_edited_tasks = self.new_task.is_changed()
+            || self
+                .task_drafts
+                .iter()
+                .any(|(id, form)| id.is_some() && form.is_changed());
+        let has_new_task_draft = !leaving_server
+            && (self.new_task.has_unsaved_new_draft()
+                || self
+                    .task_drafts
+                    .get(&None)
+                    .is_some_and(crate::app::TaskForm::has_unsaved_new_draft));
+        if has_edited_tasks || has_new_task_draft {
+            losses.push("unsaved automation changes".to_owned());
+        }
+        losses
+    }
+
+    pub fn format_unsaved_work_summary(losses: &[String]) -> String {
+        match losses {
+            [] => "Your changes have been saved.".to_owned(),
+            [one] => format!("You’ll lose {one}."),
+            [first, second] => format!("You’ll lose {first} and {second}."),
+            _ => format!(
+                "You’ll lose {}, and {}.",
+                losses[..losses.len() - 1].join(", "),
+                losses.last().map(String::as_str).unwrap_or_default(),
+            ),
+        }
+    }
+
+    pub fn disconnect_prompt(&self) -> Option<(bool, String)> {
+        let action = self.pending_disconnect_confirm.as_ref()?;
+        let switching = !matches!(action, LeaveServer::Disconnect);
+        let losses = self.unsaved_work_items(true);
+        let summary = Self::format_unsaved_work_summary(&losses);
+        Some((switching, summary))
+    }
+
+    pub fn cancel_disconnect(&mut self) {
+        self.pending_disconnect_confirm = None;
+        self.pending_open_thread = None;
+    }
+
+    pub fn confirm_disconnect(&mut self) {
+        if let Some(action) = self.pending_disconnect_confirm.take() {
+            self.leave_server(action);
+        }
+    }
+
+    fn request_leave(&mut self, action: LeaveServer, same_server: bool) {
+        if self.pending_disconnect_confirm.is_some() {
+            return;
+        }
+        if !same_server && !self.unsaved_work_items(true).is_empty() {
+            self.clear_active_tooltip();
+            self.pending_disconnect_confirm = Some(action);
+            return;
+        }
+        self.leave_server(action);
+    }
+
+    fn leave_server(&mut self, action: LeaveServer) {
+        match action {
+            LeaveServer::Disconnect => self.disconnect_now(),
+            LeaveServer::Connect(status, request) => {
+                self.begin_connecting(status);
+                self.connect_request = Some(request.clone());
+                if let Some(bridge) = self.bridge.as_ref() {
+                    bridge.send(request.into_command());
+                }
+            }
+            LeaveServer::Cloud { environment_id, label } => {
+                self.connect_cloud_now(environment_id, label)
+            }
+            LeaveServer::StartLocal => {
+                self.begin_connecting("Starting local t3 serve…".to_owned());
+                if let Some(bridge) = self.bridge.as_ref() {
+                    bridge.send(ClientCommand::StartLocalServer);
+                }
+            }
+        }
+    }
+
+    pub fn discover_local_servers(&mut self) {
+        let has_bridge = self.bridge.is_some();
+        self.start_refresh_spin(RefreshTarget::LocalServers, has_bridge);
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::DiscoverLocalServers);
+        }
+    }
+
+    pub fn discover_ssh_hosts(&mut self) {
+        let has_bridge = self.bridge.is_some();
+        self.start_refresh_spin(RefreshTarget::SshHosts, has_bridge);
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::DiscoverSshHosts);
+        }
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        matches!(self.connection, ConnectionState::Connecting(_))
+    }
+
+    /// Clears what the last attempt left behind and shows `status` until the next answer.
+    fn begin_connecting(&mut self, status: String) {
+        self.auto_connect_paused = false;
+        self.connect_error = None;
+        self.connect_request = None;
+        self.error_banner = None;
+        self.notice_banner = None;
+        self.pending_identity_mismatch = None;
+        self.pending_ssh_password_prompt = None;
+        self.ssh_password_input = TextEdit::new("");
+        self.connection = ConnectionState::Connecting(status);
+    }
+
+    fn send_connect_request(&mut self, status: String, mut request: ConnectRequest) {
+        let current = &self.environment.environment_id;
+        let same_server = match &request {
+            ConnectRequest::Direct(cfg) => cfg.expected_environment_id.as_ref().map_or_else(
+                || {
+                    matches!(&self.connection, ConnectionState::Connected { base_url, .. }
+                    if base_url.trim_end_matches('/') == cfg.base_url.trim().trim_end_matches('/'))
+                },
+                |id| id == current,
+            ),
+            ConnectRequest::Ssh { target, expected_environment_id, .. } => {
+                expected_environment_id.as_ref().map_or_else(
+                    || {
+                        self.active_ssh_tunnel.as_ref().is_some_and(|tunnel| {
+                            tunnel.destination == target.destination()
+                                && tunnel.ssh_port == target.ssh_port
+                                && tunnel.remote_port == target.remote_port
+                        })
+                    },
+                    |id| id == current,
+                )
+            }
+            ConnectRequest::LocalServer(server) => &server.environment_id == current,
+        };
+        // Even at the same address, a different identity must go through the switch guard.
+        if same_server && !current.is_empty() {
+            request = request.expecting(current.clone());
+        }
+        self.request_leave(LeaveServer::Connect(status, request), same_server);
+    }
+
+    /// Gives up on the connection being made. The worker may still be busy with it, so whatever it
+    /// says until it catches up is ignored.
+    pub fn cancel_connecting(&mut self) {
+        if !self.is_connecting() {
+            return;
+        }
+        if self.bridge.as_ref().is_some_and(|b| b.try_send(ClientCommand::CancelConnect)) {
+            self.cancelled_connects += 1;
+        }
+        self.auto_connect_paused = true;
+        self.connect_request = None;
+        self.connect_error = None;
+        self.pending_open_thread = None;
+        self.cloud_busy = false;
+        self.reset_recaps();
+        self.reset_scratch();
+        self.reset_runtime_requests();
+        self.connection = ConnectionState::Disconnected;
+        self.connected_via_t3_connect = false;
+        self.last_connected_server_key = None;
+    }
+
+    /// Says what went wrong where it will be seen: in the Connect dialog while that is open.
+    pub(super) fn report_connect_problem(&mut self, error: String) {
+        if self.active_modal == ActiveModal::Connect {
+            self.connect_error = Some(error);
+        } else {
+            self.set_error_banner(error);
+        }
+    }
+
+    /// Closes the Connect dialog. A connection being made goes on without it.
+    pub fn close_connect(&mut self) {
+        self.credential_visible = false;
+        self.credential = TextEdit::new("");
+        self.ssh_credential = TextEdit::new("");
+        self.ssh_password_input = TextEdit::new("");
+        self.connect_error = None;
+        self.pending_identity_mismatch = None;
+        if self.active_modal == ActiveModal::Connect {
+            self.active_modal = ActiveModal::None;
+        }
+    }
+
+    pub fn prefill_ssh_host(&mut self, host: &crate::ssh::DiscoveredSshHost) {
+        self.ssh_host_input = TextEdit::new(host.alias.clone());
+        self.ssh_port_input = TextEdit::new(
+            host.port
+                .filter(|&p| p != 22)
+                .map(|p| p.to_string())
+                .unwrap_or_default(),
+        );
+        self.ssh_remote_port_input =
+            TextEdit::new(crate::ssh::DEFAULT_REMOTE_T3_PORT.to_string());
+        self.ssh_credential = TextEdit::new("");
+        self.pending_ssh_password_prompt = None;
+        self.ssh_password_input = TextEdit::new("");
+        self.connect_error = None;
+    }
+
+    pub fn connect_ssh_environment(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        let target = match crate::ssh::SshTunnelTarget::parse(
+            &self.ssh_host_input.text,
+            &self.ssh_port_input.text,
+            &self.ssh_remote_port_input.text,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                self.connect_error = Some(err);
+                return;
+            }
+        };
+        self.suppress_auto_connect = false;
+
+        // Reuse any saved bearer token & pinned environment ID for this SSH host/remote port
+        // when the user did not manually enter a credential.
+        let mut credential = self.ssh_credential.text.trim().to_owned();
+        let mut auth_mode = self.ssh_auth_mode;
+        let mut expected_environment_id = None;
+        if credential.is_empty()
+            && let Some(saved) =
+                self.persisted.saved_ssh_targets.iter().find(|s| s.is_target(&target))
+        {
+            if !saved.bearer_token.is_empty() {
+                credential = saved.bearer_token.clone();
+                auth_mode = AuthMode::BearerToken;
+            }
+            expected_environment_id = saved.environment_id.clone();
+        }
+        if auth_mode == AuthMode::PairingCode {
+            self.ssh_credential = TextEdit::new("");
+        }
+        self.send_ssh_request(target, auth_mode, credential, None, expected_environment_id);
+    }
+
+    fn send_ssh_request(
+        &mut self,
+        target: crate::ssh::SshTunnelTarget,
+        auth_mode: AuthMode,
+        credential: String,
+        ssh_password: Option<String>,
+        expected_environment_id: Option<String>,
+    ) {
+        let doing = if ssh_password.is_some() { "Authenticating" } else { "Opening" };
+        self.send_connect_request(
+            format!("{doing} SSH tunnel to {}…", target.destination()),
+            ConnectRequest::Ssh {
+                target,
+                auth_mode,
+                credential,
+                ssh_password,
+                expected_environment_id,
+            },
+        );
+    }
+
+    pub fn connect_saved_ssh_target(&mut self, saved: crate::storage::SavedSshTarget) {
+        if self.is_connecting() {
+            return;
+        }
+        let target = crate::ssh::SshTunnelTarget {
+            host: saved.host,
+            user: saved.user,
+            ssh_port: saved.ssh_port,
+            remote_port: saved.remote_port,
+        };
+        self.ssh_host_input = TextEdit::new(target.destination());
+        self.ssh_port_input =
+            TextEdit::new(target.ssh_port.map(|p| p.to_string()).unwrap_or_default());
+        self.ssh_remote_port_input = TextEdit::new(target.remote_port.to_string());
+        self.ssh_credential = TextEdit::new("");
+        self.suppress_auto_connect = false;
+        self.send_ssh_request(
+            target,
+            AuthMode::BearerToken,
+            saved.bearer_token,
+            None,
+            saved.environment_id,
+        );
+    }
+
+    /// Forgets one saved SSH server, and not another account or port on the same host.
+    pub fn remove_saved_ssh_target(&mut self, target: &crate::ssh::SshTunnelTarget) {
+        let removed_envs: Vec<String> = self
+            .persisted
+            .saved_ssh_targets
+            .iter()
+            .filter(|t| t.is_target(target))
+            .filter_map(|t| t.environment_id.clone())
+            .collect();
+        let ssh_suffix = format!(
+            "@ssh:{}:{}:{}",
+            target.destination(),
+            target.ssh_port.unwrap_or(22),
+            target.remote_port
+        );
+        self.persisted.saved_ssh_targets.retain(|t| !t.is_target(target));
+        for env_id in &removed_envs {
+            self.persisted.queued_thread_changes.retain(|q| q.environment_id != *env_id);
+            if self.environment.environment_id != *env_id && self.bridge.is_some() {
+                crate::storage::clear_warm_cache_for_env(env_id);
+            }
+        }
+        self.draft_keeper
+            .files
+            .forget_matching(|key| key.ends_with(&ssh_suffix));
+        self.save_persisted();
+    }
+
+    pub fn submit_ssh_password_prompt(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        let Some(prompt) = self.pending_ssh_password_prompt.take() else {
+            self.ssh_password_input = TextEdit::new("");
+            return;
+        };
+        let password = self.ssh_password_input.text.clone();
+        // Immediately scrub password from UI buffer on submit.
+        self.ssh_password_input = TextEdit::new("");
+        if password.is_empty() {
+            self.connect_error = Some("Enter an SSH password or passphrase, or cancel.".to_owned());
+            self.pending_ssh_password_prompt = Some(prompt);
+            return;
+        }
+        self.send_ssh_request(
+            prompt.target,
+            prompt.auth_mode,
+            prompt.credential,
+            Some(password),
+            prompt.expected_environment_id,
+        );
+    }
+
+    pub fn cancel_ssh_password_prompt(&mut self) {
+        self.pending_ssh_password_prompt = None;
+        self.ssh_password_input = TextEdit::new("");
+        self.connect_error = None;
+    }
+
+    pub fn ssh_add_port_forward(&mut self) {
+        let raw = self.ssh_forward_port_input.text.trim().to_owned();
+        let Ok(port) = raw.parse::<u16>() else {
+            self.connect_error = Some(format!("Enter a valid remote port number (got '{raw}')."));
+            return;
+        };
+        if port == 0 {
+            self.connect_error = Some("Remote port must be between 1 and 65535.".to_owned());
+            return;
+        }
+        self.ssh_forward_port_input = TextEdit::new("");
+        self.connect_error = None;
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::SshForwardPort { remote_port: port });
+        }
+    }
+
+    pub fn ssh_stop_port_forward(&mut self, remote_port: u16) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::SshStopPortForward { remote_port });
+        }
+    }
+
+    pub fn attach_discovered_local_server(&mut self, idx: usize) {
+        if self.is_connecting() {
+            return;
+        }
+        let Some(srv) = self.discovered_local_servers.get(idx).cloned() else {
+            return;
+        };
+        self.suppress_auto_connect = false;
+        // Reuse existing loopback-paired saved token if we already paired with this exact
+        // loopback environmentId. Never downgrade an HTTPS-paired or remote-origin token onto a
+        // discovered local endpoint.
+        if let Some(saved) = self.persisted.saved_environments.iter().find(|e| {
+            e.id == srv.environment_id
+                && !e.bearer_token.is_empty()
+                && !e.paired_over_https
+                && is_loopback_origin(&e.base_url)
+        }) {
+            let saved = SavedEnvironment { base_url: srv.origin, ..saved.clone() };
+            self.connect_saved_environment(saved);
+            return;
+        }
+        self.server_url = TextEdit::new(srv.origin.clone());
+        self.credential = TextEdit::new("");
+        self.send_connect_request(
+            format!("Attaching to {}…", srv.origin),
+            ConnectRequest::LocalServer(srv),
+        );
+    }
+
+    pub fn prefill_discovered_local_server(&mut self, idx: usize) {
+        let Some(srv) = self.discovered_local_servers.get(idx).cloned() else {
+            return;
+        };
+        self.server_url = TextEdit::new(srv.origin);
+        self.credential = TextEdit::new("");
+        self.auth_mode = AuthMode::PairingCode;
+        self.credential.focused = true;
+    }
+
+    pub fn cloud_account(&self) -> Option<&PersistedCloudAccount> {
+        self.persisted
+            .cloud_account
+            .as_ref()
+            .filter(|a| a.is_signed_in())
+    }
+
+    pub fn dpop_verification_code(&self) -> Option<String> {
+        self.dpop_key.as_ref().map(|k| k.verification_code())
+    }
+
+    pub(super) fn ensure_dpop_keypair(&mut self) -> Option<Arc<DpopKeyPair>> {
+        if let Some(key) = self.dpop_key.as_ref() {
+            return Some(Arc::clone(key));
+        }
+        match ensure_dpop_key(&mut self.persisted, self.bridge.is_some()) {
+            Ok(key) => {
+                self.dpop_key = Some(Arc::clone(&key));
+                Some(key)
+            }
+            Err(err) => {
+                self.report_connect_problem(err);
+                None
+            }
+        }
+    }
+
+    pub fn cloud_start_email_sign_in(&mut self) {
+        if self.cloud_busy {
+            return;
+        }
+        let email = self.cloud_email.text.trim().to_owned();
+        if email.is_empty() {
+            self.connect_error = Some("Enter your T3 Connect email address.".to_owned());
+            return;
+        }
+        self.connect_error = None;
+        self.notice_banner = None;
+        self.cloud_busy = true;
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::CloudStartEmailSignIn {
+                email,
+                use_password: self.cloud_use_password,
+            });
+        }
+    }
+
+    pub fn cloud_submit_first_factor(&mut self) {
+        if self.cloud_busy {
+            return;
+        }
+        let step = self.cloud_auth_step.clone();
+        match step {
+            ClerkAuthStep::AwaitingEmailCode {
+                sign_in_id,
+                client_token,
+                email,
+                ..
+            } => {
+                let code = self.cloud_code_input.text.trim().to_owned();
+                self.cloud_code_input = TextEdit::new("");
+                if code.is_empty() {
+                    self.connect_error = Some("Enter the 6-digit code from your email.".to_owned());
+                    return;
+                }
+                self.connect_error = None;
+                self.cloud_busy = true;
+                if let Some(bridge) = self.bridge.as_ref() {
+                    bridge.send(ClientCommand::CloudAttemptFirstFactor {
+                        sign_in_id,
+                        client_token,
+                        email,
+                        strategy: "email_code".to_owned(),
+                        secret: code,
+                    });
+                }
+            }
+            ClerkAuthStep::AwaitingPassword {
+                sign_in_id,
+                client_token,
+                email,
+            } => {
+                let password = self.cloud_password_input.text.clone();
+                // Immediately scrub password from UI buffer on submit.
+                self.cloud_password_input = TextEdit::new("");
+                if password.is_empty() {
+                    self.connect_error = Some("Enter your T3 Connect password.".to_owned());
+                    return;
+                }
+                self.connect_error = None;
+                self.cloud_busy = true;
+                if let Some(bridge) = self.bridge.as_ref() {
+                    bridge.send(ClientCommand::CloudAttemptFirstFactor {
+                        sign_in_id,
+                        client_token,
+                        email,
+                        strategy: "password".to_owned(),
+                        secret: password,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cloud_submit_second_factor(&mut self) {
+        if self.cloud_busy {
+            return;
+        }
+        if let ClerkAuthStep::AwaitingSecondFactor {
+            sign_in_id,
+            client_token,
+            email,
+            strategy,
+        } = self.cloud_auth_step.clone()
+        {
+            let code = self.cloud_code_input.text.trim().to_owned();
+            self.cloud_code_input = TextEdit::new("");
+            if code.is_empty() {
+                self.connect_error = Some("Enter your 2FA verification code.".to_owned());
+                return;
+            }
+            self.connect_error = None;
+            self.cloud_busy = true;
+            if let Some(bridge) = self.bridge.as_ref() {
+                bridge.send(ClientCommand::CloudAttemptSecondFactor {
+                    sign_in_id,
+                    client_token,
+                    email,
+                    strategy,
+                    code,
+                });
+            }
+        }
+    }
+
+    pub fn cloud_resend_email_code(&mut self) {
+        if self.cloud_busy {
+            return;
+        }
+        if let ClerkAuthStep::AwaitingEmailCode {
+            sign_in_id,
+            client_token,
+            email,
+            email_address_id,
+        } = self.cloud_auth_step.clone()
+        {
+            self.connect_error = None;
+            self.cloud_busy = true;
+            if let Some(bridge) = self.bridge.as_ref() {
+                bridge.send(ClientCommand::CloudResendEmailCode {
+                    sign_in_id,
+                    client_token,
+                    email,
+                    email_address_id,
+                });
+            }
+        }
+    }
+
+    pub fn cloud_cancel_auth(&mut self) {
+        self.cloud_auth_step = ClerkAuthStep::Idle;
+        self.cloud_busy = false;
+        self.cloud_code_input = TextEdit::new("");
+        self.cloud_password_input = TextEdit::new("");
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::CloudCancelAuth);
+        }
+    }
+
+    pub fn cloud_sign_out(&mut self) {
+        let Some(acct) = self.cloud_account().cloned() else {
+            return;
+        };
+        self.clear_cloud_auth_state();
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::CloudSignOut { account: acct });
+        }
+    }
+
+    pub fn cloud_refresh_environments(&mut self) {
+        let Some(account) = self.cloud_account().cloned() else {
+            return;
+        };
+        let Some(dpop_key) = self.ensure_dpop_keypair() else {
+            return;
+        };
+        let has_bridge = self.bridge.is_some();
+        self.start_refresh_spin(RefreshTarget::CloudEnvironments, has_bridge);
+        if let Some(bridge) = self.bridge.as_ref() {
+            self.cloud_busy = true;
+            bridge.send(ClientCommand::CloudRefreshEnvironments { account, dpop_key });
+        }
+    }
+
+    pub fn fetch_host_cloud_link_state(&mut self) {
+        self.send_live(ClientCommand::FetchHostCloudLinkState);
+    }
+
+    pub fn link_current_host_to_t3_connect(&mut self) {
+        let Some(account) = self.cloud_account().cloned() else {
+            self.error_banner = Some("Sign in to T3 Connect first.".to_owned());
+            return;
+        };
+        if !self.connection.is_live() {
+            self.error_banner =
+                Some("Connect to a host first to enable T3 Connect on it.".to_owned());
+            return;
+        }
+        let Some(dpop_key) = self.ensure_dpop_keypair() else {
+            return;
+        };
+        self.error_banner = None;
+        self.notice_banner = None;
+        self.host_cloud_link_busy = true;
+        let publish_activity = self.persisted.t3_connect_publish_activity;
+        self.send_live(ClientCommand::LinkCurrentHostToT3Connect {
+            account,
+            dpop_key,
+            publish_activity,
+        });
+    }
+
+    /// Immediately retries an offline or reconnecting host connection (cancelling backoff).
+    pub fn reconnect_now(&mut self) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::WakeProbe);
+        }
+        self.wake_other_servers();
+        if self.cloud_account().is_some()
+            && (self.cloud_environments_error.is_some() || self.cloud_environments.is_empty())
+        {
+            self.cloud_refresh_environments();
+        }
+    }
+
+    pub fn connect_t3_connect_environment(&mut self, environment_id: String, label: String) {
+        if self.is_connecting() || self.cloud_busy {
+            return;
+        }
+        let same_server = self.environment.environment_id == environment_id;
+        self.request_leave(LeaveServer::Cloud { environment_id, label }, same_server);
+    }
+
+    fn connect_cloud_now(&mut self, environment_id: String, label: String) {
+        let Some(account) = self.cloud_account().cloned() else {
+            self.connect_error = Some("Sign in to T3 Connect first.".to_owned());
+            return;
+        };
+        let Some(dpop_key) = self.ensure_dpop_keypair() else {
+            return;
+        };
+        let cached_session = self
+            .persisted
+            .cached_connect_sessions
+            .get(&environment_id)
+            .cloned();
+        self.begin_connecting(format!("T3 Connect · {label}"));
+        self.pending_connect_approval = None;
+        self.cloud_busy = true;
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::ConnectT3ConnectEnvironment {
+                account,
+                dpop_key,
+                environment_id,
+                label,
+                cached_session,
+            });
+        }
+    }
+
+    pub fn retry_pending_connect_approval(&mut self) {
+        if let Some(prompt) = self.pending_connect_approval.clone() {
+            self.connect_t3_connect_environment(prompt.environment_id, prompt.label);
+        }
+    }
+
+    pub fn connect_to_server(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        // Support pasting a full `t3 pair` URL (`https://env.t3.codes/pair#token=...`) or `t3code://pair?...` link.
+        if let Some((origin, code)) = parse_pairing_url(&self.server_url.text) {
+            self.server_url = TextEdit::new(origin);
+            self.credential = TextEdit::new(code);
+            self.auth_mode = AuthMode::PairingCode;
+        }
+        let raw_url = crate::client::normalize_base_url(&self.server_url.text)
+            .unwrap_or_else(|_| self.server_url.text.trim().trim_end_matches('/').to_owned());
+        let saved = self
+            .persisted
+            .saved_environments
+            .iter()
+            .find(|e| e.base_url.trim_end_matches('/') == raw_url);
+        // With nothing typed, a server that is already known gets its own saved token. It goes
+        // straight into the request: a saved token never shows in the field, where it would be
+        // sent to whichever URL is typed next.
+        let (credential, auth_mode) = match saved {
+            Some(env)
+                if self.credential.text.trim().is_empty() && !env.bearer_token.is_empty() =>
+            {
+                (env.bearer_token.clone(), AuthMode::BearerToken)
+            }
+            _ => (self.credential.text.clone(), self.auth_mode),
+        };
+        let cfg = ConnectConfig {
+            base_url: self.server_url.text.clone(),
+            credential,
+            auth_mode,
+            expected_environment_id: saved.map(|e| e.id.clone()),
+            require_https: saved.is_some_and(|e| e.paired_over_https),
+        };
+        self.send_connect_request(cfg.base_url.trim().to_owned(), ConnectRequest::Direct(cfg));
+    }
+
+    /// Repeats the connection that was refused, now accepting the server that answered it and
+    /// no other.
+    pub fn trust_mismatched_environment(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        let Some(IdentityMismatchPrompt { actual_id, request: Some(request), .. }) =
+            self.pending_identity_mismatch.take()
+        else {
+            return;
+        };
+        let request = request.expecting(actual_id);
+        self.send_connect_request(request.destination(), request);
+    }
+
+    pub fn connect_saved_environment(&mut self, env: SavedEnvironment) {
+        if self.is_connecting() {
+            return;
+        }
+        self.server_url = TextEdit::new(env.base_url.clone());
+        self.credential = TextEdit::new("");
+        self.auth_mode = AuthMode::BearerToken;
+        let cfg = ConnectConfig {
+            base_url: env.base_url,
+            credential: env.bearer_token,
+            auth_mode: AuthMode::BearerToken,
+            expected_environment_id: Some(env.id),
+            require_https: env.paired_over_https,
+        };
+        self.send_connect_request(cfg.base_url.trim().to_owned(), ConnectRequest::Direct(cfg));
+    }
+
+    pub fn remove_saved_environment(&mut self, id: &str) {
+        let removed_urls: Vec<String> = self
+            .persisted
+            .saved_environments
+            .iter()
+            .filter(|e| e.id == id)
+            .map(|e| e.base_url.trim_end_matches('/').to_owned())
+            .collect();
+        self.persisted.saved_environments.retain(|e| e.id != id);
+        self.persisted.queued_thread_changes.retain(|q| q.environment_id != id);
+        self.persisted.hidden_servers.retain(|hidden| hidden != id);
+        if self.environment.environment_id != id {
+            self.draft_keeper.files.forget_matching(|key| {
+                key == id
+                    || removed_urls
+                        .iter()
+                        .any(|url| key == format!("{id}@direct:{url}"))
+            });
+            if self.bridge.is_some() {
+                crate::storage::clear_warm_cache_for_env(id);
+            }
+        }
+        self.save_persisted();
+    }
+
+    pub fn start_local_server(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        let same_server = matches!(&self.connection, ConnectionState::Connected { base_url, .. }
+            if self.local_server_url.as_ref() == Some(base_url));
+        self.request_leave(LeaveServer::StartLocal, same_server);
+    }
+
+    pub fn stop_local_server(&mut self) {
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::StopLocalServer);
+        }
+        self.local_server_running = false;
+        self.local_server_url = None;
+    }
+
+    pub fn disconnect_from_server(&mut self) {
+        self.request_leave(LeaveServer::Disconnect, false);
+    }
+
+    pub(super) fn forget_server_drafts(&mut self) {
+        self.put_drafts_away();
+        // Shell refreshes preserve local draft threads, but only on their own server.
+        self.draft_threads.clear();
+        self.draft_thread_worktree.clear();
+        self.draft_thread_base_ref.clear();
+        self.draft_thread_pr_links.clear();
+        self.in_flight_launches.clear();
+        self.pending_worktree_base.clear();
+        self.project_default_branches.clear();
+        self.forked_worktree_pending.clear();
+        self.popout_composers.clear();
+        self.composer_stashes.clear();
+        self.composer_stash_menu_open = false;
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
+        self.citation_comment_input = TextEdit::default();
+        self.annotating_image = None;
+        self.queued_runs.clear();
+        self.side_chat_composers.clear();
+        self.side_chat_citations.clear();
+        self.stop_dictation();
+        self.diff_note = None;
+        // Uploads, threads and models named in it are the server's.
+        self.set_composer(ComposerContent::default());
+        self.composer_drafts.clear();
+        self.composer_citations.clear();
+        self.composer_citation_drafts.clear();
+        self.citation_editor = None;
+        self.selected_assistant_quote = None;
+        self.editing_queued_run = None;
+        self.composer_aside = None;
+        self.returned_messages.clear();
+    }
+
+    fn disconnect_now(&mut self) {
+        self.put_drafts_away();
+        self.recent_activity = Default::default();
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::Disconnect);
+        }
+        self.connection = ConnectionState::Disconnected;
+        self.connected_via_t3_connect = false;
+        self.last_connected_server_key = None;
+        self.environment = EnvironmentDescriptor::disconnected();
+        self.other_servers.list_mut().clear();
+        self.auth_session = AuthSessionState::default();
+        self.host_cloud_link_state = None;
+        self.host_cloud_link_busy = false;
+        self.providers.clear();
+        self.reset_scratch();
+        self.projects.clear();
+        self.threads.clear();
+        self.selected_thread = None;
+        self.selected_draft_was_listed = false;
+        self.reset_server_session_state(false);
+        self.loading_threads.clear();
+        self.right_panel_by_thread.clear();
+        self.closed_right_panel_tabs.clear();
+        self.sync_right_panel_pane();
+        self.forget_server_drafts();
+        self.terminal_open = false;
+        self.terminal_focused = false;
+        self.pending_terminal_command = None;
+        self.terminal_attached_thread = None;
+        self.terminal_cwd = None;
+        self.terminal_vt.reset();
+        self.terminal_status = "disconnected".to_owned();
+        self.terminals = Terminals::default();
+        self.script_settings = ScriptSettings::default();
+        if self.bridge.is_some() {
+            clear_warm_cache();
+        }
+        self.connect_request = None;
+        self.connect_error = None;
+        self.active_modal = ActiveModal::Connect;
+    }
+
+    pub fn refresh_shell(&mut self) {
+        if self.send_live(ClientCommand::RefreshShell) {
+            self.refresh_vcs();
+        }
+    }
+
+    pub fn refresh_providers(&mut self) {
+        let live = self.connection.is_live() && self.bridge.is_some();
+        self.start_refresh_spin(RefreshTarget::Providers, live);
+        self.send_live(ClientCommand::RefreshProviders);
+        self.ensure_active_workspace_snapshot(true);
+    }
+}

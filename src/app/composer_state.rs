@@ -1,0 +1,3007 @@
+#![forbid(unsafe_code)]
+
+use super::*;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use rune::{TextEdit, Tx};
+use uuid::Uuid;
+
+use crate::client::{
+    ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft, QueueChange,
+};
+use crate::protocol::{
+    ChatAttachmentSummary, MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES,
+    ModelSelection, ProjectEntry,
+    ProviderOptionDescriptor, ResolvedThreadPr,
+    ThreadLineage, ThreadShell, TimelineItem, infer_mime_type_for_name, is_supported_image_mime,
+    now_iso8601_utc,
+};
+
+/// How a thread that has yet to start on the server should start.
+pub(super) struct WaitingLaunch {
+    /// Never sent anything, as opposed to a fork whose worktree is made with its first message.
+    pub(super) was_draft: bool,
+    pub(super) use_worktree: bool,
+    pub(super) base_ref: Option<String>,
+    pub(super) link_pr: Option<ResolvedThreadPr>,
+}
+
+/// A selection, marked as a quote.
+fn quote_block(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty())
+        .then(|| trimmed.lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"))
+}
+
+/// A draft with a quote under it, ready for a reply.
+fn with_quote(draft: &str, quoted: &str) -> String {
+    if draft.trim().is_empty() {
+        format!("{quoted}\n\n")
+    } else {
+        format!("{}\n\n{quoted}\n\n", draft.trim_end())
+    }
+}
+
+fn place_caret_at_end(edit: &mut TextEdit) {
+    let end = edit.text.len();
+    edit.anchor = end;
+    edit.focus = end;
+    edit.focused = true;
+}
+
+fn write_speech_into_edit(
+    edit: &mut TextEdit,
+    place: Option<(usize, usize)>,
+    spoken: &str,
+) -> (usize, usize) {
+    let end = edit.text.len();
+    let (from, to) = place.unwrap_or((end, end));
+    let spaced =
+        place.is_none() && !edit.text.is_empty() && !edit.text.ends_with(char::is_whitespace);
+    let (anchor, focus) = (edit.anchor, edit.focus);
+    edit.set_selection(from, to);
+    if spaced {
+        edit.insert(&format!(" {spoken}"));
+    } else {
+        edit.insert(spoken);
+    }
+    // A caret after the dictated words stays after them; one before them stays put.
+    let grown = edit.text.len();
+    let tail = end - to;
+    let moved = |at: usize| if at >= to { at + grown - end } else { at.min(from) };
+    edit.set_selection(moved(anchor), moved(focus));
+    if place.is_none() {
+        edit.focused = true;
+    }
+    (grown.saturating_sub(tail + spoken.len()), tail)
+}
+
+fn push_matching_skill_items<'a>(
+    skills: impl IntoIterator<Item = &'a crate::protocol::ServerProviderSkill>,
+    q: &str,
+    as_slash: bool,
+    seen: &mut HashSet<String>,
+    items: &mut Vec<ComposerMenuItem>,
+) {
+    let (skill_query, match_all) = if as_slash {
+        (
+            q.strip_prefix("skill:").unwrap_or(q),
+            q.is_empty() || q == "skill" || "skill".starts_with(q),
+        )
+    } else {
+        (q, q.is_empty())
+    };
+    for skill in skills {
+        if !skill.enabled || skill.user_invocable == Some(false) {
+            continue;
+        }
+        let clean = skill.name.trim().trim_start_matches(['/', '$', ':']);
+        if clean.is_empty() {
+            continue;
+        }
+        let seen_key = if as_slash {
+            format!("skill:{clean}").to_ascii_lowercase()
+        } else {
+            clean.to_ascii_lowercase()
+        };
+        if !seen.insert(seen_key) {
+            continue;
+        }
+        let desc = skill
+            .short_description
+            .clone()
+            .or_else(|| skill.description.clone())
+            .unwrap_or_else(|| skill.path.clone());
+        let display_match = skill
+            .display_name
+            .as_deref()
+            .is_some_and(|d| d.to_ascii_lowercase().contains(skill_query));
+        if match_all
+            || clean.to_ascii_lowercase().contains(skill_query)
+            || display_match
+            || desc.to_ascii_lowercase().contains(skill_query)
+        {
+            let (label, insert) = if as_slash {
+                (format!("/skill:{clean}"), format!("/{clean} "))
+            } else {
+                (format!("${clean}"), format!("${clean} "))
+            };
+            items.push(ComposerMenuItem {
+                id: format!("skill/{clean}"),
+                label,
+                description: desc,
+                badge: skill.scope.clone().or_else(|| Some("Skill".to_owned())),
+                action: ComposerMenuAction::InsertText(insert),
+            });
+        }
+    }
+}
+
+/// The most models one message can be sent to at once.
+const MAX_COMPARE_MODELS: usize = 4;
+
+/// The most paths the `@` menu ranks.
+const MAX_PATH_MATCHES: usize = 80;
+
+fn attachment_limit(mime_type: &str) -> u64 {
+    if is_supported_image_mime(mime_type) {
+        MAX_IMAGE_ATTACHMENT_BYTES
+    } else {
+        MAX_FILE_ATTACHMENT_BYTES
+    }
+}
+
+fn over_limit_message(name: &str, limit: u64) -> String {
+    format!("`{name}` exceeds the {} limit.", crate::protocol::format_byte_size(limit))
+}
+
+/// The paths that match `query`, those whose file name does first. One with a folder in it is
+/// matched from the start of the path.
+fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a ProjectEntry> {
+    if query.is_empty() {
+        return entries.iter().take(MAX_PATH_MATCHES).collect();
+    }
+    let mut found: Vec<&ProjectEntry> =
+        entries.iter().filter(|e| contains_ignore_ascii_case(&e.path, query)).collect();
+    found.sort_by_key(|e| {
+        let name = match query.contains('/') {
+            true => &e.path,
+            false => e.path.rsplit('/').next().unwrap_or(&e.path),
+        };
+        let starts = name
+            .as_bytes()
+            .get(..query.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(query.as_bytes()));
+        match (starts, contains_ignore_ascii_case(name, query)) {
+            (true, _) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+        }
+    });
+    found.truncate(MAX_PATH_MATCHES);
+    found
+}
+
+impl AppState {
+    pub fn toggle_speech_dictation(&mut self) {
+        if self.speech_listening {
+            // The last words still arrive, so the thread keeps the dictation until they do.
+            self.speech.stop();
+            self.speech_listening = false;
+            self.speech_level = 0.0;
+            return;
+        }
+        if !self.speech.is_available() {
+            self.set_error_banner("Speech recognition is not available on this Mac.");
+            return;
+        }
+        match self.speech.start(self.persisted.dictation_on_device_only) {
+            Ok(id) => self.begin_dictation(id),
+            Err(err) => self.set_error_banner(err),
+        }
+    }
+
+    pub(super) fn begin_dictation(&mut self, id: u64) {
+        self.speech_partial.clear();
+        self.speech_settled_words = 0;
+        self.speech_listening = true;
+        self.speech_level = 0.0;
+        self.dictation = Some(DictationSession {
+            id,
+            thread: self.selected_thread.clone(),
+            destination: if self.citation_editor.is_some() {
+                SpeechDestination::CitationEditor
+            } else {
+                SpeechDestination::MainComposer
+            },
+        });
+    }
+
+    pub fn dictating_citation(&self) -> bool {
+        self.dictation.as_ref().is_some_and(|s| s.destination == SpeechDestination::CitationEditor)
+    }
+
+    /// Sending, saving or abandoning the destination invalidates even a pending final result.
+    pub(super) fn stop_dictation(&mut self) {
+        if self.dictation.is_some() {
+            self.speech.stop();
+            self.end_dictation();
+        }
+    }
+
+    fn end_dictation(&mut self) {
+        self.speech_listening = false;
+        self.speech_level = 0.0;
+        self.speech_partial.clear();
+        self.speech_settled_words = 0;
+        self.dictation = None;
+    }
+
+    /// Writes what was heard so far. Each transcript repeats the ones before it, so it replaces the
+    /// words written last and leaves the rest of the message alone. Words the user has changed
+    /// since are theirs: only what was said after them is added.
+    fn apply_speech_transcript(&mut self, transcript: &str) {
+        let Some(session) = &self.dictation else { return };
+        if session.thread != self.selected_thread {
+            return;
+        }
+        let written = std::mem::take(&mut self.speech_partial);
+        // An edit before the dictated words keeps their distance to the end, one after them keeps
+        // their start.
+        let text = if self.dictating_citation() {
+            if self.citation_editor.is_none() {
+                return;
+            }
+            &self.citation_comment_input.text
+        } else {
+            &self.composer.text
+        };
+        let (start, tail) = self.speech_written_at;
+        let place = [Some(start), text.len().checked_sub(tail + written.len())]
+            .into_iter()
+            .flatten()
+            .map(|at| (at, at + written.len()))
+            .find(|&(from, to)| !written.is_empty() && text.get(from..to) == Some(&written));
+        if place.is_none() {
+            self.speech_settled_words += written.split_whitespace().count();
+        }
+        let spoken: Vec<&str> =
+            transcript.split_whitespace().skip(self.speech_settled_words).collect();
+        let spoken = spoken.join(" ");
+        if spoken.is_empty() && place.is_none() {
+            return;
+        }
+        let edit = if self.dictating_citation() {
+            &mut self.citation_comment_input
+        } else {
+            &mut self.composer
+        };
+        self.speech_written_at = write_speech_into_edit(edit, place, &spoken);
+        self.speech_partial = spoken;
+    }
+
+    pub fn poll_speech(&mut self) -> bool {
+        let events = self.speech.drain();
+        if events.is_empty() {
+            return false;
+        }
+        for (id, ev) in events {
+            if self.dictation.as_ref().is_none_or(|session| session.id != id) {
+                continue;
+            }
+            match ev {
+                crate::speech::SpeechEvent::Started => {}
+                crate::speech::SpeechEvent::Error(err) => {
+                    if self.speech_listening {
+                        self.set_error_banner(err);
+                    }
+                    self.end_dictation();
+                }
+                crate::speech::SpeechEvent::Partial(text) => {
+                    self.apply_speech_transcript(&text);
+                }
+                crate::speech::SpeechEvent::Final(text) => {
+                    self.apply_speech_transcript(&text);
+                    self.end_dictation();
+                }
+                crate::speech::SpeechEvent::Level(lvl) => {
+                    self.speech_level = lvl;
+                }
+                crate::speech::SpeechEvent::Stopped => self.end_dictation(),
+            }
+        }
+        true
+    }
+
+    pub fn open_image_annotation(&mut self, local_id: &str) -> bool {
+        let Some(att) = self
+            .composer_attachments
+            .iter()
+            .find(|a| a.local_id == local_id && a.is_image()
+                && a.status != ComposerAttachmentStatus::Uploading)
+        else {
+            return false;
+        };
+        let Some(raw) = att.raw_bytes.as_deref() else {
+            self.set_error_banner("Original PNG bytes unavailable for annotation.");
+            return false;
+        };
+        let preview = self.image_cache.load_scaled(raw.to_vec(), 960.0, 2.0);
+        match crate::ui::annotate::ImageAnnotationSession::from_png_bytes(
+            att.local_id.clone(),
+            att.name.clone(),
+            raw,
+            preview,
+        ) {
+            Ok(session) => {
+                self.annotating_image = Some(session);
+                true
+            }
+            Err(err) => {
+                self.set_error_banner(err);
+                false
+            }
+        }
+    }
+
+    pub fn cancel_image_annotation(&mut self) {
+        self.annotating_image = None;
+    }
+
+    pub fn cache_attachment_raw_bytes(&mut self, cache_key: String, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if !self.attachment_raw_bytes.contains_key(&cache_key) {
+            self.attachment_raw_order.push_back(cache_key.clone());
+        }
+        self.attachment_raw_bytes.insert(cache_key, bytes);
+        while self.attachment_raw_order.len() > 32 {
+            if let Some(evict) = self.attachment_raw_order.pop_front() {
+                self.attachment_raw_bytes.remove(&evict);
+            }
+        }
+    }
+
+    pub fn active_thread_lightbox_images(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let active_tid = self.selected_thread.as_deref().unwrap_or("");
+        for item in self.active_timeline() {
+            match item {
+                TimelineItem::UserMessage { attachments, .. } => {
+                    for att in attachments {
+                        if att.is_image()
+                            && !att.id.is_empty()
+                            && self.attachment_previews.contains_key(&att.id)
+                            && seen.insert(att.id.clone())
+                        {
+                            let title = if att.name.trim().is_empty() {
+                                "Image".to_owned()
+                            } else {
+                                att.name.clone()
+                            };
+                            out.push((att.id.clone(), title));
+                        }
+                    }
+                }
+                TimelineItem::ToolCall {
+                    viewed_image_path: Some(path),
+                    ..
+                } if !active_tid.is_empty() => {
+                    let key = Self::media_preview_key(active_tid, path);
+                    if self.attachment_previews.contains_key(&key) && seen.insert(key.clone()) {
+                        let name = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(path.as_str())
+                            .to_owned();
+                        out.push((key, name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn open_image_lightbox(&mut self, cache_key: &str, title: &str) -> bool {
+        let attachment = self.composer_attachments.iter().find(|a| {
+            a.local_id == cache_key
+                || matches!(&a.status, ComposerAttachmentStatus::Ready(id) if id == cache_key)
+        });
+        let hi_res = self
+            .attachment_raw_bytes
+            .get(cache_key)
+            .or_else(|| attachment.and_then(|a| a.raw_bytes.as_ref()))
+            .map(|raw| self.image_cache.load_scaled(raw.clone(), 1600.0, 2.0));
+        let image = hi_res
+            .or_else(|| self.attachment_previews.get(cache_key).cloned())
+            .or_else(|| attachment.and_then(|a| a.preview.clone()));
+        let Some(image) = image else {
+            return false;
+        };
+        self.clear_active_tooltip();
+        self.image_lightbox = Some(ImageLightboxState {
+            cache_key: cache_key.to_owned(),
+            title: if title.trim().is_empty() {
+                "Image".to_owned()
+            } else {
+                title.to_owned()
+            },
+            image,
+            zoom: 1.0,
+            pan: [0.0; 2],
+        });
+        true
+    }
+
+    pub fn close_image_lightbox(&mut self) {
+        self.image_lightbox = None;
+    }
+
+    pub fn step_image_lightbox(&mut self, delta: isize) -> bool {
+        let Some(cur_key) = self.image_lightbox.as_ref().map(|lb| lb.cache_key.clone()) else {
+            return false;
+        };
+        let list = self.active_thread_lightbox_images();
+        if list.len() < 2 {
+            return false;
+        }
+        let Some(pos) = list.iter().position(|(k, _)| k == &cur_key) else {
+            return false;
+        };
+        let next = (pos as isize + delta).rem_euclid(list.len() as isize) as usize;
+        let (next_key, next_title) = list[next].clone();
+        self.open_image_lightbox(&next_key, &next_title)
+    }
+
+    pub fn adjust_image_lightbox_zoom(&mut self, delta: f32) {
+        if let Some(lb) = self.image_lightbox.as_mut() {
+            lb.zoom = (lb.zoom + delta).clamp(0.5, 3.0);
+            if lb.zoom <= 1.0 {
+                lb.pan = [0.0; 2];
+            }
+        }
+    }
+
+    pub fn reset_image_lightbox_zoom(&mut self) {
+        if let Some(lb) = self.image_lightbox.as_mut() {
+            lb.zoom = 1.0;
+            lb.pan = [0.0; 2];
+        }
+    }
+
+    pub fn save_image_annotation(&mut self) -> bool {
+        let Some(sess) = self.annotating_image.as_ref() else {
+            return false;
+        };
+        let baked = match sess.bake_png() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.set_error_banner(err);
+                return false;
+            }
+        };
+        let Some(att) = self
+            .composer_attachments
+            .iter_mut()
+            .find(|a| a.local_id == sess.local_id)
+        else {
+            self.set_error_banner("The original attachment is no longer in the composer.");
+            return false;
+        };
+        // local_id is the upload correlation token echoed by the worker. Rotate it for
+        // each replacement so a delayed completion cannot update this image or its cache.
+        let local_id = format!("annotated-{}", Uuid::new_v4());
+        let uploading = self.connection.is_live() && self.bridge.is_some();
+        if uploading && let Some(bridge) = self.bridge.as_ref() {
+            if !bridge.try_send(ClientCommand::UploadAttachment {
+                local_id: local_id.clone(),
+                kind: "image".to_owned(),
+                name: att.name.clone(),
+                mime_type: "image/png".to_owned(),
+                bytes: baked.clone(),
+            }) {
+                self.set_error_banner("Could not upload the annotation. Reconnect and try again.");
+                return false;
+            }
+            if let ComposerAttachmentStatus::Ready(old_server_id) = &att.status {
+                bridge.send(ClientCommand::DeletePendingAttachment(old_server_id.clone()));
+            }
+        }
+        let preview = self.image_cache.load_scaled(baked.clone(), 96.0, 2.0);
+        self.annotating_image = None;
+        att.local_id = local_id.clone();
+        att.size_bytes = baked.len() as u64;
+        att.mime_type = "image/png".to_owned();
+        att.preview = Some(preview.clone());
+        att.raw_bytes = Some(baked.clone());
+        att.status = if uploading {
+            ComposerAttachmentStatus::Uploading
+        } else {
+            ComposerAttachmentStatus::Ready(local_id.clone())
+        };
+        self.attachment_previews.insert(local_id.clone(), preview);
+        self.keep_attached_file(&local_id, &baked);
+        self.cache_attachment_raw_bytes(local_id, baked);
+        if !uploading {
+            self.set_notice_banner("Saved annotated screenshot");
+        }
+        true
+    }
+
+    pub fn toggle_fanout_model(&mut self, selection: ModelSelection) {
+        if let Some(pos) = self.composer_fanout_models.iter().position(|m| {
+            m.provider_label() == selection.provider_label() && m.model == selection.model
+        }) {
+            self.composer_fanout_models.remove(pos);
+        } else {
+            // Seed with the currently active thread's model if this is the first comparison model.
+            if self.composer_fanout_models.is_empty()
+                && let Some(cur) = self.active_thread().map(|t| t.model_selection.clone())
+                && !cur.model.is_empty()
+                && (cur.provider_label() != selection.provider_label()
+                    || cur.model != selection.model)
+            {
+                self.composer_fanout_models.push(cur);
+            }
+            if self.composer_fanout_models.len() < MAX_COMPARE_MODELS {
+                self.composer_fanout_models.push(selection);
+            }
+        }
+    }
+
+    /// Whether Compare has room for one more model.
+    pub fn can_compare_more_models(&self) -> bool {
+        self.composer_fanout_models.len() < MAX_COMPARE_MODELS
+    }
+
+    pub fn remove_fanout_model(&mut self, provider: &str, model: &str) {
+        self.composer_fanout_models
+            .retain(|m| !(m.provider_label() == provider && m.model == model));
+    }
+
+    pub fn clear_fanout_models(&mut self) {
+        self.composer_fanout_models.clear();
+    }
+
+    pub fn child_subagent_threads(&self, parent_thread_id: &str) -> Vec<&ThreadShell> {
+        let mut out: Vec<&ThreadShell> = self
+            .threads
+            .iter()
+            .filter(|t| {
+                t.id != parent_thread_id
+                    && t.is_subagent()
+                    && !t.is_archived()
+                    && t.lineage.as_ref().is_some_and(|l| {
+                        l.parent_thread_id.as_deref() == Some(parent_thread_id)
+                            || l.root_thread_id.as_deref() == Some(parent_thread_id)
+                    })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.pending_runtime_request
+                .is_some()
+                .cmp(&a.pending_runtime_request.is_some())
+                .then_with(|| b.is_busy().cmp(&a.is_busy()))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+        out
+    }
+
+    pub fn active_child_thread_approvals(
+        &self,
+    ) -> Vec<(&ThreadShell, &crate::protocol::PendingRuntimeRequestSummary)> {
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return Vec::new();
+        };
+        self.child_subagent_threads(tid)
+            .into_iter()
+            .filter_map(|t| t.pending_runtime_request.as_ref().map(|req| (t, req)))
+            .collect()
+    }
+
+    /// Fans out one prompt across 2..=4 selected models in isolated worktree threads sharing a
+    /// single `ThreadGroup`, selecting the first model's thread and running the rest in background.
+    pub(super) fn submit_multi_model_fanout(
+        &mut self,
+        prompt: String,
+        models: Vec<ModelSelection>,
+        attachments: Vec<ChatAttachmentSummary>,
+    ) -> bool {
+        let project = self
+            .active_thread()
+            .and_then(|t| self.project_for(&t.project_id).cloned())
+            .or_else(|| self.projects.first().cloned());
+        let Some(project) = project else {
+            return false;
+        };
+        let runtime_mode = self
+            .active_thread()
+            .map(|t| t.runtime_mode.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "full-access".to_owned());
+        let group_name: String = prompt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(56)
+            .collect();
+        let group = crate::protocol::ThreadGroup {
+            id: format!("grp-{}", Uuid::new_v4()),
+            name: if group_name.is_empty() {
+                "Model comparison".to_owned()
+            } else {
+                group_name
+            },
+        };
+        self.record_prompt_history(&prompt);
+        let (prompt, sent) = self.message_for_agents(prompt);
+        let context_threads = std::mem::take(&mut self.composer_context_threads);
+        self.clear_sent_composer();
+        self.model_picker_open = false;
+        let total = models.len();
+        let mut first_id: Option<String> = None;
+        for (idx, ms) in models.into_iter().enumerate() {
+            let model_tag = ms.display_label();
+            let title = format!("{model_tag} · {}", group.name);
+            let id = self.new_local_thread_id();
+            let msg_id = Uuid::new_v4().to_string();
+            let worktree_base_ref = Some(self.resolve_worktree_base_ref(&project.id, None, None));
+            if idx == 0 {
+                first_id = Some(id.clone());
+            }
+            self.spawn_optimistic_thread(super::threads::OptimisticThreadSpec {
+                id,
+                project_id: project.id.clone(),
+                title,
+                generate_title: false,
+                model_selection: ms,
+                runtime_mode: runtime_mode.clone(),
+                use_worktree: true,
+                worktree_base_ref,
+                branch: None,
+                worktree_path: None,
+                group: Some(group.clone()),
+                lineage: None,
+                link_pr: None,
+                msg_id,
+                shown_prompt: prompt.clone(),
+                draft: MessageDraft {
+                    composer: ComposerKind::Main,
+                    text: sent.clone(),
+                    attachments: attachments.clone(),
+                    context_threads: context_threads.clone(),
+                    fresh_context: false,
+                },
+                background: idx != 0,
+            });
+        }
+        if let Some(fid) = first_id {
+            self.active_tab = WorkspaceTab::Chat;
+            self.select_launching_thread(&fid);
+        }
+        self.set_notice_banner(format!("Launched {total} parallel model threads in group"));
+        true
+    }
+
+    /// Empties the message box once its message is on its way. Files still uploading stay.
+    fn clear_sent_composer(&mut self) {
+        self.stop_dictation();
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
+        self.composer_picked_command = None;
+        self.composer = crate::composer_md::new_rich_edit("");
+        self.composer.focused = true;
+        self.composer_attachments
+            .retain(|a| !matches!(a.status, ComposerAttachmentStatus::Ready(_)));
+    }
+
+    pub fn active_queued_runs(&self) -> &[crate::protocol::QueuedRunItem] {
+        self.selected_thread
+            .as_deref()
+            .and_then(|tid| self.queued_runs.get(tid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn active_run_id(&self) -> Option<&str> {
+        self.selected_thread
+            .as_deref()
+            .and_then(|tid| self.active_run_ids.get(tid))
+            .map(String::as_str)
+    }
+
+    pub fn active_worktree_setup(&self) -> Option<&crate::protocol::WorktreeSetupSnapshot> {
+        let tid = self.selected_thread.as_deref()?;
+        self.worktree_setups
+            .get(tid)
+            .filter(|snap| matches!(snap.phase.as_str(), "running" | "failed"))
+    }
+
+    pub fn sync_worktree_setup_subscription(&mut self, thread_id: &str) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let launching_worktree = self
+            .in_flight_launches
+            .get(thread_id)
+            .is_some_and(|launch| launch.use_worktree)
+            || self.pending_worktree_base.contains_key(thread_id);
+        let setup_active = self
+            .worktree_setups
+            .get(thread_id)
+            .is_some_and(|snap| matches!(snap.phase.as_str(), "running" | "failed"));
+        let is_draft = self.draft_threads.contains(thread_id);
+        let needs_setup = launching_worktree
+            || setup_active
+            || (!is_draft
+                && self.thread_by_id(thread_id).is_some_and(|t| {
+                    t.worktree_path.is_none()
+                        && matches!(
+                            t.effective_runtime_status(),
+                            "preparing" | "starting" | "queued"
+                        )
+                }));
+        self.send_live(if needs_setup {
+            ClientCommand::SubscribeWorktreeSetup {
+                thread_id: thread_id.to_owned(),
+            }
+        } else {
+            ClientCommand::UnsubscribeWorktreeSetup
+        });
+    }
+
+    pub fn cancel_active_worktree_setup(&mut self) {
+        let Some(tid) = self.selected_thread.clone() else {
+            return;
+        };
+        if let Some(snap) = self.worktree_setups.get_mut(&tid) {
+            snap.phase = "cancelled".to_owned();
+        }
+        self.send_live(ClientCommand::CancelWorktreeSetup { thread_id: tid });
+    }
+
+    pub fn start_queued_run(&mut self, run_id: &str) {
+        if let Some((tid, run)) = self.take_queued_run(run_id) {
+            self.change_queue(tid, QueueChange::Start(run));
+        }
+    }
+
+    pub fn cancel_queued_run(&mut self, run_id: &str) {
+        if let Some((tid, run)) = self.take_queued_run(run_id) {
+            self.change_queue(tid, QueueChange::Cancel(run));
+        }
+    }
+
+    pub fn promote_queued_run_to_steer(&mut self, run_id: &str) {
+        let Some((tid, run)) = self.take_queued_run(run_id) else {
+            return;
+        };
+        let change = match self.active_run_id().map(str::to_owned) {
+            Some(target_run_id) => QueueChange::Steer { run, target_run_id },
+            None => QueueChange::Start(run),
+        };
+        self.change_queue(tid, change);
+    }
+
+    pub fn resume_queue(&mut self) {
+        if let Some(tid) = self.selected_thread.clone()
+            && !self.needs_server_to_send()
+        {
+            self.change_queue(tid, QueueChange::Resume);
+        }
+    }
+
+    fn change_queue(&self, thread_id: String, change: QueueChange) {
+        self.send_live(ClientCommand::ChangeQueue { thread_id, change });
+    }
+
+    /// Explicitly queues the current composer draft behind the active run (`queue_after_active`).
+    pub fn queue_composer_message(&mut self) -> bool {
+        if self.has_blocking_modal() {
+            return false;
+        }
+        if self.editing_queued_run.is_some() {
+            return self.submit_composer();
+        }
+        if self.has_uploading_attachments() {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        let raw_text = crate::composer_md::to_markdown(&self.composer).trim().to_owned();
+        let ready_attachments: Vec<ChatAttachmentSummary> = self
+            .composer_attachments
+            .iter()
+            .filter_map(ComposerAttachment::to_summary)
+            .collect();
+        let has_citations = !self.composer_citations.is_empty();
+        if raw_text.is_empty()
+            && ready_attachments.is_empty()
+            && !has_citations
+            && self.composer_context_threads.is_empty()
+            && self.composer_line_notes.is_empty()
+        {
+            return false;
+        }
+        if self.needs_server_to_send() {
+            return false;
+        }
+        let Some(tid) = self.selected_thread.clone() else {
+            return self.submit_composer();
+        };
+        if self.draft_threads.contains(&tid) || self.forked_worktree_pending.contains(&tid) {
+            return self.submit_composer();
+        }
+        let text = self.take_message_text(&raw_text);
+        let context_threads = std::mem::take(&mut self.composer_context_threads);
+        self.record_prompt_history(&text);
+        let msg_id = Uuid::new_v4().to_string();
+        let (text, sent) = self.message_for_agent(&tid, &msg_id, Words::User(text), false);
+        self.composer_drafts.remove(&tid);
+        self.composer_citation_drafts.remove(&tid);
+        self.clear_sent_composer();
+        let model_selection = self.active_thread().map(|t| t.model_selection.clone());
+        self.send_live(ClientCommand::SendMessage {
+            thread_id: tid.clone(),
+            message_id: msg_id.clone(),
+            draft: MessageDraft {
+                composer: ComposerKind::Main,
+                text: sent,
+                attachments: ready_attachments.clone(),
+                context_threads,
+                fresh_context: false,
+            },
+            model_selection,
+            title_seed: None,
+            dispatch_mode: Some("queue".to_owned()),
+            target_run_id: None,
+        });
+        self.queued_runs
+            .entry(tid)
+            .or_default()
+            .push(crate::protocol::QueuedRunItem {
+                run_id: format!("pending-{msg_id}"),
+                message_id: msg_id,
+                text,
+                attachments: ready_attachments,
+                created_at: now_iso8601_utc(),
+            });
+        true
+    }
+
+    pub(crate) fn compose_message_with_citations(
+        body: &str,
+        citations: &[crate::protocol::AssistantCitation],
+    ) -> String {
+        if citations.is_empty() {
+            return body.trim().to_owned();
+        }
+        // A command only counts at the start.
+        if let Some(request) = super::customize::request_in(body) {
+            return format!("/ui {}", Self::compose_message_with_citations(request, citations));
+        }
+        let mut parts: Vec<String> = citations
+            .iter()
+            .map(crate::protocol::serialize_assistant_citation)
+            .collect();
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+        parts.join("\n\n")
+    }
+
+    pub fn open_citation_editor_from_selection(
+        &mut self,
+        anchor_rect: [f32; 4],
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let Some(passage) = self.selected_assistant_quote.take() else {
+            return false;
+        };
+        self.open_citation_editor_for_passage(passage, anchor_rect, tx);
+        true
+    }
+
+    pub fn open_citation_editor_for_passage(
+        &mut self,
+        passage: SelectedAssistantPassage,
+        anchor_rect: [f32; 4],
+        tx: &mut rune::Tx,
+    ) {
+        let env_id = if self.environment.environment_id.trim().is_empty() {
+            "local".to_owned()
+        } else {
+            self.environment.environment_id.clone()
+        };
+        let thread_id = if passage.thread_id.is_empty() {
+            self.selected_thread.clone().unwrap_or_default()
+        } else {
+            passage.thread_id
+        };
+        let target = if !thread_id.is_empty()
+            && self.selected_thread.as_deref() != Some(thread_id.as_str())
+            && self.is_editable_side_chat_thread(&thread_id)
+        {
+            CitationTarget::SideChat(thread_id.clone())
+        } else {
+            CitationTarget::MainComposer
+        };
+        let citation = crate::protocol::AssistantCitation {
+            environment_id: env_id,
+            thread_id,
+            message_id: passage.message_id,
+            text: passage.text,
+            start: passage.start,
+            end: passage.end,
+            prefix: passage.prefix,
+            suffix: passage.suffix,
+            comment: None,
+        };
+        self.open_citation_editor_with(
+            "",
+            CitationCommentEditorState {
+                target,
+                citation,
+                edit_index: None,
+                anchor_rect,
+                marks: passage.marks,
+            },
+            true,
+            tx,
+        );
+    }
+
+    fn open_citation_editor_with(
+        &mut self,
+        initial_comment: &str,
+        editor: CitationCommentEditorState,
+        clear_selection: bool,
+        tx: &mut rune::Tx,
+    ) {
+        let mut input = TextEdit::new(initial_comment);
+        place_caret_at_end(&mut input);
+        self.composer.focused = false;
+        for ed in self.side_chat_composers.values_mut() {
+            ed.focused = false;
+        }
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
+        self.selected_assistant_quote = None;
+        self.stop_citation_speech_if_active();
+        self.citation_comment_input = input;
+        self.citation_editor = Some(editor);
+        if clear_selection {
+            tx.clear_text_selection();
+        }
+        tx.focus("citation-comment-input", false);
+    }
+
+    pub fn open_citation_editor_for_chip(
+        &mut self,
+        idx: usize,
+        anchor_rect: [f32; 4],
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let Some(cit) = self.composer_citations.get(idx).cloned() else {
+            return false;
+        };
+        self.open_citation_editor_for_target_chip(
+            CitationTarget::MainComposer,
+            cit,
+            idx,
+            anchor_rect,
+            tx,
+        );
+        true
+    }
+
+    pub fn open_side_chat_citation_editor_for_chip(
+        &mut self,
+        thread_id: &str,
+        idx: usize,
+        anchor_rect: [f32; 4],
+        tx: &mut rune::Tx,
+    ) -> bool {
+        let Some(cit) = self
+            .side_chat_citations
+            .get(thread_id)
+            .and_then(|list| list.get(idx))
+            .cloned()
+        else {
+            return false;
+        };
+        self.open_citation_editor_for_target_chip(
+            CitationTarget::SideChat(thread_id.to_owned()),
+            cit,
+            idx,
+            anchor_rect,
+            tx,
+        );
+        true
+    }
+
+    fn open_citation_editor_for_target_chip(
+        &mut self,
+        target: CitationTarget,
+        cit: crate::protocol::AssistantCitation,
+        idx: usize,
+        anchor_rect: [f32; 4],
+        tx: &mut rune::Tx,
+    ) {
+        let initial = cit.comment.clone().unwrap_or_default();
+        self.open_citation_editor_with(
+            &initial,
+            CitationCommentEditorState {
+                target,
+                citation: cit,
+                edit_index: Some(idx),
+                anchor_rect,
+                marks: Vec::new(),
+            },
+            false,
+            tx,
+        );
+    }
+
+    pub(super) fn stop_citation_speech_if_active(&mut self) {
+        if self.dictating_citation() {
+            self.stop_dictation();
+        }
+    }
+
+    pub fn save_citation_editor(&mut self, tx: &mut rune::Tx) -> bool {
+        self.stop_citation_speech_if_active();
+        let Some(ed) = self.citation_editor.take() else {
+            return false;
+        };
+        let updated = ed.citation.with_comment(&self.citation_comment_input.text);
+        self.citation_comment_input = TextEdit::new("");
+        match ed.target {
+            CitationTarget::MainComposer => {
+                if let Some(idx) = ed.edit_index
+                    && idx < self.composer_citations.len()
+                {
+                    self.composer_citations[idx] = updated;
+                } else {
+                    self.composer_citations.push(updated);
+                }
+                self.composer.focused = true;
+                tx.focus("composer-input", false);
+            }
+            CitationTarget::SideChat(tid) => {
+                let list = self.side_chat_citations.entry(tid.clone()).or_default();
+                if let Some(idx) = ed.edit_index
+                    && idx < list.len()
+                {
+                    list[idx] = updated;
+                } else {
+                    list.push(updated);
+                }
+                self.side_chat_composer_mut(&tid).focused = true;
+                tx.focus(format!("side-chat-input/{tid}"), false);
+            }
+        }
+        true
+    }
+
+    pub fn save_and_send_citation_editor(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(target) = self.citation_editor.as_ref().map(|ed| ed.target.clone()) else {
+            return false;
+        };
+        if !self.save_citation_editor(tx) {
+            return false;
+        }
+        match target {
+            CitationTarget::MainComposer => {
+                if self.submit_composer() {
+                    tx.scroll_to_bottom(self.active_timeline_scroll_key());
+                    return true;
+                }
+                false
+            }
+            CitationTarget::SideChat(tid) => {
+                self.send_side_chat_message(&tid);
+                tx.scroll_to_bottom(format!("side-chat-scroll/{tid}"));
+                true
+            }
+        }
+    }
+
+    pub fn cancel_citation_editor(&mut self, tx: &mut rune::Tx) {
+        self.stop_citation_speech_if_active();
+        let target = self.citation_editor.take().map(|ed| ed.target);
+        self.citation_comment_input = TextEdit::new("");
+        match target {
+            Some(CitationTarget::SideChat(tid))
+                if self.is_right_panel_open()
+                    && self.active_right_panel_thread_id() == Some(tid.as_str()) =>
+            {
+                self.side_chat_composer_mut(&tid).focused = true;
+                tx.focus(format!("side-chat-input/{tid}"), false);
+            }
+            _ => {
+                if self.active_tab == WorkspaceTab::Chat && !self.is_right_panel_maximized() {
+                    self.composer.focused = true;
+                    tx.focus("composer-input", false);
+                }
+            }
+        }
+    }
+
+    fn remove_citation_from(&mut self, target: CitationTarget, idx: usize) {
+        match &target {
+            CitationTarget::MainComposer => {
+                if idx >= self.composer_citations.len() {
+                    return;
+                }
+                self.composer_citations.remove(idx);
+            }
+            CitationTarget::SideChat(tid) => {
+                let Some(list) = self.side_chat_citations.get_mut(tid) else {
+                    return;
+                };
+                if idx >= list.len() {
+                    return;
+                }
+                list.remove(idx);
+                if list.is_empty() {
+                    self.side_chat_citations.remove(tid);
+                }
+            }
+        }
+        if let Some(ed) = self.citation_editor.as_mut()
+            && ed.target == target
+        {
+            match ed.edit_index {
+                Some(ei) if ei == idx => {
+                    self.stop_citation_speech_if_active();
+                    self.citation_editor = None;
+                    self.citation_comment_input = TextEdit::new("");
+                }
+                Some(ei) if ei > idx => {
+                    ed.edit_index = Some(ei - 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn remove_composer_citation(&mut self, idx: usize) {
+        self.remove_citation_from(CitationTarget::MainComposer, idx);
+    }
+
+    pub fn remove_side_chat_citation(&mut self, thread_id: &str, idx: usize) {
+        self.remove_citation_from(CitationTarget::SideChat(thread_id.to_owned()), idx);
+    }
+
+    pub fn jump_to_citation(&mut self, citation: &crate::protocol::AssistantCitation) {
+        if !citation.thread_id.is_empty()
+            && self
+                .all_threads_iter()
+                .find(|t| t.id == citation.thread_id)
+                .is_some_and(ThreadShell::is_side_chat)
+        {
+            if !self.is_right_panel_open()
+                || self.active_right_panel_side_chat_id() != Some(citation.thread_id.as_str())
+            {
+                self.open_side_chat_from_sidebar(&citation.thread_id);
+            }
+            return;
+        }
+        if !citation.thread_id.is_empty()
+            && self.selected_thread.as_deref() != Some(citation.thread_id.as_str())
+            && self.threads.iter().any(|t| t.id == citation.thread_id)
+        {
+            self.select_thread(citation.thread_id.clone());
+        }
+        let Some(tid) = self.selected_thread.clone() else {
+            return;
+        };
+        let Some(items) = self.timelines.get(&tid) else {
+            return;
+        };
+        let mut current_turn_id = String::new();
+        for item in items {
+            if let TimelineItem::UserMessage { id, .. } = item {
+                current_turn_id = id.clone();
+            }
+            let matched = match item {
+                TimelineItem::AssistantMessage { id, message_id, .. } => {
+                    id == &citation.message_id || message_id == &citation.message_id
+                }
+                _ => item.id() == citation.message_id,
+            };
+            if matched {
+                let turn_id = if current_turn_id.is_empty() {
+                    item.id().to_owned()
+                } else {
+                    current_turn_id
+                };
+                self.timeline_away_from_bottom = true;
+                self.pending_scroll_to_bottom = false;
+                self.pending_scroll_to_bottom_instant = false;
+                *self.scroll_restore_guard.borrow_mut() = None;
+                self.pending_scroll_to_key = Some((format!("turn/{turn_id}"), 48.0));
+                self.pending_scroll_to_subkey = Some(format!("item/{}", item.id()));
+                return;
+            }
+        }
+    }
+
+    pub fn clear_assistant_quote(&mut self, thread_id: &str) {
+        if self
+            .selected_assistant_quote
+            .as_ref()
+            .is_some_and(|quote| quote.thread_id == thread_id)
+        {
+            self.selected_assistant_quote = None;
+        }
+    }
+
+    /// Quotes a reply in `thread_id` into the composer that answers it: the window it is popped
+    /// out in, the main composer, or its side chat's.
+    pub fn quote_text_into_thread(&mut self, thread_id: &str, raw: &str, tx: &mut Tx) {
+        let Some(quoted) = quote_block(raw) else {
+            return;
+        };
+        let in_popout = tx
+            .window_key()
+            .and_then(crate::ui::popout::thread_id_from_window_key)
+            == Some(thread_id);
+        if in_popout {
+            let composer = self.popout_composer_mut(thread_id);
+            let existing = crate::composer_md::to_markdown(composer);
+            *composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+            place_caret_at_end(composer);
+            tx.focus(format!("popout-input/{thread_id}"), false);
+        } else if self.selected_thread.as_deref() == Some(thread_id) {
+            self.quote_text_into_composer(raw);
+            self.apply_pending_layout_effects(tx);
+            tx.focus("composer-input", false);
+        } else {
+            let composer = self.side_chat_composer_mut(thread_id);
+            let existing = crate::composer_md::to_markdown(composer);
+            *composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+            place_caret_at_end(composer);
+            tx.focus(format!("side-chat-input/{thread_id}"), false);
+        }
+        self.selected_assistant_quote = None;
+    }
+
+    pub fn quote_text_into_composer(&mut self, raw: &str) {
+        let Some(quoted) = quote_block(raw) else {
+            return;
+        };
+        let existing = crate::composer_md::to_markdown(&self.composer);
+        self.composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+        place_caret_at_end(&mut self.composer);
+        self.selected_assistant_quote = None;
+        self.request_focus_composer();
+    }
+
+    pub fn ask_quote_in_side_chat(&mut self, raw: &str) {
+        let Some(quoted) = quote_block(raw) else {
+            return;
+        };
+        self.selected_assistant_quote = None;
+        self.start_side_chat(Some(format!("Explain or expand on this:\n\n{quoted}")));
+    }
+
+    pub fn is_secret_input_focused(&self) -> bool {
+        self.secret_inputs.values().any(|e| e.focused)
+            || self.secret_field_inputs.values().any(|e| e.focused)
+    }
+
+    pub fn is_any_text_input_focused(&self) -> bool {
+        let on_chat = self.active_tab == WorkspaceTab::Chat;
+        let on_prs = self.active_tab == WorkspaceTab::PullRequests;
+        (on_chat && self.composer.focused)
+            || self.citation_editor.is_some()
+            || self.is_secret_input_focused()
+            || self.is_page_focused()
+            || self.browser.is_typing()
+            || (on_chat
+                && self
+                    .selected_thread
+                    .as_deref()
+                    .is_some_and(|tid| self.runtime_requests.editing_answer(tid)))
+            || self
+                .active_right_panel_side_chat_id()
+                .is_some_and(|tid| self.runtime_requests.editing_answer(tid))
+            || (on_chat && self.search.focused)
+            || (on_chat && (self.thread_find_query.focused || self.is_typing_diff_note()))
+            || (on_prs
+                && (self.pr_search_query.focused
+                    || self.pr_reply.focused
+                    || self.pr_reviews.is_typing()))
+            || self.workflow_replies.values().any(|r| r.reason.focused)
+            || self.settings_search.focused
+            || self.custom.is_typing()
+            || (on_chat && (self.file_search_query.focused || self.file_editor.focused || self.file_editing))
+            || self.is_filtering_branches()
+            || self.model_picker_search.focused
+            || self.draft_hero_base_search.focused
+            || self.rename_input.focused
+            || self.rename_group_input.focused
+            || self.renaming_group.is_some()
+            || self.is_terminal_focused()
+            || self.renaming_thread.is_some()
+            || self.sidebar_thread_menu.is_some()
+            || self.has_blocking_modal()
+            || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
+    }
+
+    pub fn thread_find_matches(&self) -> Vec<ThreadFindMatch> {
+        let query = self.thread_find_query.text.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle_lower = query.to_ascii_lowercase();
+        let items = self.active_timeline();
+        let mut out = Vec::new();
+        let mut current_turn_id = String::new();
+        for item in items {
+            if let TimelineItem::UserMessage { id, .. } = item {
+                current_turn_id = id.clone();
+            }
+            let Some((role, hay)) = self.find_in_item(item, &needle_lower) else {
+                continue;
+            };
+            let snippet: String = hay
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(88)
+                .collect();
+            // What comes before the first message shares one row.
+            let row_key = if current_turn_id.is_empty() {
+                "timeline-orphan-lead".to_owned()
+            } else {
+                format!("turn/{current_turn_id}")
+            };
+            out.push(ThreadFindMatch {
+                row_key,
+                item_id: item.id().to_owned(),
+                role,
+                snippet,
+            });
+        }
+        out
+    }
+
+    pub fn open_thread_find(&mut self) {
+        self.thread_find_open = true;
+        self.thread_find_query.anchor = 0;
+        self.thread_find_query.focus = self.thread_find_query.text.len();
+        self.thread_find_query.focused = true;
+        self.composer.focused = false;
+        self.pending_focus_key = Some("thread-find-input".to_owned());
+        self.thread_find_scroll_to_active();
+    }
+
+    pub fn close_thread_find(&mut self) {
+        self.thread_find_open = false;
+        self.thread_find_query.focused = false;
+        self.request_focus_composer();
+    }
+
+    pub fn thread_find_on_query_change(&mut self) {
+        self.thread_find_active_idx = 0;
+        self.thread_find_scroll_to_active();
+    }
+
+    pub fn thread_find_step(&mut self, delta: isize) {
+        let matches = self.thread_find_matches();
+        if matches.is_empty() {
+            self.thread_find_active_idx = 0;
+            return;
+        }
+        let len = matches.len() as isize;
+        let cur = (self.thread_find_active_idx.min(matches.len() - 1)) as isize;
+        self.thread_find_active_idx = (cur + delta).rem_euclid(len) as usize;
+        self.thread_find_scroll_to_active();
+    }
+
+    pub fn thread_find_scroll_to_active(&mut self) {
+        let matches = self.thread_find_matches();
+        if matches.is_empty() {
+            return;
+        }
+        let idx = self.thread_find_active_idx.min(matches.len() - 1);
+        self.thread_find_active_idx = idx;
+        let m = &matches[idx];
+        self.thread_find_active_item = Some(m.item_id.clone());
+        self.minimap_active_turn_id = None;
+        self.timeline_away_from_bottom = true;
+        self.pending_scroll_to_bottom = false;
+        self.pending_scroll_to_bottom_instant = false;
+        *self.scroll_restore_guard.borrow_mut() = None;
+        self.pending_scroll_to_key = Some((m.row_key.clone(), THREAD_FIND_MATCH_TOP));
+        self.pending_scroll_to_find_match = true;
+    }
+
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        // Comments on a diff were about that diff.
+        let (_, prompt) = crate::protocol::split_line_notes(prompt);
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
+            self.prompt_history.push(trimmed.to_owned());
+            if self.prompt_history.len() > 50 {
+                let excess = self.prompt_history.len() - 50;
+                self.prompt_history.drain(0..excess);
+            }
+        }
+    }
+
+    fn set_composer_from_history(&mut self, text: &str) {
+        self.composer = crate::composer_md::new_rich_edit(text);
+        self.composer.focused = true;
+    }
+
+    /// Steps backward (`direction < 0`, Up arrow) or forward (`direction > 0`, Down arrow)
+    /// through previously sent prompts while preserving any in-progress draft.
+    pub fn prompt_history_step(&mut self, direction: isize) -> bool {
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        if direction < 0 {
+            match self.prompt_history_cursor {
+                None => {
+                    // Only enter history when composer is empty or caret is at offset 0.
+                    if self.composer.anchor != self.composer.focus {
+                        return false;
+                    }
+                    if !self.composer.text.is_empty() && self.composer.anchor != 0 {
+                        return false;
+                    }
+                    self.prompt_history_saved_draft = crate::composer_md::to_markdown(&self.composer);
+                    let idx = self.prompt_history.len() - 1;
+                    self.prompt_history_cursor = Some(idx);
+                    let entry = self.prompt_history[idx].clone();
+                    self.set_composer_from_history(&entry);
+                    true
+                }
+                Some(idx) => {
+                    let next = idx.saturating_sub(1);
+                    if next == idx {
+                        return true;
+                    }
+                    self.prompt_history_cursor = Some(next);
+                    let entry = self.prompt_history[next].clone();
+                    self.set_composer_from_history(&entry);
+                    true
+                }
+            }
+        } else {
+            let Some(idx) = self.prompt_history_cursor else {
+                return false;
+            };
+            if idx + 1 < self.prompt_history.len() {
+                let next = idx + 1;
+                self.prompt_history_cursor = Some(next);
+                let entry = self.prompt_history[next].clone();
+                self.set_composer_from_history(&entry);
+            } else {
+                self.prompt_history_cursor = None;
+                let saved = std::mem::take(&mut self.prompt_history_saved_draft);
+                self.set_composer_from_history(&saved);
+            }
+            true
+        }
+    }
+
+    pub(super) fn stash_composer(&mut self) -> bool {
+        if self.composer_is_empty() {
+            return false;
+        }
+        self.stop_dictation();
+        let content = self.take_composer();
+        let citations = std::mem::take(&mut self.composer_citations);
+        let preview = if !content.markdown.trim().is_empty() {
+            content.markdown.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else if let Some(file) = content.attachments.first() {
+            file.name.clone()
+        } else if let Some(citation) = citations.first() {
+            citation.text.clone()
+        } else if let Some(note) = content.line_notes.first() {
+            note.text.clone()
+        } else {
+            "Draft with context".to_owned()
+        };
+        self.composer_stashes.insert(
+            0,
+            ComposerStashEntry {
+                id: format!("stash-{}", Uuid::new_v4()),
+                content,
+                citations,
+                preview: preview.chars().take(64).collect(),
+            },
+        );
+        self.composer_stashes.truncate(20);
+        self.set_composer(ComposerContent::default());
+        self.composer.focused = true;
+        self.prompt_history_saved_draft.clear();
+        true
+    }
+
+    pub fn stash_current_composer_draft(&mut self) -> bool {
+        if !self.stash_composer() {
+            return false;
+        }
+        self.set_notice_banner("Draft stashed");
+        true
+    }
+
+    pub fn restore_composer_stash(&mut self, stash_id: &str) -> bool {
+        let Some(pos) = self.composer_stashes.iter().position(|e| e.id == stash_id) else {
+            return false;
+        };
+        self.stop_dictation();
+        let entry = self.composer_stashes.remove(pos);
+        self.stash_composer();
+        self.set_composer(entry.content);
+        self.composer_citations = entry.citations;
+        self.composer_stash_menu_open = false;
+        self.request_focus_composer();
+        true
+    }
+
+    pub fn delete_composer_stash(&mut self, stash_id: &str) {
+        self.composer_stashes.retain(|e| e.id != stash_id);
+        if self.composer_stashes.is_empty() {
+            self.composer_stash_menu_open = false;
+        }
+    }
+
+    pub fn toggle_composer_stash_menu(&mut self) {
+        self.composer_stash_menu_open = !self.composer_stash_menu_open;
+        if self.composer_stash_menu_open {
+            self.model_picker_open = false;
+        }
+    }
+
+    pub fn has_uploading_attachments(&self) -> bool {
+        self.composer_attachments
+            .iter()
+            .any(|a| {
+                matches!(
+                    a.status,
+                    ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+                )
+            })
+    }
+
+    pub fn has_ready_attachments(&self) -> bool {
+        self.composer_attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+    }
+
+    pub fn can_send_composer(&self) -> bool {
+        if self.has_uploading_attachments() {
+            return false;
+        }
+        !self.composer.text.trim().is_empty()
+            || !self.composer_citations.is_empty()
+            || self.has_ready_attachments()
+            || !self.composer_context_threads.is_empty()
+            || !self.composer_line_notes.is_empty()
+    }
+
+    pub fn attach_files_from_paths(&mut self, paths: &[PathBuf]) {
+        self.composer_drop_hover = false;
+        self.attach_paths_to(None, paths);
+    }
+
+    pub fn attach_paths_to(&mut self, popout: Option<&str>, paths: &[PathBuf]) {
+        for path in paths {
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
+                Err(err) => {
+                    self.error_banner =
+                        Some(format!("Could not read {}: {err}", path.display()));
+                    continue;
+                }
+            };
+            if meta.is_dir() {
+                self.error_banner = Some(format!(
+                    "Cannot attach folder `{}` — drop files or screenshots instead.",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("folder")
+                ));
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_owned();
+            let mime_type = infer_mime_type_for_name(&name).to_owned();
+            // Checked before reading, so a huge file never lands in memory just to be turned away.
+            let limit = attachment_limit(&mime_type);
+            if meta.len() > limit {
+                self.error_banner = Some(over_limit_message(&name, limit));
+                continue;
+            }
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(err) => {
+                    self.error_banner = Some(format!("Could not read `{name}`: {err}"));
+                    continue;
+                }
+            };
+            self.enqueue_attachment_bytes(popout, name, mime_type, bytes);
+        }
+    }
+
+    pub fn attach_pasted_png(&mut self, png_bytes: &[u8]) {
+        self.attach_png_to(None, png_bytes);
+    }
+
+    pub fn attach_png_to(&mut self, popout: Option<&str>, png_bytes: &[u8]) {
+        self.pasted_image_counter = self.pasted_image_counter.saturating_add(1);
+        let name = format!("screenshot-{}.png", self.pasted_image_counter);
+        self.enqueue_attachment_bytes(popout, name, "image/png".to_owned(), png_bytes.to_vec());
+    }
+
+    fn enqueue_attachment_bytes(
+        &mut self, popout: Option<&str>, name: String, mime_type: String, bytes: Vec<u8>,
+    ) {
+        if bytes.is_empty() {
+            self.error_banner = Some(format!("Cannot attach empty file `{name}`."));
+            return;
+        }
+        let is_image = is_supported_image_mime(&mime_type);
+        let limit = attachment_limit(&mime_type);
+        if bytes.len() as u64 > limit {
+            self.error_banner = Some(over_limit_message(&name, limit));
+            return;
+        }
+        let kind = if is_image { "image" } else { "file" }.to_owned();
+        let local_id = format!("att-{}", Uuid::new_v4());
+        let size_bytes = bytes.len() as u64;
+        let preview = if is_image {
+            let img = self.image_cache.load_scaled(bytes.clone(), 96.0, 2.0);
+            self.attachment_previews
+                .insert(local_id.clone(), img.clone());
+            self.cache_attachment_raw_bytes(local_id.clone(), bytes.clone());
+            Some(img)
+        } else {
+            None
+        };
+
+        if !self.connection.is_live() && self.bridge.is_some() {
+            self.attachment_previews.remove(&local_id);
+            self.error_banner =
+                Some("Connect to a T3 Code server before attaching files.".to_owned());
+            return;
+        }
+        self.keep_attached_file(&local_id, &bytes);
+        let raw_bytes = is_image.then(|| bytes.clone());
+        let status = if self.connection.is_live() {
+            ComposerAttachmentStatus::Uploading
+        } else {
+            // Headless tests & offline fixture mode mark attachments ready locally.
+            ComposerAttachmentStatus::Ready(local_id.clone())
+        };
+        let upload = self.connection.is_live().then(|| ClientCommand::UploadAttachment {
+            local_id: local_id.clone(),
+            kind: kind.clone(),
+            name: name.clone(),
+            mime_type: mime_type.clone(),
+            bytes,
+        });
+        let attachments = match popout {
+            Some(id) => self.popout_attachments_mut(id),
+            None => &mut self.composer_attachments,
+        };
+        attachments.push(ComposerAttachment {
+            local_id,
+            kind,
+            name,
+            mime_type,
+            size_bytes,
+            status,
+            preview,
+            raw_bytes,
+        });
+        if let Some(cmd) = upload {
+            self.send_live(cmd);
+        }
+    }
+
+    pub fn remove_composer_attachment(&mut self, local_id: &str) {
+        self.remove_attachment_from(None, local_id);
+    }
+
+    pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
+        let attachments = match popout {
+            Some(id) => self.popout_attachments_mut(id),
+            None => &mut self.composer_attachments,
+        };
+        if let Some(pos) = attachments.iter().position(|a| a.local_id == local_id) {
+            let removed = attachments.remove(pos);
+            if let ComposerAttachmentStatus::Ready(server_id) = removed.status {
+                self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+            }
+        }
+    }
+
+    /// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
+    /// position, matching `packages/shared/src/composerTrigger.ts`.
+    pub fn detect_composer_trigger(&self) -> Option<ComposerTrigger> {
+        let text = self.composer.text.as_str();
+        if text.is_empty() {
+            return None;
+        }
+        if self.composer_menu_dismissed_text.as_deref() == Some(text) {
+            return None;
+        }
+        let caret = self.composer.focus.min(text.len());
+        let caret = if text.is_char_boundary(caret) {
+            caret
+        } else {
+            text.len()
+        };
+        let before = &text[..caret];
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace())
+            .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let token = &before[token_start..];
+        let mut chars = token.chars();
+        let trigger_ch = chars.next()?;
+        let query = chars.as_str();
+        let kind = match trigger_ch {
+            '/' => {
+                // Only match slash commands at the start of the prompt (no paths like `/usr/bin`).
+                if !before[..token_start].trim().is_empty() || query.contains('/') {
+                    return None;
+                }
+                ComposerTriggerKind::SlashCommand
+            }
+            '$' | ':' => {
+                // Ignore currency amounts like `$10k` or `$25`.
+                if trigger_ch == '$'
+                    && query.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+                ComposerTriggerKind::Skill
+            }
+            '#' => ComposerTriggerKind::PullRequest,
+            '@' => ComposerTriggerKind::Path,
+            _ => return None,
+        };
+        Some(ComposerTrigger {
+            kind,
+            query: query.to_owned(),
+            range_start: token_start,
+            range_end: caret,
+        })
+    }
+
+    pub fn dismiss_composer_menu(&mut self) {
+        self.composer_menu_dismissed_text = Some(self.composer.text.clone());
+    }
+
+    pub fn composer_menu_items(&self) -> Option<(ComposerTrigger, Vec<ComposerMenuItem>)> {
+        let trigger = self.detect_composer_trigger()?;
+        let q = trigger.query.trim().to_ascii_lowercase();
+        let active_provider = self.active_composer_provider();
+        let active_cwd = self.active_composer_cwd().unwrap_or("");
+
+        let mut items: Vec<ComposerMenuItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        match trigger.kind {
+            ComposerTriggerKind::SlashCommand => {
+                // Electron's exact 4 built-in slash commands first (`apps/web/src/composer-logic.ts`):
+                // `/model`, `/side`, `/btw`, `/clear`.
+                let has_active_thread = self.selected_thread.is_some();
+                let core_builtins: &[(&str, &str, bool)] = &[
+                    ("model", "Switch response model for this thread", false),
+                    ("side", "Ask a side question in a new side chat", true),
+                    ("btw", "Same as /side", true),
+                    ("clear", "Start a fresh session; earlier messages stay visible", false),
+                    ("ui", "Change how r3 itself looks and works", true),
+                ];
+                for &(name, desc, inserts_prefix) in core_builtins {
+                    if matches!(name, "side" | "btw") && !has_active_thread {
+                        continue;
+                    }
+                    if q.is_empty()
+                        || name.contains(&q)
+                        || desc.to_ascii_lowercase().contains(&q)
+                    {
+                        let action = if inserts_prefix {
+                            ComposerMenuAction::InsertText(format!("/{name} "))
+                        } else {
+                            ComposerMenuAction::Builtin(name.to_owned())
+                        };
+                        items.push(ComposerMenuItem {
+                            id: format!("builtin/{name}"),
+                            label: format!("/{name}"),
+                            description: desc.to_owned(),
+                            badge: None,
+                            action,
+                        });
+                    }
+                }
+
+                // Active provider slash commands + workspace snapshot commands (before app shortcuts
+                // so provider-native commands like `/compact`, `/review`, `/plan` are never shadowed).
+                if let Some(prov) = active_provider {
+                    let prov_label = prov.label().to_owned();
+                    for cmd in prov.slash_commands_for_cwd(active_cwd) {
+                        let clean = cmd.name.trim().trim_start_matches('/');
+                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
+                            continue;
+                        }
+                        let desc = cmd
+                            .description
+                            .clone()
+                            .filter(|d| !d.trim().is_empty())
+                            .or_else(|| {
+                                cmd.input
+                                    .as_ref()
+                                    .filter(|i| !i.hint.trim().is_empty())
+                                    .map(|i| format!("Args: {}", i.hint))
+                            })
+                            .unwrap_or_else(|| format!("Run /{clean}"));
+                        if q.is_empty()
+                            || clean.to_ascii_lowercase().contains(&q)
+                            || desc.to_ascii_lowercase().contains(&q)
+                        {
+                            items.push(ComposerMenuItem {
+                                id: format!("prov-cmd/{clean}"),
+                                label: format!("/{clean}"),
+                                description: desc,
+                                badge: Some(prov_label.clone()),
+                                action: ComposerMenuAction::InsertText(format!("/{clean} ")),
+                            });
+                        }
+                    }
+
+                    // User-invocable provider skills also appear in `/` menu as `/skill:<name>` (Electron parity).
+                    push_matching_skill_items(
+                        prov.skills_for_cwd(active_cwd),
+                        &q,
+                        true,
+                        &mut seen,
+                        &mut items,
+                    );
+                }
+
+                // Helpful app-level quick commands (only when not shadowed by provider slash commands).
+                let app_shortcuts: &[(&str, &str)] = &[
+                    ("plan", "Switch active thread to Plan mode"),
+                    ("build", "Switch active thread to Build mode"),
+                    ("diff", "Open workspace Diff in the right panel"),
+                    ("files", "Open workspace Files in the right panel"),
+                    ("terminal", "Toggle the integrated Terminal drawer"),
+                    ("prs", "Open pull requests and issues"),
+                    ("usage", "Open Usage & Cost summary"),
+                    ("settle", "Settle or reopen the active thread"),
+                    ("snooze", "Snooze the active thread for 1 hour"),
+                    ("pin", "Pin or unpin the active thread"),
+                    ("fork", "Fork a new thread from this conversation"),
+                    ("stop", "Stop the active agent turn"),
+                ];
+                for (name, desc) in app_shortcuts {
+                    if !seen.insert((*name).to_owned()) {
+                        continue;
+                    }
+                    if q.is_empty()
+                        || name.contains(&q)
+                        || desc.to_ascii_lowercase().contains(&q)
+                    {
+                        items.push(ComposerMenuItem {
+                            id: format!("builtin/{name}"),
+                            label: format!("/{name}"),
+                            description: (*desc).to_owned(),
+                            badge: Some("App".to_owned()),
+                            action: ComposerMenuAction::Builtin((*name).to_owned()),
+                        });
+                    }
+                }
+            }
+            ComposerTriggerKind::Skill => {
+                if let Some(prov) = active_provider {
+                    push_matching_skill_items(
+                        prov.skills_for_cwd(active_cwd),
+                        &q,
+                        false,
+                        &mut seen,
+                        &mut items,
+                    );
+                } else {
+                    for prov in &self.providers {
+                        push_matching_skill_items(
+                            prov.skills_for_cwd(active_cwd),
+                            &q,
+                            false,
+                            &mut seen,
+                            &mut items,
+                        );
+                    }
+                }
+            }
+            ComposerTriggerKind::PullRequest => {
+                if let Some(thr) = self.active_thread() {
+                    for pr in thr.active_pull_requests() {
+                        let key = format!("{}#{}", pr.repository, pr.number);
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        let title = pr
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| format!("Pull Request #{}", pr.number));
+                        let num_str = pr.number.to_string();
+                        if q.is_empty()
+                            || num_str.contains(&q)
+                            || title.to_ascii_lowercase().contains(&q)
+                        {
+                            items.push(ComposerMenuItem {
+                                id: format!("pr/{}", pr.number),
+                                label: format!("#{}", pr.number),
+                                description: title,
+                                badge: pr.state.clone(),
+                                action: ComposerMenuAction::InsertPr(Box::new(pr)),
+                            });
+                        }
+                    }
+                }
+                for entry in &self.pull_requests {
+                    let key = format!("{}#{}", entry.repository, entry.number);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let num_str = entry.number.to_string();
+                    if q.is_empty()
+                        || num_str.contains(&q)
+                        || entry.title.to_ascii_lowercase().contains(&q)
+                    {
+                        let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(entry);
+                        items.push(ComposerMenuItem {
+                            id: format!("pr/{}", entry.number),
+                            label: format!("#{}", entry.number),
+                            description: entry.title.clone(),
+                            badge: Some(entry.state.clone()),
+                            action: ComposerMenuAction::InsertPr(Box::new(resolved)),
+                        });
+                    }
+                }
+            }
+            ComposerTriggerKind::Path => {
+                // The paths of another workspace would name files this thread does not have.
+                let entries: &[ProjectEntry] =
+                    if self.has_file_index() { &self.file_entries } else { &[] };
+                for entry in matching_paths(entries, &q) {
+                    items.push(ComposerMenuItem {
+                        id: format!("path/{}", entry.path),
+                        label: format!("@{}", entry.path),
+                        description: if entry.kind == "directory" {
+                            "Folder".to_owned()
+                        } else {
+                            "File".to_owned()
+                        },
+                        badge: None,
+                        action: ComposerMenuAction::InsertText(format!("@{} ", entry.path)),
+                    });
+                }
+            }
+        }
+
+        // Paths are in order already, by file name rather than by the folder they start with.
+        if !q.is_empty() && trigger.kind != ComposerTriggerKind::Path {
+            let match_rank = |item: &ComposerMenuItem| -> u8 {
+                let lbl = item.label.to_ascii_lowercase();
+                let bare = lbl.trim_start_matches(['/', '$', ':', '#', '@']);
+                if bare == q {
+                    0
+                } else if bare.starts_with(&q) {
+                    1
+                } else if bare.contains(&q) {
+                    2
+                } else {
+                    3
+                }
+            };
+            items.sort_by_key(|it| match_rank(it));
+        }
+
+        if items.len() > 48 {
+            items.truncate(48);
+        }
+        Some((trigger, items))
+    }
+
+    pub fn is_fresh_session_armed(&self) -> bool {
+        self.selected_thread
+            .as_deref()
+            .is_some_and(|tid| self.fresh_session_armed_threads.contains(tid))
+    }
+
+    pub fn disarm_fresh_session(&mut self) {
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.fresh_session_armed_threads.remove(tid);
+        }
+    }
+
+    pub fn arm_fresh_session(&mut self) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.fresh_session_armed_threads.insert(tid);
+        }
+    }
+
+    pub fn start_side_chat(&mut self, prompt: Option<String>) {
+        self.start_side_chat_inner(prompt, false);
+    }
+
+    pub fn start_side_chat_from_composer(&mut self, prompt: Option<String>) {
+        self.start_side_chat_inner(prompt, true);
+    }
+
+    pub(super) fn start_side_chat_inner(&mut self, prompt: Option<String>, from_composer: bool) {
+        if self.side_chat_fork_pending {
+            return;
+        }
+        let Some(thr) = self.active_thread().cloned() else {
+            return;
+        };
+        if thr.lineage.as_ref().is_some_and(|l| {
+            l.side_chat == Some(true) || l.relationship_to_parent.as_deref() == Some("subagent")
+        }) {
+            self.set_notice_banner("Side chats can only be started from a main thread.");
+            return;
+        }
+        if self.needs_server_to_send() {
+            return;
+        }
+        let trimmed_prompt = prompt
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        // Matches Electron `useSideChat.ts`: fork starts with title `"Side chat"`, and the server
+        // auto-titles it from `titleSeed` once the first message is sent.
+        let title = "Side chat".to_owned();
+        let model_selection = Some(thr.model_selection.clone());
+        let runtime_mode = (!thr.runtime_mode.is_empty()).then(|| thr.runtime_mode.clone());
+        if from_composer {
+            self.stop_dictation();
+            self.composer_picked_command = None;
+            self.composer = crate::composer_md::new_rich_edit("");
+            self.composer.focused = true;
+        }
+        self.composer_menu_index = 0;
+        self.composer_menu_dismissed_text = None;
+        self.right_panel_add_menu_open = false;
+
+        if self.connection.is_live() {
+            self.side_chat_fork_pending = true;
+            self.send_live(ClientCommand::StartSideChat {
+                source_thread_id: thr.id,
+                title,
+                initial_prompt: trimmed_prompt,
+                from_composer,
+                model_selection,
+                runtime_mode,
+            });
+        } else {
+            let new_id = format!("side-{}", Uuid::new_v4());
+            let mut side = thr.clone();
+            side.id = new_id.clone();
+            side.title = match trimmed_prompt.as_deref() {
+                Some(p) => crate::protocol::single_line_title(p).chars().take(48).collect(),
+                None => title.clone(),
+            };
+            side.pinned_at = None;
+            side.settled_at = None;
+            side.lineage = Some(ThreadLineage::side_chat_of(&thr));
+            let mut items = Vec::new();
+            let had_prompt = trimmed_prompt.is_some();
+            if let Some(p) = trimmed_prompt {
+                let u_id = format!("local-u-{}", Uuid::new_v4());
+                let a_id = format!("local-a-{}", Uuid::new_v4());
+                items.push(TimelineItem::UserMessage {
+                    id: u_id.clone(),
+                    message_id: u_id,
+                    text: p.clone(),
+                    attachments: Vec::new(),
+                    timestamp: "now".to_owned(),
+                });
+                items.push(TimelineItem::AssistantMessage {
+                    id: a_id.clone(),
+                    message_id: a_id,
+                    text: format!("Started side chat for:\n\n> {p}"),
+                    streaming: false,
+                    timestamp: "now".to_owned(),
+                });
+                side.item_count = 2;
+            } else {
+                side.item_count = 0;
+            }
+            let open_title = side.title.clone();
+            self.timelines.insert(new_id.clone(), items);
+            self.threads.push(side);
+            self.open_right_panel_side_chat(&thr.id, new_id, open_title, !had_prompt);
+        }
+    }
+
+    /// Runs one of the app's own commands. The caller has already taken the command out of the
+    /// message box, since some of these open another thread.
+    pub(super) fn execute_composer_builtin(&mut self, name: &str) -> bool {
+        match name {
+            "model" => self.toggle_model_picker(),
+            "side" | "btw" => {
+                self.start_side_chat_from_composer(None);
+                return true;
+            }
+            "clear" => self.arm_fresh_session(),
+            "ui" => self.begin_ui_request(),
+            "plan" => self.set_interaction_mode("plan"),
+            "build" => self.set_interaction_mode("default"),
+            "diff" => self.open_right_panel_diff(),
+            "files" => self.open_right_panel_files(),
+            "terminal" => self.toggle_terminal(),
+            "prs" => self.switch_tab(WorkspaceTab::PullRequests),
+            "usage" => self.switch_tab(WorkspaceTab::Usage),
+            "settle" => self.toggle_settle_active_thread(),
+            "snooze" => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.snooze_thread_preset(&tid, "1h");
+                }
+            }
+            "pin" => self.toggle_pin_active_thread(),
+            "fork" => self.fork_active_thread(),
+            "stop" => self.stop_active_thread(),
+            _ => return false,
+        }
+        self.composer.focused = true;
+        self.composer_menu_index = 0;
+        self.composer_menu_dismissed_text = None;
+        true
+    }
+
+    pub fn composer_menu_accept(&mut self, idx: usize) -> bool {
+        let Some((trigger, items)) = self.composer_menu_items() else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        let item = &items[idx.min(items.len() - 1)];
+        match &item.action {
+            ComposerMenuAction::Builtin(name) => {
+                self.replace_composer_trigger(&trigger, "");
+                self.execute_composer_builtin(name)
+            }
+            ComposerMenuAction::InsertText(replacement) => {
+                if trigger.kind == ComposerTriggerKind::SlashCommand {
+                    let name = replacement.trim().trim_start_matches('/').to_ascii_lowercase();
+                    self.composer_picked_command = Some((name, item.id.starts_with("builtin/")));
+                }
+                self.replace_composer_trigger(&trigger, replacement);
+                true
+            }
+            ComposerMenuAction::InsertPr(pr) => {
+                let replacement = if !pr.url.is_empty() {
+                    format!("{} ", pr.url)
+                } else {
+                    format!("#{} ", pr.number)
+                };
+                self.replace_composer_trigger(&trigger, &replacement);
+                true
+            }
+        }
+    }
+
+    /// Swaps what the user typed to open the menu for what they picked, leaving the rest of the
+    /// message and its formatting as it was.
+    fn replace_composer_trigger(&mut self, trigger: &ComposerTrigger, replacement: &str) {
+        self.composer.set_selection(trigger.range_start, trigger.range_end);
+        self.composer.insert(replacement);
+        self.composer.focused = true;
+        self.composer_menu_index = 0;
+        self.composer_menu_dismissed_text = None;
+    }
+
+    /// Whether the open thread's agent has a command called `name`.
+    fn provider_offers_command(&self, name: &str) -> bool {
+        let Some(provider) = self.active_composer_provider() else {
+            return false;
+        };
+        let cwd = self.active_composer_cwd().unwrap_or("");
+        provider
+            .slash_commands_for_cwd(cwd)
+            .iter()
+            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+    }
+
+    /// Whether a typed `/name` is the app's to run. The agent's own command of that name goes
+    /// first, unless the user picked the app's from the menu.
+    fn is_app_command(&self, name: &str) -> bool {
+        match &self.composer_picked_command {
+            Some((picked, from_app)) if picked == name => *from_app,
+            _ => !self.provider_offers_command(name),
+        }
+    }
+
+    /// Consumes pending local-draft or forked-worktree launch metadata for `thread_id`.
+    pub(super) fn take_waiting_launch(
+        &mut self,
+        thread_id: &str,
+        default_worktree: bool,
+        fallback_pr: Option<ResolvedThreadPr>,
+    ) -> Option<WaitingLaunch> {
+        let was_draft = self.draft_threads.remove(thread_id);
+        let was_forked = !was_draft && self.forked_worktree_pending.remove(thread_id);
+        let draft_worktree = self
+            .draft_thread_worktree
+            .remove(thread_id)
+            .unwrap_or(default_worktree);
+        let base_ref = self.draft_thread_base_ref.remove(thread_id);
+        let link_pr = self.draft_thread_pr_links.remove(thread_id).or(fallback_pr);
+        (was_draft || was_forked).then_some(WaitingLaunch {
+            was_draft,
+            use_worktree: was_forked || draft_worktree,
+            base_ref,
+            link_pr,
+        })
+    }
+
+    /// Starts a thread that so far exists only here, or a fork whose worktree is still to be
+    /// made, with its first message.
+    pub(super) fn launch_waiting_thread(
+        &mut self,
+        thread: ThreadShell,
+        launch: WaitingLaunch,
+        message_id: String,
+        draft: MessageDraft,
+        model_selection: Option<ModelSelection>,
+    ) {
+        let WaitingLaunch { was_draft, use_worktree, base_ref, link_pr } = launch;
+        let has_explicit_title = !thread.title.trim().is_empty() && thread.title != "New thread";
+        let optimistic_title =
+            crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(&draft.text));
+        let title = if !has_explicit_title && !optimistic_title.is_empty() {
+            optimistic_title.chars().take(60).collect()
+        } else {
+            crate::protocol::single_line_title(&thread.title)
+        };
+        let worktree_base_ref = use_worktree.then(|| {
+            base_ref.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| {
+                self.resolve_worktree_base_ref(
+                    &thread.project_id,
+                    Some(&thread.id),
+                    link_pr.as_ref(),
+                )
+            })
+        });
+        self.in_flight_launches.insert(
+            thread.id.clone(),
+            InFlightLaunch {
+                was_draft,
+                was_forked_worktree: !was_draft,
+                use_worktree,
+                worktree_base_ref: worktree_base_ref.clone(),
+                link_pr: link_pr.clone(),
+                draft: draft.clone(),
+            },
+        );
+        let launch_thread_id = thread.id.clone();
+        if use_worktree {
+            self.pending_worktree_base.insert(
+                launch_thread_id.clone(),
+                worktree_base_ref
+                    .clone()
+                    .unwrap_or_else(|| "HEAD".to_owned()),
+            );
+            self.failed_launch_drafts
+                .insert(launch_thread_id.clone(), draft.clone());
+            // Leave the project root's VCS/file/terminal state immediately so the
+            // newly launched worktree thread never flashes the root checkout's branch/diff.
+            self.sync_active_workspace();
+        }
+        self.send_live(ClientCommand::LaunchThread(Box::new(LaunchThreadRequest {
+            thread_id: Some(thread.id),
+            reuse_existing_thread: !was_draft,
+            project_id: thread.project_id,
+            title,
+            generate_title: was_draft && !has_explicit_title,
+            model_selection: model_selection.unwrap_or(thread.model_selection),
+            runtime_mode: thread.runtime_mode,
+            interaction_mode: thread.interaction_mode,
+            use_worktree,
+            worktree_base_ref,
+            group: thread.group,
+            initial_prompt: Some(draft.text),
+            initial_message_id: Some(message_id),
+            attachments: draft.attachments,
+            context_threads: draft.context_threads,
+            link_pr,
+        })));
+        if use_worktree && self.selected_thread.as_deref() == Some(launch_thread_id.as_str()) {
+            self.sync_worktree_setup_subscription(&launch_thread_id);
+        }
+    }
+
+    pub fn popout_composer_mut(&mut self, thread_id: &str) -> &mut TextEdit {
+        self.popout_composers
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| crate::composer_md::new_rich_edit(""))
+    }
+
+    pub fn popout_attachments(&self, thread_id: &str) -> &[ComposerAttachment] {
+        self.composer_drafts
+            .popouts
+            .get(thread_id)
+            .map_or(&[], |draft| draft.attachments.as_slice())
+    }
+
+    pub(super) fn popout_attachments_mut(
+        &mut self,
+        thread_id: &str,
+    ) -> &mut Vec<ComposerAttachment> {
+        &mut self
+            .composer_drafts
+            .popouts
+            .entry(thread_id.to_owned())
+            .or_default()
+            .attachments
+    }
+
+    pub fn can_send_popout(&self, thread_id: &str) -> bool {
+        let files = self.popout_attachments(thread_id);
+        self.can("orchestration:operate")
+            && files
+                .iter()
+                .all(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+            && (!files.is_empty()
+                || self
+                    .popout_composers
+                    .get(thread_id)
+                    .is_some_and(|edit| !edit.text.trim().is_empty()))
+    }
+
+    pub fn send_popout_message(&mut self, thread_id: &str) {
+        if !self.can_send_popout(thread_id) || self.needs_server_to_send() {
+            return;
+        }
+        let edit = self.popout_composer_mut(thread_id);
+        let text = crate::composer_md::to_markdown(edit).trim().to_owned();
+        *edit = crate::composer_md::new_rich_edit("");
+        edit.focused = true;
+        let files = self
+            .composer_drafts
+            .popouts
+            .remove(thread_id)
+            .unwrap_or_default();
+        let attachments = files
+            .attachments
+            .iter()
+            .filter_map(ComposerAttachment::to_summary)
+            .collect();
+        self.send_to_thread(
+            thread_id,
+            Words::User(text),
+            ComposerKind::Popout,
+            attachments,
+        );
+    }
+
+    /// Sends `text` to `thread_id` as it is, leaving every composer alone. `composer` is where the
+    /// text goes back to if it can't be delivered.
+    pub(super) fn send_text_to_thread(
+        &mut self,
+        thread_id: &str,
+        words: Words,
+        composer: ComposerKind,
+    ) {
+        self.send_to_thread(thread_id, words, composer, Vec::new());
+    }
+
+    fn send_to_thread(
+        &mut self,
+        thread_id: &str,
+        words: Words,
+        composer: ComposerKind,
+        attachments: Vec<ChatAttachmentSummary>,
+    ) {
+        let shell = self.thread_by_id(thread_id).cloned();
+        let model_selection =
+            shell.as_ref().or_else(|| self.active_thread()).map(|t| t.model_selection.clone());
+        let is_busy = shell.as_ref().is_some_and(ThreadShell::is_busy);
+        let message_id = Uuid::new_v4().to_string();
+        let (text, sent) = self.message_for_agent(thread_id, &message_id, words, false);
+        if self.connection.is_live() {
+            if !is_busy {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.status = "starting".to_owned();
+                    thr.updated_at = now_iso8601_utc();
+                }
+                self.optimistic_running_threads.insert(thread_id.to_owned(), Instant::now());
+            }
+            let mut draft = MessageDraft::text_only(composer, sent);
+            draft.attachments = attachments.clone();
+            if self.forked_worktree_pending.remove(thread_id)
+                && let Some(thread) = shell
+            {
+                let launch = WaitingLaunch {
+                    was_draft: false,
+                    use_worktree: true,
+                    base_ref: self.draft_thread_base_ref.remove(thread_id),
+                    link_pr: self.draft_thread_pr_links.remove(thread_id),
+                };
+                self.launch_waiting_thread(
+                    thread,
+                    launch,
+                    message_id.clone(),
+                    draft,
+                    model_selection,
+                );
+            } else {
+                self.send_live(ClientCommand::SendMessage {
+                    thread_id: thread_id.to_owned(),
+                    message_id: message_id.clone(),
+                    draft,
+                    model_selection,
+                    title_seed: None,
+                    dispatch_mode: None,
+                    target_run_id: None,
+                });
+            }
+            if is_busy {
+                return;
+            }
+        }
+        self.timelines.entry(thread_id.to_owned()).or_default().push(Self::local_user_message(
+            message_id,
+            text,
+            attachments,
+        ));
+    }
+
+    /// Without a server nothing changes, so what the user wrote stays where it is, and they are
+    /// asked to connect. Fixture sessions, which have no bridge, answer themselves.
+    pub(super) fn needs_server_to_send(&mut self) -> bool {
+        let offline = !self.connection.is_live() && self.bridge.is_some();
+        if offline {
+            self.open_modal(ActiveModal::Connect);
+        }
+        offline
+    }
+
+    pub fn submit_composer(&mut self) -> bool {
+        if self.has_blocking_modal() {
+            return false;
+        }
+        if self.has_uploading_attachments() {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        let raw_text = crate::composer_md::to_markdown(&self.composer).trim().to_owned();
+        let has_citations = !self.composer_citations.is_empty();
+        if !has_citations
+            && let Some(side_rest) = ["side", "btw"].into_iter().find_map(|name| {
+                raw_text
+                    .strip_prefix('/')?
+                    .strip_prefix(name)
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .filter(|_| self.is_app_command(name))
+            })
+        {
+            let question = side_rest.trim();
+            self.start_side_chat_from_composer((!question.is_empty()).then(|| question.to_owned()));
+            return false;
+        }
+        if !has_citations
+            && let Some(cmd) = raw_text.strip_prefix('/').map(str::to_ascii_lowercase)
+            && !cmd.contains(char::is_whitespace)
+            && self.is_app_command(&cmd)
+        {
+            let typed =
+                std::mem::replace(&mut self.composer, crate::composer_md::new_rich_edit(""));
+            if self.execute_composer_builtin(&cmd) {
+                self.composer_picked_command = None;
+                return false;
+            }
+            self.composer = typed;
+        }
+        let ready_attachments: Vec<ChatAttachmentSummary> = self
+            .composer_attachments
+            .iter()
+            .filter_map(ComposerAttachment::to_summary)
+            .collect();
+        if raw_text.is_empty()
+            && !has_citations
+            && ready_attachments.is_empty()
+            && self.composer_context_threads.is_empty()
+            && self.composer_line_notes.is_empty()
+        {
+            return false;
+        }
+        if self.needs_server_to_send() {
+            return false;
+        }
+        let text = self.take_message_text(&raw_text);
+        if self.editing_queued_run.is_none() && self.composer_fanout_models.len() >= 2 {
+            let models = std::mem::take(&mut self.composer_fanout_models);
+            return self.submit_multi_model_fanout(text, models, ready_attachments);
+        }
+
+        let Some(thread_id) = self.selected_thread.clone() else {
+            self.open_modal(ActiveModal::NewThread);
+            self.new_thread_prompt = TextEdit::new(text);
+            return false;
+        };
+
+        if let Some((edit_tid, edit_run_id)) = self.editing_queued_run.clone()
+            && edit_tid == thread_id
+        {
+            self.end_queued_edit();
+            // The queued message is replaced whole, so what the agent was told in it goes again.
+            let queued = self.queued_run(&thread_id, &edit_run_id);
+            let message_id = queued.map(|q| q.message_id.clone()).unwrap_or_default();
+            let (text, sent) =
+                self.message_for_agent(&thread_id, &message_id, Words::User(text), true);
+            let draft = MessageDraft {
+                composer: ComposerKind::Main,
+                text: sent,
+                attachments: ready_attachments,
+                context_threads: Vec::new(),
+                fresh_context: false,
+            };
+            let Some(entry) = self
+                .queued_runs
+                .get_mut(&thread_id)
+                .and_then(|list| list.iter_mut().find(|q| q.run_id == edit_run_id))
+            else {
+                self.give_back_message(
+                    &thread_id,
+                    draft,
+                    "That message already left the queue, so your edit wasn’t saved.".to_owned(),
+                );
+                return false;
+            };
+            let previous = entry.clone();
+            entry.text = text;
+            entry.attachments = draft.attachments.clone();
+            self.send_live(ClientCommand::EditQueuedRun {
+                thread_id,
+                previous,
+                draft,
+            });
+            return true;
+        }
+
+        let context_threads = std::mem::take(&mut self.composer_context_threads);
+        let fresh_context = self.fresh_session_armed_threads.remove(&thread_id);
+        let model_selection = self.active_thread().map(|t| t.model_selection.clone());
+        if let Some(ms) = model_selection.as_ref() {
+            self.remember_model_selection(ms);
+        }
+        self.composer_drafts.remove(&thread_id);
+        self.composer_citation_drafts.remove(&thread_id);
+        self.record_prompt_history(&text);
+        let msg_id = if self.connection.is_live() {
+            Uuid::new_v4().to_string()
+        } else {
+            format!("local-u-{}", Uuid::new_v4())
+        };
+        let (text, sent) =
+            self.message_for_agent(&thread_id, &msg_id, Words::User(text), fresh_context);
+        self.clear_sent_composer();
+        self.composer_stash_menu_open = false;
+        self.model_picker_open = false;
+        self.model_picker_permissions_open = false;
+        self.clear_error_banner();
+        self.timeline_away_from_bottom = false;
+        self.pending_scroll_to_bottom = true;
+        self.minimap_active_turn_id = None;
+
+        if self.connection.is_live() {
+            if self.bridge.is_some() {
+                self.recap_activity_at(jiff::Zoned::now());
+            }
+            let was_busy = self.active_thread().is_some_and(ThreadShell::is_busy);
+            if was_busy {
+                self.steered_message_ids.insert(msg_id.clone());
+                self.steered_message_ids.insert(format!("local-{msg_id}"));
+            }
+            let waiting = self.take_waiting_launch(&thread_id, self.new_thread_worktree, None);
+            let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
+
+            // Optimistically mark the thread as starting immediately on frame 0 so
+            // `Working…` + shimmering `🧠 Thinking` appear with zero network latency!
+            let optimistic_title =
+                crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(&text));
+            let thread_snapshot = self.threads.iter_mut().find(|t| t.id == thread_id).map(|thr| {
+                let had_explicit_title = !thr.title.trim().is_empty() && thr.title != "New thread";
+                if is_draft && !had_explicit_title && !optimistic_title.is_empty() {
+                    thr.title = optimistic_title.chars().take(60).collect();
+                }
+                thr.set_optimistic_runtime_status("starting");
+                thr.updated_at = now_iso8601_utc();
+                thr.clone()
+            });
+            self.optimistic_running_threads
+                .insert(thread_id.clone(), Instant::now());
+
+            self.timelines
+                .entry(thread_id.clone())
+                .or_default()
+                .push(Self::local_user_message(
+                    msg_id.clone(),
+                    text.clone(),
+                    ready_attachments.clone(),
+                ));
+
+            let is_skill_reload = super::workspace_snapshots::is_skill_reload_command(&text);
+            let draft = MessageDraft {
+                composer: ComposerKind::Main,
+                text: sent,
+                attachments: ready_attachments,
+                context_threads,
+                fresh_context,
+            };
+            if self.bridge.is_some() {
+                if let Some((launch, thr)) = waiting.zip(thread_snapshot) {
+                    self.launch_waiting_thread(thr, launch, msg_id, draft, model_selection);
+                } else {
+                    self.send_live(ClientCommand::SendMessage {
+                        thread_id,
+                        message_id: msg_id,
+                        draft,
+                        model_selection,
+                        title_seed: None,
+                        dispatch_mode: None,
+                        target_run_id: None,
+                    });
+                }
+            }
+            if is_skill_reload {
+                self.ensure_active_workspace_snapshot(true);
+            }
+        } else {
+            let was_draft = self.clear_draft_thread_meta(&thread_id);
+            let reply_id = format!("local-a-{}", Uuid::new_v4());
+            if self.active_thread().is_some_and(ThreadShell::is_busy) {
+                self.steered_message_ids.insert(msg_id.clone());
+            }
+            let timeline = self.timelines.entry(thread_id.clone()).or_default();
+            timeline.push(TimelineItem::UserMessage {
+                id: msg_id.clone(),
+                message_id: msg_id,
+                text: text.clone(),
+                attachments: ready_attachments.clone(),
+                timestamp: "now".to_owned(),
+            });
+            let reply_text = if text.is_empty() {
+                format!("Queued {} attachment(s).", ready_attachments.len())
+            } else {
+                format!("Queued prompt:\n\n> {text}")
+            };
+            timeline.push(TimelineItem::AssistantMessage {
+                id: reply_id.clone(),
+                message_id: reply_id,
+                text: reply_text,
+                streaming: false,
+                timestamp: "now".to_owned(),
+            });
+            if let Some(thr) = self.active_thread_mut() {
+                if was_draft && thr.title == "New thread" && !text.trim().is_empty() {
+                    thr.title = text.trim().chars().take(60).collect();
+                }
+                thr.item_count += 2;
+                thr.updated_at = "just now".to_owned();
+            }
+        }
+        true
+    }
+
+    pub fn stop_active_thread(&mut self) {
+        self.disarm_esc_stop();
+        if self.needs_server_to_send() {
+            return;
+        }
+        if let Some(thread_id) = self.selected_thread.clone() {
+            self.stop_thread_by_id(&thread_id);
+        }
+    }
+
+    fn toggle_model_picker_for(&mut self, side_thread_id: Option<&str>) {
+        self.model_picker_permissions_open = false;
+        let closing = match side_thread_id {
+            Some(tid) => {
+                self.model_picker_open = false;
+                self.side_chat_model_picker_thread.as_deref() == Some(tid)
+            }
+            None => {
+                self.side_chat_model_picker_thread = None;
+                self.model_picker_open
+            }
+        };
+        if closing {
+            self.model_picker_open = false;
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            if let Some(tid) = side_thread_id {
+                self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+            } else {
+                self.request_focus_composer();
+            }
+        } else {
+            match side_thread_id {
+                Some(tid) => self.side_chat_model_picker_thread = Some(tid.to_owned()),
+                None => self.model_picker_open = true,
+            }
+            self.composer_stash_menu_open = false;
+            let target_tid = side_thread_id
+                .map(str::to_owned)
+                .or_else(|| self.selected_thread.clone());
+            self.init_model_picker_for_thread(target_tid.as_deref());
+            self.model_picker_search.focused = true;
+            self.pending_focus_key = Some(
+                if side_thread_id.is_some() {
+                    "sc-model-picker-search"
+                } else {
+                    "model-picker-search"
+                }
+                .to_owned(),
+            );
+        }
+    }
+
+    pub fn toggle_model_picker(&mut self) {
+        self.toggle_model_picker_for(None);
+    }
+
+    pub fn toggle_side_chat_model_picker(&mut self, side_thread_id: &str) {
+        self.toggle_model_picker_for(Some(side_thread_id));
+    }
+
+    pub fn close_model_picker(&mut self, tx: &mut rune::Tx) {
+        self.model_picker_search.focused = false;
+        self.model_picker_open = false;
+        self.model_picker_permissions_open = false;
+        if let Some(tid) = self.side_chat_model_picker_thread.take() {
+            self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+        } else {
+            self.request_focus_composer();
+        }
+        self.apply_pending_layout_effects(tx);
+    }
+
+    pub(super) fn init_model_picker_for_thread(&mut self, thread_id: Option<&str>) {
+        self.model_picker_search = TextEdit::new("");
+        self.model_picker_cursor = None;
+        self.model_picker_show_legacy = false;
+        let active_prov = thread_id
+            .and_then(|tid| self.thread_by_id(tid))
+            .map(|t| t.model_selection.provider_label().to_owned());
+        if let Some(prov) = active_prov
+            && self.providers.iter().any(|p| p.instance_id == prov)
+        {
+            self.model_picker_provider = prov;
+        } else if !self.persisted.favorite_models.is_empty() {
+            self.model_picker_provider = "favorites".to_owned();
+        } else if let Some(first) = self
+            .providers
+            .iter()
+            .filter(|p| p.is_usable() && !p.models.is_empty())
+            .min_by_key(|p| p.health().cannot_run())
+        {
+            self.model_picker_provider = first.instance_id.clone();
+        } else {
+            self.model_picker_provider = "favorites".to_owned();
+        }
+    }
+
+    pub fn model_favorite_key(instance_id: &str, slug: &str) -> String {
+        format!("{instance_id}::{slug}")
+    }
+
+    pub fn is_model_favorite(&self, instance_id: &str, slug: &str) -> bool {
+        let key = Self::model_favorite_key(instance_id, slug);
+        self.persisted.favorite_models.iter().any(|k| k == &key)
+    }
+
+    pub fn toggle_model_favorite(&mut self, instance_id: &str, slug: &str) {
+        let key = Self::model_favorite_key(instance_id, slug);
+        if let Some(pos) = self.persisted.favorite_models.iter().position(|k| k == &key) {
+            self.persisted.favorite_models.remove(pos);
+        } else {
+            self.persisted.favorite_models.push(key);
+        }
+        self.save_persisted();
+    }
+
+    pub fn model_option_descriptors_for_thread(
+        &self,
+        thread: Option<&ThreadShell>,
+    ) -> Vec<ProviderOptionDescriptor> {
+        let Some(active) = thread else {
+            return Vec::new();
+        };
+        let inst = active.model_selection.provider_label();
+        let slug = active.model_selection.model.as_str();
+        let Some(prov) = self
+            .providers
+            .iter()
+            .find(|p| p.instance_id == inst || p.driver == inst)
+        else {
+            return Vec::new();
+        };
+        let Some(model) = prov.models.iter().find(|m| m.slug == slug) else {
+            return Vec::new();
+        };
+        let Some(caps) = model.capabilities.as_ref() else {
+            return Vec::new();
+        };
+        if !caps.option_descriptors.is_empty() {
+            return caps.option_descriptors.clone();
+        }
+        if let Some(profile_id) = caps.option_profile_id.as_deref()
+            && let Some(profile) = self.model_capability_profiles.get(profile_id)
+        {
+            return profile.clone();
+        }
+        Vec::new()
+    }
+
+    pub fn active_model_option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {
+        self.model_option_descriptors_for_thread(self.active_thread())
+    }
+
+    fn sync_thread_model(&mut self, tid: &str, selection: ModelSelection) {
+        self.remember_model_selection(&selection);
+        self.send_live_for_thread(
+            tid,
+            ClientCommand::SetThreadModel {
+                thread_id: tid.to_owned(),
+                model_selection: selection,
+            },
+        );
+    }
+
+    pub fn set_thread_model_option_str(&mut self, tid: &str, option_id: &str, value: String) {
+        let Some(selection) = self.thread_by_id_mut(tid).map(|thr| {
+            thr.model_selection
+                .set_option_value(option_id, serde_json::Value::String(value));
+            thr.model_selection.clone()
+        }) else {
+            return;
+        };
+        self.sync_thread_model(tid, selection);
+    }
+
+    pub fn set_active_model_option_str(&mut self, option_id: &str, value: String) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.set_thread_model_option_str(&tid, option_id, value);
+        }
+    }
+
+    pub fn toggle_thread_model_option_bool(&mut self, tid: &str, option_id: &str, default_val: bool) {
+        let Some(selection) = self.thread_by_id_mut(tid).map(|thr| {
+            let cur = thr
+                .model_selection
+                .option_bool(option_id)
+                .unwrap_or(default_val);
+            thr.model_selection
+                .set_option_value(option_id, serde_json::Value::Bool(!cur));
+            thr.model_selection.clone()
+        }) else {
+            return;
+        };
+        self.sync_thread_model(tid, selection);
+    }
+
+    pub fn toggle_active_model_option_bool(&mut self, option_id: &str, default_val: bool) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.toggle_thread_model_option_bool(&tid, option_id, default_val);
+        }
+    }
+
+    pub fn set_thread_model(&mut self, tid: &str, selection: ModelSelection) {
+        self.model_picker_permissions_open = false;
+        let current_busy_provider_switch = self.connection.is_live()
+            && self.thread_by_id(tid).is_some_and(|thr| {
+                thr.is_busy()
+                    && !thr.model_selection.provider_label().is_empty()
+                    && thr.model_selection.provider_label() != selection.provider_label()
+            });
+        if current_busy_provider_switch {
+            self.set_error_banner(
+                "Wait for the current turn to finish before switching providers.",
+            );
+            return;
+        }
+        let current_sel = self.thread_by_id(tid).map(|t| t.model_selection.clone());
+        let resolved = self.resolve_sticky_model_selection(selection, current_sel.as_ref());
+        if let Some(thr) = self.thread_by_id_mut(tid) {
+            thr.model_selection = resolved.clone();
+        }
+        self.sync_thread_model(tid, resolved);
+        if self.selected_thread.as_deref() == Some(tid) {
+            self.ensure_active_workspace_snapshot(false);
+        }
+    }
+
+    pub fn set_active_model(&mut self, selection: ModelSelection) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.set_thread_model(&tid, selection);
+        }
+    }
+
+    pub fn set_thread_runtime_mode(&mut self, tid: &str, mode: &str) {
+        let next = mode.to_owned();
+        self.model_picker_permissions_open = false;
+        if let Some(thr) = self.thread_by_id_mut(tid) {
+            thr.runtime_mode = next.clone();
+        }
+        self.send_live_for_thread(
+            tid,
+            ClientCommand::SetThreadRuntimeMode {
+                thread_id: tid.to_owned(),
+                runtime_mode: next,
+            },
+        );
+    }
+
+    pub fn set_runtime_mode(&mut self, mode: &str) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.set_thread_runtime_mode(&tid, mode);
+        }
+    }
+
+    pub fn set_thread_interaction_mode(&mut self, tid: &str, mode: &str) {
+        let next = mode.to_owned();
+        if let Some(thr) = self.thread_by_id_mut(tid) {
+            thr.interaction_mode = next.clone();
+        }
+        self.send_live_for_thread(
+            tid,
+            ClientCommand::SetThreadInteractionMode {
+                thread_id: tid.to_owned(),
+                interaction_mode: next,
+            },
+        );
+    }
+
+    pub fn set_interaction_mode(&mut self, mode: &str) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.set_thread_interaction_mode(&tid, mode);
+        }
+    }
+
+    pub fn toggle_thread_interaction_mode(&mut self, tid: &str) {
+        let next = match self
+            .thread_by_id(tid)
+            .map(|t| t.interaction_mode.as_str())
+            .unwrap_or("default")
+        {
+            "plan" => "default",
+            _ => "plan",
+        };
+        self.set_thread_interaction_mode(tid, next);
+    }
+
+    pub fn toggle_interaction_mode(&mut self) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.toggle_thread_interaction_mode(&tid);
+        }
+    }
+}

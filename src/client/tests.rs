@@ -1,0 +1,1823 @@
+#![forbid(unsafe_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
+use ring::digest;
+use url::Url;
+
+use crate::protocol::{ACCESS_TOKEN_TYPE, TimelineItem};
+use crate::storage::PersistedConnectHostSession;
+use crate::t3_connect::{CachedRelayDpopToken, make_relay_http_agent};
+
+use super::dispatch::extract_rpc_failure_detail;
+use super::http::{
+    ConnectOutcome, DpopExchangeError, connect_t3_connect_session, normalize_base_url,
+    normalize_ws_base_url, now_epoch_ms,
+};
+use super::*;
+
+mod awaited;
+mod browser;
+mod changes;
+mod delivery;
+mod following;
+mod terminals;
+
+fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) {
+    let bytes = serde_json::to_vec(body).unwrap();
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(&bytes).unwrap();
+    stream.flush().unwrap();
+}
+
+fn respond_ok(stream: &mut TcpStream, body: &Value) {
+    respond_json(stream, "200 OK", body);
+}
+
+struct MockHttpRequest {
+    request_line: String,
+    path: String,
+    headers_raw: Vec<String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl MockHttpRequest {
+    fn read(stream: &mut TcpStream) -> Option<Self> {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return None;
+        }
+        let mut headers_raw = Vec::new();
+        let mut headers = HashMap::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let lk = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_owned();
+                if lk == "content-length" {
+                    content_len = val.parse().unwrap_or(0);
+                }
+                headers.insert(lk, val);
+            }
+            headers_raw.push(line);
+        }
+        let path = request_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let mut req = Self { request_line, path, headers_raw, headers, body: Vec::new() };
+        if !req.is_ws_upgrade() && content_len > 0 {
+            req.body.resize(content_len, 0);
+            let _ = reader.read_exact(&mut req.body);
+        }
+        Some(req)
+    }
+
+    fn is_ws_upgrade(&self) -> bool {
+        self.path.starts_with("/ws")
+            || self
+                .headers
+                .get("upgrade")
+                .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(String::as_str)
+    }
+
+    fn raw_head(&self) -> Vec<u8> {
+        let mut raw = self.request_line.as_bytes().to_vec();
+        for h in &self.headers_raw {
+            raw.extend_from_slice(h.as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        raw
+    }
+
+    fn prepend_stream(&self, stream: TcpStream) -> PrependReadStream {
+        PrependReadStream {
+            prefix: std::io::Cursor::new(self.raw_head()),
+            inner: stream,
+        }
+    }
+
+    fn try_accept_ws(&self, stream: TcpStream) -> Option<MockWs> {
+        tungstenite::accept(self.prepend_stream(stream)).ok().map(MockWs)
+    }
+
+    fn accept_ws(&self, stream: TcpStream) -> MockWs {
+        MockWs(tungstenite::accept(self.prepend_stream(stream)).expect("accept ws"))
+    }
+}
+
+fn rpc_chunk(request_id: &str, values: Value) -> Value {
+    json!({ "_tag": "Chunk", "requestId": request_id, "values": values })
+}
+
+struct MockWs(WebSocket<PrependReadStream>);
+
+impl MockWs {
+    fn next_json(&mut self) -> Option<Value> {
+        loop {
+            match self.0.read().ok()? {
+                Message::Text(txt) => return Some(serde_json::from_str(txt.as_str()).unwrap()),
+                Message::Close(_) => return None,
+                _ => continue,
+            }
+        }
+    }
+
+    fn send_text(&mut self, text: String) {
+        self.0.send(Message::Text(text.into())).unwrap();
+    }
+
+    fn send_json(&mut self, payload: &Value) {
+        self.send_text(payload.to_string());
+    }
+
+    fn exit(&mut self, request_id: &str, exit: Value) {
+        self.send_json(&json!({ "_tag": "Exit", "requestId": request_id, "exit": exit }));
+    }
+
+    fn exit_ok(&mut self, request_id: &str, value: Value) {
+        self.exit(request_id, json!({ "_tag": "Success", "value": value }));
+    }
+
+    fn try_exit_ok(&mut self, request_id: &str, value: Value) {
+        let msg = json!({
+            "_tag": "Exit",
+            "requestId": request_id,
+            "exit": { "_tag": "Success", "value": value },
+        });
+        let _ = self.0.send(Message::Text(msg.to_string().into()));
+    }
+
+    fn exit_fail(&mut self, request_id: &str, error: Value) {
+        self.exit(
+            request_id,
+            json!({ "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }),
+        );
+    }
+
+    fn chunk(&mut self, request_id: &str, values: Value) {
+        self.send_json(&rpc_chunk(request_id, values));
+    }
+}
+
+fn mock_environment_json(
+    id: &str,
+    label: &str,
+    server_version: &str,
+    capabilities: Option<Value>,
+) -> Value {
+    let mut env = json!({
+        "environmentId": id,
+        "label": label,
+        "platform": { "os": "darwin", "arch": "arm64" },
+        "serverVersion": server_version,
+        "orchestrationProtocolVersion": 2,
+    });
+    if let Some(caps) = capabilities {
+        env["capabilities"] = caps;
+    }
+    env
+}
+
+fn mock_oauth_token_json(
+    access_token: &str,
+    token_type: &str,
+    expires_in: u64,
+    scope: &str,
+) -> Value {
+    json!({
+        "access_token": access_token,
+        "token_type": token_type,
+        "issued_token_type": ACCESS_TOKEN_TYPE,
+        "expires_in": expires_in,
+        "scope": scope,
+    })
+}
+
+fn mock_project_json(id: &str, title: &str, workspace_root: &str, updated_at: &str) -> Value {
+    json!({
+        "id": id,
+        "title": title,
+        "workspaceRoot": workspace_root,
+        "createdAt": "2026-12-18T00:00:00Z",
+        "updatedAt": updated_at,
+    })
+}
+
+fn mock_thread_json(
+    id: &str,
+    project_id: &str,
+    title: &str,
+    created_at: &str,
+    updated_at: &str,
+    extra: Value,
+) -> Value {
+    let mut obj = json!({
+        "id": id,
+        "projectId": project_id,
+        "title": title,
+        "modelSelection": { "instanceId": "codex", "model": "gpt-5.4" },
+        "status": "idle",
+        "createdAt": created_at,
+        "updatedAt": updated_at,
+    });
+    if let (Some(dst), Some(src)) = (obj.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    obj
+}
+
+fn respond_standard_bootstrap(
+    stream: &mut TcpStream,
+    path: &str,
+    env_json: &Value,
+    ws_ticket: &str,
+    snapshot_sequence: u64,
+) {
+    let body = if path == "/.well-known/t3/environment" {
+        env_json.clone()
+    } else if path == "/api/auth/session" {
+        json!({
+            "authenticated": true,
+            "auth": { "policy": "loopback-browser" },
+            "role": "owner",
+            "scopes": ["orchestration:read", "orchestration:operate"],
+        })
+    } else if path.starts_with("/api/auth/websocket-ticket") {
+        json!({ "ticket": ws_ticket })
+    } else if path.starts_with("/api/orchestration/shell") {
+        json!({ "snapshotSequence": snapshot_sequence, "projects": [], "threads": [] })
+    } else {
+        respond_json(stream, "404 Not Found", &json!({}));
+        return;
+    };
+    respond_ok(stream, &body);
+}
+
+fn spawn_mock_server(
+    max_conns: usize,
+    on_ws: impl Fn(u16, MockHttpRequest, TcpStream) + Send + Sync + 'static,
+    mut on_http: impl FnMut(u16, MockHttpRequest, &mut TcpStream) + Send + 'static,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock t3 server");
+    let port = listener.local_addr().unwrap().port();
+    let on_ws = Arc::new(on_ws);
+    let handle = thread::spawn(move || {
+        let mut ws_handles = Vec::new();
+        for _ in 0..max_conns {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let Some(req) = MockHttpRequest::read(&mut stream) else {
+                continue;
+            };
+            if req.is_ws_upgrade() {
+                let on_ws = Arc::clone(&on_ws);
+                ws_handles.push(thread::spawn(move || on_ws(port, req, stream)));
+                continue;
+            }
+            on_http(port, req, &mut stream);
+        }
+        for h in ws_handles {
+            let _ = h.join();
+        }
+    });
+    (port, handle)
+}
+
+fn spawn_bootstrap_server(
+    env_json: Value,
+    ws_ticket: &'static str,
+    snapshot_sequence: u64,
+    on_ws: impl Fn(String, MockWs) + Send + Sync + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    let (port, handle) = spawn_mock_server(
+        8,
+        move |_, req, stream| on_ws(req.path.clone(), req.accept_ws(stream)),
+        move |_, req, stream| {
+            respond_standard_bootstrap(stream, &req.path, &env_json, ws_ticket, snapshot_sequence);
+        },
+    );
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+fn bearer_connect_config(base_url: String, credential: &str) -> ConnectConfig {
+    ConnectConfig {
+        base_url,
+        credential: credential.to_owned(),
+        auth_mode: AuthMode::BearerToken,
+        expected_environment_id: None,
+        require_https: false,
+    }
+}
+
+fn connect_bridge(config: ConnectConfig) -> ServerBridge {
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::Connect(config));
+    bridge
+}
+
+fn poll_bridge_until(
+    bridge: &ServerBridge,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut on_batch: impl FnMut(Vec<ClientEvent>) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if on_batch(bridge.drain()) {
+            break;
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
+fn decode_jwt_payload(jwt: &str) -> Value {
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    serde_json::from_slice(&B64_URL.decode(parts[1]).unwrap()).unwrap()
+}
+
+struct T3ConnectHarness {
+    relay_agent: ureq::Agent,
+    cfg: T3ConnectConfig,
+    account: PersistedCloudAccount,
+    latest_client_token: Option<String>,
+    dpop_key: Arc<DpopKeyPair>,
+    relay_cache: Option<CachedRelayDpopToken>,
+    sink: EventSink,
+    rx: mpsc::Receiver<ClientEvent>,
+}
+
+impl T3ConnectHarness {
+    fn new(
+        base_url: String,
+        timeout_secs: u64,
+        account: PersistedCloudAccount,
+        dpop_key: Arc<DpopKeyPair>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            relay_agent: make_relay_http_agent(timeout_secs),
+            cfg: T3ConnectConfig {
+                relay_url: base_url.clone(),
+                clerk_frontend_api: base_url,
+                clerk_jwt_template: "t3-relay".to_owned(),
+            },
+            account,
+            latest_client_token: None,
+            dpop_key,
+            relay_cache: None,
+            sink: EventSink::new(tx, Arc::default()),
+            rx,
+        }
+    }
+
+    fn connect(
+        &mut self,
+        environment_id: &str,
+        label: &str,
+        cached_session: Option<PersistedConnectHostSession>,
+        quiet_retry: bool,
+    ) -> ConnectOutcome {
+        connect_t3_connect_session(
+            &self.relay_agent,
+            self.cfg.clone(),
+            self.account.clone(),
+            &mut self.latest_client_token,
+            Arc::clone(&self.dpop_key),
+            environment_id.to_owned(),
+            label.to_owned(),
+            cached_session,
+            &mut self.relay_cache,
+            quiet_retry,
+            &self.sink,
+        )
+    }
+
+    fn drain_events(&self) -> Vec<ClientEvent> {
+        self.rx.try_iter().collect()
+    }
+}
+
+#[test]
+fn connects_over_http_and_streams_effect_rpc_over_websocket() {
+    let ws_result: Arc<Mutex<(bool, Option<String>)>> = Arc::new(Mutex::new((false, None)));
+    let ws_res_srv = Arc::clone(&ws_result);
+
+    let (port, server_thread) = spawn_mock_server(
+        8,
+        move |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            let mut shell_req_id = None;
+            let mut thread_req_id = None;
+
+            for _ in 0..30 {
+                let Some(env) = ws.next_json() else { break };
+                match env.get("_tag").and_then(Value::as_str) {
+                    Some("Request") => {
+                        let id = env["id"].as_str().unwrap().to_owned();
+                        match env["tag"].as_str().unwrap() {
+                            "server.getConfig" => ws.exit_ok(
+                                &id,
+                                json!({
+                                    "cwd": "/tmp/t3code",
+                                    "scratchWorkspaceRoot": "/tmp/managed/scratch",
+                                    "providers": [{
+                                        "instanceId": "codex",
+                                        "driver": "codex",
+                                        "displayName": "Codex",
+                                        "status": "ready",
+                                        "enabled": true,
+                                        "installed": true,
+                                        "models": [{ "slug": "gpt-5.4", "name": "GPT-5.4", "isDefault": true }]
+                                    }]
+                                }),
+                            ),
+                            "server.getUsageSummary" => {
+                                assert_eq!(
+                                    env["payload"],
+                                    json!({
+                                        "sinceDay": "2026-12-14",
+                                        "untilDay": "2026-12-20",
+                                        "resolution": "day",
+                                        "timeZone": "Asia/Kuala_Lumpur",
+                                        "awaitRefresh": true
+                                    })
+                                );
+                                ws.exit_ok(
+                                    &id,
+                                    json!({
+                                        "sinceDay": "2026-12-14",
+                                        "untilDay": "2026-12-20",
+                                        "timeZone": "Asia/Kuala_Lumpur",
+                                        "sources": [{ "distinctSessions": 3 }]
+                                    }),
+                                );
+                            }
+                            "projects.ensureScratch" => {
+                                assert_eq!(env["payload"], json!({}));
+                                ws.exit_ok(&id, json!({ "projectId": "p-scratch" }));
+                            }
+                            "orchestration.subscribeShell" => {
+                                shell_req_id = Some(id.clone());
+                                // First send the exact project-enrichment snapshot real servers emit
+                                // on resume (`resolvedRepositoryIdentityRoots` + `threads: []`), followed
+                                // by a live thread patch. Enrichment MUST NOT wipe threads or projects!
+                                ws.chunk(
+                                    &id,
+                                    json!([
+                                        {
+                                            "kind": "snapshot",
+                                            "snapshot": {
+                                                "schemaVersion": 1,
+                                                "snapshotSequence": 10,
+                                                "projects": [mock_project_json(
+                                                    "p-1",
+                                                    "t3code",
+                                                    "/tmp/t3code",
+                                                    "2026-12-18T03:05:00Z",
+                                                )],
+                                                "threads": [],
+                                                "archivedThreads": []
+                                            },
+                                            "resolvedRepositoryIdentityRoots": ["/tmp/t3code"]
+                                        },
+                                        {
+                                            "kind": "thread.patched",
+                                            "sequence": 11,
+                                            "location": "active",
+                                            "threadId": "thr-live",
+                                            "patch": { "status": "running" }
+                                        }
+                                    ]),
+                                );
+                            }
+                            "orchestration.getArchivedShellSnapshot" => ws.exit_ok(
+                                &id,
+                                json!({
+                                    "snapshotSequence": 11,
+                                    "projects": [],
+                                    "threads": [mock_thread_json(
+                                        "thr-arch",
+                                        "p-1",
+                                        "Archived thread",
+                                        "2026-12-16T00:00:00Z",
+                                        "2026-12-17T00:00:00Z",
+                                        json!({ "archivedAt": "2026-12-17T00:00:00Z" }),
+                                    )]
+                                }),
+                            ),
+                            "orchestration.subscribeThread" => {
+                                thread_req_id = Some(id.clone());
+                                ws.chunk(
+                                    &id,
+                                    json!([{
+                                        "kind": "event",
+                                        "event": {"type": "message.updated", "payload": {
+                                            "id":"msg-mobile", "role":"user", "createdBy":"user", "creationSource":"mobile",
+                                            "text":"three words here", "createdAt":crate::protocol::now_iso8601_utc()
+                                        }}
+                                    }, {
+                                        "kind": "event",
+                                        "event": {"type":"run.updated", "payload":{
+                                            "id":"run-hours", "status":"completed",
+                                            "startedAt":crate::protocol::iso8601_utc_from_epoch_secs(crate::protocol::epoch_secs_now() - 120),
+                                            "completedAt":crate::protocol::now_iso8601_utc()
+                                        }}
+                                    }, {
+                                        "kind": "text-delta",
+                                        "sequence": 12,
+                                        "target": "message",
+                                        "id": "m-stream",
+                                        "mirrorItemId": "it-stream",
+                                        "offset": 0,
+                                        "chunk": "Hello from live WS!",
+                                        "occurredAt": "2026-12-18T03:15:00Z",
+                                        "done": true
+                                    }]),
+                                );
+                            }
+                            "orchestration.dispatchCommand" => {
+                                let payload = &env["payload"];
+                                if payload["type"] == "runtime-request.respond" {
+                                    assert_eq!(payload["threadId"], "thr-live");
+                                    match payload["requestId"].as_str() {
+                                        Some("review") => {
+                                            assert_eq!(payload["decision"], "accept");
+                                            ws.exit_fail(&id, json!({ "detail": "No longer pending" }));
+                                        }
+                                        Some("answers") => {
+                                            assert_eq!(
+                                                payload["answers"],
+                                                json!({"area":"ui", "scope":["chat","files"]})
+                                            );
+                                            ws.exit_ok(&id, json!({ "sequence": 13 }));
+                                        }
+                                        _ => panic!("unexpected request"),
+                                    }
+                                    continue;
+                                }
+                                let dispatched = env
+                                    .pointer("/payload/text")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                ws_res_srv.lock().unwrap().1 = dispatched;
+                                ws.exit_ok(&id, json!({ "sequence": 13 }));
+                                break;
+                            }
+                            _ => ws.exit_ok(&id, json!({})),
+                        }
+                    }
+                    Some("Ack") => {
+                        let rid = env["requestId"].as_str().unwrap_or("");
+                        if shell_req_id.as_deref() == Some(rid)
+                            || thread_req_id.as_deref() == Some(rid)
+                        {
+                            ws_res_srv.lock().unwrap().0 = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        },
+        |_, req, stream| match req.path.as_str() {
+            "/.well-known/t3/environment" => respond_ok(
+                stream,
+                &mock_environment_json("env-mock", "Mock MacBook", "0.1.16", None),
+            ),
+            "/oauth/token" => respond_ok(
+                stream,
+                &mock_oauth_token_json(
+                    "tok-live-123",
+                    "Bearer",
+                    3600,
+                    "orchestration:read orchestration:operate",
+                ),
+            ),
+            "/api/auth/session" => respond_ok(
+                stream,
+                &json!({
+                    "authenticated": true,
+                    "sessionId": "sess-mock-1",
+                    "sessionMethod": "bearer-token",
+                    "scopes": ["orchestration:read", "orchestration:operate", "terminal:operate"],
+                    "permissions": ["orchestration:read", "orchestration:operate", "terminal:operate", "source-control:write", "filesystem:write"],
+                    "expiresAt": "2026-12-19T00:00:00Z"
+                }),
+            ),
+            path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 10,
+                    "projects": [
+                        mock_project_json("p-1", "t3code", "/tmp/t3code", "2026-12-18T03:00:00Z"),
+                        mock_project_json("p-2", "other-repo", "/tmp/other-repo", "2026-12-18T02:00:00Z"),
+                    ],
+                    "threads": [
+                        mock_thread_json(
+                            "thread:subagent:hidden",
+                            "p-1",
+                            "Subagent worker",
+                            "2026-12-18T00:00:00Z",
+                            "2026-12-18T04:00:00Z",
+                            json!({
+                                "lineage": {
+                                    "parentThreadId": "thr-live",
+                                    "relationshipToParent": "subagent",
+                                    "rootThreadId": "thr-live"
+                                }
+                            }),
+                        ),
+                        mock_thread_json(
+                            "thr-settled",
+                            "p-1",
+                            "Settled thread",
+                            "2026-12-18T00:00:00Z",
+                            "2026-12-18T02:00:00Z",
+                            json!({
+                                "settledOverride": "settled",
+                                "settledAt": "2026-12-18T02:00:00Z"
+                            }),
+                        ),
+                        mock_thread_json(
+                            "thr-live",
+                            "p-1",
+                            "Live thread",
+                            "2026-12-18T00:00:00Z",
+                            "2026-12-18T03:00:00Z",
+                            json!({}),
+                        ),
+                    ],
+                    "archivedThreads": []
+                }),
+            ),
+            "/api/auth/websocket-ticket/rpc" => respond_ok(
+                stream,
+                &json!({ "ticket": "ws-ticket-xyz", "expiresAt": "2026-12-18T04:00:00Z" }),
+            ),
+            "/api/orchestration/threads/thr-live" => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 10,
+                    "projection": {
+                        "messages": [],
+                        "visibleTurnItems": [{
+                            "sourceItemId": "u-1",
+                            "item": {
+                                "id": "u-1",
+                                "type": "user_message",
+                                "status": "completed",
+                                "messageId": "m-1",
+                                "text": "Ping from Rune",
+                                "updatedAt": "2026-12-18T03:00:00Z"
+                            }
+                        }]
+                    }
+                }),
+            ),
+            path => respond_json(stream, "404 Not Found", &json!({ "error": path })),
+        },
+    );
+
+    let bridge = connect_bridge(ConnectConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        credential: "PAIR-CODE-123".to_owned(),
+        auth_mode: AuthMode::PairingCode,
+        expected_environment_id: Some("env-mock".to_owned()),
+        require_https: false,
+    });
+
+    let mut app = crate::app::AppState::new(false);
+    let mut scratch_result = None;
+    let recap_id = Uuid::new_v4();
+    let mut recap_sessions = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+
+    poll_bridge_until(
+        &bridge,
+        deadline.saturating_duration_since(Instant::now()),
+        Duration::from_millis(20),
+        |events| {
+            for ev in events {
+                app.apply_event(ev);
+            }
+            ready = app.connection.is_live()
+                && app
+                    .threads
+                    .iter()
+                    .any(|t| t.id == "thr-live" && t.status == "running")
+                && !app.providers.is_empty()
+                && app.active_timeline().iter().any(|it| {
+                    matches!(it, TimelineItem::AssistantMessage { text, .. } if text == "Hello from live WS!")
+                });
+            ready
+        },
+    );
+
+    if ready {
+        bridge.send(ClientCommand::LoadArchivedThreads);
+        bridge.send(ClientCommand::EnsureScratchProject { request_id: "scratch-test".into() });
+        bridge.send(ClientCommand::LoadUsageSummary {
+            bounds: UsageWindowBounds {
+                since_day: "2026-12-14".into(),
+                until_day: "2026-12-20".into(),
+                time_zone: "Asia/Kuala_Lumpur".into(),
+                resolution: "day".into(),
+                since_time: None,
+                until_time: None,
+            },
+            await_refresh: true,
+            recap_id: Some(recap_id),
+        });
+        poll_bridge_until(
+            &bridge,
+            deadline.saturating_duration_since(Instant::now()),
+            Duration::from_millis(5),
+            |events| {
+                for ev in events {
+                    match ev {
+                        ClientEvent::ScratchProjectResolved { request_id, result } => {
+                            assert_eq!(request_id, "scratch-test");
+                            scratch_result = Some(result.unwrap());
+                        }
+                        ClientEvent::RecapUsageLoaded { id, summary } => {
+                            assert_eq!(id, recap_id);
+                            recap_sessions = Some(summary.unwrap().sources[0].distinct_sessions);
+                        }
+                        other => app.apply_event(other),
+                    }
+                }
+                scratch_result.is_some()
+                    && !app.archived_threads.is_empty()
+                    && recap_sessions.is_some()
+            },
+        );
+        let key = |id: &str| RuntimeKey { thread_id: "thr-live".into(), request_id: id.into() };
+        bridge.send(ClientCommand::RespondRuntime {
+            key: key("review"),
+            response: RuntimeResponse::Decision("accept".into()),
+        });
+        bridge.send(ClientCommand::RespondRuntime {
+            key: key("answers"),
+            response: RuntimeResponse::Answers {
+                answers: HashMap::from([
+                    ("area".into(), json!("ui")),
+                    ("scope".into(), json!(["chat", "files"])),
+                ]),
+                model_selection: None,
+            },
+        });
+        let mut replies = HashMap::new();
+        poll_bridge_until(
+            &bridge,
+            deadline.saturating_duration_since(Instant::now()),
+            Duration::from_millis(10),
+            |events| {
+                for event in events {
+                    if let ClientEvent::RuntimeResponseFinished { key, result } = event {
+                        replies.insert(key, result);
+                    } else {
+                        app.apply_event(event);
+                    }
+                }
+                replies.len() >= 2
+            },
+        );
+        assert_eq!(replies[&key("review")], Err("No longer pending".into()));
+        assert_eq!(replies[&key("answers")], Ok(()));
+        bridge.send(ClientCommand::SendMessage {
+            thread_id: "thr-live".to_owned(),
+            message_id: "msg-live-1".to_owned(),
+            draft: MessageDraft::text_only(ComposerKind::Main, "Ship it!".to_owned()),
+            model_selection: None,
+            title_seed: None,
+            dispatch_mode: None,
+            target_run_id: None,
+        });
+        thread::sleep(Duration::from_millis(80));
+    }
+
+    bridge.send(ClientCommand::Disconnect);
+    server_thread.join().expect("mock server join");
+    let (got_ack, dispatched) = ws_result.lock().unwrap().clone();
+
+    assert!(app.connection.is_live(), "expected connected state");
+    assert!(app.auth_session.authenticated, "expected auth session loaded");
+    assert_eq!(app.environment.label, "Mock MacBook");
+    assert_eq!(app.providers.len(), 1);
+    assert_eq!(app.scratch_workspace_root.as_deref(), Some("/tmp/managed/scratch"));
+    assert_eq!(scratch_result.as_deref(), Some("p-scratch"));
+    assert_eq!(recap_sessions, Some(3));
+    let history = &app.recent_activity.environments["env-mock"]["thr-live"];
+    assert_eq!(history.prompts["msg-mobile"].words, 3);
+    assert_eq!(history.prompts["msg-mobile"].mobile, Some(true));
+    assert!(history.runs.contains_key("run-hours"));
+    assert!(app.usage_cache.is_empty());
+    // Enrichment snapshot with `resolvedRepositoryIdentityRoots` + `threads: []` MUST NOT wipe
+    // threads or drop projects outside the enrichment subset!
+    assert_eq!(app.projects.len(), 2, "unlisted project p-2 must survive enrichment");
+    assert_eq!(app.threads.len(), 3, "enrichment snapshot must never wipe threads");
+    assert_eq!(
+        app.selected_thread.as_deref(),
+        Some("thr-live"),
+        "initial thread selection must skip subagent & settled rows"
+    );
+    let active_p1 = app.filtered_threads_for_project("p-1");
+    assert_eq!(active_p1.len(), 1);
+    assert_eq!(active_p1[0].id, "thr-live");
+    assert_eq!(active_p1[0].status, "running");
+    assert_eq!(app.archived_threads.len(), 1);
+    assert_eq!(app.archived_threads[0].id, "thr-arch");
+    assert!(got_ack, "client must send Effect RPC Ack for Chunk frames");
+    assert_eq!(dispatched.as_deref(), Some("Ship it!"));
+}
+
+#[test]
+fn rejects_invalid_url_schemes_and_embedded_credentials() {
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "https://user:pass@example.com",
+        "https://example.com?token=abc",
+    ] {
+        assert!(normalize_base_url(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        normalize_base_url("https://t3.example.ts.net/").unwrap(),
+        "https://t3.example.ts.net"
+    );
+
+    let (origin, code) =
+        parse_pairing_url("https://mac.t3.codes/pair#token=TESTCODE0001").unwrap();
+    assert_eq!(origin, "https://mac.t3.codes");
+    assert_eq!(code, "TESTCODE0001");
+
+    let (deep_origin, deep_code) = parse_pairing_url(
+        "t3code://pair?pairingUrl=http%3A%2F%2F127.0.0.1%3A51012%2Fpair%23token%3DPAIR99",
+    )
+    .unwrap();
+    assert_eq!(deep_origin, "http://127.0.0.1:51012");
+    assert_eq!(deep_code, "PAIR99");
+
+    assert!(parse_pairing_url("https://user:pass@mac.t3.codes/pair#token=NOPE").is_none());
+}
+
+#[test]
+fn rejects_https_to_http_downgrade_without_sending_token() {
+    let bridge = connect_bridge(ConnectConfig {
+        expected_environment_id: Some("env-https".to_owned()),
+        require_https: true,
+        ..bearer_connect_config("http://127.0.0.1:9".to_owned(), "secret-https-token")
+    });
+
+    let mut got_block = false;
+    poll_bridge_until(&bridge, Duration::from_secs(2), Duration::from_millis(10), |events| {
+        for ev in events {
+            if let ClientEvent::Error(msg) = ev
+                && msg.contains("HTTPS")
+            {
+                assert!(!msg.contains("secret-https-token"));
+                got_block = true;
+            }
+        }
+        got_block
+    });
+    assert!(got_block, "must refuse HTTPS->HTTP token downgrade");
+}
+
+#[test]
+fn rejects_environment_identity_mismatch_without_sending_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let port = listener.local_addr().unwrap().port();
+    let leaked_token = Arc::new(AtomicBool::new(false));
+    let leaked_flag = Arc::clone(&leaked_token);
+
+    let server_thread = thread::spawn(move || {
+        listener.set_nonblocking(false).ok();
+        if let Ok((mut stream, _)) = listener.accept()
+            && let Some(req) = MockHttpRequest::read(&mut stream)
+        {
+            let raw_head = req.raw_head();
+            let raw = String::from_utf8_lossy(&raw_head);
+            if req.header("authorization").is_some()
+                || raw.contains("Authorization:")
+                || raw.contains("super-secret-bearer")
+            {
+                leaked_flag.store(true, Ordering::SeqCst);
+            }
+            respond_ok(
+                &mut stream,
+                &json!({
+                    "environmentId": "env-imposter-999",
+                    "label": "Different Host",
+                    "platform": { "os": "darwin", "arch": "arm64" }
+                }),
+            );
+        }
+    });
+
+    let bridge = connect_bridge(ConnectConfig {
+        expected_environment_id: Some("env-expected-123".to_owned()),
+        ..bearer_connect_config(format!("http://127.0.0.1:{port}"), "super-secret-bearer")
+    });
+
+    let mut got_mismatch = false;
+    poll_bridge_until(&bridge, Duration::from_secs(3), Duration::from_millis(15), |events| {
+        for ev in events {
+            if let ClientEvent::IdentityMismatch { expected_id, actual_id, .. } = ev {
+                assert_eq!(expected_id, "env-expected-123");
+                assert_eq!(actual_id, "env-imposter-999");
+                got_mismatch = true;
+            }
+        }
+        got_mismatch
+    });
+
+    drop(bridge);
+    let _ = server_thread.join();
+    assert!(got_mismatch, "expected IdentityMismatch event");
+    assert!(
+        !leaked_token.load(Ordering::SeqCst),
+        "bearer token must NEVER be sent before environment identity matches"
+    );
+}
+
+#[test]
+fn t3_connect_dpop_flow_handles_approval_pending_ws_fallback_and_upgrade_proof() {
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate key"));
+    let expected_jkt = dpop_key.thumbprint().to_owned();
+    let expected_code = dpop_key.verification_code();
+    let mut oauth_attempts = 0usize;
+    let verified_ws_upgrade = Arc::new(AtomicBool::new(false));
+    let verified_fallback = Arc::new(AtomicBool::new(false));
+
+    let ws_ok_srv = Arc::clone(&verified_ws_upgrade);
+    let fb_ok_srv = Arc::clone(&verified_fallback);
+
+    let (port, server_thread) = spawn_mock_server(
+        15,
+        move |port, req, stream| {
+            let full_ws_url = Url::parse(&format!("http://127.0.0.1:{port}{}", req.path)).unwrap();
+            let params: HashMap<String, String> = full_ws_url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(params.get("wsTicket").map(String::as_str), Some("dpop-ws-ticket"));
+            assert_eq!(params.get("connectionMethod").map(String::as_str), Some("relay"));
+            let payload = decode_jwt_payload(params.get("dpop").expect("dpop query param on WS upgrade"));
+            assert_eq!(payload["htm"], "GET");
+            assert_eq!(payload["htu"], format!("http://127.0.0.1:{port}/ws"));
+            let expected_ath =
+                B64_URL.encode(digest::digest(&digest::SHA256, b"dpop-ws-ticket").as_ref());
+            assert_eq!(payload["ath"], expected_ath);
+            ws_ok_srv.store(true, Ordering::SeqCst);
+
+            let mut ws = req.accept_ws(stream);
+            for _ in 0..5 {
+                let Some(env) = ws.next_json() else { break };
+                if env.get("_tag").and_then(Value::as_str) == Some("Request") {
+                    ws.try_exit_ok(env["id"].as_str().unwrap_or("1"), json!({}));
+                }
+            }
+        },
+        move |port, req, stream| {
+            let assert_dpop_auth = |req: &MockHttpRequest, token: &str| {
+                let expected = format!("DPoP {token}");
+                assert_eq!(req.header("authorization"), Some(expected.as_str()));
+                assert!(req.header("dpop").is_some());
+            };
+            match req.path.as_str() {
+                "/v1/client/sessions/sess-cloud/tokens/t3-relay?_is_native=true" => {
+                    assert_eq!(req.header("authorization"), Some("clerk-client-tok"));
+                    respond_ok(stream, &json!({ "jwt": "clerk-relay-jwt" }));
+                }
+                "/v1/client/dpop-token" => {
+                    assert!(req.header("dpop").is_some(), "DPoP proof required on dpop-token");
+                    respond_ok(
+                        stream,
+                        &mock_oauth_token_json(
+                            "relay-dpop-tok",
+                            "DPoP",
+                            1800,
+                            "environment:status environment:connect",
+                        ),
+                    );
+                }
+                "/v1/environments/env-cloud-1/connect" => {
+                    assert_dpop_auth(&req, "relay-dpop-tok");
+                    let req_json: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(req_json["clientProofKeyThumbprint"], expected_jkt);
+                    respond_ok(
+                        stream,
+                        &json!({
+                            "environmentId": "env-cloud-1",
+                            "endpoint": {
+                                "httpBaseUrl": format!("http://127.0.0.1:{port}"),
+                                "wsBaseUrl": format!("ws://127.0.0.1:{port}/ws"),
+                                "providerKind": "cloudflare"
+                            },
+                            "credential": "relay-bootstrap-1",
+                            "expiresAt": "2026-12-19T00:00:00Z"
+                        }),
+                    );
+                }
+                "/.well-known/t3/environment" => respond_ok(
+                    stream,
+                    &mock_environment_json("env-cloud-1", "Remote Mac Studio", "0.1.16", None),
+                ),
+                "/oauth/token" => {
+                    assert!(req.header("dpop").is_some(), "DPoP proof required on host /oauth/token");
+                    let attempt = oauth_attempts;
+                    oauth_attempts += 1;
+                    if attempt == 0 {
+                        respond_json(
+                            stream,
+                            "403 Forbidden",
+                            &json!({ "code": "connect_approval_pending", "traceId": "tr-1" }),
+                        );
+                    } else {
+                        respond_ok(
+                            stream,
+                            &mock_oauth_token_json(
+                                "host-dpop-tok",
+                                "DPoP",
+                                3600,
+                                "orchestration:read orchestration:operate",
+                            ),
+                        );
+                    }
+                }
+                path if path.starts_with("/api/orchestration/shell") => {
+                    assert_dpop_auth(&req, "host-dpop-tok");
+                    respond_ok(
+                        stream,
+                        &json!({
+                            "snapshotSequence": 1,
+                            "projects": [],
+                            "threads": [],
+                            "archivedThreads": []
+                        }),
+                    );
+                }
+                "/api/auth/session" => {
+                    assert_dpop_auth(&req, "host-dpop-tok");
+                    respond_ok(
+                        stream,
+                        &json!({
+                            "authenticated": true,
+                            "sessionId": "sess-dpop-1",
+                            "sessionMethod": "connect-dpop",
+                            "scopes": ["orchestration:read", "orchestration:operate"],
+                            "permissions": ["orchestration:read", "orchestration:operate"],
+                            "expiresAt": "2026-12-19T00:00:00Z"
+                        }),
+                    );
+                }
+                "/api/auth/websocket-ticket/rpc" => {
+                    // Return 404 to test fallback to bare `/api/auth/websocket-ticket` with a fresh DPoP proof!
+                    respond_json(stream, "404 Not Found", &json!({ "error": "not found" }));
+                }
+                "/api/auth/websocket-ticket" => {
+                    assert_eq!(req.header("authorization"), Some("DPoP host-dpop-tok"));
+                    let payload = decode_jwt_payload(req.header("dpop").expect("fallback proof"));
+                    assert_eq!(
+                        payload["htu"],
+                        format!("http://127.0.0.1:{port}/api/auth/websocket-ticket")
+                    );
+                    fb_ok_srv.store(true, Ordering::SeqCst);
+                    respond_ok(
+                        stream,
+                        &json!({ "ticket": "dpop-ws-ticket", "expiresAt": "2026-12-19T00:00:00Z" }),
+                    );
+                }
+                path => respond_json(stream, "404 Not Found", &json!({ "error": path })),
+            }
+        },
+    );
+
+    let mut harness = T3ConnectHarness::new(
+        format!("http://127.0.0.1:{port}"),
+        12,
+        PersistedCloudAccount {
+            client_token: "clerk-client-tok".to_owned(),
+            session_id: "sess-cloud".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_1".to_owned(),
+        },
+        dpop_key,
+    );
+
+    // Attempt 1: host returns `connect_approval_pending` -> must emit ConnectApprovalPending with XXXX-XXXX code.
+    let first = harness.connect("env-cloud-1", "Remote Mac Studio", None, false);
+    assert!(matches!(first, ConnectOutcome::Failed));
+    let evs1 = harness.drain_events();
+    assert!(evs1.iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectApprovalPending { verification_code, .. } if *verification_code == expected_code
+    )));
+
+    // Attempt 2: host approves -> full DPoP session + WS fallback + WS upgrade proof succeeds and caches 1-hour session!
+    let second = harness.connect("env-cloud-1", "Remote Mac Studio", None, false);
+    assert!(
+        matches!(second, ConnectOutcome::Connected(_)),
+        "expected live DPoP T3 Connect session"
+    );
+    drop(second);
+    let evs2 = harness.drain_events();
+    assert!(evs2.iter().any(|e| matches!(
+        e,
+        ClientEvent::Connected { ws_live: true, via_t3_connect: true, .. }
+    )));
+    let cached = evs2
+        .iter()
+        .find_map(|e| match e {
+            ClientEvent::ConnectHostSessionCached(sess) => Some(sess.clone()),
+            _ => None,
+        })
+        .expect("expected 1-hour DPoP host session to be cached for fast cold starts");
+    assert_eq!(cached.environment_id, "env-cloud-1");
+    assert!(
+        verified_fallback.load(Ordering::SeqCst),
+        "expected WS ticket 404 fallback with fresh DPoP proof"
+    );
+    assert!(
+        verified_ws_upgrade.load(Ordering::SeqCst),
+        "expected verified DPoP WS upgrade proof"
+    );
+    drop(server_thread);
+}
+
+#[test]
+fn offline_t3_connect_preserves_cached_session_and_returns_offline_outcome() {
+    // Bind and immediately drop a loopback listener so the port refuses connections (simulates offline).
+    let dead_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        l.local_addr().unwrap().port()
+    };
+    let dead_base = format!("http://127.0.0.1:{dead_port}");
+    let dpop_key = Arc::new(DpopKeyPair::generate().expect("generate DPoP key"));
+    let cached = PersistedConnectHostSession {
+        environment_id: "env-offline-1".to_owned(),
+        account_id: "user_offline".to_owned(),
+        label: "Demo Workstation".to_owned(),
+        http_base_url: dead_base.clone(),
+        ws_base_url: format!("ws://127.0.0.1:{dead_port}"),
+        access_token: "dpop-access-1".to_owned(),
+        expires_at_epoch_ms: now_epoch_ms() + 3_600_000,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+    };
+    let mut harness = T3ConnectHarness::new(
+        dead_base,
+        2,
+        PersistedCloudAccount {
+            client_token: "ctok-offline".to_owned(),
+            session_id: "sess-offline".to_owned(),
+            email: "dev@example.com".to_owned(),
+            account_id: "user_offline".to_owned(),
+        },
+        dpop_key,
+    );
+
+    let outcome = harness.connect("env-offline-1", "Demo Workstation", Some(cached), true);
+    assert!(
+        matches!(outcome, ConnectOutcome::Offline(_)),
+        "unreachable network must return Offline instead of Failed"
+    );
+    let evs = harness.drain_events();
+    assert!(
+        !evs.iter().any(|e| matches!(e, ClientEvent::ConnectHostSessionCleared(_))),
+        "transient offline error must NEVER clear cached DPoP host session"
+    );
+    assert!(
+        !evs.iter().any(|e| matches!(e, ClientEvent::SessionRevoked(_) | ClientEvent::Error(_))),
+        "transient offline error must NEVER revoke session or emit fatal Error"
+    );
+}
+
+#[test]
+fn dpop_exchange_error_classifies_offline_vs_revoked_cleanly() {
+    for msg in [
+        "Network error contacting Clerk: failed to lookup address information: nodename nor servname provided",
+        "Network error during relay DPoP token exchange: Network is unreachable",
+        "Host tunnel unreachable (HTTP 530)",
+    ] {
+        assert!(
+            matches!(
+                DpopExchangeError::from_error_message(msg.to_owned()),
+                DpopExchangeError::Transient(_)
+            ),
+            "{msg}"
+        );
+    }
+    for msg in [
+        "Clerk auth failed (HTTP 401)",
+        "T3 Connect environment bootstrap failed (HTTP 404: environment not found)",
+    ] {
+        assert!(
+            matches!(
+                DpopExchangeError::from_error_message(msg.to_owned()),
+                DpopExchangeError::Revoked(_)
+            ),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn ignores_interrupt_exits_and_extracts_real_rpc_failure_details() {
+    let failure = |cause: Value| json!({ "_tag": "Failure", "cause": cause });
+
+    // Switching threads sends RpcInterruptEnvelope; Effect RPC replies with Exit.Failure(Interrupt).
+    assert_eq!(
+        extract_rpc_failure_detail(&failure(json!([{ "_tag": "Interrupt", "fiberId": 42 }]))),
+        None
+    );
+    assert_eq!(
+        extract_rpc_failure_detail(&failure(json!({ "reasons": [{ "_tag": "Interrupt" }] }))),
+        None
+    );
+
+    // GitCommandError carries `detail` rather than `message`.
+    let git_fail = failure(json!([{
+        "_tag": "Fail",
+        "error": { "_tag": "GitCommandError", "detail": "not a git repository" }
+    }]));
+    assert_eq!(extract_rpc_failure_detail(&git_fail).as_deref(), Some("not a git repository"));
+
+    let defect_fail = failure(json!([{
+        "_tag": "Die",
+        "defect": { "message": "unexpected schema defect" }
+    }]));
+    assert_eq!(
+        extract_rpc_failure_detail(&defect_fail).as_deref(),
+        Some("unexpected schema defect")
+    );
+}
+
+#[test]
+fn ws_frame_parts_ack_window_and_live_server_config_deltas_stream() {
+    let ws_query_seen: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let ws_query_srv = Arc::clone(&ws_query_seen);
+    let config_ack_count = Arc::new(AtomicUsize::new(0));
+    let config_ack_srv = Arc::clone(&config_ack_count);
+
+    let (base_url, server_thread) = spawn_bootstrap_server(
+        mock_environment_json(
+            "env-perf-ws",
+            "Perf Server",
+            "0.1.20",
+            Some(json!({ "wsAckWindow": 4 })),
+        ),
+        "ws-ticket-perf",
+        5,
+        move |path, mut ws| {
+            *ws_query_srv.lock().unwrap() = path;
+            let mut cfg_req_id: Option<String> = None;
+
+            for _ in 0..24 {
+                let Some(env) = ws.next_json() else { break };
+                match env.get("_tag").and_then(Value::as_str) {
+                    Some("Request") => {
+                        let id = env["id"].as_str().unwrap().to_owned();
+                        match env["tag"].as_str().unwrap() {
+                            "subscribeServerConfig" => {
+                                cfg_req_id = Some(id.clone());
+                                for flag in [
+                                    "modelCapabilityProfiles",
+                                    "providerStatusDeltas",
+                                    "checkStampDeltas",
+                                    "hostPressure",
+                                ] {
+                                    assert_eq!(
+                                        env.pointer(&format!("/payload/{flag}")),
+                                        Some(&json!(true)),
+                                        "missing {flag}"
+                                    );
+                                }
+
+                                // 1. Send initial compact snapshot split across 2 `\u{001e}` frame parts.
+                                let chunk1 = rpc_chunk(
+                                    &id,
+                                    json!([{
+                                        "version": 1,
+                                        "type": "compactSnapshot",
+                                        "config": {
+                                            "cwd": "/tmp/perf-ws",
+                                            "modelCapabilityProfiles": {
+                                                "p1": { "reasoningEffortLevels": [{ "value": "high", "label": "High" }] }
+                                            },
+                                            "providers": [{
+                                                "instanceId": "codex",
+                                                "driver": "codex",
+                                                "displayName": "Codex",
+                                                "status": "ready",
+                                                "enabled": true,
+                                                "installed": true,
+                                                "models": [{
+                                                    "slug": "gpt-5.4",
+                                                    "name": "GPT-5.4",
+                                                    "capabilitiesProfile": "p1"
+                                                }],
+                                                "slashCommands": [],
+                                                "skills": []
+                                            }]
+                                        }
+                                    }]),
+                                )
+                                .to_string();
+                                let split = chunk1.len() / 2;
+                                ws.send_text(format!("\u{001e}{}", &chunk1[..split]));
+                                ws.send_text(chunk1[split..].to_owned());
+
+                                // 2. checkStampsUpdated (must NOT emit redundant ServerConfigLoaded)
+                                ws.chunk(
+                                    &id,
+                                    json!([{
+                                        "version": 1,
+                                        "type": "checkStampsUpdated",
+                                        "payload": {
+                                            "providers": [{
+                                                "instanceId": "codex",
+                                                "checkedAt": "2026-12-20T12:00:00Z"
+                                            }]
+                                        }
+                                    }]),
+                                );
+
+                                // 3. providerStatusDeltas (omits models/slashCommands/skills -> rebuilt from baseline!)
+                                ws.chunk(
+                                    &id,
+                                    json!([{
+                                        "version": 1,
+                                        "type": "providerStatusDeltas",
+                                        "payload": {
+                                            "providers": [{
+                                                "instanceId": "codex",
+                                                "driver": "codex",
+                                                "displayName": "Codex",
+                                                "status": "warning",
+                                                "enabled": true,
+                                                "installed": true,
+                                                "message": "Rate limited"
+                                            }]
+                                        }
+                                    }]),
+                                );
+
+                                // 4. hostPressureUpdated (4th chunk triggers the 1 batched Ack for ackWindow=4)
+                                ws.chunk(
+                                    &id,
+                                    json!([{
+                                        "version": 1,
+                                        "type": "hostPressureUpdated",
+                                        "payload": {
+                                            "memory": "elevated",
+                                            "cpu": "none",
+                                            "io": "none",
+                                            "disk": "none",
+                                            "heaviestAgents": []
+                                        }
+                                    }]),
+                                );
+                            }
+                            "server.probe" => {
+                                ws.exit_ok(&id, json!({ "serverTime": "2026-12-20T12:00:00Z" }));
+                            }
+                            "orchestration.subscribeShell" => ws.chunk(
+                                &id,
+                                json!([{
+                                    "kind": "snapshot",
+                                    "snapshot": {
+                                        "schemaVersion": 1,
+                                        "snapshotSequence": 5,
+                                        "projects": [],
+                                        "threads": []
+                                    }
+                                }]),
+                            ),
+                            _ => ws.exit_ok(&id, json!({})),
+                        }
+                    }
+                    Some("Ack")
+                        if cfg_req_id.as_deref() == env.get("requestId").and_then(Value::as_str) =>
+                    {
+                        config_ack_srv.fetch_add(1, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        },
+    );
+
+    let bridge = connect_bridge(bearer_connect_config(base_url, "tok-perf"));
+
+    let mut config_events = Vec::new();
+    let mut got_pressure = false;
+    let mut got_clock_offset = false;
+    let mut sent_probe = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(20), |events| {
+        for ev in events {
+            match ev {
+                ClientEvent::Connected { .. } => {
+                    if !sent_probe {
+                        sent_probe = true;
+                        bridge.send(ClientCommand::WakeProbe);
+                    }
+                }
+                ClientEvent::ServerConfigLoaded(cfg) => config_events.push(*cfg),
+                ClientEvent::HostPressureUpdated(hp) => {
+                    assert_eq!(hp.memory, "elevated");
+                    got_pressure = true;
+                }
+                ClientEvent::ServerClockOffsetUpdated(_) => got_clock_offset = true,
+                _ => {}
+            }
+        }
+        config_events.len() >= 2 && got_pressure && got_clock_offset
+    });
+
+    // Give Ack frame a moment to arrive at mock server.
+    thread::sleep(Duration::from_millis(60));
+    bridge.send(ClientCommand::Disconnect);
+
+    let ws_path = ws_query_seen.lock().unwrap().clone();
+    assert!(
+        ws_path.contains("frameParts=1") && ws_path.contains("ackWindow=4"),
+        "WS path must negotiate frameParts=1&ackWindow=4, got: {ws_path}"
+    );
+    assert_eq!(
+        config_events.len(),
+        2,
+        "expected exactly 2 ServerConfigLoaded events (snapshot + providerStatusDeltas; zero from checkStampsUpdated)"
+    );
+    assert_eq!(config_events[0].providers[0].status.as_deref(), Some("ready"));
+    assert_eq!(config_events[1].providers[0].status.as_deref(), Some("warning"));
+    assert!(got_pressure, "expected HostPressureUpdated event");
+    assert!(got_clock_offset, "expected ServerClockOffsetUpdated from WakeProbe");
+    assert_eq!(
+        config_ack_count.load(Ordering::SeqCst),
+        1,
+        "expected exactly 1 batched Ack for 4 chunks under ackWindow=4"
+    );
+    drop(server_thread);
+}
+
+#[test]
+fn refresh_provider_workspace_snapshot_fetches_on_demand_skills_and_handles_failure() {
+    let (base_url, server_thread) = spawn_bootstrap_server(
+        mock_environment_json(
+            "env-ws-snap",
+            "WS Snap Mock",
+            "0.19.0",
+            Some(json!({ "providerWorkspaceSnapshotsOnDemand": true })),
+        ),
+        "ws-ticket-snap",
+        1,
+        |_path, mut ws| {
+            for _ in 0..16 {
+                let Some(env) = ws.next_json() else { break };
+                if env.get("_tag").and_then(Value::as_str) != Some("Request")
+                    || env["tag"].as_str() != Some("server.refreshProviders")
+                {
+                    continue;
+                }
+                let id = env["id"].as_str().unwrap().to_owned();
+                assert_eq!(
+                    env.pointer("/payload/workspaceSnapshotsOnDemand"),
+                    Some(&json!(true))
+                );
+                let cwd = env.pointer("/payload/cwd").and_then(Value::as_str).unwrap();
+                if cwd == "/work/r3" {
+                    assert_eq!(
+                        env.pointer("/payload/instanceId"),
+                        Some(&json!("antigravity-default"))
+                    );
+                    assert_eq!(env.pointer("/payload/fresh"), Some(&json!(true)));
+                    ws.exit_ok(
+                        &id,
+                        json!({
+                            "providers": [{
+                                "instanceId": "antigravity-default",
+                                "driver": "antigravity",
+                                "displayName": "Antigravity",
+                                "status": "ready",
+                                "enabled": true,
+                                "installed": true,
+                                "models": [],
+                                "slashCommands": [],
+                                "skills": [],
+                                "workspaceSnapshots": [{
+                                    "cwd": "/work/r3",
+                                    "checkedAt": "2026-12-22T17:30:00.000Z",
+                                    "slashCommands": [{ "name": "plan", "description": "Plan mode" }],
+                                    "skills": [{
+                                        "name": "release-notes",
+                                        "displayName": "Release Notes",
+                                        "description": "Draft release notes from commits",
+                                        "path": "/Users/demo/.agents/skills/release-notes/SKILL.md",
+                                        "scope": "user",
+                                        "enabled": true,
+                                        "userInvocable": true
+                                    }]
+                                }]
+                            }]
+                        }),
+                    );
+                } else {
+                    ws.exit(
+                        &id,
+                        json!({
+                            "_tag": "Failure",
+                            "cause": {
+                                "_tag": "Fail",
+                                "error": { "message": "scan failed" }
+                            }
+                        }),
+                    );
+                }
+            }
+        },
+    );
+
+    let bridge = connect_bridge(bearer_connect_config(base_url, "tok-ws-snap"));
+
+    let mut sent_requests = false;
+    let mut got_ok = None;
+    let mut got_fail = false;
+    let mut saw_error_banner = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(20), |events| {
+        for ev in events {
+            match ev {
+                ClientEvent::Connected { descriptor, .. } => {
+                    assert_eq!(
+                        descriptor.capabilities.provider_workspace_snapshots_on_demand,
+                        Some(true)
+                    );
+                    if !sent_requests {
+                        sent_requests = true;
+                        bridge.send(ClientCommand::RefreshProviderWorkspaceSnapshot {
+                            instance_id: "antigravity-default".to_owned(),
+                            cwd: "/work/r3".to_owned(),
+                            fresh: true,
+                            token: 11,
+                        });
+                        bridge.send(ClientCommand::RefreshProviderWorkspaceSnapshot {
+                            instance_id: "antigravity-default".to_owned(),
+                            cwd: "/work/broken".to_owned(),
+                            fresh: false,
+                            token: 12,
+                        });
+                    }
+                }
+                ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+                    environment_id,
+                    instance_id,
+                    cwd,
+                    fresh,
+                    token,
+                    snapshot,
+                    failed,
+                } => {
+                    assert_eq!(environment_id, "env-ws-snap");
+                    assert_eq!(instance_id, "antigravity-default");
+                    if token == 11 {
+                        assert_eq!(cwd, "/work/r3");
+                        assert!(fresh);
+                        assert!(!failed);
+                        got_ok = snapshot;
+                    } else if token == 12 {
+                        assert_eq!(cwd, "/work/broken");
+                        assert!(!fresh);
+                        assert!(failed);
+                        assert!(snapshot.is_none());
+                        got_fail = true;
+                    }
+                }
+                ClientEvent::Error(_) => saw_error_banner = true,
+                _ => {}
+            }
+        }
+        got_ok.is_some() && got_fail
+    });
+
+    bridge.send(ClientCommand::Disconnect);
+    let snap = got_ok.expect("expected parsed workspace snapshot");
+    assert_eq!(snap.cwd, "/work/r3");
+    assert_eq!(snap.skills.len(), 1);
+    assert_eq!(snap.skills[0].name, "release-notes");
+    assert_eq!(snap.slash_commands.len(), 1);
+    assert_eq!(snap.slash_commands[0].name, "plan");
+    assert!(got_fail, "expected failed workspace snapshot event");
+    assert!(
+        !saw_error_banner,
+        "workspace snapshot scan failure must be silent (no Error banner)"
+    );
+    drop(server_thread);
+}
+
+struct PrependReadStream {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: TcpStream,
+}
+
+impl Read for PrependReadStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.prefix.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Write for PrependReadStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn normalize_base_url_defaults_remote_hosts_to_https_and_keeps_loopback_http() {
+    assert_eq!(
+        normalize_base_url("192.168.1.5:3773").unwrap(),
+        "https://192.168.1.5:3773"
+    );
+    assert_eq!(
+        normalize_base_url("studio.tailnet.ts.net:3773").unwrap(),
+        "https://studio.tailnet.ts.net:3773"
+    );
+    assert_eq!(
+        normalize_base_url("127.example.com:3773").unwrap(),
+        "https://127.example.com:3773"
+    );
+    assert_eq!(
+        normalize_base_url("127.0.0.1:3773").unwrap(),
+        "http://127.0.0.1:3773"
+    );
+    assert_eq!(
+        normalize_base_url("localhost:3773").unwrap(),
+        "http://localhost:3773"
+    );
+    assert_eq!(
+        normalize_base_url("[::1]:3773").unwrap(),
+        "http://[::1]:3773"
+    );
+    // Explicit http:// remains parseable so the UI warning and HTTPS downgrade guard apply.
+    assert_eq!(
+        normalize_base_url("http://192.168.1.5:3773/").unwrap(),
+        "http://192.168.1.5:3773"
+    );
+}
+
+#[test]
+fn normalize_ws_base_url_enforces_wss_and_matching_origin() {
+    assert_eq!(
+        normalize_ws_base_url("wss://host.t3.codes/sub/", "https://host.t3.codes", false).unwrap(),
+        "wss://host.t3.codes/sub"
+    );
+    assert!(
+        normalize_ws_base_url("ws://host.t3.codes", "https://host.t3.codes", false).is_err(),
+        "remote ws:// downgrade must be rejected"
+    );
+    assert!(
+        normalize_ws_base_url("wss://evil.example", "https://host.t3.codes", false).is_err(),
+        "mismatched WS host must be rejected"
+    );
+    assert!(
+        normalize_ws_base_url("wss://host.t3.codes:8443", "https://host.t3.codes", false).is_err(),
+        "mismatched WS port must be rejected"
+    );
+    assert!(
+        normalize_ws_base_url("wss://user@host.t3.codes", "https://host.t3.codes", false).is_err(),
+        "userinfo in WS URL must be rejected"
+    );
+    assert!(
+        normalize_ws_base_url("wss://host.t3.codes?x=1", "https://host.t3.codes", false).is_err(),
+        "query string in WS base URL must be rejected"
+    );
+    assert_eq!(
+        normalize_ws_base_url("ws://127.0.0.1:3773", "http://127.0.0.1:3773", true).unwrap(),
+        "ws://127.0.0.1:3773"
+    );
+}
+
+#[test]
+fn parse_pairing_url_bounds_nested_pairing_depth() {
+    let inner = "https://host.example/pair#token=ABCD1234";
+    assert_eq!(
+        parse_pairing_url(inner),
+        Some(("https://host.example".to_owned(), "ABCD1234".to_owned()))
+    );
+    let mut nested = inner.to_owned();
+    for _ in 0..6 {
+        let mut u = Url::parse("t3code://pair").unwrap();
+        u.query_pairs_mut().append_pair("pairingUrl", &nested);
+        nested = u.to_string();
+    }
+    assert!(
+        parse_pairing_url(&nested).is_none(),
+        "deeply nested pairingUrl chains must be rejected cleanly"
+    );
+}
+
+#[test]
+fn cached_t3_connect_warm_restart_verifies_descriptor_before_sending_dpop() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock host");
+    let port = listener.local_addr().unwrap().port();
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_srv = Arc::clone(&saw_auth);
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(false).unwrap();
+        if let Ok((mut stream, _)) = listener.accept()
+            && let Some(req) = MockHttpRequest::read(&mut stream)
+        {
+            if req.headers.contains_key("authorization") || req.headers.contains_key("dpop") {
+                saw_auth_srv.store(true, Ordering::SeqCst);
+            }
+            respond_ok(
+                &mut stream,
+                &mock_environment_json("env-impostor", "Impostor", "0.19.0", None),
+            );
+        }
+    });
+
+    let dpop_key = Arc::new(DpopKeyPair::generate().unwrap());
+    let base_url = format!("http://127.0.0.1:{port}");
+    let ws_url = format!("ws://127.0.0.1:{port}");
+    let cached = PersistedConnectHostSession {
+        environment_id: "env-real".to_owned(),
+        account_id: "user_1".to_owned(),
+        label: "Real".to_owned(),
+        http_base_url: base_url.clone(),
+        ws_base_url: ws_url,
+        access_token: "secret-dpop-access-token".to_owned(),
+        expires_at_epoch_ms: now_epoch_ms() + 600_000,
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+    };
+    let account = PersistedCloudAccount {
+        client_token: "clerk-tok".to_owned(),
+        session_id: "sess_1".to_owned(),
+        email: "dev@example.com".to_owned(),
+        account_id: "user_1".to_owned(),
+    };
+    // Point relay at an unreachable closed port so if fast-path rejects descriptor mismatch
+    // (as required), the relay fallback fails quickly rather than hitting any real host.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let cfg = T3ConnectConfig {
+        relay_url: format!("http://127.0.0.1:{dead_port}"),
+        clerk_frontend_api: format!("http://127.0.0.1:{dead_port}"),
+        clerk_jwt_template: "t3-relay".to_owned(),
+    };
+    let (tx, _rx) = mpsc::channel();
+    let sink = EventSink::new(tx, Arc::new(Mutex::new(None)));
+    let relay_agent = make_relay_http_agent(5);
+    let mut latest_token = None;
+    let mut relay_cache = None;
+
+    let outcome = connect_t3_connect_session(
+        &relay_agent,
+        cfg,
+        account,
+        &mut latest_token,
+        dpop_key,
+        "env-real".to_owned(),
+        "Real".to_owned(),
+        Some(cached),
+        &mut relay_cache,
+        true,
+        &sink,
+    );
+    let _ = srv.join();
+    assert!(
+        !matches!(outcome, ConnectOutcome::Connected(_)),
+        "mismatched cached descriptor must not connect"
+    );
+    assert!(
+        !saw_auth.load(Ordering::SeqCst),
+        "must verify /.well-known/t3/environment BEFORE sending Authorization/DPoP credentials"
+    );
+}

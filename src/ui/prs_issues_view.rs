@@ -1,0 +1,1654 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+
+use rune::{Color, Cursor, El, ScrollPos, ScrollSpec, TextEdit, Tx, col, el, icon, oklch, row, text};
+use rune_kit::{
+    Badge, BadgeVariant, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement,
+    TextInput,
+};
+
+use crate::app::{AppState, PrAuthorFilter, PrStatusFilter, WorkspaceTab, open_external_url};
+use crate::protocol::{IssueEntry, PullRequestEntry, format_relative_time, safe_external_url};
+use crate::storage::PrSortOrder;
+use crate::ui::pr_detail_view::{pr_tab_button, view_entry};
+use crate::ui::{issue_view, pr_page};
+use crate::ui::theme::{
+    AccentBadge as _, ICON_ARROW_UP_DOWN, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_SEARCH,
+    ICON_SPARK, TabStop as _, centered_status, close_icon_btn, h_rule, icon_tooltip, merged_color,
+    pr_look, pressable, project_hue, refresh_icon_button, scroll_pane, small_button, status_dot,
+};
+
+/// What a list entry says about a pull request, with each host's spelling folded together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrFacts {
+    pub checks_failing: bool,
+    pub checks_pending: bool,
+    pub checks_passing: bool,
+    pub changes_requested: bool,
+    pub review_required: bool,
+    pub approved: bool,
+    pub conflicting: bool,
+    pub behind: bool,
+    pub blocked: bool,
+    pub merge_queued: bool,
+    pub merge_queue_unmergeable: bool,
+    pub auto_merge_enabled: bool,
+}
+
+impl PrFacts {
+    pub fn of(pr: &PullRequestEntry) -> Self {
+        let checks = folded(pr.checks_state.as_deref());
+        let review = folded(pr.review_decision.as_deref());
+        let merge = folded(Some(&pr.mergeability));
+        let merge_queued = pr.merge_queue.is_some();
+        let merge_queue_unmergeable = pr.merge_queue.as_ref().is_some_and(|mq| mq.is_unmergeable());
+        Self {
+            checks_failing: matches!(checks.as_str(), "failing" | "failure" | "error"),
+            checks_pending: checks == "pending",
+            checks_passing: matches!(checks.as_str(), "passing" | "success"),
+            changes_requested: review == "changes-requested",
+            review_required: review == "review-required",
+            approved: review == "approved",
+            conflicting: matches!(merge.as_str(), "conflicting" | "dirty"),
+            behind: pr.rebase_required == Some(true) || merge == "behind",
+            blocked: merge == "blocked",
+            merge_queued,
+            merge_queue_unmergeable,
+            auto_merge_enabled: merge_queued || pr.auto_merge_enabled == Some(true),
+        }
+    }
+}
+
+/// `CHANGES_REQUESTED`, `changes_requested` and `changes-requested` are the same state.
+pub(crate) fn folded(state: Option<&str>) -> String {
+    state.unwrap_or_default().to_ascii_lowercase().replace('_', "-")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrLane {
+    /// The viewer's own, stopped by something they can fix.
+    FixAndShip,
+    /// Someone else's, ready for the viewer to review.
+    ReviewQueue,
+    ReadyToMerge,
+    /// Stopped by someone or something other than the viewer.
+    Waiting,
+    Draft,
+    Merged,
+    Closed,
+}
+
+impl PrLane {
+    pub const OPEN: [Self; 5] = [
+        Self::FixAndShip,
+        Self::ReviewQueue,
+        Self::ReadyToMerge,
+        Self::Waiting,
+        Self::Draft,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::FixAndShip => "fix-ship",
+            Self::ReviewQueue => "review-queue",
+            Self::ReadyToMerge => "ready",
+            Self::Waiting => "waiting",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::FixAndShip => "Needs fixing",
+            Self::ReviewQueue => "To review",
+            Self::ReadyToMerge => "Ready to merge",
+            Self::Waiting => "Waiting on others",
+            Self::Draft => "Drafts",
+            Self::Merged => "Merged",
+            Self::Closed => "Closed",
+        }
+    }
+
+    pub fn dot_color(self, k: &Kit) -> Color {
+        let c = &k.c;
+        match self {
+            Self::FixAndShip => c.danger.fg,
+            Self::ReviewQueue => c.warning.fg,
+            Self::ReadyToMerge => c.success.fg,
+            Self::Waiting => c.text_faint,
+            Self::Draft => pr_look(Some("draft"), true, k).color,
+            Self::Merged => pr_look(Some("merged"), false, k).color,
+            Self::Closed => pr_look(Some("closed"), false, k).color,
+        }
+    }
+}
+
+pub(crate) fn classify_pr_lane(s: &AppState, pr: &PullRequestEntry) -> PrLane {
+    match folded(Some(&pr.state)).as_str() {
+        "merged" => return PrLane::Merged,
+        "closed" => return PrLane::Closed,
+        _ => {}
+    }
+    let f = PrFacts::of(pr);
+    let fixable = f.checks_failing
+        || f.changes_requested
+        || f.conflicting
+        || (f.behind && !f.merge_queued)
+        || f.merge_queue_unmergeable;
+    let held = f.review_required || f.checks_pending || f.blocked || f.merge_queued;
+    if s.is_pr_authored_by_other_user(pr) {
+        if pr.viewer_review_requested {
+            PrLane::ReviewQueue
+        } else if pr.is_draft {
+            PrLane::Draft
+        } else if f.changes_requested || (f.approved && (fixable || held)) {
+            PrLane::Waiting
+        } else if fixable || f.review_required {
+            PrLane::ReviewQueue
+        } else if held {
+            PrLane::Waiting
+        } else {
+            PrLane::ReadyToMerge
+        }
+    } else if fixable {
+        PrLane::FixAndShip
+    } else if pr.is_draft {
+        PrLane::Draft
+    } else if held {
+        PrLane::Waiting
+    } else {
+        PrLane::ReadyToMerge
+    }
+}
+
+pub(crate) fn pr_row_key(pr: &PullRequestEntry) -> String {
+    format!("pr-row/{}-{}", pr.repository, pr.number)
+}
+
+pub(crate) fn search_terms(s: &AppState) -> Vec<String> {
+    s.pr_search_query
+        .text
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+/// The pull requests the author, status, and search filters leave (before project scoping).
+/// When `r3` is tracking workspace projects, PRs from untracked external repos (e.g. from an
+/// umbrella/catch-all folder) are excluded so the PR queue and `"All projects"` only reflect
+/// tracked projects.
+fn found_prs(s: &AppState) -> impl Iterator<Item = &PullRequestEntry> {
+    let terms = search_terms(s);
+    let tracked_only = s.has_tracked_pr_projects();
+    s.pull_requests.iter().filter(move |pr| {
+        if tracked_only && !s.resolved_pr_project(pr).2 {
+            return false;
+        }
+        let by_other = s.is_pr_authored_by_other_user(pr);
+        match s.pr_filter_author {
+            PrAuthorFilter::All => {}
+            PrAuthorFilter::Mine if by_other => return false,
+            PrAuthorFilter::Reviewing if !pr.viewer_review_requested => return false,
+            PrAuthorFilter::Others if !by_other => return false,
+            _ => {}
+        }
+        match s.pr_filter_status {
+            PrStatusFilter::Any => {}
+            PrStatusFilter::NeedsFixing => {
+                if classify_pr_lane(s, pr) != PrLane::FixAndShip {
+                    return false;
+                }
+            }
+            PrStatusFilter::ChecksFailing => {
+                if !PrFacts::of(pr).checks_failing {
+                    return false;
+                }
+            }
+            PrStatusFilter::Conflicts => {
+                let f = PrFacts::of(pr);
+                if !(f.conflicting || f.behind) {
+                    return false;
+                }
+            }
+            PrStatusFilter::Approved => {
+                let f = PrFacts::of(pr);
+                if !(f.approved || classify_pr_lane(s, pr) == PrLane::ReadyToMerge) {
+                    return false;
+                }
+            }
+            PrStatusFilter::Drafts => {
+                if !pr.is_draft {
+                    return false;
+                }
+            }
+        }
+        pr_matches_query(s, pr, &terms)
+    })
+}
+
+/// The pull requests the project, author, status, and search filters leave, once each.
+fn shown_prs(s: &AppState) -> impl Iterator<Item = &PullRequestEntry> {
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    found_prs(s).filter(move |pr| {
+        if !s.pr_filter_project_ids.is_empty() {
+            let (fkey, _, _) = s.resolved_pr_project(pr);
+            if !s.pr_filter_project_ids.contains(&fkey) {
+                return false;
+            }
+        }
+        seen.insert((pr.repository.to_ascii_lowercase(), pr.number))
+    })
+}
+
+/// Whether the pull request belongs in the queue, and not under "Done".
+fn is_queued(s: &AppState, pr: &PullRequestEntry) -> bool {
+    !matches!(classify_pr_lane(s, pr), PrLane::Merged | PrLane::Closed)
+}
+
+/// How a section of open pull requests is headed in the PR list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PrSectionKind {
+    Lane(PrLane),
+    Project { id: String, title: String },
+    Flat,
+}
+
+/// Stable, stack-preserving comparator for a slice of pull requests.
+///
+/// - When `by_updated` is `false` (default for `Status`, `Project`, `Newest`): anchors each PR (or
+///   PR stack, keeping stack layers contiguous in base-to-tip order) by its immutable `created_at`
+///   timestamp (falling back to `#number DESC` when `prefer_number_fallback` is true, or preserving
+///   existing order if neither PR carries `created_at`). Volatile CI/comment `updated_at` ticks
+///   never shuffle rows.
+/// - When `by_updated` is `true`: sorts by `updated_at DESC`, tie-broken by `#number DESC`,
+///   `repository ASC`.
+fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_number_fallback: bool) {
+    if prs.len() < 2 {
+        return;
+    }
+    if by_updated {
+        prs.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.number.cmp(&a.number))
+                .then_with(|| a.repository.cmp(&b.repository))
+        });
+        return;
+    }
+    // Preserve input order when no entry has an immutable creation timestamp and caller did not
+    // request numeric fallback (e.g. minimal test fixtures without `created_at`).
+    if !prefer_number_fallback && prs.iter().all(|pr| pr.created_at.is_empty()) {
+        return;
+    }
+
+    // Group stack siblings together at their stack's newest immutable creation anchor so stacked
+    // PRs stay adjacent in base-to-tip order (`position ASC`).
+    let stack_key = |pr: &PullRequestEntry| -> Option<(String, u64)> {
+        let st = pr.stack.as_ref()?;
+        (st.number > 0 && st.size > 1).then(|| (pr.repository.to_ascii_lowercase(), st.number))
+    };
+    let mut stack_anchor: HashMap<(String, u64), (&str, u64)> = HashMap::new();
+    for pr in prs.iter() {
+        if let Some(sk) = stack_key(pr) {
+            let entry = stack_anchor
+                .entry(sk)
+                .or_insert((pr.created_at.as_str(), pr.number));
+            if pr.created_at.as_str() > entry.0
+                || (pr.created_at.as_str() == entry.0 && pr.number > entry.1)
+            {
+                *entry = (pr.created_at.as_str(), pr.number);
+            }
+        }
+    }
+
+    // Pure total-order sort key so `sort_by_key` is guaranteed strictly transitive.
+    prs.sort_by_key(|pr| {
+        let repo_lower = pr.repository.to_ascii_lowercase();
+        let sk = stack_key(pr);
+        let (anchor_created, anchor_num) = sk
+            .as_ref()
+            .and_then(|key| stack_anchor.get(key).copied())
+            .unwrap_or((pr.created_at.as_str(), pr.number));
+        let has_created = !anchor_created.is_empty();
+        let stack_id = sk.map(|(_, num)| num);
+        let stack_pos = if stack_id.is_some() {
+            pr.stack.as_ref().map_or(0, |s| s.position)
+        } else {
+            0
+        };
+        (
+            std::cmp::Reverse(has_created),
+            std::cmp::Reverse(anchor_created),
+            std::cmp::Reverse(anchor_num),
+            repo_lower,
+            stack_id,
+            stack_pos,
+            std::cmp::Reverse(pr.number),
+        )
+    });
+}
+
+/// Open pull requests grouped & ordered according to `s.pr_sort_order`.
+pub(crate) fn open_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<&PullRequestEntry>)> {
+    let open: Vec<&PullRequestEntry> = shown_prs(s).filter(|pr| is_queued(s, pr)).collect();
+    if open.is_empty() {
+        return Vec::new();
+    }
+    match s.pr_sort_order {
+        PrSortOrder::Status => {
+            let mut lanes: Vec<(PrLane, Vec<&PullRequestEntry>)> =
+                PrLane::OPEN.into_iter().map(|lane| (lane, Vec::new())).collect();
+            for pr in open {
+                let lane = classify_pr_lane(s, pr);
+                if let Some((_, prs)) = lanes.iter_mut().find(|(l, _)| *l == lane) {
+                    prs.push(pr);
+                }
+            }
+            lanes
+                .into_iter()
+                .filter_map(|(lane, mut prs)| {
+                    if prs.is_empty() {
+                        return None;
+                    }
+                    sort_pr_slice(&mut prs, false, false);
+                    Some((PrSectionKind::Lane(lane), prs))
+                })
+                .collect()
+        }
+        PrSortOrder::Project => {
+            let mut groups: Vec<(String, String, Vec<&PullRequestEntry>)> = Vec::new();
+            for pr in open {
+                let (pid, title, _) = s.resolved_pr_project(pr);
+                if let Some((_, _, prs)) = groups.iter_mut().find(|(k, _, _)| *k == pid) {
+                    prs.push(pr);
+                } else {
+                    groups.push((pid, title, vec![pr]));
+                }
+            }
+            groups.sort_by_key(|a| a.1.to_ascii_lowercase());
+            groups
+                .into_iter()
+                .map(|(id, title, mut prs)| {
+                    // Within a single project, PR numbers are monotonically immutable so sorting
+                    // by `#number DESC` (with stacks grouped) never jumps on CI/review changes.
+                    sort_pr_slice(&mut prs, false, true);
+                    (PrSectionKind::Project { id, title }, prs)
+                })
+                .collect()
+        }
+        PrSortOrder::Newest => {
+            let mut prs = open;
+            sort_pr_slice(&mut prs, false, true);
+            vec![(PrSectionKind::Flat, prs)]
+        }
+        PrSortOrder::Updated => {
+            let mut prs = open;
+            sort_pr_slice(&mut prs, true, true);
+            vec![(PrSectionKind::Flat, prs)]
+        }
+    }
+}
+
+pub(crate) fn done_prs(s: &AppState) -> Vec<&PullRequestEntry> {
+    shown_prs(s)
+        .filter(|pr| !is_queued(s, pr))
+        .collect()
+}
+
+/// A search looks through finished pull requests too, so its matches always show.
+pub(crate) fn pr_done_shown(s: &AppState) -> bool {
+    s.pr_done_open || !s.pr_search_query.text.trim().is_empty()
+}
+
+#[allow(dead_code)]
+pub(crate) fn project_filter_key(project_id: &str, fallback_repo: &str) -> String {
+    if !project_id.trim().is_empty() {
+        project_id.to_owned()
+    } else {
+        format!("repo:{fallback_repo}")
+    }
+}
+
+/// Projects to filter by, each with how many rows of the list picking it shows.
+/// Only shows active workspace projects that `r3` is tracking (non-archived, non-umbrella/scratch,
+/// non-catch-all). Untracked external repos or archived projects never appear here.
+pub(crate) fn collect_pr_projects(s: &AppState) -> Vec<(String, String, usize)> {
+    let mut entries: Vec<(String, String, usize)> = s
+        .projects
+        .iter()
+        .filter(|p| {
+            p.archived_at.is_none()
+                && !s.is_umbrella_or_scratch_project(p)
+                && (s.pr_issues_subtab != 0 || !s.is_pr_catch_all_project_id(&p.id))
+        })
+        .map(|p| (p.id.clone(), p.title.clone(), 0usize))
+        .collect();
+
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut bump = |key: String, (list, item): (&str, String), counts: bool| {
+        let counts = counts && seen.insert((key.clone(), list.to_ascii_lowercase(), item));
+        if let Some(slot) = entries.iter_mut().find(|(k, _, _)| *k == key) {
+            slot.2 += usize::from(counts);
+        }
+    };
+
+    if s.pr_issues_subtab == 0 {
+        for pr in found_prs(s) {
+            let (key, _, _) = s.resolved_pr_project(pr);
+            bump(key, (&pr.host, pr.key().to_ascii_lowercase()), is_queued(s, pr));
+        }
+    } else {
+        for issue in found_issues(s) {
+            let (key, _) = s.resolved_issue_project(issue);
+            let id = crate::app::issue_identity(issue);
+            bump(
+                key,
+                (&issue.host, format!("{}|{}|{}", id.0, id.2, id.3)),
+                true,
+            );
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+    });
+    entries
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrSmartAction {
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub prompt: String,
+}
+
+pub(crate) fn resolve_pr_smart_action(
+    pr: &PullRequestEntry,
+    is_linked: bool,
+    authored_by_other: bool,
+) -> Option<PrSmartAction> {
+    if !pr.state.eq_ignore_ascii_case("open") {
+        return None;
+    }
+    let repo_ref = if pr.repository.is_empty() {
+        format!("PR #{}", pr.number)
+    } else {
+        format!("PR #{} ({})", pr.number, pr.repository)
+    };
+    let url_part = if pr.url.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", pr.url)
+    };
+    let branch_info = if !pr.head_branch.is_empty() && !pr.base_branch.is_empty() {
+        format!("branch `{}` onto `{}`", pr.head_branch, pr.base_branch)
+    } else if !pr.head_branch.is_empty() {
+        format!("branch `{}`", pr.head_branch)
+    } else {
+        "its base branch".to_owned()
+    };
+
+    // A PR authored by another user is always a code review task — never ask the agent to
+    // rebase or push commits onto someone else's branch, even on follow-up review rounds.
+    if authored_by_other {
+        let author_part = pr
+            .author
+            .as_ref()
+            .map(|a| format!(" by @{}", a.login))
+            .unwrap_or_default();
+        let prompt = if is_linked {
+            format!(
+                "Re-review {repo_ref}{url_part}{author_part}: check what changed since the last review, verify previous feedback was addressed, post comments for any remaining actionable issues, and submit your review on GitHub."
+            )
+        } else {
+            format!(
+                "Review {repo_ref}{url_part}{author_part} (`{}` -> `{}`): inspect the diff, check for bugs, edge cases, and performance regressions, post comments for any actionable feedback, and submit your review on GitHub.",
+                pr.head_branch, pr.base_branch
+            )
+        };
+        return Some(PrSmartAction {
+            label: if is_linked { "Re-review" } else { "Review PR" },
+            hint: if is_linked {
+                "re-review latest changes and post review on GitHub"
+            } else {
+                "review PR diff and post comments on GitHub"
+            },
+            prompt,
+        });
+    }
+
+    let facts = PrFacts::of(pr);
+    let (conflicting, behind) = (facts.conflicting, facts.behind);
+    let needs_rebase = conflicting || behind;
+    let checks_bad = facts.checks_failing;
+    let changes_requested = facts.changes_requested;
+
+    if !(needs_rebase || checks_bad || changes_requested) {
+        return None;
+    }
+
+    let base_target = if !pr.base_branch.is_empty() {
+        format!("`{}`", pr.base_branch)
+    } else {
+        "the base branch".to_owned()
+    };
+
+    let (label, hint) = match (conflicting, behind, checks_bad, changes_requested) {
+        (true, _, false, false) => (
+            "Resolve conflicts",
+            "rebase and resolve merge conflicts",
+        ),
+        (true, _, _, _) | (false, true, true, _) | (false, true, _, true) => (
+            "Rebase & fix",
+            "rebase and resolve blockers",
+        ),
+        (false, true, false, false) => ("Rebase", "rebase onto latest base branch"),
+        (false, false, true, true) => ("Fix CI & review", "fix failing CI and review comments"),
+        (false, false, true, false) => ("Fix CI", "investigate and fix failing CI checks"),
+        (false, false, false, true) => (
+            "Address feedback",
+            "address requested changes and review comments",
+        ),
+        (false, false, false, false) => unreachable!(),
+    };
+
+    // Reusing an existing PR thread skips cold-start checkout/setup boilerplate and asks only for
+    // the concrete current blockers.
+    let prompt = if is_linked {
+        let mut delta: Vec<String> = Vec::new();
+        if conflicting {
+            delta.push(format!(
+                "rebase onto {base_target} and resolve the merge conflicts"
+            ));
+        } else if behind {
+            delta.push(format!("rebase onto the latest {base_target}"));
+        }
+        if changes_requested {
+            delta.push("address all requested changes and review comments".to_owned());
+        }
+        if checks_bad {
+            delta.push("investigate and fix the failing CI checks".to_owned());
+        }
+        if changes_requested {
+            delta.push(
+                "verify build and tests pass locally, push the updated branch, reply to resolved comments, and re-request review"
+                    .to_owned(),
+            );
+        } else {
+            delta.push("verify build and tests pass locally and push the updated branch".to_owned());
+        }
+        format!("Follow up on {repo_ref}: {}.", delta.join(", "))
+    } else {
+        let checkout_step = if !pr.head_branch.is_empty() {
+            format!("check out branch `{}` in this worktree", pr.head_branch)
+        } else {
+            format!("check out PR #{} in this worktree", pr.number)
+        };
+        let mut steps: Vec<String> = vec![checkout_step];
+        if conflicting {
+            steps.push(format!(
+                "rebase onto {base_target} and resolve any merge conflicts cleanly"
+            ));
+        } else if behind {
+            steps.push(format!("rebase onto the latest {base_target}"));
+        }
+        if changes_requested {
+            steps.push("address all requested changes and review comments".to_owned());
+        } else {
+            steps.push(
+                "check for and address any PR review feedback or unresolved comments if present"
+                    .to_owned(),
+            );
+        }
+        if checks_bad {
+            steps.push("investigate and fix all failing CI checks".to_owned());
+        } else {
+            steps.push("fix any failing CI checks if present".to_owned());
+        }
+        if !needs_rebase {
+            steps.push(format!("rebase onto {base_target} if behind or conflicting"));
+        }
+        if changes_requested {
+            steps.push(
+                "verify build and tests pass locally, push the updated branch, reply to resolved review comments, and re-request review from the reviewers who requested changes"
+                    .to_owned(),
+            );
+        } else {
+            steps.push(
+                "verify build and tests pass locally, push the updated branch, and re-request review if changes were previously requested"
+                    .to_owned(),
+            );
+        }
+        format!(
+            "Work on {repo_ref}{url_part} ({branch_info}): {}.",
+            steps.join(", ")
+        )
+    };
+
+    Some(PrSmartAction {
+        label,
+        hint,
+        prompt,
+    })
+}
+
+fn pr_matches_query(s: &AppState, pr: &PullRequestEntry, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let author = pr
+        .author
+        .as_ref()
+        .map(|a| a.login.to_ascii_lowercase())
+        .unwrap_or_default();
+    let repo_l = pr.repository.to_ascii_lowercase();
+    let project_l = s.resolved_pr_project(pr).1.to_ascii_lowercase();
+    let head_l = pr.head_branch.to_ascii_lowercase();
+    let base_l = pr.base_branch.to_ascii_lowercase();
+    let state_l = folded(Some(&pr.state));
+    let label_names: Vec<String> = pr
+        .labels
+        .iter()
+        .map(|l| l.name.to_ascii_lowercase())
+        .collect();
+    let labels = label_names.join(" ");
+    let facts = PrFacts::of(pr);
+    let hay = format!(
+        "#{} {} {} {} {} {} {} {} {} {}",
+        pr.number,
+        pr.number,
+        pr.title.to_ascii_lowercase(),
+        repo_l,
+        project_l,
+        head_l,
+        base_l,
+        author,
+        state_l,
+        labels,
+    );
+    terms.iter().all(|term| {
+        if let Some(val) = term.strip_prefix("author:").or_else(|| term.strip_prefix('@')) {
+            return val.is_empty() || author.contains(val);
+        }
+        if let Some(val) = term.strip_prefix("label:") {
+            return val.is_empty() || label_names.iter().any(|l| l.contains(val));
+        }
+        if let Some(val) = term
+            .strip_prefix("repo:")
+            .or_else(|| term.strip_prefix("project:"))
+        {
+            return val.is_empty() || repo_l.contains(val) || project_l.contains(val);
+        }
+        if let Some(val) = term.strip_prefix("branch:") {
+            return val.is_empty() || head_l.contains(val) || base_l.contains(val);
+        }
+        if let Some(val) = term.strip_prefix("-is:") {
+            return match val {
+                "draft" => !pr.is_draft,
+                "open" => state_l != "open",
+                "merged" => state_l != "merged",
+                "closed" => state_l != "closed",
+                "failing" | "failed" => !facts.checks_failing,
+                "approved" => !facts.approved,
+                "conflict" | "conflicts" => !facts.conflicting,
+                _ => true,
+            };
+        }
+        if let Some(val) = term.strip_prefix("is:") {
+            return match val {
+                "draft" => pr.is_draft,
+                "open" => state_l == "open",
+                "merged" => state_l == "merged",
+                "closed" => state_l == "closed",
+                "failing" | "failed" => facts.checks_failing,
+                "passing" | "passed" => facts.checks_passing,
+                "pending" => facts.checks_pending,
+                "approved" | "ready" => {
+                    facts.approved || classify_pr_lane(s, pr) == PrLane::ReadyToMerge
+                }
+                "changes" => facts.changes_requested,
+                "conflict" | "conflicts" => facts.conflicting,
+                "behind" => facts.behind,
+                "mine" => !s.is_pr_authored_by_other_user(pr),
+                "review" | "reviewing" => s.is_pr_authored_by_other_user(pr),
+                _ => hay.contains(term.as_str()),
+            };
+        }
+        hay.contains(term.as_str())
+    })
+}
+
+pub(crate) fn make_resolved_pr_link(pr: &PullRequestEntry) -> crate::protocol::ResolvedThreadPr {
+    crate::protocol::ResolvedThreadPr {
+        project_id: pr.project_id.clone(),
+        host: (!pr.host.is_empty()).then(|| pr.host.clone()),
+        repository: pr.repository.clone(),
+        number: pr.number,
+        url: pr.url.clone(),
+        state: Some(pr.state.clone()),
+        is_draft: pr.is_draft,
+        title: Some(pr.title.clone()),
+        head_branch: Some(pr.head_branch.clone()),
+        base_branch: Some(pr.base_branch.clone()),
+        checks_state: pr.checks_state.clone(),
+        review_decision: pr.review_decision.clone(),
+        additions: Some(pr.additions),
+        deletions: Some(pr.deletions),
+    }
+}
+
+/// Formats a scannable sidebar thread title for PR quick actions so review/fix forks stay
+/// distinguishable at a glance (and aren't overwritten by generic auto-generated titles).
+pub(crate) fn pr_quick_action_thread_title(
+    action_label: Option<&str>,
+    pr_number: u64,
+    pr_title: &str,
+) -> String {
+    let trimmed = pr_title.trim();
+    match action_label {
+        Some("Fix review" | "Address feedback") => {
+            if trimmed.is_empty() {
+                format!("Fix review #{pr_number}")
+            } else {
+                format!("Fix review {trimmed}")
+            }
+        }
+        Some("Review PR" | "Re-review") => {
+            if trimmed.is_empty() {
+                format!("Review #{pr_number}")
+            } else {
+                format!("Review {trimmed}")
+            }
+        }
+        Some(lbl @ ("Rebase & fix" | "Resolve conflicts" | "Quick fix" | "Fix CI" | "Fix CI & review" | "Rebase")) => {
+            if trimmed.is_empty() {
+                format!("{lbl} #{pr_number}")
+            } else {
+                format!("{lbl} {trimmed}")
+            }
+        }
+        _ => {
+            if trimmed.is_empty() {
+                format!("PR #{pr_number}")
+            } else {
+                format!("PR #{pr_number}: {trimmed}")
+            }
+        }
+    }
+}
+
+pub(crate) fn issue_row_key(issue: &IssueEntry) -> String {
+    format!("issue-row/{}-{}", issue.scope, issue.key)
+}
+
+pub(crate) fn issue_matches_query(issue: &IssueEntry, project_l: &str, terms: &[String]) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let scope_l = issue.scope.to_ascii_lowercase();
+    let tracker_l = issue.tracker.to_ascii_lowercase();
+    let state_cat_l = issue.state.category.to_ascii_lowercase();
+    let state_name_l = issue.state.name.to_ascii_lowercase();
+    let label_names: Vec<String> = issue
+        .labels
+        .iter()
+        .map(|l| l.name.to_ascii_lowercase())
+        .collect();
+    let hay = format!(
+        "{} {} {} {} {} {} {}",
+        issue.display_key.to_ascii_lowercase(),
+        issue.title.to_ascii_lowercase(),
+        scope_l,
+        project_l,
+        tracker_l,
+        state_name_l,
+        label_names.join(" "),
+    );
+    terms.iter().all(|t| {
+        if let Some(val) = t.strip_prefix("label:") {
+            return val.is_empty() || label_names.iter().any(|l| l.contains(val));
+        }
+        if let Some(val) = t
+            .strip_prefix("repo:")
+            .or_else(|| t.strip_prefix("project:"))
+        {
+            return val.is_empty() || scope_l.contains(val) || project_l.contains(val);
+        }
+        if let Some(val) = t.strip_prefix("tracker:") {
+            return val.is_empty() || tracker_l.contains(val);
+        }
+        if let Some(val) = t.strip_prefix("is:") {
+            return match val {
+                "open" => state_cat_l != "closed",
+                "closed" => state_cat_l == "closed",
+                _ => hay.contains(t.as_str()),
+            };
+        }
+        hay.contains(t.as_str())
+    })
+}
+
+pub(crate) fn is_closed(issue: &IssueEntry) -> bool {
+    issue.state.category.eq_ignore_ascii_case("closed")
+}
+
+/// The issues that the search and the Open and Closed buttons leave. The list on hand can hold
+/// others until the server answers for the button just pressed.
+fn found_issues(s: &AppState) -> impl Iterator<Item = &IssueEntry> {
+    let terms = search_terms(s);
+    let tracked_only = s
+        .projects
+        .iter()
+        .any(|p| p.archived_at.is_none() && !s.is_umbrella_or_scratch_project(p));
+    s.issues.iter().filter(move |issue| {
+        let (key, label) = s.resolved_issue_project(issue);
+        if tracked_only
+            && (key.starts_with("repo:")
+                || !s
+                    .project_for(&key)
+                    .is_some_and(|p| p.archived_at.is_none() && !s.is_umbrella_or_scratch_project(p)))
+        {
+            return false;
+        }
+        let project_l = label.to_ascii_lowercase();
+        issue_matches_query(issue, &project_l, &terms)
+            && match s.pr_filter_state.as_str() {
+                "open" => !is_closed(issue),
+                "closed" => is_closed(issue),
+                _ => true,
+            }
+    })
+}
+
+pub(crate) fn shown_issues(s: &AppState) -> Vec<&IssueEntry> {
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    found_issues(s)
+        .filter(|issue| {
+            let (fkey, _) = s.resolved_issue_project(issue);
+            (s.pr_filter_project_ids.is_empty() || s.pr_filter_project_ids.contains(&fkey))
+                && seen.insert(crate::app::issue_identity(issue))
+        })
+        .collect()
+}
+
+/// The page's tabs, search and project filter. Pull requests and issues share it, so nothing
+/// moves when switching between them.
+pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
+    let c = &k.c;
+    let tab = |idx: usize, key: &'static str, label: &'static str, count: usize| {
+        pr_tab_button(key, label, Some(count), s.pr_issues_subtab == idx, false, k)
+            .tab_stop(k)
+            .px(9.0)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.set_pr_issues_subtab(idx);
+                s.apply_pending_layout_effects(tx);
+            })
+    };
+    let open_prs = shown_prs(s).filter(|pr| is_queued(s, pr)).count();
+    let tabs = row()
+        .w_full()
+        .gap(2.0)
+        .center_y()
+        .child(tab(0, "pr-subtab-prs", "Pull requests", open_prs))
+        .child(tab(1, "pr-subtab-issues", "Issues", shown_issues(s).len()))
+        .child(el().grow(1.0))
+        .child(refresh_icon_button(
+            "pr-page/refresh",
+            "Refresh",
+            "Refreshing…",
+            s.is_pr_page_refreshing(),
+            |s: &mut AppState| {
+                s.refresh_pr_page();
+                if s.pr_issues_subtab == 1 {
+                    s.refresh_open_issue();
+                }
+            },
+            k,
+        ));
+
+    let mut search = row()
+        .key("pr-search-box")
+        .h(30.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(8.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border(
+            1.0,
+            if s.pr_search_query.focused { c.border_focus } else { c.border_base },
+        )
+        .child(icon(&ICON_SEARCH, 12.5).color(c.text_faint))
+        .child(
+            TextInput::new(&s.pr_search_query)
+                .plain()
+                .width(None)
+                .placeholder("Search #num, author:, label:…")
+                .on_edit(|s: &mut AppState| &mut s.pr_search_query)
+                .build(k)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .key("pr-search-input"),
+        );
+    if !s.pr_search_query.text.is_empty() {
+        search = search.child(
+            close_icon_btn(20.0, "Clear search", k)
+                .key("pr-search-clear")
+                .tab_stop(k)
+                .on_press(|s: &mut AppState| s.pr_search_query = TextEdit::new("")),
+        );
+    }
+    let active_filter_count = s.active_pr_filter_count();
+    let projects = collect_pr_projects(s);
+    let selected_project_names: Vec<&str> = projects
+        .iter()
+        .filter(|(key, _, _)| s.pr_filter_project_ids.contains(key))
+        .map(|(_, label, _)| label.as_str())
+        .collect();
+    let filter_btn_label = if active_filter_count > 0 {
+        format!("Filters ({active_filter_count})")
+    } else {
+        "Filters".to_owned()
+    };
+    let filter = row()
+        .key("pr-proj-dropdown-btn")
+        .role("button")
+        .tab_stop(k)
+        .label("Filter by project or status")
+        .h(30.0)
+        .px(9.0)
+        .gap(5.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(if active_filter_count > 0 || s.pr_project_menu_open {
+            c.layer_02
+        } else {
+            c.layer_01
+        })
+        .border(
+            1.0,
+            if active_filter_count > 0 || s.pr_project_menu_open {
+                c.border_strong
+            } else {
+                c.border_base
+            },
+        )
+        .on_press(|s: &mut AppState| s.toggle_pr_project_menu())
+        .child(
+            text(filter_btn_label)
+                .font(if active_filter_count > 0 {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if active_filter_count > 0 {
+                    c.text_strong
+                } else {
+                    c.text_base
+                }),
+        )
+        .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_muted));
+
+    let project_chip_label = match selected_project_names.as_slice() {
+        [] => "All projects".to_owned(),
+        [one] => (*one).to_owned(),
+        many => format!("{} projects", many.len()),
+    };
+    let project_chip = row()
+        .key("pr-proj-chip-btn")
+        .role("button")
+        .tab_stop(k)
+        .label("Filter by project")
+        .h(24.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(if !s.pr_filter_project_ids.is_empty() || s.pr_project_menu_open {
+            c.layer_02
+        } else {
+            c.layer_01
+        })
+        .border(
+            1.0,
+            if !s.pr_filter_project_ids.is_empty() {
+                c.border_strong
+            } else {
+                c.border_weak
+            },
+        )
+        .on_press(|s: &mut AppState| s.toggle_pr_project_menu())
+        .child(icon(&ICON_FOLDER, 11.5).color(if !s.pr_filter_project_ids.is_empty() {
+            c.text_accent
+        } else {
+            c.text_muted
+        }))
+        .child(
+            text(project_chip_label)
+                .shrink()
+                .min_w(0.0)
+                .font(if !s.pr_filter_project_ids.is_empty() {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if !s.pr_filter_project_ids.is_empty() {
+                    c.text_strong
+                } else {
+                    c.text_muted
+                })
+                .truncate(),
+        )
+        .child(icon(&ICON_CHEVRON_DOWN, 10.0).color(c.text_faint));
+
+    let mut quick_bar = row()
+        .key("pr-quick-filter-bar")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(project_chip)
+        .child(el().grow(1.0));
+
+    if s.pr_issues_subtab == 0 {
+        let author_pill = |filter: PrAuthorFilter, key: &'static str| {
+            let on = s.pr_filter_author == filter;
+            row()
+                .key(key)
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Filter PRs: {}", filter.label()))
+                .h(22.0)
+                .px(6.5)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if on { c.layer_02 } else { Color::TRANSPARENT })
+                .on_press(move |s: &mut AppState| s.set_pr_filter_author(filter))
+                .child(
+                    text(filter.label())
+                        .font(if on { k.ty.small_medium } else { k.ty.small })
+                        .color(if on { c.text_strong } else { c.text_muted }),
+                )
+        };
+        quick_bar = quick_bar.child(
+            row()
+                .padding(1.0)
+                .gap(1.0)
+                .radius(6.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .shrink_by(0.0)
+                .child(author_pill(PrAuthorFilter::All, "pr-author-filter/all"))
+                .child(author_pill(PrAuthorFilter::Mine, "pr-author-filter/mine"))
+                .child(author_pill(PrAuthorFilter::Reviewing, "pr-author-filter/review"))
+                .child(author_pill(PrAuthorFilter::Others, "pr-author-filter/others")),
+        );
+    }
+
+    let sort_btn = (s.pr_issues_subtab == 0).then(|| {
+        let custom_sort = s.pr_sort_order != PrSortOrder::Status;
+        let tip = format!("Order: {}", s.pr_sort_order.label());
+        icon_tooltip(
+            row()
+                .role("button")
+                .label(tip.clone())
+                .size(30.0, 30.0)
+                .radius(8.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .fill(if custom_sort || s.pr_sort_menu_open {
+                    c.layer_02
+                } else {
+                    c.layer_01
+                })
+                .border(
+                    1.0,
+                    if custom_sort || s.pr_sort_menu_open {
+                        c.border_strong
+                    } else {
+                        c.border_base
+                    },
+                )
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    crate::ui::native_menus::open_pr_sort_menu(s, tx);
+                })
+                .child(icon(&ICON_ARROW_UP_DOWN, 13.0).color(if custom_sort {
+                    c.text_accent
+                } else {
+                    c.text_muted
+                })),
+            "pr-sort-btn",
+            tip,
+            None,
+            Placement::Bottom,
+        )
+    });
+
+    let mut head = col()
+        .key("prs-header")
+        .w(w)
+        .px(10.0)
+        .pt(10.0)
+        .pb(6.0)
+        .gap(7.0)
+        .child(tabs)
+        .child(
+            row()
+                .w_full()
+                .gap(5.0)
+                .center_y()
+                .child(search)
+                .children(sort_btn)
+                .child(filter),
+        )
+        .child(quick_bar);
+
+    if active_filter_count > 0 {
+        let mut parts: Vec<String> = Vec::new();
+        if !selected_project_names.is_empty() {
+            parts.push(selected_project_names.join(", "));
+        }
+        if s.pr_issues_subtab == 0 {
+            if s.pr_filter_author != PrAuthorFilter::All {
+                parts.push(s.pr_filter_author.label().to_owned());
+            }
+            if s.pr_filter_status != PrStatusFilter::Any {
+                parts.push(s.pr_filter_status.label().to_owned());
+            }
+        }
+        head = head.child(
+            row()
+                .w_full()
+                .px(2.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("Filtered: {}", parts.join(" · ")))
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    text("Clear")
+                        .key("pr-filter-clear")
+                        .role("button")
+                        .tab_stop(k)
+                        .label("Clear all filters")
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut AppState| s.clear_all_pr_filters())
+                        .font(k.ty.small_medium)
+                        .color(c.text_accent)
+                        .shrink_by(0.0),
+                ),
+        );
+    }
+    head
+}
+
+fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
+    let c = &k.c;
+    let projects = collect_pr_projects(s);
+    // One that two projects share counts for both of them, but once here.
+    let total_all = if s.pr_issues_subtab == 0 {
+        let open: HashSet<_> = found_prs(s)
+            .filter(|pr| is_queued(s, pr))
+            .map(|pr| pr.key().to_ascii_lowercase())
+            .collect();
+        open.len()
+    } else {
+        let issues: HashSet<_> = found_issues(s)
+            .map(crate::app::issue_identity)
+            .collect();
+        issues.len()
+    };
+    let menu_row = |key: String,
+                    a11y_label: String,
+                    label: String,
+                    count: usize,
+                    active: bool,
+                    leading: El| {
+        row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(a11y_label)
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .gap(7.0)
+            .radius(6.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .child(row().size(14.0, 14.0).center().child(leading))
+            .child(
+                text(label)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(if active { k.ty.small_medium } else { k.ty.small })
+                    .color(if active { c.text_strong } else { c.text_base })
+                    .truncate(),
+            )
+            .child(text(count.to_string()).font(k.ty.small).color(c.text_faint))
+    };
+    let all_selected = s.pr_filter_project_ids.is_empty();
+    let est_menu_h = (projects.len() + 1) as f32 * 30.0 + 4.0;
+    let mut menu_list = col()
+        .w_full()
+        .max_h(320.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if est_menu_h > 320.0 {
+        menu_list = menu_list.h(320.0);
+    }
+    menu_list = menu_list
+        .child(
+            menu_row(
+                "pr-proj-filter-all".to_owned(),
+                "All projects".to_owned(),
+                "All projects".to_owned(),
+                total_all,
+                all_selected,
+                if all_selected {
+                    icon(&ICON_CHECK, 11.5).color(c.info.fg)
+                } else {
+                    el()
+                },
+            )
+            .on_press(|s: &mut AppState| s.clear_pr_filter_projects()),
+        )
+        .child(h_rule(k).fill(c.border_weak.alpha(0.7)));
+
+    for (proj_key, proj_label, count) in projects {
+        let active = s.pr_filter_project_ids.contains(&proj_key);
+        let hue = project_hue(&proj_label);
+        let key_click = proj_key.clone();
+        menu_list = menu_list.child(
+            menu_row(
+                format!("pr-proj-filter/{proj_key}"),
+                format!("Toggle project {proj_label}"),
+                proj_label,
+                count,
+                active,
+                if active {
+                    icon(&ICON_CHECK, 11.5).color(c.info.fg)
+                } else {
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(oklch(0.70, 0.14, hue))
+                },
+            )
+            .on_press(move |s: &mut AppState| s.toggle_pr_filter_project(key_click.clone())),
+        );
+    }
+
+    let mut popover = col()
+        .key("pr-proj-dropdown-menu")
+        .w(284.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_strong)
+        .drop_shadow(0.0, 10.0, 28.0, Color::BLACK.alpha(0.35))
+        .on_press(|_: &mut AppState| {})
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .center_y()
+                .child(
+                    text(if s.pr_issues_subtab == 0 {
+                        "Filter pull requests"
+                    } else {
+                        "Filter by project"
+                    })
+                    .grow(1.0)
+                    .font(k.ty.small_medium)
+                    .color(c.text_base),
+                )
+                .child(
+                    row()
+                        .key("pr-proj-dropdown-close")
+                        .role("button")
+                        .tab_stop(k)
+                        .label("Done")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .on_press(|s: &mut AppState| s.pr_project_menu_open = false)
+                        .child(text("Done").font(k.ty.small_medium).color(c.info.fg)),
+                ),
+        );
+
+    if s.pr_issues_subtab == 0 {
+        let mut status_row_1 = row().w_full().gap(4.0);
+        let mut status_row_2 = row().w_full().gap(4.0);
+        for (idx, st) in PrStatusFilter::ALL.into_iter().enumerate() {
+            let on = s.pr_filter_status == st;
+            let pill = row()
+                .key(format!("pr-status-filter/{}", st.key()))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Filter by status: {}", st.label()))
+                .grow(1.0)
+                .h(26.0)
+                .px(6.0)
+                .radius(6.0)
+                .center()
+                .cursor(Cursor::Pointer)
+                .fill(if on { c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if on { c.border_strong } else { c.border_weak })
+                .on_press(move |s: &mut AppState| s.set_pr_filter_status(st))
+                .child(
+                    text(st.label())
+                        .font(if on { k.ty.small_medium } else { k.ty.small })
+                        .color(if on { c.text_strong } else { c.text_muted })
+                        .truncate(),
+                );
+            if idx < 3 {
+                status_row_1 = status_row_1.child(pill);
+            } else {
+                status_row_2 = status_row_2.child(pill);
+            }
+        }
+        popover = popover
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text("Status")
+                            .px(4.0)
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    )
+                    .child(status_row_1)
+                    .child(status_row_2),
+            )
+            .child(h_rule(k).fill(c.border_weak.alpha(0.7)));
+    }
+
+    popover = popover
+        .child(
+            text("Projects")
+                .px(4.0)
+                .font(k.ty.small)
+                .color(c.text_faint),
+        )
+        .child(menu_list);
+
+    el().key("pr-proj-dropdown-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut AppState| s.pr_project_menu_open = false)
+        .child(
+            col()
+                .pin(Some((w - 294.0).max(10.0)), Some(108.0), None, None)
+                .child(popover),
+        )
+}
+
+/// Below this width the page shows its list or what is open from it, not both.
+const SINGLE_PANE_W: f32 = 720.0;
+
+pub fn prs_issues_workspace(s: &AppState, stage_w: f32, stage_h: f32, k: &Kit) -> El {
+    let _pr_index_pin = s.pin_pr_project_index();
+    let single = stage_w < SINGLE_PANE_W;
+    s.pr_page_single_pane.set(single);
+    let on_prs = s.pr_issues_subtab == 0;
+    let list_w = if single { stage_w } else { (stage_w * 0.31).clamp(330.0, 420.0) };
+    let mut page = row().key("prs-issues-workspace").w_full().grow(1.0).min_h(0.0);
+    let detail_open = if on_prs {
+        s.pr_page_detail_open && pr_page::has_page_pr(s)
+    } else {
+        s.issue_view.is_some()
+    };
+    if !single || !detail_open {
+        page = page.child(if on_prs {
+            pr_page::queue(s, list_w, k)
+        } else {
+            issues_list(s, list_w, k)
+        });
+    }
+    if !single || detail_open {
+        let w = if single { stage_w } else { stage_w - list_w };
+        page = page.child(if on_prs {
+            // Return is for the pull request that was open once its list is back,
+            // unless navigation explicitly focused another target (e.g. narrow ⌘F).
+            pr_page::detail(s, w, stage_h, k).on_unmount(|s: &mut AppState, tx: &mut Tx| {
+                if s.active_tab == WorkspaceTab::PullRequests
+                    && s.pr_issues_subtab == 0
+                    && s.pr_page_shows_only_list()
+                    && s.pending_focus_key.is_none()
+                    && !s.pr_search_query.focused
+                    && let Some(view) = s.active_pr_view.as_ref()
+                {
+                    tx.focus(pr_row_key(&view_entry(s, view)), false);
+                }
+            })
+        } else {
+            issue_view::pane(s, w, k)
+        });
+    }
+    if s.pr_project_menu_open {
+        page = page.child(project_menu(s, list_w, k));
+    }
+    page
+}
+
+/// Scrolls `list` and remembers where it was, so coming back to the page lands there.
+pub(crate) fn remembered_scroll(s: &AppState, list: El, k: &Kit) -> El {
+    let subtab = s.pr_issues_subtab;
+    let positions = std::rc::Rc::clone(&s.prs_scroll_positions);
+    let guard = std::rc::Rc::clone(&s.prs_scroll_restore_guard);
+    scroll_pane(
+        "prs-area",
+        "prs-scroll",
+        col()
+            .key("prs-scroll")
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset(move |pos: ScrollPos| {
+                if pos.max[1] > 1.0 && *guard.borrow() != Some(subtab) {
+                    positions.borrow_mut().insert(subtab, pos.offset[1]);
+                }
+            })
+            .child(list),
+        k,
+    )
+}
+
+/// Why there are no issues to list, with a way on when loading them failed.
+fn issues_empty(s: &AppState, k: &Kit) -> El {
+    let mut failed = false;
+    let (title, hint) = if s.issues.is_empty() && !s.connection.is_live() {
+        ("No issues", "Connect to a server to see them.")
+    } else if s.issues_loading() {
+        ("Loading issues…", "")
+    } else if let Some(error) = s.issue_refresh_error.as_deref().filter(|_| s.issues.is_empty()) {
+        failed = true;
+        ("Couldn’t load the issues", error)
+    } else if !s.pr_search_query.text.trim().is_empty() {
+        ("Nothing matches", "Try another search.")
+    } else if !s.pr_filter_project_ids.is_empty() {
+        ("No issues in the projects you picked", "Show all projects to see the others.")
+    } else {
+        match s.pr_filter_state.as_str() {
+            "open" => ("No open issues", "New ones show up here."),
+            "closed" => ("No closed issues", "Issues show up here once they are closed."),
+            _ => ("No issues", "Connect GitHub, GitLab or Linear on the server to see them."),
+        }
+    };
+    let action = failed.then(|| {
+        row().pt(6.0).child(
+            small_button("issues-retry", "Try again", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.refresh_issues())
+                .build(k),
+        )
+    });
+    centered_status(None, title, Some(hint), action, k)
+        .key("issues-empty")
+        .py(18.0)
+}
+
+fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let open = s.is_issue_open(issue);
+    let (pick, start) = (issue.clone(), issue.clone());
+    let (_, project) = s.resolved_issue_project(issue);
+    let mut facts = vec![issue.display_key.clone(), project];
+    match issue.comment_count {
+        0 => {}
+        1 => facts.push("1 comment".to_owned()),
+        n => facts.push(format!("{n} comments")),
+    }
+    let mut sub = row().w_full().h(18.0).gap(6.0).center_y().clip_x().child(
+        text(facts.join(" · "))
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    for label in issue.labels.iter().take(1) {
+        sub = sub.child(
+            Badge::new(label.name.clone())
+                .tinted(BadgeVariant::Subtle, k)
+                .build(k)
+                .shrink_by(0.0),
+        );
+    }
+    pressable(row(), open, k)
+        .key(issue_row_key(issue))
+        .role("button")
+        .label(format!("{} {}, {}", issue.display_key, issue.title, issue.state.name))
+        // The palette moves focus to the issue it opened, which has to show.
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .focus_ring_always()
+        .w_full()
+        .px(9.0)
+        .py(7.0)
+        .gap(9.0)
+        .radius(8.0)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            let mods = tx.mods();
+            match safe_external_url(&pick.url) {
+                Some(url) if mods.cmd || mods.ctrl => open_external_url(&url),
+                _ => s.open_issue(&pick),
+            }
+        })
+        .child(row().pt(5.0).child(status_dot(if is_closed(issue) {
+            merged_color(k)
+        } else {
+            c.success.fg
+        })))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(issue.title.clone())
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.ui_medium)
+                                .color(if open { c.text_strong } else { c.text_base })
+                                .truncate(),
+                        )
+                        .child(
+                            text(format_relative_time(&issue.updated_at))
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .shrink_by(0.0),
+                        ),
+                )
+                .child(sub),
+        )
+        .child(icon_tooltip(
+            IconButton::new(&ICON_SPARK)
+                .label("Start thread")
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::GhostMuted)
+                .disabled(!can_operate)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.start_issue_thread(&start, tx))
+                .build(k)
+                .shrink_by(0.0),
+            format!("issue-start/{}/{}", issue.scope, issue.key),
+            issue_view::START_THREAD_HINT,
+            None,
+            Placement::Left,
+        ))
+}
+
+fn issues_list(s: &AppState, w: f32, k: &Kit) -> El {
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let issues = shown_issues(s);
+    let filter_btn = |state: &'static str, label: &'static str| {
+        small_button(
+            format!("pr-filter-{state}"),
+            label,
+            if s.pr_filter_state == state {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::Ghost
+            },
+        )
+        .on_press(move |s: &mut AppState| s.set_pr_filter_state(state))
+        .build(k)
+    };
+    let states = row()
+        .key("issue-states")
+        .w_full()
+        .px(10.0)
+        .pb(6.0)
+        .gap(2.0)
+        .child(filter_btn("all", "All"))
+        .child(filter_btn("open", "Open"))
+        .child(filter_btn("closed", "Closed"));
+    let mut list = col().w_full().px(8.0).pb(8.0).gap(1.0);
+    list = if issues.is_empty() {
+        list.child(issues_empty(s, k))
+    } else {
+        list.children(issues.into_iter().map(|issue| issue_row(s, issue, can_operate, k)))
+    };
+    col()
+        .key("issue-list")
+        .w(w)
+        .h_full()
+        .min_h(0.0)
+        .shrink_by(0.0)
+        .border_sides([0.0, 1.0, 0.0, 0.0], c.border_weak)
+        .child(page_head(s, w, k))
+        .child(states)
+        .child(remembered_scroll(s, list, k))
+}

@@ -1,0 +1,490 @@
+#![forbid(unsafe_code)]
+
+//! Customizations on disk, in `~/.config/r3/ui`:
+//!
+//! - `ui.json` and `panels/<name>.js`: what is in use, for people and local agents to edit too
+//! - `history.json`: what was in use before each change
+//! - `threads.json`: which threads may change r3, and what became of each change in them
+//! - `off`: while this file exists, r3 looks as it ships
+//! - `*.kept-<n>`: copies of files edited by hand that r3 had to write over
+//! - `data/<panel>.json`: what a panel keeps
+//!
+//! What the user lets panels do isn't among them, since agents edit these files. It is in r3's own
+//! `state.json`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::spec::{UiDoc, UiSpec, is_valid_id, read_document};
+use super::theme::{Appearance, Theme, UNNAMED};
+use crate::storage::write_private_atomic;
+
+/// How many changes can be undone.
+const MAX_HISTORY: usize = 40;
+const MAX_RECORDS: usize = 600;
+/// How many of a thread's messages with `/ui` are remembered.
+const MAX_ASKS: usize = 60;
+/// What one panel may keep.
+pub const MAX_PANEL_DATA: usize = 64 * 1024;
+
+/// What was in use before one change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: u64,
+    pub name: String,
+    /// Seconds since 1970.
+    pub at: i64,
+    /// The change in a thread this came from, as in [`Threads::changes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    pub before: UiDoc,
+    /// The theme in use right after it, which is empty for r3's own. Entries from before themes
+    /// had names don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+impl Entry {
+    /// What to go back to when this, the last change, is undone while `now` is in use. A theme the
+    /// user picked since stays, unless it isn't there without the change.
+    pub fn undone(&self, now: &UiDoc) -> UiDoc {
+        let mut before = self.before.clone();
+        let current = now.spec.theme.as_deref();
+        if self.theme.as_deref().is_some_and(|after| after != current.unwrap_or_default()) {
+            before.spec.use_theme(current);
+        }
+        before
+    }
+}
+
+/// Notes that `after` took the place of `before`.
+pub fn record(
+    history: &mut Vec<Entry>,
+    name: &str,
+    at: i64,
+    change: Option<&str>,
+    before: UiDoc,
+    after: &UiDoc,
+) {
+    history.push(Entry {
+        id: history.last().map_or(1, |e| e.id + 1),
+        name: name.to_owned(),
+        at,
+        change: change.map(str::to_owned),
+        before,
+        theme: Some(after.spec.theme.clone().unwrap_or_default()),
+    });
+}
+
+/// What r3 calls an edit to the files.
+pub const EDITED: &str = "Edited on disk";
+
+/// What to call `theme`, the only one there was after the changes in `history`: the last change to
+/// its background, or else the one it began with.
+fn named_after(history: &[Entry], theme: &Theme) -> Option<String> {
+    let canvases = |theme: &Theme| Appearance::BOTH.map(|side| theme.canvas_for(side).cloned());
+    let mut after = theme;
+    for entry in history.iter().rev() {
+        let spec = &entry.before.spec;
+        let before = spec.themes.get(UNNAMED).unwrap_or_else(|| spec.current_theme());
+        let began = *before == Theme::default() && *after != Theme::default();
+        let turned = canvases(after) != canvases(before) && canvases(after) != [None, None];
+        if began || turned {
+            // The names r3 gives say nothing about a theme.
+            let ours = [EDITED, "Back to ", "Remove "].iter().any(|own| entry.name.starts_with(own));
+            return (!ours).then(|| entry.name.clone());
+        }
+        after = before;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fate {
+    Applied,
+    Undone,
+    /// The message it answers didn't ask with `/ui`, so it waits to be applied by hand.
+    Seen,
+    /// It didn't work out; the card says why.
+    Failed,
+}
+
+/// What an agent has been told, so that it isn't told again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Told {
+    /// Messages since the guide was sent, and 0 before it was.
+    pub turns: u32,
+    /// The document as last sent.
+    pub doc: u64,
+    /// Whether the last message asked for a change with `/ui`.
+    pub asked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Threads {
+    /// The threads whose agents know how to change r3.
+    pub linked: BTreeMap<String, Told>,
+    /// By thread, the messages that asked for a change with `/ui`. The replies to these change r3
+    /// by themselves; what is in others waits to be applied by hand.
+    pub asks: BTreeMap<String, Vec<String>>,
+    /// By `<message>#<n>`.
+    pub changes: BTreeMap<String, Fate>,
+    /// Why the failed ones weren't applied.
+    pub failures: BTreeMap<String, Vec<String>>,
+    /// By panel, the thread its code came from, and the fingerprint of that code.
+    pub authors: BTreeMap<String, (String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+/// When and how large each file is, to notice an edit without reading them.
+pub type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
+
+impl Store {
+    pub fn at(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    pub fn default_place() -> Option<Store> {
+        crate::storage::ui_dir().map(Store::at)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn document(&self) -> PathBuf {
+        self.root.join("ui.json")
+    }
+
+    fn panels(&self) -> PathBuf {
+        self.root.join("panels")
+    }
+
+    /// The panel sources there are, by name.
+    fn read_sources(&self) -> BTreeMap<String, String> {
+        let Ok(entries) = fs::read_dir(self.panels()) else { return BTreeMap::new() };
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let id = path.file_stem()?.to_str().filter(|id| is_valid_id(id))?.to_owned();
+                (path.extension()? == "js").then(|| Some((id, fs::read_to_string(&path).ok()?)))?
+            })
+            .collect()
+    }
+
+    pub fn read_doc(&self) -> Result<UiDoc, Vec<String>> {
+        match fs::read_to_string(self.document()) {
+            Ok(json) if json.trim().is_empty() => Ok(UiDoc::default()),
+            Ok(json) => read_document(&json, self.read_sources(), |theme| {
+                named_after(&self.read_history(), theme)
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UiDoc::default()),
+            Err(e) => Err(vec![format!("{}: {e}", self.document().display())]),
+        }
+    }
+
+    /// Whether the document has a theme that r3 had to find a name for. The next time that could
+    /// be another name, so it is better written down.
+    pub fn needs_names(&self) -> bool {
+        let json = fs::read_to_string(self.document()).unwrap_or_default();
+        serde_json::from_str::<Value>(&json)
+            .is_ok_and(|doc| doc["theme"].is_object() && !doc["theme"]["name"].is_string())
+    }
+
+    /// Saves `doc` over `before`, which is what r3 knows to be in the files. Whatever else is in
+    /// them someone wrote by hand, and it is kept: returns the copies of what `doc` had to go over.
+    pub fn write_doc(&self, before: &UiDoc, doc: &UiDoc) -> Result<Vec<PathBuf>, String> {
+        let failed = |e: std::io::Error| format!("Couldn’t save r3’s customizations: {e}");
+        let mut kept = Vec::new();
+        let there = self.read_doc();
+        if there.is_err() {
+            kept.push(keep_copy(&self.document()).map_err(failed)?);
+        }
+        for (id, source) in &doc.sources {
+            let path = self.panels().join(format!("{id}.js"));
+            let there = fs::read_to_string(&path).ok();
+            if there.as_deref() == Some(source) {
+                continue;
+            }
+            if there.is_some() && there.as_ref() != before.sources.get(id) {
+                kept.push(keep_copy(&path).map_err(failed)?);
+            }
+            write_private_atomic(&path, source.as_bytes()).map_err(failed)?;
+        }
+        // A file that says the same already keeps the way it was written.
+        if self.needs_names() || !there.is_ok_and(|there| there.spec == doc.spec) {
+            write_private_atomic(&self.document(), pretty(&doc.spec).as_bytes()).map_err(failed)?;
+        }
+        // Last, so that a document never names a panel that isn't there.
+        for (id, source) in &before.sources {
+            let path = self.panels().join(format!("{id}.js"));
+            let ours = || fs::read_to_string(&path).is_ok_and(|there| there == *source);
+            if !doc.sources.contains_key(id) && ours() {
+                fs::remove_file(&path).map_err(failed)?;
+            }
+        }
+        Ok(kept)
+    }
+
+    fn read_json<T: Default + serde::de::DeserializeOwned>(&self, name: &str) -> T {
+        fs::read_to_string(self.root.join(name))
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_json<T: Serialize>(&self, name: &str, value: &T) {
+        if let Ok(json) = serde_json::to_vec(value)
+            && let Err(e) = write_private_atomic(&self.root.join(name), &json)
+        {
+            eprintln!("[r3] couldn't save {name}: {e}");
+        }
+    }
+
+    pub fn read_history(&self) -> Vec<Entry> {
+        let entries: Vec<Value> = self.read_json("history.json");
+        // One that can't be read doesn't take the others with it.
+        let mut history: Vec<Entry> =
+            entries.into_iter().filter_map(|entry| serde_json::from_value(entry).ok()).collect();
+        let names: Vec<Option<String>> = (0..history.len())
+            .map(|n| named_after(&history[..n], history[n].before.spec.themes.get(UNNAMED)?))
+            .collect();
+        for (entry, name) in history.iter_mut().zip(names) {
+            entry.before.spec.name_theme(|_| name);
+        }
+        history
+    }
+
+    /// When the history was last written, to notice `r3 ui` doing so.
+    pub fn history_stamp(&self) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(self.root.join("history.json")).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    pub fn write_history(&self, history: &mut Vec<Entry>) {
+        let extra = history.len().saturating_sub(MAX_HISTORY);
+        history.drain(..extra);
+        self.write_json("history.json", history);
+    }
+
+    pub fn read_threads(&self) -> Threads {
+        self.read_json("threads.json")
+    }
+
+    pub fn write_threads(&self, threads: &mut Threads) {
+        // The ids are random, so which old ones go doesn't matter; an applied one is kept longest.
+        for fate in [Fate::Seen, Fate::Failed, Fate::Undone, Fate::Applied] {
+            while threads.changes.len() > MAX_RECORDS
+                && let Some(id) =
+                    threads.changes.iter().find(|(_, f)| **f == fate).map(|(id, _)| id.clone())
+            {
+                threads.changes.remove(&id);
+            }
+        }
+        let Threads { linked, asks, changes, failures, .. } = &mut *threads;
+        failures.retain(|id, _| changes.get(id) == Some(&Fate::Failed));
+        asks.retain(|thread, _| linked.contains_key(thread));
+        for asks in asks.values_mut() {
+            asks.drain(..asks.len().saturating_sub(MAX_ASKS));
+        }
+        self.write_json("threads.json", threads);
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.root.join("off").exists()
+    }
+
+    pub fn set_off(&self, off: bool) -> Result<(), String> {
+        let path = self.root.join("off");
+        let done = if off {
+            write_private_atomic(&path, b"r3 looks as it ships while this file is here.\n")
+        } else if path.exists() {
+            fs::remove_file(&path)
+        } else {
+            Ok(())
+        };
+        done.map_err(|e| format!("Couldn’t save r3’s customizations: {e}"))
+    }
+
+    pub fn read_panel_data(&self, id: &str) -> Map<String, Value> {
+        self.read_json(&format!("data/{id}.json"))
+    }
+
+    pub fn write_panel_data(&self, id: &str, data: &Map<String, Value>) {
+        self.write_json(&format!("data/{id}.json"), data);
+    }
+
+    /// The files someone else may edit, as they are now.
+    pub fn stamp(&self) -> Stamp {
+        let mut files = vec![self.document(), self.root.join("off")];
+        if let Ok(entries) = fs::read_dir(self.panels()) {
+            files.extend(entries.flatten().map(|e| e.path()));
+        }
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let meta = fs::metadata(&path).ok();
+                let changed = meta.as_ref().and_then(|m| m.modified().ok());
+                (path, changed, meta.map_or(0, |m| m.len()))
+            })
+            .collect()
+    }
+}
+
+/// Copies the file at `path` beside it, under a name that isn't taken and that r3 doesn't read.
+fn keep_copy(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let free = (1..).map(|n| path.with_file_name(format!("{name}.kept-{n}"))).find(|p| !p.exists());
+    let copy = free.unwrap_or_else(|| path.with_file_name(format!("{name}.kept")));
+    write_private_atomic(&copy, &fs::read(path)?)?;
+    Ok(copy)
+}
+
+pub fn pretty(spec: &UiSpec) -> String {
+    serde_json::to_string_pretty(spec).unwrap_or_default() + "\n"
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::custom::spec::Change;
+
+    /// A folder of its own under the system's temporary one, removed afterwards.
+    pub struct TempStore(pub Store);
+
+    impl TempStore {
+        pub fn new() -> TempStore {
+            let name = format!("r3-ui-test-{}", uuid::Uuid::new_v4());
+            TempStore(Store::at(std::env::temp_dir().join(name)))
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(self.0.root());
+        }
+    }
+
+    fn doc(json: &str, panels: &[(&str, &str)]) -> UiDoc {
+        let mut change = Change::parse(json).unwrap();
+        change.sources = panels.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect();
+        change.apply_to(&UiDoc::default()).unwrap()
+    }
+
+    #[test]
+    fn a_document_is_read_back_as_written() {
+        let store = TempStore::new();
+        assert_eq!(store.0.read_doc(), Ok(UiDoc::default()), "nothing yet");
+        let one = doc(
+            r##"{"theme":{"accent":"#d97706"},"panels":{"clock":{"place":"statusbar"},"b":{"place":"page"}}}"##,
+            &[("clock", "// a"), ("b", "// b")],
+        );
+        let nothing = UiDoc::default();
+        assert_eq!(store.0.write_doc(&nothing, &one), Ok(Vec::new()));
+        assert_eq!(store.0.read_doc().as_ref(), Ok(&one));
+        let stamp = store.0.stamp();
+        assert_eq!(store.0.stamp(), stamp, "reading changes nothing");
+
+        let two = doc(r#"{"panels":{"clock":{"place":"toolbar"}}}"#, &[("clock", "// longer")]);
+        assert_eq!(store.0.write_doc(&one, &two), Ok(Vec::new()));
+        assert_eq!(store.0.read_doc().as_ref(), Ok(&two));
+        assert_ne!(store.0.stamp(), stamp);
+        assert!(!store.0.root().join("panels/b.js").exists(), "a removed panel's file goes too");
+    }
+
+    #[test]
+    fn a_broken_edit_says_what_is_wrong() {
+        let store = TempStore::new();
+        write_private_atomic(&store.0.document(), br#"{"theme":{"canvas":"nope"}}"#).unwrap();
+        let errors = store.0.read_doc().expect_err("broken");
+        assert!(errors[0].contains("\"nope\" is not a color"), "{errors:?}");
+        // A panel file nobody placed is a draft.
+        write_private_atomic(&store.0.panels().join("draft.js"), b"x").unwrap();
+        write_private_atomic(&store.0.document(), b"{}").unwrap();
+        assert!(store.0.read_doc().is_ok_and(|d| d.is_empty()));
+    }
+
+    #[test]
+    fn what_someone_wrote_by_hand_is_kept() {
+        let store = TempStore::new();
+        let write = |name: &str, words: &str| {
+            write_private_atomic(&store.0.root().join(name), words.as_bytes()).unwrap();
+        };
+        let read = |name: &str| fs::read_to_string(store.0.root().join(name)).ok();
+        let clock = doc(r#"{"panels":{"clock":{"place":"statusbar"}}}"#, &[("clock", "// ours")]);
+        store.0.write_doc(&UiDoc::default(), &clock).unwrap();
+        write("panels/draft.js", "// not placed yet");
+        write("panels/notes.js", "// theirs");
+        write("ui.json", "{ \"theme\": oops");
+
+        // A change that places a panel under a name that has a draft, and takes the clock away.
+        let notes = doc(r#"{"panels":{"notes":{"place":"page"}}}"#, &[("notes", "// new")]);
+        let kept = store.0.write_doc(&clock, &notes).unwrap();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(read("ui.json.kept-1").as_deref(), Some("{ \"theme\": oops"));
+        assert_eq!(read("panels/notes.js.kept-1").as_deref(), Some("// theirs"));
+        assert_eq!(read("panels/draft.js").as_deref(), Some("// not placed yet"));
+        assert_eq!(read("panels/clock.js"), None, "r3 wrote that one");
+        assert_eq!(store.0.read_doc().as_ref(), Ok(&notes));
+
+        // One edited by hand in the meantime stays, though it isn't in use any more.
+        write("panels/notes.js", "// better");
+        store.0.write_doc(&notes, &UiDoc::default()).unwrap();
+        assert_eq!(read("panels/notes.js").as_deref(), Some("// better"));
+        write("ui.json", "[]");
+        store.0.write_doc(&UiDoc::default(), &UiDoc::default()).unwrap();
+        assert_eq!(read("ui.json.kept-2").as_deref(), Some("[]"), "an older copy isn't lost");
+    }
+
+    #[test]
+    fn history_and_threads_stay_bounded() {
+        let store = TempStore::new();
+        let entry = |id: u64| Entry {
+            id,
+            name: id.to_string(),
+            at: 0,
+            change: None,
+            before: UiDoc::default(),
+            theme: None,
+        };
+        let mut history: Vec<Entry> = (0..60).map(entry).collect();
+        store.0.write_history(&mut history);
+        let read = store.0.read_history();
+        assert_eq!((read.len(), read[0].id, read[39].id), (40, 20, 59), "the oldest go");
+
+        let mut threads = Threads::default();
+        for i in 0..700 {
+            let fate = if i % 2 == 0 { Fate::Applied } else { Fate::Seen };
+            threads.changes.insert(format!("m{i}#0"), fate);
+        }
+        store.0.write_threads(&mut threads);
+        let read = store.0.read_threads();
+        assert_eq!(read.changes.len(), 600);
+        assert_eq!(read.changes.values().filter(|f| **f == Fate::Applied).count(), 350);
+    }
+
+    #[test]
+    fn off_is_a_file() {
+        let store = TempStore::new();
+        assert!(!store.0.is_off());
+        store.0.set_off(true).unwrap();
+        assert!(store.0.is_off());
+        store.0.set_off(false).unwrap();
+        store.0.set_off(false).unwrap();
+        assert!(!store.0.is_off());
+    }
+}

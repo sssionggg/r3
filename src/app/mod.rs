@@ -1,0 +1,3035 @@
+#![forbid(unsafe_code)]
+
+mod active_workspace;
+mod add_project;
+mod attention;
+mod automations;
+mod browser;
+mod commit;
+mod composer_state;
+mod confirm_delete;
+mod confirm_rollback;
+mod connect;
+mod customize;
+mod diff_scopes;
+mod draft_keeping;
+mod events;
+mod file_edit;
+mod file_tree;
+mod idle_cache;
+mod issue_detail;
+mod item_details;
+mod line_notes;
+mod message_drafts;
+mod notifications;
+mod open_file;
+mod other_servers;
+mod panel_access;
+mod palette;
+mod panels;
+mod pr_follow;
+mod pr_review;
+mod quit_hold;
+mod read_state;
+mod recaps;
+mod rename;
+mod requests;
+mod run_stop;
+mod sidebar_index;
+mod sidebar_order;
+mod sidebar_state;
+mod snooze;
+mod thread_changes;
+mod terminals;
+mod thread_alerts;
+mod threads;
+mod types;
+mod workspace_snapshots;
+#[cfg(test)]
+mod tests;
+
+pub use active_workspace::{ActiveWorkspace, DiffLoad, GitDraft, VcsAction};
+pub use add_project::{
+    ADD_PROJECT_INPUT_KEY, AddProjectSourceAction, AddProjectState, AddProjectStep,
+    can_navigate_up, ensure_browse_directory_path, get_browse_directory_path,
+    new_project_folder_name, new_project_path_preview, new_project_repository_name,
+    source_control_provider_label,
+};
+pub use attention::{AttentionItem, AttentionKind};
+pub use automations::{
+    TaskForm, TaskRepeat, TaskWorkspace, WorkflowReply, workflow_reason_key,
+};
+pub use browser::{BROWSER_ADDRESS, BROWSER_PAGE, Browser, OpenPage, PageStage, page_fit};
+pub use commit::{COMMIT_MESSAGE_FIELD, GitAction};
+pub use confirm_delete::DeleteTarget;
+pub use confirm_rollback::{PendingRollback, RollbackTarget};
+pub use file_edit::{FileEdit, UnsavedFile};
+pub use file_tree::{FileTreeNode, FolderNote, WorkspaceTree};
+pub use idle_cache::{SeenThreadRun, threads_that_went_idle};
+pub use diff_scopes::DiffCommits;
+pub use item_details::{DetailStatus, ItemDetails};
+pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
+pub use issue_detail::{IssueView, issue_identity};
+pub use message_drafts::ComposerContent;
+pub use notifications::{Notification, Notifications, Severity};
+pub use open_file::{FileNameSearch, name_and_line};
+pub use other_servers::{OtherServer, OtherServers, Reach, ThreadElsewhere};
+pub use palette::handle_key;
+pub use panels::TERMINAL_DRAWER_H;
+pub use pr_review::{
+    LINE_COMMENT_FIELD, LineComment, PrReviews, REVIEW_SUMMARY_FIELD, ReviewPlan,
+};
+pub use panel_access::{Ask, Asked, PanelAccess, PrReady, Reply, SHORTCUT_ORIGIN, Standing};
+pub use quit_hold::{QuitHold, QuitKey, QuitKeyInput, QuitKeyTracker, QuitProgress};
+pub use recaps::{
+    Activity as RecapActivity, PrStatusCounts, RecapKind, RecapReport, RecapUsage, Recaps,
+    ShareImage, SharePreview, UsageActivity, WorkStats,
+};
+
+/// Window frame options for the main window: full-size content with explicit `.window_drag()`
+/// regions so AppKit's native titlebar band never competes with `performWindowDragWithEvent:`.
+pub const MAIN_WINDOW_CHROME: rune::Chrome = rune::Chrome {
+    full_size_content: true,
+    traffic_lights: Some((16.0, 17.0)),
+    drag_regions: true,
+};
+
+/// Window frame options for popped-out thread windows (`drag_regions: true` so the 42pt header's
+/// `.window_drag()` owns dragging cleanly without AppKit titlebar conflicts).
+pub const POPOUT_WINDOW_CHROME: rune::Chrome = rune::Chrome {
+    full_size_content: true,
+    traffic_lights: Some((16.0, 15.0)),
+    drag_regions: true,
+};
+pub use rename::{group_rename_key, thread_rename_key};
+pub use requests::{QuestionDraft, RuntimeRequests};
+pub use sidebar_index::{SidebarFolders, SidebarIndex};
+pub use sidebar_state::{latest_settled_first, latest_working_first, next_to_wake_first};
+pub use snooze::{
+    CustomSnooze, SNOOZE_INPUT_KEY, SnoozeError, SnoozeTarget, describe_wake, parse_snooze_spec,
+};
+pub use terminals::{TerminalTab, TerminalTabState, Terminals};
+pub use thread_alerts::ThreadAlerts;
+pub use types::*;
+pub use workspace_snapshots::{FetchedWorkspaceSnapshot, WorkspaceSnapshotRefreshState};
+
+use self::types::parse_cli_args;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rune::{Image, ImageCache, TextEdit, Waker};
+use rune_kit::diff::DiffState;
+#[cfg(any(test, debug_assertions))]
+use rune_kit::diff::parse as parse_diff;
+use rune_kit::shell::PaneState;
+use rune_kit::CopyButtonState;
+
+use customize::Words;
+use crate::custom::spec::{RIGHT_PANEL_W, SIDEBAR_W};
+use crate::custom::{Custom, store::Store};
+use crate::client::{AuthMode, ClientCommand, ServerBridge};
+#[cfg(any(test, debug_assertions))]
+use crate::demo::build_demo_workspace;
+use crate::local_server::DiscoveredLocalServer;
+use crate::protocol::{
+    AuthAccessSnapshot, AuthPairingCredentialResult, AuthSessionState,
+    DefaultModels, DiffScope, EnvironmentDescriptor, HostPressure, IssueDetail, IssueEntry,
+    LineNote, ModelSelection, PeerLinkSummary, ProjectContentMatch, ProjectEntry, ProjectShell,
+    ProviderOptionDescriptor, PullRequestEntry, PullRequestPreview, ResolvedThreadPr,
+    ScheduledTaskSummary, ScriptSettings, ServerProvider, ThreadDetailSnapshot, ThreadSearchMatch,
+    ThreadShell, TimelineItem, UsageSummary, VcsRef, VcsStatus, WorkflowRunsSnapshot,
+    epoch_secs_now, extract_queued_runs_and_active, extract_steered_message_ids,
+    extract_timeline_with_runs, pick_initial_thread,
+};
+use crate::storage::{
+    PersistedState, WarmWorkspaceCache, ensure_dpop_key, load_cached_thread_pages, load_state,
+    load_warm_cache, save_state, save_warm_cache_async,
+};
+use crate::t3_connect::{
+    ClerkAuthStep, DpopKeyPair, PersistedCloudAccount, RelayEnvironmentRecord,
+};
+use crate::terminal_vt::GhosttyTerminal;
+use crate::webview::InlineHtmlView;
+
+/// Defines `AppState` alongside `AppState::empty(...)` so `Default` fields don't need to be
+/// repeated in `AppState::new`, while non-zero defaults live right beside their field declarations.
+macro_rules! define_app_state {
+    (
+        pub struct AppState ( $($param:ident : $param_ty:ty),* $(,)? ) {
+            $(
+                $(#[doc = $doc:literal])*
+                $vis:vis $field:ident : $ty:ty $(= $init:expr)? ,
+            )*
+        }
+        cfg {
+            $(
+                #[cfg($($cfg:tt)*)]
+                $cfg_vis:vis $cfg_field:ident : $cfg_ty:ty $(= $cfg_init:expr)? ,
+            )*
+        }
+    ) => {
+        pub struct AppState {
+            $(
+                $(#[doc = $doc])*
+                $vis $field: $ty,
+            )*
+            $(
+                #[cfg($($cfg)*)]
+                $cfg_vis $cfg_field: $cfg_ty,
+            )*
+        }
+
+        impl AppState {
+            fn empty($($param: $param_ty),*) -> Self {
+                Self {
+                    $(
+                        $field: define_app_state!(@val $($init)?),
+                    )*
+                    $(
+                        #[cfg($($cfg)*)]
+                        $cfg_field: define_app_state!(@val $($cfg_init)?),
+                    )*
+                }
+            }
+        }
+    };
+    (@val) => { ::core::default::Default::default() };
+    (@val $init:expr) => { $init };
+}
+
+define_app_state! {
+pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
+    pub bridge: Option<ServerBridge>,
+    pub persisted: PersistedState,
+    pub connection: ConnectionState,
+    /// True when the active session was established via the T3 Connect cloud relay.
+    pub connected_via_t3_connect: bool,
+    pub(super) last_connected_server_key: Option<String>,
+    pub local_server_running: bool,
+    pub local_server_url: Option<String>,
+    pub discovered_local_servers: Vec<DiscoveredLocalServer>,
+    pub suppress_auto_connect: bool,
+    pub environment: EnvironmentDescriptor = EnvironmentDescriptor::disconnected(),
+    pub auth_session: AuthSessionState,
+    pub auth_access: AuthAccessSnapshot,
+    pub peer_links: Vec<PeerLinkSummary>,
+    pub providers: Vec<ServerProvider>,
+    pub default_models: DefaultModels,
+    pub model_capability_profiles: HashMap<String, Vec<ProviderOptionDescriptor>>,
+    pub projects: Vec<ProjectShell>,
+    pub threads: Vec<ThreadShell>,
+    pub archived_threads: Vec<ThreadShell>,
+    pub timelines: HashMap<String, Vec<TimelineItem>>,
+    pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
+    /// Live `projection.subagents` records per parent thread (reconciles inline subagent rows & side pane headers).
+    pub thread_subagents: HashMap<String, Vec<crate::protocol::ProjectedSubagent>>,
+    /// Thread IDs (main or side chat) whose timeline fetch is currently in flight.
+    pub loading_threads: HashSet<String>,
+    pub thread_diffs: HashMap<String, String>,
+    /// Checkpoint patches only belong to the thread displayed in the diff panel.
+    diff_thread: Option<String>,
+    pub diff_scope: DiffScope,
+    pub diff_commits: DiffCommits,
+    pub files_find: panels::InlineFind<usize>,
+    pub diff_find: panels::InlineFind<rune_kit::diff::DiffLine>,
+    /// The patches read for `diff_scope`, of `diff_thread` only.
+    pub scoped_diffs: HashMap<DiffScope, String>,
+    pub diff_state: DiffState,
+    pub wide_diff_mode: Option<rune_kit::diff::DiffMode>,
+    pub selected_thread: Option<String>,
+    pub nav_history: Vec<NavEntry>,
+    pub nav_index: usize,
+    pub nav_suppress_record: bool,
+    pub collapsed_projects: HashSet<String>,
+
+    // Lab Sidebar state (Nightly defaults: flat chronological inbox + Working/Snoozed/Settled shelves)
+    pub boring_sidebar_enabled: bool,
+    pub working_shelf_enabled: bool,
+    pub working_shelf_open: bool,
+    pub expanded_side_chat_parents: HashSet<String>,
+    pub collapsed_side_chat_parents: HashSet<String>,
+    pub scoped_project_id: Option<String>,
+    pub project_scope_menu_open: bool,
+    pub collapsed_groups: HashSet<String>,
+    pub snoozed_shelf_open: bool,
+    pub settled_shelf_open: bool,
+    pub settled_visible_limit: usize = 25,
+    pub archived_shelf_open: bool,
+
+    pub active_tab: WorkspaceTab,
+    pub settings_tab: SettingsTab,
+    pub thread_filter: ThreadFilter,
+    pub active_modal: ActiveModal,
+    pub model_picker_open: bool,
+    pub model_picker_search: TextEdit,
+    pub model_picker_cursor: Option<usize>,
+    pub model_picker_provider: String,
+    pub model_picker_show_legacy: bool,
+
+    pub sidebar: PaneState = PaneState::new(SIDEBAR_W[1]).range(SIDEBAR_W[0], SIDEBAR_W[2]),
+    pub inspector: PaneState = PaneState::new(RIGHT_PANEL_W[1])
+        .range(RIGHT_PANEL_W[0], RIGHT_PANEL_W[2])
+        .collapsed(),
+    pub terminal_open: bool,
+    pub theme_override: Option<bool>,
+    /// Set by the view: whether the system is in dark mode. Dark until the first frame.
+    pub system_dark: Cell<bool> = Cell::new(true),
+
+    // Sidebar / Composer inputs
+    pub search: TextEdit,
+    pub composer: TextEdit = crate::composer_md::new_rich_edit(""),
+    /// What the composers of threads that are not open hold.
+    pub composer_drafts: message_drafts::ComposerDrafts,
+    pub composer_citations: Vec<crate::protocol::AssistantCitation>,
+    pub composer_citation_drafts: HashMap<String, Vec<crate::protocol::AssistantCitation>>,
+    pub renaming_thread: Option<String>,
+    pub rename_input: TextEdit,
+    /// Set by the view: the right panel lies over the page instead of beside it.
+    pub right_panel_floats: Cell<bool>,
+    /// Where the right panel was when the terminal or the page in it got the keyboard.
+    panel_place: panels::PanelPlace,
+    /// Set by the view once the field a rename is typed in has been built.
+    pub rename_field_shown: Cell<bool>,
+    /// How many polls a new rename has waited for that field, or 0 once it has the keyboard.
+    pub rename_field_polls: u8,
+
+    // Connect modal inputs & security prompts
+    pub connect_tab: ConnectModalTab,
+    pub server_url: TextEdit,
+    pub credential: TextEdit,
+    pub credential_visible: bool,
+    pub auth_mode: AuthMode = AuthMode::BearerToken,
+    /// The token or code typed for an SSH server. A direct server's never goes to one of these.
+    pub ssh_credential: TextEdit,
+    pub ssh_auth_mode: AuthMode = AuthMode::BearerToken,
+    /// Why the last connection failed, shown in the Connect dialog.
+    pub connect_error: Option<String>,
+    /// The connection being made, or that was made last and has not been answered.
+    pub connect_request: Option<ConnectRequest>,
+    pending_disconnect_confirm: Option<connect::LeaveServer>,
+    /// Cancelled connections the worker has yet to get past, whose events no longer count.
+    pub cancelled_connects: u32,
+    /// The user stopped a connection, so nothing starts another one for them.
+    pub auto_connect_paused: bool,
+    pub pending_identity_mismatch: Option<IdentityMismatchPrompt>,
+
+    // T3 Connect cloud sign-in, DPoP identity & relay machines
+    pub dpop_key: Option<Arc<DpopKeyPair>>,
+    pub cloud_auth_step: ClerkAuthStep = ClerkAuthStep::Idle,
+    pub cloud_busy: bool,
+    pub cloud_email: TextEdit,
+    pub cloud_code_input: TextEdit,
+    pub cloud_password_input: TextEdit,
+    pub cloud_use_password: bool,
+    pub cloud_environments: Vec<RelayEnvironmentRecord>,
+    pub cloud_environments_error: Option<String>,
+    pub host_cloud_link_state: Option<crate::t3_connect::HostCloudLinkState>,
+    pub host_cloud_link_busy: bool,
+    pub pending_connect_approval: Option<ConnectApprovalPrompt>,
+    pub approval_cmd_copy: CopyButtonState,
+    pub approval_code_copy: CopyButtonState,
+
+    // SSH environment discovery, tunnel & port forwarding
+    pub discovered_ssh_hosts: Vec<crate::ssh::DiscoveredSshHost>,
+    pub ssh_host_input: TextEdit,
+    pub ssh_port_input: TextEdit,
+    pub ssh_remote_port_input: TextEdit = TextEdit::new(crate::ssh::DEFAULT_REMOTE_T3_PORT.to_string()),
+    pub ssh_forward_port_input: TextEdit,
+    pub ssh_password_input: TextEdit,
+    pub pending_ssh_password_prompt: Option<SshPasswordPromptState>,
+    pub active_ssh_tunnel: Option<crate::ssh::ActiveSshTunnelInfo>,
+
+    // Access & Sharing controls
+    pub pairing_label_input: TextEdit,
+    pub pairing_read_only: bool,
+    pub last_created_pairing: Option<AuthPairingCredentialResult>,
+    /// Active guest share URLs created in this session, keyed by thread id.
+    pub guest_share_urls: HashMap<String, String>,
+    /// Threads whose guest share revocation is currently in flight.
+    pub revoking_guest_shares: HashSet<String>,
+    pub runtime_requests: RuntimeRequests,
+    pub secret_inputs: HashMap<String, TextEdit>,
+    /// Per-field inputs for multi-field `secret_request` cards, keyed by `(request_id, field.name)`.
+    pub secret_field_inputs: HashMap<(String, String), TextEdit>,
+    /// Stable empty fallback `TextEdit` for unopened secret inputs so clicking & pasting on frame 0
+    /// preserves a consistent Rune `ModelIdentity`.
+    pub secret_fallback_edit: Box<TextEdit>,
+    /// Masked secret fields currently toggled visible via the eye icon, keyed by
+    /// `(request_id, field_name)` (empty `field_name` for single-value requests).
+    pub secret_revealed_fields: HashSet<(String, String)>,
+
+    // New Thread modal (Electron project picker)
+    pub new_thread_project_idx: usize,
+    pub new_thread_title: TextEdit,
+    pub new_thread_prompt: TextEdit,
+    pub new_thread_search: TextEdit,
+    pub new_thread_selected_idx: usize,
+    pub new_thread_from_palette: bool,
+    pub new_thread_worktree: bool,
+    pub new_thread_runtime_mode: String,
+
+    // Add Project modal state
+    pub add_project: AddProjectState,
+
+    // Command Palette
+    pub palette_query: TextEdit,
+    pub palette_scope: PaletteScope,
+    pub palette_selected_idx: usize,
+
+    // Workspace Files, Editor & Search
+    /// The workspace's whole file index, for the composer's `@` menu.
+    pub file_entries: Vec<ProjectEntry>,
+    /// The folder whose files `file_entries` lists.
+    pub file_entries_cwd: Option<String>,
+    file_names: FileNameSearch,
+    /// The folder whose index is on its way.
+    pub file_index_requested: Option<String>,
+    pub file_tree: WorkspaceTree,
+    /// Whether the user asked for the tree beside an open file, or for it to go. `None` leaves
+    /// it to the width of the panel.
+    pub files_tree_open: Option<bool>,
+    pub selected_file: Option<String>,
+    pub selected_file_cwd: Option<String>,
+    /// Cache key inside `attachment_previews` / `attachment_raw_bytes` when `selected_file` is a
+    /// raster image loaded through `assets.createUrl` rather than UTF-8 `projects.readFile`.
+    pub selected_file_image_key: Option<String>,
+    pub selected_file_contents: Rc<str>,
+    pub selected_file_loading: bool,
+    pub selected_file_error: Option<String>,
+    /// The open file as the viewer shows it (no empty line after a final newline), made once
+    /// per file text; see [`AppState::file_view_text`].
+    file_view_text: std::cell::RefCell<(Rc<str>, Rc<str>)>,
+    pub selected_file_truncated: bool,
+    pub selected_file_read_only: bool,
+    /// Optional 0-based inclusive `(start_line, end_line)` highlight set when opening a file link
+    /// or search match with line numbers.
+    pub selected_file_highlight_lines: Option<(usize, usize)>,
+    /// Deferred scroll target `(expected_path, 0-based line)` applied once the file finishes loading.
+    pub pending_file_scroll_line: Option<(String, usize)>,
+    /// Measured monospace line height (`k.ty.mono.line_px()`) from the Files viewer for exact line scroll.
+    pub file_view_line_px: Cell<f32> = Cell::new(19.0),
+    pub file_editing: bool,
+    pub file_editor: TextEdit,
+    pub file_dirty: bool,
+    pub file_edit: FileEdit,
+    /// Edits of files that are not open, by `(cwd, relative path)`.
+    pub unsaved_files: HashMap<(String, String), UnsavedFile>,
+    /// The file last open in each workspace left, by its folder.
+    pub last_open_files: HashMap<String, String>,
+    pub file_search_query: TextEdit,
+    pub file_search_matches: Vec<ProjectContentMatch>,
+    /// What `file_search_matches` answers, so a search that finds nothing can say so.
+    pub file_search_done: Option<String>,
+
+    // Pull Requests & Issues
+    pub pr_issues_subtab: usize,
+    pub pr_filter_state: String = "all".to_owned(),
+    pub pr_filter_project_ids: HashSet<String>,
+    pub pr_filter_author: PrAuthorFilter,
+    pub pr_filter_status: PrStatusFilter,
+    pub pr_sort_order: crate::storage::PrSortOrder,
+    pub pr_sort_menu_open: bool,
+    pub pr_project_menu_open: bool,
+    pub pr_search_query: TextEdit,
+    pub pr_confirm_merge: Option<PrConfirmMerge>,
+    /// The pull request open on the Pull Requests page. `active_pr_view` is shared with the right
+    /// panel, so this is what brings the page back to it.
+    pub pr_page_key: Option<String>,
+    pub pr_page_tab: PrViewTab,
+    /// The pull request whose merge methods are listed on the page.
+    pr_merge_menu: Option<String>,
+    /// Whether a page with room for one of them shows the pull request, not the list.
+    pub pr_page_detail_open: bool,
+    /// Whether the page has no room for its list beside a pull request, as it was last drawn.
+    pub pr_page_single_pane: Cell<bool>,
+    pub pr_done_open: bool,
+    pr_page_load_wait: Option<f64>,
+    pr_page_load_at: Option<f64>,
+    pub pr_page_invalidating: bool,
+    pub pr_detail_invalidating: bool,
+    pub pr_page_detail_refresh_key: Option<String>,
+    refresh_spins: HashMap<RefreshTarget, RefreshSpinEntry>,
+    /// The pull request being merged on the page and the one to open once it has.
+    pr_after_merge: Option<(String, String)>,
+    /// The pull request and review thread that `pr_reply` answers.
+    pr_reply_target: Option<(String, String)>,
+    pub pr_reply: TextEdit,
+    /// Replies that were closed before they were sent.
+    pr_reply_drafts: HashMap<(String, String), TextEdit>,
+    /// Reviews that aren't sent yet.
+    pub pr_reviews: pr_review::PrReviews,
+    /// The pull request that the open question is about closing.
+    pr_confirm_close: Option<String>,
+    pub pr_viewers: HashMap<String, String>,
+    pub pull_requests: Vec<PullRequestEntry>,
+    pub(super) pr_project_index: std::cell::RefCell<Option<(u64, panels::PrProjectIndex)>>,
+    pub(super) pr_project_index_pinned: Cell<bool>,
+    pub issues: Vec<IssueEntry>,
+    /// The issue open on the page.
+    pub issue_view: Option<IssueView>,
+    /// What loaded of the issues opened so far, by `issue_key`.
+    pub issue_details: HashMap<String, IssueDetail>,
+    /// Monotonic counter tagging each `issues.detail` RPC so late replies can't overwrite newer ones.
+    pub issue_detail_generation: u64,
+    pub issue_detail_latest_gen: HashMap<String, u64>,
+
+    // Automations (Workflows & Scheduled Tasks)
+    pub workflows: WorkflowRunsSnapshot,
+    pub workflows_feed: FeedState,
+    /// Answers to workflow questions being written or sent, by run and question.
+    pub workflow_replies: HashMap<(String, String), WorkflowReply>,
+    pub scheduled_tasks: Vec<ScheduledTaskSummary>,
+    pub scheduled_tasks_feed: FeedState,
+    /// The time zone the server reads a task's time of day in.
+    pub scheduled_tasks_zone: Option<String>,
+    /// Tasks the server was asked to run right now, until it answers.
+    pub starting_tasks: HashSet<String>,
+    /// Whether the form for a task shows on the Automations page.
+    pub new_task_form_open: bool,
+    pub new_task: TaskForm,
+    /// Other forms that were left with something in them, by their task. A new one has no task.
+    task_drafts: HashMap<Option<String>, TaskForm>,
+
+    // Usage
+    pub recaps: Recaps,
+    pub recent_activity: crate::storage::RecentActivity,
+    pub usage_summary: UsageSummary,
+    /// The range `usage_summary` was loaded for, when that isn't `usage_window`.
+    usage_summary_window: Option<UsageWindow>,
+    pub usage_window: UsageWindow,
+    pub usage_metric: UsageMetric,
+    pub usage_breakdown: UsageBreakdownMode,
+    pub usage_hidden_providers: HashSet<String>,
+    pub usage_loading: bool,
+    pub usage_awaiting_fresh: bool,
+    pub usage_error: Option<String>,
+    pub limits_loading: bool,
+    pub limits_error: Option<String>,
+    pub usage_chart_hover_idx: Option<usize>,
+    pub usage_bounds: crate::protocol::UsageWindowBounds,
+    pub usage_activity: std::cell::OnceCell<UsageActivity>,
+
+    // Sidebar hover / snooze popover, group menu & floating thread workspace card
+    pub sidebar_hovered_thread: Option<String>,
+    pub sidebar_hovered_group: Option<String>,
+    pub sidebar_snooze_menu_thread: Option<String>,
+    /// The time being typed for a snooze, while its dialog is open.
+    pub custom_snooze: Option<CustomSnooze>,
+    /// The time typed for the last one, offered again in the menus.
+    pub last_custom_snooze: Option<String>,
+    /// A thread that moved in the list, until its row has been scrolled to.
+    pub(super) sidebar_reveal_thread: Option<String>,
+    pub sidebar_group_menu: Option<(String, String)>,
+    pub sidebar_thread_menu: Option<String>,
+    /// Fallback in-window popup menu request on platforms without native popups (Linux / Web).
+    pub fallback_popup_menu: Option<rune::PopupMenuRequest>,
+    pub sidebar_dragging_thread: Option<SidebarThreadDrag>,
+    pub sidebar_drag_target: Option<SidebarDropTarget>,
+    /// Undo/redo stacks for sidebar thread group moves (drag-and-drop, context menu, ungroup).
+    pub sidebar_group_undo_stack: Vec<SidebarGroupUndoEntry>,
+    pub sidebar_group_redo_stack: Vec<SidebarGroupUndoEntry>,
+    /// Most-recently created or assigned group IDs (newest first) so newly created groups
+    /// immediately surface at the top of the thread context menu's group picker.
+    pub recent_group_ids: Vec<String>,
+    pub draft_hero_project_menu_open: bool,
+    pub draft_hero_base_menu_open: bool,
+    pub draft_hero_base_search: TextEdit,
+    pub draft_hero_base_cursor: usize,
+    pub scratch_workspace_root: Option<String>,
+    pub new_projects_root: Option<String>,
+    pub add_project_base_directory: Option<String>,
+    pub ghq_clone_layout: bool,
+    pub offered_source_control_providers: HashMap<String, bool>,
+    pub source_control_discovery: Option<crate::protocol::SourceControlDiscoveryResult>,
+    pub source_control_discovery_loading: bool,
+    pending_scratch: Option<PendingScratch>,
+    /// The header of the group being renamed, by collapse id: `pinned:{group}` or
+    /// `active:{group}`.
+    pub renaming_group: Option<String>,
+    pub rename_group_input: TextEdit,
+    pub thread_completed_unseen: HashSet<String>,
+    /// Local wall-clock UTC timestamp when each thread was observed transitioning from
+    /// working/waiting to done, ensuring completed threads/groups/projects always rise to the top
+    /// even across server clock skew or missing `latestRunCompletedAt` fields.
+    pub observed_completed_at: HashMap<String, String>,
+    pub thread_workspace_card_open: bool = true,
+    /// Whether the chat stage has room for the Thread Details card beside the conversation.
+    /// The view sets it on every render.
+    pub thread_card_fits: std::cell::Cell<bool> = std::cell::Cell::new(true),
+    /// The widest the docked right panel can be beside the page; the view sets it on every
+    /// render, and a drag on the panel's edge starts from it.
+    pub inspector_fit_w: std::cell::Cell<f32> = std::cell::Cell::new(f32::INFINITY),
+    /// How wide the right panel is on screen. The view sets it on every render.
+    pub right_panel_w: std::cell::Cell<f32> = std::cell::Cell::new(f32::INFINITY),
+    /// Shows the card over the conversation when it doesn't fit beside it.
+    pub thread_card_popover: bool,
+    pub thread_card_expanded_pr_groups: HashSet<String>,
+    pub last_working_tick_sec: i64 = epoch_secs_now(),
+    pub composer_md_trigger: Option<char>,
+    pub side_chat_md_trigger: Option<char>,
+    pub last_window_title: String = "r3".to_owned(),
+    pub electron_fonts_applied: bool,
+    pub thread_card_menu: Option<ThreadCardMenu>,
+    pub available_editors: Vec<String>,
+    pub preferred_editor: Option<String>,
+    /// Live host CPU/memory/IO/disk pressure streamed by `subscribeServerConfig`.
+    pub host_pressure: Option<HostPressure>,
+    /// Measured `serverTime - localTime` clock offset in milliseconds (from config/probe).
+    pub server_clock_offset_ms: Option<i64>,
+    /// Tracks listed threads' working/run state across shell updates to prefetch newly-idle pages.
+    pub seen_thread_runs: HashMap<String, SeenThreadRun>,
+    /// Saved bounded snapshots for off-screen finished or prefetched threads (instant open + incremental WS resume).
+    pub cached_thread_pages: HashMap<String, ThreadDetailSnapshot>,
+    /// Last known monotonic orchestration sequence per thread so revisiting any loaded or
+    /// prefetched thread always resumes incrementally via `afterSequence`.
+    pub thread_sequences: HashMap<String, u64>,
+    /// Thread IDs currently queued for background HTTP `/bounded` prefetch.
+    pub in_flight_idle_prefetches: HashSet<String>,
+    /// Hover-intent prefetch target waiting on the 150ms dwell timer (mirrors Electron `useThreadIntentPrefetch`).
+    pub thread_hover_prefetch_pending: Option<String>,
+    /// Wall-clock `t` deadline when `thread_hover_prefetch_pending` triggers HTTP prefetch.
+    pub thread_hover_prefetch_at: Option<f64>,
+    /// Environment ID for which startup top-inbox pre-warming has already been queued.
+    pub initial_inbox_prewarmed_env: Option<String>,
+
+    // Git / VCS
+    pub shown_workspace: ActiveWorkspace,
+    /// `None` until the server has looked at the workspace on screen.
+    pub vcs_status: Option<VcsStatus>,
+    /// Why there is no `vcs_status`.
+    pub vcs_error: Option<String>,
+    /// Changes under way, by the folder of their repository.
+    pub vcs_in_flight: HashMap<String, VcsAction>,
+    /// What was typed in the Git panel of workspaces left, by their folder.
+    pub git_drafts: HashMap<String, GitDraft>,
+    pub diff_load: DiffLoad,
+    /// The file to scroll to once the open thread's patch is here.
+    pub pending_diff_file: Option<String>,
+    /// The comment on the diff to go to once its changes are here.
+    pending_diff_note: Option<String>,
+    /// The comment on lines of the diff that is being written.
+    pub diff_note: Option<DiffNote>,
+    /// Takes what is typed into a field whose comment is gone.
+    no_diff_note: TextEdit,
+    pub vcs_refs: Vec<VcsRef>,
+    pub new_branch_name: TextEdit,
+    pub commit_message: TextEdit,
+
+    // Terminal (`libghostty-vt` full VT100/xterm emulator)
+    pub terminal_vt: GhosttyTerminal = terminal_vt,
+    pub terminal_focused: bool,
+    // The bundled mono font's advance at the terminal's size. Layout measures the real
+    // one, but a wrong start shows misaligned columns for a frame.
+    pub terminal_cell_w: f32 = 7.728,
+    pub terminal_cell_h: f32 = 18.0,
+    pub terminal_viewport_px: (f32, f32),
+    pub terminal_wheel_accum: f32,
+    pub terminal_status: String = "disconnected".to_owned(),
+    pub terminal_attached_thread: Option<String>,
+    /// Working directory confirmed by the attached terminal's snapshot.
+    pub terminal_cwd: Option<String>,
+    pub pending_terminal_command: Option<TerminalCommand>,
+    terminals: Terminals,
+    pub browser: Box<Browser>,
+    pub other_servers: OtherServers,
+    /// Where the server keeps the scripts of its projects.
+    script_settings: ScriptSettings,
+
+    // Composer attachments, inline HTML artifacts & drag-and-drop state
+    pub window_waker: Option<Waker>,
+    pub image_cache: ImageCache = ImageCache::new(Arc::new(|| {})),
+    pub attachment_previews: HashMap<String, Image>,
+    pub attachment_raw_bytes: HashMap<String, Vec<u8>>,
+    pub attachment_raw_order: std::collections::VecDeque<String>,
+    pub image_lightbox: Option<ImageLightboxState>,
+    pub requested_asset_previews: HashSet<String>,
+    pub html_views: HashMap<String, InlineHtmlView>,
+    pub requested_html_artifacts: HashSet<String>,
+    pub composer_attachments: Vec<ComposerAttachment>,
+    pub composer_drop_hover: bool,
+    pub pasted_image_counter: u32,
+
+    // Markdown code block, message hover, steer badge & selection quote toolbar (#5)
+    pub code_block_wrap_overrides: HashMap<String, bool>,
+    pub copied_code_block: Option<String>,
+    pub hovered_timeline_item: Option<String>,
+    pub copied_message_id: Option<String>,
+    pub copied_expires_at: Option<Instant>,
+    pub steered_message_ids: HashSet<String>,
+    pub selected_assistant_quote: Option<SelectedAssistantPassage>,
+    pub citation_editor: Option<CitationCommentEditorState>,
+    pub citation_comment_input: TextEdit,
+
+    // Thread jump minimap rail, pagination & scroll state
+    pub minimap_hovered_turn: Option<usize>,
+    pub minimap_rail_hovered: bool,
+    pub minimap_scrubbing: bool,
+    pub minimap_visible_turns: HashSet<String>,
+    /// Turn IDs whose `UserMessage` bubble is currently visible in the timeline viewport (not
+    /// scrolled past the top edge). Used to pin the active turn's prompt at the top while scrolled
+    /// deep into its response.
+    pub visible_user_prompts: HashSet<String>,
+    /// The turn last jumped to from the minimap, until the user scrolls away from it.
+    pub minimap_active_turn_id: Option<String>,
+    pub minimap_jumped_at: Option<Instant>,
+    pub timeline_away_from_bottom: bool,
+    pub timeline_at_bottom: bool = true,
+    pub timeline_near_top: bool,
+    pub pending_scroll_to_bottom: bool,
+    pub pending_scroll_to_bottom_instant: bool,
+    pub pending_restore_scroll: Option<(String, f32)>,
+    /// Per-thread estimated turn height captured on thread switch from `SavedThreadScroll.content_h`
+    /// so remounting `virtual_rows` restores saved scroll offsets without height-estimate drift.
+    pub active_timeline_row_height_hint: f32 = 260.0,
+    pub scroll_restore_guard: Rc<RefCell<Option<String>>>,
+    pub thread_scroll_positions: Rc<RefCell<HashMap<String, SavedThreadScroll>>>,
+    pub pending_keep_on_screen: Option<String>,
+    pub pending_focus_composer: bool,
+    pub pending_focus_composer_passes: u8,
+    pub was_chat_composer_visible: bool,
+    pub pending_composer_prefill: Option<String>,
+    pub pending_thread_pr_link: Option<ResolvedThreadPr>,
+    /// The thread to show once its server is open.
+    pub pending_open_thread: Option<PendingOpen>,
+    pub pending_side_chat_prefill: Option<String>,
+    pub pending_side_chat_pr_link: Option<ResolvedThreadPr>,
+    pub pending_focus_key: Option<String>,
+    pub pending_scroll_to_key: Option<(String, f32)>,
+    pub pending_scroll_to_subkey: Option<String>,
+    pub pending_instant_layout: bool,
+    pub pending_instant_commit: bool,
+    // In-thread Find (`⌘F`)
+    pub thread_find_open: bool,
+    pub thread_find_query: TextEdit,
+    pub thread_find_active_idx: usize,
+    pub thread_find_active_item: Option<String>,
+    pending_scroll_to_find_match: bool,
+    // Composer prompt history (`↑`/`↓`) & Draft Stash
+    pub prompt_history: Vec<String>,
+    pub prompt_history_cursor: Option<usize>,
+    pub prompt_history_saved_draft: String,
+    pub composer_stashes: Vec<ComposerStashEntry>,
+    pub composer_stash_menu_open: bool,
+    // Queued runs (#3) & Worktree setup / Waiting background work (#6)
+    pub queued_runs: HashMap<String, Vec<crate::protocol::QueuedRunItem>>,
+    pub active_run_ids: HashMap<String, String>,
+    pub run_stops: HashMap<String, crate::protocol::RunStops>,
+    /// Threads whose agent is being force stopped.
+    pub force_stopping: HashSet<String>,
+    pub thread_changes: thread_changes::ThreadChangeSync,
+    pub draft_keeper: draft_keeping::DraftKeeper,
+    pub editing_queued_run: Option<(String, String)>,
+    /// The main composer's own draft, while a queued message is edited in its place.
+    pub composer_aside: Option<ComposerContent>,
+    /// Messages that were not sent, by thread, until the thread is opened again.
+    pub returned_messages: HashMap<String, ComposerContent>,
+    pub worktree_setups: HashMap<String, crate::protocol::WorktreeSetupSnapshot>,
+    pub activity_expanded: bool,
+    // Reopen closed panel tab (`⌘⇧T`) & Hold-`⌘Q` quit guard (#10, Electron QuitHold parity)
+    pub closed_right_panel_tabs: Vec<(String, RightPanelSurface)>,
+    pub quit_hold: QuitHold,
+    esc_stop: Option<(palette::StopTarget, Instant)>,
+    /// What the user has had changed about r3 itself.
+    pub custom: Custom = custom,
+    pub quit_progress: QuitProgress,
+    quit_keys: Option<std::sync::mpsc::Receiver<(QuitKey, Instant)>>,
+    // Native OS integrations: focus/Dock badge, wake/network recovery, pop-out windows
+    pub window_focused: bool = true,
+    pub focused_popout_windows: HashSet<String>,
+    pub last_applied_dock_badge: Option<u32>,
+    pub last_network_online: Option<bool>,
+    pub popout_threads: HashMap<String, rune::WindowHandle>,
+    pub popout_md_trigger: Option<char>,
+    pub popout_composers: HashMap<String, TextEdit>,
+    pub pending_popout_thread: Option<String>,
+    // Multi-model fan-out & Subagents strip (#11)
+    pub composer_fanout_models: Vec<ModelSelection>,
+    // Native macOS Speech dictation & Screenshot annotation (#12)
+    pub speech: crate::speech::SpeechController,
+    pub speech_listening: bool,
+    dictation: Option<DictationSession>,
+    pub speech_level: f32,
+    /// The dictated words last written to the message box, which the next transcript replaces.
+    pub speech_partial: String,
+    /// Where those words are: how much text is before them, and how much after.
+    pub speech_written_at: (usize, usize),
+    /// How many words of the transcript the user has made their own by editing them.
+    pub speech_settled_words: usize,
+    pub annotating_image: Option<crate::ui::annotate::ImageAnnotationSession>,
+    /// Instant local draft threads (client-generated IDs) launched on first send in a single RPC.
+    pub draft_threads: HashSet<String>,
+    /// Whether the currently selected local draft already had saved prompt/attachment content when
+    /// opened (matching Electron's `useSidebarDrafts` so fresh prompt-less drafts stay out of the
+    /// sidebar while composing).
+    pub selected_draft_was_listed: bool,
+    pub draft_thread_worktree: HashMap<String, bool>,
+    pub draft_thread_base_ref: HashMap<String, String>,
+    pub draft_thread_pr_links: HashMap<String, ResolvedThreadPr>,
+    /// Forked threads (e.g. from `/fork`) whose first send provisions a fresh worktree.
+    pub forked_worktree_pending: HashSet<String>,
+    /// Tracks in-flight `LaunchThread` requests so `ThreadLaunchFailed` restores exact draft/fork state + prompt.
+    pub(crate) in_flight_launches: HashMap<String, InFlightLaunch>,
+    /// Tracks threads whose requested worktree is still provisioning after `launchThread` returns,
+    /// storing the requested base ref until `worktree_path` arrives or setup completes.
+    pub(crate) pending_worktree_base: HashMap<String, String>,
+    /// Cached default branch per project ID (populated from `VcsRefsLoaded` / `VcsStatusLoaded`),
+    /// preventing worktree launches before `vcs_refs` finishes from falling back to `"HEAD"`.
+    pub(crate) project_default_branches: HashMap<String, String>,
+    /// Element keys queued to scroll into view (e.g. active PR switcher pill or right-panel tab).
+    pub(crate) pending_scroll_into_view: Vec<String>,
+    /// Threads launched silently in the background (e.g. `⌘+Click` on PR quick actions or fan-out),
+    /// so `ClientEvent::ThreadLaunched` does not steal focus or navigate away.
+    pub(crate) background_launched_threads: HashSet<String>,
+    /// Threads optimistically marked `"starting"` immediately on send before the server broadcasts.
+    pub optimistic_running_threads: HashMap<String, Instant>,
+    /// Saved vertical scroll offsets for Pull Requests (`0`) and Issues (`1`) subtabs.
+    pub prs_scroll_positions: Rc<RefCell<HashMap<usize, f32>>>,
+    pub prs_scroll_restore_guard: Rc<RefCell<Option<usize>>>,
+    pub pending_restore_prs_scroll: Option<(usize, f32)>,
+    pub pr_last_refreshed_at: Option<Instant>,
+    pub pr_follow: pr_follow::PullRequestFollow,
+    /// Tracks active PR quick-fix/review fork threads (`(repo_lower, pr_number) -> thread_id`)
+    /// so PR views link straight to the opened fork instead of re-suggesting the quick fix.
+    pub pr_quick_fix_threads: HashMap<(String, u64), String>,
+    pub settings_search: TextEdit,
+    pub confirming_revoke_others: bool,
+    pub thread_history: HashMap<String, ThreadHistoryState>,
+    pub fresh_session_armed_threads: HashSet<String>,
+    pub side_chat_composers: HashMap<String, TextEdit>,
+    pub side_chat_citations: HashMap<String, Vec<crate::protocol::AssistantCitation>>,
+    pub side_chat_model_picker_thread: Option<String>,
+    pub side_chat_fork_pending: bool,
+    pub pending_side_chat_scroll_bottom: Option<String>,
+    pub side_chat_away_from_bottom: HashSet<String>,
+    pub composer_context_threads: Vec<(String, String, String)>,
+    /// Comments on the diff that go with the message.
+    pub composer_line_notes: Vec<LineNote>,
+    pub active_tooltip: Option<ActiveTooltip>,
+    pub usage_cache: HashMap<UsageWindow, UsageSummary>,
+
+    // Sidebar search history & server-side context search
+    pub search_history_open: bool,
+    pub search_cursor: Option<SearchCursor>,
+    pub thread_search_last_dispatched: String,
+    pub thread_search_pending: bool,
+    pub thread_search_matches: HashMap<String, ThreadSearchMatch>,
+    pub thread_search_extra_threads: Vec<ThreadShell>,
+
+    // In-app Electron tabbed right panel, GitHub PR views, thread hover card & composer command menu
+    pub right_panel_by_thread: HashMap<String, ThreadRightPanelState>,
+    pub right_panel_add_menu_open: bool,
+    /// What the open delete confirmation is about.
+    pub pending_delete: Option<DeleteTarget>,
+    /// What the open guest-share confirmation/link dialog is about.
+    pub pending_guest_share: Option<PendingGuestShare>,
+    /// What panels asked to do, and what the user said.
+    pub panel_access: PanelAccess,
+    /// The checkpoint the open rollback confirmation is about.
+    pub pending_rollback: Option<PendingRollback>,
+    pub pending_commit: Option<commit::PendingCommit>,
+    pub active_pr_view: Option<OpenPullRequestView>,
+    pub cached_pr_views: HashMap<String, OpenPullRequestView>,
+    pub pr_hover: HoverCardTimer<String>,
+    pub pr_link_previews: HashMap<String, PullRequestPreview>,
+    pub pr_link_preview_in_flight: HashSet<String>,
+    pub pr_link_preview_failed: HashSet<String>,
+    pub pr_link_hover: HoverCardTimer<PrLinkHoverState>,
+    pub model_picker_permissions_open: bool,
+    pub composer_menu_index: usize,
+    pub composer_menu_dismissed_text: Option<String>,
+    pub fetched_workspace_snapshots: Vec<FetchedWorkspaceSnapshot>,
+    pub workspace_snapshot_refreshes: HashMap<(String, String), WorkspaceSnapshotRefreshState>,
+    /// The slash command last picked from the menu, and whether it was the app's own.
+    pub composer_picked_command: Option<(String, bool)>,
+
+    // Banners & disclosure state
+    pub error_banner: Option<String>,
+    pub notice_banner: Option<String>,
+    pub notice_banner_expires_at: Option<Instant>,
+    /// What the banners said this session.
+    pub notifications: Notifications,
+    pub alerts: ThreadAlerts,
+    pub notice_banner_undo_for: Option<String>,
+    pub notice_banner_undo_id: Option<u64>,
+    pub next_sidebar_undo_id: u64 = 1,
+    pub pr_refresh_epoch: u64,
+    pub pr_refresh_epoch_started: u64,
+    pub pr_refresh_expected_batches: usize,
+    pub pr_refresh_received_batches: usize,
+    pub pr_refresh_seen_keys: HashSet<(String, u64)>,
+    /// Why some of the last refresh could not load.
+    pub pr_refresh_error: Option<String>,
+    pub issue_refresh_epoch: u64,
+    pub issue_refresh_epoch_started: u64,
+    /// The last refresh that was answered.
+    issue_refresh_settled: u64,
+    pub issue_refresh_error: Option<String>,
+    pub expanded_reasoning: HashSet<String>,
+    pub expanded_commands: HashSet<String>,
+    /// Commands that were opened while they ran, whose group is open for them.
+    pub commands_read_live: HashSet<String>,
+    pub expanded_work_groups: HashSet<String>,
+    pub expanded_todos: HashSet<String>,
+    /// Commands that show all of their output, not only its first and last lines.
+    pub expanded_command_outputs: HashSet<String>,
+    /// What open rows show that the server sends only when asked.
+    pub item_details: ItemDetails,
+    /// Why the last search for messages has no answer.
+    pub thread_search_error: Option<String>,
+    pub pending_message_jump: Option<MessageJump>,
+    /// The timeline item a search result led to, and when it stops standing out.
+    pub flashed_item: Option<(String, Instant)>,
+    /// What the branches in the thread's card are filtered by.
+    pub branch_filter: TextEdit,
+    /// What the branches in the Details panel are filtered by.
+    pub details_branch_filter: TextEdit,
+    /// The thread whose diff lists the files its row of chips has no room for.
+    pub diff_files_menu: Option<String>,
+    pub terminal_drawer_h: f32 = panels::TERMINAL_DRAWER_H[1],
+    /// Whether the terminal asks if its session should end, bound to `(thread_id, generation)`.
+    pub confirm_end_terminal: Option<(Option<String>, u64)>,
+    pub terminal_generation: u64,
+    /// Original launch draft retained per thread while worktree setup runs so failed setup
+    /// recovery preserves text, attachments, and context threads.
+    pub(super) failed_launch_drafts: HashMap<String, crate::client::MessageDraft>,
+    /// The width the user gave the file tree. `None` follows the panel's.
+    pub files_tree_w: Option<f32>,
+}
+cfg {
+    #[cfg(any(test, debug_assertions))]
+    pub demo_file_contents: HashMap<String, String>,
+}
+}
+
+fn new_thread_mode(supervised: bool) -> &'static str {
+    if supervised { "approval-required" } else { "full-access" }
+}
+
+pub(super) fn toggle_set(set: &mut HashSet<String>, key: &str) {
+    if !set.remove(key) {
+        set.insert(key.to_owned());
+    }
+}
+
+/// Replaces the first item matching `same(existing, &item)` in place, or pushes `item` to the back.
+pub(super) fn upsert_by<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
+    if let Some(slot) = items.iter_mut().find(|existing| same(existing, &item)) {
+        *slot = item;
+    } else {
+        items.push(item);
+    }
+}
+
+/// Replaces the first item matching `same(existing, &item)` in place, or inserts `item` at index 0.
+pub(super) fn upsert_front_by<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
+    if let Some(slot) = items.iter_mut().find(|existing| same(existing, &item)) {
+        *slot = item;
+    } else {
+        items.insert(0, item);
+    }
+}
+
+/// Applies a root-turn / subagent lifecycle status and optional start/completion timestamps
+/// onto a `ThreadShell`.
+pub(super) fn apply_root_node_status(
+    thread: &mut ThreadShell,
+    status: &str,
+    started_at: Option<&str>,
+    completed_at: Option<&str>,
+) {
+    if !status.is_empty() {
+        thread.status = match status {
+            "pending" | "queued" => "queued".to_owned(),
+            "starting" | "running" | "in_progress" => "running".to_owned(),
+            "waiting" => "waiting".to_owned(),
+            "failed" => "failed".to_owned(),
+            _ => "idle".to_owned(),
+        };
+        thread.activity_run_status = Some(status.to_owned());
+    }
+    if let Some(st) = started_at.filter(|s| !s.is_empty()) {
+        thread.activity_run_started_at = Some(st.to_owned());
+        if thread.latest_run_started_at.is_none() {
+            thread.latest_run_started_at = Some(st.to_owned());
+        }
+    }
+    if let Some(ct) = completed_at.filter(|s| !s.is_empty()) {
+        thread.latest_run_completed_at = Some(ct.to_owned());
+    } else if crate::protocol::is_subagent_status_active(status) {
+        thread.latest_run_completed_at = None;
+    }
+}
+
+/// Returns true when `r3` was invoked in any headless/snapshot/debug-capture mode so real user
+/// credentials, accounts, SSH hosts, and auto-connect are never loaded into capture output.
+pub fn is_headless_cli_invocation() -> bool {
+    std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap" | "--strip" | "--dump" | "--headless" | "--scene" | "--verify"
+        ) || arg.starts_with("--snap=")
+            || arg.starts_with("--strip=")
+            || arg.starts_with("--scene=")
+    })
+}
+
+impl AppState {
+    pub fn new(with_bridge: bool) -> Self {
+        let is_headless_snap = is_headless_cli_invocation();
+        let mut persisted = if with_bridge && !is_headless_snap {
+            load_state()
+        } else {
+            PersistedState::default()
+        };
+
+        let cli_args = parse_cli_args();
+        let suppress_auto_connect = is_headless_snap;
+
+        let vault_unreadable = with_bridge
+            && !is_headless_snap
+            && crate::storage::is_credential_vault_unreadable();
+        let dpop_key = if with_bridge && !is_headless_snap && !vault_unreadable {
+            ensure_dpop_key(&mut persisted, true).ok()
+        } else {
+            persisted
+                .dpop_key_pkcs8
+                .as_deref()
+                .and_then(|b64| DpopKeyPair::from_pkcs8_b64(b64).ok())
+                .map(Arc::new)
+        };
+
+        let cloud_signed_in = persisted
+            .cloud_account
+            .as_ref()
+            .is_some_and(PersistedCloudAccount::is_signed_in);
+        let last_connect_env_id = persisted.last_connect_environment_id.clone();
+        let last_connect_env_label = persisted.last_connect_environment_label.clone();
+
+        let active_saved = persisted
+            .active_environment_id
+            .as_deref()
+            .and_then(|id| persisted.saved_environments.iter().find(|e| e.id == id))
+            .or_else(|| persisted.saved_environments.first())
+            .cloned();
+
+        let default_url = cli_args
+            .url
+            .clone()
+            .or_else(|| std::env::var("T3CODE_URL").ok())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| active_saved.as_ref().map(|e| e.base_url.clone()))
+            .unwrap_or_else(|| "http://127.0.0.1:3773".to_owned());
+
+        let (default_cred, auth_mode) = if let Some(code) = cli_args.pairing_code.clone() {
+            (code, AuthMode::PairingCode)
+        } else if let Some(tok) = cli_args
+            .token
+            .clone()
+            .or_else(|| std::env::var("T3CODE_TOKEN").ok())
+            .or_else(|| std::env::var("T3CODE_DEV_AUTH_TOKEN").ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            (tok, AuthMode::BearerToken)
+        } else {
+            // A saved token stays out of here: this field is on screen, and what is in it goes to
+            // whichever server the URL field names.
+            (String::new(), AuthMode::BearerToken)
+        };
+
+        let explicit_connect = with_bridge
+            && (cli_args.url.is_some()
+                || std::env::var("T3CODE_URL")
+                    .ok()
+                    .is_some_and(|s| !s.trim().is_empty()));
+        let cloud_auto_connect = with_bridge
+            && !explicit_connect
+            && !cli_args.start_local
+            && !suppress_auto_connect
+            && persisted.auto_connect_on_startup
+            && cloud_signed_in
+            && last_connect_env_id.as_deref().is_some_and(|s| !s.is_empty());
+        let saved_auto_connect = with_bridge
+            && !explicit_connect
+            && !cli_args.start_local
+            && !cloud_auto_connect
+            && !suppress_auto_connect
+            && persisted.auto_connect_on_startup
+            && active_saved
+                .as_ref()
+                .is_some_and(|e| !e.bearer_token.is_empty() && !e.managed_local);
+
+        let default_connect_tab = if explicit_connect
+            || cli_args.start_local
+            || (!cloud_signed_in && (active_saved.is_some() || !default_cred.is_empty()))
+        {
+            ConnectModalTab::Direct
+        } else {
+            ConnectModalTab::T3Connect
+        };
+
+        let bridge = if with_bridge {
+            Some(ServerBridge::spawn())
+        } else {
+            None
+        };
+
+        let initial_pr_quick_fix_threads: HashMap<(String, u64), String> = persisted
+            .pr_thread_memory
+            .iter()
+            .filter_map(|(k, tid)| {
+                let (repo, num_str) = k.rsplit_once('#')?;
+                let num = num_str.parse::<u64>().ok()?;
+                (!repo.is_empty() && num > 0 && !tid.trim().is_empty())
+                    .then(|| ((repo.to_ascii_lowercase(), num), tid.clone()))
+            })
+            .collect();
+        let theme_override = persisted.theme_override;
+        let boring_sidebar_enabled = persisted.boring_sidebar_enabled;
+        let working_shelf_enabled = persisted.working_shelf_enabled;
+        let initial_cloud_environments = if cloud_signed_in {
+            let mut envs = persisted.cached_cloud_environments.clone();
+            if envs.is_empty()
+                && let Some(env_id) = last_connect_env_id.as_ref().filter(|s| !s.is_empty())
+            {
+                let cached_sess = persisted.cached_connect_sessions.get(env_id);
+                let label = last_connect_env_label
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        cached_sess
+                            .map(|c| c.label.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "T3 Connect host".to_owned());
+                envs.push(RelayEnvironmentRecord {
+                    environment_id: env_id.clone(),
+                    label,
+                    endpoint: crate::t3_connect::RelayManagedEndpoint {
+                        http_base_url: cached_sess
+                            .map(|c| c.http_base_url.clone())
+                            .unwrap_or_default(),
+                        ws_base_url: cached_sess
+                            .map(|c| c.ws_base_url.clone())
+                            .unwrap_or_default(),
+                        provider_kind: "cloudflare_tunnel".to_owned(),
+                    },
+                    linked_at: String::new(),
+                    live_status: None,
+                });
+            }
+            envs
+        } else {
+            Vec::new()
+        };
+        let new_thread_worktree = persisted.new_thread_worktree;
+        let new_thread_runtime_mode = new_thread_mode(persisted.new_thread_supervised).to_owned();
+        let pr_sort_order = persisted.pr_sort_order;
+
+        let mut state = Self::empty(
+            GhosttyTerminal::new(100, 24, theme_override.unwrap_or(true)),
+            Custom::new(with_bridge.then(Store::default_place).flatten()),
+        );
+        state.bridge = bridge;
+        state.persisted = persisted;
+        state.remember_opened_connect_servers();
+        state.suppress_auto_connect = suppress_auto_connect;
+        state.boring_sidebar_enabled = boring_sidebar_enabled;
+        state.working_shelf_enabled = working_shelf_enabled;
+        state.theme_override = theme_override;
+        state.pr_sort_order = pr_sort_order;
+        state.connect_tab = default_connect_tab;
+        state.server_url = TextEdit::new(default_url);
+        state.credential = TextEdit::new(default_cred);
+        state.auth_mode = auth_mode;
+        state.dpop_key = dpop_key;
+        state.cloud_environments = initial_cloud_environments;
+        state.new_thread_worktree = new_thread_worktree;
+        state.new_thread_runtime_mode = new_thread_runtime_mode;
+        state.recent_activity = if with_bridge && !is_headless_snap {
+            crate::storage::RecentActivity::load()
+        } else {
+            Default::default()
+        };
+        if with_bridge
+            && !is_headless_snap
+            && let Some(dir) = crate::storage::drafts_dir()
+        {
+            state.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir);
+        }
+        state.pr_quick_fix_threads = initial_pr_quick_fix_threads;
+        if vault_unreadable {
+            state.set_error_banner(
+                "Couldn’t read the OS credential store; saved tokens were not loaded and existing credentials were left untouched.",
+            );
+        }
+
+        // Hydrate private local warm cache (<10ms) before connecting so cold start renders
+        // projects, threads, and PR counts immediately on frame 1 while live sync runs.
+        if !is_headless_snap {
+            let warm_target_env = if cloud_auto_connect {
+                last_connect_env_id.as_deref()
+            } else if saved_auto_connect {
+                active_saved.as_ref().map(|e| e.id.as_str())
+            } else {
+                None
+            };
+            if let Some(env_id) = warm_target_env {
+                state.hydrate_warm_cache(env_id);
+            }
+        }
+
+        // Prioritize the startup connection FIRST so cold-start T3 Connect never waits behind
+        // local server probing or Clerk/relay environment list + status checks (and never races
+        // a rotating Clerk client_token on startup).
+        if explicit_connect {
+            state.connect_to_server();
+        } else if with_bridge && cli_args.start_local {
+            state.start_local_server();
+        } else if cloud_auto_connect
+            && let Some(env_id) = last_connect_env_id
+        {
+            let label = last_connect_env_label
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "T3 Connect host".to_owned());
+            state.connect_t3_connect_environment(env_id, label);
+        } else if saved_auto_connect && let Some(env) = active_saved {
+            state.connect_saved_environment(env);
+        } else if with_bridge
+            && !is_headless_snap
+            && (cloud_signed_in
+                || !state.persisted.saved_environments.is_empty()
+                || !state.credential.text.is_empty())
+        {
+            // First launch shows the three connection paths together. Returning
+            // users can resume sign-in or choose a saved environment immediately.
+            state.active_modal = ActiveModal::Connect;
+            if state.connect_tab == ConnectModalTab::Direct {
+                state.server_url.focused = true;
+            } else if !cloud_signed_in {
+                state.cloud_email.focused = true;
+            }
+        }
+
+        if with_bridge && !is_headless_snap {
+            state.discover_local_servers();
+            // When auto-connecting via T3 Connect, defer environment listing until Connected
+            // (or when opening Connect modal) so cold start goes straight to the host.
+            if cloud_signed_in && !cloud_auto_connect {
+                state.cloud_refresh_environments();
+            }
+        }
+
+        state
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn load_preview_fixtures(&mut self) {
+        let demo = build_demo_workspace();
+        let selected_thread = demo.threads.first().map(|t| t.id.clone());
+        let initial_file = demo
+            .files
+            .iter()
+            .find(|f| f.path.ends_with(".rs"))
+            .or_else(|| demo.files.first())
+            .map(|f| f.path.clone());
+        let initial_file_contents: Rc<str> = initial_file
+            .as_deref()
+            .and_then(|p| demo.file_contents.get(p))
+            .map(|s| Rc::<str>::from(s.as_str()))
+            .unwrap_or_else(|| Rc::<str>::from(""));
+        let initial_diff = selected_thread
+            .as_deref()
+            .and_then(|id| demo.thread_diffs.get(id))
+            .map(|patch| DiffState::new(parse_diff(patch)))
+            .unwrap_or_else(|| DiffState::new(Vec::new()));
+
+        self.environment = demo.environment;
+        self.auth_session = demo.auth_session;
+        self.auth_access = demo.auth_access;
+        self.peer_links = demo.peer_links;
+        self.providers = demo.providers;
+        self.projects = demo.projects;
+        self.scratch_workspace_root = Some("~/scratch".to_owned());
+        self.threads = demo.threads;
+        self.archived_threads.clear();
+        self.timelines = demo.timelines;
+        self.thread_diffs = demo.thread_diffs;
+        self.diff_state = initial_diff;
+        self.diff_thread = selected_thread.clone();
+        self.selected_thread = selected_thread;
+        self.file_entries = demo.files;
+        self.selected_file = initial_file;
+        self.list_demo_folders();
+        self.file_editor = TextEdit::new(initial_file_contents.as_ref());
+        self.selected_file_contents = initial_file_contents;
+        self.demo_file_contents = demo.file_contents;
+        self.pull_requests = demo.pull_requests;
+        self.pr_viewers.clear();
+        self.pr_viewers.insert("github.com".to_owned(), "octocat".to_owned());
+        self.issue_details = demo
+            .issue_details
+            .into_iter()
+            .map(|detail| (issue_detail::issue_key(&detail.summary), detail))
+            .collect();
+        self.issues = demo.issues;
+        self.workflows = demo.workflows;
+        self.workflows_feed = FeedState::Ready;
+        self.scheduled_tasks = demo.scheduled_tasks;
+        self.scheduled_tasks_feed = FeedState::Ready;
+        self.usage_summary = demo.usage_summary;
+        self.vcs_status = Some(demo.vcs_status);
+        self.vcs_refs = demo.vcs_refs;
+        self.terminal_vt.sync_theme(self.is_dark_theme());
+        self.terminal_vt.reset();
+        let demo_vt = demo.terminal_history.replace('\n', "\r\n");
+        let _ = self.terminal_vt.feed(demo_vt.as_bytes());
+        self.terminal_status = "running".to_owned();
+        self.expanded_commands.insert("it-3".to_owned());
+        self.shown_workspace = ActiveWorkspace {
+            thread: self.selected_thread.clone(),
+            cwd: self.active_workspace_cwd(),
+        };
+    }
+
+    #[cfg(test)]
+    pub fn new_with_fixtures() -> Self {
+        let mut s = Self::new(false);
+        s.load_preview_fixtures();
+        s
+    }
+
+    /// UI permission gate mirroring `permissionAtom` (server remains authoritative).
+    pub fn can(&self, scope: &str) -> bool {
+        if !self.connection.is_live() {
+            return self.bridge.is_none();
+        }
+        if self.auth_session.unknown {
+            return false;
+        }
+        if !self.auth_session.authenticated {
+            return true;
+        }
+        self.auth_session.grants_scope(scope)
+    }
+
+    pub(super) fn is_loopback_origin(url: &str) -> bool {
+        url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(crate::protocol::is_loopback_host))
+            .unwrap_or(false)
+    }
+
+    /// Server-scoped storage key for unsent drafts and attachment files. Loopback direct servers
+    /// stay keyed by `environment_id` (ports may rotate across restarts), while remote direct,
+    /// SSH, and T3 Connect connections bind to their verified origin, SSH destination, or cloud
+    /// account so another server/account advertising the same `environment_id` never receives
+    /// restored attachments.
+    pub(super) fn draft_server_key(&self) -> Option<String> {
+        let env_id = self.environment.environment_id.trim();
+        if env_id.is_empty() {
+            return None;
+        }
+        if self.connected_via_t3_connect {
+            let acct = self
+                .cloud_account()
+                .map(|a| a.account_id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or("unknown");
+            return Some(format!("{env_id}@connect:{acct}"));
+        }
+        if let Some(tunnel) = self.active_ssh_tunnel.as_ref() {
+            let port = tunnel.ssh_port.unwrap_or(22);
+            return Some(format!(
+                "{env_id}@ssh:{}:{port}:{}",
+                tunnel.destination, tunnel.remote_port
+            ));
+        }
+        let base_url = match &self.connection {
+            ConnectionState::Connected { base_url, .. }
+            | ConnectionState::Connecting(base_url) => Some(base_url.as_str()),
+            _ => None,
+        };
+        if let Some(url) = base_url {
+            if Self::is_loopback_origin(url) {
+                return Some(env_id.to_owned());
+            }
+            return Some(format!("{env_id}@direct:{}", url.trim_end_matches('/')));
+        }
+        Some(env_id.to_owned())
+    }
+
+    /// Has r3's own theme, and any other that can be either, be dark or light, or follow the
+    /// system. One that is only dark or only light stays as it is.
+    pub fn set_theme_override(&mut self, override_dark: Option<bool>) {
+        self.persisted.left_theme = None;
+        self.show_dark(override_dark);
+    }
+
+    /// Sends `cmd` to the background worker when connected to a live server.
+    /// Returns `true` if the command was dispatched.
+    pub(super) fn send_live(&self, cmd: ClientCommand) -> bool {
+        if self.connection.is_live()
+            && let Some(bridge) = self.bridge.as_ref()
+        {
+            bridge.send(cmd);
+            return true;
+        }
+        false
+    }
+
+    /// Sends `cmd` to the background worker when connected and `thread_id` is a server-side
+    /// thread (not an unlaunched local draft). Returns `true` if dispatched.
+    pub(super) fn send_live_for_thread(&self, thread_id: &str, cmd: ClientCommand) -> bool {
+        if !self.draft_threads.contains(thread_id) {
+            self.send_live(cmd)
+        } else {
+            false
+        }
+    }
+
+    /// Saves `self.persisted` to disk when running with a live bridge (skipped in demo/test mode).
+    pub(super) fn save_persisted(&self) {
+        if self.bridge.is_some() {
+            self.thread_changes.on_disk.set(!self.persisted.queued_thread_changes.is_empty());
+            save_state(&self.persisted);
+        }
+    }
+
+    /// Removes all local-draft metadata (`draft_threads`, worktree, base ref, PR link) for
+    /// `thread_id`. Returns `true` if `thread_id` was in `draft_threads`.
+    pub(super) fn clear_draft_thread_meta(&mut self, thread_id: &str) -> bool {
+        let was_draft = self.draft_threads.remove(thread_id);
+        self.draft_thread_worktree.remove(thread_id);
+        self.draft_thread_base_ref.remove(thread_id);
+        self.draft_thread_pr_links.remove(thread_id);
+        was_draft
+    }
+
+    /// Restores the saved scroll offset for `thread_id`, or snaps cleanly to the bottom if none
+    /// was saved or the user was already at the bottom.
+    pub(super) fn restore_thread_scroll(&mut self, thread_id: &str) {
+        let saved = self.thread_scroll_positions.borrow().get(thread_id).copied();
+        match saved {
+            Some(s) if !s.at_bottom => {
+                self.timeline_at_bottom = false;
+                self.timeline_away_from_bottom = (s.max_y - s.offset_y) > 120.0;
+                self.pending_restore_scroll = Some((thread_id.to_owned(), s.offset_y));
+                self.pending_scroll_to_bottom_instant = false;
+            }
+            _ => {
+                self.timeline_at_bottom = true;
+                self.timeline_away_from_bottom = false;
+                self.pending_restore_scroll = None;
+                self.pending_scroll_to_bottom_instant = true;
+            }
+        }
+        *self.scroll_restore_guard.borrow_mut() = Some(thread_id.to_owned());
+    }
+
+    /// Extracts timeline items, run IDs, history pagination, queued runs, active run, and steered
+    /// message IDs from `detail` into live thread state. Returns `true` when the hydrated timeline
+    /// is non-empty.
+    pub(super) fn hydrate_thread_projection(
+        &mut self,
+        thread_id: &str,
+        detail: &ThreadDetailSnapshot,
+    ) -> bool {
+        let (items, run_ids) = extract_timeline_with_runs(&detail.projection);
+        let (queued_runs, active_run_id) = extract_queued_runs_and_active(&detail.projection);
+        let steered = extract_steered_message_ids(&detail.projection);
+        let has_items = !items.is_empty();
+        self.timelines.insert(thread_id.to_owned(), items);
+        self.timeline_run_ids.insert(thread_id.to_owned(), run_ids);
+        self.thread_history.insert(
+            thread_id.to_owned(),
+            ThreadHistoryState {
+                has_more: detail.has_more_history && detail.history_cursor.is_some(),
+                cursor: detail.history_cursor.clone(),
+                loading: false,
+                ..ThreadHistoryState::default()
+            },
+        );
+        if queued_runs.is_empty() {
+            self.queued_runs.remove(thread_id);
+        } else {
+            self.queued_runs.insert(thread_id.to_owned(), queued_runs);
+        }
+        if let Some(ar) = active_run_id {
+            self.active_run_ids.insert(thread_id.to_owned(), ar);
+        } else {
+            self.active_run_ids.remove(thread_id);
+        }
+        self.set_run_stops(thread_id, crate::protocol::RunStops::from_projection(&detail.projection));
+        for id in steered {
+            self.steered_message_ids.insert(id);
+        }
+        has_items
+    }
+
+    /// Resets per-connection server and workspace state shared by `disconnect_from_server`
+    /// (`same_environment = false`) and `ClientEvent::Connected`.
+    pub(super) fn reset_server_session_state(&mut self, same_environment: bool) {
+        self.clear_error_banner();
+        self.clear_notice_banner();
+        self.pending_identity_mismatch = None;
+        self.last_created_pairing = None;
+        if !same_environment {
+            // Keep drafts through a failed switch. Only the new server's arrival
+            // makes the previous server's attachments, notifications and references unusable.
+            self.forget_server_drafts();
+            self.prompt_history.clear();
+            self.attachment_previews.clear();
+            self.attachment_raw_bytes.clear();
+            self.attachment_raw_order.clear();
+            self.requested_asset_previews.clear();
+            self.html_views.clear();
+            self.requested_html_artifacts.clear();
+            self.image_lightbox = None;
+            self.bump_panel_net_rev();
+            self.notifications.clear();
+            self.alerts.forget_threads_but(&self.thread_ids_elsewhere());
+            self.terminals = Terminals::default();
+            *self.browser = Browser::default();
+            self.custom_snooze = None;
+            self.guest_share_urls.clear();
+            self.revoking_guest_shares.clear();
+            self.pending_guest_share = None;
+        }
+        self.lose_browser_page();
+        self.scoped_project_id = None;
+        self.project_scope_menu_open = false;
+        self.archived_threads.clear();
+        self.timelines.clear();
+        self.forget_item_details();
+        self.run_stops.clear();
+        self.force_stopping.clear();
+        self.host_pressure = None;
+        self.seen_thread_runs.clear();
+        self.cached_thread_pages.clear();
+        self.thread_sequences.clear();
+        self.in_flight_idle_prefetches.clear();
+        self.thread_hover_prefetch_pending = None;
+        self.thread_hover_prefetch_at = None;
+        self.initial_inbox_prewarmed_env = None;
+        self.reset_runtime_requests();
+        self.thread_scroll_positions.borrow_mut().clear();
+        self.pending_restore_scroll = None;
+        self.pending_scroll_to_bottom_instant = false;
+        *self.scroll_restore_guard.borrow_mut() = None;
+        self.thread_diffs.clear();
+        self.reset_panel_searches();
+        self.file_entries.clear();
+        self.file_entries_cwd = None;
+        self.file_index_requested = None;
+        self.file_tree = WorkspaceTree::default();
+        if same_environment {
+            self.set_file_edit_aside();
+            self.cancel_in_flight_workspace_snapshots();
+        } else {
+            self.forget_task_edits();
+            self.clear_sidebar_group_history();
+            self.reset_sidebar_search();
+            self.failed_launch_drafts.clear();
+            self.forget_workspaces();
+            self.forget_pull_request_views();
+            self.forget_issue_details();
+            self.reset_workspace_snapshots();
+        }
+        self.close_workspace_file();
+        self.clear_file_search_results();
+        self.vcs_status = None;
+        self.vcs_error = None;
+        self.vcs_in_flight.clear();
+        self.vcs_refs.clear();
+        self.diff_load = DiffLoad::Settled;
+        self.pull_requests.clear();
+        self.issues.clear();
+        self.reset_pr_refreshes();
+        self.pr_follow = Default::default();
+        self.reset_automations();
+        if same_environment {
+            self.reset_recaps_on_reconnect();
+        } else {
+            self.reset_recaps();
+        }
+        self.reset_usage();
+        self.auth_access = AuthAccessSnapshot::default();
+        self.peer_links.clear();
+        self.rebuild_diff_state();
+    }
+
+    /// Clears local T3 Connect account, auth flow, and cached relay machine state, and persists
+    /// the updated `PersistedState` when running with a live bridge.
+    pub(super) fn clear_cloud_auth_state(&mut self) {
+        self.cloud_busy = false;
+        self.finish_refresh_spin(RefreshTarget::CloudEnvironments);
+        self.cloud_auth_step = ClerkAuthStep::Idle;
+        self.cloud_environments.clear();
+        self.cloud_environments_error = None;
+        self.host_cloud_link_busy = false;
+        self.pending_connect_approval = None;
+        self.persisted.cloud_account = None;
+        self.persisted.last_connect_environment_id = None;
+        self.persisted.last_connect_environment_label = None;
+        self.persisted.cached_connect_sessions.clear();
+        self.persisted.cached_cloud_environments.clear();
+        self.persisted.opened_connect_servers.clear();
+        // Rotate the device DPoP keypair on cloud sign-out so a subsequent account on this
+        // device is not linkable via the previous account's thumbprint.
+        if let Ok(fresh_key) = crate::t3_connect::DpopKeyPair::generate() {
+            self.persisted.dpop_key_pkcs8 = Some(fresh_key.to_pkcs8_b64());
+            self.dpop_key = Some(Arc::new(fresh_key));
+        } else {
+            self.persisted.dpop_key_pkcs8 = None;
+            self.dpop_key = None;
+        }
+        self.save_persisted();
+    }
+
+    pub(super) fn show_dark(&mut self, override_dark: Option<bool>) {
+        self.theme_override = override_dark;
+        self.persisted.theme_override = override_dark;
+        self.poll_appearance();
+        self.save_persisted();
+    }
+
+    pub fn set_compact_chat(&mut self, compact: bool) {
+        self.persisted.compact_chat = compact;
+        self.save_persisted();
+    }
+
+    pub fn toggle_t3_connect_publish_activity(&mut self) {
+        self.persisted.t3_connect_publish_activity = !self.persisted.t3_connect_publish_activity;
+        self.save_persisted();
+    }
+
+    pub fn toggle_dictation_on_device_only(&mut self) {
+        self.persisted.dictation_on_device_only = !self.persisted.dictation_on_device_only;
+        self.save_persisted();
+    }
+
+    /// How new threads start. Drafts change it too, so the next thread starts like the last one.
+    pub fn set_new_thread_worktree(&mut self, worktree: bool) {
+        self.new_thread_worktree = worktree;
+        self.persisted.new_thread_worktree = worktree;
+        self.save_persisted();
+    }
+
+    pub fn set_new_thread_supervised(&mut self, supervised: bool) {
+        self.new_thread_runtime_mode = new_thread_mode(supervised).to_owned();
+        self.persisted.new_thread_supervised = supervised;
+        self.save_persisted();
+    }
+
+    pub fn toggle_auto_connect_on_startup(&mut self) {
+        self.persisted.auto_connect_on_startup = !self.persisted.auto_connect_on_startup;
+        self.save_persisted();
+    }
+
+    pub fn start_refresh_spin(&mut self, target: RefreshTarget, track_in_flight: bool) {
+        let entry = self.refresh_spins.entry(target).or_default();
+        entry.spin_pending = true;
+        entry.in_flight = track_in_flight;
+        entry.in_flight_deadline = None;
+    }
+
+    pub fn finish_refresh_spin(&mut self, target: RefreshTarget) {
+        if let Some(entry) = self.refresh_spins.get_mut(&target) {
+            entry.in_flight = false;
+            entry.in_flight_deadline = None;
+        }
+    }
+
+    pub fn clear_in_flight_refresh_spins(&mut self) {
+        for entry in self.refresh_spins.values_mut() {
+            entry.in_flight = false;
+            entry.in_flight_deadline = None;
+        }
+    }
+
+    pub fn is_refresh_spinning(&self, target: RefreshTarget) -> bool {
+        let tracked = self.refresh_spins.get(&target).is_some_and(|e| {
+            e.in_flight || e.spin_pending || e.spin_until.is_some()
+        });
+        if tracked {
+            return true;
+        }
+        match target {
+            RefreshTarget::PrPage => {
+                self.pr_page_invalidating
+                    || self.pr_page_detail_refresh_key.is_some()
+                    || (self.pr_refresh_expected_batches > 0
+                        && self.pr_refresh_received_batches < self.pr_refresh_expected_batches)
+            }
+            RefreshTarget::PrDetail => {
+                self.pr_detail_invalidating
+                    || self.active_pr_view.as_ref().is_some_and(|v| v.loading)
+            }
+            RefreshTarget::Files => self.file_tree.is_loading(),
+            RefreshTarget::Usage => self.usage_loading,
+            RefreshTarget::CloudEnvironments => self.cloud_busy,
+            _ => false,
+        }
+    }
+
+    pub fn poll_refresh_spins(&mut self, t: f64, tx: &mut rune::Tx) -> bool {
+        let mut dirty = false;
+        let mut next_wake_secs: Option<f64> = None;
+        for entry in self.refresh_spins.values_mut() {
+            if entry.spin_pending {
+                entry.spin_pending = false;
+                entry.spin_until = Some(t + 0.65);
+                next_wake_secs = Some(next_wake_secs.map_or(0.66, |w| w.min(0.66)));
+                dirty = true;
+            }
+            if let Some(until) = entry.spin_until {
+                if t >= until {
+                    entry.spin_until = None;
+                    dirty = true;
+                } else {
+                    let rem = (until - t).clamp(0.016, 0.7);
+                    next_wake_secs = Some(next_wake_secs.map_or(rem, |w| w.min(rem)));
+                }
+            }
+            if entry.in_flight {
+                match entry.in_flight_deadline {
+                    None => {
+                        entry.in_flight_deadline = Some(t + 15.0);
+                        next_wake_secs = Some(next_wake_secs.map_or(15.0, |w| w.min(15.0)));
+                    }
+                    Some(deadline) if t >= deadline => {
+                        entry.in_flight = false;
+                        entry.in_flight_deadline = None;
+                        dirty = true;
+                    }
+                    Some(deadline) => {
+                        let rem = (deadline - t).clamp(0.05, 15.0);
+                        next_wake_secs = Some(next_wake_secs.map_or(rem, |w| w.min(rem)));
+                    }
+                }
+            }
+        }
+        self.refresh_spins
+            .retain(|_, e| e.in_flight || e.spin_pending || e.spin_until.is_some());
+        if let Some(secs) = next_wake_secs {
+            tx.wake_after(Duration::from_secs_f64(secs));
+        }
+        dirty
+    }
+
+    pub fn set_image_waker(&mut self, waker: Waker) {
+        self.window_waker = Some(waker.clone());
+        self.image_cache = ImageCache::new(waker);
+    }
+
+    /// Whether the app draws dark: as the theme does, or else what was picked in Settings, or else
+    /// the system.
+    pub fn is_dark_theme(&self) -> bool {
+        let own = self.theme_override.unwrap_or_else(|| self.system_dark.get());
+        crate::ui::custom::kit::is_dark(self.custom.look.spec.current_theme(), own)
+    }
+
+    /// Notes the system's appearance. Only a view can read it, so a change wakes the app for
+    /// [`Self::poll_appearance`] to pass on.
+    pub fn observe_system_dark(&self, dark: bool) {
+        if self.system_dark.replace(dark) != dark
+            && let Some(waker) = &self.window_waker
+        {
+            waker();
+        }
+    }
+
+    /// Gives the terminal, which keeps its own colors, the current theme.
+    pub fn poll_appearance(&mut self) -> bool {
+        self.terminal_vt.sync_theme(self.is_dark_theme())
+    }
+
+    pub(super) fn schedule_banner_wake(&self, delay: Duration) {
+        if let Some(waker) = self.window_waker.clone() {
+            std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                waker();
+            });
+        }
+    }
+
+    /// Rewrites noisy raw server/RPC errors (e.g. raw `thread:project:<uuid>:<uuid>` IDs)
+    /// into crisp, human-readable messages.
+    pub fn humanize_server_error(&self, raw: &str) -> String {
+        let mut msg = raw.trim().to_owned();
+        for prefix in [
+            "RPC error: ",
+            "OrchestratorDispatchError: ",
+            "OrchestratorError: ",
+            "Error: ",
+        ] {
+            if let Some(rest) = msg.strip_prefix(prefix) {
+                msg = rest.trim().to_owned();
+            }
+        }
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("has an active turn") && lower.contains("provider selection") {
+            return "Wait for the current turn to finish before switching providers.".to_owned();
+        }
+        if lower.contains("has an active turn") {
+            return "Wait for the current turn to finish before retrying.".to_owned();
+        }
+        // Strip raw `Thread thread:...` UUID identifiers cleanly if present.
+        if let Some(rest) = msg.strip_prefix("Thread thread:")
+            && let Some(space_idx) = rest.find(' ')
+        {
+            let tid = format!("thread:{}", &rest[..space_idx]);
+            let tail = &rest[space_idx..];
+            if let Some(thr) = self.all_threads_iter().find(|t| t.id == tid)
+                && !thr.title.trim().is_empty()
+            {
+                return format!("\"{}\"{tail}", thr.title.trim());
+            }
+            return format!("This thread{tail}");
+        }
+        msg
+    }
+
+    pub fn set_error_banner(&mut self, raw: impl Into<String>) {
+        let msg = crate::protocol::redact_sensitive_text(&self.humanize_server_error(&raw.into()));
+        self.record_notification(Severity::Error, &msg);
+        self.error_banner = Some(msg);
+    }
+
+    pub fn set_notice_banner(&mut self, msg: impl Into<String>) {
+        let msg = crate::protocol::redact_sensitive_text(&msg.into());
+        self.record_notification(Severity::Notice, &msg);
+        self.notice_banner = Some(msg);
+        self.notice_banner_undo_for = None;
+        self.notice_banner_undo_id = None;
+        let ttl = Duration::from_secs(4);
+        self.notice_banner_expires_at = Some(Instant::now() + ttl);
+        self.schedule_banner_wake(ttl + Duration::from_millis(50));
+    }
+
+    pub fn set_group_undo_notice_banner(&mut self, msg: impl Into<String>) {
+        let entry_id = self.sidebar_group_undo_stack.last().map(|e| e.id);
+        let msg = msg.into();
+        self.record_notification(Severity::Notice, &msg);
+        self.notice_banner_undo_for = Some(msg.clone());
+        self.notice_banner_undo_id = entry_id;
+        self.notice_banner = Some(msg);
+        let ttl = Duration::from_secs(5);
+        self.notice_banner_expires_at = Some(Instant::now() + ttl);
+        self.schedule_banner_wake(ttl + Duration::from_millis(50));
+    }
+
+    pub fn clear_error_banner(&mut self) {
+        self.error_banner = None;
+    }
+
+    pub fn clear_notice_banner(&mut self) {
+        self.notice_banner = None;
+        self.notice_banner_expires_at = None;
+        self.notice_banner_undo_for = None;
+        self.notice_banner_undo_id = None;
+    }
+
+    pub fn toggle_thread_card_pr_group(&mut self, group_key: &str) {
+        toggle_set(&mut self.thread_card_expanded_pr_groups, group_key);
+    }
+
+    /// Current Unix timestamp in milliseconds adjusted by the measured `serverTime - localTime`
+    /// clock offset (so remote servers' `Working` elapsed timers stay aligned to the exact second).
+    pub fn adjusted_epoch_ms(&self) -> i64 {
+        let local_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        local_ms.saturating_add(self.server_clock_offset_ms.unwrap_or(0))
+    }
+
+    /// Stable whole-second wall clock for UI rendering & `memo(...)` keys within a frame.
+    pub fn clock_now_secs(&self) -> i64 {
+        if self.last_working_tick_sec > 0 {
+            self.last_working_tick_sec
+        } else {
+            self.adjusted_epoch_ms().div_euclid(1000)
+        }
+    }
+
+    /// Refreshes `Working <elapsed>` / `Waiting <elapsed>` / `Working for <Xm Ys>` timers on
+    /// exact second boundaries (or exact `start + 60s` minute boundaries when all busy threads are
+    /// at least 60s and no timeline header displays seconds), scheduling `tx.wake_after` so Rune
+    /// never sleeps across a tick. Schedules zero timers (0% CPU/GPU) whenever idle.
+    pub fn poll_working_timers(&mut self, tx: &mut rune::Tx) -> bool {
+        let now_ms = self.adjusted_epoch_ms();
+        let now_secs = now_ms.div_euclid(1000);
+        let mut any_active = false;
+        let mut needs_1hz = false;
+        let mut next_minute_change_secs: Option<i64> = None;
+
+        for t in &self.threads {
+            if !t.is_working_or_waiting() {
+                continue;
+            }
+            any_active = true;
+            let start = if t.is_waiting() {
+                t.waiting_started_secs()
+            } else {
+                t.working_started_secs()
+            };
+            let actively_read_live =
+                (t.is_busy() || !t.pending_background_tasks.is_empty())
+                    && self.is_thread_actively_read(&t.id);
+            match start {
+                Some(s) if (now_secs - s) < 60 => {
+                    needs_1hz = true;
+                }
+                Some(_) if actively_read_live => {
+                    // Active timeline header shows `Working for Xm Ys` and `Waiting · ... 2m 30s`
+                    // with 1-second resolution.
+                    needs_1hz = true;
+                }
+                Some(s) => {
+                    let elapsed = (now_secs - s).max(0);
+                    let next_flip = s + ((elapsed / 60) + 1) * 60;
+                    next_minute_change_secs = Some(match next_minute_change_secs {
+                        Some(cur) => cur.min(next_flip),
+                        None => next_flip,
+                    });
+                }
+                None => {
+                    if actively_read_live {
+                        needs_1hz = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(active_tid) = self.selected_thread.as_deref() {
+            if self
+                .timelines
+                .get(active_tid)
+                .is_some_and(|items| {
+                    items.iter().any(|it| {
+                        matches!(
+                            it,
+                            TimelineItem::Subagent { status, .. }
+                                if crate::protocol::is_subagent_status_active(status)
+                        )
+                    })
+                })
+            {
+                any_active = true;
+                needs_1hz = true;
+            }
+            if let Some(side_tid) = self.active_right_panel_side_chat_id()
+                && self.is_thread_effectively_busy(side_tid)
+            {
+                any_active = true;
+                needs_1hz = true;
+            }
+        }
+
+        if !any_active {
+            // Keep relative ages fresh when the app wakes for user/network activity without
+            // scheduling background wakeups while completely idle.
+            if (now_secs / 60) != (self.last_working_tick_sec / 60) {
+                self.last_working_tick_sec = now_secs;
+                return true;
+            }
+            return false;
+        }
+
+        let delay = if needs_1hz {
+            let rem_ms = 1000 - now_ms.rem_euclid(1000);
+            Duration::from_millis((rem_ms as u64 + 4).clamp(16, 1008))
+        } else {
+            let target_ms = next_minute_change_secs
+                .map(|s| s.saturating_mul(1000))
+                .unwrap_or_else(|| ((now_secs / 60) + 1) * 60_000);
+            let rem_ms = target_ms.saturating_sub(now_ms).max(250);
+            Duration::from_millis((rem_ms as u64 + 50).clamp(250, 60_050))
+        };
+        tx.wake_after(delay);
+
+        let changed = if needs_1hz {
+            now_secs != self.last_working_tick_sec
+        } else {
+            // Re-render whenever any >=60s thread's displayed minute flips (relative to its own start)
+            // OR the wall-clock minute changes.
+            let prev = self.last_working_tick_sec;
+            (now_secs / 60) != (prev / 60)
+                || self.threads.iter().any(|t| {
+                    if !t.is_working_or_waiting() {
+                        return false;
+                    }
+                    let start = if t.is_waiting() {
+                        t.waiting_started_secs()
+                    } else {
+                        t.working_started_secs()
+                    };
+                    start.is_some_and(|s| ((now_secs - s) / 60) != ((prev - s) / 60))
+                })
+        };
+        if changed {
+            self.last_working_tick_sec = now_secs;
+        }
+        changed
+    }
+
+    pub fn poll_banners(&mut self) -> bool {
+        self.note_banners();
+        let now = Instant::now();
+        let copied = self.poll_copied_notification(now);
+        if self.notice_banner_expires_at.is_some_and(|dl| now >= dl) {
+            self.clear_notice_banner();
+            return true;
+        }
+        copied
+    }
+
+    /// Hydrates non-secret workspace metadata from the local `0600` warm cache on cold start so
+    /// frame 1 paints projects, threads, and PR counts immediately while live sync connects.
+    pub fn hydrate_warm_cache(&mut self, expected_env_id: &str) {
+        if expected_env_id.is_empty() {
+            return;
+        }
+        let Some(cache) = load_warm_cache() else {
+            return;
+        };
+        if cache.environment_id != expected_env_id {
+            return;
+        }
+        if !cache.environment_label.is_empty() {
+            self.environment.environment_id = cache.environment_id;
+            self.environment.label = cache.environment_label;
+        }
+        if self.projects.is_empty() && !cache.projects.is_empty() {
+            self.projects = cache.projects;
+        }
+        if self.threads.is_empty() && !cache.threads.is_empty() {
+            self.threads = cache.threads;
+            self.selected_thread = pick_initial_thread(&self.threads).map(|t| t.id.clone());
+        }
+        if self.pull_requests.is_empty() && !cache.pull_requests.is_empty() {
+            self.pull_requests = cache.pull_requests;
+        }
+        if self.pr_viewers.is_empty() && !cache.pr_viewers.is_empty() {
+            self.pr_viewers = cache.pr_viewers;
+        }
+        if self.issues.is_empty() && !cache.issues.is_empty() {
+            self.issues = cache.issues;
+        }
+        self.show_queued_changes();
+        self.restore_drafts();
+        self.hydrate_cached_thread_pages(expected_env_id);
+        self.sync_active_workspace();
+    }
+
+    pub fn hydrate_cached_thread_pages(&mut self, expected_env_id: &str) {
+        if expected_env_id.is_empty() {
+            return;
+        }
+        let store = load_cached_thread_pages(expected_env_id);
+        for (tid, entry) in store.pages {
+            let should_insert = self
+                .cached_thread_pages
+                .get(&tid)
+                .is_none_or(|cur| entry.detail.snapshot_sequence > cur.snapshot_sequence);
+            if should_insert {
+                self.recent_activity.record(expected_env_id, &tid,
+                    crate::protocol::ThreadActivity::from_projection(&tid, &entry.detail.projection));
+                self.cached_thread_pages.insert(tid, entry.detail);
+            }
+        }
+    }
+
+    pub fn is_thread_actively_read(&self, thread_id: &str) -> bool {
+        if self.selected_thread.as_deref() == Some(thread_id) {
+            return true;
+        }
+        if self.popout_threads.contains_key(thread_id) {
+            return true;
+        }
+        self.is_side_chat_actively_visible(thread_id)
+    }
+
+    pub fn any_window_focused(&self) -> bool {
+        self.window_focused || !self.focused_popout_windows.is_empty()
+    }
+
+    /// The Dock badge while r3 is in the background: threads in the inbox that need you, have a
+    /// subagent or side chat that does, or finished while you were away. Mirrors
+    /// `apps/desktop/src/ipc/methods/notificationBadge.ts`.
+    pub fn dock_badge_count(&self) -> u32 {
+        let asks = self.child_asks();
+        let count = self
+            .threads
+            .iter()
+            .filter(|t| {
+                t.is_in_inbox()
+                    && (t.needs_attention()
+                        || self.thread_completed_unseen.contains(&t.id)
+                        || asks.contains_key(t.id.as_str()))
+            })
+            .count()
+            + self.threads_to_look_at_elsewhere();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Syncs the native macOS Dock / taskbar badge: hidden while any app window has focus,
+    /// showing `dock_badge_count()` when unfocused. Deduplicates OS calls.
+    pub fn sync_dock_badge(&mut self) {
+        let target = if self.any_window_focused() {
+            None
+        } else {
+            let n = self.dock_badge_count();
+            (n > 0).then_some(n)
+        };
+        if target == self.last_applied_dock_badge {
+            return;
+        }
+        self.last_applied_dock_badge = target;
+        if cfg!(test) || self.bridge.is_none() {
+            return;
+        }
+        let _ = rune::taskbar::set_app_badge(target);
+    }
+
+    pub fn handle_window_focus(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if focused {
+            self.see_threads_on_screen();
+            // The user may have been in System Settings.
+            self.alerts.ask_permission_state();
+        } else {
+            self.esc_stop = None;
+            self.quit_hold.focus_lost();
+        }
+        self.recap_focus_at(focused, jiff::Zoned::now());
+        self.sync_dock_badge();
+    }
+
+    pub fn handle_power_event(&mut self, event: rune::PowerEvent) {
+        if matches!(event, rune::PowerEvent::WillSleep | rune::PowerEvent::ScreenLocked) && self.bridge.is_some() {
+            self.recent_activity.flush(true);
+        }
+        self.recap_power_at(event, jiff::Zoned::now());
+        match event {
+            rune::PowerEvent::DidWake { .. }
+            | rune::PowerEvent::ScreenUnlocked
+            | rune::PowerEvent::SessionActive => {
+                if !matches!(self.connection, ConnectionState::Disconnected)
+                    && let Some(bridge) = self.bridge.as_ref()
+                {
+                    bridge.send(ClientCommand::WakeProbe);
+                }
+                self.wake_other_servers();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_network_change(&mut self, status: rune::NetworkStatus) {
+        let prev = self.last_network_online;
+        self.last_network_online = Some(status.online);
+        if status.online && prev != Some(true) {
+            if !matches!(self.connection, ConnectionState::Disconnected)
+                && let Some(bridge) = self.bridge.as_ref()
+            {
+                bridge.send(ClientCommand::WakeProbe);
+            }
+            self.wake_other_servers();
+            if self.cloud_account().is_some()
+                && (self.cloud_environments_error.is_some() || self.cloud_environments.is_empty())
+            {
+                self.cloud_refresh_environments();
+            }
+        }
+    }
+
+    pub fn handle_reopen(&mut self, tx: &mut rune::Tx) {
+        tx.focus_window("main");
+        self.window_focused = true;
+        self.sync_dock_badge();
+    }
+
+    pub fn handle_open_url(&mut self, url: &str, tx: &mut rune::Tx) {
+        tx.focus_window("main");
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // Handle `t3://thread/<id>` or `r3://thread/<id>` deep links.
+        if let Some(tid) = trimmed
+            .strip_prefix("t3://thread/")
+            .or_else(|| trimmed.strip_prefix("r3://thread/"))
+            .map(|rest| rest.split(['?', '#']).next().unwrap_or("").trim())
+            .filter(|id| !id.is_empty())
+        {
+            self.select_thread(tid.to_owned());
+            self.apply_pending_layout_effects(tx);
+            return;
+        }
+        // Handle pairing URLs (`https://.../pair#token=...` or `t3code://pair?pairingUrl=...`).
+        // Pre-fill and open the Connect modal so the user explicitly reviews the target server
+        // before transmitting a pairing code or switching servers.
+        if let Some((base_url, code)) = crate::client::parse_pairing_url(trimmed) {
+            self.server_url = TextEdit::new(base_url);
+            self.credential = TextEdit::new(code);
+            self.auth_mode = AuthMode::PairingCode;
+            self.connect_tab = ConnectModalTab::Direct;
+            self.open_modal(ActiveModal::Connect);
+        }
+    }
+
+    pub fn on_app_quit(&mut self) {
+        self.leave_server_for_good();
+        if self.bridge.is_some() {
+            // Preserve a prior workday's timestamp if quitting before the morning check runs.
+            let now = jiff::Zoned::now();
+            if self.may_overwrite_last_active(&now) {
+                self.persisted.last_active_epoch_secs = Some(now.timestamp().as_second());
+                self.save_persisted();
+            }
+            crate::storage::flush_credential_vault();
+            self.save_drafts();
+            self.draft_keeper.files.finish();
+            self.recent_activity.flush(true);
+        }
+        self.last_applied_dock_badge = None;
+        if !cfg!(test) {
+            let _ = rune::taskbar::set_app_badge(None);
+        }
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::StopLocalServer);
+        }
+        crate::webview::cleanup_artifact_temp_dir();
+    }
+
+    /// True when the active connection targets a local loopback server directly (not via a remote
+    /// host or SSH tunnel), meaning workspace paths can be dragged natively as local filesystem URLs.
+    pub fn is_local_unproxied_server(&self) -> bool {
+        if self.active_ssh_tunnel.is_some() {
+            return false;
+        }
+        let base_url = match &self.connection {
+            ConnectionState::Connected { base_url, .. } => base_url.as_str(),
+            ConnectionState::Connecting(base_url) => base_url.as_str(),
+            ConnectionState::Offline { .. } | ConnectionState::Disconnected => return false,
+        };
+        let host = url::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+        matches!(host.as_deref(), Some("localhost" | "127.0.0.1" | "::1" | "[::1]"))
+    }
+
+    /// Resolves a workspace-relative path to a verified local file on disk when connected directly
+    /// to a local server. Rejects absolute paths, `..` traversal, and symlink escapes outside the
+    /// workspace root.
+    pub fn local_drag_file_path(&self, relative_path: &str) -> Option<std::path::PathBuf> {
+        if !self.is_local_unproxied_server() {
+            return None;
+        }
+        let rel_trimmed = relative_path.trim();
+        if rel_trimmed.is_empty()
+            || rel_trimmed.starts_with('/')
+            || rel_trimmed.starts_with('\\')
+        {
+            return None;
+        }
+        let rel = std::path::Path::new(rel_trimmed);
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        let root_str = self.active_workspace_cwd()?;
+        let root = std::path::Path::new(&root_str);
+        let full = root.join(rel);
+        if !full.exists() {
+            return None;
+        }
+        if let (Ok(canon_root), Ok(canon_full)) = (root.canonicalize(), full.canonicalize()) {
+            if !canon_full.starts_with(&canon_root) {
+                return None;
+            }
+            return Some(canon_full);
+        }
+        None
+    }
+
+    /// Builds a native OS drag payload for a workspace file (Finder, editors, Slack, etc.).
+    /// Uses a real local file reference when connected directly to a local server, and falls back
+    /// to a lazy promised file for loaded remote files.
+    pub fn drag_item_for_workspace_file(&self, relative_path: &str) -> Option<rune::DragItem> {
+        if let Some(local_path) = self.local_drag_file_path(relative_path) {
+            return Some(rune::DragItem::new().file(local_path));
+        }
+        let trimmed = relative_path.trim();
+        if trimmed.is_empty() || trimmed.contains("..") {
+            return None;
+        }
+        if self.selected_file.as_deref() == Some(trimmed) && !self.selected_file_contents.is_empty() {
+            let leaf = trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("file.txt")
+                .to_owned();
+            let bytes = self.selected_file_contents.as_bytes().to_vec();
+            return Some(rune::DragItem::new().promise_bytes(leaf, move || Ok(bytes)));
+        }
+        None
+    }
+
+    /// Opens (or focuses) a standalone shared native window for `thread_id`.
+    pub fn pop_out_thread(&mut self, thread_id: &str, tx: &mut rune::Tx) {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let key = crate::ui::popout::popout_window_key(tid);
+        if let Some(handle) = self.popout_threads.get(tid) {
+            if !handle.is_closed() {
+                handle.raise();
+                tx.focus_window(key);
+                return;
+            }
+            self.popout_threads.remove(tid);
+        }
+
+        if !self.timelines.contains_key(tid) {
+            let _ = self.try_hydrate_thread_from_cache(tid);
+        }
+        self.send_live(ClientCommand::SubscribeSideThread(tid.to_owned()));
+        let title = self
+            .all_threads_iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("{t} — r3"))
+            .unwrap_or_else(|| "Thread — r3".to_owned());
+
+        let spec = rune::SharedWindowSpec::new(
+            key,
+            title,
+            (760.0, 680.0),
+            crate::ui::popout::popout_thread_view,
+        )
+        .min_size((480.0, 420.0))
+        .chrome(POPOUT_WINDOW_CHROME)
+        .on_focus(|s, focused, tx| s.handle_popout_focus(focused, tx))
+        .on_close(|s, tx| s.handle_popout_closed(tx));
+
+        let handle = tx.open_shared_window(spec);
+        self.popout_threads.insert(tid.to_owned(), handle);
+        self.mark_thread_opened(tid);
+        self.sync_dock_badge();
+    }
+
+    pub fn focus_thread_in_main(&mut self, thread_id: &str, tx: &mut rune::Tx) {
+        self.select_thread(thread_id.to_owned());
+        self.active_tab = WorkspaceTab::Chat;
+        self.apply_pending_layout_effects(tx);
+        tx.focus_window("main");
+        self.window_focused = true;
+        self.sync_dock_badge();
+    }
+
+    pub fn handle_popout_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
+        let Some(tid) = tx
+            .window_key()
+            .and_then(crate::ui::popout::thread_id_from_window_key)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if focused {
+            self.focused_popout_windows.insert(tid.clone());
+            self.mark_thread_visited(&tid);
+        } else {
+            self.focused_popout_windows.remove(&tid);
+            self.quit_hold.focus_lost();
+        }
+        self.sync_dock_badge();
+    }
+
+    pub fn handle_popout_closed(&mut self, tx: &mut rune::Tx) {
+        let Some(tid) = tx
+            .window_key()
+            .and_then(crate::ui::popout::thread_id_from_window_key)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.popout_threads.remove(&tid);
+        if self
+            .pending_rollback
+            .as_ref()
+            .is_some_and(|p| p.in_popout && p.target.thread_id == tid)
+        {
+            self.pending_rollback = None;
+        }
+        self.runtime_requests.popout_reviews.remove(&tid);
+        self.focused_popout_windows.remove(&tid);
+        // Keep an unsent reply separate from any draft in the main window.
+        if let Some(edit) = self.popout_composers.get_mut(&tid) {
+            edit.focused = false;
+            if edit.text.trim().is_empty() {
+                self.popout_composers.remove(&tid);
+            }
+        }
+        let kept_in_right_panel = self.right_panel_by_thread.values().any(|st| {
+            st.surfaces.iter().any(|sf| {
+                matches!(
+                    &sf.kind,
+                    RightPanelSurfaceKind::SideChat { thread_id, .. }
+                        | RightPanelSurfaceKind::Subagent { thread_id, .. }
+                        if thread_id == &tid
+                )
+            })
+        });
+        if !kept_in_right_panel {
+            self.send_live(ClientCommand::UnsubscribeSideThread(tid));
+        }
+        self.sync_dock_badge();
+    }
+
+    /// Detects listed threads that stopped working while off-screen and queues background HTTP
+    /// `/bounded` fetches (never WS subscriptions) so they open instantaneously from a saved copy.
+    pub fn detect_and_prefetch_idle_threads(&mut self) {
+        let mut excluded: HashSet<String> = HashSet::new();
+        if let Some(ref sel) = self.selected_thread {
+            excluded.insert(sel.clone());
+        }
+        if let Some(side) = self.active_right_panel_side_chat_id() {
+            excluded.insert(side.to_owned());
+        }
+        for tid in self.popout_threads.keys() {
+            excluded.insert(tid.clone());
+        }
+        let idle = threads_that_went_idle(&mut self.seen_thread_runs, &self.threads, &excluded);
+        if idle.is_empty() || !self.connection.is_live() {
+            return;
+        }
+        let to_fetch: Vec<String> = idle
+            .into_iter()
+            .filter(|tid| !self.in_flight_idle_prefetches.contains(tid))
+            .collect();
+        if to_fetch.is_empty() {
+            return;
+        }
+        for tid in &to_fetch {
+            self.in_flight_idle_prefetches.insert(tid.clone());
+        }
+        self.send_live(ClientCommand::PrefetchIdleThreadSnapshots(to_fetch));
+    }
+
+    /// Quietly pre-warms the top 5 most recent visible uncached threads once per connection
+    /// via serialized background HTTP `/bounded` fetches so first clicks open instantaneously.
+    pub fn prewarm_top_inbox_threads(&mut self) {
+        if !self.connection.is_live() || self.environment.environment_id.is_empty() {
+            return;
+        }
+        if self.initial_inbox_prewarmed_env.as_deref()
+            == Some(self.environment.environment_id.as_str())
+        {
+            return;
+        }
+        self.initial_inbox_prewarmed_env = Some(self.environment.environment_id.clone());
+        let parts = self.partition_lab_threads();
+        let mut candidates: Vec<String> = Vec::with_capacity(5);
+        for thr in parts
+            .pinned
+            .into_iter()
+            .chain(parts.active)
+            .chain(parts.working)
+        {
+            if candidates.len() >= 5 {
+                break;
+            }
+            if self.should_prefetch_thread(&thr.id)
+                && !candidates.iter().any(|existing| existing == &thr.id)
+            {
+                candidates.push(thr.id.clone());
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        for tid in &candidates {
+            self.in_flight_idle_prefetches.insert(tid.clone());
+        }
+        self.send_live(ClientCommand::PrefetchIdleThreadSnapshots(candidates));
+    }
+
+    /// Hydrates `thread_id`'s timeline from a saved background copy if not already in memory,
+    /// returning its `snapshot_sequence` so the subsequent `subscribeThread` resumes incrementally.
+    pub fn try_hydrate_thread_from_cache(&mut self, thread_id: &str) -> Option<u64> {
+        if self.timelines.contains_key(thread_id) {
+            return None;
+        }
+        let detail = self.cached_thread_pages.get(thread_id)?.clone();
+        let seq = detail.snapshot_sequence;
+        let shell_hint = detail.projection.to_thread_shell();
+        let subagents = detail.projection.projected_subagents();
+        self.upsert_projection_meta(thread_id, shell_hint, subagents);
+        self.thread_sequences
+            .entry(thread_id.to_owned())
+            .and_modify(|cur| *cur = (*cur).max(seq))
+            .or_insert(seq);
+        self.hydrate_thread_projection(thread_id, &detail);
+        Some(seq)
+    }
+
+    pub(super) fn persist_warm_cache(&self) {
+        if self.bridge.is_none() || self.environment.environment_id.is_empty() {
+            return;
+        }
+        let cache = WarmWorkspaceCache {
+            environment_id: self.environment.environment_id.clone(),
+            environment_label: self.environment.label.clone(),
+            projects: self.projects.clone(),
+            // Threads that aren't on the server are kept with their drafts.
+            // Strip message preview text so warm-cache.json retains metadata only.
+            threads: self
+                .threads
+                .iter()
+                .filter(|t| !self.draft_threads.contains(&t.id))
+                .map(|t| {
+                    let mut shell = t.clone();
+                    shell.latest_visible_message = None;
+                    shell
+                })
+                .collect(),
+            pull_requests: self.pull_requests.clone(),
+            pr_viewers: self.pr_viewers.clone(),
+            issues: self.issues.clone(),
+            cached_server_config: None,
+        };
+        save_warm_cache_async(cache);
+    }
+
+    pub(super) fn remember_model_selection(&mut self, selection: &ModelSelection) {
+        if selection.model.trim().is_empty() {
+            return;
+        }
+        let key = Self::model_favorite_key(selection.provider_label(), &selection.model);
+        if let Some(opts) = selection.options.as_ref().filter(|v| !v.is_null()) {
+            self.persisted.sticky_model_options.insert(key, opts.clone());
+        }
+        self.persisted.last_model_selection = Some(selection.clone());
+        self.save_persisted();
+    }
+
+    /// Resolves options when picking a model: keeps current options when re-clicking the same
+    /// model, otherwise restores any sticky per-model options saved earlier (e.g. `Extra` / `xhigh`).
+    pub(super) fn resolve_sticky_model_selection(
+        &self,
+        mut selection: ModelSelection,
+        current: Option<&ModelSelection>,
+    ) -> ModelSelection {
+        if selection.options.is_none() {
+            let same_model = current.is_some_and(|c| {
+                c.model == selection.model && c.provider_label() == selection.provider_label()
+            });
+            if same_model
+                && let Some(opts) = current.and_then(|c| c.options.clone())
+            {
+                selection.options = Some(opts);
+            } else {
+                let key = Self::model_favorite_key(selection.provider_label(), &selection.model);
+                if let Some(saved_opts) = self.persisted.sticky_model_options.get(&key) {
+                    selection.options = Some(saved_opts.clone());
+                }
+            }
+        }
+        selection
+    }
+
+    pub(super) fn preferred_new_thread_model(&self, project: &ProjectShell) -> ModelSelection {
+        let base = self
+            .persisted
+            .last_model_selection
+            .clone()
+            .filter(|m| !m.model.trim().is_empty())
+            .or_else(|| {
+                self.active_thread()
+                    .map(|t| t.model_selection.clone())
+                    .filter(|m| !m.model.trim().is_empty())
+            })
+            .or_else(|| project.default_model_selection.clone())
+            .or_else(|| self.available_models().into_iter().next().map(|(_, sel)| sel))
+            .unwrap_or_else(|| ModelSelection::new("claude-code", "claude-sonnet-4-6"));
+        self.resolve_sticky_model_selection(base, None)
+    }
+
+    pub fn all_threads_iter(&self) -> impl Iterator<Item = &ThreadShell> {
+        self.threads.iter().chain(self.archived_threads.iter())
+    }
+
+    pub fn subagent_record_for(
+        &self,
+        parent_tid: &str,
+        subagent_id: Option<&str>,
+        child_thread_id: Option<&str>,
+    ) -> Option<&crate::protocol::ProjectedSubagent> {
+        let list = self.thread_subagents.get(parent_tid)?;
+        subagent_id
+            .and_then(|sid| list.iter().rev().find(|s| s.id == sid))
+            .or_else(|| {
+                child_thread_id.and_then(|cid| {
+                    list.iter()
+                        .rev()
+                        .find(|s| s.child_thread_id.as_deref() == Some(cid))
+                })
+            })
+    }
+
+    pub fn subagent_record_for_child(
+        &self,
+        child_thread_id: &str,
+    ) -> Option<&crate::protocol::ProjectedSubagent> {
+        if let Some(parent_id) = self
+            .thread_by_id(child_thread_id)
+            .and_then(|t| t.lineage.as_ref())
+            .and_then(|l| l.parent_thread_id.as_deref())
+            && let Some(rec) = self.subagent_record_for(parent_id, None, Some(child_thread_id))
+        {
+            return Some(rec);
+        }
+        self.thread_subagents.values().find_map(|list| {
+            list.iter()
+                .rev()
+                .find(|s| s.child_thread_id.as_deref() == Some(child_thread_id))
+        })
+    }
+
+    /// True when `thread_id` is running/waiting either via its own `ThreadShell` or via its
+    /// parent thread's live `projection.subagents` record (needed for runless provider-native subagents).
+    pub fn is_thread_effectively_busy(&self, thread_id: &str) -> bool {
+        if self
+            .thread_by_id(thread_id)
+            .is_some_and(ThreadShell::is_busy)
+        {
+            return true;
+        }
+        self.subagent_record_for_child(thread_id)
+            .is_some_and(|sub| crate::protocol::is_subagent_status_active(&sub.status))
+    }
+
+    pub(super) fn upsert_projection_meta(
+        &mut self,
+        thread_id: &str,
+        shell_hint: Option<ThreadShell>,
+        subagents: Vec<crate::protocol::ProjectedSubagent>,
+    ) {
+        if let Some(hint) = shell_hint
+            && !hint.id.is_empty()
+        {
+            if let Some(existing) = self.threads.iter_mut().find(|t| t.id == hint.id) {
+                if existing.creation_source.is_none() && hint.creation_source.is_some() {
+                    existing.creation_source = hint.creation_source.clone();
+                }
+                if existing.lineage.is_none() && hint.lineage.is_some() {
+                    existing.lineage = hint.lineage.clone();
+                }
+                if existing.title.trim().is_empty() && !hint.title.trim().is_empty() {
+                    existing.title = hint.title.clone();
+                }
+                if existing
+                    .worktree_path
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+                    && hint
+                        .worktree_path
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                {
+                    existing.worktree_path = hint.worktree_path.clone();
+                }
+                if hint.branch.as_deref().is_some_and(|b| !b.trim().is_empty())
+                    && (existing.branch.as_deref().is_none_or(|b| b.trim().is_empty())
+                        || existing.worktree_path == hint.worktree_path)
+                {
+                    existing.branch = hint.branch.clone();
+                }
+                let updated_shell = existing.clone();
+                // Provider-native subagents have runless root_turn nodes whose status is authoritative.
+                if existing.is_provider_native_subagent() || hint.is_provider_native_subagent() {
+                    existing.status = hint.status.clone();
+                    if hint.activity_run_status.is_some() {
+                        existing.activity_run_status = hint.activity_run_status.clone();
+                    }
+                    if hint.activity_run_started_at.is_some() {
+                        existing.activity_run_started_at = hint.activity_run_started_at.clone();
+                    }
+                    if hint.latest_run_completed_at.is_some() {
+                        existing.latest_run_completed_at = hint.latest_run_completed_at.clone();
+                    }
+                }
+                self.clear_pending_worktree_if_resolved(&updated_shell);
+            } else if !self.archived_threads.iter().any(|t| t.id == hint.id) {
+                // Hydrate unlisted subagent/child shells omitted by `omitIdleSubagents=1`.
+                // `ThreadShell::is_listed()` excludes subagents so they never leak into the sidebar.
+                self.threads.push(hint);
+            }
+        }
+        if !subagents.is_empty() {
+            for sub in &subagents {
+                if let Some(cid) = sub.child_thread_id.as_deref() {
+                    self.sync_subagent_child_shell(cid, sub);
+                }
+            }
+            if let Some(items) = self.timelines.get_mut(thread_id) {
+                crate::protocol::reconcile_subagent_items(items, &subagents);
+            }
+            self.thread_subagents.insert(thread_id.to_owned(), subagents);
+        }
+    }
+
+    pub(super) fn sync_subagent_child_shell(
+        &mut self,
+        child_thread_id: &str,
+        sub: &crate::protocol::ProjectedSubagent,
+    ) {
+        let Some(slot) = self.threads.iter_mut().find(|t| t.id == child_thread_id) else {
+            return;
+        };
+        if !slot.is_provider_native_subagent() && sub.origin.as_deref() != Some("provider_native") {
+            return;
+        }
+        if slot.creation_source.is_none() && sub.origin.as_deref() == Some("provider_native") {
+            slot.creation_source = Some("provider".to_owned());
+        }
+        apply_root_node_status(
+            slot,
+            &sub.status,
+            sub.started_at.as_deref(),
+            sub.completed_at.as_deref(),
+        );
+    }
+
+    pub fn active_thread(&self) -> Option<&ThreadShell> {
+        let id = self.selected_thread.as_deref()?;
+        self.all_threads_iter().find(|t| t.id == id)
+    }
+
+    pub fn active_thread_mut(&mut self) -> Option<&mut ThreadShell> {
+        let id = self.selected_thread.clone()?;
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+            return Some(t);
+        }
+        self.archived_threads.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn project_for(&self, project_id: &str) -> Option<&ProjectShell> {
+        self.projects.iter().find(|p| p.id == project_id)
+    }
+
+    /// Whether `thread_id` is currently waiting for a freshly requested Git worktree to be created.
+    /// Draft threads stay `false` so the Draft Hero still loads `vcs_refs` from the project root.
+    pub fn is_thread_preparing_worktree(&self, thread_id: &str) -> bool {
+        if self.draft_threads.contains(thread_id) {
+            return false;
+        }
+        let Some(thr) = self.thread_by_id(thread_id) else {
+            return false;
+        };
+        if thr
+            .worktree_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return false;
+        }
+        self.in_flight_launches
+            .get(thread_id)
+            .is_some_and(|l| l.use_worktree)
+            || self.pending_worktree_base.contains_key(thread_id)
+            || self
+                .worktree_setups
+                .get(thread_id)
+                .is_some_and(|s| matches!(s.phase.as_str(), "running" | "failed"))
+            || thr.effective_runtime_status() == "preparing"
+    }
+
+    pub fn is_active_thread_preparing_worktree(&self) -> bool {
+        self.selected_thread
+            .as_deref()
+            .is_some_and(|tid| self.is_thread_preparing_worktree(tid))
+    }
+
+    /// Best known branch or base ref for a thread whose worktree is still being prepared.
+    pub fn thread_preparing_worktree_base(&self, thread_id: &str) -> Option<&str> {
+        self.worktree_setups
+            .get(thread_id)
+            .and_then(|s| s.branch.as_deref().or(s.base_ref.as_deref()))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.pending_worktree_base
+                    .get(thread_id)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.in_flight_launches
+                    .get(thread_id)
+                    .and_then(|l| l.worktree_base_ref.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+
+    /// Concise status label for the branch row while a worktree is still being created.
+    pub fn preparing_worktree_branch_label(&self) -> String {
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return "Creating worktree…".to_owned();
+        };
+        if self
+            .worktree_setups
+            .get(tid)
+            .is_some_and(|snap| snap.phase == "failed")
+        {
+            return "Worktree setup failed".to_owned();
+        }
+        if let Some(claimed) = self
+            .worktree_setups
+            .get(tid)
+            .and_then(|snap| snap.branch.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("Creating {claimed}…");
+        }
+        if let Some(base) = self
+            .thread_preparing_worktree_base(tid)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("HEAD"))
+        {
+            let short = base.strip_prefix("refs/remotes/").unwrap_or(base);
+            return format!("Creating from {short}…");
+        }
+        "Creating worktree…".to_owned()
+    }
+
+    pub(super) fn clear_pending_worktree_if_resolved(&mut self, thread: &ThreadShell) {
+        let has_wt = thread
+            .worktree_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        let setup_active = self
+            .worktree_setups
+            .get(&thread.id)
+            .is_some_and(|s| matches!(s.phase.as_str(), "running" | "failed"));
+        let still_launching = self.in_flight_launches.contains_key(&thread.id);
+        let still_preparing = matches!(
+            thread.effective_runtime_status(),
+            "preparing" | "starting" | "queued"
+        );
+        if has_wt || (!still_launching && !setup_active && !still_preparing) {
+            self.pending_worktree_base.remove(&thread.id);
+        }
+    }
+
+    /// Resolves which project owns `cwd` (either as `workspace_root` or as any thread's worktree).
+    pub(super) fn project_id_for_cwd(&self, cwd: &str) -> Option<String> {
+        if let Some(proj) = self.projects.iter().find(|p| p.workspace_root == cwd) {
+            return Some(proj.id.clone());
+        }
+        if let Some(thr) = self
+            .all_threads_iter()
+            .find(|t| t.worktree_path.as_deref() == Some(cwd))
+        {
+            return Some(thr.project_id.clone());
+        }
+        None
+    }
+
+    pub(super) fn remember_project_default_branch_from_refs(&mut self, cwd: &str, refs: &[VcsRef]) {
+        let Some(project_id) = self.project_id_for_cwd(cwd) else {
+            return;
+        };
+        let default_name = refs
+            .iter()
+            .find(|r| r.is_default && !r.name.trim().is_empty())
+            .map(|r| r.name.trim().to_owned())
+            .or_else(|| {
+                ["main", "master", "origin/main", "origin/master"]
+                    .into_iter()
+                    .find_map(|preferred| {
+                        refs.iter()
+                            .find(|r| r.name == preferred)
+                            .map(|r| r.name.clone())
+                    })
+            });
+        if let Some(name) = default_name {
+            self.project_default_branches.insert(project_id, name);
+        }
+    }
+
+    pub(super) fn seed_project_default_branch_from_status(
+        &mut self,
+        cwd: &str,
+        status: &VcsStatus,
+    ) {
+        let Some(base) = status
+            .branch_changes
+            .as_ref()
+            .and_then(|b| b.base_ref.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(project_id) = self.project_id_for_cwd(cwd) else {
+            return;
+        };
+        let normalized = base
+            .strip_prefix("refs/remotes/origin/")
+            .or_else(|| base.strip_prefix("origin/"))
+            .unwrap_or(base)
+            .trim();
+        if !normalized.is_empty() {
+            self.project_default_branches
+                .entry(project_id)
+                .or_insert_with(|| normalized.to_owned());
+        }
+    }
+
+    pub fn active_workspace_cwd(&self) -> Option<String> {
+        if let Some(thr) = self.active_thread() {
+            if let Some(wt) = thr.worktree_path.as_deref().filter(|s| !s.is_empty()) {
+                return Some(wt.to_owned());
+            }
+            if self.is_thread_preparing_worktree(&thr.id) {
+                return None;
+            }
+            return self
+                .project_for(&thr.project_id)
+                .map(|proj| proj.workspace_root.clone())
+                .filter(|s| !s.is_empty());
+        }
+        self.projects
+            .first()
+            .map(|p| p.workspace_root.clone())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn active_timeline(&self) -> &[TimelineItem] {
+        let Some(id) = self.selected_thread.as_deref() else {
+            return &[];
+        };
+        self.timelines.get(id).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The agent on the server that a thread with this model runs on.
+    pub fn provider_of(&self, selection: &ModelSelection) -> Option<&ServerProvider> {
+        let provider = selection.provider_label();
+        self.providers
+            .iter()
+            .find(|p| p.instance_id == provider)
+            .or_else(|| self.providers.iter().find(|p| p.driver == provider))
+    }
+
+    /// The name people know a model by, or its id when the server didn't list it.
+    pub fn model_name(&self, selection: &ModelSelection) -> String {
+        let provider = selection.provider_label();
+        self.providers
+            .iter()
+            .find(|p| p.instance_id == provider || p.driver == provider)
+            .and_then(|p| p.models.iter().find(|m| m.slug == selection.model))
+            .map(|m| m.short_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&m.name))
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| selection.display_label(), str::to_owned)
+    }
+
+    /// [`Self::model_name`] for a model id on its own, as usage reports it.
+    pub fn model_name_for_slug(&self, slug: &str) -> String {
+        self.providers
+            .iter()
+            .flat_map(|p| &p.models)
+            .find(|m| m.slug == slug && !m.name.is_empty())
+            .map_or_else(|| slug.to_owned(), |m| m.name.clone())
+    }
+
+    pub fn available_models(&self) -> Vec<(String, ModelSelection)> {
+        let mut out = Vec::new();
+        // The first one is what a new thread starts with, so what can't run comes last.
+        let mut providers: Vec<_> = self.providers.iter().filter(|p| p.is_usable()).collect();
+        providers.sort_by_key(|p| p.health().cannot_run());
+        for p in providers {
+            for m in &p.models {
+                if m.is_legacy == Some(true) {
+                    continue;
+                }
+                let label = format!("{} · {}", p.label(), m.short_name.as_deref().unwrap_or(&m.name));
+                out.push((label, ModelSelection::new(&p.instance_id, &m.slug)));
+            }
+        }
+        if out.is_empty() {
+            out.push((
+                "Claude Code · Sonnet 4.6".to_owned(),
+                ModelSelection::new("claude-code", "claude-sonnet-4-6"),
+            ));
+            out.push((
+                "Codex · GPT-5.4".to_owned(),
+                ModelSelection::new("codex", "gpt-5.4"),
+            ));
+        }
+        out
+    }
+
+    pub fn toggle_project_collapsed(&mut self, project_id: &str) {
+        toggle_set(&mut self.collapsed_projects, project_id);
+    }
+
+    pub fn toggle_reasoning(&mut self, id: &str) {
+        toggle_set(&mut self.expanded_reasoning, id);
+    }
+
+    pub fn toggle_command(&mut self, id: &str) {
+        toggle_set(&mut self.expanded_commands, id);
+    }
+
+    pub fn toggle_command_output(&mut self, id: &str) {
+        if !self.expanded_command_outputs.remove(id) {
+            self.expanded_command_outputs.insert(id.to_owned());
+        }
+    }
+
+    /// Opens or closes a command that runs.
+    pub fn toggle_live_command(&mut self, id: &str) {
+        self.toggle_command(id);
+        if self.expanded_commands.contains(id) {
+            self.commands_read_live.insert(id.to_owned());
+        } else {
+            self.commands_read_live.remove(id);
+        }
+    }
+
+    pub fn toggle_work_group(&mut self, id: &str) {
+        toggle_set(&mut self.expanded_work_groups, id);
+    }
+
+    /// Like [`Self::toggle_work_group`], for a group that may be open for the commands in
+    /// `read_live`.
+    pub fn toggle_command_group(&mut self, id: &str, read_live: &[String]) {
+        if read_live.is_empty() {
+            self.toggle_work_group(id);
+            return;
+        }
+        self.expanded_work_groups.remove(id);
+        for command in read_live {
+            self.commands_read_live.remove(command);
+        }
+    }
+
+    pub fn toggle_todo(&mut self, id: &str) {
+        toggle_set(&mut self.expanded_todos, id);
+    }
+}

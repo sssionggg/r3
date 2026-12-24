@@ -1,0 +1,1212 @@
+#![forbid(unsafe_code)]
+
+use rune::{Cursor, El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown, Placement,
+    SegmentedControl, Switch, TextArea, TextInput,
+};
+use serde_json::Value;
+
+use crate::app::{
+    AppState, DeleteTarget, FeedState, RefreshTarget, TaskForm, TaskRepeat, TaskWorkspace,
+    open_external_url, workflow_reason_key,
+};
+use crate::protocol::{ScheduledTaskSummary, WorkflowQuestion, format_next_run_in};
+use crate::ui::custom::kit::solid;
+use crate::ui::theme::{
+    Button, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_TRASH, TabStop as _, count_label,
+    field_kit, icon_tooltip, meta_text, refresh_icon_button, scroll_pane, sentence_case,
+    small_button, status_label, status_text, switch_kit,
+};
+
+const DAYS: [(&str, &str); 7] = [
+    ("Sun", "Sunday"),
+    ("Mon", "Monday"),
+    ("Tue", "Tuesday"),
+    ("Wed", "Wednesday"),
+    ("Thu", "Thursday"),
+    ("Fri", "Friday"),
+    ("Sat", "Saturday"),
+];
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    count_label(n, one, many)
+}
+
+struct TaskPickerTrigger {
+    key: &'static str,
+    aria_label: &'static str,
+    value: Option<String>,
+    placeholder: &'static str,
+    open: bool,
+    disabled: bool,
+    on_press: fn(&mut AppState, &mut Tx),
+}
+
+fn new_task_picker_trigger(spec: TaskPickerTrigger, k: &Kit) -> El {
+    let c = &k.c;
+    let has_value = spec.value.is_some();
+    let display = spec.value.unwrap_or_else(|| spec.placeholder.to_owned());
+    let base = row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.aria_label)
+        .disabled(spec.disabled)
+        .w(200.0)
+        .h(30.0)
+        .px(10.0)
+        .gap(8.0)
+        .radius(k.radius.sm)
+        .center_y()
+        .fill(if spec.open { c.layer_02 } else { c.bg_base })
+        .border(1.0, if spec.open { c.border_strong } else { c.border_base })
+        .child(
+            text(display)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.ui)
+                .color(if has_value && !spec.disabled {
+                    c.text_base
+                } else {
+                    c.text_faint
+                })
+                .truncate(),
+        )
+        .child(icon(&ICON_CHEVRON_DOWN, 12.0).color(c.icon_muted).shrink_by(0.0));
+    if spec.disabled {
+        return base;
+    }
+    base.tab_stop(k)
+        .hover_fill(c.layer_02)
+        .cursor(Cursor::Pointer)
+        .on_press(spec.on_press)
+}
+
+/// Which project a task runs in.
+fn new_task_project_trigger(s: &AppState, k: &Kit) -> El {
+    let current = s.new_task_project().map(|p| p.title.clone());
+    new_task_picker_trigger(
+        TaskPickerTrigger {
+            key: "sched-new-project-trigger",
+            aria_label: "Project",
+            value: current,
+            placeholder: if s.new_task.editing.is_some() {
+                "Pick a project"
+            } else {
+                "Add a project first"
+            },
+            open: s.new_task.project_menu_open,
+            disabled: s.new_task.saving,
+            on_press: crate::ui::native_menus::open_new_task_project_menu,
+        },
+        k,
+    )
+}
+
+/// Which model runs a task.
+fn new_task_model_trigger(s: &AppState, k: &Kit) -> El {
+    let bound = s.edited_task_bound_thread_id().is_some();
+    let current = s
+        .edited_task_bound_thread()
+        .map(|t| t.model_selection.clone())
+        .filter(|m| !m.model.is_empty())
+        .or_else(|| s.new_task_model());
+    let display = if bound && s.edited_task_bound_thread().is_none() {
+        Some("Bound thread’s model".to_owned())
+    } else {
+        current.as_ref().map(|m| s.model_name(m))
+    };
+    new_task_picker_trigger(
+        TaskPickerTrigger {
+            key: "sched-new-model-trigger",
+            aria_label: "Model",
+            value: display,
+            placeholder: "No provider is ready",
+            open: s.new_task.model_menu_open,
+            disabled: s.new_task.saving || bound,
+            on_press: crate::ui::native_menus::open_new_task_model_menu,
+        },
+        k,
+    )
+}
+
+/// Choices side by side, of which one is picked. Each has a key, a label and a value.
+fn choices<T: Copy + PartialEq + 'static>(
+    key: &str,
+    label: &str,
+    options: &[(&str, &str, T)],
+    picked: T,
+    locked: bool,
+    on_pick: impl Fn(&mut AppState, T) + Clone + 'static,
+    k: &Kit,
+) -> El {
+    let labels: Vec<&str> = options.iter().map(|(_, label, _)| *label).collect();
+    let values: Vec<T> = options.iter().map(|(_, _, value)| *value).collect();
+    let mut control = SegmentedControl::new(&labels, values.iter().position(|v| *v == picked))
+        .key(key)
+        .label(label)
+        .fit()
+        .aria_disabled(locked);
+    for (i, (option, ..)) in options.iter().enumerate() {
+        control = control.segment_key(i, format!("{key}/{option}"));
+    }
+    // The row keeps it as wide as what it says.
+    row().child(control.on_pick(move |s: &mut AppState, i, _| on_pick(s, values[i])).build(k))
+}
+
+fn labelled(label: &str, control: El, k: &Kit) -> El {
+    col()
+        .gap(5.0)
+        .min_w(0.0)
+        .child(text(label).font(k.ty.small_medium).color(k.c.text_muted))
+        .child(control)
+}
+
+fn note(line: impl Into<String>, k: &Kit) -> El {
+    text(line.into()).font(k.ty.small).color(k.c.text_muted).wrap()
+}
+
+/// One of the days a weekly task runs on.
+fn day_pill(s: &AppState, day: usize, k: &Kit) -> El {
+    let c = &k.c;
+    let on = s.new_task.weekdays[day];
+    let locked = s.new_task.saving;
+    let (short, name) = DAYS[day];
+    let pill = row()
+        .key(format!("sched-day/{day}"))
+        .h(28.0)
+        .min_w(42.0)
+        .px(8.0)
+        .center()
+        .radius(k.radius.sm)
+        .border(1.0, if on { c.bg_accent } else { c.border_base })
+        .fill(if on { c.bg_accent.alpha(0.16) } else { c.layer_02.alpha(0.0) })
+        .role("checkbox")
+        .label(name)
+        .checked(on)
+        .disabled(locked)
+        .child(
+            text(short)
+                .font(k.ty.small_medium)
+                .color(if on && !locked { c.text_base } else { c.text_muted }),
+        );
+    if locked {
+        return pill;
+    }
+    pill.cursor(Cursor::Pointer)
+        .hover_fill(if on { c.bg_accent.alpha(0.24) } else { c.layer_02 })
+        .tab_stop(k)
+        .on_press(move |s: &mut AppState| {
+            let day = &mut s.new_task.weekdays[day];
+            *day = !*day;
+        })
+}
+
+/// When the task runs: every few minutes, or at a time of day on all days or some.
+fn schedule_field(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let fk = field_kit(k);
+    let form = &s.new_task;
+    let mut kinds = vec![
+        ("minutes", "Every N minutes", TaskRepeat::Interval),
+        ("daily", "Daily", TaskRepeat::Daily),
+        ("weekly", "Weekly", TaskRepeat::Weekly),
+    ];
+    let kept = form.editing.as_deref().filter(|task| {
+        // Only what the form can't write is offered as it is.
+        TaskForm::for_task(task).repeats == TaskRepeat::Kept
+    });
+    if kept.is_some() {
+        kinds.push(("kept", "Keep as it is", TaskRepeat::Kept));
+    }
+    // Together on a line, also where the parts go under each other.
+    let line = || row().gap(8.0).center_y();
+    let word = |word: &str| text(word).font(k.ty.ui).color(c.text_base);
+    let time = || {
+        TextInput::new(&form.time)
+            .width(Some(72.0))
+            .label("Time of day")
+            .placeholder("09:00")
+            .disabled(form.saving)
+            .on_edit(|s: &mut AppState| &mut s.new_task.time)
+            .on_submit(|s: &mut AppState, _| s.save_scheduled_task())
+            .build(&fk)
+            .key("sched-new-time")
+    };
+    // The server reads the time, and it can be somewhere else.
+    let zone = || {
+        meta_text(
+            match s.scheduled_tasks_zone.as_deref() {
+                Some(zone) => format!("server time ({zone})"),
+                None => "server time".to_owned(),
+            },
+            k,
+        )
+    };
+    let when = match form.repeats {
+        TaskRepeat::Interval => vec![line()
+            .child(word("Every"))
+            .child(
+                TextInput::new(&form.minutes)
+                    .width(Some(72.0))
+                    .label("Minutes between runs")
+                    .placeholder("60")
+                    .disabled(form.saving)
+                    .on_edit(|s: &mut AppState| &mut s.new_task.minutes)
+                    .on_submit(|s: &mut AppState, _| s.save_scheduled_task())
+                    .build(&fk)
+                    .key("sched-new-minutes"),
+            )
+            .child(word("minutes"))],
+        TaskRepeat::Daily => {
+            vec![line().child(word("Every day at")).child(time()), zone()]
+        }
+        TaskRepeat::Weekly => vec![
+            row()
+                .key("sched-new-days")
+                .gap(4.0)
+                .children((0..DAYS.len()).map(|day| day_pill(s, day, k))),
+            line().child(word("at")).child(time()),
+            zone(),
+        ],
+        TaskRepeat::Kept => kept.map(|task| word(&task.schedule_label())).into_iter().collect(),
+    };
+    let picker = choices(
+        "sched-repeat",
+        "Schedule",
+        &kinds,
+        form.repeats,
+        form.saving,
+        |s, repeats| s.new_task.repeats = repeats,
+        k,
+    );
+    labelled(
+        "Schedule",
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                row().w_full().gap(12.0).center_y().flex_wrap().child(picker).children(when),
+            )
+            .children(form.schedule().err().map(|problem| {
+                text(problem)
+                    .key("sched-new-error")
+                    .font(k.ty.small)
+                    .color(c.danger.fg)
+                    .wrap()
+            })),
+        k,
+    )
+    .w_full()
+}
+
+/// Where each run works.
+fn workspace_field(s: &AppState, k: &Kit) -> El {
+    let k = &solid(k);
+    if let Some(bound_tid) = s.edited_task_bound_thread_id() {
+        let bound = s.edited_task_bound_thread();
+        let thread_name = bound
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+            .map_or_else(|| format!("thread {bound_tid}"), |t| format!("“{t}”"));
+        let where_text = match bound.and_then(|t| t.worktree_path.as_deref()).filter(|p| !p.is_empty()) {
+            Some(path) => format!("Bound to {thread_name}. Runs stay in {path}."),
+            None if bound.is_some() => {
+                format!("Bound to {thread_name}. Runs stay in that thread’s project folder.")
+            }
+            None => format!("Bound to {thread_name}. Runs stay in that thread’s existing workspace."),
+        };
+        return labelled("Workspace", note(where_text, k), k)
+            .key("sched-new-workspace")
+            .shrink();
+    }
+    let picked = s.new_task_workspace();
+    let mut places = vec![
+        ("root", "Project root", TaskWorkspace::Root),
+        ("worktree", "New worktree", TaskWorkspace::Worktree),
+    ];
+    let strategy = s.new_task_workspace_strategy();
+    let part = |name: &str| strategy.get(name).and_then(Value::as_str).unwrap_or_default();
+    if s.can_keep_task_workspace() {
+        places.push(("kept", "Same worktree", TaskWorkspace::Kept));
+    }
+    let what = match picked {
+        TaskWorkspace::Root => "Every run works in the project’s own folder.".to_owned(),
+        TaskWorkspace::Worktree => match part("baseRef") {
+            "" | "HEAD" => {
+                "Every run gets its own worktree, from what the project has checked out.".to_owned()
+            }
+            base => format!("Every run gets its own worktree, from {base}."),
+        },
+        TaskWorkspace::Kept => match part("worktreePath") {
+            "" => "Every run works where it did before.".to_owned(),
+            path => format!("Every run works in {path}."),
+        },
+    };
+    labelled(
+        "Workspace",
+        col()
+            .gap(6.0)
+            .child(choices(
+                "sched-workspace",
+                "Workspace",
+                &places,
+                picked,
+                s.new_task.saving,
+                |s, place| s.new_task.workspace = place,
+                k,
+            ))
+            .child(note(what, k)),
+        k,
+    )
+    .key("sched-new-workspace")
+    // A long path goes over several lines.
+    .shrink()
+}
+
+/// What the task's agent may do while nobody watches it.
+fn access_field(s: &AppState, k: &Kit) -> El {
+    let k = &solid(k);
+    let c = &k.c;
+    if let Some(bound_tid) = s.edited_task_bound_thread_id() {
+        let bound = s.edited_task_bound_thread();
+        let thread_name = bound
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+            .map_or_else(|| format!("thread {bound_tid}"), |t| format!("“{t}”"));
+        let effective_mode = bound.map(|t| t.runtime_mode.as_str()).unwrap_or("");
+        let mode_label = match effective_mode {
+            "full-access" => "Full access",
+            "auto" => "Auto",
+            "auto-accept-edits" => "Auto edits",
+            "approval-required" => "Approval required",
+            _ => "Existing thread access",
+        };
+        let warn = matches!(effective_mode, "full-access" | "");
+        let detail = match effective_mode {
+            "full-access" => format!(
+                "This task is bound to {thread_name} and runs with that thread’s Full access: \
+                 its agent can run any command and change any file on the server without asking you. \
+                 Change the thread’s access directly (or move the task to another project to start a new thread)."
+            ),
+            "auto" => format!(
+                "Bound to {thread_name} ({mode_label}). Routine actions are approved where supported; \
+                 others wait for you. Access, workspace, and model follow that thread."
+            ),
+            "auto-accept-edits" => format!(
+                "Bound to {thread_name} ({mode_label}). Its agent changes files without asking; \
+                 other actions wait for you. Access, workspace, and model follow that thread."
+            ),
+            "approval-required" => format!(
+                "Bound to {thread_name} ({mode_label}). Its agent waits for you before running commands \
+                 or editing files. Access, workspace, and model follow that thread."
+            ),
+            _ => format!(
+                "This task is bound to {thread_name} and runs with that thread’s own access, workspace, \
+                 and model (which may allow unattended full access) instead of a new-thread setting."
+            ),
+        };
+        let body = if warn {
+            row()
+                .key("sched-access-warning")
+                .w_full()
+                .gap(8.0)
+                .px(10.0)
+                .py(8.0)
+                .items_start()
+                .radius(k.radius.sm)
+                .fill(c.warning.fg.alpha(0.09))
+                .border(1.0, c.warning.fg.alpha(0.5))
+                .child(
+                    row()
+                        .h(k.ty.small.line_height)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg)),
+                )
+                .child(
+                    text(detail)
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .wrap(),
+                )
+        } else {
+            note(detail, k)
+        };
+        return labelled("Access", body, k)
+            .key("sched-new-access")
+            .w_full();
+    }
+    let picked = s.new_task_access();
+    let options: Vec<(&str, &str, &'static str)> = s
+        .new_task_access_options()
+        .into_iter()
+        .map(|mode| {
+            let label = match mode {
+                "full-access" => "Full access",
+                "auto" => "Auto",
+                "auto-accept-edits" => "Auto edits",
+                _ => "Approval required",
+            };
+            (mode, label, mode)
+        })
+        .collect();
+    // A mode this version doesn't know is none of the choices, and is sent back as it is.
+    let picked = options.iter().map(|(mode, ..)| *mode).find(|mode| *mode == picked).unwrap_or("");
+    let what = match picked {
+        "full-access" => row()
+            .key("sched-access-warning")
+            .w_full()
+            .gap(8.0)
+            .px(10.0)
+            .py(8.0)
+            .items_start()
+            .radius(k.radius.sm)
+            .fill(c.warning.fg.alpha(0.09))
+            .border(1.0, c.warning.fg.alpha(0.5))
+            .child(
+                row()
+                    .h(k.ty.small.line_height)
+                    .shrink_by(0.0)
+                    .center_y()
+                    .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg)),
+            )
+            .child(
+                text(
+                    "This task runs unattended with full access: its agent can run any command \
+                     and change any file on the server without asking you.",
+                )
+                .font(k.ty.small)
+                .color(c.text_base)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+            ),
+        "auto" => note(
+            "Routine actions are approved where the provider supports that. Others wait for you.",
+            k,
+        ),
+        "auto-accept-edits" => {
+            note("Its agent changes files without asking. Other actions wait for you.", k)
+        }
+        "approval-required" => {
+            note("Its agent waits for you before it runs a command or changes a file.", k)
+        }
+        _ => note("This task keeps the access it has.", k),
+    };
+    labelled(
+        "Access",
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(choices(
+                "sched-access",
+                "Access",
+                &options,
+                picked,
+                s.new_task.saving,
+                |s, mode| s.pick_task_access(mode),
+                k,
+            ))
+            .child(what),
+        k,
+    )
+    .key("sched-new-access")
+    .w_full()
+}
+
+/// The form for a new task, or for one that is being changed. It keeps what was written when it
+/// closes, and nothing in it can change while the server takes it.
+fn task_form(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let fk = field_kit(k);
+    let form = &s.new_task;
+    let locked = form.saving;
+    let is_edit = form.editing.is_some();
+
+    let el = col()
+        .key("sched-new-form")
+        .w_full()
+        .px(14.0)
+        .pt(12.0)
+        .pb(14.0)
+        .gap(12.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .min_h(24.0)
+                .center_y()
+                .child(
+                    text(if is_edit { "Edit scheduled task" } else { "New scheduled task" })
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .children(
+                    (form.is_changed() && !locked).then(|| meta_text("Changes not saved", k)),
+                )
+                .child(el().grow(1.0))
+                .children(is_edit.then(|| {
+                    Switch::new(s.new_task_enabled())
+                        .label("Run on schedule")
+                        .disabled(locked)
+                        .on_toggle(|s: &mut AppState| {
+                            let enabled = !s.new_task_enabled();
+                            s.set_new_task_enabled(enabled);
+                        })
+                        .build(&switch_kit(k))
+                        .key("sched-new-enabled")
+                })),
+        )
+        .child(
+            labelled(
+                "Name",
+                TextInput::new(&form.title)
+                    .width(None)
+                    .label("Name")
+                    .placeholder("Nightly lint check")
+                    .disabled(locked)
+                    .on_edit(|s: &mut AppState| &mut s.new_task.title)
+                    .build(&fk)
+                    .key("sched-new-title")
+                    .w_full(),
+                k,
+            )
+            .w_full(),
+        )
+        .child(
+            labelled(
+                "Prompt",
+                TextArea::new(&form.prompt)
+                    .width(None)
+                    .label("Prompt")
+                    .placeholder("What the agent should do each time")
+                    .auto_grow(4, 12)
+                    .return_inserts_newline(true)
+                    .disabled(locked)
+                    .on_edit(|s: &mut AppState| &mut s.new_task.prompt)
+                    .on_submit(|s: &mut AppState, _: &mut Tx| s.save_scheduled_task())
+                    .build(&fk)
+                    .key("sched-new-prompt")
+                    .w_full(),
+                k,
+            )
+            .w_full(),
+        )
+        .child(schedule_field(s, k))
+        .child(
+            row()
+                .w_full()
+                .gap(16.0)
+                .items_start()
+                .flex_wrap()
+                .child(labelled("Project", new_task_project_trigger(s, &fk), k))
+                .child(labelled("Model", new_task_model_trigger(s, &fk), k))
+                .child(workspace_field(s, k)),
+        )
+        .child(access_field(s, k))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(form.error.clone().unwrap_or_default())
+                        .key("sched-new-failed")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                )
+                .child(
+                    // What is on its way can't be taken back, only put out of sight.
+                    Button::new(if locked { "Hide" } else { "Cancel" })
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.cancel_task_form();
+                            s.apply_pending_layout_effects(tx);
+                        })
+                        .build(k)
+                        .key("sched-new-cancel"),
+                )
+                .child(
+                    Button::new(match (is_edit, locked) {
+                        (false, false) => "Create task",
+                        (false, true) => "Creating…",
+                        (true, false) => "Save changes",
+                        (true, true) => "Saving…",
+                    })
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(!s.can("orchestration:operate") || !s.new_task_ready())
+                    .on_press(|s: &mut AppState| s.save_scheduled_task())
+                    .build(&solid(k))
+                    .key("sched-create-btn"),
+                ),
+        );
+    // A menu of the form closes first, and so does what lies over the page.
+    if form.menu_open() || s.has_blocking_modal() {
+        return el;
+    }
+    el.on_escape(|s: &mut AppState, tx: &mut Tx| {
+        s.close_task_form();
+        s.apply_pending_layout_effects(tx);
+    })
+}
+
+/// Starts in the first field, with the buttons on screen where the window is tall enough.
+fn show_task_form(s: &mut AppState, tx: &mut Tx) {
+    s.apply_pending_layout_effects(tx);
+    tx.scroll_into_view("sched-new-form");
+}
+
+/// A task on the list.
+fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let tid_toggle = task.id.clone();
+    let next_enabled = !task.enabled;
+    let tid_run = task.id.clone();
+    let tid_edit = task.id.clone();
+    let tid_del = task.id.clone();
+    let starting = s.starting_tasks.contains(&task.id);
+    // Only one form can be on its way, and that one can be looked at.
+    let is_in_form = s.new_task.editing.as_deref().is_some_and(|t| t.id == task.id);
+    let saving = s.new_task.saving && is_in_form;
+
+    let mut card = col()
+        .key(format!("sched-{}", task.id))
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(task.title.clone())
+                        .grow(1.0)
+                        .shrink()
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .children((!task.enabled).then(|| status_label("Paused", c.text_muted, k)))
+                .child(
+                    Button::new(if starting { "Starting…" } else { "Run now" })
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!can_operate || starting)
+                        .on_press(move |s: &mut AppState| s.run_scheduled_task_now(tid_run.clone()))
+                        .build(k)
+                        .key(format!("sched-run/{}", task.id)),
+                )
+                .child(
+                    Button::new(if saving { "Saving…" } else { "Edit" })
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(!can_operate || (s.new_task.saving && !is_in_form))
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.edit_scheduled_task(&tid_edit);
+                            show_task_form(s, tx);
+                        })
+                        .build(k)
+                        .key(format!("sched-edit/{}", task.id)),
+                )
+                .child(icon_tooltip(
+                    IconButton::new(&ICON_TRASH)
+                        .label(format!("Delete {}", task.title))
+                        .control_size(ControlSize::Small)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .disabled(!can_operate)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.ask_delete(DeleteTarget::ScheduledTask(tid_del.clone()), tx)
+                        })
+                        .build(k),
+                    format!("sched-delete/{}", task.id),
+                    "Delete task",
+                    None,
+                    Placement::Bottom,
+                ))
+                .child(
+                    Switch::new(task.enabled)
+                        .label(format!("Run {} on schedule", task.title))
+                        .hide_label()
+                        .disabled(!can_operate || saving)
+                        .on_toggle(move |s: &mut AppState| {
+                            s.toggle_scheduled_task(tid_toggle.clone(), next_enabled)
+                        })
+                        .build(&switch_kit(k))
+                        .key(format!("sched-enabled/{}", task.id)),
+                ),
+        )
+        .child(
+            text(task.prompt.clone())
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .max_lines(3)
+                .help_when_truncated(task.prompt.clone()),
+        )
+        .child({
+            let mut about = Vec::new();
+            about.extend(s.project_for(&task.project_id).map(|p| p.title.clone()));
+            about.extend([
+                task.schedule_label(),
+                match task.run_count {
+                    0 => "hasn’t run yet".to_owned(),
+                    n => count(n, "run", "runs"),
+                },
+            ]);
+            about.extend(
+                task.next_run_at
+                    .as_deref()
+                    .filter(|_| task.enabled)
+                    .and_then(format_next_run_in),
+            );
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(meta_text(about.join(" · "), k).shrink().truncate())
+                .children(
+                    (task.last_run_status.as_deref() == Some("failed"))
+                        .then(|| status_text("Last run failed", c.danger.fg, k)),
+                )
+        });
+
+    if let Some(blocked) = task.blocked_by_policy.as_deref() {
+        card = card.child(
+            status_text(format!("Blocked by policy: {blocked}"), c.danger.fg, k).shrink().wrap(),
+        );
+    }
+    card
+}
+
+/// A workflow's question: what it asks, what it links to, and its choices. A choice that needs a
+/// reason opens a field for one.
+fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
+    let k = &solid(k);
+    let c = &k.c;
+    let ask = q.ask();
+    let id = (q.run_id.clone(), q.name.clone());
+    let reply = s.workflow_replies.get(&id);
+    let sending = reply.and_then(|r| r.sending.as_deref());
+    let picked = reply
+        .and_then(|r| r.choice.as_deref())
+        .and_then(|choice| ask.choices.iter().find(|c| c.value == choice && c.require_reason));
+    let locked = !s.can("orchestration:operate") || sending.is_some();
+
+    let mut card = col()
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(c.warning.fg.alpha(0.07))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(
+                    row()
+                        .h(k.ty.ui_medium.line_height)
+                        .shrink_by(0.0)
+                        .center_y()
+                        .child(icon(&ICON_ALERT, 15.0).color(c.warning.fg)),
+                )
+                .child(
+                    text(ask.title)
+                        .grow(1.0)
+                        .shrink()
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .children(
+                    s.workflows
+                        .runs
+                        .iter()
+                        .find(|r| r.run_id == q.run_id)
+                        .map(|r| {
+                            row()
+                                .h(k.ty.ui_medium.line_height)
+                                .shrink_by(0.0)
+                                .center_y()
+                                .child(meta_text(r.workflow.clone(), k))
+                        }),
+                ),
+        );
+    if let Some(body) = &ask.body {
+        let trimmed = body.trim();
+        card = card.child(crate::ui::timeline::build_scroll_wide_markdown(
+            Markdown::new(trimmed)
+                .selectable(true)
+                .on_link_tx(AppState::handle_markdown_link_tx)
+                .on_link_hover(AppState::handle_markdown_link_hover),
+            trimmed,
+            880.0,
+            k,
+        ));
+    }
+    if !ask.links.is_empty() {
+        card = card.child(row().w_full().gap(12.0).flex_wrap().children(
+            ask.links.into_iter().enumerate().map(|(i, (label, url))| {
+                text(format!("{label} ↗"))
+                    .key(format!("wf-link/{}/{}/{i}", q.run_id, q.name))
+                    .role("link")
+                    .label(label)
+                    .cursor(Cursor::Pointer)
+                    .tab_stop(k)
+                    .on_press(move |_: &mut AppState| open_external_url(&url))
+                    .font(k.ty.small_medium)
+                    .color(c.text_accent)
+            }),
+        ));
+    }
+
+    if let Some(choice) = picked {
+        let value = choice.value.clone();
+        let empty = reply.is_none_or(|r| r.reason.text.trim().is_empty());
+        let send = {
+            let (id, value) = (id.clone(), value.clone());
+            move |s: &mut AppState| {
+                s.answer_workflow_question(id.0.clone(), id.1.clone(), value.clone());
+            }
+        };
+        let submit = send.clone();
+        let (edited, cancelled) = (id.clone(), id.clone());
+        card = card
+            .child(
+                text(format!("Reason for “{value}”"))
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+            )
+            .children(choice.description.clone().map(|d| {
+                text(d).font(k.ty.small).color(c.text_muted).wrap()
+            }))
+            .children(reply.map(|r| {
+                TextInput::new(&r.reason)
+                    .width(None)
+                    .placeholder("The workflow needs a reason for this choice")
+                    .on_edit(move |s: &mut AppState| {
+                        &mut s.workflow_replies.entry(edited.clone()).or_default().reason
+                    })
+                    .on_submit(move |s: &mut AppState, _| submit(s))
+                    .build(&field_kit(k))
+                    .key(workflow_reason_key(&q.run_id, &q.name))
+                    .w_full()
+            }))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        small_button(
+                            format!("wf-reason-send/{}/{}", q.run_id, q.name),
+                            if sending.is_some() { "Sending…".to_owned() } else { value },
+                            ButtonVariant::Contrast,
+                        )
+                        .disabled(locked || empty)
+                        .on_press(send)
+                        .build(k),
+                    )
+                    .child(
+                        small_button(
+                            format!("wf-reason-back/{}/{}", q.run_id, q.name),
+                            "Back",
+                            ButtonVariant::Outline,
+                        )
+                        .disabled(sending.is_some())
+                        .on_press(move |s: &mut AppState| {
+                            s.cancel_workflow_reason(&cancelled.0, &cancelled.1)
+                        })
+                        .build(k),
+                    ),
+            );
+    } else {
+        let explained: Vec<El> = ask
+            .choices
+            .iter()
+            .filter_map(|choice| Some((choice, choice.description.as_deref()?)))
+            .map(|(choice, what)| {
+                text(format!("{}: {what}", choice.value))
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap()
+            })
+            .collect();
+        if !explained.is_empty() {
+            card = card.child(col().w_full().gap(2.0).children(explained));
+        }
+        if ask.choices.is_empty() {
+            card = card.child(
+                text("This question has no choices r3 can show. Answer it in T3 Code.")
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        } else {
+            card = card.child(row().w_full().gap(6.0).flex_wrap().children(
+                ask.choices.into_iter().enumerate().map(|(i, choice)| {
+                    let (run_id, name) = id.clone();
+                    let label = if sending == Some(choice.value.as_str()) {
+                        "Sending…".to_owned()
+                    } else if choice.require_reason {
+                        format!("{}…", choice.value)
+                    } else {
+                        choice.value.clone()
+                    };
+                    small_button(
+                        format!("wf-choice/{}/{}/{i}", q.run_id, q.name),
+                        label,
+                        if i == 0 { ButtonVariant::Contrast } else { ButtonVariant::Neutral },
+                    )
+                    .disabled(locked)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.choose_workflow_answer(run_id.clone(), name.clone(), &choice);
+                        s.apply_pending_layout_effects(tx);
+                    })
+                    .build(k)
+                }),
+            ));
+        }
+    }
+    let card = card.children(reply.and_then(|r| r.error.clone()).map(|error| {
+        text(error).font(k.ty.small).color(c.danger.fg).wrap()
+    }));
+    // The tint lies on a card like the others here, so it reads as one that stands out.
+    col()
+        .key(format!("wf-q-{}-{}", q.run_id, q.name))
+        .w_full()
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.warning.fg.alpha(0.6))
+        .child(card)
+}
+
+/// What an empty list of what the server sends says, by whether it has arrived.
+fn feed_note(s: &AppState, feed: &FeedState, loading: &str, offline: &str, empty: &str, k: &Kit) -> El {
+    let (line, color) = match feed {
+        FeedState::Ready => (empty.to_owned(), k.c.text_muted),
+        _ if !s.connection.is_live() => (offline.to_owned(), k.c.text_muted),
+        FeedState::Loading => (loading.to_owned(), k.c.text_muted),
+        FeedState::Failed(error) => (error.clone(), k.c.danger.fg),
+    };
+    text(line).font(k.ty.small).color(color).wrap()
+}
+
+pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+
+    let refresh = refresh_icon_button(
+        "automations-refresh",
+        "Refresh automations",
+        "Refreshing automations…",
+        s.is_refresh_spinning(RefreshTarget::Automations),
+        |s: &mut AppState| s.refresh_automations(),
+        k,
+    );
+
+    let mut content = col().w_full().max_w(960.0).gap(28.0);
+
+    // 1. Open Workflow Questions
+    if !s.workflows.questions.is_empty() {
+        let mut q_col = col().w_full().gap(8.0);
+        q_col = q_col.child(
+            text("Waiting for your answer").font(k.ty.ui_medium).color(c.text_base),
+        );
+        for q in &s.workflows.questions {
+            q_col = q_col.child(question_card(s, q, k));
+        }
+        content = content.child(q_col);
+    }
+
+    // 2. Workflow Runs
+    let mut wf_col = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("Workflow runs").font(k.ty.ui_medium).color(c.text_base),
+            )
+            .child(el().grow(1.0))
+            .children((s.workflows_feed == FeedState::Ready).then(|| {
+                meta_text(count_label(s.workflows.workflows.len(), "workflow", "workflows"), k)
+            }))
+            .child(refresh),
+    );
+
+    if s.workflows.runs.is_empty() || matches!(s.workflows_feed, FeedState::Failed(_)) {
+        wf_col = wf_col.child(feed_note(
+            s,
+            &s.workflows_feed,
+            "Loading workflow runs…",
+            "Connect to a server to see its workflows.",
+            "No workflow has run on this server yet.",
+            k,
+        ));
+    }
+    for run in &s.workflows.runs {
+        let status_color = match run.status.as_str() {
+            "completed" => c.success.fg,
+            "running" => c.text_accent,
+            "waiting" | "paused" => c.warning.fg,
+            "failed" => c.danger.fg,
+            _ => c.text_muted,
+        };
+        let run_id_res = run.run_id.clone();
+        let run_id_can = run.run_id.clone();
+        let can_resume = matches!(run.status.as_str(), "paused" | "waiting");
+        let can_cancel = matches!(run.status.as_str(), "running" | "waiting" | "paused");
+
+        let mut top = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(if run.title.is_empty() {
+                    run.workflow.clone()
+                } else {
+                    run.title.clone()
+                })
+                .grow(1.0)
+                .shrink()
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .truncate(),
+            )
+            .children(
+                (!run.title.is_empty()).then(|| meta_text(run.workflow.clone(), k)),
+            )
+            .child(status_label(sentence_case(&run.status), status_color, k));
+
+        if can_resume {
+            top = top.child(
+                small_button("", "Resume", ButtonVariant::Neutral)
+                    .disabled(!can_operate)
+                    .on_press(move |s: &mut AppState| s.resume_workflow(run_id_res.clone()))
+                    .build(k),
+            );
+        }
+        if can_cancel {
+            top = top.child(
+                small_button("", "Cancel", ButtonVariant::Outline)
+                    .disabled(!can_operate)
+                    .on_press(move |s: &mut AppState| s.cancel_workflow(run_id_can.clone()))
+                    .build(k),
+            );
+        }
+
+        let mut card = col()
+            .key(format!("wf-run-{}", run.run_id))
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .child(top);
+
+        if let Some(detail) = run.detail.as_deref().filter(|d| !d.is_empty()) {
+            card = card.child(
+                text(detail.to_owned())
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        wf_col = wf_col.child(card);
+    }
+    content = content.child(wf_col);
+
+    // 3. Scheduled tasks, with the form for one
+    let form_open = s.new_task_form_open;
+    let edited = s.new_task.editing.as_deref().map(|task| task.id.as_str());
+    let creating = s.new_task.saving && edited.is_none();
+    let mut sched_col = col().w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text("Scheduled tasks").font(k.ty.ui_medium).color(c.text_base))
+            .child(el().grow(1.0))
+            .children((!form_open || edited.is_some()).then(|| {
+                small_button(
+                    "sched-new-btn",
+                    if creating { "Creating task…" } else { "New task" },
+                    ButtonVariant::Neutral,
+                )
+                .icon(&ICON_PLUS)
+                .disabled(!can_operate || (s.new_task.saving && !creating))
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.open_new_task();
+                    show_task_form(s, tx);
+                })
+                .build(k)
+            })),
+    );
+    // A task is changed where it is. One that is no longer listed keeps its form at the top.
+    let in_place =
+        edited.is_some_and(|id| form_open && s.scheduled_tasks.iter().any(|t| t.id == id));
+    let failed = matches!(s.scheduled_tasks_feed, FeedState::Failed(_));
+    if form_open && !in_place {
+        sched_col = sched_col.child(task_form(s, k));
+    } else if s.scheduled_tasks.is_empty() || failed {
+        sched_col = sched_col.child(feed_note(
+            s,
+            &s.scheduled_tasks_feed,
+            "Loading scheduled tasks…",
+            "Connect to a server to see its scheduled tasks.",
+            "Nothing is scheduled. Add a task to have an agent run a prompt on a timer.",
+            k,
+        ));
+    }
+    for task in &s.scheduled_tasks {
+        sched_col = sched_col.child(if in_place && edited == Some(task.id.as_str()) {
+            task_form(s, k)
+        } else {
+            task_card(s, task, k)
+        });
+    }
+
+    content = content.child(sched_col);
+
+    let scroll = scroll_pane(
+        "automations-area",
+        "automations-scroll",
+        col()
+            .px(20.0)
+            .py(16.0)
+            .items_center()
+            .scroll(ScrollSpec::default())
+            .child(content),
+        k,
+    );
+
+    col()
+        .key("automations-workspace")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll)
+}

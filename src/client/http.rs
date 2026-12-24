@@ -1,0 +1,1845 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::WebSocket;
+use url::Url;
+
+use crate::protocol::{
+    ACCESS_TOKEN_TYPE, AuthSessionState, BOOTSTRAP_TOKEN_TYPE, DEFAULT_SOCKET_ACK_WINDOW,
+    EnvironmentDescriptor, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION,
+    SOCKET_ACK_WINDOW_QUERY_PARAM, SOCKET_FRAME_PARTS_QUERY_PARAM, ShellSnapshot,
+    SocketFrameAssembler, TOKEN_EXCHANGE_GRANT_TYPE, ThreadDetailSnapshot, ThreadHistoryPage,
+    TimelineItem, TokenExchangeResponse, WebSocketTicketResponse, expand_shell_wire_value,
+    extract_history_page_items, is_loopback_host, pick_initial_thread, redact_sensitive_text,
+    resolve_ack_window,
+};
+use crate::storage::{PersistedConnectHostSession, load_cached_server_config};
+use crate::t3_connect::{
+    CachedRelayDpopToken, DpopKeyPair, HostCloudLinkState, PersistedCloudAccount,
+    RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, clerk_mint_relay_jwt,
+    is_permanent_connect_auth_error, is_transient_connect_error, relay_connect_environment,
+    relay_create_environment_link_challenge, relay_exchange_dpop_token, relay_link_environment,
+};
+
+use super::outbox::Outbox;
+use super::worker::load_and_subscribe_thread;
+use super::{
+    AuthMode, ClientEvent, ConnectConfig, EventSink, Session, SessionAuth,
+    T3ConnectSessionContext, emit_thread_projection,
+};
+
+/// Caps JSON response bodies read from HTTP endpoints so an untrusted server cannot exhaust memory.
+const MAX_DESCRIPTOR_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_HTTP_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_json_bounded<T: DeserializeOwned>(
+    resp: ureq::Response,
+    max_bytes: u64,
+) -> Result<T, String> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading JSON response: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("JSON response exceeded {} bytes", max_bytes));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
+/// Builds a non-redirecting HTTP agent so `Authorization` / `DPoP` headers cannot leak off-origin.
+pub(super) fn build_http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
+        .timeout_write(Duration::from_secs(10))
+        .build()
+}
+
+fn oauth_token_exchange_form(subject_token: &str) -> [(&str, &str); 7] {
+    [
+        ("grant_type", TOKEN_EXCHANGE_GRANT_TYPE),
+        ("subject_token", subject_token.trim()),
+        ("subject_token_type", BOOTSTRAP_TOKEN_TYPE),
+        ("requested_token_type", ACCESS_TOKEN_TYPE),
+        ("client_label", "r3"),
+        ("client_device_type", "desktop"),
+        ("client_os", std::env::consts::OS),
+    ]
+}
+
+pub(super) fn mint_clerk_jwt_with_rotation(
+    relay_agent: &ureq::Agent,
+    cfg: &T3ConnectConfig,
+    account: &mut PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    sink: &EventSink,
+) -> Result<String, String> {
+    if let Some(tok) = latest_client_token.as_ref() {
+        account.client_token = tok.clone();
+    }
+    let (clerk_jwt, rotated) = clerk_mint_relay_jwt(relay_agent, cfg, account)?;
+    if let Some(new_tok) = rotated {
+        account.client_token = new_tok.clone();
+        *latest_client_token = Some(new_tok.clone());
+        sink.emit(ClientEvent::CloudAccountTokenRotated(new_tok));
+    }
+    Ok(clerk_jwt)
+}
+
+pub fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Enter a T3 server URL (for example http://127.0.0.1:3773).".to_owned());
+    }
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        // Default non-loopback remote hosts to https:// so credentials never silently traverse
+        // cleartext HTTP when the user omits a scheme; preserve http:// for local loopback hosts.
+        let probe = Url::parse(&format!("https://{trimmed}"))
+            .map_err(|e| format!("Invalid server URL: {e}"))?;
+        let default_scheme = if probe.host_str().is_some_and(is_loopback_host) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{default_scheme}://{trimmed}")
+    };
+    let parsed = Url::parse(&with_scheme).map_err(|e| format!("Invalid server URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Unsupported URL scheme `{}`: only http:// and https:// are allowed.",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("Server URL must include a host name or IP address.".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded username/password credentials in server URLs are not allowed.".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("Server base URL must not contain query parameters or fragments.".to_owned());
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Validates an explicit WebSocket endpoint URL returned by the T3 Connect relay (or cache)
+/// against the verified HTTP origin so `wsTicket` / DPoP proofs can never be downgraded to
+/// cleartext `ws://` or redirected off-origin.
+pub(crate) fn normalize_ws_base_url(
+    raw: &str,
+    http_base_url: &str,
+    allow_loopback_ws: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("WebSocket URL is empty.".to_owned());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid WebSocket URL: {e}"))?;
+    let http_parsed =
+        Url::parse(http_base_url).map_err(|e| format!("Invalid HTTP base URL: {e}"))?;
+    let ws_host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "WebSocket URL must include a host.".to_owned())?;
+    let http_host = http_parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "HTTP base URL must include a host.".to_owned())?;
+    let allowed_scheme = match parsed.scheme() {
+        "wss" => true,
+        "ws" => {
+            allow_loopback_ws
+                && http_parsed.scheme() == "http"
+                && is_loopback_host(ws_host)
+        }
+        _ => false,
+    };
+    if !allowed_scheme {
+        return Err(format!(
+            "Security block: unsupported or insecure WebSocket scheme `{}`.",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded credentials in WebSocket URLs are not allowed.".to_owned());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("WebSocket base URL must not contain query parameters or fragments.".to_owned());
+    }
+    if !ws_host.eq_ignore_ascii_case(http_host)
+        || parsed.port_or_known_default() != http_parsed.port_or_known_default()
+    {
+        return Err(
+            "Security block: WebSocket endpoint origin does not match the verified HTTP host."
+                .to_owned(),
+        );
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Parses a full `t3 pair` URL (`https://host.t3.codes/pair#token=CODE` or `?token=CODE`)
+/// or a `t3code://pair?pairingUrl=...` deep link into `(base_origin, pairing_code)`.
+pub fn parse_pairing_url(raw: &str) -> Option<(String, String)> {
+    parse_pairing_url_inner(raw, 0)
+}
+
+fn parse_pairing_url_inner(raw: &str, depth: usize) -> Option<(String, String)> {
+    const MAX_NESTED_PAIRING_DEPTH: usize = 3;
+    if depth > MAX_NESTED_PAIRING_DEPTH {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme().eq_ignore_ascii_case("t3code") {
+        let nested = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "pairingUrl" || k == "url")
+            .map(|(_, v)| v.into_owned())?;
+        return parse_pairing_url_inner(&nested, depth + 1);
+    }
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let token_from_fragment = parsed.fragment().and_then(|frag| {
+        url::form_urlencoded::parse(frag.as_bytes())
+            .find(|(k, _)| k == "token" || k == "code")
+            .map(|(_, v)| v.into_owned())
+    });
+    let token_from_query = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token" || k == "code")
+        .map(|(_, v)| v.into_owned());
+    let token = token_from_fragment
+        .or(token_from_query)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())?;
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    Some((origin, token))
+}
+
+pub(super) enum HttpCallError {
+    Unauthorized(String),
+    Other(String),
+}
+
+impl HttpCallError {
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Unauthorized(m) | Self::Other(m) => m.clone(),
+        }
+    }
+}
+
+pub(super) fn classify_http_error(resp: ureq::Error) -> HttpCallError {
+    match resp {
+        ureq::Error::Status(code, response) => {
+            let body = response.into_string().unwrap_or_default();
+            let trimmed = body.trim();
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            let looks_html = trimmed.starts_with('<')
+                || trimmed_lower.contains("<!doctype html")
+                || trimmed_lower.contains("<html");
+            let raw_msg = if trimmed.is_empty() {
+                format!("HTTP {code}")
+            } else if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+                && let Some(reason) = v
+                    .get("reason")
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str)
+            {
+                format!("HTTP {code}: {reason}")
+            } else if looks_html {
+                match code {
+                    530 => "Host tunnel unreachable (HTTP 530). Reconnecting…".to_owned(),
+                    502..=504 | 520..=526 => {
+                        format!("Host temporarily unavailable (HTTP {code}). Reconnecting…")
+                    }
+                    _ => format!("HTTP {code}"),
+                }
+            } else {
+                format!(
+                    "HTTP {code}: {}",
+                    trimmed.chars().take(180).collect::<String>()
+                )
+            };
+            let msg = redact_sensitive_text(&raw_msg);
+            if code == 401 {
+                HttpCallError::Unauthorized(msg)
+            } else {
+                HttpCallError::Other(msg)
+            }
+        }
+        ureq::Error::Transport(t) => {
+            HttpCallError::Other(redact_sensitive_text(&format!("Network error: {t}")))
+        }
+    }
+}
+
+pub(super) fn read_http_error(resp: ureq::Error) -> String {
+    classify_http_error(resp).message()
+}
+
+pub(super) fn apply_http_auth(
+    req: ureq::Request,
+    method: &str,
+    url: &str,
+    auth: &SessionAuth,
+) -> Result<ureq::Request, HttpCallError> {
+    match auth {
+        SessionAuth::None => Ok(req),
+        SessionAuth::Bearer(tok) => Ok(req.set("Authorization", &format!("Bearer {tok}"))),
+        SessionAuth::Dpop {
+            access_token,
+            key_pair,
+            ..
+        } => {
+            let proof = key_pair
+                .create_proof(method, url, Some(access_token))
+                .map_err(HttpCallError::Other)?;
+            Ok(req
+                .set("Authorization", &format!("DPoP {access_token}"))
+                .set("DPoP", &proof))
+        }
+    }
+}
+
+pub(super) fn fetch_auth_session(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+) -> Result<AuthSessionState, String> {
+    let url = format!("{base_url}/api/auth/session");
+    let req = apply_http_auth(agent.get(&url), "GET", &url, auth).map_err(|e| e.message())?;
+    let resp = req.call().map_err(read_http_error)?;
+    read_json_bounded::<AuthSessionState>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+        .map_err(|e| format!("Invalid auth session response: {e}"))
+}
+
+pub(super) fn post_auth_json(
+    agent: &ureq::Agent,
+    base_url: &str,
+    path: &str,
+    auth: &SessionAuth,
+    body: Option<Value>,
+) -> Result<Value, HttpCallError> {
+    let url = format!("{base_url}{path}");
+    let req = apply_http_auth(agent.post(&url), "POST", &url, auth)?;
+    let resp = match body {
+        Some(v) => req.send_json(v),
+        None => req.call(),
+    }
+    .map_err(classify_http_error)?;
+    Ok(read_json_bounded::<Value>(resp, MAX_HTTP_JSON_BYTES).unwrap_or(Value::Null))
+}
+
+pub(super) fn fetch_descriptor(agent: &ureq::Agent, base_url: &str) -> Result<EnvironmentDescriptor, String> {
+    let url = format!("{base_url}/.well-known/t3/environment");
+    let resp = agent.get(&url).call().map_err(read_http_error)?;
+    read_json_bounded::<EnvironmentDescriptor>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+        .map_err(|e| format!("Invalid environment descriptor: {e}"))
+}
+
+pub(super) fn exchange_pairing_code(
+    agent: &ureq::Agent,
+    base_url: &str,
+    code: &str,
+) -> Result<String, String> {
+    let url = format!("{base_url}/oauth/token");
+    let resp = agent
+        .post(&url)
+        .send_form(&oauth_token_exchange_form(code))
+        .map_err(read_http_error)?;
+    let parsed = read_json_bounded::<TokenExchangeResponse>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+        .map_err(|e| format!("Invalid token exchange response: {e}"))?;
+    Ok(parsed.access_token)
+}
+
+pub(super) enum DpopExchangeError {
+    ApprovalPending,
+    /// Permanent authorization/configuration failure (revoked session, 401/403, unlinked host,
+    /// identity mismatch). Never used for offline/DNS/transport/5xx failures.
+    Revoked(String),
+    /// Transient offline, DNS, socket, timeout, or 5xx/530 tunnel failure worth retrying.
+    Transient(String),
+}
+
+impl DpopExchangeError {
+    pub(super) fn from_error_message(msg: String) -> Self {
+        if is_permanent_connect_auth_error(&msg) {
+            Self::Revoked(msg)
+        } else {
+            Self::Transient(msg)
+        }
+    }
+}
+
+pub(super) enum ConnectOutcome {
+    Connected(Box<Session>),
+    Offline(String),
+    Failed,
+}
+
+/// Exchanges a relay-issued T3 Connect bootstrap credential for a 1-hour DPoP-bound host session token.
+pub(super) fn exchange_dpop_bootstrap(
+    agent: &ureq::Agent,
+    base_url: &str,
+    credential: &str,
+    key_pair: &DpopKeyPair,
+) -> Result<(String, Duration), DpopExchangeError> {
+    let url = format!("{base_url}/oauth/token");
+    let proof = key_pair
+        .create_proof("POST", &url, None)
+        .map_err(DpopExchangeError::Revoked)?;
+    let resp = agent
+        .post(&url)
+        .set("DPoP", &proof)
+        .send_form(&oauth_token_exchange_form(credential));
+
+    match resp {
+        Ok(ok_resp) => {
+            let parsed = ok_resp.into_json::<TokenExchangeResponse>().map_err(|e| {
+                DpopExchangeError::Transient(format!("Invalid token exchange response: {e}"))
+            })?;
+            let ttl = Duration::from_secs(parsed.expires_in.unwrap_or(3600).max(60));
+            Ok((parsed.access_token, ttl))
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            let detail = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+                if v.get("code").and_then(Value::as_str) == Some("connect_approval_pending") {
+                    return Some(Err(DpopExchangeError::ApprovalPending));
+                }
+                v.get("reason")
+                    .or_else(|| v.get("message"))
+                    .or_else(|| v.get("code"))
+                    .and_then(Value::as_str)
+                    .map(|r| Ok(format!(": {r}")))
+            });
+            let suffix = match detail {
+                Some(Err(pending)) => return Err(pending),
+                Some(Ok(s)) => s,
+                None => String::new(),
+            };
+            let msg = redact_sensitive_text(&format!(
+                "Host rejected T3 Connect session (HTTP {code}{suffix})"
+            ));
+            Err(if matches!(code, 400 | 401 | 403 | 404) {
+                DpopExchangeError::Revoked(msg)
+            } else {
+                DpopExchangeError::Transient(msg)
+            })
+        }
+        Err(ureq::Error::Transport(t)) => Err(DpopExchangeError::Transient(
+            redact_sensitive_text(&format!("Network error contacting T3 Connect host: {t}")),
+        )),
+    }
+}
+
+/// Reads `GET /api/connect/link-state` on the active host.
+pub(super) fn fetch_host_cloud_link_state(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+) -> Result<HostCloudLinkState, String> {
+    let url = format!("{base_url}/api/connect/link-state");
+    let req = apply_http_auth(agent.get(&url), "GET", &url, auth).map_err(|e| e.message())?;
+    let resp = req.call().map_err(read_http_error)?;
+    resp.into_json::<HostCloudLinkState>()
+        .map_err(|e| format!("Invalid cloud link state response: {e}"))
+}
+
+/// Links the currently connected host directly to the signed-in T3 Connect account using the
+/// upstream challenge → host proof → relay link → host relay-config protocol.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn link_host_to_t3_connect(
+    relay_agent: &ureq::Agent,
+    cfg: &T3ConnectConfig,
+    account: &mut PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    host_agent: &ureq::Agent,
+    host_base_url: &str,
+    host_environment_id: &str,
+    host_auth: &SessionAuth,
+    publish_activity: bool,
+    sink: &EventSink,
+) -> Result<String, String> {
+    let clerk_jwt =
+        mint_clerk_jwt_with_rotation(relay_agent, cfg, account, latest_client_token, sink)?;
+
+    let parsed = Url::parse(host_base_url).map_err(|e| format!("Invalid host URL: {e}"))?;
+    let local_http_port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let ws_base_url = if let Some(rest) = host_base_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = host_base_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        host_base_url.to_owned()
+    };
+
+    let challenge = relay_create_environment_link_challenge(
+        relay_agent,
+        &cfg.relay_url,
+        &clerk_jwt,
+        true,
+        publish_activity,
+    )?;
+
+    let proof_val = post_auth_json(
+        host_agent,
+        host_base_url,
+        "/api/connect/link-proof",
+        host_auth,
+        Some(json!({
+            "challenge": challenge.challenge,
+            "relayIssuer": cfg.relay_url,
+            "endpoint": {
+                "httpBaseUrl": host_base_url,
+                "wsBaseUrl": ws_base_url,
+                "providerKind": "cloudflare_tunnel",
+            },
+            "origin": {
+                "localHttpHost": "127.0.0.1",
+                "localHttpPort": local_http_port,
+            },
+        })),
+    )
+    .map_err(|e| format!("Host could not sign T3 Connect link proof: {}", e.message()))?;
+
+    let proof = proof_val
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Host returned an empty T3 Connect link proof.".to_owned())?;
+
+    let linked = relay_link_environment(
+        relay_agent,
+        &cfg.relay_url,
+        &clerk_jwt,
+        proof,
+        true,
+        publish_activity,
+    )?;
+    if linked.environment_id != host_environment_id {
+        return Err(format!(
+            "Relay returned link credentials for a different environment ({}).",
+            linked.environment_id
+        ));
+    }
+    if !linked.endpoint.provider_kind.is_empty()
+        && linked.endpoint.provider_kind != "cloudflare_tunnel"
+    {
+        return Err(format!(
+            "Relay returned unexpected endpoint provider ({}).",
+            linked.endpoint.provider_kind
+        ));
+    }
+
+    let link_agent = build_http_agent(8, 60);
+
+    post_auth_json(
+        &link_agent,
+        host_base_url,
+        "/api/connect/relay-config",
+        host_auth,
+        Some(json!({
+            "relayUrl": cfg.relay_url,
+            "relayIssuer": linked.relay_issuer,
+            "cloudUserId": linked.cloud_user_id,
+            "environmentCredential": linked.environment_credential,
+            "cloudMintPublicKey": linked.cloud_mint_public_key,
+            "endpointRuntime": linked.endpoint_runtime,
+        })),
+    )
+    .map_err(|e| format!("Host could not configure T3 Connect relay: {}", e.message()))?;
+
+    if let Err(err) = post_auth_json(
+        host_agent,
+        host_base_url,
+        "/api/connect/preferences",
+        host_auth,
+        Some(json!({
+            "publishAgentActivity": publish_activity,
+        })),
+    ) {
+        sink.emit(ClientEvent::Notice(format!(
+            "T3 Connect linked, but activity preference could not be updated: {}",
+            err.message()
+        )));
+    }
+
+    Ok(linked.environment_id)
+}
+
+pub(super) fn fetch_shell(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+) -> Result<ShellSnapshot, HttpCallError> {
+    // Request wire-compacted shell with interned IDs omitting idle subagents (combined with HTTP
+    // gzip, shrinks cold-start shell transfer by ~10-15x while keeping every active, settled,
+    // snoozed, and side-chat thread intact).
+    let url = format!(
+        "{base_url}/api/orchestration/shell?compactShell=1&compactIds=1&omitIdleSubagents=1"
+    );
+    let req = agent
+        .get(&url)
+        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
+    let req = apply_http_auth(req, "GET", &url, auth)?;
+    let resp = req.call().map_err(classify_http_error)?;
+    let mut raw = resp
+        .into_json::<Value>()
+        .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
+    expand_shell_wire_value(&mut raw);
+    let mut snap = serde_json::from_value::<ShellSnapshot>(raw)
+        .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
+    snap.normalize_compact();
+    Ok(snap)
+}
+
+pub(super) fn fetch_thread_at(
+    agent: &ureq::Agent,
+    url: &str,
+    auth: &SessionAuth,
+) -> Result<ThreadDetailSnapshot, Result<u16, String>> {
+    let req = agent
+        .get(url)
+        .timeout(Duration::from_secs(8))
+        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
+    let req = apply_http_auth(req, "GET", url, auth).map_err(|e| Err(e.message()))?;
+    match req.call() {
+        Ok(resp) => resp
+            .into_json::<ThreadDetailSnapshot>()
+            .map(|mut detail| {
+                detail.projection.restore_deduped_bodies();
+                detail
+            })
+            .map_err(|e| Err(format!("Invalid thread snapshot: {e}"))),
+        Err(ureq::Error::Status(code @ (400 | 404), _)) => Err(Ok(code)),
+        Err(err) => Err(Err(read_http_error(err))),
+    }
+}
+
+pub(super) fn fetch_thread(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+    thread_id: &str,
+) -> Result<ThreadDetailSnapshot, String> {
+    let encoded_id = crate::protocol::percent_encode_path_segment(thread_id);
+    let base = format!("{base_url}/api/orchestration/threads/{encoded_id}");
+    // Match Electron's `boundedThreadSnapshotHttp.ts`: fetch gzip-compressed `/bounded` with
+    // lossless wire compaction (`compactTurnItems=1&dedupeBodies=1&pruneOffWindowMessages=1`),
+    // falling back to plain `/bounded` (400) or `/threads/{id}` (404) on older servers.
+    let compact =
+        format!("{base}/bounded?compactTurnItems=1&dedupeBodies=1&pruneOffWindowMessages=1");
+    let plain = format!("{base}/bounded");
+    let urls = [compact.as_str(), plain.as_str(), base.as_str()];
+    let mut idx = 0;
+    loop {
+        match fetch_thread_at(agent, urls[idx], auth) {
+            Ok(detail) => return Ok(detail),
+            Err(Ok(400)) if idx == 0 => idx = 1,
+            Err(Ok(404)) if idx < 2 => idx = 2,
+            Err(Ok(code)) => return Err(format!("HTTP {code}")),
+            Err(Err(err)) => return Err(err),
+        }
+    }
+}
+
+pub(super) fn fetch_thread_history_page_once(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+    thread_id: &str,
+    cursor: &str,
+) -> Result<ThreadHistoryPage, String> {
+    let encoded_id = crate::protocol::percent_encode_path_segment(thread_id);
+    let encoded_cursor = crate::protocol::percent_encode_path_segment(cursor);
+    let url = format!("{base_url}/api/orchestration/threads/{encoded_id}/history?cursor={encoded_cursor}");
+    let req = agent
+        .get(&url)
+        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
+    let req = apply_http_auth(req, "GET", &url, auth).map_err(|e| e.message())?;
+    match req.call() {
+        Ok(resp) => resp
+            .into_json::<ThreadHistoryPage>()
+            .map_err(|e| format!("Invalid thread history page: {e}")),
+        Err(err) => Err(read_http_error(err)),
+    }
+}
+
+pub(super) type HistoryPageFetchResult =
+    Result<(Vec<TimelineItem>, HashMap<String, String>, Option<String>, bool, crate::protocol::ThreadActivity), String>;
+
+/// Fetches earlier thread history starting from `cursor`, chaining up to 4 pages if a page only
+/// holds assistant/tool items so one load yields an earlier user turn when one exists.
+pub(super) fn fetch_thread_history_page(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+    thread_id: &str,
+    initial_cursor: &str,
+) -> HistoryPageFetchResult {
+    let mut cursor = initial_cursor.to_owned();
+    let mut pages_items: Vec<Vec<TimelineItem>> = Vec::new();
+    let mut all_run_ids: HashMap<String, String> = HashMap::new();
+    let mut next_cursor: Option<String> = None;
+    let mut has_more = false;
+    let mut found_user_msg = false;
+    let mut activity = crate::protocol::ThreadActivity::default();
+
+    for _ in 0..4 {
+        let page = fetch_thread_history_page_once(agent, base_url, auth, thread_id, &cursor)?;
+        for msg in &page.messages {
+            activity.message(thread_id, msg);
+        }
+        let (items, run_ids) = extract_history_page_items(&page);
+        if items
+            .iter()
+            .any(|it| matches!(it, TimelineItem::UserMessage { .. }))
+        {
+            found_user_msg = true;
+        }
+        all_run_ids.extend(run_ids);
+        pages_items.push(items);
+        next_cursor = page.next_cursor;
+        has_more = page.has_more_history && next_cursor.is_some();
+        if found_user_msg
+            || !has_more
+            || page.has_earlier_user_message == Some(false)
+        {
+            break;
+        }
+        let Some(next) = next_cursor.as_deref() else {
+            break;
+        };
+        if next == cursor {
+            has_more = false;
+            next_cursor = None;
+            break;
+        }
+        cursor = next.to_owned();
+    }
+
+    // Pages were fetched newest-to-oldest, so reverse them into chronological order.
+    let mut combined = Vec::new();
+    for page_items in pages_items.into_iter().rev() {
+        combined.extend(page_items);
+    }
+    Ok((combined, all_run_ids, next_cursor, has_more, activity))
+}
+
+pub(super) fn mint_ws_ticket_at(
+    agent: &ureq::Agent,
+    url: &str,
+    auth: &SessionAuth,
+) -> Result<String, Result<u16, HttpCallError>> {
+    let req = apply_http_auth(agent.post(url), "POST", url, auth).map_err(Err)?;
+    match req.call() {
+        Ok(resp) => read_json_bounded::<WebSocketTicketResponse>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+            .map(|r| r.ticket)
+            .map_err(|e| Err(HttpCallError::Other(format!("Invalid wsTicket response: {e}")))),
+        Err(ureq::Error::Status(404, _)) => Err(Ok(404)),
+        Err(err) => Err(Err(classify_http_error(err))),
+    }
+}
+
+/// A ticket that opens one socket, for `purpose`: `rpc` or `media`.
+pub(super) fn mint_ws_ticket(
+    agent: &ureq::Agent,
+    base_url: &str,
+    purpose: &str,
+    auth: &SessionAuth,
+) -> Result<String, HttpCallError> {
+    let url = format!("{base_url}/api/auth/websocket-ticket/{purpose}");
+    match mint_ws_ticket_at(agent, &url, auth) {
+        Ok(ticket) => Ok(ticket),
+        Err(Ok(404)) => {
+            // Older hosts lack `/:purpose` and serve the bare endpoint; DPoP proof must sign the fallback path.
+            let bare_url = format!("{base_url}/api/auth/websocket-ticket");
+            match mint_ws_ticket_at(agent, &bare_url, auth) {
+                Ok(ticket) => Ok(ticket),
+                Err(Ok(code)) => Err(HttpCallError::Other(format!("HTTP {code}"))),
+                Err(Err(e)) => Err(e),
+            }
+        }
+        Err(Ok(code)) => Err(HttpCallError::Other(format!("HTTP {code}"))),
+        Err(Err(e)) => Err(e),
+    }
+}
+
+pub(super) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(super) fn connect_tcp_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("No IP addresses resolved for {host}:{port}"));
+    }
+    // Prefer IPv4 first so networks with blackholed IPv6 routes don't stall WebSocket connects.
+    let mut ordered = Vec::with_capacity(addrs.len());
+    ordered.extend(addrs.iter().copied().filter(SocketAddr::is_ipv4));
+    ordered.extend(addrs.iter().copied().filter(SocketAddr::is_ipv6));
+
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in ordered {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(tcp) => {
+                let _ = tcp.set_nodelay(true);
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+                return Ok(tcp);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(format!(
+        "TCP connect to {host}:{port} failed: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "timed out".to_owned())
+    ))
+}
+
+pub(super) type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+
+/// Why a socket did not open.
+pub(super) enum SocketError {
+    /// The server doesn't take this sign-in.
+    Refused(String),
+    Other(String),
+}
+
+impl From<HttpCallError> for SocketError {
+    fn from(err: HttpCallError) -> Self {
+        match err {
+            HttpCallError::Unauthorized(why) => Self::Refused(why),
+            HttpCallError::Other(why) => Self::Other(why),
+        }
+    }
+}
+
+/// Opens a socket whose reads give up after a few milliseconds.
+pub(super) fn connect_socket(url: &Url) -> Result<Socket, SocketError> {
+    let other = |why: &str| SocketError::Other(redact_sensitive_text(why));
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(32 * 1024 * 1024))
+        .max_frame_size(Some(16 * 1024 * 1024));
+    let host = url.host_str().ok_or_else(|| other("WebSocket URL missing host"))?;
+    // `ws` and `wss` have default ports as well.
+    let port = url.port_or_known_default().unwrap_or(443);
+    let tcp = connect_tcp_with_timeout(host, port, Duration::from_secs(5)).map_err(|e| other(&e))?;
+    let (socket, _) = tungstenite::client_tls_with_config(url.as_str(), tcp, Some(config), None)
+        .map_err(|e| {
+            let why = format!("WebSocket connect failed: {e}");
+            match e {
+                tungstenite::HandshakeError::Failure(tungstenite::Error::Http(answer))
+                    if matches!(answer.status().as_u16(), 401 | 403) =>
+                {
+                    SocketError::Refused(redact_sensitive_text(&why))
+                }
+                _ => other(&why),
+            }
+        })?;
+    if let Some(tcp) = tcp_of(&socket) {
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+    }
+    set_read_timeout(&socket, Duration::from_millis(5));
+    Ok(socket)
+}
+
+fn tcp_of(socket: &Socket) -> Option<&TcpStream> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => Some(tcp),
+        MaybeTlsStream::NativeTls(tls) => Some(tls.get_ref()),
+        _ => None,
+    }
+}
+
+/// How long a read of the socket waits for something to arrive.
+pub(super) fn set_read_timeout(socket: &Socket, limit: Duration) {
+    if let Some(tcp) = tcp_of(socket) {
+        let _ = tcp.set_read_timeout(Some(limit));
+    }
+}
+
+pub(super) fn open_websocket(
+    agent: &ureq::Agent,
+    base_url: &str,
+    ws_base_url: Option<&str>,
+    auth: &SessionAuth,
+) -> Result<Socket, HttpCallError> {
+    let ticket = match auth {
+        SessionAuth::None => None,
+        SessionAuth::Bearer(_) | SessionAuth::Dpop { .. } => {
+            Some(mint_ws_ticket(agent, base_url, "rpc", auth)?)
+        }
+    };
+
+    let mut ws_url = if let Some(explicit_ws) = ws_base_url {
+        let allow_loopback_ws = base_url.starts_with("http://");
+        let validated = normalize_ws_base_url(explicit_ws, base_url, allow_loopback_ws)
+            .map_err(HttpCallError::Other)?;
+        let mut parsed = Url::parse(&validated)
+            .map_err(|e| HttpCallError::Other(format!("Invalid WS URL: {e}")))?;
+        if parsed.path().is_empty() || parsed.path() == "/" {
+            parsed.set_path("/ws");
+        }
+        parsed
+    } else {
+        let mut parsed = Url::parse(base_url)
+            .map_err(|e| HttpCallError::Other(format!("Invalid URL: {e}")))?;
+        let ws_scheme = match parsed.scheme() {
+            "https" => "wss",
+            _ => "ws",
+        };
+        parsed
+            .set_scheme(ws_scheme)
+            .map_err(|_| HttpCallError::Other("Failed to switch URL to ws/wss".to_owned()))?;
+        parsed.set_path("/ws");
+        parsed
+    };
+
+    let upgrade_dpop = match (auth, ticket.as_deref()) {
+        (SessionAuth::Dpop { key_pair, .. }, Some(tok)) => {
+            let http_scheme = if ws_url.scheme() == "wss" {
+                "https"
+            } else {
+                "http"
+            };
+            let host = ws_url
+                .host_str()
+                .ok_or_else(|| HttpCallError::Other("WebSocket URL missing host".to_owned()))?;
+            let authority = match ws_url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            };
+            let upgrade_htu = format!("{http_scheme}://{authority}{}", ws_url.path());
+            let proof = key_pair
+                .create_proof("GET", &upgrade_htu, Some(tok))
+                .map_err(HttpCallError::Other)?;
+            Some(proof)
+        }
+        _ => None,
+    };
+
+    {
+        let mut q = ws_url.query_pairs_mut();
+        q.append_pair("orchestrationProtocol", ORCHESTRATION_PROTOCOL_VERSION);
+        q.append_pair(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
+        q.append_pair(
+            SOCKET_ACK_WINDOW_QUERY_PARAM,
+            &DEFAULT_SOCKET_ACK_WINDOW.to_string(),
+        );
+        if let Some(t) = ticket.as_deref() {
+            q.append_pair("wsTicket", t);
+        }
+        if let Some(dpop_proof) = upgrade_dpop.as_deref() {
+            q.append_pair("dpop", dpop_proof);
+            q.append_pair("connectionMethod", "relay");
+        }
+    }
+
+    connect_socket(&ws_url).map_err(|err| match err {
+        SocketError::Refused(why) | SocketError::Other(why) => HttpCallError::Other(why),
+    })
+}
+
+pub(super) fn connect_session(
+    cfg: ConnectConfig,
+    allow_offline_retry: bool,
+    sink: &EventSink,
+) -> ConnectOutcome {
+    let base_url = match normalize_base_url(&cfg.base_url) {
+        Ok(u) => u,
+        Err(err) => {
+            sink.emit(ClientEvent::Error(err));
+            return ConnectOutcome::Failed;
+        }
+    };
+
+    // Never send a token paired over HTTPS to a plain HTTP address (see SECURITY.md).
+    let is_https = base_url.starts_with("https://");
+    if cfg.require_https && !is_https {
+        sink.emit(ClientEvent::Error(
+            "Security block: refused to send a token paired over HTTPS over plain HTTP.".to_owned(),
+        ));
+        return ConnectOutcome::Failed;
+    }
+
+    sink.emit(ClientEvent::Connecting(base_url.clone()));
+
+    let agent = build_http_agent(8, 30);
+
+    // Unauthenticated discovery FIRST: verify environment identity before transmitting any credential.
+    let descriptor = match fetch_descriptor(&agent, &base_url) {
+        Ok(d) => d,
+        Err(err) => {
+            let msg = format!("Could not reach server: {err}");
+            if allow_offline_retry
+                && cfg.auth_mode != AuthMode::PairingCode
+                && is_transient_connect_error(&msg)
+            {
+                return ConnectOutcome::Offline(msg);
+            }
+            sink.emit(ClientEvent::Error(msg));
+            return ConnectOutcome::Failed;
+        }
+    };
+
+    if let Some(expected_id) = cfg.expected_environment_id.as_deref()
+        && !expected_id.is_empty()
+        && descriptor.environment_id != expected_id
+    {
+        sink.emit(ClientEvent::IdentityMismatch {
+            base_url,
+            expected_id: expected_id.to_owned(),
+            actual_id: descriptor.environment_id,
+            actual_label: descriptor.label,
+        });
+        return ConnectOutcome::Failed;
+    }
+
+    let trimmed_cred = cfg.credential.trim();
+    let bearer_token = if trimmed_cred.is_empty() {
+        None
+    } else {
+        match cfg.auth_mode {
+            AuthMode::BearerToken => Some(trimmed_cred.to_owned()),
+            AuthMode::PairingCode => match exchange_pairing_code(&agent, &base_url, trimmed_cred) {
+                Ok(tok) => Some(tok),
+                Err(err) => {
+                    sink.emit(ClientEvent::Error(format!("Pairing code rejected: {err}")));
+                    return ConnectOutcome::Failed;
+                }
+            },
+        }
+    };
+    let auth = match bearer_token.as_ref() {
+        Some(tok) => SessionAuth::Bearer(tok.clone()),
+        None => SessionAuth::None,
+    };
+
+    finalize_connected_session(
+        agent,
+        base_url,
+        None,
+        descriptor,
+        auth,
+        bearer_token.unwrap_or_default(),
+        is_https,
+        false,
+        allow_offline_retry && cfg.auth_mode != AuthMode::PairingCode,
+        sink,
+    )
+}
+
+pub(super) enum SessionBootstrapError {
+    Unauthorized(String),
+    Other(String),
+}
+
+pub(super) struct ReadySessionBootstrap {
+    shell: ShellSnapshot,
+    initial_thread: Option<(String, ThreadDetailSnapshot)>,
+    auth_session: Option<AuthSessionState>,
+    ws: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
+}
+
+/// Fetches the shell snapshot (and immediately pipelines the initial thread `/bounded` snapshot on
+/// the same warm TLS socket), auth session, and live WebSocket concurrently after the caller has
+/// already verified the host's unauthenticated environment descriptor.
+pub(super) fn bootstrap_session_streams(
+    agent: &ureq::Agent,
+    base_url: &str,
+    ws_base_url: Option<&str>,
+    auth: &SessionAuth,
+    only_threads: bool,
+) -> Result<ReadySessionBootstrap, SessionBootstrapError> {
+    let (shell_and_thread_res, auth_res, ws_res) = thread::scope(|scope| {
+        let shell_h = scope.spawn(|| {
+            let shell = fetch_shell(agent, base_url, auth)?;
+            let initial_thread = pick_initial_thread(&shell.threads)
+                .filter(|_| !only_threads)
+                .map(|t| t.id.clone())
+                .and_then(|tid| {
+                    fetch_thread(agent, base_url, auth, &tid)
+                        .ok()
+                        .map(|detail| (tid, detail))
+                });
+            Ok::<(ShellSnapshot, Option<(String, ThreadDetailSnapshot)>), HttpCallError>((
+                shell,
+                initial_thread,
+            ))
+        });
+        let auth_h = scope.spawn(|| fetch_auth_session(agent, base_url, auth));
+        let ws_h = scope.spawn(|| open_websocket(agent, base_url, ws_base_url, auth));
+        (
+            shell_h.join().unwrap_or_else(|_| {
+                Err(HttpCallError::Other("Shell fetch thread panicked".to_owned()))
+            }),
+            auth_h.join().unwrap_or_else(|_| {
+                Err("Auth session fetch thread panicked".to_owned())
+            }),
+            ws_h.join().unwrap_or_else(|_| {
+                Err(HttpCallError::Other(
+                    "WebSocket connect thread panicked".to_owned(),
+                ))
+            }),
+        )
+    });
+
+    let (shell, initial_thread) = match shell_and_thread_res {
+        Ok(pair) => pair,
+        Err(HttpCallError::Unauthorized(err)) => {
+            return Err(SessionBootstrapError::Unauthorized(format!(
+                "Authentication rejected ({err}). Re-authenticate or reconnect."
+            )));
+        }
+        Err(HttpCallError::Other(err)) => {
+            return Err(SessionBootstrapError::Other(format!(
+                "Authenticated shell fetch failed: {err}"
+            )));
+        }
+    };
+
+    let ws = match ws_res {
+        Ok(sock) => Some(sock),
+        Err(HttpCallError::Unauthorized(err)) => {
+            return Err(SessionBootstrapError::Unauthorized(format!(
+                "WebSocket ticket rejected: {err}"
+            )));
+        }
+        Err(_) => None,
+    };
+
+    Ok(ReadySessionBootstrap {
+        shell,
+        initial_thread,
+        auth_session: auth_res.ok(),
+        ws,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_connected_session(
+    ready: ReadySessionBootstrap,
+    agent: ureq::Agent,
+    base_url: String,
+    ws_base_url: Option<String>,
+    descriptor: EnvironmentDescriptor,
+    auth: SessionAuth,
+    persisted_bearer: String,
+    paired_over_https: bool,
+    via_t3_connect: bool,
+    sink: &EventSink,
+) -> Session {
+    let ReadySessionBootstrap {
+        shell,
+        initial_thread: preloaded_initial_thread,
+        auth_session,
+        ws,
+    } = ready;
+
+    let initial_thread = pick_initial_thread(&shell.threads).filter(|_| !sink.only_threads);
+    let initial_thread_id = initial_thread.map(|t| t.id.clone());
+    let initial_project_cwd = initial_thread
+        .and_then(|t| {
+            t.worktree_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    shell
+                        .projects
+                        .iter()
+                        .find(|p| p.id == t.project_id)
+                        .map(|p| p.workspace_root.clone())
+                })
+        })
+        .or_else(|| {
+            shell
+                .projects
+                .iter()
+                .find(|p| p.archived_at.is_none() && !p.workspace_root.is_empty())
+                .map(|p| p.workspace_root.clone())
+        });
+    let shell_sequence = shell.snapshot_sequence;
+    let ws_live = ws.is_some();
+
+    let cached_cfg = load_cached_server_config(&descriptor.environment_id);
+    let cached_shell_thread_families = cached_cfg
+        .as_ref()
+        .and_then(|c| c.get("shellThreadFamilies"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let effective_ack_window = resolve_ack_window(descriptor.capabilities.ws_ack_window);
+    let has_browser = descriptor.capabilities.server_browser == Some(true);
+
+    let mut next_session = Session {
+        base_url: base_url.clone(),
+        ws_base_url,
+        environment_id: descriptor.environment_id.clone(),
+        auth,
+        agent,
+        ws,
+        only_threads: sink.only_threads,
+        next_req_id: 0,
+        config_sub_id: None,
+        config_sub_can_fallback_deltas: true,
+        config_received_initial: false,
+        wire_config_json: cached_cfg,
+        shell_thread_families: cached_shell_thread_families,
+        effective_ack_window,
+        byte_windowed_reqs: HashSet::new(),
+        acked_chunks_by_req: HashMap::new(),
+        frame_assembler: SocketFrameAssembler::default(),
+        thread_sequences: HashMap::new(),
+        shell_sub_id: None,
+        thread_sub_id: None,
+        subscribed_thread_id: None,
+        side_thread_subs: HashMap::new(),
+        watched_commands: HashMap::new(),
+        desired_side_threads: HashSet::new(),
+        terminal_sub_id: None,
+        terminal_target: None,
+        terminals_sub_id: None,
+        has_browser,
+        browser_tabs_sub_id: None,
+        local_sites_sub_id: None,
+        watches_local_sites: false,
+        browser_stream: None,
+        auth_access_sub_id: None,
+        workflows_sub_id: None,
+        scheduled_tasks_sub_id: None,
+        worktree_setup_sub_id: None,
+        worktree_setup_thread_id: None,
+        watched_repo: None,
+        pr_refresh_sub_id: None,
+        last_pr_refresh: None,
+        pending_rpcs: HashMap::new(),
+        outbox: Outbox::new(sink.clone()),
+        interrupted_req_ids: HashSet::new(),
+        queued_run_ids: HashSet::new(),
+        shell_sequence,
+        last_inbound_at: Instant::now(),
+        first_ping_sent_at: None,
+        last_ping_sent_at: None,
+        wake_probe_deadline: None,
+        reconnect_at: None,
+        reconnect_attempts: 0,
+        renewal_retry_at: None,
+        renewal_attempts: 0,
+    };
+
+    if ws_live {
+        if let Err(err) = next_session.subscribe_server() {
+            sink.emit(ClientEvent::Notice(format!(
+                "Live shell stream degraded: {err}"
+            )));
+        }
+    } else {
+        next_session.schedule_reconnect();
+    }
+
+    sink.emit(ClientEvent::Connected {
+        base_url,
+        bearer_token: persisted_bearer,
+        descriptor,
+        ws_live,
+        paired_over_https,
+        via_t3_connect,
+    });
+    let resolved_auth_session = auth_session.unwrap_or_else(|| {
+        if matches!(next_session.auth, SessionAuth::None) {
+            AuthSessionState::default()
+        } else {
+            AuthSessionState::unknown()
+        }
+    });
+    sink.emit(ClientEvent::SessionLoaded(resolved_auth_session));
+    sink.emit(ClientEvent::ShellLoaded(shell));
+
+    if let Some((tid, detail)) = preloaded_initial_thread {
+        let seq = detail.snapshot_sequence;
+        next_session.thread_sequences.insert(tid.clone(), seq);
+        emit_thread_projection(
+            &next_session.environment_id,
+            &tid,
+            &detail.projection,
+            detail.history_cursor,
+            detail.has_more_history,
+            sink,
+        );
+        if next_session.ws.is_some() {
+            let _ = next_session.subscribe_thread(&tid, Some(seq));
+        }
+    } else if let Some(tid) = initial_thread_id {
+        load_and_subscribe_thread(&mut next_session, &tid, sink);
+    }
+    if ws_live
+        && !sink.only_threads
+        && let Some(cwd) = initial_project_cwd
+        && !cwd.is_empty()
+    {
+        next_session.refresh_vcs(&cwd);
+    }
+
+    next_session
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_connected_session(
+    agent: ureq::Agent,
+    base_url: String,
+    ws_base_url: Option<String>,
+    descriptor: EnvironmentDescriptor,
+    auth: SessionAuth,
+    persisted_bearer: String,
+    paired_over_https: bool,
+    via_t3_connect: bool,
+    allow_offline_retry: bool,
+    sink: &EventSink,
+) -> ConnectOutcome {
+    match bootstrap_session_streams(
+        &agent,
+        &base_url,
+        ws_base_url.as_deref(),
+        &auth,
+        sink.only_threads,
+    ) {
+        Ok(ready) => ConnectOutcome::Connected(Box::new(commit_connected_session(
+            ready,
+            agent,
+            base_url,
+            ws_base_url,
+            descriptor,
+            auth,
+            persisted_bearer,
+            paired_over_https,
+            via_t3_connect,
+            sink,
+        ))),
+        Err(SessionBootstrapError::Unauthorized(err)) => {
+            sink.emit(ClientEvent::SessionRevoked(err));
+            ConnectOutcome::Failed
+        }
+        Err(SessionBootstrapError::Other(err)) => {
+            if allow_offline_retry && is_transient_connect_error(&err) {
+                return ConnectOutcome::Offline(err);
+            }
+            sink.emit(ClientEvent::Error(err));
+            ConnectOutcome::Failed
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn obtain_relay_dpop_token(
+    relay_agent: &ureq::Agent,
+    cfg: &T3ConnectConfig,
+    account: &mut PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    dpop_key: &DpopKeyPair,
+    cache: &mut Option<CachedRelayDpopToken>,
+    force_refresh: bool,
+    existing_clerk_jwt: Option<&str>,
+    sink: &EventSink,
+) -> Result<String, String> {
+    let required_scope = format!("{RELAY_SCOPE_STATUS} {RELAY_SCOPE_CONNECT}");
+    if !force_refresh
+        && let Some(entry) = cache.as_ref()
+        && entry.scope == required_scope
+        && entry.expires_at > Instant::now() + Duration::from_secs(120)
+    {
+        return Ok(entry.access_token.clone());
+    }
+
+    let minted_jwt;
+    let clerk_jwt = if let Some(jwt) = existing_clerk_jwt {
+        jwt
+    } else {
+        minted_jwt =
+            mint_clerk_jwt_with_rotation(relay_agent, cfg, account, latest_client_token, sink)?;
+        minted_jwt.as_str()
+    };
+
+    let exchanged = relay_exchange_dpop_token(
+        relay_agent,
+        &cfg.relay_url,
+        clerk_jwt,
+        &required_scope,
+        dpop_key,
+    )?;
+    let token = exchanged.access_token.clone();
+    *cache = Some(exchanged);
+    Ok(token)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mint_t3_connect_host_session(
+    relay_agent: &ureq::Agent,
+    cfg: &T3ConnectConfig,
+    account: &mut PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    dpop_key: &Arc<DpopKeyPair>,
+    environment_id: &str,
+    label: &str,
+    relay_cache: &mut Option<CachedRelayDpopToken>,
+    force_refresh_relay_token: bool,
+    sink: &EventSink,
+) -> Result<(ureq::Agent, String, String, EnvironmentDescriptor, String, Duration), DpopExchangeError>
+{
+    let relay_token = obtain_relay_dpop_token(
+        relay_agent,
+        cfg,
+        account,
+        latest_client_token,
+        dpop_key,
+        relay_cache,
+        force_refresh_relay_token,
+        None,
+        sink,
+    )
+    .map_err(DpopExchangeError::from_error_message)?;
+
+    let bootstrap = match relay_connect_environment(
+        relay_agent,
+        &cfg.relay_url,
+        &relay_token,
+        environment_id,
+        dpop_key,
+    ) {
+        Ok(b) => b,
+        Err(first_err) if !force_refresh_relay_token => {
+            // Only re-mint the relay token on non-network failures (e.g. early token expiry).
+            if is_transient_connect_error(&first_err) {
+                return Err(DpopExchangeError::Transient(first_err));
+            }
+            *relay_cache = None;
+            let fresh_token = obtain_relay_dpop_token(
+                relay_agent,
+                cfg,
+                account,
+                latest_client_token,
+                dpop_key,
+                relay_cache,
+                true,
+                None,
+                sink,
+            )
+            .map_err(|_| DpopExchangeError::from_error_message(first_err))?;
+            relay_connect_environment(
+                relay_agent,
+                &cfg.relay_url,
+                &fresh_token,
+                environment_id,
+                dpop_key,
+            )
+            .map_err(DpopExchangeError::from_error_message)?
+        }
+        Err(err) => return Err(DpopExchangeError::from_error_message(err)),
+    };
+
+    if bootstrap.environment_id != environment_id {
+        return Err(DpopExchangeError::Revoked(format!(
+            "Relay returned mismatched environment ID (expected {environment_id}, got {}).",
+            bootstrap.environment_id
+        )));
+    }
+
+    let http_base_url = normalize_base_url(&bootstrap.endpoint.http_base_url)
+        .map_err(DpopExchangeError::Revoked)?;
+    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+    if !is_loopback_test_relay && !http_base_url.starts_with("https://") {
+        return Err(DpopExchangeError::Revoked(
+            "Security block: T3 Connect endpoint must use https://.".to_owned(),
+        ));
+    }
+    let ws_base_url = normalize_ws_base_url(
+        &bootstrap.endpoint.ws_base_url,
+        &http_base_url,
+        is_loopback_test_relay,
+    )
+    .map_err(DpopExchangeError::Revoked)?;
+
+    let agent = build_http_agent(5, 30);
+
+    // Verify environment identity BEFORE exchanging the DPoP bootstrap credential!
+    let descriptor = fetch_descriptor(&agent, &http_base_url).map_err(|err| {
+        DpopExchangeError::from_error_message(format!(
+            "Could not reach T3 Connect host {label}: {err}"
+        ))
+    })?;
+    if descriptor.environment_id != environment_id {
+        return Err(DpopExchangeError::Revoked(format!(
+            "Environment identity mismatch on T3 Connect tunnel (expected {environment_id}, got {}).",
+            descriptor.environment_id
+        )));
+    }
+
+    let (access_token, ttl) =
+        exchange_dpop_bootstrap(&agent, &http_base_url, &bootstrap.credential, dpop_key)?;
+
+    Ok((
+        agent,
+        http_base_url,
+        ws_base_url,
+        descriptor,
+        access_token,
+        ttl,
+    ))
+}
+
+pub(super) fn build_cached_host_session(
+    account: &PersistedCloudAccount,
+    dpop_key: &DpopKeyPair,
+    descriptor: &EnvironmentDescriptor,
+    http_base_url: &str,
+    ws_base_url: &str,
+    access_token: &str,
+    ttl: Duration,
+) -> PersistedConnectHostSession {
+    PersistedConnectHostSession {
+        environment_id: descriptor.environment_id.clone(),
+        account_id: account.account_id.clone(),
+        label: descriptor.label.clone(),
+        http_base_url: http_base_url.to_owned(),
+        ws_base_url: ws_base_url.to_owned(),
+        access_token: access_token.to_owned(),
+        expires_at_epoch_ms: now_epoch_ms().saturating_add(ttl.as_millis() as u64),
+        dpop_thumbprint: dpop_key.thumbprint().to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connect_t3_connect_session(
+    relay_agent: &ureq::Agent,
+    cfg: T3ConnectConfig,
+    mut account: PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    dpop_key: Arc<DpopKeyPair>,
+    environment_id: String,
+    label: String,
+    cached_session: Option<PersistedConnectHostSession>,
+    relay_cache: &mut Option<CachedRelayDpopToken>,
+    quiet_retry: bool,
+    sink: &EventSink,
+) -> ConnectOutcome {
+    if let Some(tok) = latest_client_token.as_ref() {
+        account.client_token = tok.clone();
+    }
+
+    if !quiet_retry {
+        sink.emit(ClientEvent::Connecting(format!(
+            "Connecting via T3 Connect to {label}…"
+        )));
+    }
+
+    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+
+    // Fast path (mirrors Electron's cached `RemoteDpopAccessToken`): reuse an unexpired DPoP
+    // session bound to this device's keypair to bypass Clerk + Relay on warm restarts.
+    if let Some(cached) = cached_session {
+        let now_ms = now_epoch_ms();
+        let account_matches = !cached.account_id.is_empty()
+            && !account.account_id.is_empty()
+            && cached.account_id == account.account_id;
+        let still_fresh = now_ms.saturating_add(90_000) < cached.expires_at_epoch_ms;
+        let clear_cached = if cached.environment_id == environment_id
+            && cached.dpop_thumbprint == dpop_key.thumbprint()
+            && account_matches
+            && still_fresh
+            && let Ok(http_base_url) = normalize_base_url(&cached.http_base_url)
+            && (is_loopback_test_relay || http_base_url.starts_with("https://"))
+            && let Ok(ws_base_url) = normalize_ws_base_url(
+                &cached.ws_base_url,
+                &http_base_url,
+                is_loopback_test_relay,
+            )
+        {
+            // Reuse one persistent keep-alive agent and verify the host's unauthenticated
+            // environment descriptor BEFORE sending any DPoP access token or WebSocket ticket.
+            let fast_agent = build_http_agent(4, 20);
+            match fetch_descriptor(&fast_agent, &http_base_url) {
+                Ok(descriptor) if descriptor.environment_id == environment_id => {
+                    let remaining_ms = cached
+                        .expires_at_epoch_ms
+                        .saturating_sub(now_epoch_ms())
+                        .max(60_000);
+                    let is_https = http_base_url.starts_with("https://");
+                    let auth = SessionAuth::Dpop {
+                        access_token: cached.access_token.clone(),
+                        key_pair: Arc::clone(&dpop_key),
+                        connect: Box::new(T3ConnectSessionContext {
+                            config: cfg.clone(),
+                            account: account.clone(),
+                            environment_id: environment_id.clone(),
+                            label: if descriptor.label.is_empty() {
+                                if cached.label.is_empty() {
+                                    label.clone()
+                                } else {
+                                    cached.label.clone()
+                                }
+                            } else {
+                                descriptor.label.clone()
+                            },
+                            expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                        }),
+                    };
+                    match bootstrap_session_streams(
+                        &fast_agent,
+                        &http_base_url,
+                        Some(&ws_base_url),
+                        &auth,
+                        sink.only_threads,
+                    ) {
+                        Ok(ready) => {
+                            return ConnectOutcome::Connected(Box::new(commit_connected_session(
+                                ready,
+                                fast_agent,
+                                http_base_url,
+                                Some(ws_base_url),
+                                descriptor,
+                                auth,
+                                String::new(),
+                                is_https,
+                                true,
+                                sink,
+                            )));
+                        }
+                        Err(SessionBootstrapError::Unauthorized(_)) => {
+                            // Cached token expired or revoked on host: clear and re-mint via relay.
+                            true
+                        }
+                        Err(SessionBootstrapError::Other(err)) => {
+                            // Never wipe cached host session on offline/network errors; still try
+                            // relay once in case the host rotated its tunnel URL while we are online.
+                            !is_transient_connect_error(&err)
+                        }
+                    }
+                }
+                Ok(_) => {
+                    // Descriptor mismatched: clear cached session without sending credentials.
+                    true
+                }
+                Err(err) => !is_transient_connect_error(&err),
+            }
+        } else {
+            // Stale, expired, key-mismatched, or invalid cached endpoint: clear it.
+            true
+        };
+        if clear_cached {
+            sink.emit(ClientEvent::ConnectHostSessionCleared(
+                environment_id.clone(),
+            ));
+        }
+    }
+
+    // Full Clerk -> Relay -> Host DPoP bootstrap with automatic retries on transient tunnel/edge blips.
+    let max_attempts: usize = if quiet_retry { 1 } else { 3 };
+    const RETRY_DELAYS_MS: [u64; 2] = [500, 1400];
+
+    for attempt in 1..=max_attempts {
+        if attempt > 1 && !quiet_retry {
+            sink.emit(ClientEvent::Connecting(format!(
+                "Connecting via T3 Connect to {label} (attempt {attempt}/{max_attempts})…"
+            )));
+        }
+
+        match mint_t3_connect_host_session(
+            relay_agent,
+            &cfg,
+            &mut account,
+            latest_client_token,
+            &dpop_key,
+            &environment_id,
+            &label,
+            relay_cache,
+            attempt > 1,
+            sink,
+        ) {
+            Ok((agent, http_base_url, ws_base_url, descriptor, access_token, ttl)) => {
+                let is_https = http_base_url.starts_with("https://");
+                let cached_to_store = build_cached_host_session(
+                    &account,
+                    &dpop_key,
+                    &descriptor,
+                    &http_base_url,
+                    &ws_base_url,
+                    &access_token,
+                    ttl,
+                );
+                let auth = SessionAuth::Dpop {
+                    access_token,
+                    key_pair: Arc::clone(&dpop_key),
+                    connect: Box::new(T3ConnectSessionContext {
+                        config: cfg.clone(),
+                        account: account.clone(),
+                        environment_id: environment_id.clone(),
+                        label: descriptor.label.clone(),
+                        expires_at: Instant::now() + ttl,
+                    }),
+                };
+                match bootstrap_session_streams(
+                    &agent,
+                    &http_base_url,
+                    Some(&ws_base_url),
+                    &auth,
+                    sink.only_threads,
+                ) {
+                    Ok(ready) => {
+                        sink.emit(ClientEvent::ConnectHostSessionCached(cached_to_store));
+                        return ConnectOutcome::Connected(Box::new(commit_connected_session(
+                            ready,
+                            agent,
+                            http_base_url,
+                            Some(ws_base_url),
+                            descriptor,
+                            auth,
+                            String::new(),
+                            is_https,
+                            true,
+                            sink,
+                        )));
+                    }
+                    Err(SessionBootstrapError::Unauthorized(err)) => {
+                        sink.emit(ClientEvent::SessionRevoked(err));
+                        return ConnectOutcome::Failed;
+                    }
+                    Err(SessionBootstrapError::Other(err)) => {
+                        if is_transient_connect_error(&err) {
+                            if attempt < max_attempts {
+                                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]));
+                                continue;
+                            }
+                            return ConnectOutcome::Offline(err);
+                        }
+                        sink.emit(ClientEvent::Error(err));
+                        return ConnectOutcome::Failed;
+                    }
+                }
+            }
+            Err(DpopExchangeError::ApprovalPending) => {
+                sink.emit(ClientEvent::ConnectApprovalPending {
+                    environment_id,
+                    label,
+                    verification_code: dpop_key.verification_code(),
+                });
+                return ConnectOutcome::Failed;
+            }
+            Err(DpopExchangeError::Transient(err)) => {
+                if attempt < max_attempts {
+                    thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt - 1]));
+                    continue;
+                }
+                return ConnectOutcome::Offline(err);
+            }
+            Err(DpopExchangeError::Revoked(err)) => {
+                sink.emit(ClientEvent::ConnectHostSessionCleared(environment_id));
+                sink.emit(ClientEvent::Error(err));
+                return ConnectOutcome::Failed;
+            }
+        }
+    }
+    ConnectOutcome::Failed
+}
+
+/// Re-mints a fresh 1-hour DPoP environment session through the T3 Connect relay.
+/// Per `06_t3-connect.md`, T3 Connect sessions never self-renew against the host.
+pub(super) fn renew_t3_connect_session(
+    relay_agent: &ureq::Agent,
+    session: &mut Session,
+    latest_client_token: &mut Option<String>,
+    relay_cache: &mut Option<CachedRelayDpopToken>,
+    sink: &EventSink,
+) -> Result<(), DpopExchangeError> {
+    let (cfg, mut account, dpop_key, env_id, label) = match &session.auth {
+        SessionAuth::Dpop {
+            key_pair, connect, ..
+        } => (
+            connect.config.clone(),
+            connect.account.clone(),
+            Arc::clone(key_pair),
+            connect.environment_id.clone(),
+            connect.label.clone(),
+        ),
+        _ => return Ok(()),
+    };
+    if let Some(tok) = latest_client_token.as_ref() {
+        account.client_token = tok.clone();
+    }
+
+    let (agent, http_base_url, ws_base_url, descriptor, access_token, ttl) =
+        mint_t3_connect_host_session(
+            relay_agent,
+            &cfg,
+            &mut account,
+            latest_client_token,
+            &dpop_key,
+            &env_id,
+            &label,
+            relay_cache,
+            true,
+            sink,
+        )?;
+
+    let cached_to_store = build_cached_host_session(
+        &account,
+        &dpop_key,
+        &descriptor,
+        &http_base_url,
+        &ws_base_url,
+        &access_token,
+        ttl,
+    );
+    sink.emit(ClientEvent::ConnectHostSessionCached(cached_to_store));
+
+    session.agent = agent;
+    session.base_url = http_base_url;
+    session.ws_base_url = Some(ws_base_url);
+    session.auth = SessionAuth::Dpop {
+        access_token,
+        key_pair: dpop_key,
+        connect: Box::new(T3ConnectSessionContext {
+            config: cfg,
+            account,
+            environment_id: env_id,
+            label,
+            expires_at: Instant::now() + ttl,
+        }),
+    };
+    if let Some(stream) = &session.browser_stream {
+        stream.renew(session.login());
+    }
+    Ok(())
+}

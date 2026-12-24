@@ -1,0 +1,841 @@
+#![forbid(unsafe_code)]
+
+//! End-to-end headless tests for multi-field secret requests, left rail divider, native OS pop-up
+//! menus, tracked-only PR/Issues project filtering, PR Up/Down navigation & calm ordering,
+//! unlinked-thread PR isolation, and draft hero searchable `#PR` base-branch selection.
+
+use std::collections::BTreeMap;
+
+use rune::{Key, KeyEvent, TextEdit};
+
+use super::harness::{
+    click, commands, forget, live, mount_sized, pick_popup, popup_direct_item_ids, popup_has_item,
+    popup_submenu, press, rect_of, runtime, says, settle, shows, test_pr, test_pr_link,
+    test_thread,
+};
+use super::*;
+use crate::client::{ClientCommand, ClientEvent, RuntimeKey, SecretRequestAnswer};
+use crate::protocol::{
+    IssueEntry, ProjectShell, PullRequestListResult, PullRequestStackMembership,
+    ThreadPullRequestLink, ThreadPullRequestSnapshot, TimelineItem, VcsPrSummary, VcsRef,
+    VcsStatus,
+};
+use crate::storage::PrSortOrder;
+
+fn type_into_focused(rt: &mut Runtime<AppState>, s: &str) {
+    for ch in s.chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+    }
+    settle(rt);
+}
+
+#[test]
+fn multi_field_secret_request_parses_submits_values_and_maps_error_codes() {
+    let parsed = TimelineItem::from_turn_item_value(
+        &serde_json::json!({
+            "type": "secret_request",
+            "id": "sec-analytics",
+            "status": "pending",
+            "title": "Analytics DB credentials",
+            "reason": "Read staging records for benchmark replay.",
+            "delivery": "file",
+            "fields": [
+                { "name": "user", "label": "Username", "placeholder": "default", "secret": false },
+                { "name": "password", "label": "Password", "secret": true },
+                { "name": "database", "label": "Database", "secret": false, "optional": true }
+            ]
+        }),
+        &[],
+    )
+    .expect("secret_request parses");
+
+    match &parsed {
+        TimelineItem::SecretRequest { fields, .. } => {
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[0].name, "user");
+            assert!(!fields[0].secret);
+            assert!(!fields[0].optional);
+            assert_eq!(fields[1].name, "password");
+            assert!(fields[1].secret);
+            assert_eq!(fields[2].name, "database");
+            assert!(fields[2].optional);
+        }
+        other => panic!("expected SecretRequest, got {other:?}"),
+    }
+
+    let (mut state, sent) = live();
+    let tid = state.selected_thread.clone().expect("active thread");
+    state.timelines.insert(tid.clone(), vec![parsed]);
+    let mut rt = runtime(state);
+    forget(&sent);
+
+    assert!(shows(&rt, "secret-field-input/sec-analytics/user"));
+    assert!(shows(&rt, "secret-field-input/sec-analytics/password"));
+    assert!(shows(&rt, "secret-field-input/sec-analytics/database"));
+    assert!(says(&rt, "Save securely"));
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("(optional)")),
+        "optional field without '(optional)' in its label should render the optional tag"
+    );
+
+    let key = RuntimeKey {
+        thread_id: tid.clone(),
+        request_id: "sec-analytics".to_owned(),
+    };
+
+    // Missing required field keeps `Save securely` disabled and direct submission explains why.
+    rt.update(|s, _| {
+        s.secret_field_inputs.insert(
+            ("sec-analytics".to_owned(), "user".to_owned()),
+            TextEdit::new("default"),
+        );
+    });
+    settle(&mut rt);
+    assert!(!rt.state.can_submit_secret_request(&key));
+    click(&mut rt, "secret-save/sec-analytics");
+    assert!(
+        commands(&sent).is_empty(),
+        "disabled Save securely button must not submit while required password is empty"
+    );
+    rt.update(|s, _| s.submit_secret_request(key.clone()));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .error_banner
+            .as_deref()
+            .is_some_and(|msg| msg.contains("Password")),
+        "missing required password must explain which field is missing: {:?}",
+        rt.state.error_banner
+    );
+    assert!(commands(&sent).is_empty());
+
+    // Filling required fields (leaving optional `database` empty) enables Save and sends `values`
+    // map omitting the empty optional field.
+    rt.update(|s, _| {
+        s.secret_field_inputs.insert(
+            ("sec-analytics".to_owned(), "password".to_owned()),
+            TextEdit::new("s3cr3t"),
+        );
+    });
+    settle(&mut rt);
+    assert!(rt.state.can_submit_secret_request(&key));
+    click(&mut rt, "secret-save/sec-analytics");
+
+    let mut expected = BTreeMap::new();
+    expected.insert("user".to_owned(), "default".to_owned());
+    expected.insert("password".to_owned(), "s3cr3t".to_owned());
+    assert!(
+        commands(&sent).iter().any(|cmd| matches!(
+            cmd,
+            ClientCommand::AnswerSecretRequest { key: k, answer: SecretRequestAnswer::Fields(vals) }
+                if k == &key && vals == &expected
+        )),
+        "must submit SecretRequestAnswer::Fields omitting empty optional field"
+    );
+
+    // Raw server reason code `fields_mismatch` maps to plain human copy and keeps inputs for retry.
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::RuntimeResponseFinished {
+            key: key.clone(),
+            result: Err("fields_mismatch".to_owned()),
+        });
+    });
+    settle(&mut rt);
+    let err = rt.state.error_banner.as_deref().unwrap_or_default();
+    assert!(
+        err.contains("different fields") && !err.contains("fields_mismatch"),
+        "raw error code must be translated to human explanation: {err:?}"
+    );
+    assert!(
+        rt.state
+            .secret_field_inputs
+            .contains_key(&("sec-analytics".to_owned(), "password".to_owned())),
+        "failed submission must keep typed fields for retry"
+    );
+
+    // Re-submit and succeed -> wipes field buffers and marks saved.
+    click(&mut rt, "secret-save/sec-analytics");
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::RuntimeResponseFinished {
+            key: key.clone(),
+            result: Ok(()),
+        });
+    });
+    settle(&mut rt);
+    assert!(rt.state.error_banner.is_none());
+    assert!(
+        !rt.state
+            .secret_field_inputs
+            .keys()
+            .any(|(rid, _)| rid == "sec-analytics"),
+        "successful submission must wipe secret field buffers"
+    );
+    assert!(matches!(
+        &rt.state.timelines[&tid][0],
+        TimelineItem::SecretRequest { status, .. } if status == "saved"
+    ));
+}
+
+#[test]
+fn multi_field_secret_request_interactive_focus_reveal_paste_and_escape_safety() {
+    let raw_item = serde_json::json!({
+        "type": "secret_request",
+        "id": "sec-replay",
+        "status": "waiting",
+        "secretStatus": "pending",
+        "label": "Logins for staging replay",
+        "reason": "Analytics DB: read recent sample events from staging.events (read only).",
+        "delivery": "file",
+        "fields": [
+            { "name": "db_user", "label": "Database user", "placeholder": "read-only user name", "secret": false },
+            { "name": "db_password", "label": "Database password", "secret": true },
+            { "name": "api_url", "label": "Staging API URL (optional)", "placeholder": "https://...", "secret": true, "optional": true }
+        ]
+    });
+    let parsed = TimelineItem::from_turn_item_value(&raw_item, &[]).expect("secret_request parses");
+
+    let (mut state, sent) = live();
+    let tid = state.selected_thread.clone().expect("active thread");
+    if let Some(t) = state.threads.iter_mut().find(|t| t.id == tid) {
+        t.status = "running".to_owned();
+    }
+    state.timelines.insert(
+        tid.clone(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u1".to_owned(),
+                message_id: "u1".to_owned(),
+                text: "run replay".to_owned(),
+                attachments: vec![],
+                timestamp: String::new(),
+            },
+            parsed,
+        ],
+    );
+    let mut rt = runtime(state);
+    forget(&sent);
+
+    // All three fields render with distinct stacked non-overlapping bounding boxes.
+    let r0 = rect_of(&rt, "secret-field-input/sec-replay/db_user").expect("field 0 rect");
+    let r1 =
+        rect_of(&rt, "secret-field-input/sec-replay/db_password").expect("field 1 rect");
+    let r2 = rect_of(&rt, "secret-field-input/sec-replay/api_url").expect("field 2 rect");
+    assert!(r0.2 > 200.0 && r1.2 > 200.0 && r2.2 > 200.0, "fields fill card width");
+    assert!(r0.3 >= 24.0 && r1.3 >= 24.0 && r2.3 >= 24.0, "fields have non-zero height");
+    assert!(r0.1 + r0.3 < r1.1 && r1.1 + r1.3 < r2.1, "fields stack cleanly without overlap");
+
+    // Electron-parity header & non-duplicate optional badge + eye icons only on masked fields.
+    assert!(says(&rt, "Agent access for 24h"));
+    assert!(
+        !rt.elements()
+            .into_iter()
+            .any(|e| e.text.as_deref() == Some("(optional)")),
+        "already-labelled optional field must not duplicate tag"
+    );
+    assert!(!shows(&rt, "secret-reveal/sec-replay/db_user"));
+    assert!(shows(&rt, "secret-reveal/sec-replay/db_password"));
+    assert!(shows(&rt, "secret-reveal/sec-replay/api_url"));
+
+    // Clicking field 0 registers focus in `is_any_text_input_focused()`, typing goes to field 0,
+    // and Enter advances focus to field 1.
+    click(&mut rt, "secret-field-input/sec-replay/db_user");
+    assert!(rt.state.is_secret_input_focused());
+    assert!(rt.state.is_any_text_input_focused());
+    type_into_focused(&mut rt, "readonly");
+    assert_eq!(
+        rt.state.secret_field_inputs[&("sec-replay".to_owned(), "db_user".to_owned())].text,
+        "readonly"
+    );
+    assert!(rt.state.composer.text.is_empty());
+
+    press(&mut rt, Key::Enter);
+    type_into_focused(&mut rt, "pass123");
+    assert_eq!(
+        rt.state.secret_field_inputs[&("sec-replay".to_owned(), "db_password".to_owned())]
+            .text,
+        "pass123"
+    );
+
+    // Eye reveal button toggles visibility without dropping typed text or losing input focus.
+    assert!(!rt.state.is_secret_field_revealed("sec-replay", "db_password"));
+    click(&mut rt, "secret-reveal/sec-replay/db_password");
+    assert!(rt.state.is_secret_field_revealed("sec-replay", "db_password"));
+    assert_eq!(
+        rt.state.secret_field_inputs[&("sec-replay".to_owned(), "db_password".to_owned())]
+            .text,
+        "pass123"
+    );
+
+    // Pressing Escape while typing in a secret field blurs it and NEVER stops the running agent.
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.is_secret_input_focused());
+    assert!(
+        !commands(&sent)
+            .iter()
+            .any(|cmd| matches!(cmd, ClientCommand::StopThread(_))),
+        "Escape inside a secret input must not stop the active agent run"
+    );
+
+    // Pasting while no input is focused routes into the next empty secret field (`api_url`)
+    // instead of leaking the secret into the chat composer.
+    rt.paste("https://api.secret.example");
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.secret_field_inputs[&("sec-replay".to_owned(), "api_url".to_owned())].text,
+        "https://api.secret.example"
+    );
+    assert!(
+        rt.state.composer.text.is_empty(),
+        "pasted secret must never leak into chat composer"
+    );
+
+    // When answered from another device (`turn-item.updated` -> `ThreadItemUpserted`),
+    // typed secret buffers and reveal state are wiped immediately.
+    let mut settled_raw = raw_item;
+    settled_raw["status"] = serde_json::json!("completed");
+    settled_raw["secretStatus"] = serde_json::json!("saved");
+    let settled_item =
+        TimelineItem::from_turn_item_value(&settled_raw, &[]).expect("settled secret_request");
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadItemUpserted {
+            thread_id: tid.clone(),
+            item: settled_item,
+            run_id: None,
+        });
+    });
+    settle(&mut rt);
+    assert!(
+        !rt.state
+            .secret_field_inputs
+            .keys()
+            .any(|(rid, _)| rid == "sec-replay"),
+        "answering from another device must wipe local secret buffers"
+    );
+    assert!(
+        !rt.state
+            .secret_revealed_fields
+            .iter()
+            .any(|(rid, _)| rid == "sec-replay"),
+        "answering from another device must clear reveal toggles"
+    );
+}
+
+#[test]
+fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+
+    let rail = rect_of(&rt, "nav-rail").expect("nav-rail rect");
+    let div = rect_of(&rt, "rail-div").expect("rail-div mounted when rail + sidebar visible");
+    assert!(
+        (div.2 - 1.0).abs() < 0.5,
+        "rail-div should be a 1px hairline: {div:?}"
+    );
+    assert!(
+        (div.0 - (rail.0 + rail.2)).abs() <= 1.5,
+        "rail-div should sit directly at nav-rail's right edge (rail={rail:?}, div={div:?})"
+    );
+    assert!(
+        div.1 >= 47.0,
+        "rail-div must start below the toolbar/traffic-light strip: {div:?}"
+    );
+
+    // Collapsing the sidebar removes the hairline divider.
+    rt.update(|s, _| s.sidebar.set_open(false));
+    settle(&mut rt);
+    assert!(
+        !shows(&rt, "rail-div"),
+        "rail-div must hide when sidebar is collapsed"
+    );
+
+    // Re-opening sidebar restores it; switching to PullRequests (no thread list) hides it.
+    rt.update(|s, _| s.sidebar.set_open(true));
+    settle(&mut rt);
+    assert!(shows(&rt, "rail-div"));
+
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    assert!(
+        !shows(&rt, "rail-div"),
+        "rail-div must hide on tabs without a thread sidebar"
+    );
+}
+
+#[test]
+fn native_popup_menus_cover_workspace_card_and_pr_sort_order() {
+    let (mut state, sent) = live();
+    state.thread_workspace_card_open = true;
+    state.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("feat/alpha".to_owned()),
+        ..Default::default()
+    });
+    state.vcs_refs = vec![
+        VcsRef {
+            name: "feat/alpha".to_owned(),
+            current: true,
+            is_default: false,
+            is_remote: Some(false),
+        },
+        VcsRef {
+            name: "main".to_owned(),
+            current: false,
+            is_default: true,
+            is_remote: Some(false),
+        },
+    ];
+    let mut rt = runtime(state);
+    forget(&sent);
+
+    // Editor native menu
+    click(&mut rt, "card-editor-menu-toggle");
+    let ed_menu = rt.popup_menu().expect("editor native popup");
+    assert!(popup_has_item(ed_menu, "editor:cursor"));
+    pick_popup(&mut rt, "editor:cursor");
+    assert_eq!(rt.state.preferred_editor.as_deref(), Some("cursor"));
+    assert!(rt.state.thread_card_menu.is_none());
+
+    // Git native menu (checked before dispatching an in-flight branch switch).
+    click(&mut rt, "card-git-toggle");
+    let git_menu = rt.popup_menu().expect("git native popup");
+    assert_eq!(
+        popup_direct_item_ids(git_menu),
+        vec!["commit", "commit_push", "commit_push_pr", "pull"]
+    );
+    rt.resolve_popup(None).unwrap();
+    settle(&mut rt);
+
+    // Branch searchable picker (inline so users can filter 50+ branches by typing)
+    click(&mut rt, "card-branch-toggle");
+    assert!(rt.find("card-branch-submenu").is_some());
+    assert!(rt.find("card-branch-filter").is_some());
+    assert!(rt.find("card-branch/feat/alpha").is_some());
+    click(&mut rt, "card-branch/main");
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SwitchVcsRef { ref_name, .. } if ref_name == "main")),
+        "picking branch from searchable picker must dispatch SwitchVcsRef"
+    );
+
+    // Actions native menu includes cascading Snooze thread submenu.
+    click(&mut rt, "card-actions-toggle");
+    let act_menu = rt.popup_menu().expect("actions native popup");
+    assert!(popup_has_item(act_menu, "settle"));
+    let snooze_sub = popup_submenu(act_menu, "Snooze thread").expect("Snooze thread submenu");
+    assert!(popup_has_item(snooze_sub, "snooze:1h"));
+    rt.resolve_popup(None).unwrap();
+    settle(&mut rt);
+
+    // PR sort order native menu
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    click(&mut rt, "pr-sort-btn");
+    assert!(rt.state.pr_sort_menu_open);
+    let sort_menu = rt.popup_menu().expect("pr sort native popup");
+    assert!(popup_has_item(sort_menu, "status"));
+    assert!(popup_has_item(sort_menu, "project"));
+    assert!(popup_has_item(sort_menu, "newest"));
+    assert!(popup_has_item(sort_menu, "updated"));
+    pick_popup(&mut rt, "project");
+    assert!(!rt.state.pr_sort_menu_open);
+    assert_eq!(rt.state.pr_sort_order, PrSortOrder::Project);
+    assert_eq!(rt.state.persisted.pr_sort_order, PrSortOrder::Project);
+}
+
+#[test]
+fn pr_and_issues_filters_show_only_tracked_projects_and_allow_forks() {
+    let mut state = AppState::new_with_fixtures();
+    state.projects.push(ProjectShell {
+        id: "proj-home".to_owned(),
+        title: "home".to_owned(),
+        workspace_root: "/Users/demo".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-archived".to_owned(),
+        title: "legacy-app".to_owned(),
+        workspace_root: "/Users/demo/src/legacy-app".to_owned(),
+        archived_at: Some("2026-10-01T00:00:00Z".to_owned()),
+        ..Default::default()
+    });
+    state.pull_requests = vec![
+        // Two forks of `t3code` under tracked `proj-t3code` must NOT trip catch-all detection!
+        PullRequestEntry {
+            project_title: "t3code".to_owned(),
+            ..test_pr("proj-t3code", "t3tools/t3code", 10, "Upstream PR")
+        },
+        PullRequestEntry {
+            project_title: "t3code".to_owned(),
+            ..test_pr("proj-t3code", "pingdotgg/t3code", 11, "Fork PR")
+        },
+        // Umbrella folder reporting an untracked external repo.
+        PullRequestEntry {
+            project_title: "home".to_owned(),
+            ..test_pr("proj-home", "acme/untracked-svc", 99, "Untracked repo PR")
+        },
+        // Archived project PR.
+        PullRequestEntry {
+            project_title: "legacy-app".to_owned(),
+            ..test_pr("proj-archived", "acme/legacy-app", 42, "Archived PR")
+        },
+    ];
+    state.issues = vec![
+        IssueEntry {
+            project_id: "proj-t3code".to_owned(),
+            project_title: "t3code".to_owned(),
+            tracker: "github".to_owned(),
+            scope: "t3tools/t3code".to_owned(),
+            key: "t3tools/t3code#5".to_owned(),
+            display_key: "#5".to_owned(),
+            title: "Tracked issue".to_owned(),
+            url: "https://github.com/t3tools/t3code/issues/5".to_owned(),
+            ..Default::default()
+        },
+        IssueEntry {
+            project_id: "proj-home".to_owned(),
+            project_title: "home".to_owned(),
+            tracker: "github".to_owned(),
+            scope: "acme/untracked-svc".to_owned(),
+            key: "acme/untracked-svc#8".to_owned(),
+            display_key: "#8".to_owned(),
+            title: "Untracked issue".to_owned(),
+            url: "https://github.com/acme/untracked-svc/issues/8".to_owned(),
+            ..Default::default()
+        },
+    ];
+    state.switch_tab(WorkspaceTab::PullRequests);
+
+    assert!(
+        !state.is_pr_catch_all_project_id("proj-t3code"),
+        "forks sharing short repo name `t3code` must not be misclassified as catch-all"
+    );
+
+    let mut rt = mount_sized(state, 1400.0, 900.0);
+    // Tracked fork PRs appear; untracked and archived PRs do not.
+    assert!(rt.find("pr-row/t3tools/t3code-10").is_some());
+    assert!(rt.find("pr-row/pingdotgg/t3code-11").is_some());
+    assert!(rt.find("pr-row/acme/untracked-svc-99").is_none());
+    assert!(rt.find("pr-row/acme/legacy-app-42").is_none());
+
+    rt.click("pr-proj-chip-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("pr-proj-filter/proj-t3code").is_some());
+    assert!(rt.find("pr-proj-filter/proj-connect").is_some());
+    assert!(rt.find("pr-proj-filter/proj-home").is_none());
+    assert!(rt.find("pr-proj-filter/proj-archived").is_none());
+    assert!(rt.find("pr-proj-filter/repo:acme/untracked-svc").is_none());
+    rt.click("pr-proj-dropdown-close");
+    rt.frame(2.0 / 60.0);
+
+    // Issues subtab also restricts Projects and visible rows to tracked projects.
+    rt.click("pr-subtab-issues");
+    rt.frame(3.0 / 60.0);
+    assert!(says(&rt, "Tracked issue"));
+    assert!(!says(&rt, "Untracked issue"));
+    rt.click("pr-proj-chip-btn");
+    rt.frame(4.0 / 60.0);
+    assert!(rt.find("pr-proj-filter/proj-t3code").is_some());
+    assert!(rt.find("pr-proj-filter/repo:acme/untracked-svc").is_none());
+}
+
+#[test]
+fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
+    let mut state = AppState::new_with_fixtures();
+    state.pr_viewers.insert("github.com".to_owned(), "alice".to_owned());
+    let mk = |pid: &str, repo: &str, num: u64, created: &str, updated: &str| PullRequestEntry {
+        project_title: if pid == "proj-t3code" { "t3code" } else { "connect" }.to_owned(),
+        created_at: created.to_owned(),
+        updated_at: updated.to_owned(),
+        author: Some(crate::protocol::PullRequestActor {
+            login: "alice".to_owned(),
+            name: None,
+        }),
+        review_decision: Some("approved".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..test_pr(pid, repo, num, &format!("PR #{num}"))
+    };
+
+    // Ready-to-merge PRs:
+    // - #100 (created 01:00, updated 09:00 — newest update, oldest creation)
+    // - #101 + #102 stacked together (stack #101, created 02:00 & 03:00)
+    // - #103 (created 04:00, updated 04:00 — newest creation, oldest update)
+    let mut pr101 = mk("proj-t3code", "t3tools/t3code", 101, "2026-12-20T02:00:00Z", "2026-12-20T02:00:00Z");
+    pr101.stack = Some(PullRequestStackMembership {
+        number: 101,
+        position: 1,
+        size: 2,
+        base: "main".to_owned(),
+    });
+    let mut pr102 = mk("proj-t3code", "t3tools/t3code", 102, "2026-12-20T03:00:00Z", "2026-12-20T03:00:00Z");
+    pr102.stack = Some(PullRequestStackMembership {
+        number: 101,
+        position: 2,
+        size: 2,
+        base: "pr-101".to_owned(),
+    });
+    let pr100 = mk("proj-connect", "t3tools/connect", 100, "2026-12-20T01:00:00Z", "2026-12-20T09:00:00Z");
+    let pr103 = mk("proj-t3code", "t3tools/t3code", 103, "2026-12-20T04:00:00Z", "2026-12-20T04:00:00Z");
+
+    // Conflicting PR #200 in Needs Fixing lane.
+    let mut pr200 = mk("proj-t3code", "t3tools/t3code", 200, "2026-12-20T05:00:00Z", "2026-12-20T05:00:00Z");
+    pr200.mergeability = "conflicting".to_owned();
+
+    state.pull_requests = vec![pr100, pr102, pr101, pr103, pr200];
+    state.switch_tab(WorkspaceTab::PullRequests);
+    let mut rt = runtime(state);
+
+    let flat_nums = |s: &AppState| -> Vec<u64> {
+        crate::ui::prs_issues_view::open_pr_sections(s)
+            .into_iter()
+            .flat_map(|(_, prs)| prs.into_iter().map(|p| p.number))
+            .collect()
+    };
+
+    // Status order: Needs fixing (#200), then Ready to merge by immutable `created_at DESC`
+    // keeping stack (#101 pos 1 -> #102 pos 2) contiguous: [#200, #103, #101, #102, #100].
+    assert_eq!(flat_nums(&rt.state), vec![200, 103, 101, 102, 100]);
+
+    // Volatile `updated_at` tick on #100 must NOT move it in Status mode!
+    rt.update(|s, _| {
+        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 100) {
+            p.updated_at = "2026-12-24T23:59:59Z".to_owned();
+        }
+    });
+    settle(&mut rt);
+    assert_eq!(
+        flat_nums(&rt.state),
+        vec![200, 103, 101, 102, 100],
+        "updated_at tick must never shuffle PR rows in Status mode"
+    );
+
+    // Partial server refresh with `mergeability: "unknown"` preserves known `"conflicting"` so #200
+    // never bounces out of Needs fixing!
+    let mut refreshed = rt.state.pull_requests.clone();
+    if let Some(p) = refreshed.iter_mut().find(|p| p.number == 200) {
+        p.mergeability = "unknown".to_owned();
+        p.created_at.clear();
+    }
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::PullRequestsLoaded {
+            result: PullRequestListResult {
+                entries: refreshed,
+                viewers: s.pr_viewers.clone(),
+                ..PullRequestListResult::default()
+            },
+            merge: false,
+            refresh_epoch: 0,
+            next_page: None,
+        });
+    });
+    settle(&mut rt);
+    let p200 = rt.state.pull_requests.iter().find(|p| p.number == 200).unwrap();
+    assert_eq!(p200.mergeability, "conflicting");
+    assert_eq!(p200.created_at, "2026-12-20T05:00:00Z");
+    assert_eq!(flat_nums(&rt.state), vec![200, 103, 101, 102, 100]);
+
+    // Up / Down arrows step smoothly through the displayed PR list order.
+    assert_eq!(rt.state.pr_page_key.as_deref(), Some("t3tools/t3code#200"));
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.pr_page_key.as_deref(), Some("t3tools/t3code#103"));
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.pr_page_key.as_deref(), Some("t3tools/t3code#101"));
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.pr_page_key.as_deref(), Some("t3tools/t3code#103"));
+
+    // Project mode groups alphabetically (`connect` before `t3code`); Updated mode puts #100 first.
+    rt.update(|s, _| s.set_pr_sort_order(PrSortOrder::Project));
+    settle(&mut rt);
+    assert_eq!(flat_nums(&rt.state), vec![100, 200, 103, 101, 102]);
+
+    rt.update(|s, _| s.set_pr_sort_order(PrSortOrder::Updated));
+    settle(&mut rt);
+    assert_eq!(flat_nums(&rt.state)[0], 100);
+}
+
+#[test]
+fn new_project_and_unlinked_local_thread_never_inherit_random_linked_pr() {
+    // 1. Active thread in a project with an empty workspace_root must NOT borrow projects[0]'s cwd.
+    let mut state = AppState::new_with_fixtures();
+    state.projects.push(ProjectShell {
+        id: "proj-brand-new".to_owned(),
+        title: "brand-new".to_owned(),
+        workspace_root: String::new(),
+        ..Default::default()
+    });
+    state.threads.push(test_thread("thr-brand-new", "proj-brand-new", "Fresh thread"));
+    state.select_thread("thr-brand-new".to_owned());
+    assert_eq!(
+        state.active_workspace_cwd(),
+        None,
+        "thread whose project has no workspace_root must never fall back to projects[0]"
+    );
+
+    // 2. Unlinked local thread on a project whose root checkout happens to have another thread's
+    //    PR checked out must suppress `vcs_pull_request()` and never show a linked PR section.
+    let mut state = AppState::new_with_fixtures();
+    let proj_id = state.projects[0].id.clone();
+    let mut owner = test_thread("thr-pr-owner", &proj_id, "Stream owner thread");
+    owner.pull_requests.push(ThreadPullRequestLink {
+        snapshot: Some(ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("fix(stream): ack dynamic subscription".to_owned()),
+            ..Default::default()
+        }),
+        ..test_pr_link("acme/orders-core-rs", 3892)
+    });
+    let fresh = test_thread("thr-fresh-local", &proj_id, "Brand new local thread");
+    state.threads.push(owner);
+    state.threads.push(fresh);
+    state.select_thread("thr-fresh-local".to_owned());
+    state.thread_workspace_card_open = true;
+    state.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("fix/stream-dynamic-snapshot".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 3892,
+            title: "fix(stream): ack dynamic subscription".to_owned(),
+            url: "https://github.com/acme/orders-core-rs/pull/3892".to_owned(),
+            state: "open".to_owned(),
+        }),
+        ..Default::default()
+    });
+
+    assert!(
+        state.vcs_pull_request().is_none(),
+        "unlinked local thread must suppress vcs.status.pr already linked to another thread"
+    );
+
+    let rt = mount_sized(state, 1440.0, 900.0);
+    assert!(
+        rt.find("card-linked-prs").is_none(),
+        "unlinked thread must never show a Pull request section"
+    );
+    assert!(
+        says(&rt, "Commit, push & PR"),
+        "unlinked local thread must fall back to Commit, push & PR in Row 5"
+    );
+    assert!(
+        !says(&rt, "PR #3892"),
+        "unlinked local thread must not display another thread's PR in Row 5"
+    );
+
+    // 3. Even when no other thread links vcs.status.pr, workspace_card still must NOT inject
+    //    `vcs_status.pr` into the linked `Pull request` section (Row 5 shows branch PR only).
+    let mut state2 = AppState::new_with_fixtures();
+    let proj_id2 = state2.projects[0].id.clone();
+    state2
+        .threads
+        .push(test_thread("thr-solo-local", &proj_id2, "Solo local thread"));
+    state2.select_thread("thr-solo-local".to_owned());
+    state2.thread_workspace_card_open = true;
+    state2.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("feat/unlinked-branch".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 4001,
+            title: "Unlinked branch PR".to_owned(),
+            url: "https://github.com/t3tools/t3code/pull/4001".to_owned(),
+            state: "open".to_owned(),
+        }),
+        ..Default::default()
+    });
+    let rt2 = mount_sized(state2, 1440.0, 900.0);
+    assert!(
+        rt2.find("card-linked-prs").is_none(),
+        "vcs.status.pr must never fabricate a linked Pull request section"
+    );
+    assert!(
+        says(&rt2, "PR #4001 · open"),
+        "Row 5 still displays the checked-out branch PR when unowned elsewhere"
+    );
+}
+
+#[test]
+fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
+    let (mut state, sent) = live();
+    let proj_id = state.projects[0].id.clone();
+    state.pull_requests = vec![
+        PullRequestEntry {
+            head_branch: "fix/stream-dynamic-snapshot".to_owned(),
+            base_branch: "main".to_owned(),
+            ..test_pr(&proj_id, "t3tools/t3code", 3892, "Ack dynamic subscription")
+        },
+        PullRequestEntry {
+            head_branch: "perf/batch-byte-search".to_owned(),
+            base_branch: "main".to_owned(),
+            ..test_pr(&proj_id, "t3tools/t3code", 3841, "Batch byte search")
+        },
+    ];
+
+    let mut rt = runtime(state);
+    rt.update(|s, _| {
+        s.set_new_thread_worktree(true);
+        s.start_new_draft_thread();
+        s.vcs_refs = vec![
+            VcsRef {
+                name: "main".to_owned(),
+                current: true,
+                is_default: true,
+                is_remote: Some(false),
+            },
+            VcsRef {
+                name: "fix/stream-dynamic-snapshot".to_owned(),
+                current: false,
+                is_default: false,
+                is_remote: Some(false),
+            },
+            VcsRef {
+                name: "perf/batch-byte-search".to_owned(),
+                current: false,
+                is_default: false,
+                is_remote: Some(false),
+            },
+        ];
+    });
+    settle(&mut rt);
+    let draft_id = rt.state.selected_thread.clone().expect("draft thread");
+    assert!(rt.state.draft_thread_uses_worktree(&draft_id));
+    forget(&sent);
+
+    // Open searchable base-branch & #PR popover.
+    click(&mut rt, "draft-hero-base-branch-btn");
+    assert!(rt.state.draft_hero_base_menu_open);
+    assert!(shows(&rt, "draft-hero-base-search"));
+    assert!(shows(&rt, "draft-hero-base-pr/3892"));
+
+    // Typing `#3892` filters to PR #3892 and puts it first; Enter selects its head branch!
+    type_into_focused(&mut rt, "#3892");
+    assert!(shows(&rt, "draft-hero-base-pr/3892"));
+    assert!(!shows(&rt, "draft-hero-base-pr/3841"));
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.draft_hero_base_menu_open);
+    assert_eq!(
+        rt.state.draft_thread_base_ref.get(&draft_id).map(String::as_str),
+        Some("fix/stream-dynamic-snapshot")
+    );
+
+    // Re-open, type query, Escape dismisses & clears search.
+    click(&mut rt, "draft-hero-base-branch-btn");
+    type_into_focused(&mut rt, "batch");
+    assert!(shows(&rt, "draft-hero-base-opt/perf/batch-byte-search"));
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.draft_hero_base_menu_open);
+    assert!(rt.state.draft_hero_base_search.text.is_empty());
+
+    // When a project has no cached PRs yet, opening the base picker fetches open PRs on demand.
+    rt.update(|s, _| s.pull_requests.clear());
+    settle(&mut rt);
+    forget(&sent);
+    click(&mut rt, "draft-hero-base-branch-btn");
+    assert!(
+        commands(&sent).iter().any(|c| matches!(
+            c,
+            ClientCommand::LoadPullRequests { state, project_id, merge: true, .. }
+                if state == "open" && project_id.as_deref() == Some(proj_id.as_str())
+        )),
+        "opening base picker with no cached PRs must fetch open PRs for the project"
+    );
+}

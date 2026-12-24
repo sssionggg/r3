@@ -1,0 +1,2286 @@
+#![forbid(unsafe_code)]
+
+use std::thread;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::protocol::{
+    ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink, BrowserNews,
+    BrowserTab, BrowserTabList,
+    CommandOutputFrame, DiffScope, FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome,
+    GitActionEnd, GuestShareResult, HostPressure,
+    IssueDetail, IssueListResult, LocalSite, MergeOutcome, PeerLinkSummary, ProjectCloneStartResult,
+    ProjectCreateNewResult, ProjectEntriesResult, ProjectFileReadResult,
+    ProjectSearchContentsResult, ProjectShell, PullRequestActionSummary, PullRequestActivity,
+    PullRequestChecks, PullRequestDetail, PullRequestEntry, PullRequestListResult,
+    PullRequestPreview, PullRequestRefresh, PullRequestStack, RpcAckEnvelope, RunStopChange, ScheduledTaskListResult, SearchThreadsResult,
+    ServerConfigSnapshot, ShellSnapshot, SourceControlDiscoveryResult,
+    SourceControlRepositoryInfo, TerminalListNews, ThreadDetailSnapshot, ThreadDiffResponse,
+    ThreadProjection,
+    ThreadShell, TimelineItem, TurnItemDetail, UsageSummary, VcsListRefsResult, VcsStatus, WorkflowRunsSnapshot,
+    WorktreeSetupSnapshot, apply_discovery_update_json, apply_server_provider_check_stamps_json,
+    apply_server_provider_deltas_json, expand_compact_server_config, expand_shell_wire_value,
+    expand_snapshot_unchanged_config_json, parse_iso8601_utc_ms, redact_sensitive_text,
+    resolve_ack_window,
+};
+use crate::storage::save_cached_server_config;
+
+use super::http::{apply_http_auth, fetch_shell, fetch_thread, now_epoch_ms, read_http_error};
+use super::outbox::SendFailure;
+use super::worker::load_and_subscribe_thread;
+use super::{
+    ClientEvent, ComposerKind, EventSink, FileSaveFailure, MessageDraft, PendingRpc, Session,
+    emit_thread_projection, file_save,
+};
+
+pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventSink) {
+    let Ok(parsed) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    let envelopes: Vec<Value> = match parsed {
+        Value::Array(items) => items,
+        other => vec![other],
+    };
+
+    for env in envelopes {
+        let Some(tag) = env.get("_tag").and_then(Value::as_str) else {
+            continue;
+        };
+        let req_id = env
+            .get("requestId")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+
+        match tag {
+            "Chunk" => {
+                if !req_id.is_empty() && session.should_send_ack(&req_id) {
+                    let _ = session.send_ws_json(&RpcAckEnvelope::new(&req_id));
+                }
+                let Some(values) = env.get("values").and_then(Value::as_array) else {
+                    continue;
+                };
+                if session.config_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for val in values {
+                        handle_server_config_stream_item(session, val, sink);
+                    }
+                } else if session.shell_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for val in values {
+                        handle_shell_stream_item(session, val, sink);
+                    }
+                } else if session.thread_sub_id.as_deref() == Some(req_id.as_str()) {
+                    let thread_id = session.subscribed_thread_id.clone().unwrap_or_default();
+                    for val in values {
+                        handle_thread_stream_item(session, &thread_id, val, sink);
+                    }
+                } else if let Some(side_tid) = session.side_thread_subs.get(&req_id).cloned() {
+                    for val in values {
+                        handle_thread_stream_item(session, &side_tid, val, sink);
+                    }
+                } else if let Some(item_id) = session.watched_item(&req_id) {
+                    for frame in values.iter().filter_map(CommandOutputFrame::from_wire) {
+                        sink.emit(ClientEvent::CommandOutputArrived {
+                            item_id: item_id.clone(),
+                            frame,
+                        });
+                    }
+                } else if session.terminal_sub_id.as_deref() == Some(req_id.as_str()) {
+                    let (tid, term_id) = session.terminal_target.clone().unwrap_or_default();
+                    for val in values {
+                        handle_terminal_stream_item(&tid, &term_id, val, sink);
+                    }
+                } else if session.terminals_sub_id.as_deref() == Some(req_id.as_str()) {
+                    let news = values.iter().filter_map(TerminalListNews::from_wire).collect();
+                    sink.emit(ClientEvent::TerminalsListed(news));
+                } else if session.browser_tabs_sub_id.as_deref() == Some(req_id.as_str()) {
+                    let news = values.iter().filter_map(BrowserNews::from_wire).collect();
+                    sink.emit(ClientEvent::BrowserTabsChanged(news));
+                } else if session.local_sites_sub_id.as_deref() == Some(req_id.as_str()) {
+                    if let Some(sites) = values.last().and_then(LocalSite::list_from_wire) {
+                        sink.emit(ClientEvent::LocalSites(sites));
+                    }
+                } else if session.auth_access_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for val in values {
+                        handle_auth_access_stream_item(val, sink);
+                    }
+                } else if session.workflows_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for val in values {
+                        let event =
+                            match serde_json::from_value::<WorkflowRunsSnapshot>(val.clone()) {
+                                Ok(snap) => ClientEvent::WorkflowsLoaded(snap),
+                                Err(err) => ClientEvent::WorkflowsFailed(format!(
+                                    "Invalid workflow list: {err}"
+                                )),
+                            };
+                        sink.emit(event);
+                    }
+                } else if session.scheduled_tasks_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for val in values {
+                        let event =
+                            match serde_json::from_value::<ScheduledTaskListResult>(val.clone()) {
+                                Ok(res) => ClientEvent::ScheduledTasksLoaded(res),
+                                Err(err) => ClientEvent::ScheduledTasksFailed(format!(
+                                    "Invalid task list: {err}"
+                                )),
+                            };
+                        sink.emit(event);
+                    }
+                } else if let Some(watched) = session.repo_of_stream(&req_id) {
+                    let cwd = watched.cwd.clone();
+                    let mut refs_moved = false;
+                    let mut latest = None;
+                    for update in values.iter().filter_map(|val| watched.feed.apply(val)) {
+                        refs_moved |= update.refs_moved;
+                        latest = Some(update.status);
+                    }
+                    if refs_moved {
+                        session.list_vcs_refs(&cwd);
+                    }
+                    if let Some(status) = latest {
+                        sink.emit(ClientEvent::VcsStatusLoaded { cwd, status });
+                    }
+                } else if session.pr_refresh_sub_id.as_deref() == Some(req_id.as_str()) {
+                    for refresh in values.iter().filter_map(PullRequestRefresh::from_wire) {
+                        let news = refresh.since(session.last_pr_refresh.as_ref());
+                        session.last_pr_refresh = Some(refresh);
+                        if let Some(news) = news {
+                            sink.emit(ClientEvent::PullRequestsChanged(news));
+                        }
+                    }
+                } else if let Some(PendingRpc::VcsMutated { message, left_on, .. }) =
+                    session.pending_rpcs.get_mut(&req_id)
+                {
+                    for end in values.iter().filter_map(GitActionEnd::from_wire) {
+                        match end {
+                            GitActionEnd::Done(what) => *message = what,
+                            GitActionEnd::FailedOnNewBranch(branch) => *left_on = Some(branch),
+                        }
+                    }
+                } else if session.worktree_setup_sub_id.as_deref() == Some(req_id.as_str()) {
+                    let wt_tid = session.worktree_setup_thread_id.clone().unwrap_or_default();
+                    for val in values {
+                        let snap = if val.is_null() {
+                            None
+                        } else {
+                            serde_json::from_value::<WorktreeSetupSnapshot>(val.clone()).ok()
+                        };
+                        let resolved_tid = snap
+                            .as_ref()
+                            .map(|s| s.thread_id.clone())
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or_else(|| wt_tid.clone());
+                        if !resolved_tid.is_empty() {
+                            sink.emit(ClientEvent::WorktreeSetupUpdated {
+                                thread_id: resolved_tid,
+                                snapshot: snap,
+                            });
+                        }
+                    }
+                }
+            }
+            "Exit" => {
+                session.clear_stream_tracking(&req_id);
+                let pending = session.pending_rpcs.remove(&req_id);
+                session.outbox.settle(&req_id);
+                let was_config_sub = session.config_sub_id.as_deref() == Some(req_id.as_str());
+                if was_config_sub {
+                    session.config_sub_id = None;
+                }
+                let was_terminal_sub = session.terminal_sub_id.as_deref() == Some(req_id.as_str());
+                if was_terminal_sub {
+                    session.terminal_sub_id = None;
+                }
+                let watched_item = session.watched_item(&req_id);
+                if let Some(item_id) = &watched_item {
+                    session.watched_commands.remove(item_id);
+                }
+                if session.end_quiet_feed(&req_id) {
+                    session.interrupted_req_ids.remove(&req_id);
+                    continue;
+                }
+                let Some(exit) = env.get("exit") else {
+                    continue;
+                };
+                if let Some(item_id) = watched_item
+                    && exit.get("_tag").and_then(Value::as_str) == Some("Failure")
+                {
+                    sink.emit(ClientEvent::CommandOutputFailed {
+                        item_id,
+                        error: failure_text(exit, "Could not load the output."),
+                    });
+                    continue;
+                }
+                match exit.get("_tag").and_then(Value::as_str) {
+                    Some("Success") => {
+                        let val = exit.get("value").cloned().unwrap_or(Value::Null);
+                        if was_config_sub && !session.config_received_initial {
+                            // Legacy server or mock endpoint closed `subscribeServerConfig`
+                            // without sending a snapshot; fall back cleanly to `server.getConfig`.
+                            let _ = session.call_rpc(
+                                "cfg",
+                                "server.getConfig",
+                                json!({}),
+                                Some(PendingRpc::ServerGetConfig),
+                            );
+                        }
+                        if let Some(p) = pending {
+                            handle_rpc_success(session, p, val, sink);
+                        }
+                    }
+                    Some("Failure") => {
+                        handle_rpc_failure(
+                            session,
+                            &req_id,
+                            pending,
+                            exit,
+                            was_config_sub,
+                            was_terminal_sub,
+                            sink,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            "Pong" => {}
+            _ => {}
+        }
+    }
+}
+
+fn failure_text(exit: &Value, fallback: &str) -> String {
+    let raw = extract_rpc_failure_detail(exit).unwrap_or_else(|| fallback.to_owned());
+    redact_sensitive_text(&raw)
+}
+
+fn handle_rpc_failure(
+    session: &mut Session,
+    req_id: &str,
+    pending: Option<PendingRpc>,
+    exit: &Value,
+    was_config_sub: bool,
+    was_terminal_sub: bool,
+    sink: &EventSink,
+) {
+    let was_interrupted = session.interrupted_req_ids.remove(req_id);
+    if was_terminal_sub
+        && !was_interrupted
+        && let Some((thread_id, terminal_id)) = session.terminal_target.clone()
+    {
+        // The error itself is reported below.
+        sink.emit(ClientEvent::TerminalStatus {
+            thread_id,
+            terminal_id,
+            status: "closed".to_owned(),
+        });
+    }
+    if was_config_sub && !was_interrupted && !session.config_received_initial {
+        let _ = session.call_rpc(
+            "cfg",
+            "server.getConfig",
+            json!({}),
+            Some(PendingRpc::ServerGetConfig),
+        );
+        return;
+    }
+    let is_sub = |id: &Option<String>| id.as_deref() == Some(req_id);
+    let feed_failed = if is_sub(&session.workflows_sub_id) {
+        session.workflows_sub_id = None;
+        Some(ClientEvent::WorkflowsFailed as fn(String) -> ClientEvent)
+    } else if is_sub(&session.scheduled_tasks_sub_id) {
+        session.scheduled_tasks_sub_id = None;
+        Some(ClientEvent::ScheduledTasksFailed as fn(String) -> ClientEvent)
+    } else {
+        None
+    };
+    if let Some(failed) = feed_failed {
+        sink.emit(failed(failure_text(
+            exit,
+            "The server stopped sending this list.",
+        )));
+        return;
+    }
+    match pending {
+        Some(PendingRpc::ServerProbe { .. }) => {
+            // Wake probe failed on an otherwise live socket: treat as stale transport.
+            session.wake_probe_deadline = None;
+        }
+        Some(PendingRpc::RuntimeResponse(key)) => {
+            sink.emit(ClientEvent::RuntimeResponseFinished {
+                key,
+                result: Err(failure_text(exit, "The server rejected the response")),
+            });
+        }
+        Some(PendingRpc::EnsureScratchProject { request_id }) => {
+            sink.emit(ClientEvent::ScratchProjectResolved {
+                request_id,
+                result: Err(failure_text(
+                    exit,
+                    "Could not open a scratch folder on this server.",
+                )),
+            });
+        }
+        Some(PendingRpc::ProjectCreated {
+            project_id,
+            title,
+            workspace_root,
+        }) => {
+            let fallback = format!("Could not add project \"{title}\".");
+            sink.emit(ClientEvent::ProjectCreated {
+                project_id,
+                title,
+                workspace_root,
+                result: Err(failure_text(exit, &fallback)),
+            });
+        }
+        Some(PendingRpc::DiscoverSourceControl) => {
+            sink.emit(ClientEvent::SourceControlDiscovered(Err(failure_text(
+                exit,
+                "Provider status unavailable.",
+            ))));
+        }
+        Some(PendingRpc::BrowseFilesystem { request_id }) => {
+            sink.emit(ClientEvent::FilesystemBrowsed {
+                request_id,
+                result: Err(extract_filesystem_browse_error(exit)),
+            });
+        }
+        Some(PendingRpc::CreateNewProject {
+            request_id,
+            name,
+            publish_provider,
+            publish_owner,
+        }) => {
+            sink.emit(ClientEvent::NewProjectCreated {
+                request_id,
+                name,
+                publish_provider,
+                publish_owner,
+                result: Err(failure_text(exit, "Could not create the project.")),
+            });
+        }
+        Some(PendingRpc::PublishSourceControlRepository { provider }) => {
+            sink.emit(ClientEvent::RepositoryPublished {
+                provider,
+                result: Err(failure_text(exit, "Could not publish the repository.")),
+            });
+        }
+        Some(PendingRpc::LookupSourceControlRepository {
+            request_id,
+            provider,
+        }) => {
+            sink.emit(ClientEvent::RepositoryLookedUp {
+                request_id,
+                provider,
+                result: Err(failure_text(exit, "Repository lookup failed.")),
+            });
+        }
+        Some(PendingRpc::StartProjectClone { request_id }) => {
+            sink.emit(ClientEvent::ProjectCloneStarted {
+                request_id,
+                result: Err(failure_text(exit, "Could not start cloning repository.")),
+            });
+        }
+        Some(PendingRpc::CreateAttachmentUploadUrl { local_id, .. }) => {
+            sink.emit(ClientEvent::AttachmentUploadFailed {
+                local_id,
+                error: failure_text(exit, "Attachment upload could not start"),
+            });
+        }
+        Some(PendingRpc::PullRequestInvalidate { detail_only_key }) => {
+            // Older servers may not implement `pullRequests.invalidate`; continue
+            // with the fresh read regardless so Refresh always responds.
+            sink.emit(ClientEvent::PullRequestsInvalidated { detail_only_key });
+        }
+        Some(PendingRpc::ForceStop { thread_id }) => {
+            sink.emit(ClientEvent::ForceStopFinished {
+                thread_id,
+                result: Err(failure_text(exit, "The server refused.")),
+            });
+        }
+        Some(PendingRpc::ThreadChange { command_id }) => {
+            sink.emit(ClientEvent::ThreadChangeFinished {
+                command_id,
+                result: Err(failure_text(exit, "The server refused.")),
+            });
+        }
+        Some(PendingRpc::GetTurnItem { item_id }) => {
+            sink.emit(ClientEvent::TurnItemLoaded {
+                item_id,
+                result: Err(failure_text(exit, "The server didn’t answer.")),
+            });
+        }
+        Some(PendingRpc::ScopedDiff { thread_id, scope }) => {
+            sink.emit(ClientEvent::ScopedDiffFinished {
+                thread_id,
+                scope,
+                result: Err(failure_text(exit, "Could not load the changes.")),
+            });
+        }
+        Some(PendingRpc::SearchProjectEntries { cwd, query }) => {
+            sink.emit(ClientEvent::ProjectEntriesFound {
+                cwd,
+                query,
+                result: Err(failure_text(exit, "Could not look for files.")),
+            });
+        }
+        Some(PendingRpc::ListProjectEntries { cwd, directory_path: None }) => {
+            sink.emit(ClientEvent::ProjectIndexFailed { cwd });
+            if !was_interrupted
+                && let Some(detail) = extract_rpc_failure_detail(exit)
+            {
+                sink.emit(ClientEvent::Error(redact_sensitive_text(&detail)));
+            }
+        }
+        Some(PendingRpc::BrowserTabs { .. }) => {}
+        Some(PendingRpc::OpenBrowserTab { thread_id }) => {
+            sink.emit(ClientEvent::BrowserTabOpened {
+                thread_id,
+                result: Err(failure_text(exit, "Could not open the page.")),
+            });
+        }
+        Some(PendingRpc::BranchCommits { cwd }) => {
+            sink.emit(ClientEvent::BranchCommitsFinished {
+                cwd,
+                result: Err(failure_text(exit, "Could not list the commits.")),
+            });
+        }
+        Some(
+            PendingRpc::GetThreadDiff { thread_id }
+            | PendingRpc::ReviewDiffPreview { thread_id, .. },
+        ) => {
+            sink.emit(ClientEvent::ThreadDiffFailed {
+                thread_id,
+                error: failure_text(exit, "Could not load the changes."),
+            });
+        }
+        Some(PendingRpc::PullRequestStack { key }) => {
+            sink.emit(ClientEvent::PullRequestStackFailed {
+                key,
+                error: failure_text(exit, "Failed to check pull request stack"),
+            });
+        }
+        Some(PendingRpc::PullRequestPreview { key }) => {
+            sink.emit(ClientEvent::PullRequestPreviewFailed { key });
+        }
+        Some(PendingRpc::RefreshVcsStatus { cwd }) => {
+            sink.emit(ClientEvent::VcsStatusFailed {
+                cwd,
+                error: failure_text(exit, "Could not read the Git status."),
+            });
+        }
+        Some(PendingRpc::VcsMutated { cwd, left_on, .. }) => {
+            // A commit can land before the push after it fails.
+            session.refresh_vcs(&cwd);
+            let mut error = failure_text(exit, "The Git action failed.");
+            if let Some(branch) = left_on {
+                error = format!("{error}\nYou are on the new branch {branch} now.");
+            }
+            sink.emit(ClientEvent::VcsActionFinished { cwd, result: Err(error) });
+        }
+        Some(PendingRpc::ListProjectEntries {
+            cwd,
+            directory_path: Some(directory_path),
+        }) => {
+            sink.emit(ClientEvent::ProjectFolderFailed {
+                cwd,
+                directory_path,
+            });
+        }
+        Some(PendingRpc::SearchThreads { query }) => {
+            sink.emit(ClientEvent::ThreadSearchFailed { query });
+        }
+        Some(PendingRpc::WriteProjectFile(save)) if file_save::is_changed_on_disk(exit) => {
+            sink.emit(ClientEvent::ProjectFileSaveFailed {
+                save,
+                failure: FileSaveFailure::ChangedOnDisk,
+            });
+        }
+        Some(PendingRpc::ForkThread {
+            source_thread_id,
+            for_pr,
+            prefill,
+            ..
+        }) => {
+            sink.emit(ClientEvent::ThreadForkFailed {
+                source_thread_id,
+                for_pr,
+                prefill,
+                error: failure_text(exit, "Could not fork thread."),
+            });
+        }
+        Some(PendingRpc::RefreshProviderWorkspaceSnapshot {
+            environment_id,
+            instance_id,
+            cwd,
+            fresh,
+            token,
+        }) => {
+            sink.emit(ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+                environment_id,
+                instance_id,
+                cwd,
+                fresh,
+                token,
+                snapshot: None,
+                failed: true,
+            });
+        }
+        Some(PendingRpc::CreateAssetUrl { cache_key }) => {
+            sink.emit(ClientEvent::AssetImageFailed {
+                cache_key,
+                error: failure_text(exit, "Could not load image preview."),
+            });
+        }
+        Some(PendingRpc::CreateAssetHtmlUrl { attachment_id }) => {
+            sink.emit(ClientEvent::AssetHtmlFailed {
+                attachment_id,
+                error: failure_text(exit, "Could not fetch HTML artifact URL."),
+            });
+        }
+        // The checks shown stay as they are until the next read.
+        Some(PendingRpc::ListVcsRefs { .. } | PendingRpc::PullRequestChecks { .. }) => {}
+        other => {
+            if let Some(ref p) = other
+                && let Some(event) =
+                    p.send_failure(SendFailure::Rejected(extract_rpc_failure_detail(exit)))
+            {
+                sink.emit(event);
+                if let PendingRpc::ChangeQueue { thread_id, .. } = p {
+                    // The refusal can mean that the message already left the queue.
+                    spawn_thread_snapshot_refresh(session, thread_id, sink);
+                }
+                return;
+            }
+            if !was_interrupted
+                && let Some(detail) = extract_rpc_failure_detail(exit)
+            {
+                sink.emit(ClientEvent::Error(redact_sensitive_text(&detail)));
+            }
+        }
+    }
+}
+
+fn extract_error_text(val: &Value, keys: &[&str], include_tag: bool) -> Option<String> {
+    keys.iter()
+        .find_map(|k| {
+            val.get(*k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| val.as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            include_tag
+                .then(|| val.get("_tag").and_then(Value::as_str))
+                .flatten()
+        })
+        .map(str::to_owned)
+}
+
+/// Extracts a human-readable error message from an Effect RPC `Exit.Failure` payload.
+/// Returns `None` when the cause consists solely of `Interrupt` reasons (normal stream teardown
+/// when switching threads, projects, or re-subscribing).
+pub(super) fn extract_rpc_failure_detail(exit: &Value) -> Option<String> {
+    let cause = exit.get("cause")?;
+    let reasons: Vec<&Value> = if let Some(arr) = cause.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = cause.get("reasons").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else if cause.is_object() {
+        vec![cause]
+    } else {
+        Vec::new()
+    };
+
+    let mut saw_interrupt = false;
+    for reason in &reasons {
+        if reason.get("_tag").and_then(Value::as_str) == Some("Interrupt") {
+            saw_interrupt = true;
+            continue;
+        }
+        if let Some(msg) = reason
+            .get("error")
+            .and_then(|v| extract_error_text(v, &["message", "detail", "reason"], true))
+            .or_else(|| {
+                reason
+                    .get("defect")
+                    .and_then(|v| extract_error_text(v, &["message", "detail"], false))
+            })
+        {
+            return Some(msg);
+        }
+    }
+
+    if saw_interrupt {
+        return None;
+    }
+
+    Some("RPC request failed".to_owned())
+}
+
+fn extract_filesystem_browse_error(exit: &Value) -> FilesystemBrowseErrorInfo {
+    let mut failure = None;
+    let mut path_missing = false;
+    if let Some(cause) = exit.get("cause") {
+        let reasons: Vec<&Value> = if let Some(arr) = cause.as_array() {
+            arr.iter().collect()
+        } else if let Some(arr) = cause.get("reasons").and_then(Value::as_array) {
+            arr.iter().collect()
+        } else if cause.is_object() {
+            vec![cause]
+        } else {
+            Vec::new()
+        };
+        for reason in reasons {
+            if let Some(err) = reason.get("error") {
+                if failure.is_none() {
+                    failure = err
+                        .get("failure")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                if err.get("pathMissing").and_then(Value::as_bool) == Some(true) {
+                    path_missing = true;
+                }
+            }
+        }
+    }
+    FilesystemBrowseErrorInfo {
+        failure,
+        path_missing,
+        message: failure_text(exit, "Could not browse directory."),
+    }
+}
+
+struct AssetDownloadSpec {
+    timeout_secs: u64,
+    max_bytes: u64,
+    invalid_url_err: &'static str,
+    empty_err: &'static str,
+    too_large_err: &'static str,
+}
+
+fn spawn_asset_download(
+    session: &Session,
+    val: &Value,
+    spec: AssetDownloadSpec,
+    sink: &EventSink,
+    on_result: impl FnOnce(Result<Vec<u8>, String>) -> ClientEvent + Send + 'static,
+) {
+    let relative_url = val
+        .get("relativeUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !relative_url.starts_with("/api/assets/") || relative_url.contains("..") {
+        sink.emit(on_result(Err(spec.invalid_url_err.to_owned())));
+        return;
+    }
+    let url = format!("{}{}", session.base_url.trim_end_matches('/'), relative_url);
+    let agent = session.agent.clone();
+    let auth = session.auth.clone();
+    let sink = sink.clone();
+    thread::spawn(move || {
+        let fetched = (|| -> Result<Vec<u8>, String> {
+            let req = agent
+                .get(&url)
+                .timeout(Duration::from_secs(spec.timeout_secs));
+            let authed = apply_http_auth(req, "GET", &url, &auth).map_err(|e| e.message())?;
+            let resp = authed.call().map_err(|e| e.to_string())?;
+            let mut buf = Vec::new();
+            let mut reader = std::io::Read::take(resp.into_reader(), spec.max_bytes + 1);
+            std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+            if buf.is_empty() {
+                return Err(spec.empty_err.to_owned());
+            }
+            if (buf.len() as u64) > spec.max_bytes {
+                return Err(spec.too_large_err.to_owned());
+            }
+            Ok(buf)
+        })();
+        sink.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
+    });
+}
+
+pub(super) fn handle_rpc_success(
+    session: &mut Session,
+    pending: PendingRpc,
+    val: Value,
+    sink: &EventSink,
+) {
+    match pending {
+        PendingRpc::ServerGetConfig => {
+            save_cached_server_config(&session.environment_id, &val);
+            session.wire_config_json = Some(val.clone());
+            emit_server_config_snapshot(session, &val, true, sink);
+        }
+        PendingRpc::RefreshProviderWorkspaceSnapshot {
+            environment_id,
+            instance_id,
+            cwd,
+            fresh,
+            token,
+        } => {
+            let snapshot = val
+                .get("providers")
+                .and_then(|p| {
+                    serde_json::from_value::<Vec<crate::protocol::ServerProvider>>(p.clone()).ok()
+                })
+                .and_then(|providers| {
+                    providers
+                        .into_iter()
+                        .find(|p| p.instance_id == instance_id)
+                        .and_then(|p| p.workspace_snapshots.into_iter().find(|s| s.cwd == cwd))
+                });
+            sink.emit(ClientEvent::ProviderWorkspaceSnapshotRefreshed {
+                environment_id,
+                instance_id,
+                cwd,
+                fresh,
+                token,
+                snapshot,
+                failed: false,
+            });
+        }
+        PendingRpc::ServerProbe { requested_at_ms } => {
+            session.wake_probe_deadline = None;
+            if let Some(server_time_str) = val.get("serverTime").and_then(Value::as_str)
+                && let Some(server_ms) = parse_iso8601_utc_ms(server_time_str)
+            {
+                let received_at_ms = now_epoch_ms() as i64;
+                let midpoint = requested_at_ms + (received_at_ms - requested_at_ms) / 2;
+                let offset = server_ms - midpoint;
+                sink.emit(ClientEvent::ServerClockOffsetUpdated(offset));
+            }
+        }
+        PendingRpc::ArchivedThreads => {
+            if let Ok(snap) = serde_json::from_value::<ArchivedShellSnapshot>(val) {
+                sink.emit(ClientEvent::ArchivedThreadsLoaded(snap.threads));
+            }
+        }
+        PendingRpc::LaunchThread {
+            requested_thread_id,
+            link_pr,
+        } => {
+            if let Some(tid) = val
+                .get("threadId")
+                .and_then(Value::as_str)
+                .or(requested_thread_id.as_deref())
+            {
+                let mut parsed_projection = false;
+                if let Some(proj_val) = val.get("projection")
+                    && let Ok(mut proj) = serde_json::from_value::<ThreadProjection>(proj_val.clone())
+                {
+                    proj.restore_deduped_bodies();
+                    parsed_projection = true;
+                    emit_thread_projection(&session.environment_id, tid, &proj, None, false, sink);
+                }
+                sink.emit(ClientEvent::ThreadLaunched(tid.to_owned()));
+                let after_seq = parsed_projection
+                    .then(|| val.get("sequence").and_then(Value::as_u64))
+                    .flatten();
+                if session.ws.is_some() {
+                    let _ = session.subscribe_thread(tid, after_seq);
+                } else {
+                    load_and_subscribe_thread(session, tid, sink);
+                }
+                if let Some(pr) = link_pr.as_ref() {
+                    session.link_thread_pr(
+                        tid,
+                        pr.host.as_deref(),
+                        &pr.repository,
+                        pr.number,
+                        &pr.url,
+                    );
+                }
+            }
+        }
+        PendingRpc::RuntimeResponse(key) => {
+            sink.emit(ClientEvent::RuntimeResponseFinished {
+                key,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::SendMessage { .. }
+        | PendingRpc::EditQueuedRun { .. }
+        | PendingRpc::ChangeQueue { .. } => {}
+        PendingRpc::ForkThread {
+            source_thread_id,
+            target_thread_id,
+            select_after,
+            for_pr,
+            worktree_on_first_send,
+            prefill,
+        } => {
+            if select_after && session.ws.is_some() {
+                let _ = session.subscribe_thread(&target_thread_id, None);
+            }
+            if let Some(pr) = for_pr.as_ref() {
+                session.link_thread_pr(
+                    &target_thread_id,
+                    pr.host.as_deref(),
+                    &pr.repository,
+                    pr.number,
+                    &pr.url,
+                );
+            }
+            sink.emit(ClientEvent::ThreadForked {
+                source_thread_id,
+                target_thread_id,
+                select_after,
+                for_pr,
+                worktree_on_first_send,
+                prefill,
+            });
+        }
+        PendingRpc::ForkSideChat {
+            source_thread_id,
+            target_thread_id,
+            title,
+            initial_prompt,
+            model_selection,
+            runtime_mode,
+            ..
+        } => {
+            // Subscribe only AFTER `thread.fork` succeeded on the server so the thread exists
+            // and streams its snapshot + live updates without unsubscribing the parent thread.
+            let _ = session.subscribe_side_thread(&target_thread_id, None);
+            if let Some(mode) = runtime_mode
+                && !mode.is_empty()
+            {
+                let _ = session.dispatch_thread_cmd(
+                    "thread.runtime-mode.set",
+                    &target_thread_id,
+                    json!({ "runtimeMode": mode }),
+                    None,
+                );
+            }
+            if let Some(prompt) = initial_prompt
+                && !prompt.trim().is_empty()
+            {
+                let title_seed: String = prompt.trim().chars().take(100).collect();
+                let message_id = Uuid::new_v4().to_string();
+                let mut msg_cmd = json!({
+                    "type": "message.dispatch",
+                    "createdBy": "user",
+                    "creationSource": "web",
+                    "commandId": Uuid::new_v4().to_string(),
+                    "threadId": target_thread_id,
+                    "messageId": message_id,
+                    "text": prompt,
+                    "titleSeed": title_seed,
+                    "attachments": [],
+                    "dispatchMode": { "type": "start_immediately" },
+                });
+                if let Some(ms) = model_selection
+                    && !ms.model.is_empty()
+                    && let Some(obj) = msg_cmd.as_object_mut()
+                {
+                    obj.insert("modelSelection".to_owned(), ms.to_wire_json());
+                }
+                session.send_confirmed(
+                    ("cmd", "orchestration.dispatchCommand"),
+                    msg_cmd,
+                    PendingRpc::SendMessage {
+                        thread_id: target_thread_id.clone(),
+                        message_id,
+                        draft: MessageDraft::text_only(ComposerKind::SideChat, prompt),
+                    },
+                );
+            }
+            sink.emit(ClientEvent::SideChatReady {
+                source_thread_id,
+                side_thread_id: target_thread_id,
+                title,
+            });
+        }
+        PendingRpc::ScopedDiff { thread_id, scope } => {
+            let result = match &scope {
+                DiffScope::Turn(_) => merge_thread_turn_diff(&val)
+                    .ok_or_else(|| "Could not read the changes the server sent.".to_owned()),
+                _ => scope.patch_in(&val).ok_or_else(|| {
+                    "This server can’t show these changes on their own. Updating it may help."
+                        .to_owned()
+                }),
+            };
+            sink.emit(ClientEvent::ScopedDiffFinished { thread_id, scope, result });
+        }
+        PendingRpc::SearchProjectEntries { cwd, query } => {
+            let result = serde_json::from_value::<ProjectEntriesResult>(val)
+                .map(|found| found.entries)
+                .map_err(|_| "Could not read the files the server sent.".to_owned());
+            sink.emit(ClientEvent::ProjectEntriesFound { cwd, query, result });
+        }
+        PendingRpc::BrowserTabs { thread_id } => {
+            if let Some(list) = BrowserTabList::from_wire(&val) {
+                sink.emit(ClientEvent::BrowserTabs { thread_id, list });
+            }
+        }
+        PendingRpc::OpenBrowserTab { thread_id } => {
+            let result = BrowserTab::from_wire(&val)
+                .ok_or_else(|| "This server can't open pages itself.".to_owned());
+            sink.emit(ClientEvent::BrowserTabOpened { thread_id, result });
+        }
+        PendingRpc::BranchCommits { cwd } => {
+            let result = serde_json::from_value(val)
+                .map_err(|_| "Could not read the commits the server sent.".to_owned());
+            sink.emit(ClientEvent::BranchCommitsFinished { cwd, result });
+        }
+        PendingRpc::ForceStop { thread_id } => {
+            sink.emit(ClientEvent::ForceStopFinished {
+                thread_id,
+                result: Ok(ForceStopOutcome::from_wire(&val)),
+            });
+        }
+        PendingRpc::ThreadChange { command_id } => {
+            sink.emit(ClientEvent::ThreadChangeFinished { command_id, result: Ok(()) });
+        }
+        PendingRpc::GetTurnItem { item_id } => {
+            sink.emit(ClientEvent::TurnItemLoaded {
+                item_id,
+                result: Ok(TurnItemDetail::from_wire(&val)),
+            });
+        }
+        PendingRpc::GetThreadDiff { thread_id } => {
+            let event = match merge_thread_turn_diff(&val) {
+                Some(diff) => ClientEvent::ThreadDiffLoaded { thread_id, diff },
+                None => ClientEvent::ThreadDiffFailed {
+                    thread_id,
+                    error: "Could not read the changes the server sent.".to_owned(),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::ReviewDiffPreview {
+            thread_id,
+            fallback_turn_count,
+        } => {
+            let sources = val.get("sources").and_then(Value::as_array);
+            let mut chosen_diff: Option<String> = None;
+            if let Some(arr) = sources {
+                for preferred_kind in ["branch-range", "working-tree"] {
+                    if let Some(d) = arr.iter().find_map(|s| {
+                        (s.get("kind").and_then(Value::as_str) == Some(preferred_kind))
+                            .then(|| s.get("diff").and_then(Value::as_str))
+                            .flatten()
+                            .filter(|d| !d.trim().is_empty())
+                    }) {
+                        chosen_diff = Some(d.to_owned());
+                        break;
+                    }
+                }
+                if chosen_diff.is_none() {
+                    chosen_diff = arr.iter().find_map(|s| {
+                        s.get("diff")
+                            .and_then(Value::as_str)
+                            .filter(|d| !d.trim().is_empty())
+                            .map(str::to_owned)
+                    });
+                }
+            }
+            if chosen_diff.is_none()
+                && fallback_turn_count > 0
+                && session
+                    .call_rpc(
+                        "diff",
+                        "orchestration.getFullThreadDiff",
+                        json!({
+                            "threadId": thread_id,
+                            "toTurnCount": fallback_turn_count,
+                        }),
+                        Some(PendingRpc::GetThreadDiff {
+                            thread_id: thread_id.clone(),
+                        }),
+                    )
+                    .is_ok()
+            {
+                return;
+            }
+            // An empty patch counts too: it clears changes that were reverted.
+            let diff = chosen_diff.unwrap_or_default();
+            sink.emit(ClientEvent::ThreadDiffLoaded { thread_id, diff });
+        }
+        PendingRpc::ListProjectEntries {
+            cwd,
+            directory_path,
+        } => {
+            if let Ok(res) = serde_json::from_value::<ProjectEntriesResult>(val) {
+                sink.emit(ClientEvent::ProjectEntriesLoaded {
+                    cwd,
+                    directory_path,
+                    entries: res.entries,
+                });
+            }
+        }
+        PendingRpc::ReadProjectFile { cwd, relative_path } => {
+            if let Ok(res) = serde_json::from_value::<ProjectFileReadResult>(val) {
+                sink.emit(ClientEvent::ProjectFileLoaded {
+                    cwd,
+                    relative_path: if res.relative_path.is_empty() {
+                        relative_path
+                    } else {
+                        res.relative_path
+                    },
+                    contents: res.contents,
+                    truncated: res.truncated,
+                    read_only: res.read_only,
+                });
+            }
+        }
+        PendingRpc::CheckProjectFile(save) => {
+            let failure = match serde_json::from_value::<ProjectFileReadResult>(val) {
+                Ok(disk) if file_save::may_replace(&save, &disk) => {
+                    let (rpc, payload, pending) = file_save::write_request(save);
+                    session.send_confirmed(rpc, payload, pending);
+                    return;
+                }
+                Ok(_) => FileSaveFailure::ChangedOnDisk,
+                Err(_) => FileSaveFailure::Other("Could not read the file to save.".to_owned()),
+            };
+            sink.emit(ClientEvent::ProjectFileSaveFailed { save, failure });
+        }
+        PendingRpc::WriteProjectFile(save) => {
+            let notice = format!("Saved {}", save.relative_path);
+            sink.emit(ClientEvent::ProjectFileSaved(save));
+            sink.emit(ClientEvent::Notice(notice));
+        }
+        PendingRpc::SearchProjectContents { cwd, query } => {
+            if let Ok(res) = serde_json::from_value::<ProjectSearchContentsResult>(val) {
+                sink.emit(ClientEvent::ProjectSearchLoaded {
+                    cwd,
+                    query,
+                    matches: res.matches,
+                });
+            }
+        }
+        PendingRpc::RefreshVcsStatus { cwd } => {
+            if let Ok(status) = serde_json::from_value::<VcsStatus>(val) {
+                sink.emit(ClientEvent::VcsStatusLoaded { cwd, status });
+            }
+        }
+        PendingRpc::PullRequestChecks { key } => {
+            if let Ok(checks) = serde_json::from_value::<Option<PullRequestChecks>>(val) {
+                sink.emit(ClientEvent::PullRequestChecksLoaded { key, checks });
+            }
+        }
+        PendingRpc::ListVcsRefs { cwd } => {
+            if let Ok(res) = serde_json::from_value::<VcsListRefsResult>(val) {
+                sink.emit(ClientEvent::VcsRefsLoaded {
+                    cwd,
+                    refs: res.into_refs(),
+                });
+            }
+        }
+        PendingRpc::VcsMutated { cwd, message, .. } => {
+            session.refresh_vcs(&cwd);
+            sink.emit(ClientEvent::VcsActionFinished {
+                cwd,
+                result: Ok(message),
+            });
+        }
+        PendingRpc::EnsureScratchProject { request_id } => {
+            let result = val
+                .get("projectId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "The server did not return a scratch project.".to_owned());
+            sink.emit(ClientEvent::ScratchProjectResolved { request_id, result });
+        }
+        PendingRpc::ProjectCreated {
+            project_id,
+            title,
+            workspace_root,
+        } => {
+            sink.emit(ClientEvent::ProjectCreated {
+                project_id,
+                title,
+                workspace_root,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::DiscoverSourceControl => {
+            let result = serde_json::from_value::<SourceControlDiscoveryResult>(val)
+                .map_err(|err| format!("Invalid source control discovery: {err}"));
+            sink.emit(ClientEvent::SourceControlDiscovered(result));
+        }
+        PendingRpc::BrowseFilesystem { request_id } => {
+            let result = serde_json::from_value::<FilesystemBrowseResult>(val).map_err(|err| {
+                FilesystemBrowseErrorInfo {
+                    failure: None,
+                    path_missing: false,
+                    message: format!("Invalid directory listing: {err}"),
+                }
+            });
+            sink.emit(ClientEvent::FilesystemBrowsed { request_id, result });
+        }
+        PendingRpc::CreateNewProject {
+            request_id,
+            name,
+            publish_provider,
+            publish_owner,
+        } => {
+            let result = serde_json::from_value::<ProjectCreateNewResult>(val)
+                .map_err(|err| format!("Invalid create-project reply: {err}"));
+            sink.emit(ClientEvent::NewProjectCreated {
+                request_id,
+                name,
+                publish_provider,
+                publish_owner,
+                result,
+            });
+        }
+        PendingRpc::PublishSourceControlRepository { provider } => {
+            let name_with_owner = val
+                .get("repository")
+                .and_then(|r| r.get("nameWithOwner"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Published repository.".to_owned());
+            sink.emit(ClientEvent::RepositoryPublished {
+                provider,
+                result: Ok(name_with_owner),
+            });
+        }
+        PendingRpc::LookupSourceControlRepository {
+            request_id,
+            provider,
+        } => {
+            let result = serde_json::from_value::<SourceControlRepositoryInfo>(val)
+                .map_err(|err| format!("Invalid repository lookup reply: {err}"));
+            sink.emit(ClientEvent::RepositoryLookedUp {
+                request_id,
+                provider,
+                result,
+            });
+        }
+        PendingRpc::StartProjectClone { request_id } => {
+            let result = serde_json::from_value::<ProjectCloneStartResult>(val)
+                .map_err(|err| format!("Invalid clone reply: {err}"));
+            sink.emit(ClientEvent::ProjectCloneStarted { request_id, result });
+        }
+        PendingRpc::GuestShareCreated { thread_id } => {
+            let result = serde_json::from_value::<GuestShareResult>(val)
+                .map_err(|err| format!("Invalid guest link reply: {err}"));
+            sink.emit(ClientEvent::GuestShareCreated { thread_id, result });
+        }
+        PendingRpc::CloseGuestShare { thread_id } => {
+            sink.emit(ClientEvent::GuestShareClosed {
+                thread_id,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::PeerLinks => {
+            if let Ok(links) = serde_json::from_value::<Vec<PeerLinkSummary>>(val) {
+                sink.emit(ClientEvent::PeerLinksLoaded(links));
+            }
+        }
+        PendingRpc::PullRequests {
+            state,
+            project_id,
+            project_ids,
+            limit,
+            page,
+            merge,
+            refresh_epoch,
+        } => {
+            // Follow up to 2 continuation pages (~300 open PRs) when GitHub's 100-row search
+            // cap truncates an `"open"` listing so open PRs aren't silently cut off.
+            const MAX_OPEN_PR_CONTINUATION_PAGES: u8 = 2;
+            let event = match serde_json::from_value::<PullRequestListResult>(val) {
+                Ok(result) => {
+                    let next_page = (state == "open"
+                        && page < MAX_OPEN_PR_CONTINUATION_PAGES
+                        && result.truncated
+                        && !result.next_cursors.is_empty())
+                    .then(|| {
+                        Box::new(super::ClientCommand::LoadPullRequests {
+                            state,
+                            project_id,
+                            project_ids,
+                            limit,
+                            cursors: result.next_cursors.clone(),
+                            page: page.saturating_add(1),
+                            merge: true,
+                            refresh_epoch,
+                        })
+                    });
+                    ClientEvent::PullRequestsLoaded {
+                        result,
+                        merge,
+                        refresh_epoch,
+                        next_page,
+                    }
+                }
+                Err(err) => ClientEvent::PullRequestsFailed {
+                    refresh_epoch,
+                    error: format!("Invalid pull request list: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::PullRequestInvalidate { detail_only_key } => {
+            sink.emit(ClientEvent::PullRequestsInvalidated { detail_only_key });
+        }
+        PendingRpc::PullRequestDetail { key } => {
+            let event = match serde_json::from_value::<PullRequestDetail>(val) {
+                Ok(detail) => ClientEvent::PullRequestDetailLoaded {
+                    key,
+                    detail: Box::new(detail),
+                },
+                Err(err) => ClientEvent::PullRequestDetailFailed {
+                    key,
+                    error: format!("Invalid pull request detail: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::PullRequestStack { key } => {
+            let event = match serde_json::from_value::<Option<PullRequestStack>>(val) {
+                Ok(stack) => ClientEvent::PullRequestStackLoaded { key, stack },
+                Err(err) => ClientEvent::PullRequestStackFailed {
+                    key,
+                    error: format!("Invalid pull request stack: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::PullRequestPreview { key } => {
+            let event = match serde_json::from_value::<PullRequestPreview>(val) {
+                Ok(preview) => ClientEvent::PullRequestPreviewLoaded {
+                    key,
+                    preview: Box::new(preview),
+                },
+                Err(_) => ClientEvent::PullRequestPreviewFailed { key },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::PullRequestActivity { key } => {
+            let event = match serde_json::from_value::<PullRequestActivity>(val) {
+                Ok(activity) => ClientEvent::PullRequestActivityLoaded { key, activity },
+                Err(err) => ClientEvent::PullRequestActivityFailed {
+                    key,
+                    error: format!("Invalid pull request activity: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::PullRequestAction {
+            key,
+            message,
+            merges,
+        } => {
+            let summary = serde_json::from_value::<PullRequestEntry>(val.clone())
+                .ok()
+                .filter(|e| e.number > 0)
+                .map(Box::new);
+            let merge = merges.map(|_| {
+                let action_summary =
+                    serde_json::from_value::<Option<PullRequestActionSummary>>(val);
+                MergeOutcome::of(action_summary.ok().flatten().as_ref())
+            });
+            let message = match (merge, merges) {
+                (Some(outcome), Some(number)) => outcome.notice(number),
+                _ => message,
+            };
+            sink.emit(ClientEvent::PullRequestActionDone {
+                key,
+                message,
+                summary,
+                merge,
+            });
+        }
+        PendingRpc::SearchThreads { query } => {
+            let event = match serde_json::from_value::<SearchThreadsResult>(val) {
+                Ok(res) => ClientEvent::ThreadSearchResults {
+                    query,
+                    matches: res.matches,
+                    threads: res.threads,
+                },
+                Err(_) => ClientEvent::ThreadSearchFailed { query },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::Issues {
+            merge,
+            refresh_epoch,
+        } => {
+            let event = match serde_json::from_value::<IssueListResult>(val) {
+                Ok(result) => ClientEvent::IssuesLoaded {
+                    result,
+                    merge,
+                    refresh_epoch,
+                },
+                Err(err) => ClientEvent::IssuesFailed {
+                    refresh_epoch,
+                    error: format!("Invalid issue list: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::IssueDetail { key, generation } => {
+            let event = match serde_json::from_value::<IssueDetail>(val) {
+                Ok(detail) => ClientEvent::IssueDetailLoaded {
+                    key,
+                    generation,
+                    detail: Box::new(detail),
+                },
+                Err(err) => ClientEvent::IssueDetailFailed {
+                    key,
+                    generation,
+                    error: format!("Invalid issue: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::UsageSummary { recap_id, bounds } => {
+            let summary = serde_json::from_value::<UsageSummary>(val);
+            let event = match (recap_id, summary) {
+                (Some(id), summary) => ClientEvent::RecapUsageLoaded {
+                    id,
+                    summary: summary.ok(),
+                },
+                (None, Ok(summary)) => ClientEvent::UsageSummaryLoaded(summary),
+                (None, Err(err)) => ClientEvent::UsageSummaryFailed {
+                    bounds,
+                    error: format!("Invalid usage summary: {err}"),
+                },
+            };
+            sink.emit(event);
+        }
+        PendingRpc::ProviderLimits => {
+            sink.emit(ClientEvent::ProviderLimitsRefreshed(Ok(())));
+        }
+        PendingRpc::SaveScheduledTask => {
+            sink.emit(ClientEvent::ScheduledTaskSaved(Ok(())));
+        }
+        PendingRpc::RunScheduledTask { id } => {
+            let task = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(val)
+                .ok()
+                .map(Box::new);
+            sink.emit(ClientEvent::ScheduledTaskStarted {
+                id,
+                result: Ok(task),
+            });
+        }
+        PendingRpc::AnswerWorkflowQuestion { run_id, name } => {
+            sink.emit(ClientEvent::WorkflowQuestionAnswered {
+                run_id,
+                name,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::CreateAttachmentUploadUrl {
+            local_id,
+            mime_type,
+            bytes,
+        } => {
+            let attachment_id = val
+                .get("attachmentId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let relative_url = val
+                .get("relativeUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if attachment_id.is_empty()
+                || !relative_url.starts_with("/api/attachments/upload/")
+                || relative_url.contains("..")
+            {
+                sink.emit(ClientEvent::AttachmentUploadFailed {
+                    local_id,
+                    error: "Server returned an invalid attachment upload URL.".to_owned(),
+                });
+                return;
+            }
+            let upload_url = format!("{}{}", session.base_url.trim_end_matches('/'), relative_url);
+            let agent = session.agent.clone();
+            let auth = session.auth.clone();
+            let sink = sink.clone();
+            thread::spawn(move || {
+                let req = agent
+                    .post(&upload_url)
+                    .set("Content-Type", &mime_type)
+                    .set("Content-Length", &bytes.len().to_string());
+                let res = match apply_http_auth(req, "POST", &upload_url, &auth) {
+                    Ok(authed) => authed.send_bytes(&bytes).map_err(read_http_error),
+                    Err(err) => Err(err.message()),
+                };
+                match res {
+                    Ok(_) => sink.emit(ClientEvent::AttachmentUploadReady {
+                        local_id,
+                        attachment_id,
+                    }),
+                    Err(err) => sink.emit(ClientEvent::AttachmentUploadFailed {
+                        local_id,
+                        error: redact_sensitive_text(&err),
+                    }),
+                }
+            });
+        }
+        PendingRpc::CreateAssetUrl { cache_key } => {
+            spawn_asset_download(
+                session,
+                &val,
+                AssetDownloadSpec {
+                    timeout_secs: 20,
+                    max_bytes: 24 * 1024 * 1024,
+                    invalid_url_err: "Server returned an invalid image URL.",
+                    empty_err: "Image file is empty.",
+                    too_large_err: "Image is too large to preview (over 24 MB).",
+                },
+                sink,
+                move |res| match res {
+                    Ok(bytes) => ClientEvent::AssetImageLoaded { cache_key, bytes },
+                    Err(error) => ClientEvent::AssetImageFailed { cache_key, error },
+                },
+            );
+        }
+        PendingRpc::CreateAssetHtmlUrl { attachment_id } => {
+            // Match server `HtmlRender.ts` `MAX_PAGE_BYTES = 25 MiB` plus bootstrap scripts.
+            spawn_asset_download(
+                session,
+                &val,
+                AssetDownloadSpec {
+                    timeout_secs: 30,
+                    max_bytes: 28 * 1024 * 1024,
+                    invalid_url_err: "Server returned an invalid HTML artifact URL.",
+                    empty_err: "Artifact HTML response was empty.",
+                    too_large_err: "Artifact HTML exceeds the 28 MiB viewer limit.",
+                },
+                sink,
+                move |res| match res {
+                    Ok(buf) => ClientEvent::AssetHtmlLoaded {
+                        attachment_id,
+                        html: String::from_utf8_lossy(&buf).into_owned(),
+                    },
+                    Err(error) => ClientEvent::AssetHtmlFailed {
+                        attachment_id,
+                        error,
+                    },
+                },
+            );
+        }
+        PendingRpc::Toast(msg) => {
+            sink.emit(ClientEvent::Notice(msg));
+        }
+    }
+}
+
+pub(super) fn handle_auth_access_stream_item(val: &Value, sink: &EventSink) {
+    let Some(kind) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(payload) = val.get("payload") else {
+        return;
+    };
+    match kind {
+        "snapshot" => {
+            if let Ok(snap) = serde_json::from_value::<AuthAccessSnapshot>(payload.clone()) {
+                sink.emit(ClientEvent::AuthAccessSnapshotLoaded(snap));
+            }
+        }
+        "clientUpserted" => {
+            if let Ok(sess) = serde_json::from_value::<AuthClientSession>(payload.clone()) {
+                sink.emit(ClientEvent::AuthClientUpserted(sess));
+            }
+        }
+        "clientRemoved" => {
+            if let Some(id) = payload.get("sessionId").and_then(Value::as_str) {
+                sink.emit(ClientEvent::AuthClientRemoved(id.to_owned()));
+            }
+        }
+        "pairingLinkUpserted" => {
+            if let Ok(link) = serde_json::from_value::<AuthPairingLink>(payload.clone()) {
+                sink.emit(ClientEvent::AuthPairingLinkUpserted(link));
+            }
+        }
+        "pairingLinkRemoved" => {
+            if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                sink.emit(ClientEvent::AuthPairingLinkRemoved(id.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How a terminal that ended reads in its header.
+fn exited_status(val: &Value) -> String {
+    match val.get("exitCode").and_then(Value::as_i64) {
+        Some(code) => format!("exited ({code})"),
+        None => "exited".to_owned(),
+    }
+}
+
+pub(super) fn handle_terminal_stream_item(
+    thread_id: &str,
+    terminal_id: &str,
+    val: &Value,
+    sink: &EventSink,
+) {
+    let Some(kind) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match kind {
+        "snapshot" | "started" | "restarted" => {
+            if let Some(snap) = val.get("snapshot") {
+                let history = snap
+                    .get("history")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let status = match snap
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running")
+                {
+                    "exited" => exited_status(snap),
+                    status => status.to_owned(),
+                };
+                sink.emit(ClientEvent::TerminalSnapshot {
+                    cwd: snap
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                    history,
+                    status,
+                });
+            }
+        }
+        "output" => {
+            if let Some(data) = val.get("data").and_then(Value::as_str) {
+                sink.emit(ClientEvent::TerminalOutput {
+                    thread_id: thread_id.to_owned(),
+                    terminal_id: terminal_id.to_owned(),
+                    data: data.to_owned(),
+                });
+            }
+        }
+        "cleared" => {
+            sink.emit(ClientEvent::TerminalCleared {
+                thread_id: thread_id.to_owned(),
+                terminal_id: terminal_id.to_owned(),
+            });
+        }
+        "exited" => {
+            sink.emit(ClientEvent::TerminalStatus {
+                thread_id: thread_id.to_owned(),
+                terminal_id: terminal_id.to_owned(),
+                status: exited_status(val),
+            });
+        }
+        "closed" => {
+            sink.emit(ClientEvent::TerminalStatus {
+                thread_id: thread_id.to_owned(),
+                terminal_id: terminal_id.to_owned(),
+                status: "closed".to_owned(),
+            });
+        }
+        "error" => {
+            if let Some(msg) = val.get("message").and_then(Value::as_str) {
+                sink.emit(ClientEvent::Error(msg.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn emit_server_config_snapshot(
+    session: &mut Session,
+    config_json: &Value,
+    record_clock: bool,
+    sink: &EventSink,
+) {
+    if record_clock
+        && let Some(server_time) = config_json.get("serverTime").and_then(Value::as_str)
+        && let Some(server_ms) = parse_iso8601_utc_ms(server_time)
+    {
+        let offset = server_ms - now_epoch_ms() as i64;
+        sink.emit(ClientEvent::ServerClockOffsetUpdated(offset));
+    }
+    if let Ok(cfg) = serde_json::from_value::<ServerConfigSnapshot>(config_json.clone()) {
+        if let Some(ref env) = cfg.environment {
+            session.effective_ack_window = resolve_ack_window(env.capabilities.ws_ack_window);
+        }
+        if let Some(stf) = cfg.shell_thread_families {
+            session.shell_thread_families = stf;
+        }
+        sink.emit(ClientEvent::ServerConfigLoaded(Box::new(cfg)));
+    }
+}
+
+fn fallback_full_config_sub(session: &mut Session) {
+    if session.config_sub_can_fallback_deltas {
+        let _ = session.subscribe_server_config(false);
+    }
+}
+
+fn update_and_emit_config_field(
+    session: &mut Session,
+    field: &str,
+    value: Value,
+    sink: &EventSink,
+) {
+    let updated = if let Some(Value::Object(cfg)) = session.wire_config_json.as_mut() {
+        cfg.insert(field.to_owned(), value);
+        Value::Object(cfg.clone())
+    } else {
+        return;
+    };
+    save_cached_server_config(&session.environment_id, &updated);
+    emit_server_config_snapshot(session, &updated, false, sink);
+}
+
+fn handle_server_config_stream_item(session: &mut Session, val: &Value, sink: &EventSink) {
+    let Some(ev_type) = val.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match ev_type {
+        "snapshot" | "compactSnapshot" => {
+            let Some(raw_cfg) = val.get("config") else {
+                return;
+            };
+            let expanded = if ev_type == "compactSnapshot" {
+                expand_compact_server_config(raw_cfg)
+            } else {
+                raw_cfg.clone()
+            };
+            let is_initial = !session.config_received_initial;
+            session.config_received_initial = true;
+            session.wire_config_json = Some(expanded.clone());
+            save_cached_server_config(&session.environment_id, &expanded);
+            emit_server_config_snapshot(session, &expanded, is_initial, sink);
+        }
+        "snapshotUnchanged" => {
+            let rebuilt = session
+                .wire_config_json
+                .as_ref()
+                .and_then(|cached| expand_snapshot_unchanged_config_json(cached, val));
+            let Some(expanded) = rebuilt else {
+                fallback_full_config_sub(session);
+                return;
+            };
+            let is_initial = !session.config_received_initial;
+            session.config_received_initial = true;
+            session.wire_config_json = Some(expanded.clone());
+            emit_server_config_snapshot(session, &expanded, is_initial, sink);
+        }
+        "providerStatuses" => {
+            let Some(payload) = val.get("payload") else {
+                return;
+            };
+            let Some(mut providers) = payload
+                .get("providers")
+                .and_then(Value::as_array)
+                .cloned()
+            else {
+                return;
+            };
+            if let Some(profiles) = payload
+                .get("modelCapabilityProfiles")
+                .and_then(Value::as_object)
+            {
+                crate::protocol::expand_provider_model_capabilities_json(&mut providers, profiles);
+            }
+            update_and_emit_config_field(session, "providers", Value::Array(providers), sink);
+        }
+        "providerStatusDeltas" => {
+            let Some(payload) = val.get("payload") else {
+                return;
+            };
+            let Some(deltas) = payload.get("providers").and_then(Value::as_array) else {
+                return;
+            };
+            let profiles = payload
+                .get("modelCapabilityProfiles")
+                .and_then(Value::as_object);
+            let prev_providers = session
+                .wire_config_json
+                .as_ref()
+                .and_then(|c| c.get("providers"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Some(rebuilt) = apply_server_provider_deltas_json(prev_providers, deltas, profiles)
+            else {
+                fallback_full_config_sub(session);
+                return;
+            };
+            update_and_emit_config_field(session, "providers", Value::Array(rebuilt), sink);
+        }
+        "checkStampsUpdated" => {
+            // Update `checkedAt` timestamps inside the worker's cached config baseline WITHOUT
+            // emitting `ServerConfigLoaded` so periodic provider polls cause zero UI re-renders.
+            if let Some(stamps) = val
+                .pointer("/payload/providers")
+                .and_then(Value::as_array)
+                && !stamps.is_empty()
+            {
+                let applied = session
+                    .wire_config_json
+                    .as_mut()
+                    .and_then(|c| c.get_mut("providers"))
+                    .and_then(Value::as_array_mut)
+                    .is_some_and(|providers| {
+                        apply_server_provider_check_stamps_json(providers, stamps)
+                    });
+                if !applied {
+                    fallback_full_config_sub(session);
+                }
+            }
+        }
+        "discoveryUpdated" => {
+            if let Some(payload) = val.get("payload")
+                && let Some(cfg) = session.wire_config_json.as_mut()
+            {
+                let prev_editors = cfg.get("availableEditors").cloned();
+                apply_discovery_update_json(cfg, payload);
+                let updated = cfg.clone();
+                save_cached_server_config(&session.environment_id, &updated);
+                if updated.get("availableEditors") != prev_editors.as_ref() {
+                    emit_server_config_snapshot(session, &updated, false, sink);
+                }
+            }
+        }
+        "settingsUpdated" => {
+            if let Some(settings) = val.pointer("/payload/settings") {
+                update_and_emit_config_field(session, "settings", settings.clone(), sink);
+            }
+        }
+        "hostPressureUpdated" => {
+            if let Some(payload) = val.get("payload")
+                && let Ok(pressure) = serde_json::from_value::<HostPressure>(payload.clone())
+            {
+                sink.emit(ClientEvent::HostPressureUpdated(pressure));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn handle_shell_stream_item(session: &mut Session, val: &Value, sink: &EventSink) {
+    let mut expanded_item = val.clone();
+    expand_shell_wire_value(&mut expanded_item);
+    let val = &expanded_item;
+    let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(seq) = val.get("sequence").and_then(Value::as_u64) {
+        session.shell_sequence = session.shell_sequence.max(seq);
+    }
+    match kind {
+        "snapshot" => {
+            // `resolvedRepositoryIdentityRoots` marks a metadata-only project enrichment refresh
+            // whose `projects` array is a subset and whose `threads`/`archivedThreads` are empty
+            // (see `apps/server/src/orchestration-v2/ShellStream.ts` & `shellReducer.ts`).
+            let is_enrichment = val.get("resolvedRepositoryIdentityRoots").is_some();
+            if let Some(snap_val) = val.get("snapshot")
+                && let Ok(mut snap) = serde_json::from_value::<ShellSnapshot>(snap_val.clone())
+            {
+                snap.normalize_compact();
+                if is_enrichment {
+                    if !snap.projects.is_empty() {
+                        sink.emit(ClientEvent::ProjectsEnriched(snap.projects));
+                    }
+                } else {
+                    session.shell_sequence = session.shell_sequence.max(snap.snapshot_sequence);
+                    sink.emit(ClientEvent::ShellLoaded(snap));
+                }
+            }
+        }
+        "snapshot-required" => {
+            if let Ok(snap) = fetch_shell(&session.agent, &session.base_url, &session.auth) {
+                session.shell_sequence = session.shell_sequence.max(snap.snapshot_sequence);
+                sink.emit(ClientEvent::ShellLoaded(snap));
+                let _ = session.subscribe_shell();
+            }
+        }
+        "synchronized" => sink.emit(ClientEvent::ShellSynchronized),
+        "project.updated" => {
+            if let Some(proj_val) = val.get("project")
+                && let Ok(proj) = serde_json::from_value::<ProjectShell>(proj_val.clone())
+            {
+                sink.emit(ClientEvent::ProjectUpdated(proj));
+            }
+        }
+        "project.removed" => {
+            if let Some(id) = val.get("projectId").and_then(Value::as_str) {
+                sink.emit(ClientEvent::ProjectRemoved(id.to_owned()));
+            }
+        }
+        "thread.updated" => {
+            let is_archive_loc = val.get("location").and_then(Value::as_str) == Some("archive");
+            if let Some(thr_val) = val.get("thread")
+                && let Ok(mut thr) = serde_json::from_value::<ThreadShell>(thr_val.clone())
+            {
+                thr.normalize_compact();
+                if is_archive_loc && thr.archived_at.is_none() {
+                    thr.archived_at = Some(thr.updated_at.clone());
+                }
+                sink.emit(ClientEvent::ThreadUpdated(Box::new(thr)));
+            }
+        }
+        "thread.patched" => {
+            if let (Some(id), Some(patch)) = (
+                val.get("threadId").and_then(Value::as_str),
+                val.get("patch"),
+            ) {
+                sink.emit(ClientEvent::ThreadPatched {
+                    thread_id: id.to_owned(),
+                    patch: patch.clone(),
+                });
+            }
+        }
+        "thread.removed" => {
+            if let Some(id) = val.get("threadId").and_then(Value::as_str) {
+                sink.emit(ClientEvent::ThreadRemoved(id.to_owned()));
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn spawn_thread_snapshot_refresh(
+    session: &Session,
+    thread_id: &str,
+    sink: &EventSink,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let agent = session.agent.clone();
+    let base_url = session.base_url.clone();
+    let auth = session.auth.clone();
+    let tid = thread_id.to_owned();
+    let environment = session.environment_id.clone();
+    let sink = sink.clone();
+    thread::spawn(move || {
+        if let Ok(detail) = fetch_thread(&agent, &base_url, &auth, &tid) {
+            emit_thread_projection(
+                &environment,
+                &tid,
+                &detail.projection,
+                detail.history_cursor,
+                detail.has_more_history,
+                &sink,
+            );
+        }
+    });
+}
+
+pub(super) fn handle_thread_stream_item(
+    session: &mut Session,
+    thread_id: &str,
+    val: &Value,
+    sink: &EventSink,
+) {
+    let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    if let Some(seq) = val.get("sequence").and_then(Value::as_u64)
+        && !thread_id.is_empty()
+    {
+        session
+            .thread_sequences
+            .entry(thread_id.to_owned())
+            .and_modify(|s| *s = (*s).max(seq))
+            .or_insert(seq);
+        sink.emit(ClientEvent::ThreadSequenceUpdated {
+            thread_id: thread_id.to_owned(),
+            sequence: seq,
+        });
+    }
+    match kind {
+        "snapshot" => {
+            if let Ok(mut snap) = serde_json::from_value::<ThreadDetailSnapshot>(val.clone()) {
+                snap.projection.restore_deduped_bodies();
+                if !thread_id.is_empty() {
+                    session
+                        .thread_sequences
+                        .entry(thread_id.to_owned())
+                        .and_modify(|s| *s = (*s).max(snap.snapshot_sequence))
+                        .or_insert(snap.snapshot_sequence);
+                    sink.emit(ClientEvent::ThreadSequenceUpdated {
+                        thread_id: thread_id.to_owned(),
+                        sequence: snap.snapshot_sequence,
+                    });
+                }
+                emit_thread_projection(
+                    &session.environment_id,
+                    thread_id,
+                    &snap.projection,
+                    snap.history_cursor,
+                    snap.has_more_history,
+                    sink,
+                );
+            }
+        }
+        "event" => {
+            let Some(ev) = val.get("event") else {
+                return;
+            };
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            let Some(payload) = ev.get("payload") else {
+                return;
+            };
+            match ev_type {
+                "turn-item.updated" => {
+                    let item_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                    let item_status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+                    let input_intent = payload
+                        .get("inputIntent")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let item_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let message_id = payload
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let run_id = payload
+                        .get("runId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+
+                    // Cancelled user messages and held queued_turn items must stay out of history.
+                    if item_type == "user_message"
+                        && (item_status == "cancelled" || input_intent == "queued_turn")
+                    {
+                        if !item_id.is_empty() || message_id.is_some() {
+                            sink.emit(ClientEvent::ThreadItemRemoved {
+                                thread_id: thread_id.to_owned(),
+                                item_id,
+                                message_id,
+                            });
+                        }
+                        return;
+                    }
+
+                    if item_type == "user_message"
+                        && matches!(input_intent, "steer" | "promoted_queued_to_steer")
+                    {
+                        let mut ids = Vec::new();
+                        if !item_id.is_empty() {
+                            ids.push(item_id.clone());
+                        }
+                        if let Some(mid) = message_id.as_ref()
+                            && !mid.is_empty()
+                        {
+                            ids.push(mid.clone());
+                        }
+                        if !ids.is_empty() {
+                            sink.emit(ClientEvent::SteeredMessagesDetected { ids });
+                        }
+                    }
+
+                    if let Some(change) = RunStopChange::from_item(payload) {
+                        sink.emit(ClientEvent::ThreadRunStopChanged {
+                            thread_id: thread_id.to_owned(),
+                            change,
+                        });
+                    }
+                    if let Some(item) = TimelineItem::from_turn_item_value(payload, &[]) {
+                        sink.emit(ClientEvent::ThreadItemUpserted {
+                            thread_id: thread_id.to_owned(),
+                            item,
+                            run_id,
+                        });
+                    }
+                }
+                "run.created" | "run.updated" => {
+                    if let Ok(run) = crate::protocol::ThreadRunRecord::deserialize(payload) {
+                        let mut activity = crate::protocol::ThreadActivity::default();
+                        activity.run(thread_id, &run);
+                        sink.record_activity(&session.environment_id, thread_id, activity);
+                    }
+                    let run_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+                    let started_at = payload
+                        .get("startedAt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let user_message_id = payload
+                        .get("userMessageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+
+                    let is_rolled_back = status == "rolled_back";
+                    let is_cancelled_before_start = status == "cancelled" && started_at.is_none();
+                    let is_queued = status == "queued";
+                    let is_starting = matches!(status, "preparing" | "starting" | "running");
+
+                    if is_queued && !run_id.is_empty() {
+                        session.queued_run_ids.insert(run_id.clone());
+                    } else if is_rolled_back || is_cancelled_before_start {
+                        session.queued_run_ids.remove(&run_id);
+                    }
+
+                    if (is_rolled_back || is_cancelled_before_start || is_queued)
+                        && (!run_id.is_empty() || user_message_id.is_some())
+                    {
+                        sink.emit(ClientEvent::ThreadRunRemoved {
+                            thread_id: thread_id.to_owned(),
+                            run_id: run_id.clone(),
+                            user_message_id,
+                        });
+                    }
+                    if is_rolled_back
+                        || is_queued
+                        || is_cancelled_before_start
+                        || (is_starting && session.queued_run_ids.remove(&run_id))
+                    {
+                        spawn_thread_snapshot_refresh(session, thread_id, sink);
+                    }
+                }
+                "checkpoint.captured" => {
+                    let checkpoint_id = payload
+                        .get("id")
+                        .or_else(|| payload.get("checkpointId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let stale = payload.get("status").and_then(Value::as_str) == Some("stale");
+                    let turn_count = if stale {
+                        0
+                    } else {
+                        payload
+                            .get("appRunOrdinal")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32
+                    };
+                    if !checkpoint_id.is_empty() {
+                        sink.emit(ClientEvent::ThreadCheckpointCaptured {
+                            thread_id: thread_id.to_owned(),
+                            checkpoint_id,
+                            turn_count,
+                        });
+                    }
+                }
+                "checkpoint.rollback-requested" => {
+                    spawn_thread_snapshot_refresh(session, thread_id, sink);
+                }
+                "message.updated" => {
+                    let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                    if role == "user"
+                        && let Ok(msg) = crate::protocol::ConversationMessage::deserialize(payload)
+                    {
+                        let mut activity = crate::protocol::ThreadActivity::default();
+                        activity.message(thread_id, &msg);
+                        sink.record_activity(&session.environment_id, thread_id, activity);
+                    }
+                    let message_id = payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let text = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if role == "user"
+                        && !message_id.is_empty()
+                        && let Some(text) = text
+                    {
+                        sink.emit(ClientEvent::ThreadMessageTextUpdated {
+                            thread_id: thread_id.to_owned(),
+                            message_id,
+                            text: crate::custom::fences::strip_context(&text).to_owned(),
+                        });
+                    }
+                }
+                "runtime-request.updated" => {
+                    if let Ok(req) = serde_json::from_value::<crate::protocol::RuntimeRequestRecord>(
+                        payload.clone(),
+                    ) && !req.id.is_empty()
+                    {
+                        let status = if req.status == "pending"
+                            && req.response_capability_type() == Some("not_resumable")
+                        {
+                            "expired".to_owned()
+                        } else {
+                            req.status.clone()
+                        };
+                        let response_mode = (req.response_capability_type() == Some("message"))
+                            .then(|| "message".to_owned());
+                        let answers = req.formatted_answers();
+                        sink.emit(ClientEvent::RuntimeRequestUpdated {
+                            thread_id: thread_id.to_owned(),
+                            request_id: req.id,
+                            status,
+                            response_mode,
+                            answers,
+                        });
+                    }
+                }
+                "subagent.updated" => {
+                    if let Ok(subagent) = serde_json::from_value::<
+                        crate::protocol::ProjectedSubagent,
+                    >(payload.clone())
+                        && !subagent.id.is_empty()
+                    {
+                        sink.emit(ClientEvent::ThreadSubagentUpdated {
+                            thread_id: thread_id.to_owned(),
+                            subagent: Box::new(subagent),
+                        });
+                    }
+                }
+                "node.updated" => {
+                    let node_kind = payload.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let run_id_missing = payload.get("runId").is_none_or(Value::is_null);
+                    if node_kind == "root_turn" && run_id_missing {
+                        let status = payload
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let started_at = payload
+                            .get("startedAt")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let completed_at = payload
+                            .get("completedAt")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        if !status.is_empty() {
+                            sink.emit(ClientEvent::ThreadRootNodeUpdated {
+                                thread_id: thread_id.to_owned(),
+                                status,
+                                started_at,
+                                completed_at,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "text-delta" => {
+            let target = val
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let id = val
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let mirror_item_id = val
+                .get("mirrorItemId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let chunk = val
+                .get("chunk")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let done = val.get("done").and_then(Value::as_bool).unwrap_or(false);
+            if !id.is_empty() && (!chunk.is_empty() || done) {
+                sink.emit(ClientEvent::ThreadTextDelta {
+                    thread_id: thread_id.to_owned(),
+                    target,
+                    id,
+                    mirror_item_id,
+                    chunk,
+                    done,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Combines the root patch and any tracked nested repository patches returned by
+/// `orchestration.getTurnDiff` / `orchestration.getFullThreadDiff`, prefixing nested
+/// repo paths with their `relativePath` so every file stays distinguishable.
+fn merge_thread_turn_diff(val: &Value) -> Option<String> {
+    val.get("diff").and_then(Value::as_str)?;
+    let res = serde_json::from_value::<ThreadDiffResponse>(val.clone()).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    if !res.diff.trim().is_empty() {
+        parts.push(res.diff);
+    }
+    for repo in res.repositories {
+        if repo.diff.trim().is_empty() {
+            continue;
+        }
+        let rel = repo.relative_path.trim().trim_start_matches("./").trim_end_matches('/');
+        if rel.is_empty() || rel == "." {
+            parts.push(repo.diff);
+        } else {
+            parts.push(prefix_repository_diff(&repo.diff, rel));
+        }
+    }
+    Some(parts.join("\n"))
+}
+
+fn prefix_repository_diff(diff: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(diff.len() + 64);
+    for line in diff.split_inclusive('\n') {
+        let (body, ending) = match line.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (line, ""),
+        };
+        if let Some(rest) = body.strip_prefix("diff --git a/")
+            && let Some((a, b)) = rest.split_once(" b/")
+        {
+            out.push_str("diff --git a/");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(a);
+            out.push_str(" b/");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(b);
+            out.push_str(ending);
+        } else if let Some(path) = body.strip_prefix("--- a/") {
+            out.push_str("--- a/");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(path);
+            out.push_str(ending);
+        } else if let Some(path) = body.strip_prefix("+++ b/") {
+            out.push_str("+++ b/");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(path);
+            out.push_str(ending);
+        } else if let Some(path) = body.strip_prefix("rename from ") {
+            out.push_str("rename from ");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(path);
+            out.push_str(ending);
+        } else if let Some(path) = body.strip_prefix("rename to ") {
+            out.push_str("rename to ");
+            out.push_str(prefix);
+            out.push('/');
+            out.push_str(path);
+            out.push_str(ending);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}

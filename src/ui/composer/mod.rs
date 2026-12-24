@@ -1,0 +1,2121 @@
+#![forbid(unsafe_code)]
+
+mod model_picker;
+mod popovers;
+
+pub use model_picker::side_chat_model_picker_popover;
+
+pub(super) use model_picker::*;
+use popovers::*;
+
+
+use rune::color::hex;
+use rune::{
+    Color, Cursor, El, FileDialogOptions, IntoPressHandler, Key, RichStyle,
+    SurfaceFit, Tx, col, el, icon, row, text,
+};
+use rune_kit::{
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, TextArea,
+    TextAreaMetrics, TextInput,
+};
+
+use crate::app::{
+    AppState, ComposerAttachment, ComposerAttachmentStatus, QuestionDraft,
+};
+use crate::client::RuntimeKey;
+use crate::protocol::{
+    AssistantCitation, ThreadShell, UserInputQuestion, assistant_citation_label, format_byte_size,
+};
+use crate::ui::line_notes::note_chip;
+use crate::ui::theme::{
+    Button, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_COMPOSE, ICON_FILE,
+    ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_SEND,
+    ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP, ICON_ZAP, SCROLL_FADE,
+    TabStop as _, close_icon_btn, group_label, h_rule, icon_tile, icon_tooltip, is_dark,
+    loading_spinner, provider_badge_mark, selection_fill, voice_listening_pill,
+};
+
+/// Attaches the main composer's file/image drag-hover and drop-to-attach handlers to `el`.
+pub(crate) fn attach_composer_file_drop(el: El) -> El {
+    el.on_drop_hover(|s: &mut AppState, hovered, _| {
+        s.composer_drop_hover = hovered;
+    })
+    .on_drop_files(|s: &mut AppState, paths, tx| {
+        if s.can("orchestration:operate") {
+            s.attach_files_from_paths(paths);
+            s.composer.focused = true;
+            tx.focus("composer-input", false);
+        } else {
+            s.composer_drop_hover = false;
+        }
+    })
+}
+
+fn round_action_icon_btn<M>(
+    key: impl Into<String>,
+    glyph: &'static rune::Icon,
+    variant: IconButtonVariant,
+    tooltip: (&'static str, Option<&'static str>),
+    disabled: bool,
+    on_press: impl IntoPressHandler<M>,
+    k: &Kit,
+) -> El {
+    let (label, shortcut) = tooltip;
+    icon_tooltip(
+        IconButton::new(glyph)
+            .variant(variant)
+            .control_size(ControlSize::Large)
+            .side(30.0)
+            .label(label)
+            .disabled(disabled)
+            .on_press(on_press)
+            .build(k)
+            .radius(15.0),
+        key,
+        label,
+        shortcut,
+        Placement::Top,
+    )
+}
+
+fn composer_banner(
+    key: &'static str,
+    cancel: (&'static str, &'static str, fn(&mut AppState)),
+    glyph: (&'static rune::Icon, Color),
+    message: (&'static str, Color),
+    border: Color,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    row()
+        .key(key)
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .radius(10.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border(1.0, border)
+        .child(icon(glyph.0, 12.0).color(glyph.1))
+        .child(
+            text(message.0)
+                .grow(1.0)
+                .shrink()
+                .font(k.ty.small)
+                .color(message.1)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key(cancel.0)
+                .role("button")
+                .label(cancel.1)
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(cancel.2)
+                .child(text("Cancel").font(k.ty.small_medium).color(c.text_faint)),
+        )
+}
+
+fn citation_chip(
+    side_tid: Option<&str>,
+    cit_idx: usize,
+    cit: &AssistantCitation,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let label = assistant_citation_label(cit);
+    let has_comment = cit
+        .comment
+        .as_deref()
+        .is_some_and(|cm| !cm.trim().is_empty());
+    let (chip_key, edit_key, rm_key) = match side_tid {
+        Some(tid) => (
+            format!("side-chat-citation/{tid}/{cit_idx}"),
+            format!("side-chat-citation-edit/{tid}/{cit_idx}"),
+            format!("side-chat-citation-rm/{tid}/{cit_idx}"),
+        ),
+        None => (
+            format!("composer-citation/{cit_idx}"),
+            format!("composer-citation-edit/{cit_idx}"),
+            format!("composer-citation-rm/{cit_idx}"),
+        ),
+    };
+    let tid_edit = side_tid.map(str::to_owned);
+    let tid_rm = side_tid.map(str::to_owned);
+    row()
+        .key(chip_key)
+        .h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(7.0)
+        .center_y()
+        .fill(c.layer_02)
+        .border(
+            1.0,
+            if has_comment {
+                c.bg_accent.alpha(0.45)
+            } else {
+                c.border_weak
+            },
+        )
+        .child(
+            row()
+                .key(edit_key)
+                .role("button")
+                .label(format!("Edit citation comment: {label}"))
+                .max_w(260.0)
+                .gap(5.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(tid) = tid_edit.as_deref() {
+                        s.open_side_chat_citation_editor_for_chip(tid, cit_idx, [0.0; 4], tx);
+                    } else {
+                        s.open_citation_editor_for_chip(cit_idx, [0.0; 4], tx);
+                    }
+                })
+                .child(icon(&ICON_QUOTE, 11.5).color(c.bg_accent))
+                .child(
+                    text(label)
+                        .min_w(0.0)
+                        .shrink()
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(icon(&ICON_PEN, 10.0).color(c.text_faint)),
+        )
+        .child(
+            close_icon_btn(16.0, "Remove citation", k)
+                .key(rm_key)
+                .hover_fill(c.layer_03)
+                .on_press(move |s: &mut AppState| {
+                    if let Some(tid) = tid_rm.as_deref() {
+                        s.remove_side_chat_citation(tid, cit_idx);
+                    } else {
+                        s.remove_composer_citation(cit_idx);
+                    }
+                }),
+        )
+}
+
+/// Returns a `Kit` whose `TextArea` has zero inner padding so plain inputs inside padded cards
+/// (composer, side chat, inline citation editor) align flush with chips, thumbnails, and icons.
+pub(crate) fn flush_textarea_kit(k: &Kit) -> Kit {
+    let mut out = k.clone();
+    let base = out
+        .metrics
+        .text_area
+        .unwrap_or_else(|| TextAreaMetrics::kit(k));
+    out.metrics.text_area = Some(TextAreaMetrics {
+        padding: 0.0,
+        ..base
+    });
+    out
+}
+
+/// The kit draws a disabled field at half strength, its placeholder included, which is too faint
+/// to read. So a disabled composer leaves its placeholder empty and draws `hint` over the field.
+fn with_disabled_hint(input: El, hint: Option<&'static str>, k: &Kit) -> El {
+    let Some(hint) = hint else {
+        return input;
+    };
+    let TextAreaMetrics { style, padding } = k
+        .metrics
+        .text_area
+        .unwrap_or_else(|| TextAreaMetrics::kit(k));
+    col().w_full().child(input).child(
+        text(hint)
+            .key("composer-disabled-hint")
+            .pin(Some(padding), Some(padding), Some(padding), None)
+            .font(style)
+            .color(k.c.text_muted)
+            .truncate()
+            .inert(),
+    )
+}
+
+/// The round button's look: bright only when there is something to send.
+fn send_variant(can_send: bool, stops: bool) -> IconButtonVariant {
+    if stops {
+        IconButtonVariant::Danger
+    } else if can_send {
+        IconButtonVariant::Submit
+    } else {
+        IconButtonVariant::Neutral
+    }
+}
+pub(super) fn composer_rich_style(k: &Kit) -> RichStyle {
+    let c = &k.c;
+    let dark = is_dark(k);
+    RichStyle {
+        code_fg: Some(c.text_strong),
+        code_bg: if dark {
+            hex("#22242e").unwrap_or(c.layer_02)
+        } else {
+            hex("#e8ebf1").unwrap_or(c.layer_02)
+        },
+        code_block_bg: if dark {
+            hex("#0b0c10").unwrap_or(c.bg_deep)
+        } else {
+            hex("#f2f4f8").unwrap_or(c.layer_01)
+        },
+        link: c.bg_accent,
+        quote_bar: c.border_strong,
+        marker: Some(c.text_muted),
+    }
+}
+
+fn render_attachment_chip(
+    att: &ComposerAttachment, can_operate: bool, popout: Option<&str>, k: &Kit,
+) -> El {
+    let c = &k.c;
+    let is_uploading = matches!(att.status, ComposerAttachmentStatus::Uploading);
+    let is_failed = matches!(att.status, ComposerAttachmentStatus::Failed(_));
+    let border_color = if is_failed {
+        c.danger.fg.alpha(0.65)
+    } else if is_uploading {
+        c.bg_accent.alpha(0.55)
+    } else {
+        c.border_weak
+    };
+
+    if popout.is_none() && att.is_image()
+        && let Some(img) = att.preview.as_ref()
+    {
+        let open_id = att.local_id.clone();
+        let open_name = att.name.clone();
+        let mut tile = col()
+            .key(format!("att-chip/{}", att.local_id))
+            .size(64.0, 64.0)
+            .radius(10.0)
+            .fill(c.layer_02)
+            .border(1.0, border_color)
+            .clip_rounded(10.0)
+            .child(
+                el().key(format!("att-thumb/{}", att.local_id))
+                    .role("button")
+                    .label(format!("Expand {}", att.name))
+                    .size(64.0, 64.0)
+                    .radius(9.0)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut AppState| {
+                        s.open_image_lightbox(&open_id, &open_name);
+                    })
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
+            );
+
+        if is_uploading || is_failed {
+            let status_label = if is_failed { "Failed" } else { "Sending" };
+            let status_color = if is_failed { c.danger.fg } else { Color::WHITE };
+            tile = tile.child(
+                row()
+                    .absolute(0.0, 44.0)
+                    .size(64.0, 20.0)
+                    .center()
+                    .fill(Color::BLACK.alpha(0.68))
+                    .child(
+                        text(status_label)
+                            .font(k.ty.small)
+                            .color(status_color),
+                    ),
+            );
+        }
+
+        if can_operate {
+            let overlay_btn = |key: String, label: String, x: f32, glyph: &'static rune::Icon| {
+                icon_tile(18.0, 9.0, label, glyph, 10.0, Color::WHITE, k)
+                    .key(key)
+                    .absolute(x, 4.0)
+                    .fill(Color::BLACK.alpha(0.72))
+                    .hover_fill(Color::BLACK)
+                    .border(1.0, Color::WHITE.alpha(0.2))
+            };
+            if att.raw_bytes.is_some() && !is_uploading {
+                let annot_id = att.local_id.clone();
+                tile = tile.child(
+                    overlay_btn(
+                        format!("att-annotate/{}", att.local_id),
+                        format!("Annotate {}", att.name),
+                        4.0,
+                        &ICON_PEN,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.open_image_annotation(&annot_id);
+                    }),
+                );
+            }
+            let local_id = att.local_id.clone();
+            tile = tile.child(
+                overlay_btn(
+                    format!("att-remove/{}", att.local_id),
+                    format!("Remove {}", att.name),
+                    42.0,
+                    &ICON_CLOSE,
+                )
+                .on_press(move |s: &mut AppState| s.remove_composer_attachment(&local_id)),
+            );
+        }
+
+        return tile;
+    }
+
+    let mut chip = row()
+        .key(format!("att-chip/{}", att.local_id))
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(c.layer_02)
+        .border(1.0, border_color)
+        .center_y()
+        .child(
+            icon(
+                if att.is_image() {
+                    &ICON_IMAGE
+                } else {
+                    &ICON_FILE
+                },
+                13.0,
+            )
+            .color(if is_failed {
+                c.danger.fg
+            } else if att.is_image() {
+                c.bg_accent
+            } else {
+                c.text_muted
+            }),
+        )
+        .child(
+            text(att.name.clone())
+                .max_w(160.0)
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .truncate(),
+        );
+
+    let meta_text = match &att.status {
+        ComposerAttachmentStatus::Waiting => "Waiting to upload".to_owned(),
+        ComposerAttachmentStatus::Uploading => "Uploading…".to_owned(),
+        ComposerAttachmentStatus::Ready(_) => format_byte_size(att.size_bytes),
+        ComposerAttachmentStatus::Failed(_) => "Failed".to_owned(),
+    };
+    if is_uploading {
+        chip = chip.child(loading_spinner(11.0, c.bg_accent));
+    }
+    chip = chip.child(
+        text(meta_text).font(k.ty.small).color(if is_failed {
+            c.danger.fg
+        } else if is_uploading {
+            c.bg_accent
+        } else {
+            c.text_faint
+        }),
+    );
+
+    if can_operate {
+        let local_id = att.local_id.clone();
+        let thread = popout.map(str::to_owned);
+        chip = chip.child(
+            IconButton::new(&ICON_CLOSE)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Remove {}", att.name))
+                .on_press(move |s: &mut AppState| s.remove_attachment_from(thread.as_deref(), &local_id))
+                .build(k)
+                .key(format!("att-remove/{}", att.local_id)),
+        );
+    }
+
+    chip
+}
+
+/// Anchor to the card itself so both the centered draft and bottom composer
+/// can use the space above or below it without moving the chat scroll position.
+pub(super) fn composer_popover(s: &AppState, available_width: f32, k: &Kit) -> Option<El> {
+    if !s.can("orchestration:operate") || s.active_modal != crate::app::ActiveModal::None {
+        return None;
+    }
+    let width = composer_width(available_width);
+    let active = s.active_thread();
+    let inner = if s.model_picker_open {
+        render_model_picker_popover(
+            s,
+            None,
+            active,
+            &s.active_model_option_descriptors(),
+            width < 600.0,
+            k,
+        )
+    } else if s.composer_stash_menu_open && !s.composer_stashes.is_empty() {
+        render_composer_stash_popover(s, k)
+    } else if let Some((trigger, items)) = s.composer_menu_items() {
+        render_composer_command_menu(s, &trigger, &items, k)
+    } else {
+        return None;
+    };
+
+    Some(
+        col()
+            .key("composer-popover-overlay")
+            .w(width)
+            .min_h(0.0)
+            .items_end()
+            .child(inner.shrink().min_h(0.0))
+            .anchored_fit("composer-card", rune::Side::Top, rune::Align::End, 6.0)
+            .anchored_in("chat-workspace")
+            .anchored_round(),
+    )
+}
+
+pub(super) fn composer_width(available_width: f32) -> f32 {
+    (available_width - 40.0).min(crate::ui::custom::chat_column_w())
+}
+
+fn composer_status(s: &AppState, k: &Kit) -> El {
+    use crate::app::ConnectionState;
+    let c = &k.c;
+    let (key, description) = match s.connection {
+        ConnectionState::Disconnected => (
+            "composer-disconnected",
+            "Connect to a server to send messages.",
+        ),
+        ConnectionState::Connecting(_) => ("composer-connecting", "Connecting to the server…"),
+        ConnectionState::Offline { .. } => (
+            "composer-offline",
+            "Offline — reconnecting to the server…",
+        ),
+        ConnectionState::Connected { .. } => (
+            "composer-read-only",
+            "Read-only session. Sending messages requires write access.",
+        ),
+    };
+    let leading_icon = match s.connection {
+        ConnectionState::Connecting(_) | ConnectionState::Offline { .. } => {
+            loading_spinner(15.0, c.warning.fg)
+        }
+        ConnectionState::Disconnected | ConnectionState::Connected { .. } => {
+            icon(&ICON_SHIELD, 16.0).color(c.icon_muted)
+        }
+    };
+    let mut status = row()
+        .key(key)
+        .w_full()
+        .max_w(crate::ui::custom::chat_column_w())
+        .px(15.0)
+        .py(12.0)
+        .center_y()
+        .gap(10.0)
+        .radius(12.0)
+        .border(1.0, c.border_base)
+        .fill(c.layer_01)
+        .child(leading_icon)
+        .child(
+            text(description)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap()
+                .font(k.ty.ui)
+                .color(c.text_muted),
+        );
+    if matches!(s.connection, ConnectionState::Disconnected) {
+        status = status.child(
+            Button::new("Connect…")
+                .on_press(|s: &mut AppState| s.open_modal(crate::app::ActiveModal::Connect))
+                .build(k)
+                .key("composer-connect"),
+        );
+    }
+    status
+}
+
+fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let active = match side {
+        Some(id) => s.thread_by_id(id),
+        None => s.active_thread(),
+    };
+    let Some(thread) = active else {
+        return Button::new("Choose project…")
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut AppState| s.open_modal(crate::app::ActiveModal::NewThread))
+            .build(k)
+            .key("composer-choose-project");
+    };
+    let open = match side {
+        Some(id) => s.side_chat_model_picker_thread.as_deref() == Some(id),
+        None => s.model_picker_open,
+    };
+    let key = side.map_or_else(
+        || "composer-model-picker".to_owned(),
+        |id| format!("side-chat-model-trigger/{id}"),
+    );
+    let target = side.map(str::to_owned);
+    let option_descriptors = s.model_option_descriptors_for_thread(active);
+    let dark = is_dark(k);
+    let selection = &thread.model_selection;
+    let active_prov_label = selection.provider_label();
+    let active_model_display = s.model_name(selection);
+
+    let effort_suffix: Option<String> = option_descriptors
+        .iter()
+        .find(|d| !is_speed_descriptor(d) && is_reasoning_descriptor(d))
+        .and_then(|desc| {
+            if desc.kind == "select" && !desc.options.is_empty() {
+                let (_, lbl) = current_select_choice(desc, active);
+                (!lbl.is_empty()).then(|| lbl.to_owned())
+            } else if desc.kind == "boolean" {
+                current_bool_value(desc, active).then(|| desc.label.clone())
+            } else {
+                None
+            }
+        });
+    let is_fast_active = option_descriptors.iter().any(|d| {
+        if d.id == "fastMode" && d.kind == "boolean" {
+            current_bool_value(d, active)
+        } else if d.id == "serviceTier" && d.kind == "select" {
+            let (cur_id, _) = current_select_choice(d, active);
+            cur_id.to_ascii_lowercase().contains("fast")
+        } else {
+            false
+        }
+    });
+    let mut model_help = format!("Change model and settings · {active_model_display}");
+    if let Some(effort) = &effort_suffix {
+        model_help.push_str(" · ");
+        model_help.push_str(effort);
+    }
+
+    let problem = s.provider_of(selection).and_then(|p| p.picker_problem());
+    let mut spoken = format!("Model and settings, {active_model_display}");
+    if let Some((health, why)) = &problem {
+        spoken.push_str(&format!(", {}", health.label()));
+        model_help = format!("{}: {why}", health.label());
+    }
+
+    let mut model_trigger = row()
+        .role("button")
+        .label(spoken)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, c.border_focus)
+        .h(30.0)
+        .px(8.0)
+        .gap(6.0)
+        .min_w(0.0)
+        .shrink()
+        .radius(8.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_02)
+        .fill(if open { c.layer_02 } else { Color::TRANSPARENT })
+        .on_press(move |s: &mut AppState| {
+            if let Some(id) = target.as_deref() {
+                s.toggle_side_chat_model_picker(id);
+            } else {
+                s.toggle_model_picker();
+            }
+        });
+    if !active_prov_label.is_empty() && active_prov_label != "default" {
+        model_trigger = model_trigger.child(provider_badge_mark(active_prov_label, 16.0, dark, k));
+    }
+    model_trigger = model_trigger.child(
+        text(active_model_display)
+            .font(k.ty.ui_medium)
+            .color(c.text_base)
+            .min_w(0.0)
+            .shrink()
+            .truncate(),
+    );
+    if let Some(eff) = effort_suffix
+        && !compact
+    {
+        model_trigger = model_trigger.child(
+            text(eff)
+                .max_w(82.0)
+                .truncate()
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    if is_fast_active {
+        model_trigger = model_trigger.child(icon(&ICON_ZAP, 12.0).color(c.warning.fg));
+    }
+    if let Some((health, _)) = &problem {
+        let color = if health.cannot_run() { c.warning.fg } else { c.icon_muted };
+        model_trigger =
+            model_trigger.child(icon(&ICON_ALERT, 13.0).color(color).key(format!("{key}-problem")));
+    }
+    icon_tooltip(
+        model_trigger.child(icon(&ICON_CHEVRON_DOWN, 12.0).color(c.icon_muted)),
+        key,
+        model_help,
+        Some("⇧⌘M"),
+        Placement::Top,
+    )
+}
+
+fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let target = side.map(str::to_owned);
+    let key = side.map_or_else(
+        || "composer-plan-toggle".to_owned(),
+        |id| format!("side-chat-plan/{id}"),
+    );
+    let plan_help = if plan_mode {
+        "Switch to Build mode"
+    } else {
+        "Switch to Plan mode"
+    };
+    let ink = if plan_mode {
+        c.text_accent
+    } else {
+        c.text_muted
+    };
+    icon_tooltip(
+        row()
+            .role("button")
+            .label(plan_help)
+            .a11y_selected(plan_mode)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, c.border_focus)
+            .h(28.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(7.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if plan_mode {
+                selection_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(c.layer_02)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                if let Some(id) = target.as_deref() {
+                    s.toggle_thread_interaction_mode(id);
+                    tx.focus(format!("side-chat-input/{id}"), false);
+                } else {
+                    s.toggle_interaction_mode();
+                    tx.focus("composer-input", false);
+                }
+            })
+            .child(icon(&ICON_LIST_TODO, 14.0).color(ink))
+            .child(text("Plan").font(k.ty.small_medium).color(ink)),
+        key,
+        plan_help,
+        Some("⇧⌘A"),
+        Placement::Top,
+    )
+}
+
+fn permission_button(side: Option<&str>, runtime_mode: &str, k: &Kit) -> El {
+    let c = &k.c;
+    let target = side.map(str::to_owned);
+    let key = side.map_or_else(
+        || "composer-runtime-mode".to_owned(),
+        |id| format!("side-chat-perm/{id}"),
+    );
+    let mode_label = crate::ui::theme::runtime_mode_label(runtime_mode);
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("Permissions: {mode_label}"))
+        .focusable(true)
+        .focus_ring(2.0, 1.0, c.border_focus)
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(7.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(c.layer_02)
+        .hover_fill(c.layer_03)
+        .on_press(move |s: &mut AppState| {
+            if let Some(id) = target.as_deref() {
+                if s.side_chat_model_picker_thread.as_deref() != Some(id) {
+                    s.toggle_side_chat_model_picker(id);
+                }
+            } else if !s.model_picker_open {
+                s.toggle_model_picker();
+            }
+            s.model_picker_permissions_open = true;
+        })
+        .child(
+            icon(&ICON_SHIELD, 13.0).color(if runtime_mode == "full-access" {
+                c.icon_muted
+            } else {
+                c.warning.fg
+            }),
+        )
+        .child(text(mode_label).font(k.ty.small_medium).color(c.text_base))
+}
+
+pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
+    let width = composer_width(available_width);
+    let c = &k.c;
+    let active = s.active_thread();
+    let is_busy = active.is_some_and(ThreadShell::is_busy);
+    let can_operate = s.can("orchestration:operate");
+    let frame = col()
+        .key("composer-shell")
+        .w_full()
+        .px(20.0)
+        .pb(14.0)
+        .pt(6.0)
+        .items_center();
+    let mut shell = col().w_full().max_w(crate::ui::custom::chat_column_w()).gap(6.0);
+
+    let approvals = render_child_requests(s, k);
+    let needs_you = approvals.is_some()
+        || active.is_some_and(|t| {
+            t.pending_background_tasks.iter().any(|b| b.needs_user_action == Some(true))
+        });
+    let stopping = active.and_then(|t| render_run_stop(s, &t.id, k));
+    let parts = [approvals, stopping, render_activity(s, can_operate, k)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(stack) = composer_status_stack(parts, needs_you, k) {
+        shell = shell.child(stack);
+    }
+
+    if !can_operate {
+        return frame.child(shell.child(composer_status(s, k)));
+    }
+
+    // Electron-parity `ComposerPendingUserInputPanel`: dock the stepped question & option picker
+    // directly above the composer card whenever the active thread has a pending `user_input_request`,
+    // keeping the normal composer calm underneath (for `/clear`, `/side`, or steering) without
+    // stacking two glowing blue focus rings.
+    let mut pending_ui_expanded = false;
+    if let Some((req_key, questions, dismissible, _)) = s.active_pending_user_input() {
+        pending_ui_expanded = !s.runtime_requests.collapsed_questions.contains(&req_key);
+        let questions_owned: Vec<UserInputQuestion> = questions.to_vec();
+        shell = shell.child(render_pending_user_input_panel(
+            s,
+            req_key,
+            &questions_owned,
+            dismissible,
+            k,
+        ));
+    }
+
+    let can_send = s.can_send_composer();
+
+    let plan_mode = active.is_some_and(|t| t.interaction_mode == "plan");
+
+    let input_k = flush_textarea_kit(k);
+    let input_spans = crate::composer_md::code_block_highlight_spans(&s.composer, k);
+    let input = TextArea::new(&s.composer)
+        .plain()
+        .width(None)
+        .placeholder(if s.editing_queued_run.is_some() {
+            "Edit the queued message…"
+        } else if plan_mode {
+            "Describe what you want to plan…"
+        } else {
+            "Ask anything. @ files, # pull requests, $ skills, / commands"
+        })
+        .auto_grow(1, 10)
+        .max_height(240.0)
+        .scroll_bar(true)
+        .rich_style(composer_rich_style(k))
+        .code_padding(12.0, 9.0)
+        .code_spacing(5.0)
+        .decorations(input_spans)
+        .on_edit(|s: &mut AppState| &mut s.composer)
+        .on_change(|s: &mut AppState, tx| {
+            s.disarm_esc_stop();
+            s.prompt_history_cursor = None;
+            s.composer_menu_index = 0;
+            s.ensure_active_workspace_snapshot(false);
+            if let Some(trigger) = s.detect_composer_trigger() {
+                tx.scroll_to_y("composer-command-list", 0.0);
+                if trigger.kind == crate::app::ComposerTriggerKind::Path {
+                    s.ensure_file_index();
+                }
+            }
+            let trig = s.composer_md_trigger.take();
+            crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
+        })
+        .on_input_paste(|s: &mut AppState, content, _| {
+            if !s.can("orchestration:operate") {
+                return false;
+            }
+            if let Some(img) = content.image() {
+                s.attach_pasted_png(img.png());
+                return true;
+            }
+            if !content.files().is_empty() {
+                let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+                s.attach_files_from_paths(&paths);
+                return true;
+            }
+            crate::composer_md::try_paste_markdown(&mut s.composer, content.text(), content.html())
+        })
+        .on_key_preview(|s: &mut AppState, ev, tx| {
+            // Rune normally consumes Escape by blurring a focused text area before
+            // the window handler runs. Give the empty composer the same two presses.
+            if ev.key == Key::Escape && s.composer.text.trim().is_empty()
+                && s.composer.preedit().is_none()
+            {
+                return crate::app::handle_key(s, ev, tx);
+            }
+            if s.handle_pending_question_shortcut(ev, tx, true) {
+                return true;
+            }
+            if s.handle_thread_list_key(ev) {
+                return true;
+            }
+            // If the composer is completely untouched (empty with no text undo/redo history,
+            // e.g. auto-focused when selecting a thread after a sidebar drag), let ⌘Z / ⇧⌘Z
+            // undo or redo sidebar thread group moves. Once the user edits text in the composer,
+            // ⌘Z / ⇧⌘Z strictly belongs to the composer even if undone back to empty.
+            if s.composer.text.is_empty()
+                && s.composer.history_len() == (0, 0)
+                && s.composer.preedit().is_none()
+                && s.handle_sidebar_group_undo_key(ev, tx)
+            {
+                return true;
+            }
+            s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            if !s.model_picker_open
+                && let Some((_, items)) = s.composer_menu_items()
+            {
+                match ev.key {
+                    Key::Up | Key::Down if !items.is_empty() => {
+                        let delta = if ev.key == Key::Up { -1 } else { 1 };
+                        s.composer_menu_index =
+                            crate::app::step_selection(s.composer_menu_index, items.len(), delta);
+                        tx.scroll_into_view(format!(
+                            "composer-cmd/{}",
+                            items[s.composer_menu_index].id
+                        ));
+                        return true;
+                    }
+                    Key::Tab if !items.is_empty() => {
+                        s.composer_menu_accept(s.composer_menu_index.min(items.len() - 1));
+                        tx.focus("composer-input", false);
+                        return true;
+                    }
+                    Key::Escape => {
+                        s.dismiss_composer_menu();
+                        return true;
+                    }
+                    _ if !items.is_empty() => return false,
+                    _ => {}
+                }
+            }
+            // ⇧⌘Enter queues behind the active run when busy.
+            if ev.key == Key::Enter && ev.mods.cmd && ev.mods.shift && !ev.mods.alt {
+                if s.queue_composer_message() {
+                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                }
+                return true;
+            }
+            // ⌘Enter sends immediately even from inside a list, quote, or code block.
+            if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+                if s.submit_composer() {
+                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                }
+                return true;
+            }
+            if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift {
+                if ev.key == Key::Up && s.prompt_history_step(-1) {
+                    return true;
+                }
+                if ev.key == Key::Down && s.prompt_history_step(1) {
+                    return true;
+                }
+            }
+            crate::composer_md::handle_markdown_key(&mut s.composer, ev)
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            if !s.model_picker_open
+                && let Some((_, items)) = s.composer_menu_items()
+                && !items.is_empty()
+            {
+                let idx = s.composer_menu_index.min(items.len() - 1);
+                s.composer_menu_accept(idx);
+                tx.focus("composer-input", false);
+                return;
+            }
+            if s.submit_composer() {
+                tx.scroll_to_bottom(s.active_timeline_scroll_key());
+            }
+        })
+        .build(&input_k)
+        .key("composer-input");
+
+    let editing = s.editing_queued_run.is_some();
+    // An incomplete draft (e.g. uploading or editing) must never turn Send into Stop.
+    let stop_only = is_busy
+        && !editing
+        && !can_send
+        && s.composer_attachments.is_empty()
+        && s.composer_context_threads.is_empty()
+        && s.composer_citations.is_empty()
+        && s.composer_line_notes.is_empty()
+        && s.composer.text.trim().is_empty();
+    let (send_icon, send_label) = if stop_only {
+        (&ICON_STOP, "Stop generation")
+    } else if s.has_uploading_attachments() {
+        (&ICON_SEND, "Waiting for attachments to upload")
+    } else if editing {
+        (&ICON_CHECK, "Save queued message")
+    } else if is_busy {
+        (&ICON_SEND, "Send now to steer the current run")
+    } else {
+        (&ICON_SEND, "Send message")
+    };
+    let send_btn = round_action_icon_btn(
+        "composer-send",
+        send_icon,
+        send_variant(can_send, stop_only),
+        (
+            send_label,
+            if stop_only {
+                s.can_esc_stop().then_some("Esc ×2")
+            } else {
+                can_send.then_some("↩")
+            },
+        ),
+        !can_send && !stop_only,
+        move |s: &mut AppState, tx: &mut Tx| {
+            if stop_only {
+                s.stop_active_thread();
+            } else if s.submit_composer() {
+                tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                tx.focus("composer-input", false);
+            }
+        },
+        k,
+    );
+
+    let attach_btn = icon_tooltip(
+        IconButton::new(&ICON_PAPERCLIP)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Large)
+            .label("Attach files or images")
+            .on_press(|_: &mut AppState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Attach images or files".into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, |s: &mut AppState, result, tx| match result {
+                    Ok(Some(paths)) if !paths.is_empty() => {
+                        s.attach_files_from_paths(&paths);
+                        s.composer.focused = true;
+                        tx.focus("composer-input", false);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        s.error_banner = Some(format!("Could not open file picker: {err}"));
+                    }
+                });
+            })
+            .build(k),
+        "composer-attach",
+        "Attach files or images",
+        None,
+        Placement::Top,
+    );
+
+    let dark = is_dark(k);
+    let runtime_mode = active
+        .map(|t| t.runtime_mode.as_str())
+        .unwrap_or("full-access");
+    let show_permissions = active.is_some() && !s.is_active_thread_draft_hero();
+    let show_run_controls = is_busy && !stop_only && !editing;
+    let has_text = !s.composer.text.trim().is_empty();
+    // Keep the model name and primary action readable when contextual tools appear.
+    let min_inline_width = 320.0
+        + if has_text { 32.0 } else { 0.0 }
+        + if show_run_controls { 106.0 } else { 0.0 }
+        + if show_permissions { 100.0 } else { 0.0 }
+        + if !s.composer_stashes.is_empty() {
+            86.0
+        } else {
+            0.0
+        }
+        + if s.speech_listening { 90.0 } else { 0.0 };
+    let split_tools = width < min_inline_width;
+    // In a narrow docked chat, keep an idle composer level with Side Chat.
+    // Reserve the model name first and keep the effort available in its tooltip.
+    let compact_model = !split_tools && width < min_inline_width + 50.0;
+    let model_trigger = model_button(s, None, compact_model, k);
+
+    let mut tools = row()
+        .key("composer-tools")
+        .gap(4.0)
+        .center_y()
+        .child(attach_btn);
+
+    if cfg!(target_os = "macos") && s.speech_listening {
+        tools = tools.child(voice_listening_pill(
+            "composer-mic-btn",
+            s.speech_level,
+            width >= 550.0,
+            k,
+        ));
+    } else if cfg!(target_os = "macos") {
+        tools = tools.child(icon_tooltip(
+            IconButton::new(&ICON_MIC)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Dictate with macOS Speech")
+                .on_press(|s: &mut AppState| s.toggle_speech_dictation())
+                .build(k),
+            "composer-mic-btn",
+            "Voice dictation (macOS Speech)",
+            None,
+            Placement::Top,
+        ));
+    }
+
+    if has_text {
+        tools = tools.child(icon_tooltip(
+            IconButton::new(&ICON_STASH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Stash draft (⌘⌥S)")
+                .on_press(|s: &mut AppState| {
+                    s.stash_current_composer_draft();
+                })
+                .build(k),
+            "composer-stash-btn",
+            "Stash draft",
+            Some("⌘⌥S"),
+            Placement::Top,
+        ));
+    }
+    if !s.composer_stashes.is_empty() {
+        let stash_count = s.composer_stashes.len();
+        tools = tools.child(
+            row()
+                .key("composer-stash-menu-btn")
+                .role("button")
+                .label(format!("Stashed drafts ({stash_count})"))
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(7.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .fill(if s.composer_stash_menu_open {
+                    c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, c.border_weak)
+                .on_press(|s: &mut AppState| s.toggle_composer_stash_menu())
+                .child(icon(&ICON_STASHED, 12.0).color(c.text_muted))
+                .child(
+                    text(if width < 550.0 {
+                        stash_count.to_string()
+                    } else {
+                        format!("Stash {stash_count}")
+                    })
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+                ),
+        );
+    }
+
+    if active.is_some() {
+        tools = tools.child(plan_button(None, plan_mode, k));
+    }
+    if show_permissions {
+        tools = tools.child(permission_button(None, runtime_mode, k));
+    }
+
+    let mut actions = row().key("composer-actions").gap(6.0).center_y();
+    if split_tools {
+        actions = actions.w_full().child(model_trigger).child(el().grow(1.0));
+    } else {
+        actions = actions
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(el().grow(1.0))
+            .child(model_trigger);
+    }
+    if show_run_controls {
+        if can_send {
+            actions = actions.child(icon_tooltip(
+                Button::new("Queue")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        if s.queue_composer_message() {
+                            tx.focus("composer-input", false);
+                        }
+                    })
+                    .build(k),
+                "composer-queue-btn",
+                "Send after the current run",
+                Some("⇧⌘↩"),
+                Placement::Top,
+            ));
+        }
+        actions = actions.child(round_action_icon_btn(
+            "composer-stop",
+            &ICON_STOP,
+            IconButtonVariant::Danger,
+            ("Stop generation", s.can_esc_stop().then_some("Esc ×2")),
+            false,
+            |s: &mut AppState| s.stop_active_thread(),
+            k,
+        ));
+    }
+    actions = actions.child(send_btn);
+    let action_row = if split_tools {
+        col().w_full().gap(6.0).child(tools).child(actions)
+    } else {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(tools)
+            .child(actions)
+    };
+
+    if s.esc_stop_armed() {
+        shell = shell.child(
+            text("Press Esc again to stop")
+                .key("composer-esc-stop-hint")
+                .font(k.ty.small_medium)
+                .color(c.warning.fg),
+        );
+    }
+
+    if s.editing_queued_run.is_some() {
+        shell = shell.child(composer_banner(
+            "composer-editing-queued-banner",
+            (
+                "composer-editing-queued-cancel",
+                "Cancel editing queued message",
+                AppState::cancel_edit_queued_run,
+            ),
+            (&ICON_PEN, c.bg_accent),
+            ("Editing queued message · press Enter to save", c.text_base),
+            c.bg_accent.alpha(0.5),
+            k,
+        ));
+    }
+
+    if s.is_fresh_session_armed() {
+        shell = shell.child(composer_banner(
+            "composer-fresh-session-banner",
+            (
+                "composer-fresh-session-cancel",
+                "Cancel fresh session",
+                AppState::disarm_fresh_session,
+            ),
+            (&ICON_SPARK, c.info.fg),
+            (
+                "Next message starts a fresh session · earlier messages stay visible",
+                c.text_muted,
+            ),
+            c.border_weak,
+            k,
+        ));
+    }
+
+    if let Some(tid) = s.selected_thread.as_ref().filter(|tid| s.custom.is_linked(tid)) {
+        shell = shell.child(crate::ui::custom::card::linked_banner(tid, k));
+    }
+
+    // Iconic T3 Code floating `rounded-2xl` (16px) composer card on `#111113` / `#ffffff`.
+    let mut card = attach_composer_file_drop(
+        col()
+            .key("composer-card")
+            .w_full()
+            .px(14.0)
+            .py(11.0)
+            .gap(8.0)
+            .radius(16.0)
+            .fill(if s.composer_drop_hover {
+                c.layer_02
+            } else {
+                c.layer_01
+            })
+            .border(
+                if s.composer_drop_hover { 1.5 } else { 1.0 },
+                if s.composer_drop_hover {
+                    c.bg_accent
+                } else if s.composer.focused
+                    && s.is_chat_composer_on_screen()
+                    && (!pending_ui_expanded || !s.composer.text.is_empty())
+                {
+                    c.border_focus.alpha(if dark { 0.7 } else { 0.55 })
+                } else if pending_ui_expanded {
+                    c.border_weak
+                } else {
+                    c.border_base
+                },
+            )
+            .drop_shadow(
+                0.0,
+                3.0,
+                12.0,
+                Color::BLACK.alpha(if dark { 0.13 } else { 0.05 }),
+            ),
+    );
+
+    if s.composer_drop_hover {
+        card = card.child(
+            row()
+                .key("composer-drop-hint")
+                .w_full()
+                .px(8.0)
+                .py(4.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(c.bg_accent.alpha(0.12))
+                .center_y()
+                .child(icon(&ICON_PAPERCLIP, 13.0).color(c.bg_accent))
+                .child(
+                    text("Drop images or files to attach")
+                        .font(k.ty.small_medium)
+                        .color(c.bg_accent),
+                ),
+        );
+    }
+
+    if !s.composer_fanout_models.is_empty() {
+        let mut fan_strip = row()
+            .key("composer-fanout-strip")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE)
+            .child(group_label("Compare", Some(s.composer_fanout_models.len()), k));
+        for fm in &s.composer_fanout_models {
+            let prov = fm.provider_label().to_owned();
+            let slug = fm.model.clone();
+            let label = s.model_name(fm);
+            fan_strip = fan_strip.child(
+                row()
+                    .key(format!("fanout-chip/{prov}/{slug}"))
+                    .h(24.0)
+                    .px(7.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .center_y()
+                    .fill(c.bg_accent.alpha(0.14))
+                    .border(1.0, c.bg_accent.alpha(0.35))
+                    .child(text(label).font(k.ty.small_medium).color(c.text_base))
+                    .child(
+                        close_icon_btn(14.0, "Remove model from comparison", k)
+                            .hover_fill(c.layer_03)
+                            .on_press(move |s: &mut AppState| s.remove_fanout_model(&prov, &slug)),
+                    ),
+            );
+        }
+        fan_strip = fan_strip.child(el().grow(1.0)).child(
+            row()
+                .key("fanout-clear-btn")
+                .role("button")
+                .label("Clear multi-model comparison")
+                .px(6.0)
+                .py(2.0)
+                .radius(5.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(|s: &mut AppState| s.clear_fanout_models())
+                .child(text("Clear").font(k.ty.small).color(c.text_faint)),
+        );
+        card = card.child(fan_strip);
+    }
+
+    if !s.composer_attachments.is_empty()
+        || !s.composer_context_threads.is_empty()
+        || !s.composer_citations.is_empty()
+        || !s.composer_line_notes.is_empty()
+    {
+        let mut att_strip = row()
+            .key("composer-attachments")
+            .w_full()
+            .gap(6.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE);
+        for (cit_idx, cit) in s.composer_citations.iter().enumerate() {
+            att_strip = att_strip.child(citation_chip(None, cit_idx, cit, k));
+        }
+        att_strip = att_strip.children(s.composer_line_notes.iter().map(|note| note_chip(note, k)));
+        for (_, ctx_tid, ctx_title) in &s.composer_context_threads {
+            let tid_rm = ctx_tid.clone();
+            let tid_open = ctx_tid.clone();
+            let chip = row()
+                .key(format!("composer-ctx-thread/{ctx_tid}"))
+                .h(26.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(7.0)
+                .center_y()
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .role("button")
+                        .label(format!("Open side chat: {ctx_title}"))
+                        .tab_stop(k)
+                        .gap(5.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut AppState| s.reopen_existing_side_chat(&tid_open))
+                        .child(icon(&ICON_COMPOSE, 12.0).color(c.bg_accent))
+                        .child(
+                            text(ctx_title.clone())
+                                .max_w(160.0)
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    close_icon_btn(16.0, "Remove side chat reference", k)
+                        .key(format!("composer-ctx-rm/{ctx_tid}"))
+                        .hover_fill(c.layer_03)
+                        .on_press(move |s: &mut AppState| s.remove_composer_context_thread(&tid_rm)),
+                );
+            att_strip = att_strip.child(chip);
+        }
+        for att in &s.composer_attachments {
+            att_strip = att_strip.child(render_attachment_chip(att, can_operate, None, k));
+        }
+        att_strip = att_strip.child(el().grow(1.0));
+        card = card.child(att_strip);
+    }
+
+    let disabled_hint = (!can_operate && s.composer.text.is_empty()).then(|| {
+        if !s.connection.is_live() && s.bridge.is_some() {
+            "Connect to a T3 Code server (⇧⌘,) to start messaging…"
+        } else {
+            "Read-only session — orchestration:operate scope required"
+        }
+    });
+    let card = card
+        .child(col().w_full().py(4.0).child(with_disabled_hint(input, disabled_hint, &input_k)))
+        .child(action_row);
+
+    frame.child(shell.child(card))
+}
+
+/// Renders Electron's `ComposerPendingUserInputPanel` docked directly above the composer card,
+/// complete with stepped `1/N` navigation, radio/checkbox option rows with shortcut badges, a
+/// dedicated custom-answer `TextInput`, and `Back` / `Next` / `Submit answers` controls.
+fn render_pending_user_input_panel(
+    s: &AppState,
+    req_key: RuntimeKey,
+    questions: &[UserInputQuestion],
+    dismissible: bool,
+    k: &Kit,
+) -> El {
+    let k = &crate::ui::custom::kit::solid(k);
+    let c = &k.c;
+    let dark = is_dark(k);
+    let total = questions.len();
+    let idx = s.active_question_index(&req_key, total);
+    let Some(active_q) = questions.get(idx) else {
+        return el();
+    };
+    let collapsed = s.runtime_requests.collapsed_questions.contains(&req_key);
+    let pending = s.runtime_requests.sending.get(&req_key);
+    let sending = pending.is_some();
+    let dismissing = pending == Some(&"dismissed");
+    let enabled = s.can_respond() && !sending;
+    let draft = s
+        .runtime_requests
+        .drafts
+        .get(&req_key)
+        .and_then(|m| m.get(&active_q.id));
+    let edit_ref = s.pending_question_custom_edit(&req_key, &active_q.id);
+    let custom_active = !edit_ref.text.trim().is_empty()
+        || matches!(draft, Some(QuestionDraft::Custom(ed)) if !ed.text.trim().is_empty());
+    let custom_focused = edit_ref.focused;
+    let shortcut_prefix = if custom_focused || s.composer.focused {
+        "⌥"
+    } else {
+        ""
+    };
+
+    let header_title = if active_q.header.trim().is_empty() {
+        "Question".to_owned()
+    } else {
+        active_q.header.clone()
+    };
+
+    let key_toggle = req_key.clone();
+    let mut header = row()
+        .key("composer-ui-toggle")
+        .role("button")
+        .label(if collapsed {
+            "Show question and options"
+        } else {
+            "Hide question and options"
+        })
+        .w_full()
+        .px(14.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_02.alpha(0.55))
+        .on_press(move |s: &mut AppState| s.toggle_pending_question_collapsed(key_toggle.clone()))
+        .child(
+            text(header_title)
+                .font(k.ty.small_medium)
+                .color(c.info.fg)
+                .shrink_by(0.0),
+        );
+
+    if collapsed {
+        header = header
+            .child(text("·").font(k.ty.small).color(c.text_faint))
+            .child(
+                text(active_q.question.clone())
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            );
+    } else {
+        header = header.child(el().grow(1.0));
+    }
+
+    if total > 1 {
+        header = header.child(
+            text(format!("{}/{total}", idx + 1))
+                .font(k.ty.small.mono())
+                .color(c.text_muted)
+                .shrink_by(0.0),
+        );
+    }
+    header = header.child(
+        icon(
+            if collapsed {
+                &ICON_CHEVRON_DOWN
+            } else {
+                &ICON_CHEVRON_UP
+            },
+            13.0,
+        )
+        .color(c.icon_muted)
+        .shrink_by(0.0),
+    );
+
+    if dismissing {
+        header = header.child(text("Dismissing…").font(k.ty.small).color(c.text_muted));
+    } else if dismissible && enabled {
+        let key_dismiss = req_key.clone();
+        header = header.child(icon_tooltip(
+            close_icon_btn(20.0, "Dismiss question without answering", k).on_press(
+                move |s: &mut AppState| {
+                    s.dismiss_pending_user_input(key_dismiss.clone());
+                },
+            ),
+            "composer-ui-dismiss",
+            "Dismiss question without answering",
+            None,
+            Placement::Top,
+        ));
+    }
+
+    let mut panel = col()
+        .key("composer-user-input-panel")
+        .w_full()
+        .radius(if collapsed { 12.0 } else { 16.0 })
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .drop_shadow(
+            0.0,
+            3.0,
+            12.0,
+            Color::BLACK.alpha(if dark { 0.16 } else { 0.06 }),
+        )
+        .clip_rounded(if collapsed { 12.0 } else { 16.0 })
+        .child(header);
+
+    if !collapsed {
+        let mut body = col().w_full().px(14.0).pb(10.0).pt(2.0).gap(8.0);
+        body = body.child(
+            text(active_q.question.clone())
+                .w_full()
+                .min_w(0.0)
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .wrap_anywhere(),
+        );
+        if active_q.multi_select {
+            let hint = match active_q.min_selections {
+                Some(n) => format!("Select at least {n}"),
+                None => "Select all that apply".to_owned(),
+            };
+            body = body.child(text(hint).font(k.ty.small).color(c.text_muted));
+        }
+
+        if !active_q.options.is_empty() {
+            let mut opts_col = col().w_full().gap(5.0);
+            for (opt_idx, opt) in active_q.options.iter().enumerate() {
+                let value = opt.value.as_ref().unwrap_or(&opt.label).clone();
+                let is_selected = !custom_active && draft.is_some_and(|d| d.selected(&value));
+                let shortcut = (opt_idx < 9).then(|| format!("{shortcut_prefix}{}", opt_idx + 1));
+                opts_col = opts_col.child(crate::ui::timeline::question_option_row(
+                    format!("composer-qopt/{}/{opt_idx}", active_q.id),
+                    req_key.clone(),
+                    active_q,
+                    opt,
+                    value,
+                    is_selected,
+                    enabled,
+                    shortcut,
+                    true,
+                    k,
+                ));
+            }
+            body = body.child(opts_col);
+        }
+
+        // Dedicated custom-answer TextInput styled seamlessly with the card's surface ladder.
+        let must_select = active_q.multi_select
+            && active_q.required == Some(true)
+            && active_q.min_selections.is_some();
+        let allow_custom = active_q.allow_custom && !must_select;
+        if allow_custom && enabled {
+            let initial_ans = active_q.initial_answer.clone().unwrap_or_default();
+            let key_edit = req_key.clone();
+            let qid_edit = active_q.id.clone();
+            let key_submit = req_key.clone();
+            let placeholder = if active_q.options.is_empty() {
+                "Type your answer…"
+            } else {
+                "Or type a custom answer…"
+            };
+            let q_input_key = format!("composer-qinput/{}/{}", req_key.request_id, active_q.id);
+            let input_field = TextInput::new(edit_ref)
+                .plain()
+                .width(None)
+                .placeholder(placeholder)
+                .on_edit(move |s: &mut AppState| {
+                    s.pending_question_custom_edit_mut(
+                        key_edit.clone(),
+                        qid_edit.clone(),
+                        initial_ans.clone(),
+                    )
+                })
+                .on_submit(move |s: &mut AppState, _tx: &mut Tx| {
+                    s.advance_or_submit_pending_question(key_submit.clone());
+                })
+                .on_key_preview(|s: &mut AppState, ev, tx| {
+                    s.handle_pending_question_shortcut(ev, tx, true)
+                })
+                .build(k)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .key(q_input_key);
+            body = body.child(
+                row()
+                    .w_full()
+                    .min_h(34.0)
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .center_y()
+                    .fill(c.layer_02.alpha(0.55))
+                    .border(
+                        1.0,
+                        if custom_focused {
+                            c.border_focus.alpha(0.75)
+                        } else {
+                            c.border_weak
+                        },
+                    )
+                    .child(input_field),
+            );
+        }
+
+        panel = panel.child(
+            col()
+                .key(format!("composer-ui-scroll/{}", active_q.id))
+                .w_full()
+                .max_h(260.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body),
+        );
+
+        let is_last = idx + 1 >= total;
+        let can_advance = s.question_can_advance(&req_key, active_q);
+        let all_complete = s.runtime_requests.answers(&req_key, questions).is_some();
+        let answered_count = questions
+            .iter()
+            .filter(|q| s.question_can_advance(&req_key, q))
+            .count();
+
+        let status_hint = if dismissing {
+            "Waiting for the server…".to_owned()
+        } else if sending {
+            "Sending your answer…".to_owned()
+        } else if !enabled {
+            "Reconnect to answer this question".to_owned()
+        } else if total > 1 {
+            format!("Answered {answered_count} of {total}")
+        } else if !active_q.options.is_empty() {
+            "Pick an option or type a custom answer".to_owned()
+        } else {
+            "Press Enter to submit".to_owned()
+        };
+
+        let mut footer = row()
+            .w_full()
+            .px(14.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .fill(c.layer_02.alpha(0.35))
+            .child(
+                text(status_hint)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            );
+
+        if idx > 0 {
+            let key_back = req_key.clone();
+            footer = footer.child(
+                Button::new("Back")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(sending)
+                    .on_press(move |s: &mut AppState| s.previous_pending_question(key_back.clone()))
+                    .build(k)
+                    .key("composer-ui-back"),
+            );
+        }
+
+        if !is_last {
+            let key_next = req_key.clone();
+            footer = footer.child(
+                Button::new("Next")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(!enabled || !can_advance)
+                    .on_press(move |s: &mut AppState| {
+                        s.advance_or_submit_pending_question(key_next.clone());
+                    })
+                    .build(k)
+                    .key("composer-ui-next"),
+            );
+        } else {
+            let key_submit = req_key.clone();
+            let submit_lbl = if dismissing {
+                "Dismiss"
+            } else if sending {
+                "Sending…"
+            } else if total == 1 {
+                "Submit answer"
+            } else {
+                "Submit answers"
+            };
+            footer = footer.child(
+                Button::new(submit_lbl)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(!enabled || !all_complete)
+                    .on_press(move |s: &mut AppState| s.submit_answers(key_submit.clone()))
+                    .build(k)
+                    .key("composer-ui-submit"),
+            );
+        }
+
+        panel = panel
+            .child(h_rule(k))
+            .child(footer);
+    }
+
+    panel
+}
+
+fn reply_input(edit: &rune::TextEdit, plan_mode: bool, k: &Kit) -> TextArea {
+    let sc_spans = crate::composer_md::code_block_highlight_spans(edit, k);
+    TextArea::new(edit)
+        .plain()
+        .width(None)
+        .placeholder(if plan_mode {
+            "Describe what you want to plan…"
+        } else {
+            "Ask anything…"
+        })
+        .auto_grow(1, 10)
+        .max_height(240.0)
+        .scroll_bar(true)
+        .rich_style(composer_rich_style(k))
+        .code_padding(12.0, 9.0)
+        .code_spacing(5.0)
+        .decorations(sc_spans)
+}
+
+fn reply_card(key: String, focused: bool, k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .key(key)
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(16.0)
+        .fill(c.layer_01)
+        .border(
+            1.0,
+            if focused {
+                c.border_focus.alpha(0.65)
+            } else {
+                c.border_base
+            },
+        )
+}
+
+pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &Kit) -> El {
+    let shell = col()
+        .key(format!("popout-composer/{thread_id}"))
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .fill(k.c.bg_deep);
+    if !s.can("orchestration:operate") {
+        return shell.child(composer_status(s, k).key(format!("popout-status/{thread_id}")));
+    }
+
+    let thread = s.thread_by_id(thread_id);
+    let plan = thread.is_some_and(|t| t.interaction_mode == "plan");
+    let fallback = crate::composer_md::new_rich_edit("");
+    let draft = s.popout_composers.get(thread_id).unwrap_or(&fallback);
+    let edit = thread_id.to_owned();
+    let change = thread_id.to_owned();
+    let paste = thread_id.to_owned();
+    let key = thread_id.to_owned();
+    let stop = thread_id.to_owned();
+    let send = {
+        let thread_id = thread_id.to_owned();
+        let scroll_key = scroll_key.to_owned();
+        move |s: &mut AppState, tx: &mut Tx| {
+            if s.can_send_popout(&thread_id) {
+                s.send_popout_message(&thread_id);
+                tx.scroll_to_bottom(&scroll_key);
+                tx.focus(format!("popout-input/{thread_id}"), false);
+            }
+        }
+    };
+    let input = reply_input(draft, plan, k)
+        .on_edit(move |s: &mut AppState| s.popout_composer_mut(&edit))
+        .on_change(move |s: &mut AppState, _| {
+            let trigger = s.popout_md_trigger.take();
+            crate::composer_md::apply_live_markdown_rules_for_trigger(
+                s.popout_composer_mut(&change),
+                trigger,
+            );
+        })
+        .on_input_paste(move |s: &mut AppState, content, _| {
+            if !s.can("orchestration:operate") {
+                return true;
+            }
+            if !content.files().is_empty() {
+                s.attach_paths_to(Some(&paste), content.files());
+            } else if let Some(img) = content.image() {
+                s.attach_png_to(Some(&paste), img.png());
+            } else {
+                return crate::composer_md::try_paste_markdown(
+                    s.popout_composer_mut(&paste),
+                    content.text(),
+                    content.html(),
+                );
+            }
+            true
+        })
+        .on_key_preview(move |s: &mut AppState, ev, _| {
+            s.popout_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            crate::composer_md::handle_markdown_key(s.popout_composer_mut(&key), ev)
+        })
+        .on_submit(send.clone())
+        .build(&flush_textarea_kit(k))
+        .w_full()
+        .py(4.0)
+        .key(format!("popout-input/{thread_id}"));
+    let files = s.popout_attachments(thread_id);
+    let mut card = reply_card(
+        format!("popout-composer-card/{thread_id}"),
+        draft.focused,
+        k,
+    );
+    if !files.is_empty() {
+        card = card.child(
+            row()
+                .key(format!("popout-attachments/{thread_id}"))
+                .w_full()
+                .gap(6.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(SCROLL_FADE)
+                .children(
+                    files
+                        .iter()
+                        .map(|a| render_attachment_chip(a, true, Some(thread_id), k)),
+                ),
+        );
+    }
+    let actions = row()
+        .key(format!("popout-actions/{thread_id}"))
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .children(thread.map(|t| {
+            let mode = if plan { "Plan" } else { "Chat" };
+            text(format!("{}  ·  {mode}", t.model_selection.display_label()))
+                .key(format!("popout-model/{thread_id}"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+        }))
+        .child(el().grow(1.0))
+        .children(s.is_thread_effectively_busy(thread_id).then(|| {
+            Button::new("Stop thread")
+                .icon(&ICON_STOP)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Danger)
+                .on_press(move |s: &mut AppState| s.stop_thread_by_id(&stop))
+                .build(k)
+                .key(format!("popout-stop/{thread_id}"))
+        }))
+        .child(
+            Button::new("Send")
+                .icon(&ICON_SEND)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.can_send_popout(thread_id))
+                .on_press(send)
+                .build(k)
+                .key(format!("popout-send/{thread_id}")),
+        );
+    shell
+        .gap(6.0)
+        .children(render_run_stop(s, thread_id, k))
+        .child(card.child(input).child(actions))
+}
+
+pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &Kit) -> El {
+    let shell = col()
+        .key(format!("side-chat-composer-shell/{thread_id}"))
+        .w_full()
+        .px(14.0)
+        .pb(14.0)
+        .pt(6.0);
+    if !s.can("orchestration:operate") {
+        return shell.child(composer_status(s, k).key(format!("side-chat-status/{thread_id}")));
+    }
+    let side_thr = s.thread_by_id(thread_id).or_else(|| s.active_thread());
+    let is_busy = side_thr.is_some_and(ThreadShell::is_busy);
+    let fallback_edit = crate::composer_md::new_rich_edit("");
+    let edit_ref = s
+        .side_chat_composers
+        .get(thread_id)
+        .unwrap_or(&fallback_edit);
+    let side_citations = s
+        .side_chat_citations
+        .get(thread_id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let can_send = !edit_ref.text.trim().is_empty() || !side_citations.is_empty();
+    let plan_mode = side_thr.is_some_and(|t| t.interaction_mode == "plan");
+
+    let tid_edit = thread_id.to_owned();
+    let tid_change = thread_id.to_owned();
+    let tid_paste = thread_id.to_owned();
+    let tid_key_prev = thread_id.to_owned();
+    let tid_key_submit = thread_id.to_owned();
+    let sk_key_submit = scroll_key.to_owned();
+    let tid_submit = thread_id.to_owned();
+    let sk_submit = scroll_key.to_owned();
+    let tid_send = thread_id.to_owned();
+    let sk_send = scroll_key.to_owned();
+    let tid_stop = thread_id.to_owned();
+    let tid_stop_btn = thread_id.to_owned();
+
+    let sc_input_k = flush_textarea_kit(k);
+    let input = reply_input(edit_ref, plan_mode, k)
+        .on_edit(move |s: &mut AppState| s.side_chat_composer_mut(&tid_edit))
+        .on_change(move |s: &mut AppState, _| {
+            let trig = s.side_chat_md_trigger.take();
+            crate::composer_md::apply_live_markdown_rules_for_trigger(
+                s.side_chat_composer_mut(&tid_change),
+                trig,
+            );
+        })
+        .on_input_paste(move |s: &mut AppState, content, _| {
+            if !s.can("orchestration:operate") {
+                return false;
+            }
+            // Side chats take text only. Left unclaimed, a file would go to the main chat.
+            let has_file = !content.files().is_empty();
+            if has_file || (content.image().is_some() && content.text().is_empty()) {
+                s.set_notice_banner(
+                    "Side chats can't take images or files. Attach them in the main chat.",
+                );
+                return true;
+            }
+            crate::composer_md::try_paste_markdown(
+                s.side_chat_composer_mut(&tid_paste),
+                content.text(),
+                content.html(),
+            )
+        })
+        .on_key_preview(move |s: &mut AppState, ev, tx| {
+            if s.handle_thread_list_key(ev) {
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('m') {
+                s.toggle_side_chat_model_picker(&tid_key_prev);
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
+                s.toggle_thread_interaction_mode(&tid_key_prev);
+                return true;
+            }
+            s.side_chat_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+                s.send_side_chat_message(&tid_key_submit);
+                tx.scroll_to_bottom(&sk_key_submit);
+                return true;
+            }
+            crate::composer_md::handle_markdown_key(s.side_chat_composer_mut(&tid_key_prev), ev)
+        })
+        .on_submit(move |s: &mut AppState, tx: &mut Tx| {
+            s.send_side_chat_message(&tid_submit);
+            tx.scroll_to_bottom(&sk_submit);
+        })
+        .build(&sc_input_k)
+        .w_full()
+        .py(4.0)
+        .key(format!("side-chat-input/{thread_id}"));
+
+    let send_action_label = if is_busy && !can_send {
+        "Stop generation"
+    } else if is_busy {
+        "Steer side chat"
+    } else {
+        "Send message"
+    };
+    let send_shortcut = if is_busy && !can_send { None } else { Some("↩") };
+    let send_btn = round_action_icon_btn(
+        format!("side-chat-send/{thread_id}"),
+        if is_busy && !can_send {
+            &ICON_STOP
+        } else {
+            &ICON_SEND
+        },
+        send_variant(can_send, is_busy && !can_send),
+        (send_action_label, send_shortcut),
+        !can_send && !is_busy,
+        move |s: &mut AppState, tx: &mut Tx| {
+            let busy_now = s.thread_by_id(&tid_stop).is_some_and(ThreadShell::is_busy);
+            let has_content = s
+                .side_chat_composers
+                .get(&tid_send)
+                .is_some_and(|e| !e.text.trim().is_empty())
+                || s.side_chat_citations
+                    .get(&tid_send)
+                    .is_some_and(|c| !c.is_empty());
+            if !has_content && busy_now {
+                s.interrupt_side_chat(&tid_stop);
+            } else {
+                s.send_side_chat_message(&tid_send);
+                tx.scroll_to_bottom(&sk_send);
+                tx.focus(format!("side-chat-input/{tid_send}"), false);
+            }
+        },
+        k,
+    );
+
+    let runtime_mode = side_thr.map_or("full-access", |thread| thread.runtime_mode.as_str());
+    let measured = s.right_panel_w.get();
+    let width = if measured > 0.0 { measured } else { s.inspector.width() };
+    let min_inline = 410.0 + (k.ty.ui.size - 13.0).max(0.0) * 14.0
+        + if is_busy && can_send { 36.0 } else { 0.0 };
+    let split_tools = width < min_inline;
+    let tools = row()
+        .key(format!("side-chat-tools/{thread_id}"))
+        .gap(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(plan_button(Some(thread_id), plan_mode, k))
+        .child(permission_button(Some(thread_id), runtime_mode, k));
+    let model = model_button(s, Some(thread_id), width < min_inline + 60.0, k);
+    let actions = row()
+        .key(format!("side-chat-actions/{thread_id}"))
+        .w_full()
+        .gap(6.0)
+        .center_y();
+    let mut actions = if split_tools {
+        actions.child(model).child(el().grow(1.0))
+    } else {
+        actions.child(el().grow(1.0)).child(model)
+    };
+
+    if is_busy && can_send {
+        actions = actions.child(round_action_icon_btn(
+            format!("side-chat-stop/{thread_id}"),
+            &ICON_STOP,
+            IconButtonVariant::Danger,
+            ("Stop side chat", None),
+            false,
+            move |s: &mut AppState| s.interrupt_side_chat(&tid_stop_btn),
+            k,
+        ));
+    }
+    let mut card = reply_card(
+        format!("side-chat-composer-card/{thread_id}"),
+        edit_ref.focused && s.active_modal == crate::app::ActiveModal::None,
+        k,
+    );
+    if !side_citations.is_empty() {
+        let mut cit_strip = row()
+            .key(format!("side-chat-citations/{thread_id}"))
+            .w_full()
+            .gap(6.0)
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE);
+        for (cit_idx, cit) in side_citations.iter().enumerate() {
+            cit_strip = cit_strip.child(citation_chip(Some(thread_id), cit_idx, cit, k));
+        }
+        card = card.child(cit_strip);
+    }
+    let actions = actions.child(send_btn);
+    let toolbar = if split_tools {
+        col().w_full().gap(6.0).child(tools.w_full()).child(actions)
+    } else {
+        row().w_full().gap(6.0).center_y().child(tools).child(actions.shrink().min_w(0.0))
+    };
+    card = card.child(input).child(toolbar);
+    shell.gap(6.0).children(render_run_stop(s, thread_id, k)).child(card)
+}

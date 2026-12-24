@@ -1,0 +1,14 @@
+[dev]
+bin = "r3"
+patch = ["src/ui/**/*.rs"]
+
+[bundle]
+id = "dev.siong.r3"
+name = "r3"
+category = "public.app-category.developer-tools"
+schemes = ["t3", "r3"]
+
+# The same words as in macos/Info.plist, which the binary carries when it runs outside a bundle.
+[bundle.usage]
+NSMicrophoneUsageDescription = "r3 uses the microphone to dictate prompts directly into the chat composer."
+NSSpeechRecognitionUsageDescription = "r3 uses macOS Speech Recognition (on-device by default, configurable in Settings) to transcribe voice dictation into the chat composer."

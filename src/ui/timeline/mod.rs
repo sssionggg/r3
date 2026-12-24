@@ -1,0 +1,2816 @@
+#![forbid(unsafe_code)]
+
+mod command_output;
+mod density;
+mod markdown;
+mod items;
+pub(crate) mod requests;
+mod draft_hero;
+mod minimap;
+mod workspace_card;
+
+pub(crate) use density::{chat_kit, message_gap};
+pub use draft_hero::mount_draft_hero_base_popover;
+pub use minimap::mount_minimap_hover_card;
+pub(crate) use items::{
+    append_timeline_items_plain, approval_title, spinner_rotate_shader, spinner_rotate_shader_spec,
+    thinking_shimmer_shader_spec,
+};
+pub(crate) use requests::question_option_row;
+pub(crate) use workspace_card::pr_health_visual;
+pub(crate) use markdown::{
+    MarkdownSegment, build_scroll_wide_markdown, extract_markdown_image_sources,
+    normalize_markdown_image_path, split_markdown_fences,
+};
+#[cfg(test)]
+pub(crate) use items::{SPINNER_ROTATE_WGSL, THINKING_SHIMMER_WGSL};
+
+use density::bubble_padding;
+pub(super) use markdown::*;
+pub(super) use items::*;
+use draft_hero::*;
+pub(super) use minimap::*;
+use workspace_card::*;
+
+
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use rune::{
+    Color, Cursor, El, GrowthSpec, IntersectionSpec, Key,
+    ScrollPos, ScrollSpec, Tx, col, el, icon, oklch,
+    row, text,
+};
+use rune_kit::{
+    ButtonVariant, HoverCard, Kit, Placement, TextArea, TextInput,
+};
+
+use crate::ui::custom::{list_row, memo};
+use crate::app::{
+    ActiveModal, AppState, ConnectionState, SavedThreadScroll,
+};
+use crate::protocol::{ThreadShell, TimelineItem, format_relative_time_at};
+use crate::ui::composer::{attach_composer_file_drop, composer, composer_popover};
+use crate::ui::theme::{
+    Button, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
+    ICON_COMPOSE, ICON_COPY, ICON_MIC, ICON_MONITOR, ICON_PAPERCLIP, ICON_QUOTE, ICON_SEARCH,
+    ICON_TERMINAL, centered_status, close_icon_btn, hash_unordered, icon_tile, is_dark,
+    loading_spinner, pr_look, project_hue, scroll_pane, small_button, v_rule,
+    voice_listening_pill,
+};
+
+pub(super) fn hash_timeline_item(item: &TimelineItem, h: &mut std::collections::hash_map::DefaultHasher) {
+    std::mem::discriminant(item).hash(h);
+    match item {
+        TimelineItem::UserMessage {
+            id,
+            message_id,
+            text,
+            attachments,
+            timestamp,
+        } => {
+            id.hash(h);
+            message_id.hash(h);
+            fnv1a_str(text).hash(h);
+            text.len().hash(h);
+            attachments.len().hash(h);
+            for a in attachments {
+                a.id.hash(h);
+                a.name.hash(h);
+                a.size_bytes.hash(h);
+            }
+            timestamp.hash(h);
+        }
+        TimelineItem::AssistantMessage {
+            id,
+            message_id,
+            text,
+            streaming,
+            timestamp,
+        } => {
+            id.hash(h);
+            message_id.hash(h);
+            fnv1a_str(text).hash(h);
+            text.len().hash(h);
+            streaming.hash(h);
+            timestamp.hash(h);
+        }
+        TimelineItem::Reasoning {
+            id,
+            text,
+            streaming,
+            started_at,
+            updated_at,
+        } => {
+            id.hash(h);
+            fnv1a_str(text).hash(h);
+            text.len().hash(h);
+            streaming.hash(h);
+            started_at.hash(h);
+            updated_at.hash(h);
+        }
+        TimelineItem::CommandExecution {
+            id,
+            title,
+            command,
+            description,
+            output,
+            output_from,
+            exit_code,
+            running,
+            started_at,
+            updated_at,
+        } => {
+            id.hash(h);
+            title.hash(h);
+            command.hash(h);
+            description.hash(h);
+            output.as_deref().map(fnv1a_str).hash(h);
+            output.as_deref().map(str::len).hash(h);
+            output_from.hash(h);
+            exit_code.hash(h);
+            running.hash(h);
+            started_at.hash(h);
+            updated_at.hash(h);
+        }
+        TimelineItem::FileChange {
+            id,
+            file_name,
+            additions,
+            deletions,
+            diff_str,
+            old_str,
+            new_str,
+            diff_from,
+            started_at,
+            updated_at,
+        } => {
+            id.hash(h);
+            file_name.hash(h);
+            additions.hash(h);
+            deletions.hash(h);
+            diff_str.as_deref().map(fnv1a_str).hash(h);
+            old_str.as_deref().map(fnv1a_str).hash(h);
+            new_str.as_deref().map(fnv1a_str).hash(h);
+            diff_from.hash(h);
+            started_at.hash(h);
+            updated_at.hash(h);
+        }
+        TimelineItem::ToolCall {
+            id,
+            kind,
+            title,
+            detail,
+            viewed_image_path,
+            running,
+            started_at,
+            updated_at,
+        } => {
+            id.hash(h);
+            std::mem::discriminant(kind).hash(h);
+            title.hash(h);
+            detail.as_deref().map(fnv1a_str).hash(h);
+            viewed_image_path.hash(h);
+            running.hash(h);
+            started_at.hash(h);
+            updated_at.hash(h);
+        }
+        TimelineItem::HtmlArtifact {
+            id,
+            attachment_id,
+            title,
+            height,
+        } => {
+            id.hash(h);
+            attachment_id.hash(h);
+            title.hash(h);
+            height.to_bits().hash(h);
+        }
+        TimelineItem::ProposedPlan {
+            id,
+            markdown,
+            streaming,
+        } => {
+            id.hash(h);
+            fnv1a_str(markdown).hash(h);
+            markdown.len().hash(h);
+            streaming.hash(h);
+        }
+        TimelineItem::TodoList {
+            id,
+            explanation,
+            steps,
+            ..
+        } => {
+            id.hash(h);
+            explanation.hash(h);
+            steps.len().hash(h);
+            for st in steps {
+                st.step.hash(h);
+                st.status.hash(h);
+            }
+        }
+        TimelineItem::ApprovalRequest {
+            id,
+            request_id,
+            request_kind,
+            options,
+            prompt,
+            reason,
+            status,
+        } => {
+            id.hash(h);
+            request_id.hash(h);
+            request_kind.hash(h);
+            options.hash(h);
+            prompt.hash(h);
+            reason.hash(h);
+            status.hash(h);
+        }
+        TimelineItem::UserInputRequest {
+            id,
+            request_id,
+            questions,
+            status,
+            response_mode,
+            answered_map,
+        } => {
+            id.hash(h);
+            request_id.hash(h);
+            questions.hash(h);
+            status.hash(h);
+            response_mode.hash(h);
+            answered_map.hash(h);
+        }
+        TimelineItem::Subagent {
+            id,
+            subagent_id,
+            title,
+            status,
+            driver,
+            provider_instance_id,
+            origin,
+            child_thread_id,
+            progress,
+            summary,
+            started_at,
+            completed_at,
+            updated_at,
+            ..
+        } => {
+            id.hash(h);
+            subagent_id.hash(h);
+            title.hash(h);
+            status.hash(h);
+            driver.hash(h);
+            provider_instance_id.hash(h);
+            origin.hash(h);
+            child_thread_id.hash(h);
+            progress.hash(h);
+            summary.hash(h);
+            started_at.hash(h);
+            completed_at.hash(h);
+            updated_at.hash(h);
+        }
+        TimelineItem::Checkpoint {
+            id,
+            checkpoint_id,
+            scope_id,
+            turn_count,
+            files_count,
+        } => {
+            id.hash(h);
+            checkpoint_id.hash(h);
+            scope_id.hash(h);
+            turn_count.hash(h);
+            files_count.hash(h);
+        }
+        TimelineItem::Compaction {
+            id,
+            status,
+            summary,
+            before_tokens,
+            after_tokens,
+        } => {
+            id.hash(h);
+            status.hash(h);
+            summary.hash(h);
+            before_tokens.hash(h);
+            after_tokens.hash(h);
+        }
+        TimelineItem::SecretRequest {
+            id,
+            label,
+            reason,
+            url,
+            placeholder,
+            delivery,
+            fields,
+            status,
+        } => {
+            id.hash(h);
+            label.hash(h);
+            reason.hash(h);
+            url.hash(h);
+            placeholder.hash(h);
+            delivery.hash(h);
+            fields.hash(h);
+            status.hash(h);
+        }
+        TimelineItem::LinkRequest {
+            id,
+            label,
+            hint,
+            reason,
+            requested_access,
+            status,
+            ..
+        } => {
+            id.hash(h);
+            label.hash(h);
+            hint.hash(h);
+            reason.hash(h);
+            requested_access.hash(h);
+            status.hash(h);
+        }
+        TimelineItem::HandoffRequest {
+            id,
+            label,
+            continuation_prompt,
+            status,
+        } => {
+            id.hash(h);
+            label.hash(h);
+            continuation_prompt.hash(h);
+            status.hash(h);
+        }
+        TimelineItem::FeedbackRequest {
+            id,
+            summary,
+            status,
+        } => {
+            id.hash(h);
+            summary.hash(h);
+            status.hash(h);
+        }
+        TimelineItem::Notice {
+            id,
+            title,
+            body,
+            is_error,
+            is_subtle,
+            source_kind,
+        } => {
+            id.hash(h);
+            title.hash(h);
+            fnv1a_str(body).hash(h);
+            is_error.hash(h);
+            is_subtle.hash(h);
+            source_kind.hash(h);
+        }
+    }
+}
+
+/// What was loaded for `item` after its thread.
+pub(super) fn hash_item_detail(
+    s: &AppState,
+    item: &TimelineItem,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    s.item_details.get(item.id()).map(|detail| detail.revision).hash(h);
+}
+
+pub(super) fn hash_str_set_xor(
+    set: &std::collections::HashSet<String>,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    hash_unordered(set.len(), set, h, |entry, eh| entry.hash(eh));
+}
+
+pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collections::hash_map::DefaultHasher) {
+    s.persisted.compact_chat.hash(h);
+    s.can("orchestration:operate").hash(h);
+    s.can("access:write").hash(h);
+    s.selected_thread.as_deref().and_then(|id| s.terminal_command_cwd(id)).hash(h);
+    s.can_respond().hash(h);
+    s.selected_thread.hash(h);
+    // Rows act on the thread they belong to, and can't until its details have loaded.
+    s.active_thread().is_some().hash(h);
+    s.is_chat_composer_on_screen().hash(h);
+    s.active_pending_user_input()
+        .map(|(key, ..)| key)
+        .hash(h);
+    s.runtime_requests.drafts.hash(h);
+    s.runtime_requests.sending.hash(h);
+    hash_unordered(
+        s.runtime_requests.dismissed.len(),
+        &s.runtime_requests.dismissed,
+        h,
+        |dk, dh| dk.hash(dh),
+    );
+    hash_unordered(
+        s.runtime_requests.collapsed_questions.len(),
+        &s.runtime_requests.collapsed_questions,
+        h,
+        |ck, ch| ck.hash(ch),
+    );
+    s.can("source-control:write").hash(h);
+    hash_str_set_xor(&s.expanded_work_groups, h);
+    hash_str_set_xor(&s.expanded_commands, h);
+    hash_str_set_xor(&s.commands_read_live, h);
+    hash_str_set_xor(&s.expanded_command_outputs, h);
+    hash_str_set_xor(&s.expanded_reasoning, h);
+    hash_str_set_xor(&s.expanded_todos, h);
+    hash_unordered(
+        s.code_block_wrap_overrides.len(),
+        &s.code_block_wrap_overrides,
+        h,
+        |(bk, w), wh| {
+            bk.hash(wh);
+            w.hash(wh);
+        },
+    );
+    s.copied_code_block.hash(h);
+    s.flashed_item.as_ref().map(|(id, _)| id).hash(h);
+    s.copied_message_id.hash(h);
+    s.steered_message_ids.len().hash(h);
+    s.thread_find_open.hash(h);
+    if s.thread_find_open {
+        s.thread_find_query.text.hash(h);
+        s.thread_find_active_item.hash(h);
+    }
+    hash_unordered(
+        s.attachment_previews.len(),
+        &s.attachment_previews,
+        h,
+        |(k, img), ih| {
+            k.hash(ih);
+            img.is_ready().hash(ih);
+            img.error().is_some().hash(ih);
+            img.size().hash(ih);
+        },
+    );
+    hash_unordered(
+        s.html_views.len(),
+        &s.html_views,
+        h,
+        |(aid, v), vh| {
+            aid.hash(vh);
+            v.height.to_bits().hash(vh);
+            v.loaded_html.is_some().hash(vh);
+            v.error.as_deref().hash(vh);
+            v.is_native_mounted().hash(vh);
+        },
+    );
+    hash_unordered(
+        s.secret_inputs.len(),
+        &s.secret_inputs,
+        h,
+        |(sid, edit), sh| {
+            sid.hash(sh);
+            edit.hash(sh);
+        },
+    );
+    hash_unordered(
+        s.secret_field_inputs.len(),
+        &s.secret_field_inputs,
+        h,
+        |((sid, field), edit), sh| {
+            sid.hash(sh);
+            field.hash(sh);
+            edit.hash(sh);
+        },
+    );
+    hash_unordered(
+        s.secret_revealed_fields.len(),
+        &s.secret_revealed_fields,
+        h,
+        |(sid, field), sh| {
+            sid.hash(sh);
+            field.hash(sh);
+        },
+    );
+}
+
+/// Hashes what a subagent's row reads besides the item itself: its record and its thread, which
+/// change while the item doesn't. Whether it is still running.
+fn hash_live_subagent(
+    s: &AppState,
+    parent_id: &str,
+    item: &TimelineItem,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) -> bool {
+    let TimelineItem::Subagent { subagent_id, status, child_thread_id, .. } = item else {
+        return false;
+    };
+    let live_rec =
+        s.subagent_record_for(parent_id, subagent_id.as_deref(), child_thread_id.as_deref());
+    if let Some(rec) = live_rec {
+        rec.status.hash(h);
+        rec.progress.hash(h);
+        rec.result.hash(h);
+        rec.started_at.hash(h);
+        rec.completed_at.hash(h);
+        rec.updated_at.hash(h);
+        rec.child_thread_id.hash(h);
+        rec.driver.hash(h);
+    }
+    let child_id = child_thread_id
+        .as_deref()
+        .or_else(|| live_rec.and_then(|r| r.child_thread_id.as_deref()));
+    if let Some(child) = child_id.and_then(|id| s.thread_by_id(id)) {
+        child
+            .pending_runtime_request
+            .as_ref()
+            .map(|r| r.request_kind.as_deref())
+            .hash(h);
+        child.status.hash(h);
+        child.model_selection.provider.hash(h);
+    }
+    let status = live_rec
+        .map(|r| r.status.as_str())
+        .filter(|status| !status.is_empty())
+        .unwrap_or(status.as_str());
+    crate::protocol::is_subagent_status_active(status)
+}
+
+fn append_completed_timeline_slice(
+    mut container: El,
+    s: &AppState,
+    feed: Feed<'_>,
+    slice: &[TimelineItem],
+    k: &Kit,
+) -> El {
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        if slice[idx].is_work_item() {
+            let start = idx;
+            while idx < slice.len() && slice[idx].is_work_item() {
+                idx += 1;
+            }
+            let group_slice: Vec<&TimelineItem> = slice[start..idx].iter().collect();
+            container = container.child(render_completed_work_group(s, feed, &group_slice, k));
+        } else if matches!(slice[idx], TimelineItem::Subagent { .. }) {
+            let start = idx;
+            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent { .. }) {
+                idx += 1;
+            }
+            container =
+                container.child(render_subagent_group(s, feed.thread, &slice[start..idx], k));
+        } else {
+            let show_footer = !matches!(slice[idx], TimelineItem::AssistantMessage { .. })
+                || idx + 1 >= slice.len();
+            container = container.child(render_timeline_item_with_footer(
+                s,
+                feed,
+                &slice[idx],
+                show_footer,
+                k,
+            ));
+            idx += 1;
+        }
+    }
+    container
+}
+
+fn append_active_timeline_slice(
+    mut container: El,
+    s: &AppState,
+    feed: Feed<'_>,
+    active_slice: &[TimelineItem],
+    k: &Kit,
+) -> El {
+    let needs_thinking_footer = active_slice_needs_thinking_footer(active_slice);
+    let mut work_block = Some(col().key("active-work-block").w_full().gap(2.0));
+    let mut work_block_idx = 0usize;
+    let push_work = |block: &mut Option<El>, idx: &mut usize, child: El| {
+        let b = block.get_or_insert_with(|| {
+            let cur = *idx;
+            *idx += 1;
+            col().key(format!("active-work-block-{cur}")).w_full().gap(2.0)
+        });
+        let taken = std::mem::replace(b, el());
+        *b = taken.child(child);
+    };
+    let flush_work = |cont: &mut El, block: &mut Option<El>| {
+        if let Some(b) = block.take() {
+            let taken = std::mem::replace(cont, el());
+            *cont = taken.child(b);
+        }
+    };
+
+    push_work(
+        &mut work_block,
+        &mut work_block_idx,
+        render_working_turn_header(feed.thread, active_slice, s.clock_now_secs(), k),
+    );
+    let mut aidx = 0usize;
+    while aidx < active_slice.len() {
+        if active_slice[aidx].is_work_item() {
+            let start = aidx;
+            while aidx < active_slice.len() && active_slice[aidx].is_work_item() {
+                aidx += 1;
+            }
+            let run = &active_slice[start..aidx];
+            let is_trailing_run = aidx == active_slice.len();
+            let first_live = run.iter().position(|it| it.is_work_running());
+
+            match first_live {
+                Some(live_pos) => {
+                    if live_pos > 0 {
+                        let done_slice: Vec<&TimelineItem> = run[..live_pos].iter().collect();
+                        let only_reasoning = done_slice
+                            .iter()
+                            .all(|it| matches!(it, TimelineItem::Reasoning { .. }));
+                        if !only_reasoning {
+                            push_work(
+                                &mut work_block,
+                                &mut work_block_idx,
+                                render_active_work_summary_group(s, feed, &done_slice, k),
+                            );
+                        }
+                    }
+                    for live_item in &run[live_pos..] {
+                        push_work(
+                            &mut work_block,
+                            &mut work_block_idx,
+                            render_live_preview_row(s, feed, live_item, k),
+                        );
+                    }
+                }
+                None => {
+                    let only_reasoning = run
+                        .iter()
+                        .all(|it| matches!(it, TimelineItem::Reasoning { .. }));
+                    if is_trailing_run
+                        && run.len() == 1
+                        && matches!(run[0], TimelineItem::Reasoning { .. })
+                        && !needs_thinking_footer
+                    {
+                        push_work(
+                            &mut work_block,
+                            &mut work_block_idx,
+                            render_live_preview_row(s, feed, &run[0], k),
+                        );
+                    } else if only_reasoning && (needs_thinking_footer || !is_trailing_run) {
+                        // Avoid stacking a redundant static `🧠 Thinking` row above Tasks / tool
+                        // summaries while the trailing live thinking line is already visible.
+                    } else {
+                        let done_slice: Vec<&TimelineItem> = run.iter().collect();
+                        push_work(
+                            &mut work_block,
+                            &mut work_block_idx,
+                            render_active_work_summary_group(s, feed, &done_slice, k),
+                        );
+                    }
+                }
+            }
+        } else if matches!(active_slice[aidx], TimelineItem::Subagent { .. }) {
+            let start = aidx;
+            while aidx < active_slice.len()
+                && matches!(active_slice[aidx], TimelineItem::Subagent { .. })
+            {
+                aidx += 1;
+            }
+            push_work(
+                &mut work_block,
+                &mut work_block_idx,
+                render_subagent_group(s, feed.thread, &active_slice[start..aidx], k),
+            );
+        } else if matches!(active_slice[aidx], TimelineItem::TodoList { .. }) {
+            push_work(
+                &mut work_block,
+                &mut work_block_idx,
+                render_timeline_item(s, feed, &active_slice[aidx], k),
+            );
+            aidx += 1;
+        } else {
+            flush_work(&mut container, &mut work_block);
+            let show_footer = !matches!(active_slice[aidx], TimelineItem::AssistantMessage { .. })
+                || (aidx + 1 >= active_slice.len() && !needs_thinking_footer);
+            container = container.child(render_timeline_item_with_footer(
+                s,
+                feed,
+                &active_slice[aidx],
+                show_footer,
+                k,
+            ));
+            aidx += 1;
+        }
+    }
+    if needs_thinking_footer {
+        push_work(
+            &mut work_block,
+            &mut work_block_idx,
+            render_thinking_footer_row(s, active_slice, k),
+        );
+    }
+    flush_work(&mut container, &mut work_block);
+    container
+}
+
+fn observed_user_prompt(turn_id: &str, scroll_root_key: &str, child: El) -> El {
+    let prompt_id_obs = turn_id.to_owned();
+    let prompt_id_unmount = turn_id.to_owned();
+    col()
+        .w_full()
+        .on_intersection(
+            IntersectionSpec::new()
+                .root(scroll_root_key.to_owned())
+                .thresholds(&[0.0, 0.5, 1.0]),
+            move |s: &mut AppState, entry, _| {
+                let visible = entry.is_intersecting
+                    && (entry.target_rect[1] >= entry.root_rect[1] - 4.0
+                        || entry.intersection_ratio >= 0.5);
+                s.set_user_prompt_visible(&prompt_id_obs, visible);
+            },
+        )
+        .on_unmount(move |s: &mut AppState, _| {
+            s.set_user_prompt_visible(&prompt_id_unmount, false);
+        })
+        .child(child)
+}
+
+fn render_sticky_prompt_bar(
+    s: &AppState,
+    items: &[TimelineItem],
+    user_positions: &[usize],
+    lane: f32,
+    dark: bool,
+    k: &Kit,
+) -> Option<El> {
+    if s.minimap_visible_turns.is_empty() {
+        return None;
+    }
+    let (pos_idx, &turn_start) = user_positions
+        .iter()
+        .enumerate()
+        .find(|(_, idx)| s.minimap_visible_turns.contains(items[**idx].id()))?;
+    let turn_end = user_positions
+        .get(pos_idx + 1)
+        .copied()
+        .unwrap_or(items.len());
+    if turn_end <= turn_start + 1 {
+        return None;
+    }
+    let TimelineItem::UserMessage {
+        id,
+        text: body,
+        attachments,
+        ..
+    } = &items[turn_start]
+    else {
+        return None;
+    };
+    if s.visible_user_prompts.contains(id) {
+        return None;
+    }
+
+    let cleaned = crate::protocol::assistant_citations_to_plain_text(
+        &crate::protocol::clean_user_message_text(body),
+    );
+    let compact = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.is_empty() && attachments.is_empty() {
+        return None;
+    }
+
+    let c = &k.c;
+    let display_text = if compact.is_empty() {
+        if attachments.len() == 1 {
+            attachments[0].name.clone()
+        } else {
+            format!("{} attachments", attachments.len())
+        }
+    } else {
+        compact
+    };
+    let jump_turn_id = id.clone();
+    let find_open = s.thread_find_open;
+    let sticky_top = if find_open { 44.0 } else { 0.0 };
+    let ground = c.bg_deep;
+
+    let mut pill = row()
+        .key("timeline-sticky-prompt")
+        .role("button")
+        .label(format!("Jump to prompt: {display_text}"))
+        .w_full()
+        .max_w(crate::ui::custom::chat_column_w())
+        .h(28.0)
+        .px(9.0)
+        .gap(7.0)
+        .radius(7.0)
+        .center_y()
+        .fill(c.layer_02.alpha(if dark { 0.94 } else { 0.97 }))
+        .border(1.0, c.border_base.alpha(if dark { 0.82 } else { 0.8 }))
+        .drop_shadow(
+            0.0,
+            2.0,
+            10.0,
+            Color::BLACK.alpha(if dark { 0.34 } else { 0.08 }),
+        )
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_03)
+        .wheel_passes_below()
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            let inset = if s.thread_find_open {
+                56.0
+            } else {
+                crate::app::MINIMAP_JUMP_TOP
+            };
+            s.minimap_active_turn_id = Some(jump_turn_id.clone());
+            s.minimap_jumped_at = Some(std::time::Instant::now());
+            tx.scroll_key_to(format!("turn/{jump_turn_id}"), inset);
+        })
+        .child(
+            el().w(2.0)
+                .h(11.0)
+                .radius(1.0)
+                .shrink_by(0.0)
+                .fill(c.bg_accent.alpha(0.75)),
+        )
+        .child(
+            text(display_text.clone())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .truncate()
+                .help_when_truncated(display_text),
+        );
+
+    if !attachments.is_empty() && !cleaned.trim().is_empty() {
+        let count_lbl = if attachments.len() == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{} files", attachments.len())
+        };
+        pill = pill.child(
+            row()
+                .h(17.0)
+                .px(5.0)
+                .gap(3.0)
+                .radius(4.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_03)
+                .child(icon(&ICON_PAPERCLIP, 10.0).color(c.text_muted))
+                .child(text(count_lbl).font(k.ty.small).color(c.text_muted)),
+        );
+    }
+
+    pill = pill.child(
+        icon(&ICON_CHEVRON_UP, 11.5)
+            .color(c.text_faint)
+            .shrink_by(0.0),
+    );
+
+    Some(
+        col()
+            .key("timeline-sticky-prompt-wrap")
+            // A little wider than the messages, so that nothing of them shows beside it.
+            .pin(Some(STAGE_GUTTER - 8.0), Some(0.0), Some(lane - 8.0), None)
+            .wheel_passes_below()
+            .child(
+                col()
+                    .key("timeline-sticky-prompt-strip")
+                    .w_full()
+                    .px(8.0)
+                    .pt(sticky_top + 4.0)
+                    .pb(3.0)
+                    .items_center()
+                    .fill(ground)
+                    .wheel_passes_below()
+                    .child(pill),
+            )
+            .child(
+                el().key("timeline-sticky-prompt-fade")
+                    .w_full()
+                    .h(14.0)
+                    .gradient(ground, ground.alpha(0.0))
+                    .wheel_passes_below(),
+            ),
+    )
+}
+
+pub(crate) fn hash_turn_items(s: &AppState, parent: &str, items: &[TimelineItem]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut has_live_subagent = false;
+    for item in items {
+        hash_timeline_item(item, &mut h);
+        hash_item_detail(s, item, &mut h);
+        (s.hovered_timeline_item.as_deref() == Some(item.id())).hash(&mut h);
+        has_live_subagent |= hash_live_subagent(s, parent, item, &mut h);
+    }
+    if has_live_subagent {
+        s.clock_now_secs().hash(&mut h);
+    }
+    hash_timeline_interactive_state(s, &mut h);
+    h.finish()
+}
+
+fn render_turn_block(
+    s: &AppState,
+    feed: Feed<'_>,
+    turn: &[TimelineItem],
+    is_active: bool,
+    scroll_root_key: &str,
+    k: &Kit,
+) -> El {
+    let (turn_item, body_slice) = turn.split_first().expect("turn starts with a prompt");
+    let turn_id = turn_item.id();
+    let prompt = || {
+        let row = render_timeline_item(s, feed, turn_item, k);
+        if feed.main {
+            observed_user_prompt(turn_id, scroll_root_key, row)
+        } else {
+            row
+        }
+    };
+    let dark = is_dark(k);
+    // A match inside a folded work group isn't rendered, so its turn carries the outline.
+    let has_folded_match = s.thread_find_open
+        && s.thread_find_active_item.as_deref().is_some_and(|id| {
+            body_slice
+                .iter()
+                .any(|it| it.is_work_item() && it.id() == id)
+        });
+    let apply_find_highlight = |el_block: El| -> El {
+        if has_folded_match {
+            el_block
+                .px(8.0)
+                .py(6.0)
+                .radius(10.0)
+                .border(1.0, k.c.warning.fg.alpha(0.28))
+        } else {
+            el_block
+        }
+    };
+    let block = || col().w_full().gap(message_gap(s)).child(prompt());
+    let key = format!("turn/{turn_id}");
+    if is_active {
+        let active = append_active_timeline_slice(block().key(key), s, feed, body_slice, k);
+        return apply_find_highlight(active);
+    }
+    let version = (
+        dark,
+        has_folded_match,
+        scroll_root_key,
+        feed.main,
+        feed.width.round() as u32,
+        feed.thread_id(),
+        hash_turn_items(s, feed.thread_id().unwrap_or(""), turn),
+    );
+    memo(key, version, || {
+        apply_find_highlight(append_completed_timeline_slice(
+            block(),
+            s,
+            feed,
+            body_slice,
+            k,
+        ))
+    })
+}
+
+pub(super) const STAGE_GUTTER: f32 = 36.0;
+
+/// Right inset that keeps the chat column clear of the Thread Details card, or `None` when the
+/// stage is too narrow to show both. Same rule as the web app's `threadDetailsCardLayout.ts`.
+pub(crate) fn thread_card_lane(stage_w: f32) -> Option<f32> {
+    const CARD_LANE: f32 = 284.0 + 14.0 + 16.0;
+    const MIN_CHAT: f32 = 640.0;
+    if stage_w - CARD_LANE - STAGE_GUTTER < MIN_CHAT {
+        return None;
+    }
+    let centered = STAGE_GUTTER + crate::ui::custom::chat_column_w() + 2.0 * CARD_LANE - stage_w;
+    Some(centered.clamp(STAGE_GUTTER, CARD_LANE))
+}
+
+fn connect_welcome(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let frame = col()
+        .key("connect-welcome")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(24.0)
+        .center();
+    if let ConnectionState::Connecting(target) = &s.connection {
+        let label = if target.starts_with("Starting local") {
+            "Starting the local server…"
+        } else {
+            "Connecting to T3 Code…"
+        };
+        return frame.child(
+            row()
+                .key("connection-progress")
+                .gap(8.0)
+                .center_y()
+                .child(loading_spinner(15.0, c.text_muted))
+                .child(
+                    text(label)
+                        .font(k.ty.body_medium)
+                        .color(c.text_base),
+                ),
+        );
+    }
+
+    let option = |key: &'static str, glyph, title: &'static str, detail: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(format!("{title}. {detail}"))
+            .focusable(true)
+            .focus_ring(2.0, 2.0, c.border_focus)
+            .w_full()
+            .px(15.0)
+            .py(13.0)
+            .gap(13.0)
+            .radius(12.0)
+            .center_y()
+            .fill(c.layer_01)
+            .hover_fill(c.layer_02)
+            .border(1.0, c.border_weak)
+            .cursor(Cursor::Pointer)
+            .child(
+                row()
+                    .size(34.0, 34.0)
+                    .center()
+                    .radius(9.0)
+                    .fill(crate::ui::theme::selection_fill(k))
+                    .child(icon(glyph, 19.0).color(c.icon_accent)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(text(title).font(k.ty.ui_medium).color(c.text_strong))
+                    .child(text(detail).font(k.ty.ui).color(c.text_muted).wrap()),
+            )
+            .child(icon(&ICON_CHEVRON_RIGHT, 14.0).color(c.icon_muted))
+    };
+    let discovered = s.local_server_running || !s.discovered_local_servers.is_empty();
+    let (local_title, local_detail) = if discovered {
+        (
+            "Use a local server",
+            "Choose a server already running on this computer.",
+        )
+    } else {
+        (
+            "Start a local server",
+            "Run a private T3 Code server on this computer.",
+        )
+    };
+    frame.child(
+        col()
+            .w_full()
+            .max_w(456.0)
+            .gap(10.0)
+            .child(
+                text("Connect to T3 Code")
+                    .font(rune::TextStyle::new(25.0, 550.0).lh(32.0))
+                    .color(c.text_strong),
+            )
+            .child(
+                text("Choose where your agents will run.")
+                    .font(k.ty.body)
+                    .color(c.text_muted)
+                    .pb(10.0),
+            )
+            .child(
+                option(
+                    "welcome-t3-connect",
+                    &crate::ui::theme::ICON_SERVER,
+                    "T3 Connect",
+                    "Sign in to choose one of your linked machines.",
+                )
+                .on_press(|s: &mut AppState| {
+                    s.connect_tab = crate::app::ConnectModalTab::T3Connect;
+                    s.open_modal(ActiveModal::Connect);
+                }),
+            )
+            .child(
+                option("welcome-local", &ICON_MONITOR, local_title, local_detail).on_press(
+                    move |s: &mut AppState| {
+                        if discovered {
+                            s.connect_tab = crate::app::ConnectModalTab::Direct;
+                            s.open_modal(ActiveModal::Connect);
+                        } else {
+                            s.start_local_server();
+                        }
+                    },
+                ),
+            )
+            .child(
+                option(
+                    "welcome-pair",
+                    &ICON_TERMINAL,
+                    "Connect directly",
+                    "Paste a pairing link or enter a server address.",
+                )
+                .on_press(|s: &mut AppState| {
+                    s.connect_tab = crate::app::ConnectModalTab::Direct;
+                    s.server_url.set_selection(0, s.server_url.text.len());
+                    s.open_modal(ActiveModal::Connect);
+                }),
+            ),
+    )
+}
+
+fn empty_workspace(s: &AppState, k: &Kit) -> El {
+    let writable = s.can("orchestration:operate");
+    let (title, detail) = if writable {
+        (
+            "Add your first project",
+            "Choose a folder on the connected server to start a thread.",
+        )
+    } else {
+        (
+            "No projects yet",
+            "This session is read-only. Projects will appear here when someone adds one.",
+        )
+    };
+    let mut body = col()
+        .key("empty-workspace")
+        .grow(1.0)
+        .w_full()
+        .min_h(0.0)
+        .px(24.0)
+        .gap(10.0)
+        .center()
+        .child(
+            row()
+                .size(44.0, 44.0)
+                .center()
+                .radius(12.0)
+                .fill(crate::ui::theme::selection_fill(k))
+                .child(icon(&crate::ui::theme::ICON_FOLDER, 23.0).color(k.c.icon_accent)),
+        )
+        .child(
+            text(title)
+                .font(rune::TextStyle::new(22.0, 550.0).lh(30.0))
+                .color(k.c.text_strong),
+        )
+        .child(
+            text(detail)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap()
+                .pb(8.0),
+        );
+    if writable {
+        body = body.child(
+            Button::new("Add project…")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::AddProject))
+                .build(k)
+                .key("empty-add-project"),
+        );
+        if s.scratch_workspace_root.is_some() {
+            body = body.child(
+                Button::new("Start without a project")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut AppState| s.start_new_draft_thread_for_project(None, true))
+                    .build(k)
+                    .key("empty-scratch-thread"),
+            );
+        }
+    }
+    body
+}
+
+pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k: &Kit) -> El {
+    if s.needs_connection() {
+        return connect_welcome(s, k);
+    }
+    if s.threads.is_empty() && s.active_thread().is_none() && !s.has_active_project() {
+        return empty_workspace(s, k);
+    }
+    let lane = if s.thread_card_fits.get() && s.thread_card_shown() && s.active_thread().is_some() {
+        thread_card_lane(stage_w).unwrap_or(STAGE_GUTTER)
+    } else {
+        STAGE_GUTTER
+    };
+    if s.is_active_thread_draft_hero() && s.can("orchestration:operate") {
+        return attach_composer_file_drop(
+            row()
+                .key("chat-workspace")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        )
+        .child(render_new_thread_hero_canvas(s, stage_w, k))
+        .children(composer_popover(s, stage_w, k));
+    }
+    let c = &k.c;
+    let dark = is_dark(k);
+    let items = s.active_timeline();
+    let user_positions = turn_starts(items);
+    let chat_k = chat_kit(s, k);
+    let feed_w = (stage_w - STAGE_GUTTER - lane)
+        .min(crate::ui::custom::chat_column_w())
+        .max(200.0)
+        .floor();
+    // Also virtualize a bounded tail starting mid-turn, so prepending earlier
+    // history never changes containers or loses the viewport's anchor.
+    let feed = if !items.is_empty() {
+        let turns_list = virtual_turns(
+            s, items, &user_positions, None, s.active_timeline_scroll_key(), feed_w, &chat_k,
+        );
+        let mut wrap = col()
+            .key("timeline-content")
+            .w_full()
+            .max_w(crate::ui::custom::chat_column_w())
+            .gap(message_gap(s))
+            .child(turns_list);
+        if let Some(wt_card) = render_worktree_setup_card(s, k) {
+            wrap = wrap.child(wt_card);
+        }
+        wrap
+    } else {
+        let mut feed_hasher = std::collections::hash_map::DefaultHasher::new();
+        (dark, s.persisted.compact_chat).hash(&mut feed_hasher);
+        s.selected_thread.hash(&mut feed_hasher);
+        s.active_thread().is_some().hash(&mut feed_hasher);
+        s.threads.is_empty().hash(&mut feed_hasher);
+        if let Some(wt) = s.active_worktree_setup() {
+            wt.sequence.hash(&mut feed_hasher);
+            wt.phase.hash(&mut feed_hasher);
+            wt.stages.len().hash(&mut feed_hasher);
+            wt.error.hash(&mut feed_hasher);
+            s.can("orchestration:operate").hash(&mut feed_hasher);
+        }
+        s.can("orchestration:operate").hash(&mut feed_hasher);
+        if let Some(tid) = s.selected_thread.as_deref() {
+            s.loading_threads.contains(tid).hash(&mut feed_hasher);
+            s.timelines.contains_key(tid).hash(&mut feed_hasher);
+            s.is_thread_effectively_busy(tid).hash(&mut feed_hasher);
+        }
+        if let Some(thread) = s.active_thread() {
+            thread.item_count.hash(&mut feed_hasher);
+            thread.is_subagent().hash(&mut feed_hasher);
+        }
+        match &s.connection {
+            ConnectionState::Disconnected => 0u8.hash(&mut feed_hasher),
+            ConnectionState::Connecting(msg) => {
+                1u8.hash(&mut feed_hasher);
+                msg.hash(&mut feed_hasher);
+            }
+            ConnectionState::Offline { label, .. } => {
+                3u8.hash(&mut feed_hasher);
+                label.hash(&mut feed_hasher);
+            }
+            ConnectionState::Connected { ws_live, .. } => {
+                2u8.hash(&mut feed_hasher);
+                ws_live.hash(&mut feed_hasher);
+            }
+        }
+        let feed_version = feed_hasher.finish();
+
+        memo("timeline-content", feed_version, || {
+            let k = &*chat_k;
+            let mut feed = col()
+                .w_full()
+                .max_w(crate::ui::custom::chat_column_w())
+                .gap(message_gap(s));
+            let has_thread = s.active_thread().is_some();
+            let empty = if let ConnectionState::Connecting(msg) = &s.connection {
+                centered_status(
+                    Some(loading_spinner(15.0, c.text_muted)),
+                    "Connecting…",
+                    Some(msg.as_str()),
+                    None,
+                    k,
+                )
+            } else if let ConnectionState::Offline { label, .. } = &s.connection {
+                let host = if label.trim().is_empty() {
+                    "your server"
+                } else {
+                    label.as_str()
+                };
+                centered_status(
+                    Some(loading_spinner(15.0, c.warning.fg)),
+                    format!("Offline — reconnecting to {host}…"),
+                    Some("Previously viewed threads stay cached in the sidebar. Live sync will resume automatically once network returns."),
+                    Some(
+                        Button::new("Reconnect now")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut AppState| s.reconnect_now())
+                            .build(k)
+                            .key("empty-offline-retry-btn"),
+                    ),
+                    k,
+                )
+            } else if !s.connection.is_live() && s.threads.is_empty() {
+                centered_status(
+                    None,
+                    "Not connected to a server",
+                    Some("Sign in with T3 Connect, attach a running local `t3 serve`, or paste a `t3 pair` URL to view your threads."),
+                    Some(
+                        Button::new("Connect to Server (⇧⌘,)")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
+                            .build(k)
+                            .key("empty-connect-btn"),
+                    ),
+                    k,
+                )
+            } else if let Some(selected_tid) = s.selected_thread.as_deref()
+                && (s.loading_threads.contains(selected_tid)
+                    || (s.connection.is_live()
+                        && s.active_thread().is_some_and(|t| t.item_count > 0)
+                        && !s.timelines.contains_key(selected_tid)))
+            {
+                let is_loading = s.loading_threads.contains(selected_tid);
+                let retry_tid = selected_tid.to_owned();
+                centered_status(
+                    is_loading.then(|| loading_spinner(15.0, c.text_muted)),
+                    if is_loading {
+                        "Loading conversation…"
+                    } else {
+                        "Conversation didn't load"
+                    },
+                    Some(if is_loading {
+                        "Syncing messages from the connected host."
+                    } else {
+                        "The connection may have blipped while fetching this thread."
+                    }),
+                    (!is_loading).then(|| {
+                        small_button(
+                            "empty-retry-thread",
+                            "Retry loading",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState| {
+                            s.retry_load_thread(&retry_tid, false);
+                        })
+                        .build(k)
+                    }),
+                    k,
+                )
+            } else if let Some(selected_tid) = s.selected_thread.as_deref()
+                && s.is_thread_effectively_busy(selected_tid)
+            {
+                centered_status(
+                    Some(loading_spinner(14.5, c.bg_accent)),
+                    "Subagent is running…",
+                    Some("Waiting for the first steps from the agent."),
+                    None,
+                    k,
+                )
+            } else {
+                let body = match (has_thread, s.can("orchestration:operate")) {
+                    (true, true) => "Send a message below to start the conversation.",
+                    (true, false) => "Messages will appear here as the conversation starts.",
+                    (false, true) => "Choose a thread from the sidebar or start a new one.",
+                    (false, false) => "Choose a thread from the sidebar to read its messages.",
+                };
+                centered_status(
+                    None,
+                    if has_thread {
+                        "No messages yet"
+                    } else {
+                        "No thread selected"
+                    },
+                    Some(body),
+                    (!has_thread && s.can("orchestration:operate")).then(|| {
+                        Button::new("New thread  ⌘N")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut AppState| s.start_new_draft_thread())
+                            .build(k)
+                            .key("empty-new-thread")
+                    }),
+                    k,
+                )
+            };
+            feed = feed.child(empty.py(64.0).gap(10.0));
+            if let Some(wt_card) = render_worktree_setup_card(s, k) {
+                feed = feed.child(wt_card);
+            }
+            feed
+        })
+    };
+
+    // Per-thread scroll viewport key ensures each thread has fresh edge-trigger observers
+    // (`on_scroll_tail_gap_if`, `on_at_bottom_if`, `on_near_top_if`) and never inherits
+    // stale scroll offsets from another thread, while `on_scroll_offset` persists exact
+    // per-thread scroll positions with zero view rebuild overhead.
+    let scroll_key = s.active_timeline_scroll_key();
+    let area_key = match s.selected_thread.as_deref() {
+        Some(tid) if !tid.is_empty() => format!("timeline-area/{tid}"),
+        _ => "timeline-area".to_owned(),
+    };
+    let active_tid_for_scroll = s.selected_thread.clone().unwrap_or_default();
+    let saved_map = std::rc::Rc::clone(&s.thread_scroll_positions);
+    let guard_ref = std::rc::Rc::clone(&s.scroll_restore_guard);
+    let scroll_viewport = col()
+        .key(scroll_key.clone())
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .pl(STAGE_GUTTER)
+        .pr(lane)
+        // The find bar floats over the top of the timeline, so leave it room there.
+        .pt(if s.thread_find_open { 20.0 + 36.0 } else { 20.0 })
+        .pb(28.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll_anchor()
+        .on_scroll_offset(move |pos: ScrollPos| {
+            if active_tid_for_scroll.is_empty() || pos.max[1] <= 1.0 {
+                return;
+            }
+            if guard_ref.borrow().as_deref() == Some(active_tid_for_scroll.as_str()) {
+                return;
+            }
+            let tail_gap = (pos.max[1] - pos.offset[1]).max(0.0);
+            let content_h = (pos.max[1] + pos.viewport[1] - 48.0).max(0.0);
+            saved_map.borrow_mut().insert(
+                active_tid_for_scroll.clone(),
+                SavedThreadScroll {
+                    offset_y: pos.offset[1],
+                    max_y: pos.max[1],
+                    content_h,
+                    at_bottom: tail_gap <= 24.0,
+                },
+            );
+        })
+        .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
+            s.set_timeline_at_bottom(at_bottom);
+            s.maybe_auto_load_earlier_messages()
+        })
+        .on_scroll_tail_gap_if(120.0, |s: &mut AppState, far: bool| {
+            let changed = s.timeline_away_from_bottom != far;
+            s.timeline_away_from_bottom = far;
+            if far {
+                s.pending_scroll_to_bottom_instant = false;
+                if s.pending_restore_scroll.is_none() {
+                    *s.scroll_restore_guard.borrow_mut() = None;
+                }
+            }
+            changed
+        })
+        .on_near_top_if(600.0, |s: &mut AppState, near: bool| {
+            s.timeline_near_top = near;
+            s.maybe_auto_load_earlier_messages()
+        })
+        .child(feed);
+
+    let scroll_with_bar = scroll_pane(&area_key, &scroll_key, scroll_viewport, k);
+
+    let mut timeline_stage = col()
+        .key("timeline-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll_with_bar);
+
+    if let Some(sticky_prompt) = render_sticky_prompt_bar(s, items, &user_positions, lane, dark, k)
+    {
+        timeline_stage = timeline_stage.child(sticky_prompt);
+    }
+
+    if let Some(minimap) = render_timeline_minimap(s, items, k) {
+        timeline_stage = timeline_stage.child(minimap);
+    }
+
+    let away_from_end = s.timeline_away_from_bottom && !items.is_empty();
+    if away_from_end {
+        let thread_busy = s
+            .active_thread()
+            .is_some_and(ThreadShell::is_busy);
+        let sk_jump = scroll_key.clone();
+        let mut jump_btn = row()
+            .key("scroll-to-bottom-btn")
+            .role("button")
+            .label("Scroll to end")
+            .px(12.0)
+            .h(JUMP_PILL_H)
+            .gap(6.0)
+            .center_y()
+            .radius(999.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .drop_shadow(0.0, 4.0, 14.0, Color::BLACK.alpha(if dark { 0.4 } else { 0.12 }))
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .wheel_passes_below()
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.timeline_away_from_bottom = false;
+                s.timeline_at_bottom = true;
+                s.minimap_active_turn_id = None;
+                *s.scroll_restore_guard.borrow_mut() = None;
+                tx.scroll_to_bottom(&sk_jump);
+                if s.can("orchestration:operate") {
+                    s.composer.focused = true;
+                    tx.focus("composer-input", false);
+                }
+            })
+            .child(icon(&ICON_CHEVRON_DOWN, 13.0).color(c.text_muted))
+            .child(
+                text("Scroll to end")
+                    .font(k.ty.small_medium)
+                    .color(c.text_base),
+            );
+        if thread_busy {
+            jump_btn = jump_btn.child(
+                text("· Working")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        }
+        timeline_stage = timeline_stage.child(
+            row()
+                .key("scroll-to-bottom-wrap")
+                .pin(Some(0.0), None, Some(lane - STAGE_GUTTER), Some(JUMP_PILL_BOTTOM))
+                .justify_center()
+                .child(jump_btn),
+        );
+    }
+
+    let details_card = render_thread_workspace_card(s, k);
+    let details_open = details_card.is_some();
+    if let Some(card) = details_card {
+        if !s.thread_card_fits.get() {
+            timeline_stage = timeline_stage.child(
+                el().key("thread-card-popover-backdrop")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .wheel_passes_below()
+                    .on_press(|s: &mut AppState| s.close_thread_card_popover()),
+            );
+        }
+        timeline_stage = timeline_stage.child(
+            col()
+                .key("thread-workspace-card-popover")
+                .pin(None, Some(10.0), Some(14.0), None)
+                .max_h_frac(0.96)
+                .w(284.0)
+                .child(card),
+        );
+    }
+
+    if s.thread_find_open {
+        timeline_stage = timeline_stage.child(render_thread_find_bar(s, details_open, stage_w, k));
+    }
+
+    if let Some(tid) = s.selected_thread.as_deref() {
+        // Over the messages like the pill it stands on, not over the lane beside them.
+        let bottom = if away_from_end {
+            JUMP_PILL_BOTTOM + JUMP_PILL_H + 8.0
+        } else {
+            JUMP_PILL_BOTTOM
+        };
+        timeline_stage = timeline_stage.children(fallback_selection_quote_toolbar(
+            s,
+            tid,
+            has_selection_anchor,
+            true,
+            lane - STAGE_GUTTER,
+            bottom,
+            k,
+        ));
+    }
+
+
+    // The composer pads itself by 20. Match the 36-point text inset beside the details card.
+    let extra = if lane > STAGE_GUTTER { 16.0 } else { 0.0 };
+    let composer_w = stage_w - (lane - STAGE_GUTTER) - 2.0 * extra;
+    let chat_column = col()
+        .key("chat-main-column")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .child(timeline_stage)
+        .child(
+            row()
+                .w_full()
+                .pl(extra)
+                .pr(lane - STAGE_GUTTER + extra)
+                .child(composer(s, composer_w, k)),
+        );
+
+    attach_composer_file_drop(
+        row()
+            .key("chat-workspace")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0),
+    )
+    .child(chat_column)
+    .children(composer_popover(s, composer_w, k))
+}
+
+fn load_earlier_row(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(hist) = s.active_thread_history() else {
+        return el().no_scroll_anchor();
+    };
+    let label = if hist.loading {
+        "Loading earlier turns…".to_owned()
+    } else if let Some(err) = hist.error.as_deref() {
+        format!("Retry earlier turns: {}", err.trim())
+    } else {
+        "Load earlier turns".to_owned()
+    };
+    let btn_color = if hist.error.is_some() {
+        c.danger.fg
+    } else if hist.loading {
+        c.text_faint
+    } else {
+        c.text_muted
+    };
+    let mut pill = row()
+        .key("load-earlier-btn")
+        .role("button")
+        .label(label.clone())
+        .shrink()
+        .min_w(0.0)
+        .max_w(420.0)
+        .px(10.0)
+        .h(24.0)
+        .gap(6.0)
+        .center_y()
+        .radius(999.0)
+        .fill(if hist.error.is_some() {
+            c.danger.bg.alpha(0.35)
+        } else {
+            Color::TRANSPARENT
+        })
+        .cursor(if hist.loading {
+            Cursor::Default
+        } else {
+            Cursor::Pointer
+        })
+        .hover_fill(if hist.loading {
+            Color::TRANSPARENT
+        } else {
+            c.layer_02
+        })
+        .on_press(|s: &mut AppState| s.load_earlier_messages())
+        .child(if hist.loading {
+            loading_spinner(12.0, btn_color)
+        } else {
+            icon(&ICON_CHEVRON_UP, 12.0).color(btn_color)
+        })
+        .child(
+            text(label.lines().next().unwrap_or_default().to_owned())
+                .shrink()
+                .font(k.ty.small)
+                .color(btn_color)
+                .truncate()
+                .help_when_truncated(label.clone()),
+        );
+    if hist.error.is_some() {
+        pill = pill.border(1.0, c.danger.fg.alpha(0.45));
+    }
+    row()
+        .no_scroll_anchor()
+        .w_full()
+        .h(32.0)
+        .gap(12.0)
+        .center_y()
+        .child(el().grow(1.0).min_w(16.0).h(1.0).fill(c.border_weak))
+        .child(pill)
+        .child(el().grow(1.0).min_w(16.0).h(1.0).fill(c.border_weak))
+}
+
+fn turn_starts(items: &[TimelineItem]) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, it)| matches!(it, TimelineItem::UserMessage { .. }).then_some(i))
+        .collect()
+}
+
+pub(super) fn popout_turns(
+    s: &AppState,
+    thread_id: &str,
+    items: &[TimelineItem],
+    scroll_key: &str,
+    feed_w: f32,
+    k: &Kit,
+) -> El {
+    virtual_turns(
+        s,
+        items,
+        &turn_starts(items),
+        Some(thread_id),
+        scroll_key.to_owned(),
+        feed_w,
+        &chat_kit(s, k),
+    )
+}
+
+/// Each window reads its own live slice when Rune materializes a row. Only the main
+/// timeline owns history pagination, the sticky prompt and minimap visibility.
+fn virtual_turns(
+    s: &AppState,
+    items: &[TimelineItem],
+    user_positions: &[usize],
+    popout: Option<&str>,
+    scroll_root_key: String,
+    feed_w: f32,
+    chat_k: &Kit,
+) -> El {
+    let thread_id = popout.or(s.selected_thread.as_deref()).unwrap_or_default();
+    let tail = user_positions.last().map_or(0, |i| i + 1);
+    let has_active_turn =
+        turn_has_active_work(&items[tail..], s.is_thread_effectively_busy(thread_id));
+    let show_load_earlier = popout.is_none()
+        && s.active_thread_history()
+            .is_some_and(|h| (h.has_more || h.loading || h.error.is_some()) && !items.is_empty());
+    let mut vrows: Vec<TimelineVirtualRow> = Vec::with_capacity(user_positions.len() + 2);
+    if show_load_earlier {
+        vrows.push(TimelineVirtualRow::LoadEarlier);
+    }
+    let orphan_end = user_positions.first().copied().unwrap_or(items.len());
+    if orphan_end > 0 {
+        vrows.push(TimelineVirtualRow::OrphanLead(orphan_end));
+    }
+    for (pos_idx, &turn_start) in user_positions.iter().enumerate() {
+        let turn_end = user_positions
+            .get(pos_idx + 1)
+            .copied()
+            .unwrap_or(items.len());
+        vrows.push(TimelineVirtualRow::Turn {
+            start: turn_start,
+            end: turn_end,
+            id: items[turn_start].id().to_owned(),
+            is_last: pos_idx + 1 == user_positions.len(),
+        });
+    }
+
+    let mut key_ver_h = std::collections::hash_map::DefaultHasher::new();
+    s.persisted.compact_chat.hash(&mut key_ver_h);
+    thread_id.hash(&mut key_ver_h);
+    for vr in &vrows {
+        match vr {
+            TimelineVirtualRow::LoadEarlier => 0u8.hash(&mut key_ver_h),
+            TimelineVirtualRow::OrphanLead(_) => 1u8.hash(&mut key_ver_h),
+            TimelineVirtualRow::Turn { id, .. } => {
+                2u8.hash(&mut key_ver_h);
+                id.hash(&mut key_ver_h);
+            }
+        }
+    }
+    let key_ver = key_ver_h.finish();
+    let row_height = if popout.is_some() {
+        260.0
+    } else {
+        s.active_timeline_row_height_hint
+    };
+    let row_count = vrows.len();
+    let rows_rc = Rc::new(vrows);
+    let rows_key = Rc::clone(&rows_rc);
+    let rows_build = Rc::clone(&rows_rc);
+    let rows_vis = Rc::clone(&rows_rc);
+    let k_cloned = chat_k.clone();
+    let list_key = if popout.is_some() {
+        "popout-turns/"
+    } else {
+        "timeline-turns/"
+    };
+    let popout = popout.map(str::to_owned);
+
+    // Keep `load-earlier-wrap` (with `.no_scroll_anchor()`) inside `timeline-turns/{tid}`
+    // so Rune's virtual-list prepend anchoring holds the first real `turn/{id}` in place
+    // even when the user is scrolled all the way to `offset_y == 0.0`.
+    let turns_list = col()
+        .key(format!("{list_key}{thread_id}"))
+        .w_full()
+        .gap(message_gap(s))
+        .growth(GrowthSpec::default())
+        .virtual_rows_version(key_ver);
+    let turns_list = if popout.is_some() {
+        turns_list
+    } else {
+        turns_list
+            // The end of the turn before one the minimap jumped to doesn't count as on screen.
+            .visible_rows_inset(crate::app::MINIMAP_JUMP_TOP - message_gap(s) * 0.5, 0.0)
+            .on_visible_rows_detail(move |st: &mut AppState, rows| {
+                let range = rows.overlapping;
+                let start = range.start.min(rows_vis.len());
+                let end = range.end.min(rows_vis.len());
+                let ids: Vec<String> = rows_vis[start..end]
+                    .iter()
+                    .filter_map(|vr| match vr {
+                        TimelineVirtualRow::Turn { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                st.set_minimap_visible_turn_range(&ids)
+            })
+    };
+    turns_list.virtual_rows(
+        row_count,
+        row_height,
+        move |_st: &AppState, i| rows_key[i].key(),
+        move |st: &AppState, i| {
+            let entry = &rows_build[i];
+            let (live_items, feed) = match popout.as_deref() {
+                Some(id) => (
+                    st.timelines.get(id).map(Vec::as_slice).unwrap_or_default(),
+                    Feed {
+                        thread: st.thread_by_id(id),
+                        main: false,
+                        width: feed_w,
+                    },
+                ),
+                None => (st.active_timeline(), Feed::main(st, feed_w)),
+            };
+            let built = match entry {
+                TimelineVirtualRow::LoadEarlier => load_earlier_row(st, &k_cloned),
+                TimelineVirtualRow::OrphanLead(end_idx) => {
+                    let clamped = (*end_idx).min(live_items.len());
+                    let lead = col().w_full().gap(message_gap(st));
+                    let slice = &live_items[..clamped];
+                    // Without a message on screen yet, the run in progress is up here.
+                    if has_active_turn && clamped == live_items.len() {
+                        append_active_timeline_slice(lead, st, feed, slice, &k_cloned)
+                    } else {
+                        append_completed_timeline_slice(lead, st, feed, slice, &k_cloned)
+                    }
+                }
+                TimelineVirtualRow::Turn {
+                    start,
+                    end,
+                    id: _,
+                    is_last,
+                } => {
+                    if *start >= live_items.len() {
+                        return el();
+                    }
+                    let clamped_end = (*end).min(live_items.len());
+                    render_turn_block(
+                        st,
+                        feed,
+                        &live_items[*start..clamped_end],
+                        *is_last && has_active_turn,
+                        &scroll_root_key,
+                        &k_cloned,
+                    )
+                }
+            };
+            list_row(list_key, &entry.key(), built)
+        },
+    )
+}
+
+/// A row of a long thread, of which only those on screen are built.
+#[derive(Clone)]
+enum TimelineVirtualRow {
+    LoadEarlier,
+    OrphanLead(usize),
+    Turn {
+        start: usize,
+        end: usize,
+        id: String,
+        is_last: bool,
+    },
+}
+
+impl TimelineVirtualRow {
+    fn key(&self) -> Cow<'static, str> {
+        match self {
+            TimelineVirtualRow::LoadEarlier => Cow::Borrowed("load-earlier-wrap"),
+            TimelineVirtualRow::OrphanLead(_) => Cow::Borrowed("timeline-orphan-lead"),
+            TimelineVirtualRow::Turn { id, .. } => Cow::Owned(format!("turn/{id}")),
+        }
+    }
+}
+
+/// Renders live isolated-worktree provisioning progress (`subscribeWorktreeSetup`):
+/// `check-project -> fetch -> checkout -> submodules -> setup-script -> agent` + Cancel button.
+pub(super) fn render_worktree_setup_card(s: &AppState, k: &Kit) -> Option<El> {
+    let snap = s.active_worktree_setup()?;
+    let c = &k.c;
+    let is_failed = snap.phase == "failed";
+    let title = if is_failed {
+        "Worktree setup failed"
+    } else {
+        "Setting up worktree…"
+    };
+    let subtitle = snap
+        .branch
+        .as_deref()
+        .or(snap.base_ref.as_deref())
+        .unwrap_or("");
+
+    let mut hdr = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(if is_failed {
+            icon(&ICON_BRANCH, 13.5).color(c.danger.fg)
+        } else {
+            loading_spinner(13.5, c.text_accent)
+        })
+        .child(
+            text(title)
+                .font(k.ty.ui_medium)
+                .color(if is_failed { c.danger.fg } else { c.text_base }),
+        );
+    if !subtitle.is_empty() {
+        hdr = hdr.child(
+            text(subtitle.to_owned())
+                .font(k.ty.small.mono())
+                .color(c.text_muted)
+                .truncate()
+                .shrink(),
+        );
+    }
+    hdr = hdr.child(el().grow(1.0));
+    if !is_failed {
+        hdr = hdr.child(
+            small_button("worktree-setup-cancel", "Cancel", ButtonVariant::Ghost)
+                .on_press(|s: &mut AppState| s.cancel_active_worktree_setup())
+                .build(k),
+        );
+    }
+
+    let mut stages_col = col().w_full().gap(5.0);
+    for stage in &snap.stages {
+        if stage.status == "skipped" {
+            continue;
+        }
+        let (badge_color, marker) = match stage.status.as_str() {
+            "done" => (c.success.fg, "✓"),
+            "running" => (c.text_accent, "●"),
+            "warning" => (c.warning.fg, "!"),
+            "failed" => (c.danger.fg, "×"),
+            _ => (c.text_faint, "○"),
+        };
+        let mut srow = row()
+            .key(format!("wt-stage/{}", stage.id))
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text(marker).font(k.ty.small_medium.mono()).color(badge_color))
+            .child(
+                text(stage.display_label())
+                    .font(if stage.status == "running" {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if stage.status == "pending" {
+                        c.text_faint
+                    } else {
+                        c.text_base
+                    }),
+            );
+        if let Some(pct) = stage.percent {
+            srow = srow.child(
+                text(format!("{pct}%"))
+                    .font(k.ty.small.mono())
+                    .color(c.text_muted),
+            );
+        }
+        if let Some(detail) = stage.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+            srow = srow.child(
+                text(detail.to_owned())
+                    .grow(1.0)
+                    .shrink()
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .truncate(),
+            );
+        }
+        stages_col = stages_col.child(srow);
+        if stage.status == "running"
+            && let Some(last_line) = stage.tail.last().filter(|l| !l.trim().is_empty())
+        {
+            stages_col = stages_col.child(
+                row()
+                    .w_full()
+                    .pl(18.0)
+                    .child(
+                        text(last_line.clone())
+                            .font(k.ty.small.mono())
+                            .color(c.text_faint)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    let mut card = col()
+        .key("worktree-setup-card")
+        .w_full()
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(
+            1.0,
+            if is_failed {
+                c.danger.fg.alpha(0.45)
+            } else {
+                c.border_base
+            },
+        )
+        .child(hdr)
+        .child(stages_col);
+
+    if let Some(err) = snap.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        card = card.child(
+            text(err.to_owned())
+                .font(k.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+    if is_failed && s.can("orchestration:operate") {
+        let sk = &crate::ui::custom::kit::solid(k);
+        card = card.child(
+            row()
+                .key("worktree-setup-recovery")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    small_button("worktree-setup-retry", "Retry", ButtonVariant::Contrast)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.retry_failed_worktree();
+                            s.apply_pending_layout_effects(tx);
+                        })
+                        .build(sk),
+                )
+                .child(
+                    small_button(
+                        "worktree-setup-to-draft",
+                        "Return to draft",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState, tx: &mut Tx| {
+                        s.return_failed_worktree_to_draft();
+                        s.apply_pending_layout_effects(tx);
+                    })
+                    .build(sk),
+                ),
+        );
+    }
+    Some(card)
+}
+
+/// Height of the "Scroll to end" pill, and its distance from the composer below it.
+const JUMP_PILL_H: f32 = 26.0;
+const JUMP_PILL_BOTTOM: f32 = 14.0;
+
+enum SelectionQuoteMode {
+    Cite {
+        anchor: [f32; 4],
+        can_side_chat: bool,
+    },
+    PopoutQuote,
+}
+
+fn render_selection_quote_pill(
+    passage: &crate::app::SelectedAssistantPassage,
+    mode: SelectionQuoteMode,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let dark = is_dark(k);
+    let popout = matches!(mode, SelectionQuoteMode::PopoutQuote);
+    let can_side_chat = matches!(
+        mode,
+        SelectionQuoteMode::Cite {
+            can_side_chat: true,
+            ..
+        }
+    );
+    let item_radius = if popout { 999.0 } else { 7.0 };
+    let side_val = passage.text.clone();
+    let copy_val = passage.text.clone();
+
+    let primary_btn = match mode {
+        SelectionQuoteMode::Cite { anchor, .. } => row()
+            .key("selection-quote-reply")
+            .role("button")
+            .label("Cite selection in composer")
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(item_radius)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.open_citation_editor_from_selection(anchor, tx);
+            })
+            .child(icon(&ICON_QUOTE, 11.5).color(c.bg_accent))
+            .child(text("Cite").font(k.ty.small_medium).color(c.text_base)),
+        SelectionQuoteMode::PopoutQuote => {
+            let quote_owner = passage.thread_id.clone();
+            let quote_val = passage.text.clone();
+            row()
+                .key("selection-quote-reply")
+                .role("button")
+                .label("Quote in reply")
+                .h(24.0)
+                .px(9.0)
+                .gap(5.0)
+                .radius(item_radius)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.quote_text_into_thread(&quote_owner, &quote_val, tx);
+                })
+                .child(icon(&ICON_QUOTE, 11.5).color(c.bg_accent))
+                .child(text("Quote").font(k.ty.small_medium).color(c.text_base))
+        }
+    };
+
+    row()
+        .key("selection-quote-toolbar")
+        .keeps_text_selection()
+        .h(32.0)
+        .px(if popout { 5.0 } else { 6.0 })
+        .gap(2.0)
+        .center_y()
+        .radius(if popout { 999.0 } else { 10.0 })
+        .fill(c.layer_01.alpha(0.98))
+        .border(1.0, if popout { c.border_strong } else { c.border_base })
+        .drop_shadow(
+            0.0,
+            6.0,
+            18.0,
+            Color::BLACK.alpha(if dark {
+                0.45
+            } else if popout {
+                0.16
+            } else {
+                0.14
+            }),
+        )
+        .child(primary_btn)
+        .children(can_side_chat.then(|| v_rule(k).h(14.0)))
+        .children(can_side_chat.then(|| {
+            row()
+                .key("selection-quote-side-chat")
+                .role("button")
+                .label("Ask about selection in side chat")
+                .h(24.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(item_radius)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.ask_quote_in_side_chat(&side_val);
+                    tx.clear_text_selection();
+                })
+                .child(icon(&ICON_COMPOSE, 11.5).color(c.text_muted))
+                .child(text("Side chat").font(k.ty.small_medium).color(c.text_base))
+        }))
+        .child(v_rule(k).h(14.0))
+        .child(
+            row()
+                .key("selection-quote-copy")
+                .role("button")
+                .label("Copy selection")
+                .h(24.0)
+                .px(8.0)
+                .gap(if popout { 4.0 } else { 5.0 })
+                .radius(item_radius)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.copy(copy_val.clone());
+                    s.selected_assistant_quote = None;
+                    if popout {
+                        s.set_notice_banner("Copied selection to clipboard");
+                    } else {
+                        tx.clear_text_selection();
+                    }
+                })
+                .child(icon(&ICON_COPY, if popout { 11.0 } else { 11.5 }).color(c.text_muted))
+                .child(text("Copy").font(k.ty.small).color(c.text_muted)),
+        )
+        .child(
+            close_icon_btn(22.0, "Dismiss selection toolbar", k)
+                .key("selection-quote-dismiss")
+                .radius(item_radius)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.selected_assistant_quote = None;
+                    tx.clear_text_selection();
+                }),
+        )
+}
+
+fn pinned_selection_quote_toolbar(pill: El, right: f32, bottom: f32) -> El {
+    row()
+        .key("selection-quote-toolbar-wrap")
+        .pin(Some(0.0), None, Some(right), Some(bottom))
+        .justify_center()
+        .child(pill)
+}
+
+/// Floating selection action toolbar anchored directly over the highlighted assistant text
+/// (`Cx::selection_rects()` + `El::keeps_text_selection()`). Clicking `Cite` opens Electron's
+/// inline comment popover right over the selection while preserving the blue highlight mark.
+/// When no live selection rect is active, `chat_workspace` renders the same pill centered over
+/// the messages column above any "Scroll to end" pill.
+pub fn mount_selection_quote_toolbar(
+    s: &AppState,
+    anchor_rect: Option<[f32; 4]>,
+    win_w: f32,
+    win_h: f32,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let Some([ax, ay, aw, ah]) = anchor_rect else {
+        return;
+    };
+    if !s.on_threads_page() || s.citation_editor.is_some() {
+        return;
+    }
+    let active_rp_tid = s
+        .is_right_panel_open()
+        .then(|| s.active_right_panel_thread_id())
+        .flatten();
+    let Some(passage) = s.selected_assistant_quote.as_ref().filter(|p| {
+        !p.text.trim().is_empty()
+            && (p.thread_id.is_empty()
+                || s.selected_thread.as_deref() == Some(p.thread_id.as_str())
+                || active_rp_tid == Some(p.thread_id.as_str()))
+    }) else {
+        return;
+    };
+    let is_main_thread = passage.thread_id.is_empty()
+        || s.selected_thread.as_deref() == Some(passage.thread_id.as_str());
+
+    let pill = render_selection_quote_pill(
+        passage,
+        SelectionQuoteMode::Cite {
+            anchor: [ax, ay, aw, ah],
+            can_side_chat: is_main_thread,
+        },
+        k,
+    );
+    let est_w = if is_main_thread { 248.0_f32 } else { 156.0_f32 };
+    let left = (ax + aw * 0.5 - est_w * 0.5).clamp(12.0, (win_w - est_w - 12.0).max(12.0));
+    let above_y = ay - 40.0;
+    let top = if above_y >= 52.0 {
+        above_y
+    } else {
+        (ay + ah + 8.0).min((win_h - 48.0).max(52.0))
+    };
+    layer.push(
+        row()
+            .key("selection-quote-toolbar-wrap")
+            .pin(Some(left), Some(top), None, None)
+            .child(pill),
+    );
+}
+
+/// Fallback selection toolbar for the main thread and right-panel side chats / subagents when no
+/// live selection rect is active.
+pub(crate) fn fallback_selection_quote_toolbar(
+    s: &AppState,
+    thread_id: &str,
+    has_selection_anchor: bool,
+    can_side_chat: bool,
+    right: f32,
+    bottom: f32,
+    k: &Kit,
+) -> Option<El> {
+    if has_selection_anchor || s.citation_editor.is_some() {
+        return None;
+    }
+    let passage = s.selected_assistant_quote.as_ref().filter(|quote| {
+        !quote.text.trim().is_empty()
+            && (quote.thread_id == thread_id || (can_side_chat && quote.thread_id.is_empty()))
+    })?;
+    Some(pinned_selection_quote_toolbar(
+        render_selection_quote_pill(
+            passage,
+            SelectionQuoteMode::Cite {
+                anchor: [0.0; 4],
+                can_side_chat,
+            },
+            k,
+        ),
+        right,
+        bottom,
+    ))
+}
+
+/// Floating quote-reply toolbar displayed over a popout thread whose assistant reply has selected
+/// text.
+pub(crate) fn selection_quote_toolbar(
+    s: &AppState,
+    thread_id: &str,
+    right: f32,
+    bottom: f32,
+    k: &Kit,
+) -> Option<El> {
+    let quote = s
+        .selected_assistant_quote
+        .as_ref()
+        .filter(|quote| quote.thread_id == thread_id && !quote.text.trim().is_empty())?;
+    Some(pinned_selection_quote_toolbar(
+        render_selection_quote_pill(quote, SelectionQuoteMode::PopoutQuote, k),
+        right,
+        bottom,
+    ))
+}
+
+/// Floating inline citation comment popover matching Electron's `AssistantCitationCommentEditor`:
+/// anchored directly above the highlighted selection (growing upward as comment text wraps),
+/// with optional voice dictation, `Cancel`, blue `Save ↵`, and outlined `Send ⌘↵`.
+pub fn mount_citation_comment_popover(
+    s: &AppState,
+    win_w: f32,
+    win_h: f32,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let Some(ed) = s.citation_editor.as_ref() else {
+        return;
+    };
+    let c = &k.c;
+    let dark = is_dark(k);
+    let can_operate = s.can("orchestration:operate");
+    let listening = s.speech_listening && s.dictating_citation();
+    let pop_w = 344.0_f32.min((win_w - 24.0).max(240.0));
+
+    let comment_k = crate::ui::composer::flush_textarea_kit(k);
+    let comment_input = TextArea::new(&s.citation_comment_input)
+        .plain()
+        .width(None)
+        .placeholder("Add an optional comment...")
+        .auto_grow(2, 6)
+        .max_height(136.0)
+        .scroll_bar(true)
+        .on_edit(|s: &mut AppState| &mut s.citation_comment_input)
+        .on_key_preview(|s: &mut AppState, ev, tx| {
+            if ev.key == Key::Escape {
+                s.cancel_citation_editor(tx);
+                return true;
+            }
+            if ev.key == Key::Enter && !ev.mods.shift && !ev.mods.alt {
+                if ev.mods.cmd || ev.mods.ctrl {
+                    if s.can("orchestration:operate") {
+                        s.save_and_send_citation_editor(tx);
+                    } else {
+                        s.save_citation_editor(tx);
+                    }
+                } else {
+                    s.save_citation_editor(tx);
+                }
+                return true;
+            }
+            false
+        })
+        .build(&comment_k)
+        .py(2.0)
+        .key("citation-comment-input");
+
+    let mic_btn = if listening {
+        voice_listening_pill("citation-comment-mic", s.speech_level, false, k)
+    } else {
+        icon_tile(28.0, 7.0, "Dictate comment", &ICON_MIC, 14.0, c.text_muted, k)
+            .key("citation-comment-mic")
+            .on_press(|s: &mut AppState| s.toggle_speech_dictation())
+    };
+
+    let cancel_btn = row()
+        .key("citation-comment-cancel")
+        .role("button")
+        .label("Cancel citation")
+        .h(28.0)
+        .px(9.0)
+        .radius(8.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.cancel_citation_editor(tx);
+        })
+        .child(text("Cancel").font(k.ty.small_medium).color(c.text_muted));
+
+    let save_btn = row()
+        .key("citation-comment-save")
+        .role("button")
+        .label("Save citation comment (Enter)")
+        .h(28.0)
+        .px(11.0)
+        .gap(4.0)
+        .radius(8.0)
+        .center()
+        .cursor(Cursor::Pointer)
+        .fill(c.bg_accent)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.save_citation_editor(tx);
+        })
+        .child(text("Save").font(k.ty.small_medium).color(Color::WHITE))
+        .child(text("↵").font(k.ty.small).color(Color::WHITE.alpha(0.85)));
+
+    let mut actions = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(mic_btn)
+        .child(el().grow(1.0))
+        .child(cancel_btn)
+        .child(save_btn);
+
+    if can_operate {
+        let send_btn = row()
+            .key("citation-comment-send")
+            .role("button")
+            .label("Save and send citation (⌘Enter)")
+            .h(28.0)
+            .px(10.0)
+            .gap(4.0)
+            .radius(8.0)
+            .center()
+            .cursor(Cursor::Pointer)
+            .fill(c.layer_02)
+            .border(1.0, c.border_strong)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.save_and_send_citation_editor(tx);
+            })
+            .child(text("Send").font(k.ty.small_medium).color(c.text_strong))
+            .child(text("⌘↵").font(k.ty.small).color(c.text_muted));
+        actions = actions.child(send_btn);
+    }
+
+    let card = col()
+        .key("citation-comment-popover")
+        .w(pop_w)
+        .px(12.0)
+        .py(11.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01.alpha(0.99))
+        .border(1.0, c.border_base)
+        .drop_shadow(
+            0.0,
+            10.0,
+            28.0,
+            Color::BLACK.alpha(if dark { 0.56 } else { 0.2 }),
+        )
+        .child(comment_input)
+        .child(actions);
+
+    let [ax, ay, aw, ah] = ed.anchor_rect;
+    let has_anchor = aw > 0.0 || ah > 0.0 || ax > 0.0 || ay > 0.0;
+    let positioned = if has_anchor {
+        let left = ax.clamp(12.0, (win_w - pop_w - 12.0).max(12.0));
+        if ay >= 176.0 {
+            let bottom = (win_h - (ay - 10.0)).max(16.0);
+            col()
+                .key("citation-comment-wrap")
+                .pin(Some(left), None, None, Some(bottom))
+                .child(card)
+        } else {
+            let top = (ay + ah + 10.0).min((win_h - 140.0).max(52.0));
+            col()
+                .key("citation-comment-wrap")
+                .pin(Some(left), Some(top), None, None)
+                .child(card)
+        }
+    } else {
+        row()
+            .key("citation-comment-wrap")
+            .pin(Some(0.0), None, Some(0.0), Some(144.0))
+            .justify_center()
+            .child(card)
+    };
+
+    layer.push(
+        el().key("citation-comment-backdrop")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .wheel_passes_below()
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.cancel_citation_editor(tx);
+            }),
+    );
+    layer.push(positioned);
+}
+
+/// The find bar's `(right inset, width)`: beside the details card when there is room for both,
+/// otherwise over it, and never past the stage's left edge.
+pub(crate) fn find_bar_frame(stage_w: f32, details_card_open: bool) -> (f32, f32) {
+    const EDGE: f32 = 10.0;
+    let width = (stage_w - 2.0 * EDGE).clamp(0.0, 316.0);
+    let right: f32 = if details_card_open { 310.0 } else { 18.0 };
+    (right.min(stage_w - width - EDGE).max(EDGE), width)
+}
+
+pub(super) fn render_thread_find_bar(
+    s: &AppState,
+    details_card_open: bool,
+    stage_w: f32,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let dark = is_dark(k);
+    let matches = s.thread_find_matches();
+    let has_query = !s.thread_find_query.text.trim().is_empty();
+    let count_text = if !has_query {
+        String::new()
+    } else if matches.is_empty() {
+        "0 / 0".to_owned()
+    } else {
+        let cur = s.thread_find_active_idx.min(matches.len() - 1) + 1;
+        format!("{cur} / {}", matches.len())
+    };
+    let count_color = if has_query && matches.is_empty() {
+        c.danger.fg
+    } else {
+        c.text_faint
+    };
+    let (right_offset, width) = find_bar_frame(stage_w, details_card_open);
+
+    let input = TextInput::new(&s.thread_find_query)
+        .placeholder("Find in thread…")
+        .plain()
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.thread_find_query)
+        .on_change(|s: &mut AppState, tx: &mut Tx| {
+            s.thread_find_on_query_change();
+            s.apply_pending_layout_effects(tx);
+        })
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            let step = if tx.mods().shift { -1 } else { 1 };
+            s.thread_find_step(step);
+            s.apply_pending_layout_effects(tx);
+        })
+        // The field would otherwise take the first Esc to give up focus.
+        .on_key_preview(|s: &mut AppState, ev, tx| {
+            let escape = ev.key == rune::Key::Escape;
+            if escape {
+                s.close_thread_find();
+                s.apply_pending_layout_effects(tx);
+            }
+            escape
+        })
+        .build(k)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .key("thread-find-input");
+
+    let mut bar = row()
+        .key("thread-find-bar")
+        .pin(None, Some(10.0), Some(right_offset), None)
+        .w(width)
+        .h(36.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(10.0)
+        .fill(c.layer_01.alpha(0.97))
+        .border(1.0, c.border_base)
+        .drop_shadow(
+            0.0,
+            6.0,
+            18.0,
+            Color::BLACK.alpha(if dark { 0.45 } else { 0.14 }),
+        )
+        .child(icon(&ICON_SEARCH, 13.0).color(c.text_faint))
+        .child(input);
+
+    if !count_text.is_empty() {
+        bar = bar.child(
+            text(count_text)
+                .font(k.ty.small.mono())
+                .color(count_color),
+        );
+    }
+
+    let can_nav = !matches.is_empty();
+    let nav_btn = |key: &'static str, label: &'static str, glyph: &'static rune::Icon, step: isize| {
+        let color = if can_nav {
+            c.text_muted
+        } else {
+            c.text_faint.alpha(0.45)
+        };
+        icon_tile(22.0, 5.0, label, glyph, 12.0, color, k)
+            .key(key)
+            .cursor(if can_nav {
+                Cursor::Pointer
+            } else {
+                Cursor::Default
+            })
+            .hover_fill(if can_nav {
+                c.layer_02
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.thread_find_step(step);
+                s.apply_pending_layout_effects(tx);
+            })
+    };
+    bar.child(nav_btn(
+        "thread-find-prev",
+        "Previous match (⌘⇧G)",
+        &ICON_CHEVRON_UP,
+        -1,
+    ))
+    .child(nav_btn(
+        "thread-find-next",
+        "Next match (⌘G)",
+        &ICON_CHEVRON_DOWN,
+        1,
+    ))
+    .child(
+        close_icon_btn(22.0, "Close find (Esc)", k)
+            .key("thread-find-close")
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.close_thread_find();
+                s.apply_pending_layout_effects(tx);
+            }),
+    )
+}
+
+/// Floating Electron-style `PullRequestLinkPreview` card anchored above a hovered inline PR link
+/// in chat or PR markdown (`acme/orders-core-rs #222 · Merged`, title, author + `opened 1d ago`).
+pub fn mount_pr_link_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(hover) = s.pr_link_hover.active.as_ref() else {
+        return;
+    };
+    let c = &k.c;
+    let preview = s.resolve_pr_link_preview(&hover.repository, hover.number);
+    let loading = s.pr_link_preview_in_flight.contains(&hover.key);
+
+    let repo_label = preview
+        .as_ref()
+        .map(|p| p.repository.as_str())
+        .filter(|r| !r.is_empty())
+        .unwrap_or(hover.repository.as_str());
+    let num = preview.as_ref().map(|p| p.number).filter(|&n| n > 0).unwrap_or(hover.number);
+
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(repo_label.to_owned())
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(format!("#{num}"))
+                .shrink_by(0.0)
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+
+    if let Some(p) = preview.as_ref() {
+        let look = pr_look(Some(p.state.as_str()), p.is_draft, k);
+        header = header
+            .child(text("·").font(k.ty.small).color(c.text_faint))
+            .child(
+                row()
+                    .shrink_by(0.0)
+                    .gap(4.0)
+                    .center_y()
+                    .child(icon(look.icon, 12.0).color(look.color))
+                    .child(text(look.label).font(k.ty.small).color(c.text_muted)),
+            );
+    }
+
+    let open_url = hover.url.clone();
+    let mut body = col()
+        .key("pr-link-hover-body")
+        .role("button")
+        .label(format!("Open pull request {repo_label} #{num}"))
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .gap(6.0)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.handle_markdown_link_tx(&open_url, tx);
+        })
+        .child(header);
+
+    if let Some(p) = preview.as_ref() {
+        if !p.title.trim().is_empty() {
+            body = body.child(
+                text(p.title.clone())
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .wrap(),
+            );
+        }
+        let author_text = p.author.as_ref().map(|a| {
+            if let Some(name) = a.name.as_deref().map(str::trim).filter(|n| !n.is_empty())
+                && !name.eq_ignore_ascii_case(&a.login)
+            {
+                format!("{name} (@{})", a.login)
+            } else {
+                format!("@{}", a.login)
+            }
+        });
+        let opened_rel = (!p.created_at.trim().is_empty())
+            .then(|| format_relative_time_at(&p.created_at, s.clock_now_secs()))
+            .filter(|r| !r.is_empty());
+
+        if author_text.is_some() || opened_rel.is_some() {
+            let mut footer = row().w_full().pt(2.0).gap(6.0).center_y();
+            if let Some(author_lbl) = author_text {
+                let login = p
+                    .author
+                    .as_ref()
+                    .map(|a| a.login.as_str())
+                    .unwrap_or("g");
+                let initial = login
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_ascii_uppercase()
+                    .to_string();
+                let hue = project_hue(login);
+                let tint = oklch(0.74, 0.14, hue);
+                let mut av_font = k.ty.small_medium;
+                av_font.size = 9.0;
+                footer = footer
+                    .child(
+                        row()
+                            .size(16.0, 16.0)
+                            .radius(999.0)
+                            .center()
+                            .shrink_by(0.0)
+                            .fill(tint.alpha(0.22))
+                            .child(text(initial).font(av_font).color(tint)),
+                    )
+                    .child(
+                        text(author_lbl)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    );
+            }
+            if let Some(rel) = opened_rel {
+                let opened_str = if rel == "now" {
+                    "opened just now".to_owned()
+                } else {
+                    format!("opened {rel} ago")
+                };
+                if p.author.is_some() {
+                    footer = footer.child(text("·").font(k.ty.small).color(c.text_faint));
+                }
+                footer = footer.child(
+                    text(opened_str)
+                        .shrink_by(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                );
+            }
+            body = body.child(footer);
+        }
+    } else if loading {
+        body = body.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(loading_spinner(12.0, c.text_faint))
+                .child(
+                    text("Loading pull request preview…")
+                        .font(k.ty.small)
+                        .color(c.text_faint),
+                ),
+        );
+    } else {
+        body = body.child(
+            text("Click to open pull request")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+
+    HoverCard::new("pr-link-hover")
+        .anchor_rect(hover.rect)
+        .placement(Placement::Top)
+        .gutter(8.0)
+        .width(320.0)
+        .label(format!("Pull request {repo_label} #{num}"))
+        .open(true)
+        .on_hover(|s: &mut AppState, over| s.on_pr_link_hover_card_hover(over))
+        .child(body)
+        .build_overlay(k, layer);
+}

@@ -1,0 +1,4 @@
+[env]
+# Tests draw the whole window on threads of their own, which get 2 MB by default. The app draws it
+# on the main thread, which has 8 MB.
+RUST_MIN_STACK = "8388608"

@@ -1,0 +1,246 @@
+#![forbid(unsafe_code)]
+
+//! Which threads finished something the user hasn't seen.
+//!
+//! The server keeps up to when each thread was seen, so that reading one on any device counts on
+//! all of them. For a server too old for that, r3 keeps it on disk for itself.
+
+use super::{AppState, OtherServer, ThreadShell};
+use crate::protocol::{ThreadChange, iso8601_utc_from_epoch_ms, parse_iso8601_utc_ms};
+
+fn time_of(at: &Option<String>) -> Option<i64> {
+    at.as_deref().and_then(parse_iso8601_utc_ms)
+}
+
+/// Whether the latest run ended without anything to look at.
+fn has_nothing_to_show(thread: &ThreadShell) -> bool {
+    thread.latest_run_quiet == Some(true)
+        || matches!(thread.effective_runtime_status(), "interrupted" | "cancelled")
+}
+
+impl AppState {
+    /// Whether the server keeps track of what was seen.
+    pub fn server_tracks_visits(&self) -> bool {
+        self.environment.capabilities.thread_visited_tracking == Some(true)
+    }
+
+    fn seen_until(&self, thread: &ThreadShell) -> Option<i64> {
+        if !self.server_tracks_visits() {
+            let at = self.persisted.thread_last_visited_at.get(&thread.id)?;
+            return parse_iso8601_utc_ms(at);
+        }
+        let on_server = time_of(&thread.last_visited_at);
+        match self.queued_change(&thread.id, true).map(|q| &q.change) {
+            Some(ThreadChange::Visit { at, .. }) => on_server.max(parse_iso8601_utc_ms(at)),
+            Some(ThreadChange::MarkUnread) => {
+                time_of(&thread.latest_run_completed_at).map(|at| at - 1).or(on_server)
+            }
+            _ => on_server,
+        }
+    }
+
+    /// `None` when the thread never finished anything, or was never opened.
+    pub(super) fn finished_after_last_visit(&self, thread: &ThreadShell) -> Option<bool> {
+        let finished = time_of(&thread.latest_run_completed_at)?;
+        let seen = self.seen_until(thread)?;
+        Some(finished > seen && !has_nothing_to_show(thread))
+    }
+
+    /// The same for a thread of a server that isn't open.
+    pub(super) fn finished_after_last_visit_elsewhere(
+        &self,
+        server: &OtherServer,
+        thread: &ThreadShell,
+    ) -> Option<bool> {
+        let finished = time_of(&thread.latest_run_completed_at)?;
+        let seen = if server.tracks_visits() {
+            time_of(&thread.last_visited_at)?
+        } else {
+            parse_iso8601_utc_ms(self.persisted.thread_last_visited_at.get(&thread.id)?)?
+        };
+        Some(finished > seen && !has_nothing_to_show(thread))
+    }
+
+    pub(super) fn completed_after_last_visit(&self, thread: &ThreadShell) -> bool {
+        self.finished_after_last_visit(thread) == Some(true)
+    }
+
+    /// Whether the user has this thread in front of them right now.
+    fn is_looking_at(&self, thread_id: &str) -> bool {
+        self.focused_popout_windows.contains(thread_id)
+            || (self.window_focused
+                && (self.selected_thread.as_deref() == Some(thread_id)
+                    || self.is_side_chat_actively_visible(thread_id)))
+    }
+
+    /// The user opened the thread.
+    pub(super) fn mark_thread_opened(&mut self, thread_id: &str) {
+        self.see_thread(thread_id, true);
+    }
+
+    /// The user has seen all there is in the thread.
+    pub fn mark_thread_visited(&mut self, thread_id: &str) {
+        self.see_thread(thread_id, false);
+    }
+
+    fn see_thread(&mut self, thread_id: &str, opened: bool) {
+        self.thread_completed_unseen.remove(thread_id);
+        let row = self.thread_by_id(thread_id);
+        let finished = row.and_then(|t| time_of(&t.latest_run_completed_at));
+        // A clock that is behind the server's must not leave what just finished unseen.
+        let at = iso8601_utc_from_epoch_ms(self.adjusted_epoch_ms().max(finished.unwrap_or(0)));
+        if !self.server_tracks_visits() {
+            self.persisted.thread_last_visited_at.insert(thread_id.to_owned(), at);
+            self.save_persisted();
+            return;
+        }
+        let news = row.is_some_and(|t| {
+            let seen = self.seen_until(t);
+            seen.is_none() || finished > seen
+        });
+        if row.is_some() && (opened || news) && !self.draft_threads.contains(thread_id) {
+            let change = ThreadChange::Visit { at, opened };
+            self.show_reading(thread_id, &change);
+            self.change_thread(thread_id, change);
+        }
+    }
+
+    pub fn can_mark_unread(&self, thread: &ThreadShell) -> bool {
+        !self.server_tracks_visits() || thread.latest_run_completed_at.is_some()
+    }
+
+    pub fn mark_thread_unread(&mut self, thread_id: &str) {
+        self.close_thread_context_menu();
+        if !self.thread_by_id(thread_id).is_some_and(|t| self.can_mark_unread(t)) {
+            return;
+        }
+        if self.server_tracks_visits() {
+            self.show_reading(thread_id, &ThreadChange::MarkUnread);
+            self.change_thread(thread_id, ThreadChange::MarkUnread);
+        } else {
+            self.thread_completed_unseen.insert(thread_id.to_owned());
+            self.persisted.thread_last_visited_at.remove(thread_id);
+            self.save_persisted();
+        }
+        self.sync_dock_badge();
+        self.about_thread(thread_id, |s| s.set_notice_banner("Marked thread unread"));
+    }
+
+    /// Shows a thread as read or unread, as the server will have it.
+    pub(super) fn show_reading(&mut self, thread_id: &str, change: &ThreadChange) {
+        let Some(row) = self.thread_by_id_mut(thread_id) else { return };
+        match change {
+            ThreadChange::Visit { at, .. } => {
+                if time_of(&row.last_visited_at) < parse_iso8601_utc_ms(at) {
+                    row.last_visited_at = Some(at.clone());
+                }
+                self.thread_completed_unseen.remove(thread_id);
+            }
+            ThreadChange::MarkUnread => {
+                if let Some(finished) = time_of(&row.latest_run_completed_at) {
+                    row.last_visited_at = Some(iso8601_utc_from_epoch_ms(finished - 1));
+                }
+                self.thread_completed_unseen.insert(thread_id.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    /// A thread's run is over: the user has seen that if they are looking at it.
+    pub(super) fn note_finished_run(&mut self, thread_id: &str) {
+        if self.is_looking_at(thread_id) {
+            self.mark_thread_visited(thread_id);
+        } else if !self.thread_by_id(thread_id).is_some_and(has_nothing_to_show) {
+            self.thread_completed_unseen.insert(thread_id.to_owned());
+        }
+    }
+
+    /// The user came back to a window: what finished in it meanwhile is seen now.
+    pub(super) fn see_threads_on_screen(&mut self) {
+        let side_chat = self.active_right_panel_side_chat_id().map(str::to_owned);
+        for thread_id in self.selected_thread.clone().into_iter().chain(side_chat) {
+            // One the user marked unread stays that way until it is opened again.
+            let marked_unread = self.thread_by_id(&thread_id).is_some_and(is_marked_unread);
+            let unseen = self.thread_completed_unseen.contains(&thread_id);
+            if unseen && !marked_unread && self.is_looking_at(&thread_id) {
+                self.mark_thread_visited(&thread_id);
+            }
+        }
+    }
+
+    /// Follows what the server says about a thread being seen, on this device or another.
+    pub(super) fn follow_read_state(&mut self, thread_id: &str) {
+        if !self.server_tracks_visits() || self.queued_change(thread_id, true).is_some() {
+            return;
+        }
+        let Some(row) = self.thread_by_id(thread_id) else { return };
+        let first_look = row.last_visited_at.is_none() && self.is_looking_at(thread_id);
+        match self.finished_after_last_visit(row) {
+            _ if first_look => self.mark_thread_visited(thread_id),
+            Some(true) if row.is_working_or_waiting() => {}
+            Some(true) if self.is_looking_at(thread_id) && !is_marked_unread(row) => {
+                self.mark_thread_visited(thread_id);
+            }
+            Some(true) => {
+                self.thread_completed_unseen.insert(thread_id.to_owned());
+            }
+            Some(false) => {
+                self.thread_completed_unseen.remove(thread_id);
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn follow_all_read_states(&mut self) {
+        if !self.server_tracks_visits() {
+            return;
+        }
+        self.hand_over_visits();
+        let (unseen, seen): (Vec<_>, Vec<_>) = self
+            .threads
+            .iter()
+            .filter(|t| !t.is_working_or_waiting())
+            .filter_map(|t| Some((t.id.clone(), self.finished_after_last_visit(t)?)))
+            .partition(|(_, unseen)| *unseen);
+        self.thread_completed_unseen.extend(unseen.into_iter().map(|(id, _)| id));
+        for (id, _) in seen {
+            self.thread_completed_unseen.remove(&id);
+        }
+        if let Some(selected) = self.selected_thread.clone() {
+            self.follow_read_state(&selected);
+        }
+    }
+
+    /// Tells a server that has just learned to keep track of visits about the ones r3 kept.
+    fn hand_over_visits(&mut self) {
+        if self.persisted.thread_last_visited_at.is_empty() {
+            return;
+        }
+        let mut told: Vec<(String, String)> = Vec::new();
+        let mut kept = std::mem::take(&mut self.persisted.thread_last_visited_at);
+        for thread in self.threads.iter().chain(&self.archived_threads) {
+            if let Some(at) = kept.remove(&thread.id)
+                && thread.last_visited_at.is_none()
+                && thread.is_in_inbox()
+                && thread.latest_run_completed_at.is_some()
+            {
+                told.push((thread.id.clone(), at));
+            }
+        }
+        self.persisted.thread_last_visited_at = kept;
+        for (thread_id, at) in told {
+            let change = ThreadChange::Visit { at, opened: false };
+            self.show_reading(&thread_id, &change);
+            self.change_thread(&thread_id, change);
+        }
+        self.save_persisted();
+    }
+}
+
+/// The server marks a thread unread by putting the visit just before the end of its latest run.
+fn is_marked_unread(thread: &ThreadShell) -> bool {
+    match (time_of(&thread.latest_run_completed_at), time_of(&thread.last_visited_at)) {
+        (Some(finished), Some(seen)) => finished - seen == 1,
+        _ => false,
+    }
+}

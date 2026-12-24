@@ -1,0 +1,23 @@
+/target
+.DS_Store
+*.log
+.repos/
+
+# Secrets & local state
+.env
+.env.*
+*.pem
+*.key
+*.p8
+*.p12
+state.json
+warm-cache.json
+thread-pages.json
+drafts.json
+recap-activity.json
+*.kept-*
+
+# Local agent / editor settings
+.claude/settings.local.json
+.codex/
+.t3/

@@ -1,0 +1,593 @@
+#![forbid(unsafe_code)]
+
+mod add_project;
+mod attention;
+mod commit;
+mod palette;
+mod connect;
+mod notifications;
+mod snooze;
+pub(in crate::ui) mod settings;
+
+
+use add_project::mount_add_project;
+pub use commit::mount_confirm_commit;
+use connect::*;
+use palette::*;
+use settings::*;
+
+
+use rune::{El, Tx, col, el, row, text};
+use rune_kit::{
+    ButtonVariant,
+    Dialog, Kit, TextInput,
+};
+use crate::app::{ActiveModal, AppState};
+use crate::ui::theme::{Button, field_kit, loading_spinner, small_prose};
+
+pub(super) fn field_label(label: &str, k: &Kit) -> El {
+    text(label)
+        .font(k.ty.small_medium)
+        .color(k.c.text_muted)
+}
+
+pub(super) fn labeled_field(label: &str, input: El, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(field_label(label, k))
+        .child(input)
+}
+
+pub(super) fn mount_palette_overlay(
+    key: &'static str,
+    header: El,
+    body: El,
+    footer: El,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = &k.c;
+    let card = col()
+        .key(key)
+        .role("dialog")
+        .label(match key {
+            "command-palette" => "Command palette",
+            "add-project" => "Add project",
+            _ => "New thread",
+        })
+        .modal_tx(true, |s: &mut AppState, tx| s.close_picker(tx))
+        .w_full()
+        .max_w((k.ty.ui.size * 46.0).clamp(600.0, 900.0))
+        .min_h(0.0)
+        .shrink()
+        .radius(14.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .drop_shadow(0.0, 16.0, 40.0, rune::Color::BLACK.alpha(0.24))
+        .clip_rounded(14.0)
+        .child(header.shrink_by(0.0))
+        .child(el().key(format!("{key}-header-div")).w_full().h(1.0).fill(c.border_weak))
+        .child(body.min_h(0.0).shrink())
+        .child(el().key(format!("{key}-footer-div")).w_full().h(1.0).fill(c.border_weak))
+        .child(
+            footer
+                .shrink_by(0.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(crate::ui::theme::SCROLL_FADE),
+        );
+
+    let scrim = col()
+        .key(format!("{key}-scrim"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(c.scrim)
+        .items_center()
+        .px(16.0)
+        .pt(rune_kit::shell::toolbar_height(k) + 12.0)
+        .pb(16.0)
+        .child(card);
+
+    layer.push(scrim);
+}
+
+pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<El>) {
+    if let Some((switching, body)) = s.disconnect_prompt() {
+        let (title, action) = if switching {
+            ("Switch servers and discard unsaved work?", "Discard & switch")
+        } else {
+            ("Disconnect and discard unsaved work?", "Discard & disconnect")
+        };
+        Dialog::new("confirm-disconnect", title)
+            .open(true)
+            .width(440.0)
+            .fit()
+            .body_padded(true)
+            .child(text(body).font(k.ty.ui).color(k.c.text_muted).wrap())
+            .footer(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(AppState::cancel_disconnect)
+                            .build(k)
+                            .default_button()
+                            .press_on_return()
+                            .key("confirm-disconnect-cancel"),
+                    )
+                    .child(
+                        Button::new(action)
+                            .destructive()
+                            .on_press(AppState::confirm_disconnect)
+                            .build(k)
+                            .press_on_return()
+                            .key("confirm-disconnect-btn"),
+                    ),
+            )
+            .on_close(AppState::cancel_disconnect)
+            .build(k, layer);
+        return;
+    }
+    if mount_guest_share_dialog(s, k, layer) {
+        return;
+    }
+    mount_approval(s, None, k, layer);
+    if s.active_modal == ActiveModal::PreparingScratch {
+        Dialog::new("preparing-scratch", "Opening a scratch folder…")
+            .open(true)
+            .width(380.0)
+            .fit()
+            .body_padded(true)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(loading_spinner(14.0, k.c.text_muted))
+                    .child(
+                        text("Waiting for the connected server.")
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted),
+                    ),
+            )
+            .footer(
+                Button::new("Cancel")
+                    .on_press(AppState::close_modals)
+                    .build(k)
+                    .key("cancel-scratch"),
+            )
+            .on_close(AppState::close_modals)
+            .build(k, layer);
+        return;
+    }
+    attention::mount_approvals_inbox(s, k, layer);
+    notifications::mount_notifications(s, k, layer);
+    snooze::mount_custom_snooze(s, k, layer);
+    mount_command_palette(s, k, layer);
+    mount_new_thread(s, k, layer);
+    mount_add_project(s, k, layer);
+    mount_connect(s, k, layer);
+    mount_settings(s, k, window, layer);
+}
+
+/// Asks before a thread, project, or scheduled task is deleted. Sits over whatever asked.
+///
+/// Return cancels: the button that deletes answers to it only once the keyboard is on it.
+pub fn mount_confirm_delete(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let Some(prompt) = s.delete_prompt() else {
+        return;
+    };
+    let mut footer = row().gap(8.0).child(
+        Button::new(if prompt.action.is_some() { "Cancel" } else { "Close" })
+            .variant(ButtonVariant::Neutral)
+            .on_press(AppState::cancel_delete)
+            .build(k)
+            .default_button()
+            .press_on_return()
+            .key("confirm-delete-cancel"),
+    );
+    if let Some(action) = prompt.action {
+        footer = footer.child(
+            Button::new(action)
+                .destructive()
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.confirm_delete(tx))
+                .build(k)
+                .press_on_return()
+                .key("confirm-delete-btn"),
+        );
+    }
+    Dialog::new("confirm-delete", prompt.title)
+        .open(true)
+        .width(420.0)
+        .fit()
+        .body_padded(true)
+        .child(text(prompt.body).font(k.ty.ui).color(k.c.text_muted).wrap())
+        .footer(footer)
+        .on_close(AppState::cancel_delete)
+        .build(k, layer);
+}
+
+/// Asks before a thread goes back to a checkpoint, and what to do with the files on disk.
+///
+/// `popout` is the thread whose own window is being drawn, or `None` for the main window. The
+/// question shows only in the window that asked it.
+pub fn mount_confirm_rollback(
+    s: &AppState,
+    popout: Option<&str>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let here = s.pending_rollback.as_ref().is_some_and(|pending| match popout {
+        Some(thread_id) => pending.in_popout && pending.target.thread_id == thread_id,
+        None => !pending.in_popout,
+    });
+    let Some(prompt) = s.rollback_prompt().filter(|_| here) else {
+        return;
+    };
+    let enabled = s.can_respond();
+    // None of these is the bright default button: Return cancels, and that button would promise
+    // it reverts. The one that also overwrites files on disk is red, and last as in a delete.
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(AppState::cancel_rollback)
+                .build(k)
+                .default_button()
+                .press_on_return()
+                .key("confirm-rollback-cancel"),
+        )
+        .child(
+            Button::new("Revert & keep file changes")
+                .variant(ButtonVariant::Outline)
+                .disabled(!enabled)
+                .on_press(|s: &mut AppState| s.confirm_rollback(false))
+                .build(k)
+                .press_on_return()
+                .key("confirm-rollback-keep-files"),
+        )
+        .child(
+            Button::new("Revert & restore files")
+                .destructive()
+                .disabled(!enabled)
+                .on_press(|s: &mut AppState| s.confirm_rollback(true))
+                .build(k)
+                .press_on_return()
+                .key("confirm-rollback-restore-files"),
+        );
+    Dialog::new("confirm-rollback", prompt.title)
+        .open(true)
+        .width(520.0)
+        .fit()
+        .body_padded(true)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text(prompt.body).font(k.ty.ui).color(k.c.text_base).wrap())
+                .child(text(prompt.files).font(k.ty.ui).color(k.c.text_muted).wrap()),
+        )
+        .footer(footer)
+        .on_close(AppState::cancel_rollback)
+        .build(k, layer);
+}
+
+fn mount_guest_share_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> bool {
+    let Some(pending) = s.pending_guest_share.as_ref() else {
+        return false;
+    };
+    let tid = pending.thread_id.clone();
+    let thread_name = s
+        .thread_by_id(&tid)
+        .map(|t| t.title.trim())
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "this thread".to_owned(), |t| format!("“{t}”"));
+    let existing_url = s.guest_share_url(&tid).map(str::to_owned);
+    let has_share = s.thread_has_guest_share(&tid);
+    let revoking = s.revoking_guest_shares.contains(&tid);
+    let can_revoke = s.can_revoke_guest_link();
+
+    let mut body = col().w_full().gap(10.0);
+    let mut footer = row().gap(8.0);
+
+    if has_share {
+        let tid_revoke = tid.clone();
+        body = body.child(
+            text(format!(
+                "Anyone with this link can watch {thread_name} over T3 Connect and propose \
+                 messages for you to approve or dismiss. Links expire after 24 hours."
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap(),
+        );
+        if let Some(url) = existing_url.as_ref() {
+            let share_edit = rune::TextEdit::new(url);
+            let url_action = url.clone();
+            body = body.child(
+                TextInput::new(&share_edit)
+                    .width(None)
+                    .read_only(true)
+                    .copy_button()
+                    .on_action(move |s: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.copy_secret(
+                            url_action.clone(),
+                            std::time::Duration::from_secs(60),
+                        );
+                        s.set_notice_banner("Copied guest share link");
+                    })
+                    .build(&field_kit(k))
+                    .key("confirm-guest-share-url"),
+            );
+        } else {
+            body = body.child(
+                text("A guest link is active for this thread. Its URL is only shown when created; create a new link to replace it, or revoke access now.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+        if let Some(err) = pending.error.as_deref() {
+            body = body.child(text(err.to_owned()).font(k.ty.small).color(k.c.danger.fg).wrap());
+        }
+        if can_revoke {
+            footer = footer.child(
+                Button::new(if revoking { "Revoking…" } else { "Revoke link" })
+                    .destructive()
+                    .disabled(revoking || pending.creating)
+                    .on_press(move |s: &mut AppState| s.revoke_guest_share_for_thread(&tid_revoke))
+                    .build(k)
+                    .key("confirm-guest-share-revoke"),
+            );
+        }
+        footer = footer.child(el().grow(1.0));
+        if let Some(url_copy) = existing_url {
+            footer = footer.child(
+                Button::new("Copy link")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.copy_secret(
+                            url_copy.clone(),
+                            std::time::Duration::from_secs(60),
+                        );
+                        s.set_notice_banner("Copied guest share link");
+                    })
+                    .build(k)
+                    .key("confirm-guest-share-copy"),
+            );
+        } else if s.can_share_guest_link() {
+            footer = footer.child(
+                Button::new(if pending.creating {
+                    "Creating…"
+                } else {
+                    "Replace link"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(pending.creating || revoking)
+                .on_press(AppState::confirm_create_guest_share)
+                .build(k)
+                .key("confirm-guest-share-create"),
+            );
+        }
+        footer = footer.child(
+            Button::new("Done")
+                .variant(ButtonVariant::Neutral)
+                .on_press(AppState::cancel_guest_share)
+                .build(k)
+                .default_button()
+                .press_on_return()
+                .key("confirm-guest-share-cancel"),
+        );
+    } else {
+        body = body.child(
+            text(format!(
+                "Create a 24-hour guest link for {thread_name}? One unauthenticated browser \
+                 can watch the conversation over T3 Connect and propose messages (which you must \
+                 still approve before sending). Creating a new link replaces any previous link."
+            ))
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap(),
+        );
+        if let Some(err) = pending.error.as_deref() {
+            body = body.child(text(err.to_owned()).font(k.ty.small).color(k.c.danger.fg).wrap());
+        }
+        footer = footer
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(AppState::cancel_guest_share)
+                    .build(k)
+                    .default_button()
+                    .press_on_return()
+                    .key("confirm-guest-share-cancel"),
+            )
+            .child(
+                Button::new(if pending.creating {
+                    "Creating…"
+                } else {
+                    "Create guest link"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(pending.creating || !s.can_share_guest_link())
+                .on_press(AppState::confirm_create_guest_share)
+                .build(k)
+                .press_on_return()
+                .key("confirm-guest-share-create"),
+            );
+    }
+
+    Dialog::new("confirm-guest-share", "Share thread with guest")
+        .open(true)
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .child(body)
+        .footer(footer)
+        .on_close(AppState::cancel_guest_share)
+        .build(k, layer);
+    true
+}
+
+pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut Vec<El>) {
+    let review_key = match popout {
+        Some(thread_id) => s.runtime_requests.popout_reviews.get(thread_id),
+        None if s.active_modal == ActiveModal::ReviewApproval => {
+            s.runtime_requests.review.as_ref()
+        }
+        None => return,
+    };
+    if popout.is_some() && review_key.is_none() {
+        return;
+    }
+    let request = review_key.and_then(|key| s.pending_request(key));
+    let popout_owned = popout.map(str::to_owned);
+    let mut body = col().w_full().gap(10.0);
+    let mut footer = row().w_full().center_y().gap(8.0);
+    if let Some(
+        item @ crate::protocol::TimelineItem::ApprovalRequest {
+            request_kind,
+            prompt,
+            reason,
+            request_id,
+            options,
+            ..
+        },
+    ) = request
+    {
+        if let Some(thread) = review_key.and_then(|rk| s.thread_by_id(&rk.thread_id)) {
+            let project = s
+                .project_for(&thread.project_id)
+                .map(|p| crate::protocol::single_line_title(&p.title))
+                .filter(|p| !p.is_empty());
+            let title = crate::protocol::single_line_title(&thread.title);
+            let title = if title.is_empty() { "New thread".to_owned() } else { title };
+            let where_from = match project {
+                Some(proj) => format!("{proj} · {title}"),
+                None => title,
+            };
+            body = body.child(
+                text(where_from)
+                    .key("approval-review-source")
+                    .w_full()
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate(),
+            );
+        }
+        body = body
+            .child(
+                text(crate::ui::timeline::approval_title(request_kind))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(k.radius.md)
+                    .fill(k.c.bg_deep)
+                    .child(
+                        text(prompt.clone())
+                            .key("review-command")
+                            .selectable(true)
+                            .font(k.ty.ui.mono())
+                            .color(k.c.text_base)
+                            .wrap(),
+                    ),
+            );
+        if let Some(reason) = reason.as_ref().filter(|r| !r.is_empty()) {
+            body = body.child(
+                text(reason.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted)
+                    .wrap(),
+            );
+        }
+        let missing = item.missing_command();
+        if missing {
+            body = body.child(text("The agent did not provide the command. Ask it to include the command before approving.")
+                .font(k.ty.ui).color(k.c.warning.fg).wrap());
+        }
+        // Keep provider labels and warnings together, even for project-scoped choices.
+        let mut actions = col().w_full().gap(6.0);
+        for (action, fallback, decision) in [
+            ("cancel", "Cancel", "cancel"),
+            ("decline", "Decline", "decline"),
+            ("approve-always", "Always allow", "acceptAlways"),
+            ("approve-session", "Allow for session", "acceptForSession"),
+            ("approve", "Approve once", "accept"),
+        ] {
+            if !s.can_offer_approval(item, decision) {
+                continue;
+            }
+            let option = options
+                .as_ref()
+                .and_then(|opts| opts.iter().find(|o| o.decision == decision));
+            let label = option.map_or(fallback, |o| o.label.as_str());
+            let reviewed = prompt.clone();
+            let popout_decide = popout_owned.clone();
+            let button = Button::new(label.to_owned())
+                .variant(match decision {
+                    "accept" => ButtonVariant::Contrast,
+                    _ => ButtonVariant::Outline,
+                })
+                .disabled(!s.can_respond() || (missing && decision.starts_with("accept")))
+                .on_press(move |s: &mut AppState| {
+                    s.decide_approval_in(popout_decide.as_deref(), decision, &reviewed);
+                    if popout_decide.is_none() {
+                        s.resume_workspace_focus();
+                    }
+                })
+                .build(k)
+                .key(format!("{action}/{request_id}"));
+            if let Some(option) = option {
+                let mut choice = row().w_full().center_y().gap(8.0).child(button);
+                if let Some(warning) = &option.warning {
+                    choice = choice.child(
+                        text(warning.clone())
+                            .font(small_prose(k))
+                            .color(k.c.warning.fg)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .wrap(),
+                    );
+                }
+                actions = actions.child(choice);
+            } else {
+                footer = footer.child(button);
+                if decision == "decline" {
+                    footer = footer.child(el().grow(1.0));
+                }
+            }
+        }
+        if options.is_some() {
+            footer = footer.child(actions);
+        }
+    } else {
+        body = body.child(
+            text("This request is no longer pending.")
+                .font(k.ty.ui)
+                .color(k.c.text_muted),
+        );
+    }
+    let popout_close = popout_owned;
+    Dialog::new("approval-review", "Review request")
+        .open(true)
+        .width(570.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(body)
+        .footer(footer)
+        .on_close(move |s: &mut AppState| {
+            s.close_approval_review(popout_close.as_deref());
+            if popout_close.is_none() {
+                s.resume_workspace_focus();
+            }
+        })
+        .build(k, layer);
+}

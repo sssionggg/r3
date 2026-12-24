@@ -1,0 +1,2241 @@
+#![forbid(unsafe_code)]
+#![allow(dead_code)]
+
+mod activity;
+mod browser;
+mod citations;
+mod diff_scope;
+mod format;
+mod git_action;
+mod item_detail;
+mod line_notes;
+mod provider_health;
+mod repo_feed;
+mod review;
+mod run_stop;
+mod terminal;
+mod thread_change;
+mod timeline;
+mod wire;
+mod workspace;
+#[cfg(test)]
+mod tests;
+
+pub use activity::*;
+pub use browser::*;
+pub use citations::*;
+pub use diff_scope::*;
+pub use format::*;
+pub use git_action::*;
+pub use item_detail::*;
+pub use line_notes::*;
+pub use provider_health::*;
+pub use repo_feed::*;
+pub use review::*;
+pub use run_stop::*;
+pub use terminal::*;
+pub use thread_change::*;
+pub use timeline::*;
+pub use wire::*;
+pub use workspace::*;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
+pub const ORCHESTRATION_PROTOCOL_VERSION: &str = "2";
+pub const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
+pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
+pub const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentPlatform {
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCapabilities {
+    #[serde(default)]
+    pub ws_ack_window: Option<u32>,
+    #[serde(default)]
+    pub host_pressure: Option<bool>,
+    #[serde(default)]
+    pub thread_handoff_blocked: Option<bool>,
+    #[serde(default)]
+    pub thread_force_stop: Option<bool>,
+    #[serde(default)]
+    pub thread_stop: Option<bool>,
+    #[serde(default)]
+    pub thread_visited_tracking: Option<bool>,
+    #[serde(default)]
+    pub command_output_streaming: Option<bool>,
+    #[serde(default)]
+    pub pull_request_checks: Option<bool>,
+    #[serde(default)]
+    pub peer_links: Option<bool>,
+    #[serde(default)]
+    pub usage_limit_sources: Option<bool>,
+    #[serde(default)]
+    pub provider_workspace_snapshots_on_demand: Option<bool>,
+    #[serde(default)]
+    pub server_browser: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDescriptor {
+    pub environment_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub platform: EnvironmentPlatform,
+    #[serde(default)]
+    pub server_version: String,
+    #[serde(default)]
+    pub orchestration_protocol_version: Option<u32>,
+    #[serde(default)]
+    pub capabilities: EnvironmentCapabilities,
+    #[serde(default)]
+    pub always_on: Option<bool>,
+}
+
+impl EnvironmentDescriptor {
+    pub fn disconnected() -> Self {
+        Self {
+            label: "Not connected".to_owned(),
+            orchestration_protocol_version: Some(2),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressureAgent {
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default)]
+    pub cpu_cores: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressureSevereSince {
+    #[serde(default)]
+    pub memory: Option<u64>,
+    #[serde(default)]
+    pub disk: Option<u64>,
+    #[serde(default)]
+    pub cpu: Option<u64>,
+    #[serde(default)]
+    pub io: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPressure {
+    #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
+    pub cpu: String,
+    #[serde(default)]
+    pub io: String,
+    #[serde(default)]
+    pub disk: String,
+    #[serde(default)]
+    pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub heaviest_agents: Vec<HostPressureAgent>,
+    #[serde(default)]
+    pub severe_since: Option<HostPressureSevereSince>,
+}
+
+impl HostPressure {
+    pub fn worst_level(&self) -> &str {
+        let levels = [
+            self.memory.as_str(),
+            self.cpu.as_str(),
+            self.io.as_str(),
+            self.disk.as_str(),
+        ];
+        if levels.contains(&"severe") {
+            "severe"
+        } else if levels.contains(&"elevated") {
+            "elevated"
+        } else {
+            "none"
+        }
+    }
+
+    pub fn is_elevated_or_severe(&self) -> bool {
+        self.worst_level() != "none"
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderOptionChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderOptionDescriptor {
+    pub id: String,
+    pub label: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub options: Vec<ProviderOptionChoice>,
+    #[serde(default)]
+    pub current_value: Option<Value>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    #[serde(default)]
+    pub option_descriptors: Vec<ProviderOptionDescriptor>,
+    #[serde(default)]
+    pub option_profile_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderModel {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub short_name: Option<String>,
+    #[serde(default)]
+    pub sub_provider: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default)]
+    pub is_legacy: Option<bool>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<ModelCapabilities>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderUsageWindow {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub used_percent: f64,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub window_duration_mins: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderUsageUnavailable {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderUsageLimits {
+    #[serde(default)]
+    pub checked_at: String,
+    #[serde(default)]
+    pub windows: Vec<ServerProviderUsageWindow>,
+    #[serde(default)]
+    pub zero_spend_cap: Option<bool>,
+    #[serde(default)]
+    pub unavailable: Option<ServerProviderUsageUnavailable>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderSlashCommandInput {
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderSlashCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input: Option<ServerProviderSlashCommandInput>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderSkill {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default = "default_true_proto")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub short_description: Option<String>,
+    #[serde(default)]
+    pub user_invocation_only: Option<bool>,
+    #[serde(default)]
+    pub user_invocable: Option<bool>,
+}
+
+fn default_true_proto() -> bool {
+    true
+}
+
+/// Mirrors `PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS` in `packages/contracts/src/server.ts`.
+pub const PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS: i64 = 5 * 60_000;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderWorkspaceSnapshot {
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub fallback_cwd: Option<String>,
+    #[serde(default)]
+    pub checked_at: String,
+    #[serde(default)]
+    pub slash_commands: Vec<ServerProviderSlashCommand>,
+    #[serde(default)]
+    pub slash_commands_pending: Option<bool>,
+    #[serde(default)]
+    pub skills: Vec<ServerProviderSkill>,
+    #[serde(default)]
+    pub models: Option<Vec<ServerProviderModel>>,
+    #[serde(default)]
+    pub models_pending: Option<bool>,
+}
+
+impl ServerProviderWorkspaceSnapshot {
+    pub fn is_pending(&self) -> bool {
+        self.slash_commands_pending == Some(true) || self.models_pending == Some(true)
+    }
+
+    pub fn is_current(&self, now_epoch_ms: i64) -> bool {
+        parse_iso8601_utc_ms(&self.checked_at)
+            .is_some_and(|checked_ms| now_epoch_ms - checked_ms < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProvider {
+    pub instance_id: String,
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub installed: Option<bool>,
+    #[serde(default)]
+    pub auth: Option<ServerProviderAuth>,
+    /// What the server's last check has to say, such as how to sign in.
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub availability: Option<String>,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    /// Set for the one failed check that follows a good one.
+    #[serde(default)]
+    pub models_retained: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<ServerProviderModel>,
+    #[serde(default)]
+    pub slash_commands: Vec<ServerProviderSlashCommand>,
+    #[serde(default)]
+    pub skills: Vec<ServerProviderSkill>,
+    #[serde(default)]
+    pub workspace_snapshots: Vec<ServerProviderWorkspaceSnapshot>,
+    #[serde(default)]
+    pub workspace_rescanned_at: Option<String>,
+    #[serde(default)]
+    pub catalog_digest: Option<String>,
+    #[serde(default)]
+    pub usage_limits: Option<ServerProviderUsageLimits>,
+}
+
+impl ServerProvider {
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.instance_id)
+    }
+
+    pub fn is_usable(&self) -> bool {
+        self.enabled.unwrap_or(true)
+            && self.installed.unwrap_or(true)
+            && self.status.as_deref() != Some("disabled")
+    }
+
+    pub fn is_signed_out(&self) -> bool {
+        self.auth.as_ref().is_some_and(|a| a.status == "unauthenticated")
+    }
+
+    pub fn workspace_snapshot_for_cwd(&self, cwd: &str) -> Option<&ServerProviderWorkspaceSnapshot> {
+        if cwd.is_empty() {
+            return None;
+        }
+        self.workspace_snapshots.iter().find(|s| s.cwd == cwd)
+    }
+
+    pub fn skills_for_cwd(&self, cwd: &str) -> &[ServerProviderSkill] {
+        self.workspace_snapshot_for_cwd(cwd)
+            .map(|s| s.skills.as_slice())
+            .unwrap_or(self.skills.as_slice())
+    }
+
+    pub fn slash_commands_for_cwd(&self, cwd: &str) -> &[ServerProviderSlashCommand] {
+        self.workspace_snapshot_for_cwd(cwd)
+            .map(|s| s.slash_commands.as_slice())
+            .unwrap_or(self.slash_commands.as_slice())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ServerProviderAuth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+}
+
+/// The models that the server's settings name for new work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DefaultModels {
+    pub server: Option<ModelSelection>,
+    pub by_project: std::collections::HashMap<String, ModelSelection>,
+}
+
+impl DefaultModels {
+    /// Reads what it knows out of `ServerSettings`, whose other fields r3 leaves alone.
+    pub fn from_settings(settings: &Value) -> Self {
+        let model = |settings: &Value| {
+            serde_json::from_value::<ModelSelection>(settings.get("defaultModelSelection")?.clone())
+                .ok()
+                .filter(|m| !m.model.is_empty())
+        };
+        Self {
+            server: model(settings),
+            by_project: settings
+                .get("projectSettingsOverrides")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, overrides)| Some((id.clone(), model(overrides)?)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfigSnapshot {
+    #[serde(default)]
+    pub environment: Option<EnvironmentDescriptor>,
+    #[serde(default)]
+    pub scratch_workspace_root: Option<String>,
+    #[serde(default)]
+    pub new_projects_root: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<ServerProvider>,
+    #[serde(default)]
+    pub model_capability_profiles: std::collections::HashMap<String, Vec<ProviderOptionDescriptor>>,
+    #[serde(default)]
+    pub available_editors: Vec<String>,
+    #[serde(default)]
+    pub shell_thread_families: Option<bool>,
+    #[serde(default)]
+    pub settings: Value,
+}
+
+/// Decodes either a plain JSON string/`null` or an Effect `Option` (`{ _tag: "Some", value }` / `{ _tag: "None" }`).
+fn deserialize_effect_option_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+        Some(Value::Object(map)) => {
+            if map.get("_tag").and_then(Value::as_str) == Some("Some") {
+                map.get("value")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub full_path: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemBrowseResult {
+    #[serde(default)]
+    pub parent_path: String,
+    #[serde(default)]
+    pub entries: Vec<FilesystemBrowseEntry>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilesystemBrowseErrorInfo {
+    pub failure: Option<String>,
+    pub path_missing: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlProviderAuth {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, deserialize_with = "deserialize_effect_option_string")]
+    pub account: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_effect_option_string")]
+    pub host: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_effect_option_string")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlProviderDiscoveryItem {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub install_hint: String,
+    #[serde(default)]
+    pub auth: SourceControlProviderAuth,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlDiscoveryResult {
+    #[serde(default)]
+    pub source_control_providers: Vec<SourceControlProviderDiscoveryItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceControlRepositoryInfo {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub name_with_owner: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub ssh_url: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCreateNewResult {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub commit_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCloneStartResult {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub remote_url: String,
+    #[serde(default)]
+    pub repository: Option<SourceControlRepositoryInfo>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub options: Option<Value>,
+}
+
+impl ModelSelection {
+    pub fn new(instance_id: impl Into<String>, model: impl Into<String>) -> Self {
+        let inst = instance_id.into();
+        Self {
+            instance_id: Some(inst.clone()),
+            provider: Some(inst),
+            model: model.into(),
+            options: None,
+        }
+    }
+
+    pub fn provider_label(&self) -> &str {
+        self.instance_id
+            .as_deref()
+            .or(self.provider.as_deref())
+            .unwrap_or("default")
+    }
+
+    pub fn display_label(&self) -> String {
+        if self.model.is_empty() {
+            self.provider_label().to_owned()
+        } else {
+            self.model.clone()
+        }
+    }
+
+    pub fn option_value(&self, id: &str) -> Option<&Value> {
+        match self.options.as_ref()? {
+            Value::Object(map) => map.get(id),
+            Value::Array(arr) => arr.iter().find_map(|entry| {
+                if entry.get("id").and_then(Value::as_str) == Some(id) {
+                    entry.get("value")
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn option_str(&self, id: &str) -> Option<&str> {
+        self.option_value(id).and_then(Value::as_str)
+    }
+
+    pub fn option_bool(&self, id: &str) -> Option<bool> {
+        self.option_value(id).and_then(Value::as_bool)
+    }
+
+    pub fn set_option_value(&mut self, id: &str, value: Value) {
+        let mut map = match self.options.take() {
+            Some(Value::Object(m)) => m,
+            Some(Value::Array(arr)) => {
+                let mut m = serde_json::Map::new();
+                for entry in arr {
+                    if let (Some(k), Some(v)) = (
+                        entry.get("id").and_then(Value::as_str),
+                        entry.get("value").cloned(),
+                    ) {
+                        m.insert(k.to_owned(), v);
+                    }
+                }
+                m
+            }
+            _ => serde_json::Map::new(),
+        };
+        if value.is_null() {
+            map.remove(id);
+        } else {
+            map.insert(id.to_owned(), value);
+        }
+        self.options = if map.is_empty() {
+            None
+        } else {
+            Some(Value::Object(map))
+        };
+    }
+
+    pub fn to_wire_json(&self) -> Value {
+        let inst = self.provider_label();
+        let mut obj = serde_json::Map::new();
+        obj.insert("instanceId".to_owned(), Value::String(inst.to_owned()));
+        obj.insert("model".to_owned(), Value::String(self.model.clone()));
+        // Always emit canonical `ProviderOptionSelection[]` (`[{ id, value }]`) so every
+        // server & ACP provider decodes thinkingLevel / thought_level / reasoningEffort cleanly.
+        if let Some(opts) = self.options.as_ref() {
+            let mut entries: Vec<Value> = Vec::new();
+            match opts {
+                Value::Array(arr) => {
+                    for entry in arr {
+                        if let (Some(k), Some(v)) = (
+                            entry.get("id").and_then(Value::as_str),
+                            entry.get("value"),
+                        ) && !k.trim().is_empty()
+                            && (v.is_string() || v.is_boolean())
+                        {
+                            entries.push(serde_json::json!({ "id": k.trim(), "value": v }));
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if !k.trim().is_empty() && (v.is_string() || v.is_boolean()) {
+                            entries.push(serde_json::json!({ "id": k.trim(), "value": v }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !entries.is_empty() {
+                obj.insert("options".to_owned(), Value::Array(entries));
+            }
+        }
+        Value::Object(obj)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectShell {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default)]
+    pub default_model_selection: Option<ModelSelection>,
+    #[serde(default)]
+    pub pinned_at: Option<String>,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    /// The scripts that came with it. The server's settings can name others:
+    /// [`ScriptSettings::scripts_of`].
+    #[serde(default, deserialize_with = "read_scripts")]
+    pub scripts: Vec<ProjectScript>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestVisibleMessage {
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRuntimeRequestSummary {
+    #[serde(default, alias = "id")]
+    pub request_id: String,
+    #[serde(default, alias = "kind")]
+    pub request_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLineage {
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub relationship_to_parent: Option<String>,
+    #[serde(default)]
+    pub root_thread_id: Option<String>,
+    #[serde(default)]
+    pub side_chat: Option<bool>,
+    #[serde(default)]
+    pub workflow_step: Option<bool>,
+}
+
+impl ThreadLineage {
+    pub fn fork_of(parent: &ThreadShell) -> Self {
+        Self {
+            parent_thread_id: Some(parent.id.clone()),
+            relationship_to_parent: Some("fork".to_owned()),
+            root_thread_id: parent
+                .lineage
+                .as_ref()
+                .and_then(|l| l.root_thread_id.clone())
+                .or_else(|| Some(parent.id.clone())),
+            side_chat: None,
+            workflow_step: None,
+        }
+    }
+
+    pub fn side_chat_of(parent: &ThreadShell) -> Self {
+        Self {
+            parent_thread_id: Some(parent.id.clone()),
+            relationship_to_parent: Some("fork".to_owned()),
+            root_thread_id: Some(parent.id.clone()),
+            side_chat: Some(true),
+            workflow_step: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoff {
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPullRequestSnapshot {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub head_branch: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub is_draft: Option<bool>,
+    #[serde(default)]
+    pub additions: Option<usize>,
+    #[serde(default)]
+    pub deletions: Option<usize>,
+    #[serde(default)]
+    pub changed_files: Option<usize>,
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    #[serde(default)]
+    pub checks_state: Option<String>,
+    #[serde(default)]
+    pub mergeability: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadPullRequestLink {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub linked_at: String,
+    #[serde(default)]
+    pub snapshot: Option<ThreadPullRequestSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLinkedPullRequest {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ResolvedThreadPr {
+    pub project_id: String,
+    pub host: Option<String>,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub state: Option<String>,
+    pub is_draft: bool,
+    pub title: Option<String>,
+    pub head_branch: Option<String>,
+    pub base_branch: Option<String>,
+    pub checks_state: Option<String>,
+    pub review_decision: Option<String>,
+    pub additions: Option<usize>,
+    pub deletions: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadPrBadge {
+    /// Display text: `"{number}"` for 1 PR, `"+{count}"` when multiple PRs are linked.
+    pub text: String,
+    /// Aggregate state for badge color (`"open"`, `"draft"`, `"merged"`, `"closed"`).
+    pub state: String,
+    pub total_count: usize,
+    pub primary: ResolvedThreadPr,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingBackgroundTaskSummary {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub native_item_id: Option<String>,
+    #[serde(default)]
+    pub child_thread_id: Option<String>,
+    #[serde(default)]
+    pub awaited: Option<bool>,
+    #[serde(default)]
+    pub needs_user_action: Option<bool>,
+    #[serde(default)]
+    pub needs_user_action_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadGuestShareSummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub guest_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadShell {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub model_selection: ModelSelection,
+    #[serde(default = "default_runtime_mode")]
+    pub runtime_mode: String,
+    #[serde(default = "default_interaction_mode")]
+    pub interaction_mode: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub lineage: Option<ThreadLineage>,
+    #[serde(default)]
+    pub guest_share: Option<ThreadGuestShareSummary>,
+    #[serde(default)]
+    pub creation_source: Option<String>,
+    #[serde(default)]
+    pub delegated_from: Option<Value>,
+    #[serde(default)]
+    pub handoff: Option<ThreadHandoff>,
+    #[serde(default)]
+    pub group: Option<ThreadGroup>,
+    #[serde(default)]
+    pub pull_requests: Vec<ThreadPullRequestLink>,
+    #[serde(default)]
+    pub linked_pull_request: Option<ThreadLinkedPullRequest>,
+    #[serde(default)]
+    pub branch_pull_request: Option<ThreadLinkedPullRequest>,
+    #[serde(default)]
+    pub running_subagent_count: Option<usize>,
+    #[serde(default)]
+    pub pending_background_tasks: Vec<PendingBackgroundTaskSummary>,
+    #[serde(default)]
+    pub blocked_on_thread_wait: Option<bool>,
+    #[serde(default)]
+    pub handoff_blocked: Option<bool>,
+    #[serde(default)]
+    pub activity_run_status: Option<String>,
+    #[serde(default)]
+    pub activity_run_started_at: Option<String>,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub pending_runtime_request: Option<PendingRuntimeRequestSummary>,
+    #[serde(default)]
+    pub latest_visible_message: Option<LatestVisibleMessage>,
+    #[serde(default)]
+    pub latest_run_id: Option<String>,
+    #[serde(default)]
+    pub latest_run_requested_at: Option<String>,
+    #[serde(default)]
+    pub latest_run_started_at: Option<String>,
+    #[serde(default)]
+    pub latest_run_completed_at: Option<String>,
+    #[serde(default)]
+    pub latest_user_message_at: Option<String>,
+    #[serde(default)]
+    pub latest_user_authored_message_at: Option<String>,
+    #[serde(default)]
+    pub unsettled_at: Option<String>,
+    #[serde(default)]
+    pub active_order_key: Option<String>,
+    #[serde(default)]
+    pub active_order_at: Option<String>,
+    #[serde(default)]
+    pub pin_order_key: Option<String>,
+    #[serde(default)]
+    pub item_count: usize,
+    #[serde(default)]
+    pub visible_item_count: Option<usize>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub settled_override: Option<String>,
+    #[serde(default)]
+    pub settled_at: Option<String>,
+    #[serde(default)]
+    pub pinned_at: Option<String>,
+    #[serde(default)]
+    pub snoozed_until: Option<String>,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+    /// Up to when the user has seen this thread, on any device. Absent from older servers.
+    #[serde(default)]
+    pub last_visited_at: Option<String>,
+    /// The latest run was a scheduled check that had nothing to say.
+    #[serde(default)]
+    pub latest_run_quiet: Option<bool>,
+    /// The user stopped the latest run.
+    #[serde(default)]
+    pub latest_run_stop_requested: Option<bool>,
+    /// The latest run answers a line of background output, such as a monitor's.
+    #[serde(default)]
+    pub latest_run_background_wake: Option<bool>,
+}
+
+fn default_runtime_mode() -> String {
+    "full-access".to_owned()
+}
+
+fn default_interaction_mode() -> String {
+    "default".to_owned()
+}
+
+fn default_status() -> String {
+    "idle".to_owned()
+}
+
+impl ThreadShell {
+    /// Mirrors `backgroundWorkHoldsCompletion` in `@t3tools/shared/orchestrationV2PendingBackgroundWork`:
+    /// subagents, background tasks, and explicitly awaited commands/monitors hold the thread in `Waiting`.
+    pub fn background_work_holds_completion(&self) -> bool {
+        self.pending_background_tasks.iter().any(|task| {
+            task.awaited == Some(true) || matches!(task.kind.as_str(), "subagent" | "background_task")
+        })
+    }
+
+    pub fn waits_on_user_action(&self) -> bool {
+        self.pending_background_tasks
+            .iter()
+            .any(|task| task.needs_user_action == Some(true))
+    }
+
+    pub fn effective_runtime_status(&self) -> &str {
+        self.activity_run_status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.status.as_str())
+    }
+
+    /// Optimistically marks this thread as starting/running on frame 0 while clearing any stale
+    /// `activity_run_status` (such as `"completed"` from a previous turn) so it never shadows the
+    /// new active status in `effective_runtime_status()`.
+    pub fn set_optimistic_runtime_status(&mut self, status: &str) {
+        self.status = status.to_owned();
+        self.activity_run_status = None;
+    }
+
+    /// Reverts an optimistic runtime status back to idle after a failed send/launch.
+    pub fn clear_optimistic_runtime_status(&mut self) {
+        self.status = "idle".to_owned();
+        self.activity_run_status = None;
+    }
+
+    /// Mirrors Electron's `Working` / `Connecting` precedence (`Sidebar.logic.ts:1326-1350`):
+    /// actively running (unless blocked on thread wait), starting, preparing, or queued runs
+    /// take priority over background tasks so a thread running a turn never shows `Waiting`.
+    pub fn is_busy(&self) -> bool {
+        match self.effective_runtime_status() {
+            "running" => self.blocked_on_thread_wait != Some(true),
+            "queued" | "preparing" | "starting" | "waiting" => true,
+            _ => false,
+        }
+    }
+
+    /// Mirrors Electron's `Waiting` thread status (`Sidebar.logic.ts:1358-1370`):
+    /// a run blocked waiting on another thread, or a non-running thread waiting on background
+    /// subagents / awaited tasks to finish.
+    pub fn is_waiting(&self) -> bool {
+        if self.needs_attention() || self.status == "failed" || self.status == "error" {
+            return false;
+        }
+        if self.is_busy() {
+            return false;
+        }
+        if self.effective_runtime_status() == "running" && self.blocked_on_thread_wait == Some(true) {
+            return true;
+        }
+        self.background_work_holds_completion()
+    }
+
+    /// When the current work began, or `None` when the server hasn't said. Same rule as web's
+    /// `resolveThreadWorkingStartedAt`: never last activity, which would restart the timer.
+    /// Every "Working" label counts from here so the sidebar and chat agree.
+    pub fn working_started_secs(&self) -> Option<i64> {
+        [
+            &self.activity_run_started_at,
+            &self.latest_run_started_at,
+            &self.latest_run_requested_at,
+        ]
+        .into_iter()
+        .find_map(|at| parse_iso8601_utc_secs(at.as_deref()?))
+    }
+
+    /// When the agent's own turn ended while background work continued.
+    pub fn waiting_started_secs(&self) -> Option<i64> {
+        self.latest_run_completed_at
+            .as_deref()
+            .and_then(parse_iso8601_utc_secs)
+            .or_else(|| parse_iso8601_utc_secs(&self.updated_at))
+    }
+
+    pub fn is_working_or_waiting(&self) -> bool {
+        self.is_busy() || self.is_waiting()
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        self.pending_runtime_request.is_some()
+            || self.waits_on_user_action()
+            || self.status == "error"
+            || self.status == "failed"
+            || self.last_error.is_some()
+    }
+
+    /// Asks something only the user can answer. A failure needs attention but asks nothing.
+    pub fn is_waiting_on_user(&self) -> bool {
+        self.pending_runtime_request.is_some() || self.waits_on_user_action()
+    }
+
+    pub fn parent_thread_id(&self) -> Option<&str> {
+        self.lineage.as_ref()?.parent_thread_id.as_deref()
+    }
+
+    /// Runs as part of another thread, so it is not in the thread list.
+    pub fn is_nested_child(&self) -> bool {
+        self.is_subagent()
+            || self.is_side_chat()
+            || self.lineage.as_ref().is_some_and(|l| l.workflow_step == Some(true))
+    }
+
+    /// Listed and not archived, settled or snoozed.
+    pub fn is_in_inbox(&self) -> bool {
+        self.is_listed() && !self.is_archived() && !self.is_settled() && !self.is_snoozed()
+    }
+
+    pub fn is_side_chat(&self) -> bool {
+        self.lineage
+            .as_ref()
+            .is_some_and(|l| l.side_chat == Some(true))
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.lineage
+            .as_ref()
+            .is_some_and(|l| l.relationship_to_parent.as_deref() == Some("subagent"))
+            || self.delegated_from.as_ref().is_some_and(Value::is_object)
+    }
+
+    pub fn is_provider_native_subagent(&self) -> bool {
+        self.is_subagent() && self.creation_source.as_deref() == Some("provider")
+    }
+
+    /// Mirrors `isListedThreadLineage` + excludes deleted, delegated, and departed handoff threads.
+    pub fn is_listed(&self) -> bool {
+        self.deleted_at.is_none()
+            && !self.is_nested_child()
+            && self.handoff.as_ref().and_then(|h| h.state.as_deref()) != Some("departed")
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned_at.is_some()
+    }
+
+    pub fn is_settled(&self) -> bool {
+        match self.settled_override.as_deref() {
+            Some("settled") => true,
+            Some("active") => false,
+            _ => self.settled_at.is_some(),
+        }
+    }
+
+    pub fn is_archived(&self) -> bool {
+        self.archived_at.is_some()
+    }
+
+    pub fn is_snoozed(&self) -> bool {
+        self.snoozed_until.is_some()
+    }
+
+    /// Returns all active linked pull requests on this thread (excluding `stack-dismissed`),
+    /// falling back to legacy `linkedPullRequest` / `branchPullRequest` when `pullRequests` is empty.
+    pub fn active_pull_requests(&self) -> Vec<ResolvedThreadPr> {
+        let mut out = Vec::new();
+        for link in &self.pull_requests {
+            if link.number == 0 || link.source == "stack-dismissed" {
+                continue;
+            }
+            if out.iter().any(|existing: &ResolvedThreadPr| {
+                existing.number == link.number
+                    && (existing.repository.is_empty()
+                        || link.repository.is_empty()
+                        || existing.repository.eq_ignore_ascii_case(&link.repository))
+            }) {
+                continue;
+            }
+            let snap = link.snapshot.as_ref();
+            out.push(ResolvedThreadPr {
+                project_id: self.project_id.clone(),
+                host: (!link.host.is_empty()).then(|| link.host.clone()),
+                repository: link.repository.clone(),
+                number: link.number,
+                url: link.url.clone(),
+                state: snap.and_then(|s| s.state.clone()),
+                is_draft: snap.and_then(|s| s.is_draft).unwrap_or(false),
+                title: snap.and_then(|s| s.title.clone()),
+                head_branch: snap.and_then(|s| s.head_branch.clone()),
+                base_branch: snap.and_then(|s| s.base_branch.clone()),
+                checks_state: snap.and_then(|s| s.checks_state.clone()),
+                review_decision: snap.and_then(|s| s.review_decision.clone()),
+                additions: snap.and_then(|s| s.additions),
+                deletions: snap.and_then(|s| s.deletions),
+            });
+        }
+        if out.is_empty() {
+            for fallback in [
+                self.linked_pull_request.as_ref(),
+                self.branch_pull_request.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if fallback.number == 0 {
+                    continue;
+                }
+                if out
+                    .iter()
+                    .any(|existing: &ResolvedThreadPr| existing.number == fallback.number)
+                {
+                    continue;
+                }
+                out.push(ResolvedThreadPr {
+                    project_id: if fallback.project_id.is_empty() {
+                        self.project_id.clone()
+                    } else {
+                        fallback.project_id.clone()
+                    },
+                    host: None,
+                    repository: fallback.repository.clone(),
+                    number: fallback.number,
+                    url: fallback.url.clone(),
+                    state: None,
+                    is_draft: false,
+                    title: None,
+                    head_branch: None,
+                    base_branch: None,
+                    checks_state: None,
+                    review_decision: None,
+                    additions: None,
+                    deletions: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Computes Electron's sidebar PR badge: `"{number}"` when 1 PR is linked, `"+{count}"` when
+    /// multiple PRs are linked, with aggregate state color (`open` > `draft` > `merged` > `closed`).
+    pub fn pr_badge(&self) -> Option<ThreadPrBadge> {
+        let prs = self.active_pull_requests();
+        let primary = prs.first()?.clone();
+        let state_of = |pr: &ResolvedThreadPr| -> &'static str {
+            match pr.state.as_deref() {
+                Some("merged") => "merged",
+                Some("closed") => "closed",
+                _ if pr.is_draft => "draft",
+                _ => "open",
+            }
+        };
+        let state = if prs.len() == 1 {
+            state_of(&primary)
+        } else if prs.iter().any(|p| state_of(p) == "open") {
+            "open"
+        } else if prs.iter().any(|p| state_of(p) == "draft") {
+            "draft"
+        } else if prs.iter().any(|p| state_of(p) == "merged") {
+            "merged"
+        } else {
+            "closed"
+        };
+        let text = if prs.len() > 1 {
+            format!("+{}", prs.len())
+        } else {
+            primary.number.to_string()
+        };
+        Some(ThreadPrBadge {
+            text,
+            state: state.to_owned(),
+            total_count: prs.len(),
+            primary,
+        })
+    }
+
+    /// Stable timestamp used to sort the `Working` shelf (`sortWorkingThreadsBySend`):
+    /// `max(createdAt, latestUserAuthoredMessageAt ?? latestRunRequestedAt)`.
+    /// Deliberately excludes `updatedAt` so active streaming updates never reorder running threads.
+    pub fn working_sort_timestamp(&self) -> &str {
+        let send_ts = self
+            .latest_user_authored_message_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.latest_run_requested_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.latest_user_message_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+            });
+        match (
+            (!self.created_at.is_empty()).then_some(self.created_at.as_str()),
+            send_ts,
+        ) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.updated_at.as_str(),
+        }
+    }
+
+    /// Stable timestamp used to sort active inbox threads (`inboxThreadSortKey`):
+    /// `max(createdAt, unsettledAt, latestRunRequestedAt, latestRunCompletedAt)`.
+    /// Falls back to `latestUserMessageAt` then `updatedAt` on older servers.
+    pub fn inbox_sort_timestamp(&self) -> &str {
+        [
+            (!self.created_at.is_empty()).then_some(self.created_at.as_str()),
+            self.unsettled_at.as_deref().filter(|s| !s.is_empty()),
+            self.latest_run_requested_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            self.latest_run_completed_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .or_else(|| {
+            self.latest_user_message_at
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(self.updated_at.as_str())
+    }
+
+    /// Display & settled activity timestamp matching `resolveThreadActivityTimestamp`.
+    pub fn display_activity_timestamp(&self) -> &str {
+        [
+            self.latest_user_message_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            self.latest_run_requested_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            self.latest_run_started_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+            self.latest_run_completed_at
+                .as_deref()
+                .filter(|s| !s.is_empty()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(self.updated_at.as_str())
+    }
+
+    pub fn settled_sort_timestamp(&self) -> &str {
+        self.settled_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.display_activity_timestamp())
+    }
+
+    pub fn apply_patch(&mut self, patch: &Value) {
+        let Some(obj) = patch.as_object() else {
+            return;
+        };
+        macro_rules! patch_fields {
+            ($target:ident, $obj:ident; $($kind:ident $key:literal => $field:ident),* $(,)?) => {
+                $(patch_fields!(@one $target, $obj, $kind $key => $field);)*
+            };
+            (@one $target:ident, $obj:ident, str $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key).and_then(Value::as_str) {
+                    $target.$field = v.to_owned();
+                }
+            };
+            (@one $target:ident, $obj:ident, usize $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key).and_then(Value::as_u64) {
+                    $target.$field = v as usize;
+                }
+            };
+            (@one $target:ident, $obj:ident, opt_str $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key) {
+                    $target.$field = v.as_str().map(str::to_owned);
+                }
+            };
+            (@one $target:ident, $obj:ident, opt_bool $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key) {
+                    $target.$field = v.as_bool();
+                }
+            };
+            (@one $target:ident, $obj:ident, opt_usize $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key) {
+                    $target.$field = v.as_u64().map(|n| n as usize);
+                }
+            };
+            (@one $target:ident, $obj:ident, json $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key)
+                    && let Ok(parsed) = serde_json::from_value(v.clone())
+                {
+                    $target.$field = parsed;
+                }
+            };
+            (@one $target:ident, $obj:ident, opt_json $key:literal => $field:ident) => {
+                if let Some(v) = $obj.get($key) {
+                    $target.$field = if v.is_null() {
+                        None
+                    } else {
+                        serde_json::from_value(v.clone()).ok()
+                    };
+                }
+            };
+        }
+        patch_fields!(self, obj;
+            str "projectId" => project_id,
+            str "title" => title,
+            str "status" => status,
+            str "runtimeMode" => runtime_mode,
+            str "interactionMode" => interaction_mode,
+            str "updatedAt" => updated_at,
+            usize "itemCount" => item_count,
+            opt_str "branch" => branch,
+            opt_str "worktreePath" => worktree_path,
+            opt_str "lastError" => last_error,
+            opt_str "activeRunId" => active_run_id,
+            opt_str "latestRunId" => latest_run_id,
+            opt_str "pinnedAt" => pinned_at,
+            opt_str "settledOverride" => settled_override,
+            opt_str "settledAt" => settled_at,
+            opt_str "archivedAt" => archived_at,
+            opt_str "deletedAt" => deleted_at,
+            opt_str "snoozedUntil" => snoozed_until,
+            opt_str "lastVisitedAt" => last_visited_at,
+            opt_bool "latestRunQuiet" => latest_run_quiet,
+            opt_bool "latestRunStopRequested" => latest_run_stop_requested,
+            opt_bool "latestRunBackgroundWake" => latest_run_background_wake,
+            opt_str "latestRunRequestedAt" => latest_run_requested_at,
+            opt_str "latestRunStartedAt" => latest_run_started_at,
+            opt_str "latestRunCompletedAt" => latest_run_completed_at,
+            opt_str "latestUserMessageAt" => latest_user_message_at,
+            opt_str "latestUserAuthoredMessageAt" => latest_user_authored_message_at,
+            opt_str "activityRunStatus" => activity_run_status,
+            opt_str "activityRunStartedAt" => activity_run_started_at,
+            opt_str "unsettledAt" => unsettled_at,
+            opt_str "activeOrderKey" => active_order_key,
+            opt_str "activeOrderAt" => active_order_at,
+            opt_str "pinOrderKey" => pin_order_key,
+            opt_bool "handoffBlocked" => handoff_blocked,
+            opt_bool "blockedOnThreadWait" => blocked_on_thread_wait,
+            opt_usize "runningSubagentCount" => running_subagent_count,
+            json "pullRequests" => pull_requests,
+            json "pendingBackgroundTasks" => pending_background_tasks,
+            json "modelSelection" => model_selection,
+            opt_json "lineage" => lineage,
+            opt_json "handoff" => handoff,
+            opt_json "group" => group,
+            opt_json "linkedPullRequest" => linked_pull_request,
+            opt_json "branchPullRequest" => branch_pull_request,
+            opt_json "pendingRuntimeRequest" => pending_runtime_request,
+            opt_json "latestVisibleMessage" => latest_visible_message,
+        );
+    }
+}
+
+/// Picks the deterministic initial thread to select and preload on connect:
+/// prefers listed, non-archived, non-settled threads ordered by pinned then updatedAt DESC,
+/// falling back to the newest listed non-archived thread.
+pub fn pick_initial_thread(threads: &[ThreadShell]) -> Option<&ThreadShell> {
+    let best_active = threads
+        .iter()
+        .filter(|t| t.is_listed() && !t.is_archived() && !t.is_settled())
+        .max_by(|a, b| {
+            a.is_pinned()
+                .cmp(&b.is_pinned())
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+        });
+    best_active.or_else(|| {
+        threads
+            .iter()
+            .filter(|t| t.is_listed() && !t.is_archived())
+            .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+    })
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivedShellSnapshot {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub projects: Vec<ProjectShell>,
+    #[serde(default)]
+    pub threads: Vec<ThreadShell>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellSnapshot {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub projects: Vec<ProjectShell>,
+    #[serde(default)]
+    pub threads: Vec<ThreadShell>,
+    #[serde(default)]
+    pub archived_threads: Vec<ThreadShell>,
+}
+
+impl ShellSnapshot {
+    /// Expands fields omitted by server `compactShell=1` wire compaction
+    /// (`packages/contracts/src/orchestrationV2ShellWire.ts`).
+    pub fn normalize_compact(&mut self) {
+        for proj in &mut self.projects {
+            if proj.updated_at.is_empty() {
+                proj.updated_at = proj.created_at.clone();
+            }
+        }
+        for thr in self.threads.iter_mut().chain(self.archived_threads.iter_mut()) {
+            thr.normalize_compact();
+        }
+    }
+}
+
+impl ThreadShell {
+    /// Restores derived fields omitted by `compactShell=1`.
+    pub fn normalize_compact(&mut self) {
+        if self.updated_at.is_empty() {
+            self.updated_at = self
+                .settled_at
+                .clone()
+                .unwrap_or_else(|| self.created_at.clone());
+        }
+        if self.visible_item_count.is_none() {
+            self.visible_item_count = Some(self.item_count);
+        }
+        if let Some(lin) = self.lineage.as_mut()
+            && lin.root_thread_id.is_none()
+        {
+            lin.root_thread_id = Some(self.id.clone());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDetailSnapshot {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    pub projection: ThreadProjection,
+    /// Present when this snapshot is a bounded recent window rather than a full timeline.
+    #[serde(default)]
+    pub history_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more_history: bool,
+    /// Set by `/bounded?compactTurnItems=1` when local visible items were omitted from `turnItems`.
+    #[serde(default)]
+    pub turn_items_omit_local_visible: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHistoryPage {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub items: Vec<Value>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more_history: bool,
+    #[serde(default)]
+    pub messages: Vec<ConversationMessage>,
+    #[serde(default)]
+    pub has_earlier_user_message: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchMatch {
+    pub thread_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub message_created_at: Option<String>,
+    #[serde(default)]
+    pub quality: Option<f64>,
+    #[serde(default)]
+    pub hits: Option<usize>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchThreadsResult {
+    #[serde(default)]
+    pub matches: Vec<ThreadSearchMatch>,
+    #[serde(default)]
+    pub threads: Vec<ThreadShell>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRunRecord {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub user_message_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueuedRunItem {
+    pub run_id: String,
+    pub message_id: String,
+    pub text: String,
+    pub attachments: Vec<ChatAttachmentSummary>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupStage {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub percent: Option<u8>,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub tail: Vec<String>,
+}
+
+impl WorktreeSetupStage {
+    pub fn display_label(&self) -> &str {
+        match self.id.as_str() {
+            "check-project" => "Check project and base branch",
+            "fetch" => "Fetch base branch",
+            "checkout" => "Check out files",
+            "submodules" => "Initialize submodules",
+            "setup-script" => "Run setup script",
+            "agent" => "Start agent",
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupScript {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub terminal_id: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeSetupSnapshot {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub setup_script: Option<WorktreeSetupScript>,
+    #[serde(default)]
+    pub stages: Vec<WorktreeSetupStage>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutionNodeRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedSubagent {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<String>,
+    #[serde(default)]
+    pub driver: Option<String>,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub child_thread_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub progress: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub parked: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeRequestRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub response_capability: Option<Value>,
+    #[serde(default)]
+    pub answers: Option<Value>,
+}
+
+impl RuntimeRequestRecord {
+    pub fn response_capability_type(&self) -> Option<&str> {
+        self.response_capability
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+    }
+
+    pub fn response_mode(&self) -> Option<String> {
+        (self.response_capability_type() == Some("message")).then(|| "message".to_owned())
+    }
+
+    pub fn resolved_status(&self) -> Option<String> {
+        match self.status.as_str() {
+            "pending" => Some(
+                if self.response_capability_type() == Some("not_resumable") {
+                    "expired"
+                } else {
+                    "pending"
+                }
+                .to_owned(),
+            ),
+            "resolved" => Some("completed".to_owned()),
+            "cancelled" | "expired" | "dismissed" => Some(self.status.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn formatted_answers(&self) -> std::collections::BTreeMap<String, String> {
+        extract_formatted_answers(self.answers.as_ref())
+    }
+}
+
+pub fn extract_formatted_answers(val: Option<&Value>) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return out;
+    };
+    for (k, v) in obj {
+        let formatted = match v {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(|e| e.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        if !formatted.is_empty() {
+            out.insert(k.clone(), formatted);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadProjection {
+    #[serde(default)]
+    pub thread: ThreadRecord,
+    #[serde(default)]
+    pub runs: Vec<ThreadRunRecord>,
+    #[serde(default)]
+    pub nodes: Vec<ExecutionNodeRecord>,
+    #[serde(default)]
+    pub runtime_requests: Vec<Value>,
+    #[serde(default)]
+    pub turn_items: Vec<Value>,
+    #[serde(default)]
+    pub visible_turn_items: Vec<ProjectedTurnItem>,
+    #[serde(default)]
+    pub messages: Vec<ConversationMessage>,
+    #[serde(default)]
+    pub checkpoints: Vec<Value>,
+    #[serde(default)]
+    pub subagents: Vec<Value>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl ThreadProjection {
+    pub fn projected_subagents(&self) -> Vec<ProjectedSubagent> {
+        self.subagents
+            .iter()
+            .filter_map(|v| serde_json::from_value::<ProjectedSubagent>(v.clone()).ok())
+            .filter(|s| !s.id.is_empty())
+            .collect()
+    }
+
+    pub fn projected_runtime_requests(&self) -> Vec<RuntimeRequestRecord> {
+        self.runtime_requests
+            .iter()
+            .filter_map(|v| serde_json::from_value::<RuntimeRequestRecord>(v.clone()).ok())
+            .filter(|r| !r.id.is_empty())
+            .collect()
+    }
+
+    /// Provider-native subagent threads never create app runs: their live work status lives on
+    /// the runless `root_turn` execution node (matching Electron `deriveProviderSubagentStatus`).
+    pub fn provider_native_root_node(&self) -> Option<&ExecutionNodeRecord> {
+        if self.thread.creation_source.as_deref() != Some("provider")
+            || self
+                .thread
+                .lineage
+                .as_ref()
+                .and_then(|l| l.relationship_to_parent.as_deref())
+                != Some("subagent")
+        {
+            return None;
+        }
+        self.nodes
+            .iter()
+            .rev()
+            .find(|n| n.kind == "root_turn" && n.run_id.is_none())
+    }
+
+    /// Synthesizes a `ThreadShell` from `projection.thread` + `projection.nodes` so unlisted
+    /// subagent threads (omitted from the shell snapshot via `omitIdleSubagents=1`) still hydrate
+    /// title, provider, parent breadcrumb, and live running status when opened.
+    pub fn to_thread_shell(&self) -> Option<ThreadShell> {
+        if self.thread.id.is_empty() {
+            return None;
+        }
+        let root_node = self.provider_native_root_node();
+        let active_run = self.runs.iter().rev().find(|r| {
+            matches!(
+                r.status.as_str(),
+                "preparing" | "starting" | "running" | "waiting"
+            )
+        });
+        let status = if let Some(node) = root_node {
+            match node.status.as_str() {
+                "pending" | "queued" => "queued".to_owned(),
+                "starting" | "running" | "in_progress" => "running".to_owned(),
+                "waiting" => "waiting".to_owned(),
+                "failed" => "failed".to_owned(),
+                _ => "idle".to_owned(),
+            }
+        } else if let Some(run) = active_run {
+            run.status.clone()
+        } else if !self.thread.status.is_empty() {
+            self.thread.status.clone()
+        } else {
+            "idle".to_owned()
+        };
+        let activity_run_status = root_node
+            .map(|n| n.status.clone())
+            .or_else(|| active_run.map(|r| r.status.clone()))
+            .or_else(|| self.thread.activity_run_status.clone());
+        let activity_run_started_at = root_node
+            .and_then(|n| n.started_at.clone())
+            .or_else(|| active_run.and_then(|r| r.started_at.clone().or_else(|| r.created_at.clone())))
+            .or_else(|| self.thread.activity_run_started_at.clone());
+        let latest_run_completed_at = root_node
+            .and_then(|n| n.completed_at.clone())
+            .or_else(|| self.thread.latest_run_completed_at.clone());
+        let updated_at = if !self.updated_at.is_empty() {
+            self.updated_at.clone()
+        } else if !self.thread.updated_at.is_empty() {
+            self.thread.updated_at.clone()
+        } else {
+            self.thread.created_at.clone()
+        };
+        let item_count = self
+            .visible_turn_items
+            .len()
+            .max(self.turn_items.len())
+            .max(self.messages.len());
+        Some(ThreadShell {
+            id: self.thread.id.clone(),
+            project_id: self.thread.project_id.clone(),
+            title: self.thread.title.clone(),
+            model_selection: self.thread.model_selection.clone().unwrap_or_default(),
+            runtime_mode: self
+                .thread
+                .runtime_mode
+                .clone()
+                .unwrap_or_else(default_runtime_mode),
+            interaction_mode: self
+                .thread
+                .interaction_mode
+                .clone()
+                .unwrap_or_else(default_interaction_mode),
+            branch: self.thread.branch.clone(),
+            worktree_path: self.thread.worktree_path.clone(),
+            lineage: self.thread.lineage.clone(),
+            guest_share: self.thread.guest_share.clone(),
+            creation_source: self.thread.creation_source.clone(),
+            activity_run_status,
+            activity_run_started_at,
+            status,
+            last_error: self.thread.last_error.clone(),
+            latest_run_started_at: self
+                .thread
+                .latest_run_started_at
+                .clone()
+                .or_else(|| root_node.and_then(|n| n.started_at.clone())),
+            latest_run_completed_at,
+            item_count,
+            visible_item_count: Some(item_count),
+            created_at: self.thread.created_at.clone(),
+            updated_at,
+            archived_at: self.thread.archived_at.clone(),
+            deleted_at: self.thread.deleted_at.clone(),
+            ..ThreadShell::default()
+        })
+    }
+
+    /// Undoes server `dedupeBodies=1` body omission on `visible_turn_items` and `turn_items`
+    /// (`checkpoint.filesOmitted` from `checkpoints` and `subagent.promptOmitted` / `resultOmitted`
+    /// from `subagents`; `user_message` / `assistant_message` already restore text from `messages`).
+    pub fn restore_deduped_bodies(&mut self) {
+        if self.checkpoints.is_empty() && self.subagents.is_empty() {
+            return;
+        }
+        let checkpoints = &self.checkpoints;
+        let subagents = &self.subagents;
+        let restore_item = |item: &mut Value| {
+            let Some(obj) = item.as_object_mut() else {
+                return;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("checkpoint") => {
+                    let Some(cid) = obj.get("checkpointId").and_then(Value::as_str) else {
+                        return;
+                    };
+                    if let Some(cp) = checkpoints
+                        .iter()
+                        .find(|cp| cp.get("id").and_then(Value::as_str) == Some(cid))
+                    {
+                        let stale = cp.get("status").and_then(Value::as_str) == Some("stale");
+                        if stale {
+                            obj.insert("status".to_owned(), Value::String("stale".to_owned()));
+                            obj.insert("turnCount".to_owned(), Value::from(0u64));
+                        } else if let Some(ord) = cp.get("appRunOrdinal") {
+                            obj.insert("appRunOrdinal".to_owned(), ord.clone());
+                            if let Some(n) = ord.as_u64() {
+                                obj.insert("turnCount".to_owned(), Value::from(n));
+                            } else if ord.is_null() {
+                                obj.insert("turnCount".to_owned(), Value::from(0u64));
+                            }
+                        }
+                        if obj.get("filesOmitted").and_then(Value::as_bool) == Some(true)
+                            && let Some(files) = cp.get("files").cloned()
+                        {
+                            obj.insert("files".to_owned(), files);
+                            obj.remove("filesOmitted");
+                        }
+                    }
+                }
+                Some("subagent") => {
+                    let need_prompt =
+                        obj.get("promptOmitted").and_then(Value::as_bool) == Some(true);
+                    let need_result =
+                        obj.get("resultOmitted").and_then(Value::as_bool) == Some(true);
+                    if !need_prompt && !need_result {
+                        return;
+                    }
+                    let Some(sid) = obj.get("subagentId").and_then(Value::as_str) else {
+                        return;
+                    };
+                    if let Some(rec) = subagents
+                        .iter()
+                        .find(|s| s.get("id").and_then(Value::as_str) == Some(sid))
+                    {
+                        if need_prompt && let Some(prompt) = rec.get("prompt").cloned() {
+                            obj.insert("prompt".to_owned(), prompt);
+                            obj.remove("promptOmitted");
+                        }
+                        if need_result && let Some(result) = rec.get("result").cloned() {
+                            obj.insert("result".to_owned(), result);
+                            obj.remove("resultOmitted");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+        for row in &mut self.visible_turn_items {
+            restore_item(&mut row.item);
+        }
+        for raw in &mut self.turn_items {
+            restore_item(raw);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRecord {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<String>,
+    #[serde(default)]
+    pub interaction_mode: Option<String>,
+    #[serde(default)]
+    pub model_selection: Option<ModelSelection>,
+    #[serde(default)]
+    pub lineage: Option<ThreadLineage>,
+    #[serde(default)]
+    pub guest_share: Option<ThreadGuestShareSummary>,
+    #[serde(default)]
+    pub creation_source: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub activity_run_status: Option<String>,
+    #[serde(default)]
+    pub activity_run_started_at: Option<String>,
+    #[serde(default)]
+    pub latest_run_started_at: Option<String>,
+    #[serde(default)]
+    pub latest_run_completed_at: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub deleted_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectedTurnItem {
+    #[serde(default)]
+    pub source_item_id: String,
+    pub item: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RpcRequestEnvelope {
+    #[serde(rename = "_tag")]
+    pub tag_kind: &'static str,
+    pub id: String,
+    pub tag: String,
+    pub payload: Value,
+    pub headers: Vec<(String, String)>,
+}
+
+impl RpcRequestEnvelope {
+    pub fn new(id: impl Into<String>, method: impl Into<String>, payload: Value) -> Self {
+        Self {
+            tag_kind: "Request",
+            id: id.into(),
+            tag: method.into(),
+            payload,
+            headers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RpcControlEnvelope<const ACK: bool> {
+    #[serde(rename = "_tag")]
+    pub tag_kind: &'static str,
+    #[serde(rename = "requestId")]
+    pub request_id: String,
+}
+
+pub type RpcAckEnvelope = RpcControlEnvelope<true>;
+pub type RpcInterruptEnvelope = RpcControlEnvelope<false>;
+
+impl<const ACK: bool> RpcControlEnvelope<ACK> {
+    pub fn new(request_id: impl Into<String>) -> Self {
+        Self {
+            tag_kind: if ACK { "Ack" } else { "Interrupt" },
+            request_id: request_id.into(),
+        }
+    }
+}
