@@ -18,7 +18,7 @@ jobs:
   check:
     name: Build, clippy, and test
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -37,6 +37,8 @@ jobs:
             ~/.cargo/git
             target
           key: r3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            r3-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Secret and hygiene check
         run: |
@@ -81,9 +83,6 @@ jobs:
 
       - name: Clippy (release)
         run: cargo clippy --locked --release -- -D warnings
-
-      - name: Build (debug)
-        run: cargo build --locked
 
       # Fails a test when a cached view goes stale because its version hash misses some state.
       - name: Test
