@@ -28,6 +28,43 @@ pub(super) struct WaitingLaunch {
     pub(super) link_pr: Option<ResolvedThreadPr>,
 }
 
+/// Whether a thread already has an explicit title (as opposed to the default `"New thread"`
+/// placeholder).
+pub(super) fn has_explicit_thread_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    !trimmed.is_empty() && trimmed != "New thread"
+}
+
+/// Short single-line title seed derived from the shown prompt text and its attachments, used both
+/// as the optimistic frame-0 title and as the server's `titleSeed` / `launchThread.title`.
+pub(super) fn derive_title_seed(
+    shown_text: &str,
+    attachments: &[ChatAttachmentSummary],
+    max_chars: usize,
+) -> Option<String> {
+    let clean =
+        crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(shown_text));
+    let clean = clean.trim();
+    if !clean.is_empty() {
+        return Some(clean.chars().take(max_chars).collect());
+    }
+    let image_count = attachments.iter().filter(|a| a.is_image()).count();
+    if image_count == 1 {
+        return Some("Attached image".to_owned());
+    }
+    if image_count > 1 {
+        return Some("Attached images".to_owned());
+    }
+    if let Some(first) = attachments.first() {
+        let name = crate::protocol::single_line_title(first.name.trim());
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(format!("File: {name}").chars().take(max_chars).collect());
+        }
+    }
+    None
+}
+
 /// A selection, marked as a quote.
 fn quote_block(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -846,6 +883,7 @@ impl AppState {
         self.composer_citation_drafts.remove(&tid);
         self.clear_sent_composer();
         let model_selection = self.active_thread().map(|t| t.model_selection.clone());
+        let title_seed = derive_title_seed(&text, &ready_attachments, 60);
         self.send_live(ClientCommand::SendMessage {
             thread_id: tid.clone(),
             message_id: msg_id.clone(),
@@ -857,7 +895,7 @@ impl AppState {
                 fresh_context: false,
             },
             model_selection,
-            title_seed: None,
+            title_seed,
             dispatch_mode: Some("queue".to_owned()),
             target_run_id: None,
         });
@@ -2263,24 +2301,36 @@ impl AppState {
     }
 
     /// Starts a thread that so far exists only here, or a fork whose worktree is still to be
-    /// made, with its first message.
+    /// made, with its first message. `thread` must carry the title *before* any optimistic seed
+    /// replacement so `generate_title` reflects whether the thread already had an explicit title.
     pub(super) fn launch_waiting_thread(
         &mut self,
         thread: ThreadShell,
         launch: WaitingLaunch,
         message_id: String,
         draft: MessageDraft,
+        title_seed: Option<String>,
         model_selection: Option<ModelSelection>,
     ) {
         let WaitingLaunch { was_draft, use_worktree, base_ref, link_pr } = launch;
-        let has_explicit_title = !thread.title.trim().is_empty() && thread.title != "New thread";
-        let optimistic_title =
-            crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(&draft.text));
-        let title = if !has_explicit_title && !optimistic_title.is_empty() {
-            optimistic_title.chars().take(60).collect()
+        let has_explicit_title = was_draft && has_explicit_thread_title(&thread.title);
+        let generate_title = !has_explicit_title;
+        let title = if generate_title {
+            title_seed
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let existing = crate::protocol::single_line_title(&thread.title);
+                    if existing.trim().is_empty() {
+                        "New thread".to_owned()
+                    } else {
+                        existing
+                    }
+                })
         } else {
             crate::protocol::single_line_title(&thread.title)
         };
+        let restore_title = (was_draft && generate_title && thread.title != title)
+            .then(|| (thread.title.clone(), title.clone()));
         let worktree_base_ref = use_worktree.then(|| {
             base_ref.filter(|r| !r.trim().is_empty()).unwrap_or_else(|| {
                 self.resolve_worktree_base_ref(
@@ -2298,6 +2348,7 @@ impl AppState {
                 use_worktree,
                 worktree_base_ref: worktree_base_ref.clone(),
                 link_pr: link_pr.clone(),
+                restore_title,
                 draft: draft.clone(),
             },
         );
@@ -2320,7 +2371,7 @@ impl AppState {
             reuse_existing_thread: !was_draft,
             project_id: thread.project_id,
             title,
-            generate_title: was_draft && !has_explicit_title,
+            generate_title,
             model_selection: model_selection.unwrap_or(thread.model_selection),
             runtime_mode: thread.runtime_mode,
             interaction_mode: thread.interaction_mode,
@@ -2436,6 +2487,7 @@ impl AppState {
             }
             let mut draft = MessageDraft::text_only(composer, sent);
             draft.attachments = attachments.clone();
+            let title_seed = derive_title_seed(&text, &attachments, 60);
             if self.forked_worktree_pending.remove(thread_id)
                 && let Some(thread) = shell
             {
@@ -2450,6 +2502,7 @@ impl AppState {
                     launch,
                     message_id.clone(),
                     draft,
+                    title_seed,
                     model_selection,
                 );
             } else {
@@ -2458,7 +2511,7 @@ impl AppState {
                     message_id: message_id.clone(),
                     draft,
                     model_selection,
-                    title_seed: None,
+                    title_seed,
                     dispatch_mode: None,
                     target_run_id: None,
                 });
@@ -2623,19 +2676,23 @@ impl AppState {
             }
             let waiting = self.take_waiting_launch(&thread_id, self.new_thread_worktree, None);
             let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
+            let title_seed = derive_title_seed(&text, &ready_attachments, 60);
 
             // Optimistically mark the thread as starting immediately on frame 0 so
             // `Working…` + shimmering `🧠 Thinking` appear with zero network latency!
-            let optimistic_title =
-                crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(&text));
+            // Clone the pre-mutation shell so `launch_waiting_thread` sees whether the draft
+            // already had an explicit title before we substitute the optimistic prompt seed.
             let thread_snapshot = self.threads.iter_mut().find(|t| t.id == thread_id).map(|thr| {
-                let had_explicit_title = !thr.title.trim().is_empty() && thr.title != "New thread";
-                if is_draft && !had_explicit_title && !optimistic_title.is_empty() {
-                    thr.title = optimistic_title.chars().take(60).collect();
+                let before = thr.clone();
+                if is_draft
+                    && !has_explicit_thread_title(&thr.title)
+                    && let Some(ref seed) = title_seed
+                {
+                    thr.title = seed.clone();
                 }
                 thr.set_optimistic_runtime_status("starting");
                 thr.updated_at = now_iso8601_utc();
-                thr.clone()
+                before
             });
             self.optimistic_running_threads
                 .insert(thread_id.clone(), Instant::now());
@@ -2659,14 +2716,21 @@ impl AppState {
             };
             if self.bridge.is_some() {
                 if let Some((launch, thr)) = waiting.zip(thread_snapshot) {
-                    self.launch_waiting_thread(thr, launch, msg_id, draft, model_selection);
+                    self.launch_waiting_thread(
+                        thr,
+                        launch,
+                        msg_id,
+                        draft,
+                        title_seed,
+                        model_selection,
+                    );
                 } else {
                     self.send_live(ClientCommand::SendMessage {
                         thread_id,
                         message_id: msg_id,
                         draft,
                         model_selection,
-                        title_seed: None,
+                        title_seed,
                         dispatch_mode: None,
                         target_run_id: None,
                     });
@@ -2702,8 +2766,11 @@ impl AppState {
                 timestamp: "now".to_owned(),
             });
             if let Some(thr) = self.active_thread_mut() {
-                if was_draft && thr.title == "New thread" && !text.trim().is_empty() {
-                    thr.title = text.trim().chars().take(60).collect();
+                if was_draft
+                    && !has_explicit_thread_title(&thr.title)
+                    && let Some(seed) = derive_title_seed(&text, &ready_attachments, 60)
+                {
+                    thr.title = seed;
                 }
                 thr.item_count += 2;
                 thr.updated_at = "just now".to_owned();

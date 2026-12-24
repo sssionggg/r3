@@ -556,3 +556,184 @@ fn find_in_the_thread_needs_a_thread() {
     settle(&mut rt);
     assert!(rt.state.thread_find_open);
 }
+
+// Thread title generation
+
+fn take_launches(sent: &Receiver<ClientCommand>) -> Vec<crate::client::LaunchThreadRequest> {
+    sent.try_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::LaunchThread(req) => Some(*req),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn draft_first_message_requests_server_title_generation_and_recovers_on_failure() {
+    let (mut state, sent) = live();
+    state.start_new_draft_thread();
+    let draft_id = state.selected_thread.clone().expect("draft selected");
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, "New thread");
+
+    write(&mut state, "Investigate why\nnew thread titles stay truncated");
+    assert!(state.submit_composer());
+
+    let expected_seed = "Investigate why new thread titles stay truncated";
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, expected_seed);
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].generate_title, "untitled draft must ask the server to generate a title");
+    assert!(!launches[0].reuse_existing_thread);
+    assert_eq!(launches[0].title, expected_seed);
+
+    // If launch fails, the draft restores `"New thread"` so retrying still requests generation.
+    state.apply_event(ClientEvent::ThreadLaunchFailed {
+        thread_id: Some(draft_id.clone()),
+        error: "worktree setup failed".to_owned(),
+    });
+    assert!(state.draft_threads.contains(&draft_id));
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, "New thread");
+
+    write(&mut state, "Retry with a different prompt");
+    assert!(state.submit_composer());
+    let retried = take_launches(&sent);
+    assert_eq!(retried.len(), 1);
+    assert!(retried[0].generate_title, "retried draft must still request server title generation");
+    assert_eq!(retried[0].title, "Retry with a different prompt");
+}
+
+#[test]
+fn explicit_titles_skip_server_title_generation() {
+    let (mut state, sent) = live();
+    let project = state.projects[0].clone();
+    let model = state.preferred_new_thread_model(&project);
+
+    // 1. Draft created with an explicit title keeps it on first send.
+    let draft_id = state
+        .create_or_launch_thread(
+            project.clone(),
+            "Auth token refresh".to_owned(),
+            model.clone(),
+            "full-access".to_owned(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("draft created");
+    forget(&sent);
+    write(&mut state, "Check why refresh fails after sleep");
+    assert!(state.submit_composer());
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(!launches[0].generate_title);
+    assert_eq!(launches[0].title, "Auth token refresh");
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, "Auth token refresh");
+
+    // 2. Modal launch with explicit title + initial prompt preserves the explicit title.
+    let _explicit_id = state
+        .create_or_launch_thread(
+            project.clone(),
+            "Release checklist".to_owned(),
+            model.clone(),
+            "full-access".to_owned(),
+            false,
+            None,
+            Some(super::super::customize::Words::User("Run all checks".to_owned())),
+            None,
+            None,
+        )
+        .expect("explicit launch");
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(!launches[0].generate_title);
+    assert_eq!(launches[0].title, "Release checklist");
+
+    // 3. Modal launch without explicit title requests generation with a single-line seed.
+    let _untitled_id = state
+        .create_or_launch_thread(
+            project,
+            String::new(),
+            model,
+            "full-access".to_owned(),
+            false,
+            None,
+            Some(super::super::customize::Words::User("Fix\nmultiline prompt".to_owned())),
+            None,
+            None,
+        )
+        .expect("untitled launch");
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].generate_title);
+    assert_eq!(launches[0].title, "Fix multiline prompt");
+}
+
+#[test]
+fn attachment_only_draft_uses_attachment_seed_and_requests_title_generation() {
+    let (mut state, sent) = live();
+    state.start_new_draft_thread();
+    let draft_id = state.selected_thread.clone().expect("draft selected");
+    state.composer_attachments = vec![ComposerAttachment {
+        local_id: "shot-1".to_owned(),
+        kind: "image".to_owned(),
+        name: "screenshot.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 128,
+        preview: None,
+        raw_bytes: None,
+        status: ComposerAttachmentStatus::Ready("srv-shot-1".to_owned()),
+    }];
+    assert!(state.submit_composer());
+
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, "Attached image");
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].generate_title);
+    assert_eq!(launches[0].title, "Attached image");
+}
+
+#[test]
+fn forked_threads_send_title_seeds_for_server_generation() {
+    let (mut state, sent) = live();
+
+    // Fork with pending worktree launches via `LaunchThread` with `reuse_existing_thread`.
+    state.apply_event(ClientEvent::ThreadForked {
+        source_thread_id: A.to_owned(),
+        target_thread_id: "fork-wt".to_owned(),
+        select_after: true,
+        for_pr: None,
+        worktree_on_first_send: true,
+        prefill: None,
+    });
+    forget(&sent);
+    write(&mut state, "Try an alternate layout");
+    assert!(state.submit_composer());
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].reuse_existing_thread);
+    assert!(launches[0].generate_title);
+    assert_eq!(launches[0].title, "Try an alternate layout");
+
+    // Plain fork sends via `SendMessage` with `title_seed`.
+    state.apply_event(ClientEvent::ThreadForked {
+        source_thread_id: A.to_owned(),
+        target_thread_id: "fork-plain".to_owned(),
+        select_after: true,
+        for_pr: None,
+        worktree_on_first_send: false,
+        prefill: None,
+    });
+    forget(&sent);
+    write(&mut state, "Explore caching options");
+    assert!(state.submit_composer());
+    let seeds: Vec<Option<String>> = sent
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::SendMessage { title_seed, .. } => Some(title_seed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeds, vec![Some("Explore caching options".to_owned())]);
+}

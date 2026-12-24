@@ -1675,6 +1675,12 @@ impl AppState {
                         items.retain(|it| !it.id().starts_with("local-"));
                     }
                     if let Some(launch) = self.in_flight_launches.remove(&tid) {
+                        if let Some((previous, optimistic)) = launch.restore_title
+                            && let Some(thr) = self.threads.iter_mut().find(|t| t.id == tid)
+                            && thr.title == optimistic
+                        {
+                            thr.title = previous;
+                        }
                         if launch.was_draft {
                             self.draft_threads.insert(tid.clone());
                             self.draft_thread_worktree
