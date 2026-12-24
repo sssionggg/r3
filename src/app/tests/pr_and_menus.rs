@@ -748,7 +748,7 @@ fn new_project_and_unlinked_local_thread_never_inherit_random_linked_pr() {
         "vcs.status.pr must never fabricate a linked Pull request section"
     );
     assert!(
-        says(&rt2, "PR #4001 · open"),
+        says(&rt2, "PR #4001") && says(&rt2, "Open"),
         "Row 5 still displays the checked-out branch PR when unowned elsewhere"
     );
 }

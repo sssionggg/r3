@@ -627,7 +627,6 @@ pub fn provider_color(provider: &str, dark: bool) -> Color {
 /// Chart-tuned provider presentation color: keeps upstream icon hues intact via
 /// [`provider_color`], while softening Codex's stark monochrome (`#f5f5f5` / `#141414`) so stacked
 /// usage bars stay balanced against Claude and Antigravity.
-#[allow(dead_code)]
 pub fn provider_chart_color(provider: &str, dark: bool) -> Color {
     let lower = provider.to_ascii_lowercase();
     if lower.contains("codex") || lower.contains("openai") {
@@ -837,17 +836,35 @@ pub fn apply_t3_elevation(k: &mut Kit) {
     if is_dark(k) {
         k.elevation.raised = vec![
             Shadow { y: 1.0, blur: 2.0, color: Color::BLACK.alpha(0.30), ..Shadow::default() },
-            Shadow { y: 1.0, color: Color::WHITE.alpha(0.04), inset: true, ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.04),
+                inset: true,
+                ..Shadow::default()
+            },
         ];
         k.elevation.floating = vec![
             Shadow { y: 2.0, blur: 6.0, color: Color::BLACK.alpha(0.30), ..Shadow::default() },
             Shadow { y: 12.0, blur: 32.0, color: Color::BLACK.alpha(0.45), ..Shadow::default() },
-            Shadow { y: 1.0, color: Color::WHITE.alpha(0.05), inset: true, ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.05),
+                inset: true,
+                ..Shadow::default()
+            },
         ];
         k.elevation.overlay = vec![
             Shadow { y: 4.0, blur: 12.0, color: Color::BLACK.alpha(0.35), ..Shadow::default() },
             Shadow { y: 24.0, blur: 64.0, color: Color::BLACK.alpha(0.55), ..Shadow::default() },
-            Shadow { y: 1.0, color: Color::WHITE.alpha(0.06), inset: true, ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.06),
+                inset: true,
+                ..Shadow::default()
+            },
         ];
     } else {
         k.elevation.raised = vec![Shadow {
@@ -867,21 +884,26 @@ pub fn apply_t3_elevation(k: &mut Kit) {
     }
 }
 
+fn apply_shadow_layers(mut e: El, layers: &[Shadow]) -> El {
+    for &s in layers.iter().rev() {
+        e = e.box_shadow(s);
+    }
+    e
+}
+
 /// Subtle raised elevation for composer cards, active pill thumbs, and grounded cards.
 pub fn elevate_raised(e: El, k: &Kit) -> El {
-    k.elevate(e, &k.elevation.raised)
+    apply_shadow_layers(e, &k.elevation.raised)
 }
 
 /// Floating elevation for menus, pickers, toasts, and the floating thread workspace card.
-#[allow(dead_code)]
 pub fn elevate_floating(e: El, k: &Kit) -> El {
-    k.elevate(e, &k.elevation.floating)
+    apply_shadow_layers(e, &k.elevation.floating)
 }
 
 /// Modal overlay elevation for Command Palette, Settings, Connect, and approval dialogs.
-#[allow(dead_code)]
 pub fn elevate_overlay(e: El, k: &Kit) -> El {
-    k.elevate(e, &k.elevation.overlay)
+    apply_shadow_layers(e, &k.elevation.overlay)
 }
 
 /// How a segmented control is drawn, in the colors of `k`.
@@ -1046,11 +1068,8 @@ pub const CHAT_COLUMN_MAX_WIDTH: f32 = 736.0;
 
 /// Standard inline control height ladder (compact / toolbar / medium / primary).
 pub const CONTROL_H_SM: f32 = 24.0;
-#[allow(dead_code)]
 pub const CONTROL_H_TOOLBAR: f32 = 28.0;
-#[allow(dead_code)]
 pub const CONTROL_H_MD: f32 = 30.0;
-#[allow(dead_code)]
 pub const CONTROL_H_LG: f32 = 32.0;
 
 /// Readable 12/16 metadata type tier (timestamps, status labels, counts, descriptions).
@@ -1065,7 +1084,6 @@ pub fn meta_medium_font(k: &Kit) -> TextStyle {
 
 /// Secondary monospace style derived from `k.ty.mono` so custom user `mono_font` overrides apply
 /// everywhere (logs, code headers, diffs, paths) instead of falling back to generic system mono.
-#[allow(dead_code)]
 pub fn mono_small(k: &Kit) -> TextStyle {
     TextStyle { size: k.text_size(12.0), line_height: k.text_size(17.5), ..k.ty.mono }
 }
@@ -1130,7 +1148,6 @@ pub fn meta_text(label: impl Into<String>, k: &Kit) -> El {
 }
 
 /// Low-emphasis metadata (timestamps, paths, secondary counts) using the faint ink tier.
-#[allow(dead_code)]
 pub fn faint_meta(label: impl Into<String>, k: &Kit) -> El {
     text(label.into()).font(meta_font(k)).color(k.c.text_faint).shrink_by(0.0)
 }
@@ -1244,7 +1261,6 @@ pub fn h_rule(k: &Kit) -> El {
 }
 
 /// Full-width 1px quiet internal hairline divider in `k.c.border_muted`.
-#[allow(dead_code)]
 pub fn h_hairline(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_muted)
 }
@@ -1255,7 +1271,6 @@ pub fn v_rule(k: &Kit) -> El {
 }
 
 /// Full-height 1px quiet vertical hairline divider in `k.c.border_muted`.
-#[allow(dead_code)]
 pub fn v_hairline(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_muted)
 }
@@ -2003,7 +2018,6 @@ pub fn selection_fill(k: &Kit) -> Color {
 
 /// Neutral structural selection fill for secondary navigation rails, palette scopes, and picker
 /// provider columns so electric accent stays focused on active content selection.
-#[allow(dead_code)]
 pub fn neutral_selection_fill(k: &Kit) -> Color {
     if is_dark(k) {
         k.c.layer_02

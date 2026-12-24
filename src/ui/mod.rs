@@ -251,9 +251,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
             label = label.truncate();
         }
         leading_group = leading_group.child(label);
-        if s.active_tab == WorkspaceTab::Usage && s.can("orchestration:read") {
-            leading_group = leading_group.child(usage_view::recaps::buttons(true, "usage", k));
-        }
     } else {
         if let Some(proj) = project_name {
             leading_group = leading_group.child(
