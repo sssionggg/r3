@@ -2500,7 +2500,9 @@ mod tests {
 
     fn settle(rt: &mut Runtime<AppState>) {
         for _ in 0..20 {
-            rt.frame(1.0 / 60.0);
+            if !rt.step_headless(1.0 / 60.0) {
+                break;
+            }
         }
     }
 

@@ -52,10 +52,7 @@ fn sized(state: AppState, size: (f32, f32)) -> Runtime<AppState> {
 
 fn settle(rt: &mut Runtime<AppState>) {
     // The tests change the state behind the window's back.
-    rt.update(|_, _| {});
-    for _ in 0..40 {
-        rt.frame(1.0 / 60.0);
-    }
+    super::harness::settle_frames(rt, 40);
 }
 
 fn click(rt: &mut Runtime<AppState>, key: &str) {

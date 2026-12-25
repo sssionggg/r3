@@ -12,7 +12,9 @@ const OTHER: &str = "thr-relay-reconnect";
 
 fn settle(rt: &mut Runtime<AppState>) {
     for _ in 0..18 {
-        rt.frame(1.0 / 60.0);
+        if !rt.step_headless(1.0 / 60.0) {
+            break;
+        }
     }
 }
 

@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -19,26 +19,19 @@ jobs:
     name: Build, clippy, and test
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # Drop DWARF debuginfo on CI dev/test builds: keeps panic file:line backtraces,
+      # eliminates the 16 MB __eh_frame linker warning, speeds up linking, and shrinks the cache.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      # Skip ThinLTO bitcode/linking for CI release verification; local/release builds still use
+      # `[profile.release]` (`lto = "thin"`).
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: Cache dependencies
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: r3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            r3-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Secret and hygiene check
         run: |
@@ -78,6 +71,19 @@ jobs:
           print("Hygiene check passed.")
           PY
 
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: r3-ci-v1
+          cache-on-failure: true
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
+
       - name: Clippy (dev + tests)
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -87,7 +93,7 @@ jobs:
       # Fails a test when a cached view goes stale because its version hash misses some state.
       - name: Test
         env:
-          RUNE_VERIFY_MEMO: "1"
+          RUNE_VERIFY_MEMO: panic
         run: cargo test --locked
 
       - name: Build (release)
