@@ -3741,7 +3741,29 @@ impl AppState {
     }
 
     pub fn prs_waiting_on_user(&self) -> usize {
-        self.prs_requiring_action().count()
+        let viewers_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut xor = 0u64;
+            for (h, v) in &self.pr_viewers {
+                let mut eh = crate::ui::theme::FastHasher::new();
+                h.hash(&mut eh);
+                v.hash(&mut eh);
+                xor ^= eh.finish();
+            }
+            xor ^ (self.pr_viewers.len() as u64).rotate_left(19)
+        };
+        let key = (self.pull_requests.rev(), viewers_hash);
+        if let Some(count) = {
+            let cache = self.entity_cache.borrow();
+            (cache.prs_cache_key == Some(key)).then_some(cache.prs_waiting_count)
+        } {
+            return count;
+        }
+        let count = self.prs_requiring_action().count();
+        let mut cache = self.entity_cache.borrow_mut();
+        cache.prs_cache_key = Some(key);
+        cache.prs_waiting_count = count;
+        count
     }
 
     pub fn is_pr_authored_by_other_user(&self, pr: &PullRequestEntry) -> bool {
@@ -4441,17 +4463,23 @@ impl AppState {
     /// The open file's text for reading: a final newline ends the last line rather than starting
     /// an empty one, as editors count lines. Edits and saves keep the text as it is.
     pub fn file_view_text(&self) -> Rc<str> {
+        self.file_view_text_with_hash().0
+    }
+
+    pub fn file_view_text_with_hash(&self) -> (Rc<str>, u64) {
         let mut cache = self.file_view_text.borrow_mut();
         if !Rc::ptr_eq(&cache.0, &self.selected_file_contents) {
             let full = &self.selected_file_contents;
             let shown = full.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t));
-            let view = match shown {
+            let view: Rc<str> = match shown {
                 Some(t) if !t.is_empty() => Rc::from(t),
                 _ => full.clone(),
             };
-            *cache = (full.clone(), view);
+            let mut h = crate::ui::theme::FastHasher::new();
+            std::hash::Hash::hash(view.as_ref(), &mut h);
+            *cache = (full.clone(), view, std::hash::Hasher::finish(&h));
         }
-        cache.1.clone()
+        (cache.1.clone(), cache.2)
     }
 
     /// The Files tree is beside the open file. A narrow panel keeps its width for the code until
@@ -5272,6 +5300,7 @@ impl AppState {
             .filter(|(i, _)| same_thread && self.diff_state.collapsed(*i))
             .map(|(_, file)| file.path().to_owned())
             .collect();
+        crate::ui::diff_view::trim_diff_word_changes(&mut files);
         let files_changed = self.diff_state.files() != files;
         if files_changed || !files.is_empty() {
             self.diff_state.set_files(files);

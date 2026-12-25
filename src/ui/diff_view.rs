@@ -5,9 +5,9 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 use rune::{
-    Color, Cursor, El, GrowthSpec, ScrollSpec, Spring, TextHighlight, Tx, col, el, icon, row, text,
+    Color, Cursor, El, GrowthSpec, ScrollSpec, Spring, Tx, col, el, icon, row, text,
 };
-use rune_kit::diff::{DiffLook, DiffMode, DiffView, FileStatus, FoldRow, LineKind, LineRef, Mark, Side};
+use rune_kit::diff::{DiffLook, DiffMode, DiffView, FileDiff, FileStatus, FoldRow, Mark};
 use rune_kit::{ButtonVariant, Divider, Kit, TextRole, file_icon};
 
 use crate::app::{AppState, DiffLoad, RefreshTarget, set_diff_mode};
@@ -92,6 +92,20 @@ fn trimmed_word_changes(line_text: &str, changes: &[Range<usize>]) -> Vec<Range<
         .collect()
 }
 
+/// Strips leading-whitespace word-diff ranges once after parsing so `DiffView` renders native
+/// O(1) word-diff spans without a per-line `.text_highlights(...)` scan over every hunk/line.
+pub(crate) fn trim_diff_word_changes(files: &mut [FileDiff]) {
+    for file in files {
+        for hunk in &mut file.hunks {
+            for line in &mut hunk.lines {
+                if !line.changes.is_empty() {
+                    line.changes = trimmed_word_changes(&line.text, &line.changes);
+                }
+            }
+        }
+    }
+}
+
 /// About how wide a file's chip is: its text is in one width of letter, and errs on the wide side.
 fn chip_width(leaf: &str, additions: usize, deletions: usize) -> f32 {
     let side_digits = |n: usize| {
@@ -161,7 +175,7 @@ fn files_menu(s: &AppState, skip: usize, k: &Kit) -> [El; 2] {
         (file.path(), file.additions(), file.deletions()).hash(&mut names);
     }
     let count = s.diff_state.files().len() - skip;
-    let row_kit = k.clone();
+    let row_kit = crate::ui::custom::base_kit_rc(k);
     let rows = col()
         .key("diff-files-vlist")
         .w_full()
@@ -320,8 +334,11 @@ fn commit_button(s: &AppState, k: &Kit) -> El {
     let active = matches!(s.diff_scope, DiffScope::Commit(_));
     let label = if active { s.diff_scope.title() } else { "Commit".to_owned() };
     let chevron = if open { &ICON_CHEVRON_UP } else { &ICON_CHEVRON_DOWN };
-    let mut btn_k = k.clone();
-    btn_k.ty.small_medium = meta_medium_font(k);
+    let btn_k = crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_META_BTN, |k| {
+        let mut out = k.clone();
+        out.ty.small_medium = meta_medium_font(k);
+        out
+    });
     small_button("diff-commit", label, scope_variant(active || open))
         .trailing_with(move |color| icon(chevron, 10.0).color(color))
         .on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -401,7 +418,7 @@ fn commits_menu(s: &AppState, k: &Kit) -> [El; 2] {
     }
     let mut version = std::collections::hash_map::DefaultHasher::new();
     (&list.commits, &s.diff_scope).hash(&mut version);
-    let row_kit = k.clone();
+    let row_kit = crate::ui::custom::base_kit_rc(k);
     let rows = col()
         .key("diff-commits-vlist")
         .w_full()
@@ -523,12 +540,11 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
     let look = DiffLook::from_kit(&dk)
         .header(k.c.layer_01)
         .border(k.c.border_weak)
-        // Raw word-diff shading is replaced below with indentation-trimmed highlights.
-        .added(add_line, add_gutter, Color::TRANSPARENT)
-        .removed(del_line, del_gutter, Color::TRANSPARENT);
+        .added(add_line, add_gutter, add_word)
+        .removed(del_line, del_gutter, del_word);
 
-    let card_kit = k.clone();
-    let header_kit = k.clone();
+    let card_kit = crate::ui::custom::base_kit_rc(k);
+    let header_kit = std::rc::Rc::clone(&card_kit);
     let mut view = DiffView::new(
         |s: &AppState| &s.diff_state,
         |s: &mut AppState| &mut s.diff_state,
@@ -670,34 +686,6 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
                     (range.clone(), kind)
                 })
                 .collect()
-        })
-        .text_highlights(move |s: &AppState, file_idx: usize, at: LineRef| {
-            let Some(file) = s.diff_state.files().get(file_idx) else {
-                return Vec::new();
-            };
-            for hunk in &file.hunks {
-                let (h_start, h_count) = match at.side {
-                    Side::Old => (hunk.old_start, hunk.old_count),
-                    Side::New => (hunk.new_start, hunk.new_count),
-                };
-                if at.line < h_start || at.line >= h_start.saturating_add(h_count.max(1)) {
-                    continue;
-                }
-                for line in &hunk.lines {
-                    let (matches, bg_color) = match (at.side, line.kind) {
-                        (Side::New, LineKind::Added) if line.new == Some(at.line) => (true, add_word),
-                        (Side::Old, LineKind::Removed) if line.old == Some(at.line) => (true, del_word),
-                        _ => (false, Color::TRANSPARENT),
-                    };
-                    if matches {
-                        return trimmed_word_changes(&line.text, &line.changes)
-                            .into_iter()
-                            .map(|r| TextHighlight::new(r, bg_color).pad(0.0).radius(2.0).vpad(0.0))
-                            .collect();
-                    }
-                }
-            }
-            Vec::new()
         })
         .annotation(move |s: &AppState, a| {
             let Some(card) = note_card(s, &a.id, &card_kit) else {
@@ -1070,5 +1058,13 @@ mod tests {
             trimmed_word_changes("abc", std::slice::from_ref(&(0..3))),
             vec![0..3]
         );
+        let mut files = vec![FileDiff::from_texts("a.rs", "    let a = 1;\n", "        let b = 1;\n")];
+        trim_diff_word_changes(&mut files);
+        for line in &files[0].hunks[0].lines {
+            let indent = line.text.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            for range in &line.changes {
+                assert!(range.start >= indent, "change {range:?} overlapped indent {indent}");
+            }
+        }
     }
 }

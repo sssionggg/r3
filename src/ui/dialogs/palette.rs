@@ -90,29 +90,31 @@ fn result_icon(item: &PaletteItem, active: bool, k: &Kit) -> El {
 
 // ASCII case folding keeps the byte offsets valid for non-ASCII filenames and titles.
 fn result_title(title: String, query: &str, active: bool, k: &Kit) -> El {
-    let lower = title.to_ascii_lowercase();
-    let query = query
-        .trim_start()
-        .trim_start_matches('>')
-        .to_ascii_lowercase();
-    let mut matches: Vec<_> = query
-        .split_whitespace()
-        .filter_map(|word| lower.find(word).map(|start| (start, start + word.len())))
-        .collect();
-    matches.sort_unstable();
+    let trimmed = query.trim_start().trim_start_matches('>').trim();
     let mut spans = Vec::new();
-    let mut offset = 0;
-    for (start, end) in matches {
-        if end > offset {
-            spans.push(
-                Span::new(start.max(offset), end)
-                    .bold()
-                    .color(k.c.text_accent),
-            );
-            offset = end;
+    if !trimmed.is_empty() {
+        let lower_query = trimmed.to_ascii_lowercase();
+        let mut matches: Vec<_> = lower_query
+            .split_whitespace()
+            .filter_map(|word| {
+                crate::app::find_ignore_ascii_case(&title, word)
+                    .map(|start| (start, start + word.len()))
+            })
+            .collect();
+        matches.sort_unstable();
+        let mut offset = 0;
+        for (start, end) in matches {
+            if end > offset {
+                spans.push(
+                    Span::new(start.max(offset), end)
+                        .bold()
+                        .color(k.c.text_accent),
+                );
+                offset = end;
+            }
         }
     }
-    text(title)
+    let mut el = text(title)
         .w_full()
         .font(if active { k.ty.ui_medium } else { k.ty.ui })
         .color(if active {
@@ -120,8 +122,11 @@ fn result_title(title: String, query: &str, active: bool, k: &Kit) -> El {
         } else {
             k.c.text_base
         })
-        .spans(spans)
-        .truncate()
+        .truncate();
+    if !spans.is_empty() {
+        el = el.spans(spans);
+    }
+    el
 }
 
 fn result_content(

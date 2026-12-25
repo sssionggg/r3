@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::hash::{Hash, Hasher};
+
 use rune::{Color, Cursor, El, TextStyle, Tx, col, el, icon, row};
 use rune_kit::{Kit, Placement};
 
@@ -145,107 +147,135 @@ pub(super) fn tooltip_side(s: &AppState) -> Placement {
 pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
     let beside = tooltip_side(s);
     let disconnected = s.needs_connection();
-    let page = |key: &'static str,
-                ic: &'static rune::Icon,
-                label: &'static str,
-                shortcut: &'static str,
-                tab: WorkspaceTab| {
-        let button = tile(ic, label, !disconnected && s.active_tab == tab, k);
-        let button = if disconnected {
-            button.opacity(0.48)
-        } else {
-            button
+    let waiting_threads = s.threads_waiting_on_user();
+    let waiting_prs = s.prs_waiting_on_user();
+    let mut vh = crate::ui::theme::FastHasher::new();
+    crate::ui::theme::is_dark(k).hash(&mut vh);
+    top.to_bits().hash(&mut vh);
+    (sides(s)[1] > 0.0).hash(&mut vh);
+    disconnected.hash(&mut vh);
+    s.active_tab.hash(&mut vh);
+    s.is_thread_list_visible().hash(&mut vh);
+    waiting_threads.hash(&mut vh);
+    waiting_prs.hash(&mut vh);
+    std::mem::discriminant(&s.connection).hash(&mut vh);
+    match &s.connection {
+        ConnectionState::Offline { label, .. } => label.hash(&mut vh),
+        ConnectionState::Connected { ws_live, .. } => ws_live.hash(&mut vh),
+        ConnectionState::Disconnected | ConnectionState::Connecting(_) => {}
+    }
+    s.environment.label.hash(&mut vh);
+    s.custom.page.hash(&mut vh);
+    let ver = vh.finish();
+
+    custom::memo("nav-rail", ver, || {
+        let page = |key: &'static str,
+                    ic: &'static rune::Icon,
+                    label: &'static str,
+                    shortcut: &'static str,
+                    tab: WorkspaceTab| {
+            let button = tile(ic, label, !disconnected && s.active_tab == tab, k);
+            let button = if disconnected {
+                button.opacity(0.48)
+            } else {
+                button
+            };
+            icon_tooltip(
+                button.on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.switch_tab(tab);
+                    s.apply_pending_layout_effects(tx);
+                }),
+                key,
+                label,
+                Some(shortcut),
+                beside,
+            )
         };
-        icon_tooltip(
-            button.on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.switch_tab(tab);
-                s.apply_pending_layout_effects(tx);
+
+        let (action, shortcut) = if !s.on_threads_page() || disconnected {
+            ("Threads", "⌘1")
+        } else if s.is_thread_list_visible() {
+            ("Hide thread list", "⌘B")
+        } else {
+            ("Show thread list", "⌘B")
+        };
+        // Keep the glyph clear of its count without moving the tile or its hit target.
+        let with_count = |tile: El, badge: Option<El>| match badge {
+            Some(badge) => tile.pr(4.0).pt(4.0).child(badge),
+            None => tile,
+        };
+        let threads = icon_tooltip(
+            with_count(
+                tile(
+                    &ICON_THREADS,
+                    action,
+                    !disconnected && s.on_threads_page(),
+                    k,
+                ),
+                attention_badge(s, beside, k),
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                if s.on_threads_page() {
+                    s.toggle_thread_list();
+                } else {
+                    s.switch_tab(WorkspaceTab::Chat);
+                    s.apply_pending_layout_effects(tx);
+                }
             }),
-            key,
-            label,
+            "rail-threads",
+            action,
             Some(shortcut),
             beside,
-        )
-    };
+        );
+        let prs = page(
+            "rail-prs",
+            &ICON_PR,
+            "Pull requests & issues",
+            "⌘2",
+            WorkspaceTab::PullRequests,
+        );
+        let prs = with_count(prs, count_badge(waiting_prs, false, k));
 
-    let (action, shortcut) = if !s.on_threads_page() || s.needs_connection() {
-        ("Threads", "⌘1")
-    } else if s.is_thread_list_visible() {
-        ("Hide thread list", "⌘B")
-    } else {
-        ("Show thread list", "⌘B")
-    };
-    // Keep the glyph clear of its count without moving the tile or its hit target.
-    let with_count = |tile: El, badge: Option<El>| match badge {
-        Some(badge) => tile.pr(4.0).pt(4.0).child(badge),
-        None => tile,
-    };
-    let threads = icon_tooltip(
-        with_count(
-            tile(
-                &ICON_THREADS,
-                action,
-                !disconnected && s.on_threads_page(),
-                k,
-            ),
-            attention_badge(s, beside, k),
-        )
-        .on_press(|s: &mut AppState, tx: &mut Tx| {
-            if s.on_threads_page() {
-                s.toggle_thread_list();
-            } else {
-                s.switch_tab(WorkspaceTab::Chat);
-                s.apply_pending_layout_effects(tx);
-            }
-        }),
-        "rail-threads",
-        action,
-        Some(shortcut),
-        beside,
-    );
-    let prs = page(
-        "rail-prs",
-        &ICON_PR,
-        "Pull requests & issues",
-        "⌘2",
-        WorkspaceTab::PullRequests,
-    );
-    let prs = with_count(prs, count_badge(s.prs_waiting_on_user(), false, k));
+        let (dot, connection) = connection_status(s, k);
+        let server = icon_tooltip(
+            tile(&ICON_SERVER, &connection, false, k)
+                .child(status_dot(dot, k))
+                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect)),
+            "rail-server",
+            connection,
+            Some("⇧⌘,"),
+            beside,
+        );
+        let settings = icon_tooltip(
+            tile(&ICON_GEAR, "Settings", false, k)
+                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Settings)),
+            "rail-settings",
+            "Settings",
+            Some("⌘,"),
+            beside,
+        );
 
-    let (dot, connection) = connection_status(s, k);
-    let server = icon_tooltip(
-        tile(&ICON_SERVER, &connection, false, k)
-            .child(status_dot(dot, k))
-            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect)),
-        "rail-server",
-        connection,
-        Some("⇧⌘,"),
-        beside,
-    );
-    let settings = icon_tooltip(
-        tile(&ICON_GEAR, "Settings", false, k)
-            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Settings)),
-        "rail-settings",
-        "Settings",
-        Some("⌘,"),
-        beside,
-    );
-
-    col()
-        .key("nav-rail")
-        .w(RAIL_W)
-        .h_full()
-        .shrink_by(0.0)
-        .items_center()
-        .pb(10.0)
-        .gap(4.0)
-        .child(row().key("rail-top-drag").w_full().h(top).window_drag())
-        .child(threads)
-        .child(prs)
-        .child(page("rail-automations", &ICON_ZAP, "Automations", "⌘3", WorkspaceTab::Automations))
-        .child(page("rail-usage", &ICON_CHART, "Usage", "⌘4", WorkspaceTab::Usage))
-        .children(custom::place::page_tiles(s, k))
-        .child(el().key("rail-spacer-drag").w_full().grow(1.0).window_drag())
-        .child(server)
-        .child(settings)
+        col()
+            .w(RAIL_W)
+            .h_full()
+            .shrink_by(0.0)
+            .items_center()
+            .pb(10.0)
+            .gap(4.0)
+            .child(row().key("rail-top-drag").w_full().h(top).window_drag())
+            .child(threads)
+            .child(prs)
+            .child(page(
+                "rail-automations",
+                &ICON_ZAP,
+                "Automations",
+                "⌘3",
+                WorkspaceTab::Automations,
+            ))
+            .child(page("rail-usage", &ICON_CHART, "Usage", "⌘4", WorkspaceTab::Usage))
+            .children(custom::place::page_tiles(s, k))
+            .child(el().key("rail-spacer-drag").w_full().grow(1.0).window_drag())
+            .child(server)
+            .child(settings)
+    })
 }

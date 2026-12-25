@@ -829,7 +829,7 @@ impl PrStatusFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkspaceTab {
     #[default]
     Chat,
@@ -1662,17 +1662,24 @@ pub struct LabSidebarPartitions<'a> {
     pub archived: Vec<&'a ThreadShell>,
 }
 
-pub(super) fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+pub(crate) fn find_ignore_ascii_case(haystack: &str, needle_lower: &str) -> Option<usize> {
     let n = needle_lower.as_bytes();
     if n.is_empty() {
-        return true;
+        return Some(0);
     }
     let h = haystack.as_bytes();
     if n.len() > h.len() {
-        return false;
+        return None;
     }
-    h.windows(n.len())
-        .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    h.windows(n.len()).position(|w| {
+        w.iter()
+            .zip(n)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+pub(crate) fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    find_ignore_ascii_case(haystack, needle_lower).is_some()
 }
 
 

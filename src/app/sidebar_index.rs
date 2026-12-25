@@ -187,7 +187,15 @@ impl AppState {
     }
 
     pub fn child_ask_for(&self, thread_id: &str) -> Option<&ThreadShell> {
-        self.child_asks().get(thread_id).copied()
+        self.ensure_child_asks_cache();
+        let idx = {
+            let cache = self.entity_cache.borrow();
+            if cache.child_asks.is_empty() {
+                return None;
+            }
+            cache.child_asks.get(thread_id).copied()
+        }?;
+        self.threads.get(idx)
     }
 
     /// When a thread last did something worth reading: its own time, the time r3 saw it finish, or

@@ -649,7 +649,115 @@ pub(super) fn build_lab_sidebar(
     if show_recent_searches {
         list_body = list_body.child(render_search_history_view(s, k));
     } else if is_searching {
-        let results = s.sidebar_search_ids();
+        #[derive(Clone, Copy)]
+        enum SearchRowLoc {
+            Thread(usize),
+            Extra(usize),
+            Elsewhere,
+        }
+        struct CachedSearchList {
+            query: String,
+            scoped_project: Option<String>,
+            revs: (u64, u64, u64, u64),
+            ids: Rc<Vec<String>>,
+            locs: Rc<Vec<SearchRowLoc>>,
+            project_titles: Rc<HashMap<String, String>>,
+            key_ver: u64,
+        }
+        thread_local! {
+            static SEARCH_LIST_CACHE: std::cell::RefCell<Option<CachedSearchList>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let search_extras_hash = {
+            let mut eh = FastHasher::new();
+            s.thread_search_extra_threads.len().hash(&mut eh);
+            for t in &s.thread_search_extra_threads {
+                t.id.hash(&mut eh);
+                t.updated_at.hash(&mut eh);
+            }
+            hash_unordered(
+                s.thread_search_matches.len(),
+                &s.thread_search_matches,
+                &mut eh,
+                |(id, m), mh| {
+                    id.hash(mh);
+                    m.quality.map(f64::to_bits).hash(mh);
+                },
+            );
+            s.selected_draft_was_listed.hash(&mut eh);
+            s.draft_threads.len().hash(&mut eh);
+            let mut draft_xor = 0u64;
+            for id in &s.draft_threads {
+                let mut dh = FastHasher::new();
+                id.hash(&mut dh);
+                s.thread_visible_in_sidebar(id).hash(&mut dh);
+                draft_xor ^= dh.finish();
+            }
+            draft_xor.hash(&mut eh);
+            eh.finish()
+        };
+        let query_trimmed = s.search.text.trim();
+        let revs = (
+            s.threads.rev(),
+            s.projects.rev(),
+            s.other_servers.rev(),
+            search_extras_hash,
+        );
+        let (ids_rc, locs_rc, project_titles, key_ver) = SEARCH_LIST_CACHE.with_borrow_mut(|slot| {
+            if let Some(hit) = slot.as_ref()
+                && hit.revs == revs
+                && hit.query == query_trimmed
+                && hit.scoped_project == s.scoped_project_id
+            {
+                return (
+                    Rc::clone(&hit.ids),
+                    Rc::clone(&hit.locs),
+                    Rc::clone(&hit.project_titles),
+                    hit.key_ver,
+                );
+            }
+            let match_ids = s.sidebar_search_ids();
+            let mut key_ver_h = FastHasher::new();
+            let mut result_slot: HashMap<&str, usize> = HashMap::with_capacity(match_ids.len());
+            for (idx, id) in match_ids.iter().enumerate() {
+                id.hash(&mut key_ver_h);
+                result_slot.insert(id.as_str(), idx);
+            }
+            let key_ver = key_ver_h.finish();
+            let count = match_ids.len();
+            let mut locs = vec![SearchRowLoc::Elsewhere; count];
+            for (i, t) in s.threads.iter().enumerate() {
+                if let Some(&slot_idx) = result_slot.get(t.id.as_str()) {
+                    locs[slot_idx] = SearchRowLoc::Thread(i);
+                }
+            }
+            for (i, t) in s.thread_search_extra_threads.iter().enumerate() {
+                if let Some(&slot_idx) = result_slot.get(t.id.as_str())
+                    && matches!(locs[slot_idx], SearchRowLoc::Elsewhere)
+                {
+                    locs[slot_idx] = SearchRowLoc::Extra(i);
+                }
+            }
+            let project_titles: Rc<HashMap<String, String>> = Rc::new(
+                s.projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.title.clone()))
+                    .collect(),
+            );
+            let ids_rc = Rc::new(match_ids);
+            let locs_rc = Rc::new(locs);
+            *slot = Some(CachedSearchList {
+                query: query_trimmed.to_owned(),
+                scoped_project: s.scoped_project_id.clone(),
+                revs,
+                ids: Rc::clone(&ids_rc),
+                locs: Rc::clone(&locs_rc),
+                project_titles: Rc::clone(&project_titles),
+                key_ver,
+            });
+            (ids_rc, locs_rc, project_titles, key_ver)
+        });
+        let results = ids_rc.as_slice();
         if s.thread_search_pending || !results.is_empty() {
             let summary = if s.thread_search_pending {
                 "Searching messages…".to_owned()
@@ -723,46 +831,11 @@ pub(super) fn build_lab_sidebar(
                     ),
             );
         } else {
-            #[derive(Clone, Copy)]
-            enum SearchRowLoc {
-                Thread(usize),
-                Extra(usize),
-                Elsewhere,
-            }
-            let cursor = s.search.focused.then(|| s.search_result_index(&results));
-            let match_ids = results;
-            let mut key_ver_h = FastHasher::new();
-            let mut result_slot: HashMap<&str, usize> = HashMap::with_capacity(match_ids.len());
-            for (idx, id) in match_ids.iter().enumerate() {
-                id.hash(&mut key_ver_h);
-                result_slot.insert(id.as_str(), idx);
-            }
-            let key_ver = key_ver_h.finish();
-            let count = match_ids.len();
-            let mut locs = vec![SearchRowLoc::Elsewhere; count];
-            for (i, t) in s.threads.iter().enumerate() {
-                if let Some(&slot) = result_slot.get(t.id.as_str()) {
-                    locs[slot] = SearchRowLoc::Thread(i);
-                }
-            }
-            for (i, t) in s.thread_search_extra_threads.iter().enumerate() {
-                if let Some(&slot) = result_slot.get(t.id.as_str())
-                    && matches!(locs[slot], SearchRowLoc::Elsewhere)
-                {
-                    locs[slot] = SearchRowLoc::Extra(i);
-                }
-            }
-            let project_titles: Rc<HashMap<String, String>> = Rc::new(
-                s.projects
-                    .iter()
-                    .map(|p| (p.id.clone(), p.title.clone()))
-                    .collect(),
-            );
-            let ids_rc = Rc::new(match_ids);
-            let locs_rc = Rc::new(locs);
+            let cursor = s.search.focused.then(|| s.search_result_index(results));
+            let count = ids_rc.len();
             let ids_key = Rc::clone(&ids_rc);
             let ids_build = Rc::clone(&ids_rc);
-            let k_cloned = k.clone();
+            let k_cloned = crate::ui::custom::base_kit_rc(k);
             let search_vlist = col()
                 .key("sidebar-search-vlist")
                 .w_full()
@@ -848,7 +921,7 @@ pub(super) fn build_lab_sidebar(
             let entries_build = Rc::clone(&cached.flat_entries);
             let index_est = Rc::clone(&index);
             let index_rows = Rc::clone(&index);
-            let k_cloned = k.clone();
+            let k_cloned = crate::ui::custom::base_kit_rc(k);
             // Always virtualize with uniform flat rows, tight per-row estimates, and
             // `Spring::NONE` + `NO_MASK` growth so settling/clicking a row never swaps subtrees,
             // ghosts rows over one another, or jumps `lab-sidebar-body` scroll position.

@@ -145,7 +145,21 @@ impl AppState {
     }
 
     pub fn thread_by_id(&self, id: &str) -> Option<&ThreadShell> {
-        self.all_threads_iter().find(|t| t.id == id)
+        let slot = {
+            let mut cache = self.entity_cache.borrow_mut();
+            self.refresh_thread_idx_cache(&mut cache);
+            cache
+                .thread_idx
+                .get(id)
+                .copied()
+                .map(|i| (false, i))
+                .or_else(|| cache.archived_idx.get(id).copied().map(|i| (true, i)))
+        }?;
+        if slot.0 {
+            self.archived_threads.get(slot.1)
+        } else {
+            self.threads.get(slot.1)
+        }
     }
 
     pub fn thread_by_id_mut(&mut self, id: &str) -> Option<&mut ThreadShell> {
@@ -612,13 +626,8 @@ impl AppState {
 
     /// Threads in the inbox that wait on you, themselves or through a subagent or side chat.
     pub fn threads_waiting_on_user(&self) -> usize {
-        let asks = self.child_asks();
-        self.threads
-            .iter()
-            .filter(|t| {
-                t.is_in_inbox() && (t.is_waiting_on_user() || asks.contains_key(t.id.as_str()))
-            })
-            .count()
+        self.ensure_child_asks_cache();
+        self.entity_cache.borrow().waiting_on_user_count
     }
 
     pub fn on_threads_page(&self) -> bool {
