@@ -19,11 +19,11 @@ Always run before committing or pushing:
 ```bash
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --release -- -D warnings
-RUNE_VERIFY_MEMO=1 cargo test --locked
+RUNE_VERIFY_MEMO=panic cargo test --locked
 cargo build --release --locked
 ```
 
-- `RUNE_VERIFY_MEMO=1` verifies every `memo(...)` version hash against fresh renders; never skip it when changing UI or state fields.
+- `RUNE_VERIFY_MEMO=panic` verifies every `memo(...)` version hash against fresh renders and fails the test on stale reuse (`RUNE_VERIFY_MEMO=1` only logs a warning to stderr); never skip it when changing UI or state fields.
 - Keep `#![forbid(unsafe_code)]` on every non-FFI module (only `speech.rs` and `webview.rs` contain macOS Objective-C FFI).
 - Never touch `~/.t3/userdata` (a live T3 Code server database may be running against it). Isolated local servers use `~/.local/share/r3/server-home`.
 

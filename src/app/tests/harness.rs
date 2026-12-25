@@ -72,7 +72,7 @@ pub(super) fn scene(name: &str) -> AppState {
 /// where polling would emit background RPCs / consume async state.
 pub(super) fn mount_sized(state: AppState, w: f32, h: f32) -> Runtime<AppState> {
     let mut rt = Runtime::new(state, view, (w, h), Env::new(true, 1.0));
-    rt.frame(0.0);
+    rt.step_headless(0.0);
     rt
 }
 
@@ -102,11 +102,14 @@ pub(super) fn runtime(state: AppState) -> Runtime<AppState> {
     rt
 }
 
-/// Flushes any direct `rt.state` mutations and steps `frames` ticks at 60 Hz (`TICK`).
+/// Flushes any direct `rt.state` mutations and steps up to `frames` ticks at 60 Hz (`TICK`),
+/// stopping early once the runtime reaches a quiet steady state.
 pub(super) fn settle_frames(rt: &mut Runtime<AppState>, frames: usize) {
     rt.update(|_, _| {});
     for _ in 0..frames {
-        rt.frame(TICK);
+        if !rt.step_headless(TICK) {
+            break;
+        }
     }
 }
 
