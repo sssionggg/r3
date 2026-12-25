@@ -1220,8 +1220,6 @@ pub enum ActiveModal {
     Settings,
     /// What waits on the user, across all threads.
     ApprovalsInbox,
-    /// What the banners said this session.
-    Notifications,
     /// Typing a time to snooze until.
     CustomSnooze,
 }

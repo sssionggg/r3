@@ -62,7 +62,6 @@ const PROTECTED: &[(&str, &str)] = &[
     ("run-stop/*", ASKS),
     ("banner-*", "it reports a problem"),
     ("floating-toast-stack", "it reports problems"),
-    ("notifications*", "it reports problems"),
     ("quit-hold-overlay", ASKS),
     ("composer-runtime-mode", ACCESS),
     ("side-chat-perm/*", ACCESS),
@@ -183,8 +182,6 @@ mod tests {
             "approvals-inbox",
             "approvals-inbox-review/thr/req",
             "approvals-inbox-item/thr/req",
-            "notifications",
-            "notifications-item/3",
             "feedback-send/r1",
             "feedback-decline/r1",
             "draft-hero-runtime-toggle",
@@ -216,7 +213,7 @@ mod tests {
         }
         assert!(why_protected("settings-n*").is_some());
         assert!(why_protected("question/*").is_some());
-        for key in ["nav-rail", "rail-settings", "rail-notifications", "thread/abc", "composer-card", "toolbar-leading", "pr-page/1", "item/a"] {
+        for key in ["nav-rail", "rail-settings", "thread/abc", "composer-card", "toolbar-leading", "pr-page/1", "item/a"] {
             assert!(!is_protected(key) && why_protected(key).is_none(), "{key}");
         }
     }

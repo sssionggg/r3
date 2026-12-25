@@ -5,7 +5,6 @@ mod attention;
 mod commit;
 mod palette;
 mod connect;
-mod notifications;
 mod snooze;
 pub(in crate::ui) mod settings;
 
@@ -182,7 +181,6 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
         return;
     }
     attention::mount_approvals_inbox(s, k, layer);
-    notifications::mount_notifications(s, k, layer);
     snooze::mount_custom_snooze(s, k, layer);
     mount_command_palette(s, k, layer);
     mount_new_thread(s, k, layer);

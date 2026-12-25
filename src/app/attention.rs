@@ -250,6 +250,15 @@ impl AppState {
         (project.unwrap_or_default(), title)
     }
 
+    /// Opens a thread from a dialog that lists some, wherever that thread shows.
+    pub fn open_listed_thread(&mut self, thread_id: &str) {
+        self.close_modals();
+        self.open_resolved_thread_in_current_env(thread_id.to_owned(), false);
+        if !self.on_threads_page() {
+            self.switch_tab(WorkspaceTab::Chat);
+        }
+    }
+
     /// Goes to where a request is answered.
     pub fn open_attention_item(&mut self, item: &AttentionItem, tx: &mut Tx) {
         if item.kind == AttentionKind::Workflow {
