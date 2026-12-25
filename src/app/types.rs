@@ -1639,6 +1639,9 @@ pub(crate) struct InFlightLaunch {
     pub use_worktree: bool,
     pub worktree_base_ref: Option<String>,
     pub link_pr: Option<ResolvedThreadPr>,
+    /// `(previous_title, optimistic_title)` to restore on `ThreadLaunchFailed` so a retried
+    /// untitled draft does not treat its own optimistic seed as an explicit title.
+    pub restore_title: Option<(String, String)>,
     pub draft: MessageDraft,
 }
 

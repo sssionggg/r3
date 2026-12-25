@@ -768,6 +768,8 @@ impl AppState {
                     use_worktree: spec.use_worktree,
                     worktree_base_ref: spec.worktree_base_ref.clone(),
                     link_pr: spec.link_pr.clone(),
+                    restore_title: (spec.generate_title && spec.title != "New thread")
+                        .then(|| ("New thread".to_owned(), spec.title.clone())),
                     draft: spec.draft.clone(),
                 },
             );
@@ -962,10 +964,12 @@ impl AppState {
             }
             None => (None, String::new()),
         };
-        let title = if !raw_title.trim().is_empty() {
+        let has_explicit_title = super::composer_state::has_explicit_thread_title(&raw_title);
+        let title = if has_explicit_title {
             raw_title.trim().to_owned()
         } else if let Some(ref p) = prompt_clean {
-            p.chars().take(60).collect()
+            super::composer_state::derive_title_seed(p, &[], 60)
+                .unwrap_or_else(|| "New thread".to_owned())
         } else {
             "New thread".to_owned()
         };
@@ -980,7 +984,7 @@ impl AppState {
                     id: id.clone(),
                     project_id: project.id,
                     title,
-                    generate_title: true,
+                    generate_title: !has_explicit_title,
                     model_selection,
                     runtime_mode,
                     use_worktree,
@@ -1887,8 +1891,16 @@ impl AppState {
         let msg_id = Uuid::new_v4().to_string();
         let now = now_iso8601_utc();
         let waiting = self.take_waiting_launch(&thread_id, true, pr_link.clone());
+        let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
+        let title_seed = super::composer_state::derive_title_seed(&prompt_clean, &[], 60);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            if is_draft
+                && !super::composer_state::has_explicit_thread_title(&t.title)
+                && let Some(ref seed) = title_seed
+            {
+                t.title = seed.clone();
+            }
             let opt_status = if waiting.is_some() && self.connection.is_live() {
                 "starting"
             } else {
@@ -1913,7 +1925,7 @@ impl AppState {
             let draft = MessageDraft::text_only(ComposerKind::Main, prompt_clean);
             if let Some(launch) = waiting {
                 self.background_launched_threads.insert(thread_id.clone());
-                self.launch_waiting_thread(thr_snapshot, launch, msg_id, draft, None);
+                self.launch_waiting_thread(thr_snapshot, launch, msg_id, draft, title_seed, None);
             } else {
                 let model_selection = (!thr_snapshot.model_selection.model.is_empty())
                     .then(|| thr_snapshot.model_selection.clone());
@@ -1922,7 +1934,7 @@ impl AppState {
                     message_id: msg_id,
                     draft,
                     model_selection,
-                    title_seed: None,
+                    title_seed,
                     dispatch_mode: None,
                     target_run_id: None,
                 });
@@ -2027,17 +2039,19 @@ impl AppState {
         let msg_id = Uuid::new_v4().to_string();
         let worktree_base_ref = use_worktree
             .then(|| self.resolve_worktree_base_ref(&project.id, None, pr_link.as_ref()));
-        let launch_title = if !title.trim().is_empty() {
+        let has_explicit_title = super::composer_state::has_explicit_thread_title(&title);
+        let launch_title = if has_explicit_title {
             title.trim().to_owned()
         } else {
-            prompt_clean.chars().take(60).collect()
+            super::composer_state::derive_title_seed(&prompt_clean, &[], 60)
+                .unwrap_or_else(|| "New thread".to_owned())
         };
 
         self.spawn_optimistic_thread(OptimisticThreadSpec {
             id: id.clone(),
             project_id: project.id,
             title: launch_title,
-            generate_title: false,
+            generate_title: !has_explicit_title,
             model_selection,
             runtime_mode,
             use_worktree,

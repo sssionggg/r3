@@ -4051,6 +4051,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
                 use_worktree: true,
                 worktree_base_ref: Some("main".to_owned()),
                 link_pr: Some(pr_link.clone()),
+                restore_title: None,
                 draft: crate::client::MessageDraft {
                     context_threads: s.composer_context_threads.clone(),
                     ..crate::client::MessageDraft::text_only(
@@ -9256,6 +9257,7 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
                 use_worktree: true,
                 worktree_base_ref: Some("main".to_owned()),
                 link_pr: None,
+                restore_title: None,
                 draft: crate::client::MessageDraft {
                     composer: crate::client::ComposerKind::Main,
                     text: "Please rebase again".to_owned(),
