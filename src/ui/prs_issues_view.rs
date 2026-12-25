@@ -40,7 +40,7 @@ pub(crate) struct PrFacts {
 
 /// Zero-allocation comparison against a lowercase hyphenated token (`_`/`-` and ASCII case folded).
 #[inline]
-fn eq_folded(state: Option<&str>, target: &str) -> bool {
+pub(crate) fn eq_folded(state: Option<&str>, target: &str) -> bool {
     let Some(raw) = state else {
         return target.is_empty();
     };

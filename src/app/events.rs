@@ -1098,11 +1098,11 @@ impl AppState {
                 self.default_models = DefaultModels::from_settings(&cfg.settings);
                 self.script_settings = ScriptSettings::from_settings(&cfg.settings);
                 if !cfg.providers.is_empty() {
-                    self.providers = cfg.providers;
+                    self.providers = cfg.providers.into();
                     self.apply_fetched_workspace_snapshots();
                 }
                 if !cfg.model_capability_profiles.is_empty() {
-                    self.model_capability_profiles = cfg.model_capability_profiles;
+                    self.model_capability_profiles = cfg.model_capability_profiles.into();
                 }
                 if !cfg.available_editors.is_empty() {
                     self.available_editors = cfg.available_editors;

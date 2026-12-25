@@ -28,9 +28,9 @@ pub(super) fn is_reasoning_descriptor(desc: &ProviderOptionDescriptor) -> bool {
             desc.id.as_str(),
             "reasoningEffort" | "effort" | "thinkingLevel" | "thought_level" | "thinking" | "reasoning"
         )
-        || desc.label.to_ascii_lowercase().contains("effort")
-        || desc.label.to_ascii_lowercase().contains("reasoning")
-        || desc.label.to_ascii_lowercase().contains("thinking")
+        || crate::app::contains_ignore_ascii_case(&desc.label, "effort")
+        || crate::app::contains_ignore_ascii_case(&desc.label, "reasoning")
+        || crate::app::contains_ignore_ascii_case(&desc.label, "thinking")
 }
 
 pub(super) fn current_select_choice<'a>(
@@ -328,7 +328,7 @@ pub(super) fn render_picker_footer(
             let opt_id = tier_desc.id.clone();
             let val = choice.id.clone();
             let target_owned = target_tid.map(str::to_owned);
-            let is_fast = choice.id.to_ascii_lowercase().contains("fast");
+            let is_fast = crate::app::contains_ignore_ascii_case(&choice.id, "fast");
             let leading = is_fast.then(|| {
                 icon(&ICON_ZAP, 11.0).color(if checked { c.warning.fg } else { c.text_faint })
             });
