@@ -296,7 +296,7 @@ impl AppState {
         [
             self.new_task.model.as_ref(),
             project.and_then(|p| self.default_models.by_project.get(&p.id)),
-            project.and_then(|p| p.default_model_selection.as_ref()),
+            project.and_then(|p| p.default_model_selection.as_deref()),
             self.default_models.server.as_ref(),
         ]
         .into_iter()

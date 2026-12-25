@@ -400,7 +400,7 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
         s.vcs_status
             .as_ref()
             .and_then(|status| status.ref_name.clone())
-            .or_else(|| s.active_thread().and_then(|t| t.branch.clone()))
+            .or_else(|| s.active_thread().and_then(|t| t.branch.as_deref().map(str::to_owned)))
             .unwrap_or_else(|| "No branch".to_owned())
     };
 

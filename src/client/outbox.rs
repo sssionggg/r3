@@ -65,6 +65,12 @@ impl Outbox {
             .retain(|m| !matches!(&m.delivery, Delivery::Sent { req_id: id } if id == req_id));
     }
 
+    pub(super) fn has_sent(&self, req_id: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|m| matches!(&m.delivery, Delivery::Sent { req_id: id } if id == req_id))
+    }
+
     /// Hands back what never left once its oldest message has waited long enough. All of it goes
     /// together, so that a later message cannot arrive without the one before it.
     pub(super) fn give_up_unsent(&mut self, now: Instant) {
@@ -173,7 +179,7 @@ impl PendingRpc {
                 ),
             },
             Self::ChangeQueue { thread_id, change } => {
-                let not_sent = match &change {
+                let not_sent = match change.as_ref() {
                     QueueChange::Start(_) => "the queued message wasn’t started",
                     QueueChange::Cancel(_) => "the queued message wasn’t removed",
                     QueueChange::Steer { .. } => "the queued message wasn’t sent to the active run",
@@ -284,22 +290,25 @@ impl Session {
 
     fn flush_outbox(&mut self) {
         for idx in 0..self.outbox.messages.len() {
-            let message = &mut self.outbox.messages[idx];
-            if self.ws.is_none() || matches!(message.delivery, Delivery::Sent { .. }) {
+            if self.ws.is_none()
+                || matches!(self.outbox.messages[idx].delivery, Delivery::Sent { .. })
+            {
                 continue;
             }
-            message.attempts += 1;
-            let (prefix, method) = message.rpc;
-            let (payload, pending) = (message.payload.clone(), message.pending.clone());
-            self.outbox.messages[idx].delivery =
-                match self.call_rpc(prefix, method, payload, Some(pending)) {
-                    Ok(req_id) => Delivery::Sent { req_id },
-                    Err(_) => {
-                        self.abandon_socket();
-                        self.outbox.report(ClientEvent::WsStatus(false));
-                        Delivery::Lost
-                    }
-                };
+            self.outbox.messages[idx].attempts += 1;
+            let (prefix, method) = self.outbox.messages[idx].rpc;
+            let pending = self.outbox.messages[idx].pending.clone();
+            let payload = std::mem::take(&mut self.outbox.messages[idx].payload);
+            let sent = self.call_rpc_ref(prefix, method, &payload, Some(pending));
+            self.outbox.messages[idx].payload = payload;
+            self.outbox.messages[idx].delivery = match sent {
+                Ok(req_id) => Delivery::Sent { req_id },
+                Err(_) => {
+                    self.abandon_socket();
+                    self.outbox.report(ClientEvent::WsStatus(false));
+                    Delivery::Lost
+                }
+            };
         }
     }
 
@@ -361,7 +370,7 @@ mod tests {
             pending: PendingRpc::SendMessage {
                 thread_id: "thr-1".to_owned(),
                 message_id: String::new(),
-                draft: MessageDraft::text_only(ComposerKind::Main, text.to_owned()),
+                draft: Box::new(MessageDraft::text_only(ComposerKind::Main, text.to_owned())),
             },
             delivery: match give_up_at {
                 Some(give_up_at) => Delivery::Unsent { give_up_at },

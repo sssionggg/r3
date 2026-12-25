@@ -107,7 +107,7 @@ fn daily_usage_totals(s: &AppState, report: &RecapReport) -> Option<(u64, f64, b
             && day >= s.usage_summary.since_day
             && day <= s.usage_summary.until_day =>
         {
-            Some(&s.usage_summary)
+            Some(s.usage_summary.as_ref())
         }
         _ => None,
     }?;

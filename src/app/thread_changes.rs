@@ -344,7 +344,9 @@ impl AppState {
             _ => queued
                 .before
                 .as_ref()
-                .is_none_or(|(_, progress)| progress.latest_run_id == row.latest_run_id),
+                .is_none_or(|(_, progress)| {
+                    progress.latest_run_id.as_deref() == row.latest_run_id.as_deref()
+                }),
         };
         if wanted { Verdict::Send } else { Verdict::Drop }
     }

@@ -7,6 +7,7 @@
 //! replaces.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use super::AppState;
 use super::types::{contains_ignore_ascii_case, thread_find_item_match};
@@ -16,7 +17,9 @@ use crate::protocol::{CommandLog, CommandOutputFrame, TimelineItem, TurnItemDeta
 /// The same bound as the server's, which it applies to all but the pieces it adds.
 const MAX_LIVE_OUTPUT: usize = 64 * 1024;
 /// Closed rows whose detail is kept, so that opening one again shows it at once.
-const MAX_CLOSED: usize = 200;
+const MAX_CLOSED: usize = 128;
+/// Byte budget across closed item details (output + diff + old + new).
+const MAX_CLOSED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DetailStatus {
@@ -55,11 +58,19 @@ impl ItemDetail {
     fn is_shown(&self) -> bool {
         self.rows > 0 || self.in_diff
     }
+
+    fn byte_size(&self) -> usize {
+        self.output.len()
+            + self.diff.as_ref().map_or(0, String::len)
+            + self.old.as_ref().map_or(0, String::len)
+            + self.new.as_ref().map_or(0, String::len)
+    }
 }
 
 #[derive(Default)]
 pub struct ItemDetails {
     by_item: crate::tracked::TrackedMap<String, ItemDetail>,
+    order: VecDeque<String>,
 }
 
 impl ItemDetails {
@@ -70,19 +81,69 @@ impl ItemDetails {
     pub fn is_empty(&self) -> bool {
         self.by_item.is_empty()
     }
+
+    pub(super) fn clear_in_diff(&mut self) {
+        for detail in self.by_item.values_mut() {
+            detail.in_diff = false;
+        }
+    }
+
+    pub(super) fn forget_thread(&mut self, thread_id: &str) {
+        self.by_item.retain(|_, detail| detail.thread_id != thread_id);
+        self.order.retain(|id| self.by_item.contains_key(id));
+    }
+
+    pub(super) fn prune_closed(&mut self, max_closed: usize, max_closed_bytes: usize) {
+        let mut closed_count = 0usize;
+        let mut closed_bytes = 0usize;
+        for detail in self.by_item.values() {
+            if !detail.is_shown() {
+                closed_count += 1;
+                closed_bytes = closed_bytes.saturating_add(detail.byte_size());
+            }
+        }
+        if closed_count <= max_closed && closed_bytes <= max_closed_bytes {
+            return;
+        }
+        let mut idx = 0;
+        while (closed_count > max_closed || closed_bytes > max_closed_bytes)
+            && idx < self.order.len()
+        {
+            let id = &self.order[idx];
+            let can_evict = self
+                .by_item
+                .get(id)
+                .is_some_and(|detail| !detail.is_shown());
+            if !can_evict {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.order.remove(idx)
+                && let Some(removed) = self.by_item.remove(&evict)
+            {
+                closed_count = closed_count.saturating_sub(1);
+                closed_bytes = closed_bytes.saturating_sub(removed.byte_size());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_item.len()
+    }
 }
 
 impl AppState {
     pub(super) fn forget_item_details(&mut self) {
         self.item_details.by_item.clear();
+        self.item_details.order.clear();
     }
 
     fn item_detail_entry(&mut self, item_id: &str, thread_id: &str) -> &mut ItemDetail {
-        let details = &mut self.item_details.by_item;
-        if details.len() > MAX_CLOSED {
-            details.retain(|_, detail| detail.is_shown());
-        }
-        let detail = details.entry(item_id.to_owned()).or_default();
+        self.item_details.prune_closed(MAX_CLOSED, MAX_CLOSED_BYTES);
+        self.item_details.order.retain(|id| id != item_id);
+        self.item_details.order.push_back(item_id.to_owned());
+        let detail = self.item_details.by_item.entry(item_id.to_owned()).or_default();
         detail.thread_id = thread_id.to_owned();
         detail
     }
@@ -157,6 +218,7 @@ impl AppState {
 
     /// Without a repository, the Diff panel has only what the edits say they changed.
     pub(super) fn load_changes_for_diff(&mut self, edits: Vec<(String, String)>) {
+        self.item_details.clear_in_diff();
         for (item_id, thread_id) in edits {
             let detail = self.item_detail_entry(&item_id, &thread_id);
             detail.in_diff = true;
@@ -207,6 +269,9 @@ impl AppState {
                     .map_or(from, |line| from + line + 1);
                 let cut = detail.output.ceil_char_boundary(cut);
                 detail.output.drain(..cut);
+                if detail.output.capacity() > MAX_LIVE_OUTPUT * 2 {
+                    detail.output.shrink_to(MAX_LIVE_OUTPUT);
+                }
                 detail.truncated = true;
             }
         }
@@ -247,7 +312,9 @@ impl AppState {
             }
             Err(error) => detail.status = DetailStatus::Failed(error),
         }
-        if detail.in_diff {
+        let in_diff = detail.in_diff;
+        self.item_details.prune_closed(MAX_CLOSED, MAX_CLOSED_BYTES);
+        if in_diff {
             self.mark_diff_dirty();
         }
     }
@@ -266,25 +333,46 @@ impl AppState {
 
     /// What the command printed, as far as r3 has it.
     pub fn command_output_of<'a>(&'a self, item: &'a TimelineItem) -> Option<&'a str> {
-        let TimelineItem::CommandExecution { id, output, .. } = item else {
+        let TimelineItem::CommandExecution(cmd) = item else {
             return None;
         };
-        output
+        cmd.output
             .as_deref()
-            .or_else(|| self.item_details.get(id).map(|detail| detail.output.as_str()))
+            .or_else(|| self.item_details.get(&cmd.id).map(|detail| detail.output.as_str()))
             .filter(|output| !output.trim().is_empty())
+    }
+
+    /// Looks up a command's output by timeline item id on demand (avoiding cloning large outputs
+    /// into button closures during view build).
+    pub fn command_output_by_id(&self, item_id: &str) -> Option<&str> {
+        fn inline_in<'a>(items: &'a [TimelineItem], item_id: &str) -> Option<&'a str> {
+            items.iter().rev().find_map(|item| match item {
+                TimelineItem::CommandExecution(cmd) if cmd.id == item_id => {
+                    cmd.output.as_deref().filter(|o| !o.trim().is_empty())
+                }
+                _ => None,
+            })
+        }
+        inline_in(self.active_timeline(), item_id)
+            .or_else(|| {
+                self.item_details
+                    .get(item_id)
+                    .map(|detail| detail.output.as_str())
+                    .filter(|o| !o.trim().is_empty())
+            })
+            .or_else(|| self.timelines.values().find_map(|items| inline_in(items, item_id)))
     }
 
     /// What the edit changed, as a patch, or as the text before and after.
     pub fn file_change_of<'a>(&'a self, item: &'a TimelineItem) -> FileChangeText<'a> {
-        let TimelineItem::FileChange { id, diff_str, old_str, new_str, .. } = item else {
+        let TimelineItem::FileChange(fc) = item else {
             return FileChangeText::default();
         };
-        let detail = self.item_details.get(id);
+        let detail = self.item_details.get(&fc.id);
         FileChangeText {
-            patch: diff_str.as_deref().or_else(|| detail?.diff.as_deref()),
-            old: old_str.as_deref().or_else(|| detail?.old.as_deref()),
-            new: new_str.as_deref().or_else(|| detail?.new.as_deref()),
+            patch: fc.diff_str.as_deref().or_else(|| detail?.diff.as_deref()),
+            old: fc.old_str.as_deref().or_else(|| detail?.old.as_deref()),
+            new: fc.new_str.as_deref().or_else(|| detail?.new.as_deref()),
         }
     }
 
@@ -297,8 +385,8 @@ impl AppState {
     ) -> Option<(&'static str, Cow<'a, str>)> {
         thread_find_item_match(item, needle_lower).or_else(|| {
             let (role, text) = match item {
-                TimelineItem::CommandExecution { .. } => ("Command", self.command_output_of(item)?),
-                TimelineItem::FileChange { .. } => ("File", self.file_change_of(item).patch?),
+                TimelineItem::CommandExecution(_) => ("Command", self.command_output_of(item)?),
+                TimelineItem::FileChange(_) => ("File", self.file_change_of(item).patch?),
                 _ => return None,
             };
             contains_ignore_ascii_case(text, needle_lower).then_some((role, Cow::Borrowed(text)))

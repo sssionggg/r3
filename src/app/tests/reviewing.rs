@@ -73,7 +73,7 @@ fn page(viewer: serde_json::Value) -> (Runtime<AppState>, Receiver<ClientCommand
     for entry in state.pull_requests.iter_mut().filter(|p| p.number == 415) {
         entry.review_decision = Some("review-required".to_owned());
         entry.viewer_review_requested = true;
-        entry.author = Some(PullRequestActor { login: "someone-else".to_owned(), name: None });
+        entry.author = Some(Box::new(PullRequestActor { login: "someone-else".to_owned(), name: None }));
     }
     let entry = state.pull_requests.iter().find(|p| p.number == 415).cloned().expect("listed");
     state.open_pull_request_entry(&entry);

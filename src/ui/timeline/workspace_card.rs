@@ -127,7 +127,7 @@ pub(crate) fn pr_health_visual(
 
     let merge_queue = detail
         .and_then(|d| d.merge_queue.as_ref())
-        .or_else(|| entry.and_then(|e| e.merge_queue.as_ref()));
+        .or_else(|| entry.and_then(|e| e.merge_queue.as_deref()));
     if eq_folded(mergeability, "conflicting") {
         return (&ICON_ALERT_TRIANGLE, c.danger.fg, "Conflicts");
     }

@@ -118,9 +118,35 @@ impl WorkspaceTree {
             self.open.insert(dir.to_owned());
         } else {
             self.open.remove(dir);
+            self.prune_closed_listings();
         }
         self.model.set_expanded(dir, open);
         self.refresh_note(dir);
+    }
+
+    /// Caps cached listings for collapsed folders so browsing deep trees doesn't retain
+    /// unbounded directory snapshots in memory while keeping recent toggles instant.
+    fn prune_closed_listings(&mut self) {
+        const MAX_CLOSED_LISTINGS: usize = 64;
+        let closed_count = self
+            .listings
+            .keys()
+            .filter(|dir| !dir.is_empty() && !self.open.contains(dir.as_str()))
+            .count();
+        if closed_count <= MAX_CLOSED_LISTINGS {
+            return;
+        }
+        let drop_n = closed_count - MAX_CLOSED_LISTINGS;
+        let victims: Vec<String> = self
+            .listings
+            .keys()
+            .filter(|dir| !dir.is_empty() && !self.open.contains(dir.as_str()))
+            .take(drop_n)
+            .cloned()
+            .collect();
+        for dir in victims {
+            self.listings.remove(&dir);
+        }
     }
 
     /// Opens the folders above `path`, then selects its row, now or once they have loaded.
@@ -263,5 +289,5 @@ impl WorkspaceTree {
 }
 
 fn is_dir(entry: &ProjectEntry) -> bool {
-    entry.kind == "directory"
+    entry.kind.is_dir()
 }

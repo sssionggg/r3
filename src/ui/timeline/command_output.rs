@@ -57,16 +57,16 @@ fn parts(total: usize, failed: bool, found: Option<usize>) -> Vec<Part> {
 /// Whether the match that Find in thread is on is in what this command printed, and nowhere else
 /// in its row. The row then shows it without being opened.
 pub(super) fn holds_current_match(s: &AppState, item: &TimelineItem) -> bool {
-    let TimelineItem::CommandExecution { id, title, command, .. } = item else {
+    let TimelineItem::CommandExecution(cmd) = item else {
         return false;
     };
     let Some(output) = s.command_output_of(item) else {
         return false;
     };
-    FindTerm::for_item(s, id).is_some_and(|find| {
+    FindTerm::for_item(s, &cmd.id).is_some_and(|find| {
         find.current
-            && !find.is_in_text(command)
-            && !title.as_deref().is_some_and(|title| find.is_in_text(title))
+            && !find.is_in_text(&cmd.command)
+            && !cmd.title.as_deref().is_some_and(|title| find.is_in_text(title))
             && find.is_in_text(output)
     })
 }
@@ -77,9 +77,11 @@ fn count(lines: usize) -> String {
 
 /// What a command printed, or why that isn't there.
 pub(super) fn command_output(s: &AppState, item: &TimelineItem, k: &Kit) -> El {
-    let TimelineItem::CommandExecution { id, output_from, exit_code, running, .. } = item else {
+    let TimelineItem::CommandExecution(cmd) = item else {
         return el();
     };
+    let (id, output_from, exit_code, running) =
+        (&cmd.id, &cmd.output_from, &cmd.exit_code, &cmd.running);
     let detail = s.item_details.get(id);
     let status = match detail {
         Some(detail) => &detail.status,
@@ -193,7 +195,7 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
 
     let copy_key = format!("cmd-output:{id}");
     let copied = s.copied_code_block.as_deref() == Some(copy_key.as_str());
-    let full = raw_output.to_owned();
+    let copy_id = id.to_owned();
     let toggle_id = id.to_owned();
     let bar = disclosure_bar(32.0)
         .key(format!("cmd-output-bar/{id}"))
@@ -218,8 +220,10 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.copy(AnsiLog::parse(&full).plain_text());
-                    s.mark_code_block_copied(copy_key.clone());
+                    if let Some(full) = s.command_output_by_id(&copy_id) {
+                        tx.copy(AnsiLog::parse(full).plain_text());
+                        s.mark_code_block_copied(copy_key.clone());
+                    }
                 })
                 .build(k)
                 .key(format!("cmd-output-copy/{id}")),
@@ -234,7 +238,12 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
             Part::Lines(range) => {
                 // Read from the start, so that a color set earlier is still on, keeping the end.
                 let mut log = AnsiLog::with_max_lines(range.len());
-                log.push(&lines[..range.end].join("\n"));
+                for (i, line) in lines[..range.end].iter().enumerate() {
+                    if i > 0 {
+                        log.push("\n");
+                    }
+                    log.push(line);
+                }
                 log.finish();
                 let marks = find
                     .map(|find| find.in_text(&log.plain_text(), unkeyed, k))

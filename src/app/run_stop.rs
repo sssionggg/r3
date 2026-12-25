@@ -23,7 +23,7 @@ impl AppState {
         }
         let run_id = self
             .thread_by_id(&thread_id)
-            .and_then(|t| t.active_run_id.clone().or_else(|| t.latest_run_id.clone()))
+            .and_then(|t| t.active_run_id.as_deref().or(t.latest_run_id.as_deref()).map(str::to_owned))
             .or_else(|| self.active_run_ids.get(&thread_id).cloned());
         self.send_live(match run_id {
             Some(run_id) => ClientCommand::InterruptRun { thread_id, run_id },

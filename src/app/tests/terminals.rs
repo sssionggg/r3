@@ -26,7 +26,7 @@ fn live(terminals: &[TerminalSummary]) -> (AppState, Receiver<ClientCommand>) {
     let (mut state, sent) = harness::live();
     for id in [A, B] {
         let thread = state.threads.iter_mut().find(|t| t.id == id).unwrap();
-        thread.worktree_path = Some(REPO.to_owned());
+        thread.worktree_path = Some(REPO.into());
     }
     state.select_thread(B.to_owned());
     state.select_thread(A.to_owned());
@@ -423,7 +423,7 @@ fn with_output(output: &str) -> (Runtime<AppState>, Receiver<ClientCommand>) {
     let (mut state, sent) = live(&[terminal("term-1", None)]);
     let file = |path: &str| ProjectEntry {
         path: path.to_owned(),
-        kind: "file".to_owned(),
+        kind: crate::protocol::ProjectEntryKind::File,
         ignored: None,
     };
     state.file_entries = ["Cargo.toml", "src/main.rs"].map(file).to_vec();

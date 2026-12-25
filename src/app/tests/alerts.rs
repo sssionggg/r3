@@ -21,14 +21,14 @@ fn away() -> AppState {
     let (mut state, _) = live();
     state.environment.capabilities.thread_visited_tracking = Some(true);
     for thread in &mut state.threads {
-        thread.last_visited_at = Some("2026-12-24T00:00:00Z".to_owned());
+        thread.last_visited_at = Some("2026-12-24T00:00:00Z".into());
         thread.status = "completed".to_owned();
         thread.activity_run_status = None;
         thread.pending_runtime_request = None;
         thread.pending_background_tasks.clear();
         thread.last_error = None;
-        thread.latest_run_id = Some("run-1".to_owned());
-        thread.latest_run_completed_at = Some("2026-12-20T10:00:00.500Z".to_owned());
+        thread.latest_run_id = Some("run-1".into());
+        thread.latest_run_completed_at = Some("2026-12-20T10:00:00.500Z".into());
         thread.settled_at = None;
         thread.settled_override = None;
         thread.snoozed_until = None;
@@ -170,7 +170,7 @@ fn a_subagents_question_is_told_for_its_thread() {
     let mut state = away();
     let mut child = state.thread_by_id(B).unwrap().clone();
     child.id = "sub-1".to_owned();
-    child.lineage = Some(test_lineage(B, "subagent"));
+    child.lineage = Some(Box::new(test_lineage(B, "subagent")));
     child.status = "running".to_owned();
     state.apply_event(ClientEvent::ThreadUpdated(Box::new(child)));
     assert!(posted(&mut state).is_empty());

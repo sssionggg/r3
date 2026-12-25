@@ -29,6 +29,10 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
 @property (nonatomic, copy) NSString *lastTranscript;
 @end
 
+// Main queue only. A new object per session keeps pending permission and recognition
+// callbacks bound to their original request, even across a quick stop and restart.
+static T3SpeechSession *currentSession;
+
 @implementation T3SpeechSession
 
 - (void)emitKind:(T3SpeechEventKind)kind text:(NSString *)text level:(float)level {
@@ -69,6 +73,7 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
         [self.task cancel];
         self.task = nil;
     }
+    self.recognizer = nil;
     if (emitFinal && self.lastTranscript.length > 0) {
         [self emitKind:T3_SPEECH_FINAL text:self.lastTranscript level:0.0f];
     }
@@ -130,26 +135,28 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
                     bufferSize:1024
                         format:format
                          block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-        (void)when;
-        T3SpeechSession *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.active) {
-            return;
-        }
-        [strongSelf.request appendAudioPCMBuffer:buffer];
-
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-        if (now - strongSelf.lastLevelAt >= 0.08 && buffer.floatChannelData && buffer.frameLength > 0) {
-            strongSelf.lastLevelAt = now;
-            const float *samples = buffer.floatChannelData[0];
-            AVAudioFrameCount n = buffer.frameLength;
-            double sumSq = 0.0;
-            for (AVAudioFrameCount i = 0; i < n; i++) {
-                double s = (double)samples[i];
-                sumSq += s * s;
+        @autoreleasepool {
+            (void)when;
+            T3SpeechSession *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.active) {
+                return;
             }
-            float rms = (float)sqrt(sumSq / (double)n);
-            float level = fminf(1.0f, rms * 6.0f);
-            [strongSelf emitKind:T3_SPEECH_LEVEL text:nil level:level];
+            [strongSelf.request appendAudioPCMBuffer:buffer];
+
+            NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+            if (now - strongSelf.lastLevelAt >= 0.08 && buffer.floatChannelData && buffer.frameLength > 0) {
+                strongSelf.lastLevelAt = now;
+                const float *samples = buffer.floatChannelData[0];
+                AVAudioFrameCount n = buffer.frameLength;
+                double sumSq = 0.0;
+                for (AVAudioFrameCount i = 0; i < n; i++) {
+                    double s = (double)samples[i];
+                    sumSq += s * s;
+                }
+                float rms = (float)sqrt(sumSq / (double)n);
+                float level = fminf(1.0f, rms * 6.0f);
+                [strongSelf emitKind:T3_SPEECH_LEVEL text:nil level:level];
+            }
         }
     }];
 
@@ -158,6 +165,7 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
     if (![engine startAndReturnError:&startErr]) {
         NSString *msg = startErr.localizedDescription ?: @"Could not start microphone capture.";
         [self teardownEngine];
+        self.recognizer = nil;
         self.active = NO;
         [self emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
         [self emitKind:T3_SPEECH_STOPPED text:nil level:0.0f];
@@ -167,27 +175,39 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
     [self emitKind:T3_SPEECH_STARTED text:nil level:0.0f];
 
     self.task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
-        T3SpeechSession *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.active) {
-            return;
-        }
-        if (result) {
-            NSString *formatted = result.bestTranscription.formattedString ?: @"";
-            strongSelf.lastTranscript = formatted;
-            if (result.isFinal) {
-                [strongSelf emitKind:T3_SPEECH_FINAL text:formatted level:0.0f];
-                [strongSelf stopSession:NO];
+        @autoreleasepool {
+            T3SpeechSession *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.active) {
                 return;
-            } else {
-                [strongSelf emitKind:T3_SPEECH_PARTIAL text:formatted level:0.0f];
             }
-        }
-        if (error) {
-            // Ignore cancellation errors raised when user explicitly stops dictation.
-            if (strongSelf.active) {
-                NSString *msg = error.localizedDescription ?: @"Speech recognition error.";
-                [strongSelf emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
-                [strongSelf stopSession:NO];
+            if (result) {
+                NSString *formatted = result.bestTranscription.formattedString ?: @"";
+                strongSelf.lastTranscript = formatted;
+                if (result.isFinal) {
+                    [strongSelf emitKind:T3_SPEECH_FINAL text:formatted level:0.0f];
+                    [strongSelf stopSession:NO];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (currentSession == strongSelf) {
+                            currentSession = nil;
+                        }
+                    });
+                    return;
+                } else {
+                    [strongSelf emitKind:T3_SPEECH_PARTIAL text:formatted level:0.0f];
+                }
+            }
+            if (error) {
+                // Ignore cancellation errors raised when user explicitly stops dictation.
+                if (strongSelf.active) {
+                    NSString *msg = error.localizedDescription ?: @"Speech recognition error.";
+                    [strongSelf emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
+                    [strongSelf stopSession:NO];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (currentSession == strongSelf) {
+                            currentSession = nil;
+                        }
+                    });
+                }
             }
         }
     }];
@@ -243,10 +263,6 @@ bool t3_speech_is_available(void) {
         return rec != nil;
     }
 }
-
-// Main queue only. A new object per session keeps pending permission and recognition
-// callbacks bound to their original request, even across a quick stop and restart.
-static T3SpeechSession *currentSession;
 
 void t3_speech_start(T3SpeechCallback cb, uint64_t sessionId, bool requireOnDevice) {
     dispatch_async(dispatch_get_main_queue(), ^{

@@ -122,7 +122,7 @@ impl AppState {
         match result {
             Ok(patch) => {
                 let changed = self.scoped_diffs.get(&scope) != Some(&patch);
-                self.scoped_diffs.insert(scope, patch);
+                self.cache_scoped_diff(scope, patch);
                 if active {
                     if changed {
                         self.rebuild_diff_state();

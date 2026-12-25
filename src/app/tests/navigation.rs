@@ -387,12 +387,12 @@ fn scratch_uses_the_server_folder_and_waits_for_both_the_reply_and_project() {
             request_id: request,
             result: Ok("server-scratch".into()),
         };
-        let project = ClientEvent::ProjectUpdated(ProjectShell {
+        let project = ClientEvent::ProjectUpdated(Box::new(ProjectShell {
             id: "server-scratch".into(),
             title: "Notes".into(),
             workspace_root: "/managed/scratch/".into(),
             ..Default::default()
-        });
+        }));
         let (first, last) = if reply_first {
             (reply, project)
         } else {

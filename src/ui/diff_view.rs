@@ -163,7 +163,7 @@ fn chips_that_fit(widths: impl Iterator<Item = f32> + Clone, room: f32) -> usize
 
 /// The changed files after the first `skip`, over the diff, and what closes them on a press beside
 /// them.
-fn files_menu(s: &AppState, skip: usize, k: &Kit) -> [El; 2] {
+fn files_menu(s: &AppState, skip: usize, stats: std::rc::Rc<[(usize, usize)]>, k: &Kit) -> [El; 2] {
     let c = &k.c;
     let close = el()
         .key("diff-files-menu-outside")
@@ -171,8 +171,8 @@ fn files_menu(s: &AppState, skip: usize, k: &Kit) -> [El; 2] {
         .on_press(|s: &mut AppState| s.diff_files_menu = None);
 
     let mut names = std::collections::hash_map::DefaultHasher::new();
-    for file in s.diff_state.files() {
-        (file.path(), file.additions(), file.deletions()).hash(&mut names);
+    for (file, &(adds, dels)) in s.diff_state.files().iter().zip(stats.iter()) {
+        (file.path(), adds, dels).hash(&mut names);
     }
     let count = s.diff_state.files().len() - skip;
     let row_kit = crate::ui::custom::base_kit_rc(k);
@@ -190,7 +190,11 @@ fn files_menu(s: &AppState, skip: usize, k: &Kit) -> [El; 2] {
             },
             move |s: &AppState, i| {
                 let Some(file) = s.diff_state.files().get(skip + i) else { return el() };
-                let built = menu_row(file.path(), file.additions(), file.deletions(), &row_kit);
+                let (adds, dels) = stats
+                    .get(skip + i)
+                    .copied()
+                    .unwrap_or_else(|| (file.additions(), file.deletions()));
+                let built = menu_row(file.path(), adds, dels, &row_kit);
                 list_row("diff-files-vlist", &format!("diff-file/{}", file.path()), built)
             },
         );
@@ -706,9 +710,14 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
     let file_count = files.len();
     let panel_w = s.right_panel_w.get();
     let narrow_chips = panel_w < NARROW_CHIPS_W;
-    let (adds, dels) = files
+    let file_stats: std::rc::Rc<[(usize, usize)]> = files
         .iter()
-        .fold((0usize, 0usize), |(a, d), f| (a + f.additions(), d + f.deletions()));
+        .map(|f| (f.additions(), f.deletions()))
+        .collect::<Vec<_>>()
+        .into();
+    let (adds, dels) = file_stats
+        .iter()
+        .fold((0usize, 0usize), |(a, d), &(fa, fd)| (a + fa, d + fd));
 
     let modes = segmented(
         "diff-mode-toggle",
@@ -871,7 +880,7 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                     .child(diff_lines(s, k))
                     .children(
                         collapsed_files_menu_open
-                            .then(|| files_menu(s, 0, k))
+                            .then(|| files_menu(s, 0, std::rc::Rc::clone(&file_stats), k))
                             .into_iter()
                             .flatten(),
                     ),
@@ -888,10 +897,18 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
             .center_y()
             .fill(c.bg_deep);
         let shown = chips_that_fit(
-            files.iter().map(|f| chip_width(leaf_of(f.path()), f.additions(), f.deletions())),
+            files
+                .iter()
+                .zip(file_stats.iter())
+                .map(|(f, &(fa, fd))| chip_width(leaf_of(f.path()), fa, fd)),
             panel_w - 20.0,
         );
-        for (idx, file) in files.iter().take(shown).enumerate() {
+        for (idx, (file, &(fa, fd))) in files
+            .iter()
+            .zip(file_stats.iter())
+            .take(shown)
+            .enumerate()
+        {
             let rel = file.path().to_owned();
             if rel.is_empty() {
                 continue;
@@ -920,7 +937,7 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                         s.scroll_diff_to_file(&open_rel, tx);
                     })
                     .child(text(leaf).font(mono_small(k)).color(c.text_base))
-                    .child(compact_diff_stat(file.additions(), file.deletions(), k)),
+                    .child(compact_diff_stat(fa, fd, k)),
             );
         }
         let more = files.len() - shown;
@@ -987,7 +1004,12 @@ pub fn diff_workspace(s: &AppState, k: &Kit) -> El {
                     .grow(1.0)
                     .min_h(0.0)
                     .child(diff_lines(s, k))
-                    .children(menu_open.then(|| files_menu(s, shown, k)).into_iter().flatten()),
+                    .children(
+                        menu_open
+                            .then(|| files_menu(s, shown, std::rc::Rc::clone(&file_stats), k))
+                            .into_iter()
+                            .flatten(),
+                    ),
             )
     };
 

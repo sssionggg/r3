@@ -281,16 +281,20 @@ impl TerminalLine {
     }
 }
 
-fn uri_of(at: &GridRef<'_>) -> Option<String> {
+fn uri_of(at: &GridRef<'_>, buf: &mut Vec<u8>) -> Option<String> {
     if !at.cell().and_then(|cell| cell.has_hyperlink()).unwrap_or(false) {
         return None;
     }
-    let mut buf = vec![0u8; 512];
+    if buf.len() < 512 {
+        buf.resize(512, 0);
+    }
     for _ in 0..2 {
-        match at.hyperlink_uri(&mut buf) {
+        match at.hyperlink_uri(buf) {
             Ok(len) => {
-                buf.truncate(len);
-                return String::from_utf8(buf).ok().filter(|uri| !uri.is_empty());
+                return std::str::from_utf8(&buf[..len])
+                    .ok()
+                    .filter(|uri| !uri.is_empty())
+                    .map(str::to_owned);
             }
             Err(ghostty_vt::Error::OutOfSpace { required }) => buf.resize(required, 0),
             Err(_) => return None,
@@ -299,7 +303,9 @@ fn uri_of(at: &GridRef<'_>) -> Option<String> {
     None
 }
 
-pub struct GhosttyTerminal {
+const DEFAULT_MAX_SCROLLBACK: usize = 2_000_000;
+
+struct GhosttyVtCore {
     /// Where the selection being dragged out began. Follows its cell through new output.
     selection_anchor: Option<TrackedGridRef>,
     /// Selects by characters on 1, words on 2 and lines on 3.
@@ -312,6 +318,36 @@ pub struct GhosttyTerminal {
     cell_iter: CellIterator,
     key_encoder: KeyEncoder,
     key_event: KeyEventVt,
+}
+
+impl GhosttyVtCore {
+    fn new(cols: u16, rows: u16, dark: bool) -> Self {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols,
+            rows,
+            max_scrollback: DEFAULT_MAX_SCROLLBACK,
+        })
+        .expect("libghostty-vt terminal allocation");
+        GhosttyTerminal::apply_theme(&mut terminal, dark);
+        Self {
+            selection_anchor: None,
+            selection_clicks: 1,
+            mouse_encoder: MouseEncoder::new().expect("libghostty-vt mouse encoder"),
+            mouse_event: MouseEventVt::new().expect("libghostty-vt mouse event"),
+            terminal,
+            render_state: RenderState::new().expect("libghostty-vt render state"),
+            row_iter: RowIterator::new().expect("libghostty-vt row iterator"),
+            cell_iter: CellIterator::new().expect("libghostty-vt cell iterator"),
+            key_encoder: KeyEncoder::new().expect("libghostty-vt key encoder"),
+            key_event: KeyEventVt::new().expect("libghostty-vt key event"),
+        }
+    }
+}
+
+pub struct GhosttyTerminal {
+    /// Lazily allocated on first terminal use and released on `reset()` so users who never open
+    /// the terminal pay zero libghostty-vt memory overhead and detached sessions return pages.
+    core: Option<GhosttyVtCore>,
     cols: u16,
     rows: u16,
     dark_theme: bool,
@@ -326,42 +362,45 @@ impl GhosttyTerminal {
     pub fn new(cols: u16, rows: u16, dark: bool) -> Self {
         let cols = cols.clamp(20, 300);
         let rows = rows.clamp(5, 120);
-        let mut terminal = Terminal::new(TerminalOptions {
+        let (fg, bg, cursor, _) = default_theme_colors(dark);
+        let snapshot = TerminalSnapshot {
+            version: 1,
             cols,
             rows,
-            max_scrollback: 10_000_000,
-        })
-        .expect("libghostty-vt terminal allocation");
-        let render_state = RenderState::new().expect("libghostty-vt render state");
-        let row_iter = RowIterator::new().expect("libghostty-vt row iterator");
-        let cell_iter = CellIterator::new().expect("libghostty-vt cell iterator");
-        let key_encoder = KeyEncoder::new().expect("libghostty-vt key encoder");
-        let key_event = KeyEventVt::new().expect("libghostty-vt key event");
-
-        Self::apply_theme(&mut terminal, dark);
-
-        let mut this = Self {
-            selection_anchor: None,
-            selection_clicks: 1,
-            mouse_encoder: MouseEncoder::new().expect("libghostty-vt mouse encoder"),
-            mouse_event: MouseEventVt::new().expect("libghostty-vt mouse event"),
-            terminal,
-            render_state,
-            row_iter,
-            cell_iter,
-            key_encoder,
-            key_event,
+            default_fg: rgb_to_color(fg),
+            default_bg: rgb_to_color(bg),
+            cursor_color: rgb_to_color(cursor),
+            rows_data: Vec::new(),
+            cursor: None,
+            scrollbar: TerminalScrollbarSnapshot {
+                total_rows: u64::from(rows),
+                offset: 0,
+                viewport_rows: u64::from(rows),
+            },
+            title: String::new(),
+            pwd: None,
+        };
+        Self {
+            core: None,
             cols,
             rows,
             dark_theme: dark,
             title: String::new(),
             pwd: None,
-            snapshot: TerminalSnapshot::default(),
+            snapshot,
             next_row_version: 1,
             demo_line_buf: String::new(),
-        };
-        this.refresh_snapshot(true);
-        this
+        }
+    }
+
+    fn ensure_core(&mut self) -> &mut GhosttyVtCore {
+        let (cols, rows, dark) = (self.cols, self.rows, self.dark_theme);
+        self.core.get_or_insert_with(|| GhosttyVtCore::new(cols, rows, dark))
+    }
+
+    #[cfg(test)]
+    pub fn is_allocated(&self) -> bool {
+        self.core.is_some()
     }
 
     fn apply_theme(terminal: &mut Terminal, dark: bool) {
@@ -390,8 +429,16 @@ impl GhosttyTerminal {
             return false;
         }
         self.dark_theme = dark;
-        Self::apply_theme(&mut self.terminal, dark);
-        self.refresh_snapshot(true);
+        if let Some(core) = self.core.as_mut() {
+            Self::apply_theme(&mut core.terminal, dark);
+            self.refresh_snapshot(true);
+        } else {
+            let (fg, bg, cursor, _) = default_theme_colors(dark);
+            self.snapshot.default_fg = rgb_to_color(fg);
+            self.snapshot.default_bg = rgb_to_color(bg);
+            self.snapshot.cursor_color = rgb_to_color(cursor);
+            self.snapshot.version = self.snapshot.version.wrapping_add(1).max(1);
+        }
         true
     }
 
@@ -401,44 +448,71 @@ impl GhosttyTerminal {
         if bytes.is_empty() {
             return Vec::new();
         }
-        self.terminal.vt_write(bytes);
         let mut replies = Vec::new();
-        for ev in self.terminal.events() {
-            match ev {
-                VtEvent::PtyWrite(data) if !data.is_empty() => replies.push(data),
-                VtEvent::TitleChanged(title) => self.title = title,
-                VtEvent::PwdChanged(pwd) => {
-                    let cleaned = pwd.strip_prefix("file://").unwrap_or(&pwd);
-                    let path = if let Some(slash) = cleaned.find('/') {
-                        &cleaned[slash..]
-                    } else {
-                        cleaned
-                    };
-                    if !path.is_empty() {
-                        self.pwd = Some(path.to_owned());
+        let mut next_title = None;
+        let mut next_pwd = None;
+        {
+            let core = self.ensure_core();
+            core.terminal.vt_write(bytes);
+            for ev in core.terminal.events() {
+                match ev {
+                    VtEvent::PtyWrite(data) if !data.is_empty() => replies.push(data),
+                    VtEvent::TitleChanged(title) => next_title = Some(title),
+                    VtEvent::PwdChanged(pwd) => {
+                        let cleaned = pwd.strip_prefix("file://").unwrap_or(&pwd);
+                        let path = if let Some(slash) = cleaned.find('/') {
+                            &cleaned[slash..]
+                        } else {
+                            cleaned
+                        };
+                        if !path.is_empty() {
+                            next_pwd = Some(path.to_owned());
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+        if let Some(title) = next_title {
+            self.title = title;
+        }
+        if let Some(pwd) = next_pwd {
+            self.pwd = Some(pwd);
         }
         self.refresh_snapshot(false);
         replies
     }
 
     pub fn reset(&mut self) {
-        self.selection_anchor = None;
-        let _ = self.terminal.set_selection(None);
-        self.terminal.reset();
+        self.core = None;
         self.title.clear();
         self.pwd = None;
         self.demo_line_buf.clear();
-        Self::apply_theme(&mut self.terminal, self.dark_theme);
-        self.refresh_snapshot(true);
+        let (fg, bg, cursor, _) = default_theme_colors(self.dark_theme);
+        self.snapshot.version = self.snapshot.version.wrapping_add(1).max(1);
+        self.snapshot.cols = self.cols;
+        self.snapshot.rows = self.rows;
+        self.snapshot.default_fg = rgb_to_color(fg);
+        self.snapshot.default_bg = rgb_to_color(bg);
+        self.snapshot.cursor_color = rgb_to_color(cursor);
+        self.snapshot.rows_data.clear();
+        self.snapshot.rows_data.shrink_to_fit();
+        self.snapshot.cursor = None;
+        self.snapshot.scrollbar = TerminalScrollbarSnapshot {
+            total_rows: u64::from(self.rows),
+            offset: 0,
+            viewport_rows: u64::from(self.rows),
+        };
+        self.snapshot.title.clear();
+        self.snapshot.pwd = None;
     }
 
     pub fn clear_screen(&mut self) {
-        self.terminal.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
-        let _ = self.terminal.events();
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
+        core.terminal.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
+        let _ = core.terminal.events();
         self.refresh_snapshot(true);
     }
 
@@ -450,10 +524,21 @@ impl GhosttyTerminal {
         }
         self.cols = cols;
         self.rows = rows;
-        let _ = self
-            .terminal
-            .resize(cols, rows, cell_w_px.max(1), cell_h_px.max(1));
-        self.refresh_snapshot(true);
+        if let Some(core) = self.core.as_mut() {
+            let _ = core
+                .terminal
+                .resize(cols, rows, cell_w_px.max(1), cell_h_px.max(1));
+            self.refresh_snapshot(true);
+        } else {
+            self.snapshot.cols = cols;
+            self.snapshot.rows = rows;
+            self.snapshot.scrollbar = TerminalScrollbarSnapshot {
+                total_rows: u64::from(rows),
+                offset: 0,
+                viewport_rows: u64::from(rows),
+            };
+            self.snapshot.version = self.snapshot.version.wrapping_add(1).max(1);
+        }
         true
     }
 
@@ -461,12 +546,18 @@ impl GhosttyTerminal {
         if delta == 0 {
             return;
         }
-        self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
+        core.terminal.scroll_viewport(ScrollViewport::Delta(delta));
         self.refresh_snapshot(false);
     }
 
     pub fn scroll_to_bottom(&mut self) {
-        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
+        core.terminal.scroll_viewport(ScrollViewport::Bottom);
         self.refresh_snapshot(false);
     }
 
@@ -479,15 +570,18 @@ impl GhosttyTerminal {
         /// One flick must not queue up more than the program can draw.
         const MAX_STEPS: usize = 40;
         let steps = lines.unsigned_abs().min(MAX_STEPS);
-        if self.terminal.is_mouse_tracking().unwrap_or(false) {
+        let Some(core) = self.core.as_ref() else {
+            return TerminalWheel::Scrolled;
+        };
+        if core.terminal.is_mouse_tracking().unwrap_or(false) {
             return TerminalWheel::Send(self.encode_wheel(lines > 0, steps, cell));
         }
-        let fills_screen = self.terminal.active_screen().is_ok_and(|s| s == Screen::Alternate);
+        let fills_screen = core.terminal.active_screen().is_ok_and(|s| s == Screen::Alternate);
         if fills_screen {
-            if !self.terminal.mode(Mode::ALT_SCROLL).unwrap_or(true) {
+            if !core.terminal.mode(Mode::ALT_SCROLL).unwrap_or(true) {
                 return TerminalWheel::Send(Vec::new());
             }
-            let application = self.terminal.mode(Mode::DECCKM).unwrap_or(false);
+            let application = core.terminal.mode(Mode::DECCKM).unwrap_or(false);
             let arrow: &[u8] = match (lines > 0, application) {
                 (true, false) => b"\x1b[A",
                 (false, false) => b"\x1b[B",
@@ -501,11 +595,16 @@ impl GhosttyTerminal {
     }
 
     fn encode_wheel(&mut self, up: bool, steps: usize, (col, row): (u16, u16)) -> Vec<u8> {
+        let cols = self.cols;
+        let rows = self.rows;
+        let Some(core) = self.core.as_mut() else {
+            return Vec::new();
+        };
         // Cells of a made-up whole size, as the real ones are fractions of a pixel wide.
         const CELL: (u32, u32) = (10, 20);
-        self.mouse_encoder.set_options_from_terminal(&self.terminal).set_size(EncoderSize {
-            screen_width: u32::from(self.cols) * CELL.0,
-            screen_height: u32::from(self.rows) * CELL.1,
+        core.mouse_encoder.set_options_from_terminal(&core.terminal).set_size(EncoderSize {
+            screen_width: u32::from(cols) * CELL.0,
+            screen_height: u32::from(rows) * CELL.1,
             cell_width: CELL.0,
             cell_height: CELL.1,
             padding_top: 0,
@@ -513,9 +612,9 @@ impl GhosttyTerminal {
             padding_right: 0,
             padding_left: 0,
         });
-        let col = col.min(self.cols.saturating_sub(1));
-        let row = row.min(self.rows.saturating_sub(1));
-        self.mouse_event
+        let col = col.min(cols.saturating_sub(1));
+        let row = row.min(rows.saturating_sub(1));
+        core.mouse_event
             .set_action(MouseAction::Press)
             .set_button(Some(if up { MouseButton::Four } else { MouseButton::Five }))
             .set_mods(VtMods::empty())
@@ -526,7 +625,7 @@ impl GhosttyTerminal {
         let mut out = Vec::new();
         for _ in 0..steps {
             let mut one = Vec::with_capacity(16);
-            if self.mouse_encoder.encode_to_vec(&self.mouse_event, &mut one).is_ok() {
+            if core.mouse_encoder.encode_to_vec(&core.mouse_event, &mut one).is_ok() {
                 out.append(&mut one);
             }
         }
@@ -543,10 +642,12 @@ impl GhosttyTerminal {
     /// Presses on `cell`. A single press only marks where a drag selects from; a second one
     /// selects the word under it and a third its line.
     pub fn begin_selection(&mut self, cell: (u16, u16), clicks: u32) {
-        self.selection_clicks = clicks.max(1);
-        self.selection_anchor = self.terminal.track_grid_ref(self.viewport_point(cell)).ok();
-        let _ = self.terminal.set_selection(None);
-        if self.selection_clicks > 1 {
+        let point = self.viewport_point(cell);
+        let core = self.ensure_core();
+        core.selection_clicks = clicks.max(1);
+        core.selection_anchor = core.terminal.track_grid_ref(point).ok();
+        let _ = core.terminal.set_selection(None);
+        if core.selection_clicks > 1 {
             self.select_to(cell);
         }
         self.refresh_snapshot(false);
@@ -554,13 +655,19 @@ impl GhosttyTerminal {
 
     /// Selects from where the press began to `cell`, both included.
     pub fn extend_selection(&mut self, cell: (u16, u16)) {
+        if self.core.is_none() {
+            return;
+        }
         self.select_to(cell);
         self.refresh_snapshot(false);
     }
 
     fn select_to(&self, cell: (u16, u16)) {
-        let terminal = &self.terminal;
-        let Some(anchor) = self
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
+        let terminal = &core.terminal;
+        let Some(anchor) = core
             .selection_anchor
             .as_ref()
             .and_then(|a| a.snapshot(terminal).ok().flatten())
@@ -577,7 +684,7 @@ impl GhosttyTerminal {
         let backwards = place(&head) < place(&anchor);
         // The word or line around a cell, or the cell alone where there is none.
         let around = |at: &GridRef<'_>| {
-            let unit = match self.selection_clicks {
+            let unit = match core.selection_clicks {
                 1 => None,
                 2 => terminal.select_word(SelectWordOptions::new(at.clone())).ok().flatten(),
                 _ => terminal.select_line(SelectLineOptions::new(at.clone())).ok().flatten(),
@@ -597,23 +704,30 @@ impl GhosttyTerminal {
 
     /// Whether there was a selection to clear.
     pub fn clear_selection(&mut self) -> bool {
-        self.selection_anchor = None;
-        if !self.has_selection() {
+        let Some(core) = self.core.as_mut() else {
+            return false;
+        };
+        core.selection_anchor = None;
+        if !core.terminal.selection().is_ok_and(|s| s.is_some()) {
             return false;
         }
-        let _ = self.terminal.set_selection(None);
+        let _ = core.terminal.set_selection(None);
         self.refresh_snapshot(false);
         true
     }
 
+    #[cfg(test)]
     pub fn has_selection(&self) -> bool {
-        self.terminal.selection().is_ok_and(|s| s.is_some())
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.terminal.selection().is_ok_and(|s| s.is_some()))
     }
 
     /// The selected text, with wrapped lines joined and no spaces trailing them.
     pub fn selected_text(&self) -> Option<String> {
+        let core = self.core.as_ref()?;
         let options = FormatOptions::new().with_unwrap(true).with_trim(true);
-        let bytes = self.terminal.format_selection_alloc(options).ok().flatten()?;
+        let bytes = core.terminal.format_selection_alloc(options).ok().flatten()?;
         let text = String::from_utf8_lossy(&bytes).into_owned();
         (!text.is_empty()).then_some(text)
     }
@@ -622,7 +736,7 @@ impl GhosttyTerminal {
     pub fn line_at(&self, cell: (u16, u16)) -> Option<TerminalLine> {
         /// Enough for any address, without reading a whole file printed on one line.
         const MAX_ROWS: u32 = 24;
-        let terminal = &self.terminal;
+        let terminal = &self.core.as_ref()?.terminal;
         let here = terminal.grid_ref(self.viewport_point(cell)).ok()?;
         let place = terminal.point_from_grid_ref(&here, PointSpace::Screen).ok().flatten()?;
         let top = i64::from(place.y) - i64::from(cell.1);
@@ -643,7 +757,8 @@ impl GhosttyTerminal {
             last += 1;
         }
 
-        let target = uri_of(&here);
+        let mut uri_buf = Vec::new();
+        let target = uri_of(&here, &mut uri_buf);
         let mut line = TerminalLine::default();
         let mut found = None;
         let mut linked = Vec::new();
@@ -666,7 +781,10 @@ impl GhosttyTerminal {
                 if y == place.y && (x..x + width).contains(&place.x) {
                     found = Some(start);
                 }
-                linked.resize(line.text.len(), target.is_some() && uri_of(&cell_ref) == target);
+                if target.is_some() {
+                    let matches_uri = uri_of(&cell_ref, &mut uri_buf) == target;
+                    linked.resize(line.text.len(), matches_uri);
+                }
             }
         }
         line.at = found?;
@@ -685,9 +803,9 @@ impl GhosttyTerminal {
 
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
         let bracketed = self
-            .terminal
-            .mode(Mode::BRACKETED_PASTE)
-            .unwrap_or(false);
+            .core
+            .as_ref()
+            .is_some_and(|core| core.terminal.mode(Mode::BRACKETED_PASTE).unwrap_or(false));
         let mut out_len = text.len() + 32;
         for _ in 0..2 {
             let mut input = text.as_bytes().to_vec();
@@ -781,10 +899,11 @@ impl GhosttyTerminal {
             _ => return None,
         };
 
-        self.key_encoder
-            .set_options_from_terminal(&self.terminal)
+        let core = self.ensure_core();
+        core.key_encoder
+            .set_options_from_terminal(&core.terminal)
             .set_macos_option_as_alt(OptionAsAlt::True);
-        self.key_event
+        core.key_event
             .set_action(KeyAction::Press)
             .set_key(vt_key)
             .set_mods(mods)
@@ -794,7 +913,7 @@ impl GhosttyTerminal {
             .set_utf8(utf8_text.clone());
 
         let mut out = Vec::with_capacity(16);
-        if self.key_encoder.encode_to_vec(&self.key_event, &mut out).is_ok() && !out.is_empty() {
+        if core.key_encoder.encode_to_vec(&core.key_event, &mut out).is_ok() && !out.is_empty() {
             return Some(out);
         }
 
@@ -860,12 +979,15 @@ impl GhosttyTerminal {
     }
 
     fn refresh_snapshot(&mut self, force_full: bool) {
+        let Some(core) = self.core.as_mut() else {
+            return;
+        };
         let alloc_row_version = |counter: &mut u64| {
             let v = *counter;
             *counter = counter.wrapping_add(1).max(1);
             v
         };
-        let Ok(snap) = self.render_state.update(&self.terminal) else {
+        let Ok(snap) = core.render_state.update(&core.terminal) else {
             return;
         };
         let dirty = snap.dirty().unwrap_or(Dirty::Full);
@@ -909,7 +1031,7 @@ impl GhosttyTerminal {
             })
         });
 
-        let sb = self.terminal.scrollbar().ok();
+        let sb = core.terminal.scrollbar().ok();
         let scrollbar = sb
             .map(|s| TerminalScrollbarSnapshot {
                 total_rows: s.total,
@@ -937,13 +1059,13 @@ impl GhosttyTerminal {
 
         if full_rebuild {
             let mut rows_data = Vec::with_capacity(usize::from(rows));
-            if let Ok(mut r_iter) = self.row_iter.update(&snap) {
+            if let Ok(mut r_iter) = core.row_iter.update(&snap) {
                 while let Some(row_handle) = r_iter.next() {
                     let row_idx = rows_data.len();
                     let prev_row = self.snapshot.rows_data.get(row_idx);
                     let mut row_snap = scan_terminal_row(
                         row_handle,
-                        &mut self.cell_iter,
+                        &mut core.cell_iter,
                         row_idx,
                         prev_row.map_or(0, |r| r.text_version),
                         default_fg_rgb,
@@ -960,7 +1082,7 @@ impl GhosttyTerminal {
                 }
             }
             self.snapshot.rows_data = rows_data;
-        } else if let Ok(mut r_iter) = self.row_iter.update(&snap) {
+        } else if let Ok(mut r_iter) = core.row_iter.update(&snap) {
             let mut row_idx = 0usize;
             while let Some(row_handle) = r_iter.next() {
                 if row_idx >= self.snapshot.rows_data.len() {
@@ -977,7 +1099,7 @@ impl GhosttyTerminal {
                     let prev_row = &self.snapshot.rows_data[row_idx];
                     let mut row_snap = scan_terminal_row(
                         row_handle,
-                        &mut self.cell_iter,
+                        &mut core.cell_iter,
                         row_idx,
                         prev_row.text_version,
                         default_fg_rgb,
@@ -1585,5 +1707,20 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn ghostty_terminal_allocates_lazily_and_releases_on_reset() {
+        let mut term = GhosttyTerminal::new(80, 24, true);
+        assert!(!term.is_allocated(), "unused terminal must not allocate libghostty-vt");
+        term.resize(100, 30, 8, 16);
+        assert!(!term.is_allocated(), "resizing an unused terminal must stay unallocated");
+        assert_eq!((term.cols(), term.rows()), (100, 30));
+
+        term.feed(b"hello world");
+        assert!(term.is_allocated(), "feeding PTY bytes must allocate libghostty-vt");
+
+        term.reset();
+        assert!(!term.is_allocated(), "reset must drop libghostty-vt core to reclaim scrollback");
     }
 }

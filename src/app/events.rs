@@ -443,7 +443,7 @@ impl AppState {
                     .as_deref()
                     .is_none_or(str::is_empty)
             {
-                thread.latest_run_completed_at = Some(ts.clone());
+                thread.latest_run_completed_at = Some(Box::<str>::from(ts.as_str()));
             }
             self.observed_completed_at.insert(thread.id.clone(), ts);
         }
@@ -568,7 +568,7 @@ impl AppState {
                 self.connect_request = None;
                 self.connect_error = None;
                 self.pending_ssh_password_prompt = Some(SshPasswordPromptState {
-                    target,
+                    target: *target,
                     destination,
                     prompt,
                     auth_mode,
@@ -611,7 +611,7 @@ impl AppState {
                 self.pending_ssh_password_prompt = None;
                 self.ssh_password_input = TextEdit::new("");
                 self.keep_threads_of_open_server(&descriptor.environment_id);
-                self.environment = descriptor.clone();
+                self.environment = (*descriptor).clone();
                 let next_server_key = self.draft_server_key();
                 self.last_connected_server_key = next_server_key.clone();
                 let same_environment =
@@ -857,7 +857,7 @@ impl AppState {
                     .insert(sess.environment_id.clone(), sess.label.clone());
                 self.persisted
                     .cached_connect_sessions
-                    .insert(sess.environment_id.clone(), sess);
+                    .insert(sess.environment_id.clone(), *sess);
                 self.save_persisted();
             }
             ClientEvent::ConnectHostSessionCleared(env_id) => {
@@ -1004,15 +1004,13 @@ impl AppState {
                                     _ => {}
                                 }
                             }
-                            TimelineItem::ApprovalRequest {
-                                request_id: rid,
-                                status: st,
-                                ..
-                            } if rid == &request_id => match status.as_str() {
-                                "resolved" => *st = "completed".to_owned(),
-                                other if !other.is_empty() => *st = other.to_owned(),
-                                _ => {}
-                            },
+                            TimelineItem::ApprovalRequest(req) if req.request_id == request_id => {
+                                match status.as_str() {
+                                    "resolved" => req.status = "completed".to_owned(),
+                                    other if !other.is_empty() => req.status = other.to_owned(),
+                                    _ => {}
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1124,7 +1122,7 @@ impl AppState {
                     cwd,
                     fresh,
                     token,
-                    snapshot,
+                    snapshot: snapshot.map(|s| *s),
                     failed,
                 });
             }
@@ -1366,7 +1364,7 @@ impl AppState {
             ClientEvent::IdleThreadSnapshotCached {
                 environment_id,
                 thread_id,
-                detail,
+                page,
             } => {
                 self.in_flight_idle_prefetches.remove(&thread_id);
                 if !self.connection.is_live()
@@ -1375,42 +1373,51 @@ impl AppState {
                 {
                     return;
                 }
-                let detail = *detail;
-                let seq = detail.snapshot_sequence;
+                let seq = page.snapshot_sequence;
                 self.thread_sequences
                     .entry(thread_id.clone())
                     .and_modify(|cur| *cur = (*cur).max(seq))
                     .or_insert(seq);
+                let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
+                let is_open = is_selected || self.is_conversation_open(&thread_id);
                 let should_store = self
                     .cached_thread_pages
                     .get(&thread_id)
                     .is_none_or(|cur| seq >= cur.snapshot_sequence);
                 if should_store {
-                    let shell_hint = detail.projection.to_thread_shell();
-                    let subagents = detail.projection.projected_subagents();
-                    self.upsert_projection_meta(&thread_id, shell_hint, subagents);
-                    let is_empty_timeline = self
-                        .timelines
-                        .get(&thread_id)
-                        .is_none_or(|v| v.is_empty());
-                    let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
-                    // Populate empty timelines immediately — including an active thread whose
-                    // user clicked in while a hover prefetch or cold HTTP `/bounded` fetch was
-                    // already in flight — without ever clobbering an active non-empty live timeline.
                     self.loading_threads.remove(&thread_id);
-                    if is_empty_timeline {
-                        let has_items = self.hydrate_thread_projection(&thread_id, &detail);
-                        if is_selected {
-                            if has_items {
-                                self.restore_thread_scroll(&thread_id);
+                    if is_open {
+                        let is_empty_timeline = self
+                            .timelines
+                            .get(&thread_id)
+                            .is_none_or(|v| v.is_empty());
+                        if is_empty_timeline {
+                            self.remove_cached_thread_page(&thread_id);
+                            let has_items = self.hydrate_cached_page(&thread_id, page);
+                            if is_selected {
+                                if has_items {
+                                    self.restore_thread_scroll(&thread_id);
+                                }
+                                self.mark_diff_dirty();
                             }
-                            self.mark_diff_dirty();
-                        }
-                        if self.is_conversation_open(&thread_id) {
                             self.prefetch_thread_media(&thread_id);
+                        } else {
+                            self.upsert_projection_meta(
+                                &thread_id,
+                                page.shell_hint.as_deref().cloned(),
+                                page.subagents.clone(),
+                            );
+                        }
+                    } else {
+                        self.upsert_projection_meta(
+                            &thread_id,
+                            page.shell_hint.as_deref().cloned(),
+                            page.subagents.clone(),
+                        );
+                        if !self.timelines.contains_key(&thread_id) {
+                            self.store_cached_thread_page(thread_id, page);
                         }
                     }
-                    self.cached_thread_pages.insert(thread_id, detail);
                 }
             }
             ClientEvent::RecapActivity { environment_id, thread_id, activity } => {
@@ -1523,7 +1530,7 @@ impl AppState {
                 self.archived_threads = archived.into();
             }
             ClientEvent::ProjectUpdated(project) => {
-                upsert_by(&mut self.projects, project, |a, b| a.id == b.id);
+                upsert_by(&mut self.projects, *project, |a, b| a.id == b.id);
                 self.try_complete_pending_added_project();
             }
             ClientEvent::ProjectRemoved(project_id) => {
@@ -1534,7 +1541,7 @@ impl AppState {
                 let tid = thread.id.clone();
                 self.draft_threads.remove(&tid);
                 let launch_in_flight = self.in_flight_launches.contains_key(&tid);
-                let mut prev_branch: Option<String> = None;
+                let mut prev_branch: Option<Box<str>> = None;
                 let was_active = if let Some(prev) = self.threads.iter().find(|t| t.id == tid) {
                     prev_branch = prev.branch.clone();
                     if launch_in_flight {
@@ -1573,8 +1580,8 @@ impl AppState {
             ClientEvent::ThreadPatched { thread_id, patch } => {
                 let mut now_done = false;
                 let mut is_side = false;
-                let mut prev_branch: Option<String> = None;
-                let mut new_branch: Option<String> = None;
+                let mut prev_branch: Option<Box<str>> = None;
+                let mut new_branch: Option<Box<str>> = None;
                 if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
                     let mut slot = std::mem::take(&mut self.threads[idx]);
                     prev_branch = slot.branch.clone();
@@ -1609,11 +1616,12 @@ impl AppState {
                 self.finalize_thread_update(thread_id, now_done, is_side);
             }
             ClientEvent::ThreadRemoved(thread_id) => {
-                self.cached_thread_pages.remove(&thread_id);
+                self.remove_cached_thread_page(&thread_id);
                 self.in_flight_idle_prefetches.remove(&thread_id);
                 self.clear_draft_thread_meta(&thread_id);
                 self.forked_worktree_pending.remove(&thread_id);
                 self.in_flight_launches.remove(&thread_id);
+                self.failed_launch_drafts.remove(&thread_id);
                 self.pending_worktree_base.remove(&thread_id);
                 self.optimistic_running_threads.remove(&thread_id);
                 self.pr_quick_fix_threads.retain(|_, tid| tid != &thread_id);
@@ -1627,12 +1635,36 @@ impl AppState {
                 self.threads.retain(|t| t.id != thread_id);
                 self.archived_threads.retain(|t| t.id != thread_id);
                 self.timelines.remove(&thread_id);
+                self.timeline_lru.retain(|id| id != &thread_id);
+                self.timeline_run_ids.remove(&thread_id);
+                self.thread_subagents.remove(&thread_id);
+                self.thread_history.remove(&thread_id);
+                self.queued_runs.remove(&thread_id);
+                self.active_run_ids.remove(&thread_id);
+                self.worktree_setups.remove(&thread_id);
+                self.thread_sequences.remove(&thread_id);
+                self.loading_threads.remove(&thread_id);
+                self.seen_thread_runs.remove(&thread_id);
+                self.run_stops.remove(&thread_id);
+                self.force_stopping.remove(&thread_id);
+                self.observed_completed_at.remove(&thread_id);
+                self.thread_completed_unseen.remove(&thread_id);
+                self.right_panel_by_thread.remove(&thread_id);
+                self.guest_share_urls.remove(&thread_id);
+                self.item_details.forget_thread(&thread_id);
+                self.thread_scroll_positions.borrow_mut().remove(&thread_id);
+                self.composer_citation_drafts.remove(&thread_id);
+                self.fresh_session_armed_threads.remove(&thread_id);
+                self.browser.forget_thread(&thread_id);
+                self.terminals.forget_thread(&thread_id);
+                self.custom.forget_thread(&thread_id);
                 self.prune_answer_drafts(&thread_id);
                 self.runtime_requests
                     .sending
                     .retain(|key, _| key.thread_id != thread_id);
                 self.returned_messages.remove(&thread_id);
                 self.thread_diffs.remove(&thread_id);
+                self.thread_diff_order.retain(|id| id != &thread_id);
                 self.composer_drafts.popouts.remove(&thread_id);
                 self.popout_composers.remove(&thread_id);
                 self.forget_side_chat(&thread_id);
@@ -1749,7 +1781,7 @@ impl AppState {
                     let pending_id = format!("pending-{message_id}");
                     queue.retain(|q| q.run_id != pending_id);
                 }
-                self.give_back_message(&thread_id, draft, error);
+                self.give_back_message(&thread_id, *draft, error);
             }
             ClientEvent::QueuedRunEditFailed {
                 thread_id,
@@ -1762,16 +1794,16 @@ impl AppState {
                     .get_mut(&thread_id)
                     .and_then(|queue| queue.iter_mut().find(|q| q.run_id == previous.run_id))
                 {
-                    *entry = previous;
+                    *entry = *previous;
                 }
-                self.give_back_message(&thread_id, draft, error);
+                self.give_back_message(&thread_id, *draft, error);
             }
             ClientEvent::QueueChangeFailed {
                 thread_id,
                 change,
                 error,
             } => {
-                if let Some(run) = change.into_run() {
+                if let Some(run) = (*change).into_run() {
                     self.put_queued_run_back(&thread_id, run);
                 }
                 self.set_error_banner(error);
@@ -1796,7 +1828,7 @@ impl AppState {
                     forked.pinned_at = None;
                     forked.settled_at = None;
                     forked.updated_at = now_iso8601_utc();
-                    forked.lineage = Some(crate::protocol::ThreadLineage::fork_of(&parent));
+                    forked.lineage = Some(Box::new(crate::protocol::ThreadLineage::fork_of(&parent)));
                     self.threads.insert(0, forked);
                 }
                 if let Some(pr) = for_pr {
@@ -1928,12 +1960,12 @@ impl AppState {
                                 .as_deref()
                                 .is_none_or(|p| p.trim().is_empty())
                             {
-                                thr.worktree_path = Some(wt.to_owned());
+                                thr.worktree_path = Some(Box::<str>::from(wt));
                             }
                             if let Some(b) = branch_ready
                                 && thr.branch.as_deref().is_none_or(|cur| cur.trim().is_empty())
                             {
-                                thr.branch = Some(b.to_owned());
+                                thr.branch = Some(Box::<str>::from(b));
                             }
                         }
                         self.pending_worktree_base.remove(&thread_id);
@@ -1955,11 +1987,12 @@ impl AppState {
                                 .entry(thread_id.clone())
                                 .or_insert_with(|| base.to_owned());
                         }
-                        self.worktree_setups.insert(thread_id, snap);
+                        self.worktree_setups.insert(thread_id, *snap);
                     }
                     _ => {
                         self.worktree_setups.remove(&thread_id);
                         self.pending_worktree_base.remove(&thread_id);
+                        self.failed_launch_drafts.remove(&thread_id);
                     }
                 }
             }
@@ -2114,6 +2147,8 @@ impl AppState {
                         },
                     );
                 }
+                self.touch_timeline_lru(&thread_id);
+                self.prune_timelines();
                 self.prune_answer_drafts(&thread_id);
                 if let Some(subs) = self.thread_subagents.get(&thread_id).cloned()
                     && let Some(tl) = self.timelines.get_mut(&thread_id)
@@ -2296,6 +2331,7 @@ impl AppState {
                 item,
                 run_id,
             } => {
+                let mut item = *item;
                 let items = self.timelines.entry(thread_id.clone()).or_default();
                 if let TimelineItem::UserMessage {
                     id: incoming_id,
@@ -2324,20 +2360,19 @@ impl AppState {
                         .or_default()
                         .insert(item.id().to_owned(), rid);
                 }
-                let mut item = item;
-                if matches!(item, TimelineItem::Subagent { .. })
+                if matches!(item, TimelineItem::Subagent(_))
                     && let Some(subs) = self.thread_subagents.get(&thread_id)
                 {
                     crate::protocol::reconcile_subagent_items(std::slice::from_mut(&mut item), subs);
                 }
                 let question = matches!(item, TimelineItem::UserInputRequest { .. });
-                let secret = matches!(item, TimelineItem::SecretRequest { .. });
+                let secret = matches!(item, TimelineItem::SecretRequest(_));
                 let user_msg = matches!(item, TimelineItem::UserMessage { .. });
                 let compaction = matches!(item, TimelineItem::Compaction { .. });
-                let edits_file = matches!(item, TimelineItem::FileChange { .. });
+                let edits_file = matches!(item, TimelineItem::FileChange(_));
                 let ended_command = matches!(
-                    item,
-                    TimelineItem::CommandExecution { running: false, .. }
+                    &item,
+                    TimelineItem::CommandExecution(cmd) if !cmd.running
                 )
                 .then(|| item.id().to_owned());
                 let may_have_media = match &item {
@@ -2549,7 +2584,7 @@ impl AppState {
                 self.item_detail_failed(&item_id, error);
             }
             ClientEvent::TurnItemLoaded { item_id, result } => {
-                self.turn_item_loaded(&item_id, result);
+                self.turn_item_loaded(&item_id, result.map(|opt| opt.map(|d| *d)));
             }
             ClientEvent::ScopedDiffFinished { thread_id, scope, result } => {
                 self.finish_scoped_diff(&thread_id, scope, result);
@@ -2560,7 +2595,7 @@ impl AppState {
             ClientEvent::ThreadDiffLoaded { thread_id, diff } => {
                 let open = self.selected_thread.as_ref() == Some(&thread_id) && self.diff_scope == DiffScope::All;
                 let same = self.thread_diffs.get(&thread_id) == Some(&diff);
-                self.thread_diffs.insert(thread_id, diff);
+                self.cache_thread_diff(thread_id, diff);
                 if open {
                     self.finish_refresh_spin(RefreshTarget::Diff);
                     if !same || diff_view_is_empty(self) {
@@ -2630,7 +2665,7 @@ impl AppState {
                 self.close_files_find();
                 self.set_file_edit_aside();
                 self.selected_file = Some(relative_path);
-                self.file_editor = TextEdit::new(&contents);
+                self.file_editor = TextEdit::new("");
                 self.selected_file_contents = Rc::from(contents);
                 self.selected_file_loading = false;
                 self.selected_file_error = None;
@@ -2669,7 +2704,7 @@ impl AppState {
                 if self.active_workspace_cwd().as_deref() == Some(cwd.as_str()) {
                     // A folder that turns out to be no repository has no patch to show.
                     let rebuild = !status.is_repo && self.diff_state.files().is_empty();
-                    self.vcs_status = Some(status);
+                    self.vcs_status = Some(*status);
                     self.vcs_error = None;
                     if rebuild {
                         self.mark_diff_dirty();
@@ -2705,7 +2740,7 @@ impl AppState {
                     self.set_notice_banner("Saved annotated screenshot");
                 }
                 if let Some(img) = self.attachment_previews.get(&local_id).cloned() {
-                    self.attachment_previews.insert(attachment_id.clone(), img);
+                    self.cache_attachment_preview(attachment_id.clone(), img);
                 }
                 if let Some(raw) = self.attachment_raw_bytes.get(&local_id).cloned() {
                     self.cache_attachment_raw_bytes(attachment_id.clone(), raw);
@@ -2728,8 +2763,9 @@ impl AppState {
                     } else {
                         360.0
                     };
-                    let img = self.image_cache.load_scaled(bytes.clone(), max_pt, 2.0);
-                    self.attachment_previews.insert(cache_key.clone(), img);
+                    let bytes: Arc<[u8]> = Arc::from(bytes);
+                    let img = self.image_cache.load_scaled(Arc::clone(&bytes), max_pt, 2.0);
+                    self.cache_attachment_preview(cache_key.clone(), img);
                     self.cache_attachment_raw_bytes(cache_key.clone(), bytes);
                     if self.selected_file_image_key.as_deref() == Some(cache_key.as_str()) {
                         self.selected_file_loading = false;
@@ -2752,7 +2788,7 @@ impl AppState {
                 let waker = self.window_waker.clone();
                 let view = self
                     .html_views
-                    .entry(attachment_id)
+                    .entry(attachment_id.clone())
                     .or_insert_with(|| InlineHtmlView::new("HTML Artifact".to_owned(), 420.0));
                 view.load_html(html, is_dark, waker.clone());
                 if !view.is_native_mounted()
@@ -2760,6 +2796,7 @@ impl AppState {
                 {
                     wake();
                 }
+                self.touch_and_prune_html_views(&attachment_id);
             }
             ClientEvent::AssetHtmlFailed {
                 attachment_id,
@@ -2768,9 +2805,10 @@ impl AppState {
                 self.requested_html_artifacts.remove(&attachment_id);
                 let view = self
                     .html_views
-                    .entry(attachment_id)
+                    .entry(attachment_id.clone())
                     .or_insert_with(|| InlineHtmlView::new("HTML Artifact".to_owned(), 220.0));
                 view.set_error(error);
+                self.touch_and_prune_html_views(&attachment_id);
             }
             ClientEvent::TerminalCleared { thread_id, terminal_id } => {
                 if self.shows_terminal_of(&thread_id, &terminal_id) {
@@ -2832,7 +2870,7 @@ impl AppState {
                 self.auth_access = snap;
             }
             ClientEvent::AuthClientUpserted(client) => {
-                upsert_front_by(&mut self.auth_access.client_sessions, client, |a, b| {
+                upsert_front_by(&mut self.auth_access.client_sessions, *client, |a, b| {
                     a.session_id == b.session_id
                 });
             }
@@ -2842,7 +2880,7 @@ impl AppState {
                     .retain(|c| c.session_id != session_id);
             }
             ClientEvent::AuthPairingLinkUpserted(link) => {
-                upsert_front_by(&mut self.auth_access.pairing_links, link, |a, b| {
+                upsert_front_by(&mut self.auth_access.pairing_links, *link, |a, b| {
                     a.id == b.id
                 });
             }
@@ -3014,7 +3052,7 @@ impl AppState {
                         }
                         entry.is_draft = detail.is_draft;
                         if detail.author.is_some() {
-                            entry.author = detail.author.clone();
+                            entry.author = detail.author.clone().map(Box::new);
                         }
                         if !detail.head_branch.is_empty() {
                             entry.head_branch = detail.head_branch.clone();
@@ -3037,16 +3075,16 @@ impl AppState {
                         }
                         entry.rebase_required = detail.rebase_required;
                         if detail.stack.is_some() {
-                            entry.stack = detail.stack.clone();
+                            entry.stack = detail.stack.clone().map(Box::new);
                         }
-                        entry.additions = detail.additions;
-                        entry.deletions = detail.deletions;
+                        entry.additions = detail.additions as u32;
+                        entry.deletions = detail.deletions as u32;
                         if detail.state.eq_ignore_ascii_case("open") {
                             if detail.auto_merge_enabled.is_some() {
                                 entry.auto_merge_enabled = detail.auto_merge_enabled;
                             }
                             entry.auto_merge_method = detail.auto_merge_method.clone();
-                            entry.merge_queue = detail.merge_queue.clone();
+                            entry.merge_queue = detail.merge_queue.clone().map(Box::new);
                         } else {
                             entry.auto_merge_enabled = Some(false);
                             entry.auto_merge_method = None;
@@ -3090,7 +3128,7 @@ impl AppState {
                     }
                 }
                 let preview_seed = super::panels::pr_preview_from_detail(&detail);
-                self.pr_link_previews.insert(key.clone(), preview_seed);
+                self.cache_pr_link_preview(key.clone(), preview_seed);
                 self.pr_link_preview_in_flight.remove(&key);
                 self.pr_link_preview_failed.remove(&key);
                 let mut fetch_stack: Option<ClientCommand> = None;
@@ -3170,11 +3208,11 @@ impl AppState {
             ClientEvent::PullRequestPreviewLoaded { key, preview } => {
                 self.pr_link_preview_in_flight.remove(&key);
                 self.pr_link_preview_failed.remove(&key);
-                self.pr_link_previews.insert(key, *preview);
+                self.cache_pr_link_preview(key, *preview);
             }
             ClientEvent::PullRequestPreviewFailed { key } => {
                 self.pr_link_preview_in_flight.remove(&key);
-                self.pr_link_preview_failed.insert(key);
+                self.note_pr_link_preview_failed(key);
             }
             ClientEvent::PullRequestActivityLoaded { key, activity } => {
                 if let Some(view) = self.pr_view_mut(&key) {
@@ -3202,7 +3240,10 @@ impl AppState {
                         next.files().iter().map(|f| f.path().to_owned()).collect();
                     view.viewed_files.retain(|p| valid_paths.contains(p));
                     view.diff_state = next;
-                    view.diff = Some(diff);
+                    view.diff = Some(PrDiffMeta {
+                        truncated: diff.truncated,
+                        has_more: diff.next_cursor.is_some(),
+                    });
                     view.diff_error = None;
                 }
                 self.check_line_comments(&key);
@@ -3411,15 +3452,16 @@ impl AppState {
                 self.finish_starting_task(&id, result);
             }
             ClientEvent::RecapUsageLoaded { id, summary } => {
-                self.recaps.finish_usage(id, summary);
+                self.recaps.finish_usage(id, summary.map(|s| *s));
             }
             ClientEvent::UsageSummaryLoaded(summary) => {
+                let summary = std::sync::Arc::new(*summary);
                 let needs_fresh = !self.usage_awaiting_fresh && summary.has_refreshing_source();
                 // A previous window can finish after the user has already switched ranges.
                 if !self.usage_bounds.matches(&summary) {
                     return;
                 }
-                self.usage_cache.insert(self.usage_window, summary.clone());
+                self.usage_cache.insert(self.usage_window, std::sync::Arc::clone(&summary));
                 self.usage_summary = summary;
                 self.usage_summary_window = Some(self.usage_window);
                 self.usage_error = None;
@@ -3433,7 +3475,7 @@ impl AppState {
             }
             ClientEvent::UsageSummaryFailed { bounds, error } => {
                 // A range the user has left has no one to tell.
-                if bounds == self.usage_bounds {
+                if *bounds == self.usage_bounds {
                     self.usage_loading = false;
                     self.usage_awaiting_fresh = false;
                     self.usage_error = Some(error);
@@ -3471,7 +3513,7 @@ impl AppState {
             ClientEvent::BrowserTabs { thread_id, list } => self.browser_tabs_listed(thread_id, list),
             ClientEvent::BrowserTabsChanged(news) => self.browser_tabs_changed(news),
             ClientEvent::BrowserTabOpened { thread_id, result } => {
-                self.browser_tab_opened(thread_id, result);
+                self.browser_tab_opened(thread_id, result.map(|t| *t));
             }
             ClientEvent::BrowserPage { watch, news } => self.browser_page_says(watch, news),
             ClientEvent::LocalSites(sites) => self.local_sites_found(sites),
@@ -3481,6 +3523,7 @@ impl AppState {
             },
             ClientEvent::Disconnected => {
                 self.lose_browser_page();
+                self.panel_access.reset_server_jobs();
                 self.connected_via_t3_connect = false;
                 self.last_connected_server_key = None;
                 self.reset_recaps();
@@ -3584,7 +3627,7 @@ impl AppState {
                 .and_then(|e| e.merge_queue.clone())
                 .or_else(|| {
                     (!explicitly_disarmed)
-                        .then(|| detail_open.and_then(|d| d.merge_queue.clone()))
+                        .then(|| detail_open.and_then(|d| d.merge_queue.clone().map(Box::new)))
                         .flatten()
                 });
         }

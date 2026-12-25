@@ -145,7 +145,7 @@ impl InlineHtmlView {
     /// to `self.slot` on the AppKit main thread if not already mounted).
     pub fn load_html(&mut self, html: String, is_dark: bool, waker: Option<Waker>) {
         let changed = self.loaded_html.as_deref() != Some(html.as_str());
-        self.loaded_html = Some(html.clone());
+        self.loaded_html = Some(html);
         self.error = None;
         #[cfg(target_os = "macos")]
         {
@@ -158,7 +158,8 @@ impl InlineHtmlView {
             }
             if let Some(host) = self.mac.as_mut() {
                 if changed || self.applied_dark.is_none() {
-                    let themed = inject_theme_and_bridge(&html, is_dark);
+                    let html_ref = self.loaded_html.as_deref().unwrap_or("");
+                    let themed = inject_theme_and_bridge(html_ref, is_dark);
                     host.load_html_string(&themed);
                     self.applied_dark = Some(is_dark);
                 } else {
@@ -1100,19 +1101,54 @@ mod macos {
                 Retained::retain_raw(raw)?
             };
 
-            let state_box = Box::into_raw(Box::new(HandlerState {
-                measured_height,
-                waker,
-                allowed_file_url: Mutex::new(None),
-            }));
+            struct StateBoxGuard {
+                ptr: *mut HandlerState,
+                handler: Option<Retained<AnyObject>>,
+                content_controller: Option<Retained<AnyObject>>,
+            }
+            impl Drop for StateBoxGuard {
+                fn drop(&mut self) {
+                    if let Some(ref cc) = self.content_controller {
+                        unsafe {
+                            let h_name = NSString::from_str("t3Height");
+                            let (): () = msg_send![
+                                cc,
+                                removeScriptMessageHandlerForName: h_name.as_objc_ptr()
+                            ];
+                        }
+                    }
+                    if let Some(ref handler) = self.handler {
+                        unsafe {
+                            write_ivar_ptr(handler.as_ptr(), STATE_IVAR, ptr::null_mut());
+                        }
+                    }
+                    if !self.ptr.is_null() {
+                        unsafe {
+                            drop(Box::from_raw(self.ptr));
+                        }
+                        self.ptr = ptr::null_mut();
+                    }
+                }
+            }
+
+            let mut state_guard = StateBoxGuard {
+                ptr: Box::into_raw(Box::new(HandlerState {
+                    measured_height,
+                    waker,
+                    allowed_file_url: Mutex::new(None),
+                })),
+                handler: None,
+                content_controller: None,
+            };
 
             let handler: Retained<AnyObject> = unsafe {
                 let alloc: *mut AnyObject = msg_send![bridge_class(), alloc];
                 let raw: *mut AnyObject = msg_send![alloc, init];
                 let retained = Retained::from_retained(raw)?;
-                write_ivar_ptr(retained.as_ptr(), STATE_IVAR, state_box.cast());
+                write_ivar_ptr(retained.as_ptr(), STATE_IVAR, state_guard.ptr.cast());
                 retained
             };
+            state_guard.handler = unsafe { Retained::retain_raw(handler.as_ptr()) };
 
             unsafe {
                 let h_name = NSString::from_str("t3Height");
@@ -1122,6 +1158,8 @@ mod macos {
                     name: h_name.as_objc_ptr()
                 ];
             }
+            state_guard.content_controller =
+                unsafe { Retained::retain_raw(content_controller.as_ptr()) };
 
             let bounds = container.bounds();
             let init_frame = CGRect {
@@ -1166,6 +1204,12 @@ mod macos {
 
             container.add_subview(&webview);
             slot.set_occupied(true);
+
+            let state_box = state_guard.ptr;
+            state_guard.ptr = ptr::null_mut();
+            state_guard.handler = None;
+            state_guard.content_controller = None;
+            std::mem::forget(state_guard);
 
             Some(Self {
                 webview,
@@ -1358,9 +1402,11 @@ mod macos {
 
     impl Drop for MacWebViewHost {
         fn drop(&mut self) {
-            if NSThread::is_main_thread() {
+            let detached_on_main = NSThread::is_main_thread();
+            if detached_on_main {
                 unsafe {
                     let nil: *const AnyObject = ptr::null();
+                    let (): () = msg_send![&self.webview, stopLoading];
                     let (): () = msg_send![&self.webview, setNavigationDelegate: nil];
                     let h_name = NSString::from_str("t3Height");
                     let (): () = msg_send![
@@ -1374,7 +1420,7 @@ mod macos {
             if let Some(path) = self.temp_html_file.take() {
                 let _ = std::fs::remove_file(path);
             }
-            if !self.state_box.is_null() {
+            if detached_on_main && !self.state_box.is_null() {
                 unsafe {
                     drop(Box::from_raw(self.state_box));
                 }

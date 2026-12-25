@@ -32,6 +32,10 @@ pub const SHORTCUT_ORIGIN: &str = "(shortcut)";
 
 /// How many answers one panel can be waiting for.
 const MAX_ASKS: usize = 100;
+/// Maximum distinct pending fetch requests queued under a single site prompt.
+const MAX_SITE_WAITING_REQUESTS: usize = 32;
+/// Maximum coalesced waiters queued for one identical pending fetch request.
+const MAX_WAITERS_PER_REQUEST: usize = 32;
 /// A question takes no answer right after it appears, or changes: a press meant for what was
 /// there before would land on it.
 const SETTLES_IN: Duration = Duration::from_millis(400);
@@ -239,6 +243,12 @@ impl PanelAccess {
         self.shown.as_ref().is_some_and(|(_, since)| since.elapsed() >= SETTLES_IN)
     }
 
+    pub(super) fn reset_server_jobs(&mut self) {
+        for job in self.prs.drain(..) {
+            job.done.complete(false);
+        }
+    }
+
     /// Has the dialog act as if it had appeared `ago`.
     #[cfg(test)]
     pub fn appeared(&mut self, ago: Duration) {
@@ -388,9 +398,19 @@ impl AppState {
         if let Some((waiting, open)) = same {
             let news = expected && !*open;
             *open |= expected;
-            match waiting.iter_mut().find(|(other, _)| *other == request) {
-                Some((_, waiters)) => waiters.push(waiter),
-                None => waiting.push((request, vec![waiter])),
+            if let Some((_, waiters)) = waiting.iter_mut().find(|(other, _)| *other == request) {
+                if waiters.len() < MAX_WAITERS_PER_REQUEST {
+                    waiters.push(waiter);
+                } else {
+                    Box::new(waiter)
+                        .answer(Err("too many queued requests for this site".to_owned()));
+                    return;
+                }
+            } else if waiting.len() < MAX_SITE_WAITING_REQUESTS {
+                waiting.push((request, vec![waiter]));
+            } else {
+                Box::new(waiter).answer(Err("too many queued requests for this site".to_owned()));
+                return;
             }
             if news {
                 self.make_way_for_question();

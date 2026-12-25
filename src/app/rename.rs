@@ -164,7 +164,7 @@ impl AppState {
             if thread.group.as_ref().is_some_and(|g| g.name == updated.name) {
                 continue;
             }
-            thread.group = Some(updated.clone());
+            thread.group = Some(Box::new(updated.clone()));
             self.send_live_for_thread(
                 &tid,
                 ClientCommand::SetThreadGroup {

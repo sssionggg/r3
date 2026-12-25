@@ -38,7 +38,7 @@ fn send_fails(state: &mut AppState, thread_id: &str, message_id: &str, draft: Me
     state.apply_event(ClientEvent::MessageDispatchFailed {
         thread_id: thread_id.to_owned(),
         message_id: message_id.to_owned(),
-        draft,
+        draft: Box::new(draft),
         error: "Couldn’t reach the server, so your message wasn’t sent.".to_owned(),
     });
 }
@@ -234,8 +234,8 @@ fn a_queued_edit_that_fails_restores_the_queue_and_returns_the_text() {
     assert!(state.submit_composer());
     state.apply_event(ClientEvent::QueuedRunEditFailed {
         thread_id: THREAD.to_owned(),
-        previous,
-        draft: sent("Run the slow tests"),
+        previous: Box::new(previous),
+        draft: Box::new(sent("Run the slow tests")),
         error: "No".to_owned(),
     });
     assert_eq!(state.active_queued_runs()[0].text, "Run the tests");
@@ -266,7 +266,7 @@ fn a_queued_message_returns_to_its_place_when_a_change_fails() {
     assert_eq!(state.active_queued_runs().len(), 2);
     let failed = |change: QueueChange| ClientEvent::QueueChangeFailed {
         thread_id: THREAD.to_owned(),
-        change,
+        change: Box::new(change),
         error: "No".to_owned(),
     };
     state.apply_event(failed(QueueChange::Cancel(runs[1].clone())));
@@ -330,7 +330,7 @@ fn save_of(state: &AppState, contents: &str) -> FileSave {
     FileSave {
         cwd: state.selected_file_cwd.clone().unwrap(),
         relative_path: PATH.to_owned(),
-        contents: contents.to_owned(),
+        contents: std::sync::Arc::from(contents),
         replaces: Some(state.file_edit.replaces.clone()),
     }
 }
@@ -745,10 +745,10 @@ fn environment_identity_distinguishes_a_reconnect_from_a_switch_at_the_same_addr
     let url = "http://127.0.0.1:3773";
     let connected = |id: &str| ClientEvent::Connected {
         base_url: url.into(),
-        descriptor: EnvironmentDescriptor {
+        descriptor: Box::new(EnvironmentDescriptor {
             environment_id: id.into(),
             ..Default::default()
-        },
+        }),
         bearer_token: String::new(),
         ws_live: true,
         paired_over_https: false,

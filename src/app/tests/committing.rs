@@ -17,7 +17,7 @@ const DIALOG: &str = "confirm-commit-dialog";
 fn on(branch: Option<&str>, files: &[&str]) -> (AppState, Receiver<ClientCommand>) {
     let (mut state, sent) = harness::live();
     let id = state.selected_thread.clone().unwrap();
-    state.thread_by_id_mut(&id).unwrap().worktree_path = Some(REPO.to_owned());
+    state.thread_by_id_mut(&id).unwrap().worktree_path = Some(REPO.into());
     state.sync_active_workspace();
     status_is(&mut state, branch, files);
     forget(&sent);
@@ -38,7 +38,10 @@ fn status_is(state: &mut AppState, branch: Option<&str>, files: &[&str]) {
         ahead_count: 2,
         ..VcsStatus::default()
     };
-    state.apply_event(ClientEvent::VcsStatusLoaded { cwd: REPO.to_owned(), status });
+    state.apply_event(ClientEvent::VcsStatusLoaded {
+        cwd: REPO.to_owned(),
+        status: Box::new(status),
+    });
 }
 
 #[derive(Debug, PartialEq)]

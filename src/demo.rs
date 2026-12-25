@@ -7,20 +7,20 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use crate::protocol::{
-    AuthAccessSnapshot, AuthClientMetadata, AuthClientSession, AuthConnectDevice,
-    AuthConnectDeviceRequest, AuthPairingLink, AuthSessionState, EnvironmentCapabilities,
-    EnvironmentDescriptor,
-    EnvironmentPlatform, IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueState, LatestVisibleMessage, ModelCapabilities,
-    ModelSelection, PeerLinkSummary, PendingRuntimeRequestSummary, ProjectEntry, ProjectScript, ProjectShell,
-    ProviderOptionChoice, ProviderOptionDescriptor, PullRequestActor, PullRequestEntry,
-    PullRequestLabel, ScheduledTaskSummary, ServerProvider, ServerProviderModel,
+    ApprovalRequestItem, AuthAccessSnapshot, AuthClientMetadata, AuthClientSession,
+    AuthConnectDevice, AuthConnectDeviceRequest, AuthPairingLink, AuthSessionState,
+    CommandExecutionItem, EnvironmentCapabilities, EnvironmentDescriptor, EnvironmentPlatform,
+    IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueState,
+    LatestVisibleMessage, ModelCapabilities, ModelSelection, PeerLinkSummary,
+    PendingRuntimeRequestSummary, ProjectEntry, ProjectScript, ProjectShell, ProviderOptionChoice,
+    ProviderOptionDescriptor, PullRequestActor, PullRequestEntry, PullRequestLabel,
+    ScheduledTaskSummary, SecretRequestItem, ServerProvider, ServerProviderModel,
     ServerProviderSkill, ServerProviderSlashCommand, ServerProviderSlashCommandInput,
-    ServerProviderUsageLimits, ServerProviderUsageWindow, ThreadShell, TimelineItem, TodoStep,
-    UsageBucket, UsageCategoryCost, UsageSource, UsageSourceFingerprint, UsageSummary,
+    ServerProviderUsageLimits, ServerProviderUsageWindow, SubagentItem, ThreadShell, TimelineItem,
+    TodoStep, UsageBucket, UsageCategoryCost, UsageSource, UsageSourceFingerprint, UsageSummary,
     UsageTokenTotals, UserInputOption, UserInputQuestion, VcsBranchChanges, VcsPrSummary, VcsRef,
-    VcsStatus,
-    VcsWorkingFile, VcsWorkingTree, WorkflowQuestion, WorkflowRun, WorkflowRunsSnapshot,
-    WorkflowSummary, epoch_secs_now, iso8601_utc_from_epoch_secs,
+    VcsStatus, VcsWorkingFile, VcsWorkingTree, WorkflowQuestion, WorkflowRun,
+    WorkflowRunsSnapshot, WorkflowSummary, epoch_secs_now, iso8601_utc_from_epoch_secs,
 };
 
 pub struct DemoWorkspace {
@@ -389,7 +389,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "proj-t3code".to_owned(),
             title: "t3code".to_owned(),
             workspace_root: "~/src/t3code".to_owned(),
-            default_model_selection: Some(ModelSelection::new("claude-code", "claude-sonnet-4-6")),
+            default_model_selection: Some(Box::new(ModelSelection::new("claude-code", "claude-sonnet-4-6"))),
             pinned_at: Some("2026-12-17T10:00:00Z".to_owned()),
             archived_at: None,
             created_at: "2026-12-01T09:00:00Z".to_owned(),
@@ -404,7 +404,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "proj-connect".to_owned(),
             title: "t3-connect".to_owned(),
             workspace_root: "~/src/t3-connect".to_owned(),
-            default_model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            default_model_selection: Some(Box::new(ModelSelection::new("codex", "gpt-5.4"))),
             pinned_at: None,
             archived_at: None,
             created_at: "2026-12-05T14:20:00Z".to_owned(),
@@ -424,24 +424,24 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "thr-rune-port".to_owned(),
             project_id: "proj-t3code".to_owned(),
             title: "Full native Rune desktop client".to_owned(),
-            model_selection: ModelSelection::new("claude-code", "claude-sonnet-4-6"),
+            model_selection: Box::new(ModelSelection::new("claude-code", "claude-sonnet-4-6")),
             runtime_mode: "full-access".to_owned(),
             interaction_mode: "default".to_owned(),
-            branch: Some("feat/desktop-rune".to_owned()),
-            worktree_path: Some("~/.t3/worktrees/t3code/desktop-rune".to_owned()),
-            activity_run_started_at: Some("2026-12-18T02:58:10Z".to_owned()),
+            branch: Some("feat/desktop-rune".into()),
+            worktree_path: Some("~/.t3/worktrees/t3code/desktop-rune".into()),
+            activity_run_started_at: Some("2026-12-18T02:58:10Z".into()),
             status: "running".to_owned(),
-            latest_visible_message: Some(LatestVisibleMessage {
+            latest_visible_message: Some(Box::new(LatestVisibleMessage {
                 role: "assistant".to_owned(),
                 text: "Ported chat, split DiffView, Files explorer, Git panel, PTY terminal, and command palette.".to_owned(),
                 updated_at: "2026-12-18T03:35:00Z".to_owned(),
-            }),
+            })),
             item_count: 7,
             visible_item_count: Some(7),
             created_at: "2026-12-18T02:58:00Z".to_owned(),
             updated_at: "2026-12-18T03:35:00Z".to_owned(),
-            pinned_at: Some("2026-12-18T02:59:00Z".to_owned()),
-            active_run_id: Some("run-101".to_owned()),
+            pinned_at: Some("2026-12-18T02:59:00Z".into()),
+            active_run_id: Some("run-101".into()),
             pull_requests: vec![crate::protocol::ThreadPullRequestLink {
                 host: "github.com".to_owned(),
                 repository: "t3tools/t3code".to_owned(),
@@ -449,7 +449,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 url: "https://github.com/t3tools/t3code/pull/3795".to_owned(),
                 source: "created".to_owned(),
                 linked_at: "2026-12-18T03:00:00Z".to_owned(),
-                snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                     state: Some("open".to_owned()),
                     title: Some("Native Rune desktop client".to_owned()),
                     head_branch: Some("feat/desktop-rune".to_owned()),
@@ -457,7 +457,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                     additions: Some(4120),
                     deletions: Some(12),
                     ..Default::default()
-                }),
+                })),
             }],
             ..ThreadShell::default()
         },
@@ -465,20 +465,20 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "thr-ws-backpressure".to_owned(),
             project_id: "proj-t3code".to_owned(),
             title: "Audit WebSocket Ack window backpressure".to_owned(),
-            model_selection: ModelSelection::new("codex", "gpt-5.4"),
+            model_selection: Box::new(ModelSelection::new("codex", "gpt-5.4")),
             runtime_mode: "approval-required".to_owned(),
             interaction_mode: "default".to_owned(),
-            branch: Some("fix/ws-ack-window".to_owned()),
+            branch: Some("fix/ws-ack-window".into()),
             status: "waiting".to_owned(),
-            pending_runtime_request: Some(PendingRuntimeRequestSummary {
+            pending_runtime_request: Some(Box::new(PendingRuntimeRequestSummary {
                 request_id: "req-42".to_owned(),
                 request_kind: Some("command".to_owned()),
-            }),
-            latest_visible_message: Some(LatestVisibleMessage {
+            })),
+            latest_visible_message: Some(Box::new(LatestVisibleMessage {
                 role: "assistant".to_owned(),
                 text: "Waiting for approval to run benchmark against apps/server.".to_owned(),
                 updated_at: "2026-12-18T02:41:00Z".to_owned(),
-            }),
+            })),
             item_count: 4,
             visible_item_count: Some(4),
             created_at: "2026-12-18T02:10:00Z".to_owned(),
@@ -489,37 +489,37 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             id: "thr-diff-virtualization".to_owned(),
             project_id: "proj-t3code".to_owned(),
             title: "Virtualize large checkpoint diffs".to_owned(),
-            model_selection: ModelSelection::new("claude-code", "claude-opus-4-6"),
+            model_selection: Box::new(ModelSelection::new("claude-code", "claude-opus-4-6")),
             runtime_mode: "full-access".to_owned(),
             interaction_mode: "plan".to_owned(),
-            branch: Some("perf/checkpoint-diffs".to_owned()),
+            branch: Some("perf/checkpoint-diffs".into()),
             status: "idle".to_owned(),
-            latest_visible_message: Some(LatestVisibleMessage {
+            latest_visible_message: Some(Box::new(LatestVisibleMessage {
                 role: "assistant".to_owned(),
                 text: "Diff rows stay under 0.6ms p95 frame time at 10k lines.".to_owned(),
                 updated_at: "2026-12-17T23:18:00Z".to_owned(),
-            }),
+            })),
             item_count: 3,
             visible_item_count: Some(3),
             created_at: "2026-12-17T21:00:00Z".to_owned(),
             updated_at: "2026-12-17T23:18:00Z".to_owned(),
-            settled_at: Some("2026-12-17T23:20:00Z".to_owned()),
+            settled_at: Some("2026-12-17T23:20:00Z".into()),
             ..ThreadShell::default()
         },
         ThreadShell {
             id: "thr-relay-reconnect".to_owned(),
             project_id: "proj-connect".to_owned(),
             title: "Graceful QUIC tunnel reconnect after sleep".to_owned(),
-            model_selection: ModelSelection::new("codex", "gpt-5.4"),
+            model_selection: Box::new(ModelSelection::new("codex", "gpt-5.4")),
             runtime_mode: "full-access".to_owned(),
             interaction_mode: "default".to_owned(),
-            branch: Some("fix/quic-wake".to_owned()),
+            branch: Some("fix/quic-wake".into()),
             status: "idle".to_owned(),
-            latest_visible_message: Some(LatestVisibleMessage {
+            latest_visible_message: Some(Box::new(LatestVisibleMessage {
                 role: "assistant".to_owned(),
                 text: "Added connection probe racing on wake before rotating the session.".to_owned(),
                 updated_at: "2026-12-17T19:45:00Z".to_owned(),
-            }),
+            })),
             item_count: 2,
             visible_item_count: Some(2),
             created_at: "2026-12-17T18:10:00Z".to_owned(),
@@ -559,7 +559,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 started_at: Some("2026-12-18T02:58:45Z".to_owned()),
                 updated_at: Some("2026-12-18T02:59:50Z".to_owned()),
             },
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(CommandExecutionItem {
                 id: "it-3".to_owned(),
                 title: Some("Running cargo test".to_owned()),
                 command: "cargo test --manifest-path apps/desktop-rune/Cargo.toml".to_owned(),
@@ -572,8 +572,8 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 running: false,
                 started_at: Some("2026-12-18T02:59:00Z".to_owned()),
                 updated_at: Some("2026-12-18T02:59:24Z".to_owned()),
-            },
-            TimelineItem::Subagent {
+            })),
+            TimelineItem::Subagent(Box::new(SubagentItem {
                 id: "it-sub".to_owned(),
                 subagent_id: Some("sub-1".to_owned()),
                 title: "Verify Effect RPC Ack backpressure & live server handshake".to_owned(),
@@ -587,7 +587,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 started_at: Some("2026-12-18T02:59:25Z".to_owned()),
                 completed_at: Some("2026-12-18T03:00:12Z".to_owned()),
                 updated_at: Some("2026-12-18T03:00:12Z".to_owned()),
-            },
+            })),
             TimelineItem::Checkpoint {
                 id: "it-chk".to_owned(),
                 checkpoint_id: "chk-1".to_owned(),
@@ -635,7 +635,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 streaming: false,
                 timestamp: "02:39".to_owned(),
             },
-            TimelineItem::ApprovalRequest {
+            TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
                 id: "w-app".to_owned(),
                 request_id: "req-42".to_owned(),
                 request_kind: "command".to_owned(),
@@ -643,7 +643,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 prompt: "vp test run apps/server/src/terminal/OutputProtocol.test.ts".to_owned(),
                 reason: Some("Verify server output-window release rate under bursty PTY output.".to_owned()),
                 status: "pending".to_owned(),
-            },
+            })),
             TimelineItem::UserInputRequest {
                 id: "w-ask".to_owned(),
                 request_id: "req-43".to_owned(),
@@ -671,7 +671,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                     ..Default::default()
                 }],
             },
-            TimelineItem::SecretRequest {
+            TimelineItem::SecretRequest(Box::new(SecretRequestItem {
                 id: "w-secret".to_owned(),
                 label: "Staging NPM Publish Token".to_owned(),
                 reason: "Needed once for the publish dry run.".to_owned(),
@@ -680,7 +680,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 delivery: Some("env".to_owned()),
                 fields: Vec::new(),
                 status: "pending".to_owned(),
-            },
+            })),
         ],
     );
 
@@ -840,13 +840,13 @@ pub fn build_demo_workspace() -> DemoWorkspace {
     ];
 
     let files = vec![
-        ProjectEntry { path: "apps/desktop-rune/Cargo.toml".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/rune.toml".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/src/main.rs".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/src/client.rs".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/src/local_server.rs".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/src/protocol.rs".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
-        ProjectEntry { path: "apps/desktop-rune/src/ui/mod.rs".to_owned(), kind: "file".to_owned(), ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/Cargo.toml".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/rune.toml".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/src/main.rs".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/src/client.rs".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/src/local_server.rs".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/src/protocol.rs".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
+        ProjectEntry { path: "apps/desktop-rune/src/ui/mod.rs".to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: Some(false) },
     ];
 
     let mut file_contents = HashMap::new();
@@ -1029,10 +1029,10 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         number,
         title: title.to_owned(),
         url: format!("https://github.com/{repo}/pull/{number}"),
-        author: Some(PullRequestActor {
+        author: Some(Box::new(PullRequestActor {
             login: author.0.to_owned(),
             name: Some(author.1.to_owned()),
-        }),
+        })),
         head_branch: head_branch.to_owned(),
         base_branch: "main".to_owned(),
         state: state.to_owned(),
@@ -1042,8 +1042,8 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         viewer_review_requested,
         checks_state: checks_state.map(str::to_owned),
         review_decision: review_decision.map(str::to_owned),
-        additions: diff.0,
-        deletions: diff.1,
+        additions: diff.0 as u32,
+        deletions: diff.1 as u32,
         updated_at: updated_at.to_owned(),
         labels: labels
             .iter()

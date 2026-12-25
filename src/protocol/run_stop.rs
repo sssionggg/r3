@@ -5,11 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::ThreadProjection;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RunStop {
     pub run_id: String,
     pub requested_at: Option<String>,
@@ -46,7 +47,7 @@ impl RunStopChange {
 }
 
 /// The stops of one thread.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RunStops {
     pending: HashMap<String, RunStop>,
     done: HashSet<String>,

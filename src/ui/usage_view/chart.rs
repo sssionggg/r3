@@ -66,7 +66,7 @@ pub(super) struct BarChart {
     pub(super) format_value: fn(f64) -> String,
     pub(super) format_axis: fn(f64) -> String,
     pub(super) hover_idx: Option<usize>,
-    pub(super) on_hover: fn(&mut AppState, Option<usize>),
+    pub(super) on_hover: fn(&mut AppState, Option<usize>) -> bool,
     pub(super) canvas_key: &'static str,
     pub(super) readout_key: &'static str,
     pub(super) y_tick_key_prefix: Option<&'static str>,
@@ -252,6 +252,8 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                         color
                     }
                 };
+                let mut active: Vec<(Color, f64)> = Vec::with_capacity(bar_series.len());
+                let mut visible: Vec<(f32, f32, Color)> = Vec::with_capacity(bar_series.len());
                 for i in 0..period_count {
                     let x = i as f32 * slot_w + pad_x;
                     let is_hovered = hover_idx == Some(i);
@@ -275,16 +277,16 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                         }
                         continue;
                     }
-                    let active: Vec<(Color, f64)> = bar_series
-                        .iter()
-                        .filter_map(|(color, vals)| {
-                            let v = vals.get(i).copied().unwrap_or(0.0);
-                            (v > 0.0).then_some((*color, v))
-                        })
-                        .collect();
-                    let mut visible: Vec<(f32, f32, Color)> = Vec::with_capacity(active.len());
+                    active.clear();
+                    for (color, vals) in &bar_series {
+                        let v = vals.get(i).copied().unwrap_or(0.0);
+                        if v > 0.0 {
+                            active.push((*color, v));
+                        }
+                    }
+                    visible.clear();
                     let mut cum_val = 0.0f64;
-                    for (seg_idx, (color, val)) in active.into_iter().enumerate() {
+                    for (seg_idx, &(color, val)) in active.iter().enumerate() {
                         let y_bottom = to_y(cum_val);
                         cum_val += val;
                         let y_top = to_y(cum_val);
@@ -298,7 +300,7 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
                         visible.push((seg_y, seg_h, color));
                     }
                     let visible_len = visible.len();
-                    for (idx, (seg_y, seg_h, color)) in visible.into_iter().enumerate() {
+                    for (idx, &(seg_y, seg_h, color)) in visible.iter().enumerate() {
                         let corners = if idx + 1 == visible_len {
                             let r = radius.min(seg_h * 0.5).min(bar_w * 0.45);
                             [r, r, 0.0, 0.0]
@@ -319,8 +321,9 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
     .key(chart.canvas_key)
     .w_full()
     .h(plot_h)
-    .on_pointer_move_local(move |s: &mut AppState, ev, _| {
+    .on_pointer_move_local(move |s: &mut AppState, ev, tx| {
         if period_count == 0 {
+            tx.live_only();
             return;
         }
         let frac = (ev.x / ev.w.max(1.0)).clamp(0.0, 1.0);
@@ -329,11 +332,17 @@ pub(super) fn render_bar_chart(chart: BarChart, k: &Kit) -> El {
         } else {
             ((frac * period_count as f32).floor() as usize).min(period_count - 1)
         };
-        on_hover(s, Some(idx));
+        if on_hover(s, Some(idx)) {
+            tx.local_only();
+        } else {
+            tx.live_only();
+        }
     })
-    .on_hover_change(move |s: &mut AppState, hovered, _| {
-        if !hovered {
-            on_hover(s, None);
+    .on_hover_change(move |s: &mut AppState, hovered, tx| {
+        if !hovered && on_hover(s, None) {
+            tx.local_only();
+        } else {
+            tx.live_only();
         }
     });
     if let Some(a11y) = chart.a11y_label {

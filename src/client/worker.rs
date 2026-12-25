@@ -159,6 +159,7 @@ fn reset_active_connection(
     sink: &EventSink,
 ) {
     *session_gen = session_gen.wrapping_add(1);
+    super::dispatch::cancel_pending_asset_downloads();
     in_flight_thread_http.clear();
     *pending_connect_retry = None;
     *active_ssh_target = None;
@@ -232,7 +233,7 @@ fn connect_via_ssh_tunnel(
             sink.emit(ClientEvent::SshTunnelUpdated(None));
             sink.emit(ClientEvent::Disconnected);
             sink.emit(ClientEvent::SshPasswordPrompt {
-                target: params.target.clone(),
+                target: Box::new(params.target.clone()),
                 destination,
                 prompt,
                 auth_mode: params.auth_mode,
@@ -425,17 +426,19 @@ pub(super) fn worker_loop(
                             &thread_id,
                             ThreadActivity::from_projection(&thread_id, &detail.projection),
                         );
+                        let page = Arc::new(crate::protocol::CachedThreadPage::from_detail(&detail));
+                        drop(detail);
                         let _ = upsert_cached_thread_page(
                             &env_id,
                             &thread_id,
-                            &detail,
+                            Arc::clone(&page),
                             now_epoch_ms(),
                             false,
                         );
                         sink.emit(ClientEvent::IdleThreadSnapshotCached {
                             environment_id: env_id,
                             thread_id: thread_id.clone(),
-                            detail,
+                            page,
                         });
                         s.thread_sequences
                             .entry(thread_id.clone())
@@ -720,20 +723,20 @@ pub(super) fn worker_loop(
                         &mut ssh_manager,
                         &sink,
                     );
-                    let retry_account = account.clone();
+                    let retry_account = (*account).clone();
                     let retry_key = Arc::clone(&dpop_key);
                     let retry_env_id = environment_id.clone();
                     let retry_label = label.clone();
-                    let retry_cached = cached_session.clone();
+                    let retry_cached = cached_session.as_deref().cloned();
                     match connect_t3_connect_session(
                         &relay_agent,
                         connect_cfg.clone(),
-                        account,
+                        *account,
                         &mut latest_cloud_client_token,
                         dpop_key,
                         environment_id,
                         label,
-                        cached_session,
+                        cached_session.map(|c| *c),
                         &mut relay_dpop_cache,
                         false,
                         &sink,
@@ -1047,8 +1050,10 @@ pub(super) fn worker_loop(
                     }
                 }
                 ClientCommand::PrefetchThreadSnapshot(thread_id) => {
+                    const MAX_IN_FLIGHT_HOVER_PREFETCHES: usize = 4;
                     if let Some(s) = session.as_ref()
                         && !s.thread_sequences.contains_key(&thread_id)
+                        && in_flight_thread_http.len() < MAX_IN_FLIGHT_HOVER_PREFETCHES
                     {
                         spawn_bounded_thread_http_fetch(
                             session_gen,
@@ -1058,6 +1063,8 @@ pub(super) fn worker_loop(
                             &internal_tx,
                             &wake_tx,
                         );
+                    } else {
+                        sink.emit(ClientEvent::ThreadPrefetchFailed(thread_id));
                     }
                 }
                 ClientCommand::ReloadThread(thread_id) => {
@@ -1305,7 +1312,7 @@ pub(super) fn worker_loop(
                         payload,
                         PendingRpc::LaunchThread {
                             requested_thread_id: thread_id,
-                            link_pr,
+                            link_pr: link_pr.map(Box::new),
                         },
                         &sink,
                     );
@@ -1393,7 +1400,7 @@ pub(super) fn worker_loop(
                     );
                 }
                 ClientCommand::ChangeQueue { thread_id, change } => {
-                    let mut command = match &change {
+                    let mut command = match change.as_ref() {
                         QueueChange::Start(run) => {
                             json!({ "type": "queued-run.start", "runId": run.run_id })
                         }
@@ -2169,7 +2176,10 @@ pub(super) fn worker_loop(
                 ClientCommand::WatchRepo { cwd } => {
                     let known = session.as_mut().and_then(|s| s.watch_repo(cwd.clone()));
                     if let (Some(cwd), Some(status)) = (cwd, known) {
-                        sink.emit(ClientEvent::VcsStatusLoaded { cwd, status });
+                        sink.emit(ClientEvent::VcsStatusLoaded {
+                            cwd,
+                            status: Box::new(status),
+                        });
                     }
                 }
                 ClientCommand::RefreshVcsStatus { cwd } => call_session_rpc(
@@ -2324,7 +2334,7 @@ pub(super) fn worker_loop(
                     if let Some(s) = session.as_mut() {
                         s.browser_stream = None;
                         s.browser_stream =
-                            watch.map(|watch| BrowserStream::start(s.login(), watch, &sink));
+                            watch.map(|watch| BrowserStream::start(s.login(), *watch, &sink));
                     }
                 }
                 ClientCommand::WatchLocalSites(watch) => {

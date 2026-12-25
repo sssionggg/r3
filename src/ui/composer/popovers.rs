@@ -255,27 +255,18 @@ fn match_background_command_item<'a>(
         Some(task.task_id.as_str()),
     ];
     for item in timeline.iter().rev() {
-        if let TimelineItem::CommandExecution {
-            id,
-            command,
-            started_at,
-            ..
-        } = item
-            && keys.iter().flatten().any(|k| *k == id.as_str())
+        if let TimelineItem::CommandExecution(cmd) = item
+            && keys.iter().flatten().any(|k| *k == cmd.id.as_str())
         {
-            return Some((command.as_str(), started_at.as_deref()));
+            return Some((cmd.command.as_str(), cmd.started_at.as_deref()));
         }
     }
     if task.kind != "subagent" {
         for item in timeline.iter().rev() {
-            if let TimelineItem::CommandExecution {
-                command,
-                started_at,
-                running: true,
-                ..
-            } = item
+            if let TimelineItem::CommandExecution(cmd) = item
+                && cmd.running
             {
-                return Some((command.as_str(), started_at.as_deref()));
+                return Some((cmd.command.as_str(), cmd.started_at.as_deref()));
             }
         }
     }

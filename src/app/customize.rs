@@ -314,16 +314,20 @@ impl AppState {
 
     fn sync_fonts(&mut self, tx: &mut Tx) -> bool {
         let theme = self.custom.look.spec.current_theme();
-        let stack = |own: &Option<String>, ours: &str| match own {
-            Some(own) => format!("{own}, {ours}"),
-            None => ours.to_owned(),
-        };
-        let fonts = (stack(&theme.font, SANS), stack(&theme.mono_font, MONO));
-        if self.custom.fonts.as_ref() == Some(&fonts) {
+        if let Some((sans, mono)) = &self.custom.fonts
+            && *sans == theme.font
+            && *mono == theme.mono_font
+        {
             return false;
         }
-        tx.set_font_families(&fonts.0, &fonts.1);
-        self.custom.fonts = Some(fonts);
+        let stack = |own: &Option<String>, ours: &'static str| match own {
+            Some(own) => std::borrow::Cow::Owned(format!("{own}, {ours}")),
+            None => std::borrow::Cow::Borrowed(ours),
+        };
+        let sans = stack(&theme.font, SANS);
+        let mono = stack(&theme.mono_font, MONO);
+        tx.set_font_families(sans.as_ref(), mono.as_ref());
+        self.custom.fonts = Some((theme.font.clone(), theme.mono_font.clone()));
         true
     }
 
@@ -356,31 +360,27 @@ impl AppState {
     /// Applies the changes that came in since the last look, when the message they answer asked for
     /// them with `/ui`. The rest wait to be applied by hand.
     fn read_ui_changes(&mut self) -> bool {
+        if self.custom.threads.linked.is_empty() {
+            return false;
+        }
         let mut found = Vec::new();
-        let linked: Vec<String> = self
-            .custom
-            .threads
-            .linked
-            .keys()
-            .filter(|thread| self.timelines.contains_key(*thread))
-            .cloned()
-            .collect();
-        for thread in linked {
-            let items = &self.timelines[&thread];
-            let busy = self.thread_by_id(&thread).is_some_and(ThreadShell::is_busy);
-            let recent: Vec<(&str, usize, bool)> = items
-                .iter()
-                .rev()
-                .take(24)
-                .filter_map(|item| match item {
-                    TimelineItem::AssistantMessage { message_id, text, streaming, .. } => {
-                        Some((message_id.as_str(), text.len(), *streaming))
-                    }
-                    _ => None,
-                })
-                .collect();
-            let read_to = hash_of(&(items.len(), busy, recent));
-            if self.custom.read_to.get(&thread) == Some(&read_to) {
+        let mut updated_read_to: Vec<(String, u64)> = Vec::new();
+        let mut updated_read: Vec<(String, usize)> = Vec::new();
+        for thread in self.custom.threads.linked.keys() {
+            let Some(items) = self.timelines.get(thread) else {
+                continue;
+            };
+            let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
+            let mut h = DefaultHasher::new();
+            items.len().hash(&mut h);
+            busy.hash(&mut h);
+            for item in items.iter().rev().take(24) {
+                if let TimelineItem::AssistantMessage { message_id, text, streaming, .. } = item {
+                    (message_id.as_str(), text.len(), *streaming).hash(&mut h);
+                }
+            }
+            let read_to = h.finish();
+            if self.custom.read_to.get(thread) == Some(&read_to) {
                 continue;
             }
             // Require explicit originating user-message attribution in the loaded timeline before
@@ -389,7 +389,7 @@ impl AppState {
             for item in items {
                 let (message_id, text) = match item {
                     TimelineItem::UserMessage { message_id, .. } => {
-                        asked = self.custom.was_asked(&thread, message_id);
+                        asked = self.custom.was_asked(thread, message_id);
                         continue;
                     }
                     TimelineItem::AssistantMessage { message_id, text, streaming: false, .. }
@@ -410,9 +410,15 @@ impl AppState {
                     }
                 }
                 if whole {
-                    self.custom.read.insert(message_id.clone(), text.len());
+                    updated_read.push((message_id.clone(), text.len()));
                 }
             }
+            updated_read_to.push((thread.clone(), read_to));
+        }
+        for (message_id, len) in updated_read {
+            self.custom.read.insert(message_id, len);
+        }
+        for (thread, read_to) in updated_read_to {
             self.custom.read_to.insert(thread, read_to);
         }
 
@@ -508,15 +514,23 @@ impl AppState {
     /// Puts back what was in use before the change `entry`, as a change of its own.
     pub fn restore_before(&mut self, entry: u64) {
         self.custom.reread(epoch_secs_now());
-        let Some(found) = self.custom.history.iter().find(|e| e.id == entry).cloned() else {
+        let Some(found_name) = self
+            .custom
+            .history
+            .iter()
+            .find(|e| e.id == entry)
+            .map(|e| e.name.clone())
+        else {
             return;
         };
         if self.custom.history.last().is_some_and(|e| e.id == entry) {
             self.undo_ui_change();
             return;
         }
-        let name = format!("Back to before “{}”", found.name);
-        let mut doc = found.before;
+        let Some(mut doc) = self.custom.load_before(entry) else {
+            return;
+        };
+        let name = format!("Back to before “{found_name}”");
         // Themes made since are still the user's.
         doc.spec.keep_themes(&self.custom.doc.spec);
         self.replace_ui_doc(doc, &name);

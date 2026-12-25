@@ -487,7 +487,7 @@ fn settled_and_archived_threads_are_renamed_in_their_own_rows() {
     state.set_thread_settled(OTHER, true);
     let archived = state.threads.iter().position(|t| t.id == PLANNED).unwrap();
     let mut archived = state.threads.remove(archived);
-    archived.archived_at = Some(now_iso8601_utc());
+    archived.archived_at = Some(now_iso8601_utc().into_boxed_str());
     state.archived_threads.insert(0, archived);
     state.settled_shelf_open = false;
     let mut rt = runtime(state);
@@ -524,8 +524,8 @@ fn split_group(state: &mut AppState) {
     assert_eq!(ids.len(), 2);
     for (i, id) in ids.iter().enumerate() {
         let thread = state.thread_by_id_mut(id).unwrap();
-        thread.group = Some(group.clone());
-        thread.pinned_at = (i == 0).then(now_iso8601_utc);
+        thread.group = Some(Box::new(group.clone()));
+        thread.pinned_at = (i == 0).then(|| now_iso8601_utc().into_boxed_str());
     }
 }
 
@@ -759,8 +759,8 @@ fn settling_a_group_is_settling_each_of_its_threads() {
     // Kept in the inbox by hand, which a plain `settled_at` would not outweigh.
     for id in &ids {
         let thread = state.thread_by_id_mut(id).unwrap();
-        thread.settled_override = Some("active".to_owned());
-        thread.snoozed_until = Some("2030-01-01T00:00:00Z".to_owned());
+        thread.settled_override = Some("active".into());
+        thread.snoozed_until = Some("2030-01-01T00:00:00Z".into());
     }
     state.select_thread(ids[0].clone());
     forget(&sent);
@@ -910,9 +910,7 @@ fn a_secret_goes_to_the_thread_that_asked_and_is_kept_until_it_arrives() {
     let key = request(WAITING, "w-secret");
     let status = |s: &AppState| {
         s.timelines[WAITING].iter().find_map(|item| match item {
-            TimelineItem::SecretRequest { id, status, .. } if id == "w-secret" => {
-                Some(status.clone())
-            }
+            TimelineItem::SecretRequest(req) if req.id == "w-secret" => Some(req.status.clone()),
             _ => None,
         })
     };
@@ -1268,7 +1266,7 @@ fn guest_share_ignores_unrelated_errors_and_survives_same_server_reconnect() {
     state.apply_event(ClientEvent::Connected {
         base_url: "http://127.0.0.1:3773".into(),
         bearer_token: "t".into(),
-        descriptor,
+        descriptor: Box::new(descriptor),
         ws_live: true,
         paired_over_https: false,
         via_t3_connect: false,

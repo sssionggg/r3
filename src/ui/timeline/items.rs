@@ -194,11 +194,29 @@ fn cite_assistant_reply(
     }
 }
 
+fn lookup_timeline_message_text<'a>(
+    s: &'a AppState,
+    owner: Option<&str>,
+    item_id: &str,
+) -> Option<&'a str> {
+    let items = owner
+        .and_then(|tid| s.timelines.get(tid).map(|v| v.as_slice()))
+        .unwrap_or_else(|| s.active_timeline());
+    items.iter().rev().find_map(|item| match item {
+        TimelineItem::AssistantMessage { id, text, .. }
+        | TimelineItem::UserMessage { id, text, .. }
+            if id == item_id =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assistant_message_meta(
     id: &str,
     effective_msg_id: String,
-    body: &str,
     clock_time: String,
     owner: Option<String>,
     can_side_chat: bool,
@@ -221,10 +239,12 @@ fn assistant_message_meta(
             base.size(18.0, 18.0).radius(4.0).center()
         }
     };
-    let copy_body = body.to_owned();
     let copy_id = id.to_owned();
-    let quote_body = body.to_owned();
-    let side_body = body.to_owned();
+    let copy_owner = owner.clone();
+    let quote_id = id.to_owned();
+    let quote_owner = owner.clone();
+    let side_id = id.to_owned();
+    let side_owner = owner;
 
     let mut bar = row().key(format!("asst-meta/{id}")).h(22.0).center_y();
     bar = if inline {
@@ -250,8 +270,11 @@ fn assistant_message_meta(
                 4.0,
             )
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                tx.copy(copy_body.clone());
-                s.mark_message_copied(copy_id.clone());
+                if let Some(body) = lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
+                {
+                    tx.copy(body.to_owned());
+                    s.mark_message_copied(copy_id.clone());
+                }
             })
             .child(
                 icon(
@@ -264,7 +287,12 @@ fn assistant_message_meta(
         .child(
             action_btn(format!("asst-quote/{id}"), "Cite in reply", 5.0, 4.5)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    cite_assistant_reply(s, owner.as_deref(), &effective_msg_id, &quote_body, tx);
+                    if let Some(body) =
+                        lookup_timeline_message_text(s, quote_owner.as_deref(), &quote_id)
+                            .map(str::to_owned)
+                    {
+                        cite_assistant_reply(s, quote_owner.as_deref(), &effective_msg_id, &body, tx);
+                    }
                 })
                 .child(icon(&ICON_QUOTE, if inline { 11.0 } else { 10.5 }).color(c.text_faint))
                 .children(inline.then(|| text("Cite").font(k.ty.small).color(c.text_faint))),
@@ -272,7 +300,12 @@ fn assistant_message_meta(
         .children(can_side_chat.then(|| {
             action_btn(format!("asst-side/{id}"), "Ask in side chat", 5.0, 4.5)
                 .on_press(move |s: &mut AppState| {
-                    s.ask_quote_in_side_chat(&side_body);
+                    if let Some(body) =
+                        lookup_timeline_message_text(s, side_owner.as_deref(), &side_id)
+                            .map(str::to_owned)
+                    {
+                        s.ask_quote_in_side_chat(&body);
+                    }
                 })
                 .child(icon(&ICON_COMPOSE, if inline { 11.0 } else { 10.5 }).color(c.text_faint))
                 .children(inline.then(|| text("Side chat").font(k.ty.small).color(c.text_faint)))
@@ -315,9 +348,11 @@ fn live_activity_row(
 fn command_details(s: &AppState, item: &TimelineItem, k: &Kit) -> El {
     let c = &k.c;
     let mut details = disclosure_card(k);
-    let TimelineItem::CommandExecution { id, command, description, output_from, .. } = item else {
+    let TimelineItem::CommandExecution(cmd) = item else {
         return details;
     };
+    let (id, command, description, output_from) =
+        (&cmd.id, &cmd.command, &cmd.description, &cmd.output_from);
     // The row above has room for the start of one line.
     let whole = (command.contains('\n') || command.len() > 80).then(|| {
         text(command.trim().to_owned()).font(mono_small(k)).color(c.text_base).wrap()
@@ -392,10 +427,10 @@ pub(super) fn render_timeline_item_with_footer(
     let solid;
     let k = match item {
         // These ask the user for something, so they have to be readable under any theme.
-        TimelineItem::ApprovalRequest { .. }
+        TimelineItem::ApprovalRequest(_)
         | TimelineItem::UserInputRequest { .. }
-        | TimelineItem::SecretRequest { .. }
-        | TimelineItem::LinkRequest { .. }
+        | TimelineItem::SecretRequest(_)
+        | TimelineItem::LinkRequest(_)
         | TimelineItem::HandoffRequest { .. }
         | TimelineItem::FeedbackRequest { .. } => {
             solid = crate::ui::custom::kit::solid(k);
@@ -591,17 +626,19 @@ fn sent_line_note(
     let c = &k.c;
     let place = format!("{} {}", note.file_path, note.range_label);
     let marks = find.map(|f| f.in_text(&place, f.current, k)).unwrap_or_default();
-    let mut lines: Vec<(char, String)> = note
-        .diff
-        .lines()
-        .filter(|line| !line.starts_with("@@"))
-        .map(|line| match line.chars().next() {
-            Some(sign @ ('+' | '-' | ' ')) if note.is_patch() => (sign, line[1..].to_owned()),
-            _ => (' ', line.to_owned()),
-        })
-        .collect();
-    let more = lines.len().saturating_sub(SHOWN);
-    lines.truncate(SHOWN);
+    let mut lines: Vec<(char, String)> = Vec::new();
+    let mut more = 0usize;
+    for line in note.diff.lines().filter(|line| !line.starts_with("@@")) {
+        if lines.len() < SHOWN {
+            let entry = match line.chars().next() {
+                Some(sign @ ('+' | '-' | ' ')) if note.is_patch() => (sign, line[1..].to_owned()),
+                _ => (' ', line.to_owned()),
+            };
+            lines.push(entry);
+        } else {
+            more += 1;
+        }
+    }
     let quote = (!lines.is_empty()).then(|| render_diff_lines(lines, k));
     let said = note.text.trim();
     col()
@@ -769,8 +806,8 @@ pub(super) fn render_timeline_item_content(
             }
 
             // Hover-revealed timestamp + Copy footer (fixed compact height so hover causes zero reflow).
-            let copy_text = assistant_citations_to_plain_text(&clean_user_message_text(body));
             let copy_id = id.clone();
+            let copy_owner = owner.clone();
             let mut meta_row = row()
                 .key(format!("msg-meta/{id}"))
                 .h(18.0)
@@ -794,8 +831,14 @@ pub(super) fn render_timeline_item_content(
                     .cursor(Cursor::Pointer)
                     .hover_fill(c.layer_02)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        tx.copy(copy_text.clone());
-                        s.mark_message_copied(copy_id.clone());
+                        if let Some(body) =
+                            lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
+                        {
+                            let copy_text =
+                                assistant_citations_to_plain_text(&clean_user_message_text(body));
+                            tx.copy(copy_text);
+                            s.mark_message_copied(copy_id.clone());
+                        }
                     })
                     .child(icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 11.5).color(
                         if copied { c.success.fg } else { c.text_faint },
@@ -848,7 +891,7 @@ pub(super) fn render_timeline_item_content(
                 message_id.clone()
             };
             let sel_msg_id = effective_msg_id.clone();
-            let sel_body = body.clone();
+            let sel_item_id = id.clone();
             // A side chat branches off the main thread, so only that thread's replies start one.
             let can_side_chat = owner.is_some() && owner == s.selected_thread;
             let quote_owner = owner.clone();
@@ -877,13 +920,18 @@ pub(super) fn render_timeline_item_content(
                                     .filter(|t| t.is_selected())
                                     .map(|t| t.mark())
                                     .collect();
-                                if let Some(cit) = create_assistant_citation(
-                                    &s.environment.environment_id,
-                                    thread_id,
-                                    &sel_msg_id,
-                                    &sel_body,
-                                    trimmed,
-                                ) {
+                                let citation =
+                                    lookup_timeline_message_text(s, Some(thread_id), &sel_item_id)
+                                        .and_then(|sel_body| {
+                                            create_assistant_citation(
+                                                &s.environment.environment_id,
+                                                thread_id,
+                                                &sel_msg_id,
+                                                sel_body,
+                                                trimmed,
+                                            )
+                                        });
+                                if let Some(cit) = citation {
                                     s.selected_assistant_quote =
                                         Some(crate::app::SelectedAssistantPassage {
                                             message_id: cit.message_id,
@@ -920,7 +968,6 @@ pub(super) fn render_timeline_item_content(
                 block = block.child(assistant_message_meta(
                     id,
                     effective_msg_id,
-                    body,
                     clock_time,
                     owner,
                     can_side_chat,
@@ -1003,14 +1050,9 @@ pub(super) fn render_timeline_item_content(
             block
         }
 
-        TimelineItem::CommandExecution {
-            id,
-            title,
-            command,
-            exit_code,
-            running,
-            ..
-        } => {
+        TimelineItem::CommandExecution(cmd) => {
+            let (id, title, command, exit_code, running) =
+                (&cmd.id, &cmd.title, &cmd.command, &cmd.exit_code, &cmd.running);
             let expanded = s.expanded_commands.contains(id) || holds_current_match(s, item);
             let id_toggle = id.clone();
             let (status_label, status_color) = if *running {
@@ -1079,14 +1121,9 @@ pub(super) fn render_timeline_item_content(
             block
         }
 
-        TimelineItem::FileChange {
-            id,
-            file_name,
-            additions,
-            deletions,
-            diff_from,
-            ..
-        } => {
+        TimelineItem::FileChange(fc) => {
+            let (id, file_name, additions, deletions, diff_from) =
+                (&fc.id, &fc.file_name, &fc.additions, &fc.deletions, &fc.diff_from);
             let open_file = {
                 let (owner, path) = (owner.clone(), file_name.clone());
                 move |s: &mut AppState, tx: &mut Tx| {
@@ -1525,25 +1562,42 @@ pub(super) fn render_timeline_item_content(
                     ),
             )
             .child({
-                let plan_w = (feed.width - 28.0).max(160.0);
-                styled_prose(
-                    s,
-                    chat_markdown(s, feed.thread_id(), markdown, plan_w, k)
-                        .key(format!("plan/{id}"))
+                let plan_w = (feed.width - 28.0).round().max(160.0);
+                let has_table = has_markdown_table(markdown);
+                let build_plan = |is_streaming: bool| {
+                    let (mut md, src) = chat_markdown(s, feed.thread_id(), markdown, plan_w, k);
+                    md = md
                         .on_link_tx(AppState::handle_markdown_link_tx)
-                        .on_link_hover(AppState::handle_markdown_link_hover),
-                    markdown.contains('|'),
-                    plan_w,
-                    k,
-                )
+                        .on_link_hover(AppState::handle_markdown_link_hover);
+                    if is_streaming {
+                        md = md.key(format!("plan/{id}")).streaming(true).streaming_motion(false);
+                    }
+                    styled_prose(s, md, &src, has_table, plan_w, k)
+                };
+                if *streaming {
+                    build_plan(true)
+                } else {
+                    let img_ver = markdown_images_version(s, feed.thread_id(), markdown);
+                    let thr_ver = markdown_thread_links_version(s, markdown);
+                    let ver = (
+                        is_dark(k),
+                        s.persisted.compact_chat,
+                        plan_w as u32,
+                        fnv1a_str(markdown),
+                        markdown.len(),
+                        img_ver,
+                        thr_ver,
+                    );
+                    memo(format!("plan/{id}"), ver, || build_plan(false))
+                }
             })
         }
 
-        TimelineItem::ApprovalRequest { .. } | TimelineItem::UserInputRequest { .. } => {
+        TimelineItem::ApprovalRequest(_) | TimelineItem::UserInputRequest { .. } => {
             super::requests::request_card(s, feed, item, k)
         }
 
-        TimelineItem::Subagent { .. } => render_subagent_row(s, thread, item, k),
+        TimelineItem::Subagent(_) => render_subagent_row(s, thread, item, k),
 
         TimelineItem::Checkpoint {
             id,
@@ -1650,38 +1704,30 @@ pub(super) fn render_timeline_item_content(
                 )
         }
 
-        TimelineItem::SecretRequest {
-            id,
-            label,
-            reason,
-            url,
-            placeholder,
-            delivery,
-            fields,
-            status,
-        } => render_secret_request_card(
+        TimelineItem::SecretRequest(req) => render_secret_request_card(
             s,
             owner,
-            id,
-            label,
-            reason,
-            url.as_deref(),
-            placeholder.as_deref(),
-            delivery.as_deref(),
-            fields,
-            status,
+            &req.id,
+            &req.label,
+            &req.reason,
+            req.url.as_deref(),
+            req.placeholder.as_deref(),
+            req.delivery.as_deref(),
+            &req.fields,
+            &req.status,
             k,
         ),
 
-        TimelineItem::LinkRequest {
-            id,
-            url,
-            reason,
-            label,
-            hint,
-            requested_access,
-            status,
-        } => {
+        TimelineItem::LinkRequest(req) => {
+            let (id, url, reason, label, hint, requested_access, status) = (
+                &req.id,
+                &req.url,
+                &req.reason,
+                &req.label,
+                &req.hint,
+                &req.requested_access,
+                &req.status,
+            );
             let title = label
                 .as_deref()
                 .or(hint.as_deref())
@@ -2022,8 +2068,8 @@ pub(crate) fn summarize_work_items(group_items: &[&TimelineItem]) -> (String, &'
 
     for item in group_items {
         match item {
-            TimelineItem::FileChange { .. } => edits += 1,
-            TimelineItem::CommandExecution { .. } => commands += 1,
+            TimelineItem::FileChange(_) => edits += 1,
+            TimelineItem::CommandExecution(_) => commands += 1,
             TimelineItem::ToolCall { kind, .. } => match kind {
                 ToolActivityKind::Edit => edits += 1,
                 ToolActivityKind::Command => commands += 1,
@@ -2031,7 +2077,7 @@ pub(crate) fn summarize_work_items(group_items: &[&TimelineItem]) -> (String, &'
                 ToolActivityKind::Search => searches += 1,
                 ToolActivityKind::Other => others += 1,
             },
-            TimelineItem::Subagent { .. } => others += 1,
+            TimelineItem::Subagent(_) => others += 1,
             TimelineItem::Reasoning { .. } => has_reasoning = true,
             _ => {}
         }
@@ -2181,7 +2227,10 @@ pub(super) fn render_subagent_row(
     item: &TimelineItem,
     k: &Kit,
 ) -> El {
-    let TimelineItem::Subagent {
+    let TimelineItem::Subagent(sub) = item else {
+        return el();
+    };
+    let (
         id,
         subagent_id,
         title,
@@ -2194,11 +2243,20 @@ pub(super) fn render_subagent_row(
         started_at,
         completed_at,
         updated_at,
-        ..
-    } = item
-    else {
-        return el();
-    };
+    ) = (
+        &sub.id,
+        &sub.subagent_id,
+        &sub.title,
+        &sub.status,
+        &sub.driver,
+        &sub.provider_instance_id,
+        &sub.child_thread_id,
+        &sub.progress,
+        &sub.summary,
+        &sub.started_at,
+        &sub.completed_at,
+        &sub.updated_at,
+    );
     let c = &k.c;
     let dark = is_dark(k);
     let parent_tid = thread
@@ -2422,13 +2480,9 @@ pub(super) fn render_subagent_group(
     let mut settled_indices: Vec<usize> = Vec::new();
 
     for (i, item) in group.iter().enumerate() {
-        if let TimelineItem::Subagent {
-            subagent_id,
-            status,
-            child_thread_id,
-            ..
-        } = item
-        {
+        if let TimelineItem::Subagent(sub) = item {
+            let (subagent_id, status, child_thread_id) =
+                (&sub.subagent_id, &sub.status, &sub.child_thread_id);
             let live_rec = s.subagent_record_for(
                 parent_tid,
                 subagent_id.as_deref(),
@@ -2520,43 +2574,76 @@ pub(super) fn extract_live_thinking_hint(body: &str) -> String {
         return "Thinking".to_owned();
     }
     let clean_line = |raw: &str| -> String {
-        let mut s = raw
+        let stripped = raw
             .trim()
             .trim_start_matches('#')
             .trim_start_matches(['-', '*', '>'])
-            .trim()
-            .replace("**", "")
-            .replace("__", "")
-            .replace('`', "");
-        s = s.split_whitespace().collect::<Vec<_>>().join(" ");
-        s
+            .trim();
+        let mut out = String::with_capacity(stripped.len().min(128));
+        let mut pending_space = false;
+        let mut chars_written = 0usize;
+        let bytes = stripped.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if (bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'*'))
+                || (bytes[i] == b'_' && bytes.get(i + 1) == Some(&b'_'))
+            {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                i += 1;
+                continue;
+            }
+            let ch = stripped[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if ch.is_whitespace() {
+                if chars_written > 0 {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                if chars_written == 115 {
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                chars_written += 1;
+                pending_space = false;
+            }
+            if chars_written == 115 {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars_written += 1;
+        }
+        out
     };
 
-    // Prefer the latest bold reasoning headline (`**Checking worktree...**`) if present,
-    // otherwise use the latest meaningful non-empty line so the last line updates as thoughts progress.
-    let mut latest_heading: Option<String> = None;
+    // Walk backward so we stop at the latest heading without allocating for earlier lines.
     let mut latest_line: Option<String> = None;
-    for raw in trimmed.lines() {
+    for raw in trimmed.lines().rev() {
         let lt = raw.trim();
         if lt.is_empty() || lt.starts_with("```") {
+            continue;
+        }
+        let is_heading = (lt.starts_with("**") && lt.ends_with("**")) || lt.starts_with('#');
+        if !is_heading && latest_line.is_some() {
             continue;
         }
         let cleaned = clean_line(lt);
         if cleaned.is_empty() {
             continue;
         }
-        if (lt.starts_with("**") && lt.ends_with("**")) || lt.starts_with('#') {
-            latest_heading = Some(cleaned.clone());
+        if is_heading {
+            return cleaned;
         }
         latest_line = Some(cleaned);
     }
 
-    let chosen = latest_heading.or(latest_line).unwrap_or_else(|| "Thinking".to_owned());
-    if chosen.chars().count() > 115 {
-        format!("{}…", chosen.chars().take(115).collect::<String>())
-    } else {
-        chosen
-    }
+    latest_line.unwrap_or_else(|| "Thinking".to_owned())
 }
 
 /// Renders Electron's trailing live `🧠 Thinking` / reasoning-hint shimmer line whenever an active
@@ -2567,8 +2654,8 @@ pub(super) fn render_thinking_footer_row(_s: &AppState, active_slice: &[Timeline
         .filter(|it| {
             matches!(
                 it,
-                TimelineItem::Subagent { status, .. }
-                    if matches!(status.as_str(), "running" | "in_progress" | "queued" | "working")
+                TimelineItem::Subagent(sub)
+                    if matches!(sub.status.as_str(), "running" | "in_progress" | "queued" | "working")
             )
         })
         .count();
@@ -2594,14 +2681,13 @@ pub(super) fn active_slice_needs_thinking_footer(active_slice: &[TimelineItem]) 
     let has_streaming_reply = active_slice
         .iter()
         .any(|it| matches!(it, TimelineItem::AssistantMessage { streaming: true, .. }));
-    let has_pending_prompt = active_slice.iter().any(|it| {
-        matches!(
-            it,
-            TimelineItem::ApprovalRequest { status, .. }
-                | TimelineItem::UserInputRequest { status, .. }
-                | TimelineItem::SecretRequest { status, .. }
-                if crate::protocol::is_runtime_request_pending(status)
-        )
+    let has_pending_prompt = active_slice.iter().any(|it| match it {
+        TimelineItem::ApprovalRequest(req) => crate::protocol::is_runtime_request_pending(&req.status),
+        TimelineItem::UserInputRequest { status, .. } => {
+            crate::protocol::is_runtime_request_pending(status)
+        }
+        TimelineItem::SecretRequest(req) => crate::protocol::is_runtime_request_pending(&req.status),
+        _ => false,
     });
     !has_running_work && !has_streaming_reply && !has_pending_prompt
 }
@@ -2628,15 +2714,15 @@ pub(super) fn render_live_preview_row(
             *streaming,
             k,
         ),
-        TimelineItem::CommandExecution {
-            id,
-            title,
-            command,
-            output,
-            output_from,
-            running,
-            ..
-        } => {
+        TimelineItem::CommandExecution(cmd) => {
+            let (id, title, command, output, output_from, running) = (
+                &cmd.id,
+                &cmd.title,
+                &cmd.command,
+                &cmd.output,
+                &cmd.output_from,
+                &cmd.running,
+            );
             let label = title
                 .as_deref()
                 .filter(|t| !t.trim().is_empty())
@@ -2985,9 +3071,9 @@ pub(super) fn append_completed_timeline_slice(
             }
             let group_slice: Vec<&TimelineItem> = slice[start..idx].iter().collect();
             container = container.child(render_completed_work_group(s, feed, &group_slice, k));
-        } else if matches!(slice[idx], TimelineItem::Subagent { .. }) {
+        } else if matches!(slice[idx], TimelineItem::Subagent(_)) {
             let start = idx;
-            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent { .. }) {
+            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent(_)) {
                 idx += 1;
             }
             container =

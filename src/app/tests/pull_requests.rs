@@ -116,7 +116,7 @@ fn return_opens_the_thread_on_a_pull_request_that_no_agent_is_offered_for() {
     let entry = rt.state.pull_requests.iter().find(|p| p.number == 415).cloned().expect("listed");
     rt.update(move |s, _| {
         let thread = s.threads.iter_mut().find(|t| t.id == "thr-rune-port").expect("a thread");
-        thread.branch = Some(entry.head_branch.clone());
+        thread.branch = Some(Box::<str>::from(entry.head_branch.as_str()));
         thread.project_id = entry.project_id.clone();
         let listed = s.pull_requests.iter_mut().find(|p| p.number == 415).expect("listed");
         listed.review_decision = Some("approved".to_owned());
@@ -427,16 +427,16 @@ fn the_drawer_counts_the_linked_threads_it_leaves_out() {
                 id: format!("thr-extra-{n}"),
                 project_id: entry.project_id.clone(),
                 title: format!("PR #3795 extra {n}"),
-                branch: Some(entry.head_branch.clone()),
+                branch: Some(Box::<str>::from(entry.head_branch.as_str())),
                 ..ThreadShell::default()
             };
             s.threads.push(side.clone());
             side.id = format!("thr-side-{n}");
-            side.lineage = Some(crate::protocol::ThreadLineage {
+            side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
                 parent_thread_id: Some("thr-rune-port".to_owned()),
                 side_chat: Some(true),
                 ..Default::default()
-            });
+            }));
             s.threads.push(side);
         }
     });
@@ -778,10 +778,10 @@ fn pr_project_filter_and_refresh_fetch_open_prs_separately_and_follow_cursors() 
         number: num,
         title: format!("Open PR #{num}"),
         state: "open".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "teammate".to_owned(),
             name: None,
-        }),
+        })),
         ..Default::default()
     };
     let next_cmd = ClientCommand::LoadPullRequests {

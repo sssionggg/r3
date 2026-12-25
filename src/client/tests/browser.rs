@@ -153,12 +153,12 @@ fn pictures_come_in_and_only_the_one_in_control_steers() {
 
     // The agent has the page, so nothing but the wish for it goes out.
     control(&mut ws, "agent");
-    assert!(matches!(watched.hears(), PageEvent::News(PageNews::Control(_))));
+    assert!(matches!(watched.hears(), PageEvent::News(ref n) if matches!(n.as_ref(), PageNews::Control(_))));
     watched.does(PageInput::Text("lost".to_owned()));
     watched.does(PageInput::TakeControl);
     assert_eq!(ws.next_json().unwrap(), json!({ "type": "takeControl" }));
     control(&mut ws, "you");
-    assert!(matches!(watched.hears(), PageEvent::News(PageNews::Control(_))));
+    assert!(matches!(watched.hears(), PageEvent::News(ref n) if matches!(n.as_ref(), PageNews::Control(_))));
     assert_eq!(ws.next_json().unwrap(), json!({ "type": "resize", "width": 600, "height": 400 }));
     watched.does(PageInput::Button {
         button: PageButton::Left, down: true, at: [3.0, 4.5], buttons: 1, clicks: 1, mods: 0,

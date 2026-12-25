@@ -289,7 +289,7 @@ fn an_offline_checkpoint_shows_only_its_recorded_changes() {
     let mut items = Vec::new();
     for turn in 1..=2 {
         items.push(user(turn));
-        items.push(TimelineItem::FileChange {
+        items.push(TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
             id: format!("file-{turn}"),
             file_name: format!("{turn}.rs"),
             additions: 1,
@@ -300,7 +300,7 @@ fn an_offline_checkpoint_shows_only_its_recorded_changes() {
             diff_from: None,
             started_at: None,
             updated_at: None,
-        });
+        })));
         items.push(TimelineItem::Checkpoint {
             id: format!("item-{turn}"),
             checkpoint_id: format!("cp-{turn}"),

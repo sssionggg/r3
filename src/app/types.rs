@@ -8,7 +8,7 @@ use rune_kit::diff::{Annotation, DiffMode, DiffState, LineRef, Side};
 use crate::client::MessageDraft;
 use crate::protocol::{
     AssistantCitation, ChatAttachmentSummary, IssueEntry, PullRequestActivity, PullRequestDetail,
-    PullRequestDiffResult, PullRequestEntry, PullRequestStack, PullRequestStackHead,
+    PullRequestEntry, PullRequestStack, PullRequestStackHead,
     PullRequestStackLayer, PullRequestStackMembership, ResolvedThreadPr, ThreadShell, TimelineItem,
     assistant_citations_to_plain_text, has_line_notes, line_notes_to_plain_text,
 };
@@ -395,6 +395,14 @@ impl PrViewTab {
     }
 }
 
+/// Lightweight summary of a loaded PR diff kept after `parse_diff` populates `diff_state`,
+/// avoiding retaining the raw multi-megabyte unified patch string in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrDiffMeta {
+    pub truncated: bool,
+    pub has_more: bool,
+}
+
 #[derive(Debug)]
 pub struct OpenPullRequestView {
     pub key: String,
@@ -419,7 +427,7 @@ pub struct OpenPullRequestView {
     pub activity_error: Option<String>,
     /// How many of the comments show before "Show more".
     pub comments_shown: usize,
-    pub diff: Option<PullRequestDiffResult>,
+    pub diff: Option<PrDiffMeta>,
     pub diff_error: Option<String>,
     pub diff_state: DiffState,
     pub viewed_files: HashSet<String>,
@@ -516,6 +524,23 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+    }
+
+    /// Drops parsed diff and activity buffers from an older background cached PR view while
+    /// preserving lightweight detail/metadata so revisiting stays instant and re-fetches lazily.
+    pub(super) fn evict_heavy_data(&mut self) {
+        self.diff = None;
+        self.diff_requested = false;
+        self.diff_error = None;
+        self.diff_state = DiffState::new(Vec::new());
+        self.viewed_files.clear();
+        self.activity = None;
+        self.activity_requested = false;
+        self.activity_error = None;
+        self.stack = None;
+        self.stack_loaded = false;
+        self.stack_requested = false;
+        self.stack_error = None;
     }
 
     pub fn set_diff_collapsed_all(&mut self, collapsed: bool) {
@@ -743,7 +768,7 @@ pub struct ComposerAttachment {
     pub size_bytes: u64,
     pub status: ComposerAttachmentStatus,
     pub preview: Option<Image>,
-    pub raw_bytes: Option<Vec<u8>>,
+    pub raw_bytes: Option<std::sync::Arc<[u8]>>,
 }
 
 impl ComposerAttachment {
@@ -1530,19 +1555,14 @@ pub fn thread_find_item_match<'a>(
         }
         TimelineItem::AssistantMessage { text, .. } => ("Assistant", Some(Cow::Borrowed(text.as_str()))),
         TimelineItem::Reasoning { text, .. } => ("Thinking", Some(Cow::Borrowed(text.as_str()))),
-        TimelineItem::CommandExecution {
-            title,
-            command,
-            output,
-            ..
-        } => {
-            if let Some(t) = title.as_deref()
+        TimelineItem::CommandExecution(cmd) => {
+            if let Some(t) = cmd.title.as_deref()
                 && contains_ignore_ascii_case(t, needle_lower)
             {
                 ("Command", Some(Cow::Borrowed(t)))
-            } else if contains_ignore_ascii_case(command, needle_lower) {
-                ("Command", Some(Cow::Borrowed(command.as_str())))
-            } else if let Some(o) = output.as_deref()
+            } else if contains_ignore_ascii_case(&cmd.command, needle_lower) {
+                ("Command", Some(Cow::Borrowed(cmd.command.as_str())))
+            } else if let Some(o) = cmd.output.as_deref()
                 && contains_ignore_ascii_case(o, needle_lower)
             {
                 ("Command", Some(Cow::Borrowed(o)))
@@ -1550,14 +1570,10 @@ pub fn thread_find_item_match<'a>(
                 ("Command", None)
             }
         }
-        TimelineItem::FileChange {
-            file_name,
-            diff_str,
-            ..
-        } => {
-            if contains_ignore_ascii_case(file_name, needle_lower) {
-                ("File", Some(Cow::Borrowed(file_name.as_str())))
-            } else if let Some(d) = diff_str.as_deref()
+        TimelineItem::FileChange(fc) => {
+            if contains_ignore_ascii_case(&fc.file_name, needle_lower) {
+                ("File", Some(Cow::Borrowed(fc.file_name.as_str())))
+            } else if let Some(d) = fc.diff_str.as_deref()
                 && contains_ignore_ascii_case(d, needle_lower)
             {
                 ("File", Some(Cow::Borrowed(d)))
@@ -1584,13 +1600,11 @@ pub fn thread_find_item_match<'a>(
                 ("Notice", Some(Cow::Borrowed(body.as_str())))
             }
         }
-        TimelineItem::Subagent {
-            title, summary, ..
-        } => {
-            if contains_ignore_ascii_case(title, needle_lower) {
-                ("Subagent", Some(Cow::Borrowed(title.as_str())))
+        TimelineItem::Subagent(sub) => {
+            if contains_ignore_ascii_case(&sub.title, needle_lower) {
+                ("Subagent", Some(Cow::Borrowed(sub.title.as_str())))
             } else {
-                ("Subagent", summary.as_deref().map(Cow::Borrowed))
+                ("Subagent", sub.summary.as_deref().map(Cow::Borrowed))
             }
         }
         _ => ("Item", None),

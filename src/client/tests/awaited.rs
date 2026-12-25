@@ -66,7 +66,7 @@ fn load_detail(fresh: bool) -> ClientCommand {
 
 fn load_usage() -> ClientCommand {
     ClientCommand::LoadUsageSummary {
-        bounds: UsageWindowBounds::default(),
+        bounds: Box::new(UsageWindowBounds::default()),
         await_refresh: false,
         recap_id: None,
     }
@@ -290,7 +290,7 @@ fn usage_the_server_refuses_ends_with_its_reason() {
     client.send(load_usage());
     let error = client.wait(|ev| match ev {
         ClientEvent::UsageSummaryFailed { bounds, error } => {
-            assert_eq!(*bounds, UsageWindowBounds::default());
+            assert_eq!(bounds.as_ref(), &UsageWindowBounds::default());
             Some(error.clone())
         }
         _ => None,
@@ -393,4 +393,37 @@ fn a_task_that_is_started_hears_how_it_went() {
     assert_eq!(client.wait_for_rpcs(3).len(), 3, "starting it again is up to the user");
     client.send(ClientCommand::Disconnect);
     assert!(start(&mut client).is_err_and(|e| e.contains("wasn’t started")));
+}
+
+#[test]
+fn orphaned_non_outbox_rpcs_fail_and_drain_on_ws_drop() {
+    let mut client = Client::serve(|_, _, _| Answer::HangUp);
+    let payload: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![0x89u8; 64]);
+    client.send(ClientCommand::UploadAttachment {
+        local_id: "att-1".to_owned(),
+        kind: "image".to_owned(),
+        name: "shot.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        bytes: payload,
+    });
+    let err = client.wait(|ev| match ev {
+        ClientEvent::AttachmentUploadFailed { local_id, error } if local_id == "att-1" => {
+            Some(error.clone())
+        }
+        _ => None,
+    });
+    assert!(err.contains("connection dropped"), "{err}");
+
+    client.wait_ws_live();
+    client.send(ClientCommand::FetchAssetHtml {
+        attachment_id: "html-1".to_owned(),
+        file_name: "chart.html".to_owned(),
+    });
+    let html_err = client.wait(|ev| match ev {
+        ClientEvent::AssetHtmlFailed { attachment_id, error } if attachment_id == "html-1" => {
+            Some(error.clone())
+        }
+        _ => None,
+    });
+    assert!(html_err.contains("connection dropped"), "{html_err}");
 }

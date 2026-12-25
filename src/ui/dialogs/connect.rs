@@ -1133,6 +1133,9 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
 }
 
 pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if s.active_modal != ActiveModal::Connect {
+        return;
+    }
     let c = &k.c;
     let is_connecting = s.is_connecting();
     // Three equal thirds of the dialog, whatever their words take.
@@ -1453,7 +1456,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     }
 
     Dialog::new("connect", "Connect to T3 Code")
-        .open(s.active_modal == ActiveModal::Connect)
+        .open(true)
         .width(600.0)
         .fit()
         .body_padded(true)

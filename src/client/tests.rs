@@ -737,14 +737,14 @@ fn connects_over_http_and_streams_effect_rpc_over_websocket() {
         bridge.send(ClientCommand::LoadArchivedThreads);
         bridge.send(ClientCommand::EnsureScratchProject { request_id: "scratch-test".into() });
         bridge.send(ClientCommand::LoadUsageSummary {
-            bounds: UsageWindowBounds {
+            bounds: Box::new(UsageWindowBounds {
                 since_day: "2026-12-14".into(),
                 until_day: "2026-12-20".into(),
                 time_zone: "Asia/Kuala_Lumpur".into(),
                 resolution: "day".into(),
                 since_time: None,
                 until_time: None,
-            },
+            }),
             await_refresh: true,
             recap_id: Some(recap_id),
         });
@@ -807,7 +807,7 @@ fn connects_over_http_and_streams_effect_rpc_over_websocket() {
         bridge.send(ClientCommand::SendMessage {
             thread_id: "thr-live".to_owned(),
             message_id: "msg-live-1".to_owned(),
-            draft: MessageDraft::text_only(ComposerKind::Main, "Ship it!".to_owned()),
+            draft: Box::new(MessageDraft::text_only(ComposerKind::Main, "Ship it!".to_owned())),
             model_selection: None,
             title_seed: None,
             dispatch_mode: None,
@@ -1150,7 +1150,7 @@ fn t3_connect_dpop_flow_handles_approval_pending_ws_fallback_and_upgrade_proof()
     let cached = evs2
         .iter()
         .find_map(|e| match e {
-            ClientEvent::ConnectHostSessionCached(sess) => Some(sess.clone()),
+            ClientEvent::ConnectHostSessionCached(sess) => Some((**sess).clone()),
             _ => None,
         })
         .expect("expected 1-hour DPoP host session to be cached for fast cold starts");
@@ -1603,7 +1603,7 @@ fn refresh_provider_workspace_snapshot_fetches_on_demand_skills_and_handles_fail
                         assert_eq!(cwd, "/work/r3");
                         assert!(fresh);
                         assert!(!failed);
-                        got_ok = snapshot;
+                        got_ok = snapshot.map(|s| *s);
                     } else if token == 12 {
                         assert_eq!(cwd, "/work/broken");
                         assert!(!fresh);
@@ -1819,5 +1819,75 @@ fn cached_t3_connect_warm_restart_verifies_descriptor_before_sending_dpop() {
     assert!(
         !saw_auth.load(Ordering::SeqCst),
         "must verify /.well-known/t3/environment BEFORE sending Authorization/DPoP credentials"
+    );
+}
+
+#[test]
+fn size_of_hot_protocol_and_client_types() {
+    use std::mem::size_of;
+    assert!(
+        size_of::<crate::protocol::TimelineItem>() <= 160,
+        "TimelineItem grew to {} B",
+        size_of::<crate::protocol::TimelineItem>()
+    );
+    assert!(
+        size_of::<crate::protocol::ThreadShell>() <= 736,
+        "ThreadShell grew to {} B",
+        size_of::<crate::protocol::ThreadShell>()
+    );
+    assert!(
+        size_of::<crate::protocol::ProjectShell>() <= 200,
+        "ProjectShell grew to {} B",
+        size_of::<crate::protocol::ProjectShell>()
+    );
+    assert!(
+        size_of::<crate::protocol::ProjectEntry>() <= 32,
+        "ProjectEntry grew to {} B",
+        size_of::<crate::protocol::ProjectEntry>()
+    );
+    assert!(
+        size_of::<crate::protocol::ThreadPullRequestLink>() <= 136,
+        "ThreadPullRequestLink grew to {} B",
+        size_of::<crate::protocol::ThreadPullRequestLink>()
+    );
+    assert!(
+        size_of::<crate::protocol::PullRequestEntry>() <= 528,
+        "PullRequestEntry grew to {} B",
+        size_of::<crate::protocol::PullRequestEntry>()
+    );
+    assert!(
+        size_of::<crate::protocol::UserMessageSegment>() <= 32,
+        "UserMessageSegment grew to {} B",
+        size_of::<crate::protocol::UserMessageSegment>()
+    );
+    assert!(
+        size_of::<crate::protocol::PageControl>() <= 24,
+        "PageControl grew to {} B",
+        size_of::<crate::protocol::PageControl>()
+    );
+    assert!(
+        size_of::<crate::protocol::PageInput>() <= 96,
+        "PageInput grew to {} B",
+        size_of::<crate::protocol::PageInput>()
+    );
+    assert!(
+        size_of::<PendingRpc>() <= 144,
+        "PendingRpc grew to {} B",
+        size_of::<PendingRpc>()
+    );
+    assert!(
+        size_of::<ClientCommand>() <= 200,
+        "ClientCommand grew to {} B",
+        size_of::<ClientCommand>()
+    );
+    assert!(
+        size_of::<ClientEvent>() <= 200,
+        "ClientEvent grew to {} B",
+        size_of::<ClientEvent>()
+    );
+    assert!(
+        size_of::<FileSave>() <= 96,
+        "FileSave grew to {} B",
+        size_of::<FileSave>()
     );
 }

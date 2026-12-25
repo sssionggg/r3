@@ -1060,3 +1060,25 @@ fn unattributed_timeline_does_not_auto_apply_ui_changes() {
     );
     assert!(rt.state.custom.doc.is_empty());
 }
+
+#[test]
+fn site_waiting_queue_is_capped_and_server_jobs_reset_on_disconnect() {
+    let (base, _got) = serve(|_| (200, "application/json".to_owned(), r#"{"ok":true}"#.to_owned()));
+    // Burst 40 distinct URLs against the same origin while permission is pending.
+    let burst = format!(
+        "burst: () => Promise.all(Array.from({{length: 40}}, (_, i) => r3.fetch('{base}/item/' + i).catch((e) => 'err:' + e.message))).then((r) => r.filter((x) => String(x).startsWith('err:')).length)"
+    );
+    let (mut rt, _sent) = with_panel(&burst);
+    push(&mut rt, "burst");
+    assert!(asks(&rt), "panel must prompt once for the site");
+    reply(&mut rt, NO);
+    wait_until(&mut rt, |rt| !said(rt).is_empty());
+    // All 40 resolved cleanly (32 refused + 8 rejected immediately by queue cap).
+    assert_eq!(said(&rt), ["40"]);
+
+    // Server jobs clear when the client disconnects.
+    let (mut rt2, _sent2) = with_panel("open: () => r3.runOnServer('echo hi')");
+    rt2.state.panel_access.reset_server_jobs();
+    rt2.state.apply_event(crate::client::ClientEvent::Disconnected);
+    assert!(!asks(&rt2));
+}

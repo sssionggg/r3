@@ -230,6 +230,9 @@ impl AppState {
         self.clear_active_tooltip();
         self.confirming_revoke_others = false;
         self.active_modal = modal;
+        if !matches!(modal, ActiveModal::Recap(_)) {
+            self.recaps.report = None;
+        }
         self.model_picker_open = false;
         if modal != ActiveModal::None {
             // The dialog has the keyboard now, and nothing hands it back while it is open.
@@ -319,6 +322,12 @@ impl AppState {
     }
 
     pub fn close_modals(&mut self) {
+        if self.active_modal != ActiveModal::None
+            || self.annotating_image.is_some()
+            || self.image_lightbox.is_some()
+        {
+            self.pending_cold_trim = true;
+        }
         self.clear_active_tooltip();
         self.close_connect();
         self.settings_search.focused = false;
@@ -1404,12 +1413,17 @@ impl AppState {
         }
         Some(StopTarget {
             thread: t.id.clone(),
-            run: t.active_run_id.clone().or_else(|| t.latest_run_id.clone()),
+            run: t
+                .active_run_id
+                .as_deref()
+                .or(t.latest_run_id.as_deref())
+                .map(str::to_owned),
             activity_started: t
                 .activity_run_started_at
-                .clone()
-                .or_else(|| t.latest_run_started_at.clone()),
-            activity_status: t.activity_run_status.clone(),
+                .as_deref()
+                .or(t.latest_run_started_at.as_deref())
+                .map(str::to_owned),
+            activity_status: t.activity_run_status.as_deref().map(str::to_owned),
             status: t.status.clone(),
             subagent: self
                 .subagent_record_for_child(&t.id)

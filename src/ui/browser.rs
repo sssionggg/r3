@@ -456,10 +456,9 @@ fn stage(s: &AppState, tab: &BrowserTab, k: &Kit) -> El {
                 tx.live_only();
             }
         });
-    let env_id = s.environment.environment_id.clone();
     if let PageLoad::File(file) = &tab.load {
         return stage.child(over(downloaded_file(
-            env_id,
+            s.environment.environment_id.clone(),
             tab.thread_id.clone(),
             tab.tab_id.clone(),
             file,
@@ -490,14 +489,14 @@ fn stage(s: &AppState, tab: &BrowserTab, k: &Kit) -> El {
     });
     let menu = page.menu.as_ref().zip(fit).zip(s.browser.room());
     let menu = menu.filter(|_| is_yours).map(|((menu, fit), room)| select_menu(menu, fit, room, k));
-    let dialog = page.control.as_ref().and_then(|control| control.dialog.as_ref());
+    let dialog = page.control.as_ref().and_then(|control| control.dialog.as_deref());
     let wants_files = page.wants_files.as_ref().filter(|_| is_yours);
     let bar = wants_files
-        .map(|request| file_request(env_id.clone(), page, request, k))
+        .map(|request| file_request(s.environment.environment_id.clone(), page, request, k))
         .or_else(|| {
             page.download.as_ref().map(|download| {
                 download_bar(
-                    env_id,
+                    s.environment.environment_id.clone(),
                     page.thread_id().to_owned(),
                     page.tab_id().to_owned(),
                     &download.file,
@@ -842,8 +841,9 @@ fn download_bar(
 fn agent_pointer(at: [f32; 2], clicks: u32, k: &Kit) -> El {
     // Odd and even clicks have rings of their own, so that each one is seen.
     let ring = (clicks > 0).then(|| {
+        let key = if clicks % 2 == 1 { "browser-agent-click/1" } else { "browser-agent-click/0" };
         el()
-            .key(format!("browser-agent-click/{clicks}"))
+            .key(key)
             .absolute(-9.0, -10.0)
             .size(22.0, 22.0)
             .radius(11.0)

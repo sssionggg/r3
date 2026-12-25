@@ -456,7 +456,7 @@ pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &m
     thread.deleted_at.hash(hasher);
     thread.lineage.hash(hasher);
     thread.handoff.hash(hasher);
-    thread.delegated_from.as_ref().is_some_and(serde_json::Value::is_object).hash(hasher);
+    thread.delegated_from.hash(hasher);
     thread.snoozed_until.hash(hasher);
     thread.archived_at.hash(hasher);
     thread.last_error.is_some().hash(hasher);
@@ -712,13 +712,13 @@ pub(super) fn lab_thread_card(
                     title: drag_title.clone(),
                     project_title: drag_proj.clone(),
                 };
-                let preview_k = k.clone();
                 card = card
                     .on_drag_payload(move |s: &AppState| {
                         (s.can("orchestration:operate") && !s.is_renaming_thread(&drag_tid))
                             .then(|| DragPayload::new(drag_payload_data.clone()))
                     })
-                    .drag_preview(move |_s: &AppState| {
+                    .drag_preview(move |s: &AppState| {
+                        let preview_k = s.custom.look.kit_rc(s.is_dark_theme());
                         drag_preview_card(
                             project_monogram_badge(&drag_proj, 15.0, &preview_k),
                             drag_title.clone(),
@@ -1732,13 +1732,13 @@ pub(super) fn render_lab_group_header(
             title: drag_title.clone(),
             project_title: String::new(),
         };
-        let preview_k = k.clone();
         hdr_btn = hdr_btn
             .on_drag_payload(move |s: &AppState| {
                 (s.can("orchestration:operate") && s.renaming_group.is_none())
                     .then(|| DragPayload::new(drag_payload_data.clone()))
             })
-            .drag_preview(move |_s: &AppState| {
+            .drag_preview(move |s: &AppState| {
+                let preview_k = s.custom.look.kit_rc(s.is_dark_theme());
                 let c = &preview_k.c;
                 drag_preview_card(
                     icon(&ICON_LAYERS, 13.0).color(c.text_accent),
@@ -2485,11 +2485,11 @@ mod tests {
             chat.group = None;
             chat.pinned_at = None;
             chat.status = if busy.contains(&i) { "running" } else { "idle" }.to_owned();
-            chat.lineage = Some(ThreadLineage {
+            chat.lineage = Some(Box::new(ThreadLineage {
                 parent_thread_id: Some(PARENT.to_owned()),
                 side_chat: Some(true),
                 ..ThreadLineage::default()
-            });
+            }));
             state.threads.push(chat);
         }
         let mut rt = Runtime::new(state, crate::ui::view, (1360.0, 1400.0), Env::new(true, 1.0));

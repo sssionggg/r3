@@ -66,7 +66,7 @@ impl AppState {
         let reload = std::mem::take(&mut self.file_edit).changed_on_disk;
         self.file_editing = false;
         self.file_dirty = false;
-        self.file_editor = TextEdit::new(self.selected_file_contents.as_ref());
+        self.file_editor = TextEdit::new("");
         if reload
             && let Some((cwd, relative_path)) = self.open_file_key()
             && let Some(bridge) = self.bridge.as_ref()
@@ -110,7 +110,7 @@ impl AppState {
                 bridge.send(ClientCommand::WriteProjectFile(FileSave {
                     cwd,
                     relative_path,
-                    contents,
+                    contents: Arc::from(contents),
                     replaces,
                 }));
             }
@@ -128,7 +128,7 @@ impl AppState {
         let replaces = vec![file_content_revision(&save.contents)];
         let key = (save.cwd, save.relative_path);
         if let Some(unsaved) = self.unsaved_files.get_mut(&key) {
-            if unsaved.text == save.contents {
+            if unsaved.text.as_str() == save.contents.as_ref() {
                 self.unsaved_files.remove(&key);
             } else {
                 unsaved.replaces.clone_from(&replaces);
@@ -136,13 +136,17 @@ impl AppState {
         }
         if self.open_file_key().as_ref() == Some(&key) && !self.selected_file_loading {
             // Text typed since the save keeps the editor open.
-            self.file_dirty = self.file_editing && self.file_editor.text != save.contents;
+            self.file_dirty =
+                self.file_editing && self.file_editor.text.as_str() != save.contents.as_ref();
             self.file_editing = self.file_dirty;
+            if !self.file_editing {
+                self.file_editor = TextEdit::new("");
+            }
             self.file_edit = FileEdit {
                 replaces,
                 ..FileEdit::default()
             };
-            self.selected_file_contents = Rc::from(save.contents);
+            self.selected_file_contents = Rc::from(save.contents.as_ref());
         }
     }
 
@@ -164,7 +168,9 @@ impl AppState {
             )),
             FileSaveFailure::Other(error) => {
                 // The write may have landed without its answer.
-                if let Some(replaces) = replaces {
+                if let Some(replaces) = replaces
+                    && !replaces.contains(&attempted)
+                {
                     replaces.push(attempted);
                 }
                 self.set_error_banner(if is_open {
@@ -186,6 +192,7 @@ impl AppState {
         self.shown_workspace = ActiveWorkspace::default();
         self.file_editing = false;
         self.file_dirty = false;
+        self.file_editor = TextEdit::new("");
         self.file_edit = FileEdit::default();
         self.unsaved_files.clear();
     }
@@ -195,9 +202,11 @@ impl AppState {
         let edit = std::mem::take(&mut self.file_edit);
         self.file_dirty = false;
         if !std::mem::take(&mut self.file_editing) {
+            self.file_editor = TextEdit::new("");
             return;
         }
         let text = std::mem::take(&mut self.file_editor.text);
+        self.file_editor = TextEdit::new("");
         if *text != *self.selected_file_contents
             && let Some(key) = self.open_file_key()
         {

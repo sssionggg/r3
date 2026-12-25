@@ -116,7 +116,7 @@ impl ServerDrafts {
 enum Job {
     /// The drafts, and the attached files they name.
     Drafts { dir: PathBuf, json: Vec<u8>, claimed: HashSet<String> },
-    File { path: PathBuf, bytes: Vec<u8> },
+    File { path: PathBuf, bytes: Arc<[u8]> },
 }
 
 #[derive(Debug, Default)]
@@ -125,12 +125,19 @@ struct Failures {
     files: AtomicBool,
 }
 
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 /// The folder the drafts are in, or nowhere when nothing is to be kept.
 #[derive(Debug, Default)]
 pub struct DraftFiles {
     dir: Option<PathBuf>,
     servers: BTreeMap<String, ServerDrafts>,
-    written: Vec<u8>,
+    written_hash: Option<[u8; 32]>,
     failures: Arc<Failures>,
     writer: Option<(mpsc::Sender<Job>, JoinHandle<()>)>,
 }
@@ -139,6 +146,7 @@ impl DraftFiles {
     pub fn open(dir: PathBuf) -> Self {
         let path = dir.join("drafts.json");
         let bytes = fs::read(&path).unwrap_or_default();
+        let written_hash = (!bytes.is_empty()).then(|| sha256_bytes(&bytes));
         let servers = match serde_json::from_slice(&bytes) {
             Ok(servers) => servers,
             Err(_) => {
@@ -149,7 +157,7 @@ impl DraftFiles {
                 BTreeMap::new()
             }
         };
-        Self { dir: Some(dir), servers, written: bytes, ..Self::default() }
+        Self { dir: Some(dir), servers, written_hash, ..Self::default() }
     }
 
     /// Whether what is unsent survives r3.
@@ -186,12 +194,14 @@ impl DraftFiles {
             self.failures.drafts.store(true, Ordering::Relaxed);
             return;
         };
-        let nothing_yet = self.servers.is_empty() && self.written.is_empty();
-        let unchanged = json == self.written && !self.failures.drafts.load(Ordering::Relaxed);
+        let nothing_yet = self.servers.is_empty() && self.written_hash.is_none();
+        let hash = sha256_bytes(&json);
+        let unchanged =
+            self.written_hash == Some(hash) && !self.failures.drafts.load(Ordering::Relaxed);
         if nothing_yet || unchanged {
             return;
         }
-        self.written.clone_from(&json);
+        self.written_hash = Some(hash);
         let claimed = self
             .servers
             .values()
@@ -203,12 +213,30 @@ impl DraftFiles {
     }
 
     /// Jobs are done in order, so an older draft never lands on a newer one.
+    /// Bursts of queued `Drafts` writes coalesce to the newest snapshot while every `File`
+    /// write still lands before the `Drafts` snapshot that claims it.
     fn hand_over(&mut self, job: Job) {
         let failures = &self.failures;
         let (jobs, _) = self.writer.get_or_insert_with(|| {
-            let (jobs, waiting) = mpsc::channel();
+            let (jobs, waiting) = mpsc::channel::<Job>();
             let failures = Arc::clone(failures);
-            (jobs, std::thread::spawn(move || waiting.iter().for_each(|job| job.run(&failures))))
+            let handle = std::thread::spawn(move || {
+                while let Ok(job) = waiting.recv() {
+                    match job {
+                        Job::File { .. } => job.run(&failures),
+                        mut latest @ Job::Drafts { .. } => {
+                            while let Ok(next) = waiting.try_recv() {
+                                match next {
+                                    Job::File { .. } => next.run(&failures),
+                                    Job::Drafts { .. } => latest = next,
+                                }
+                            }
+                            latest.run(&failures);
+                        }
+                    }
+                }
+            });
+            (jobs, handle)
         });
         let _ = jobs.send(job);
     }
@@ -222,9 +250,9 @@ impl DraftFiles {
     }
 
     /// Keeps the contents of an attached file.
-    pub fn keep_file(&mut self, local_id: &str, bytes: &[u8]) {
+    pub fn keep_file(&mut self, local_id: &str, bytes: Arc<[u8]>) {
         if let Some(path) = self.file(local_id) {
-            self.hand_over(Job::File { path, bytes: bytes.to_vec() });
+            self.hand_over(Job::File { path, bytes });
         }
     }
 

@@ -111,12 +111,13 @@ impl AppState {
             || self.queued_runs.values().flatten().any(|run| run.run_id.starts_with("pending-"))
     }
 
-    pub(super) fn keep_attached_file(&mut self, local_id: &str, bytes: &[u8]) {
+    pub(super) fn keep_attached_file(&mut self, local_id: &str, bytes: Arc<[u8]>) {
         self.draft_keeper.files.keep_file(local_id, bytes);
     }
 
     fn unsent(&mut self) -> ServerDrafts {
         let now = self.adjusted_epoch_ms();
+        let mut live_ready_ids = HashSet::new();
         for attachment in self
             .composer_attachments
             .iter()
@@ -126,9 +127,13 @@ impl AppState {
             .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
         {
             if let ComposerAttachmentStatus::Ready(id) = &attachment.status {
+                live_ready_ids.insert(id.clone());
                 self.draft_keeper.uploaded_at.entry(id.clone()).or_insert(now);
             }
         }
+        self.draft_keeper
+            .uploaded_at
+            .retain(|id, _| live_ready_ids.contains(id));
 
         let mut unsent = ServerDrafts::default();
         for (thread_id, content) in self.composer_drafts.main() {
@@ -405,12 +410,12 @@ impl AppState {
                 .then(|| self.draft_keeper.files.read_file(&file.local_id))
                 .flatten();
             let is_gone = on_server.is_none() && bytes.is_none();
-            let bytes = bytes.filter(|_| is_image);
+            let bytes: Option<Arc<[u8]>> = bytes.filter(|_| is_image).map(Arc::from);
             let preview = bytes.as_ref().map(|bytes| {
-                let preview = self.image_cache.load_scaled(bytes.clone(), 96.0, 2.0);
+                let preview = self.image_cache.load_scaled(Arc::clone(bytes), 96.0, 2.0);
                 for key in std::iter::once(&file.local_id).chain(&on_server) {
-                    self.attachment_previews.insert(key.clone(), preview.clone());
-                    self.cache_attachment_raw_bytes(key.clone(), bytes.clone());
+                    self.cache_attachment_preview(key.clone(), preview.clone());
+                    self.cache_attachment_raw_bytes(key.clone(), Arc::clone(bytes));
                 }
                 preview
             });
@@ -469,7 +474,7 @@ impl AppState {
                     kind: file.kind,
                     name: file.name,
                     mime_type: file.mime_type,
-                    bytes,
+                    bytes: Arc::from(bytes),
                 });
             }
         }

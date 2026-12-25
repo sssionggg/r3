@@ -176,21 +176,21 @@ pub(super) enum PendingRpc {
     ArchivedThreads,
     LaunchThread {
         requested_thread_id: Option<String>,
-        link_pr: Option<ResolvedThreadPr>,
+        link_pr: Option<Box<ResolvedThreadPr>>,
     },
     SendMessage {
         thread_id: String,
         message_id: String,
-        draft: MessageDraft,
+        draft: Box<MessageDraft>,
     },
     EditQueuedRun {
         thread_id: String,
-        previous: QueuedRunItem,
-        draft: MessageDraft,
+        previous: Box<QueuedRunItem>,
+        draft: Box<MessageDraft>,
     },
     ChangeQueue {
         thread_id: String,
-        change: QueueChange,
+        change: Box<QueueChange>,
     },
     ForkThread {
         source_thread_id: String,
@@ -206,7 +206,7 @@ pub(super) enum PendingRpc {
         title: String,
         initial_prompt: Option<String>,
         from_composer: bool,
-        model_selection: Option<ModelSelection>,
+        model_selection: Option<Box<ModelSelection>>,
         runtime_mode: Option<String>,
     },
     GetTurnItem { item_id: String },
@@ -312,7 +312,7 @@ pub(super) enum PendingRpc {
     IssueDetail { key: String, generation: u64 },
     UsageSummary {
         recap_id: Option<uuid::Uuid>,
-        bounds: UsageWindowBounds,
+        bounds: Box<UsageWindowBounds>,
     },
     ProviderLimits,
     SaveScheduledTask,
@@ -326,7 +326,7 @@ pub(super) enum PendingRpc {
     CreateAttachmentUploadUrl {
         local_id: String,
         mime_type: String,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
     },
     CreateAssetUrl {
         cache_key: String,
@@ -515,9 +515,12 @@ impl Session {
 
     pub(super) fn reset_ws_transport_state(&mut self) {
         self.fail_awaited();
+        self.drain_orphaned_rpcs();
         self.frame_assembler.reset();
         self.byte_windowed_reqs.clear();
         self.acked_chunks_by_req.clear();
+        self.interrupted_req_ids.clear();
+        self.queued_run_ids.clear();
         self.config_sub_id = None;
         // A stream of the lost socket can't be interrupted on the next one.
         self.browser_tabs_sub_id = None;
@@ -624,6 +627,43 @@ impl Session {
         Ok(req_id)
     }
 
+    pub(super) fn call_rpc_ref(
+        &mut self,
+        prefix: &str,
+        method: &str,
+        payload: &Value,
+        pending: Option<PendingRpc>,
+    ) -> Result<String, String> {
+        #[derive(serde::Serialize)]
+        struct RpcRequestRef<'a> {
+            #[serde(rename = "_tag")]
+            tag_kind: &'static str,
+            id: &'a str,
+            tag: &'a str,
+            payload: &'a Value,
+            headers: &'a [(String, String)],
+        }
+        let req_id = self.next_id(prefix);
+        if is_byte_windowed_stream(method) {
+            self.byte_windowed_reqs.insert(req_id.clone());
+        }
+        let env = RpcRequestRef {
+            tag_kind: "Request",
+            id: &req_id,
+            tag: method,
+            payload,
+            headers: &[],
+        };
+        if let Err(err) = self.send_ws_json(&env) {
+            self.byte_windowed_reqs.remove(&req_id);
+            return Err(err);
+        }
+        if let Some(p) = pending {
+            self.pending_rpcs.insert(req_id.clone(), p);
+        }
+        Ok(req_id)
+    }
+
     pub(super) fn dispatch_command(&mut self, command: Value, toast: Option<String>) -> Result<(), String> {
         self.call_rpc(
             "cmd",
@@ -712,8 +752,9 @@ impl Session {
 
     pub(super) fn interrupt_stream(&mut self, old_id: String) {
         self.clear_stream_tracking(&old_id);
-        self.interrupted_req_ids.insert(old_id.clone());
-        let _ = self.send_ws_json(&RpcInterruptEnvelope::new(old_id));
+        if self.send_ws_json(&RpcInterruptEnvelope::new(old_id.clone())).is_ok() {
+            self.interrupted_req_ids.insert(old_id);
+        }
     }
 
     fn sub_slot_mut(&mut self, slot: SubSlot) -> &mut Option<String> {

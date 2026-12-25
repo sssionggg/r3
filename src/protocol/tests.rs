@@ -106,7 +106,7 @@ fn extracts_timeline_with_approvals_todos_and_fallbacks() {
 
     assert_eq!(timeline.len(), 3);
     assert!(matches!(&timeline[0], TimelineItem::UserMessage { text, .. } if text == "Hello from fallback"));
-    assert!(matches!(&timeline[1], TimelineItem::ApprovalRequest { request_id, .. } if request_id == "req-1"));
+    assert!(matches!(&timeline[1], TimelineItem::ApprovalRequest(req) if req.request_id == "req-1"));
     assert!(matches!(&timeline[2], TimelineItem::TodoList { steps, .. } if steps.len() == 2));
 }
 
@@ -497,4 +497,105 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
     assert!(clean.contains("bearer [REDACTED]"), "{clean}");
     assert!(clean.contains("Basic [REDACTED]"), "{clean}");
     assert!(clean.contains("DPoP [REDACTED]"), "{clean}");
+}
+
+#[test]
+fn socket_frame_assembler_borrows_unsplit_and_drops_capacity_on_reset_or_overflow() {
+    use std::borrow::Cow;
+
+    let mut asm = SocketFrameAssembler::default();
+    let single = r#"{"_tag":"Exit","requestId":"1"}"#;
+    let out = asm.push_frame(single).expect("single frame");
+    assert!(matches!(out, Cow::Borrowed(_)), "unsplit frame must borrow zero-copy");
+    assert_eq!(out.as_ref(), single);
+
+    // Split frame reassembles as Owned.
+    assert!(asm.push_frame("\u{001e}{\"a\":").is_none());
+    let joined = asm.push_frame("123}").expect("split frame");
+    assert!(matches!(joined, Cow::Owned(_)));
+    assert_eq!(joined.as_ref(), r#"{"a":123}"#);
+
+    // Subsequent single frame borrows again after buffer is taken.
+    let again = asm.push_frame("{\"ok\":true}").expect("second single frame");
+    assert!(matches!(again, Cow::Borrowed(_)));
+
+    // Reset clears partial state cleanly.
+    assert!(asm.push_frame("\u{001e}partial").is_none());
+    asm.reset();
+    let after_reset = asm.push_frame("{\"clean\":1}").expect("after reset");
+    assert!(matches!(after_reset, Cow::Borrowed(_)));
+    assert_eq!(after_reset.as_ref(), r#"{"clean":1}"#);
+
+    // Overflow drops accumulated buffer and ignores remainder until next unprefixed frame.
+    let big_part = format!("\u{001e}{}", "x".repeat(MAX_ASSEMBLED_WS_FRAME_BYTES / 2 + 16));
+    assert!(asm.push_frame(&big_part).is_none());
+    assert!(asm.push_frame(&big_part).is_none());
+    assert!(asm.push_frame("tail").is_none(), "overflowed message must be discarded");
+    let recovered = asm.push_frame("{\"after_overflow\":true}").expect("recovered");
+    assert!(matches!(recovered, Cow::Borrowed(_)));
+}
+
+#[test]
+fn streaming_canonical_json_digest_matches_reference_utf16_fnv1a() {
+    fn reference_canonical(v: &Value) -> String {
+        match v {
+            Value::Array(items) => {
+                let parts: Vec<String> = items.iter().map(reference_canonical).collect();
+                format!("[{}]", parts.join(","))
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                let parts: Vec<String> = keys
+                    .into_iter()
+                    .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), reference_canonical(&map[k])))
+                    .collect();
+                format!("{{{}}}", parts.join(","))
+            }
+            _ => serde_json::to_string(v).unwrap(),
+        }
+    }
+    fn reference_digest(v: &Value) -> String {
+        let canonical = reference_canonical(v);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for unit in canonical.encode_utf16() {
+            for b in unit.to_le_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        format!("{h:016x}")
+    }
+
+    let a = json!({
+        "z": [true, false, null, -42, 3.5],
+        "a": "quote\"slash\\ctrl\x00\x08\x0c\n\r\t\x1f",
+        "unicode": "café 日本語 🚀🧪",
+        "nested": { "b": 2, "a": 1 }
+    });
+    let b = json!({
+        "nested": { "a": 1, "b": 2 },
+        "unicode": "café 日本語 🚀🧪",
+        "a": "quote\"slash\\ctrl\x00\x08\x0c\n\r\t\x1f",
+        "z": [true, false, null, -42, 3.5]
+    });
+    assert_eq!(canonical_json_digest(&a), reference_digest(&a));
+    assert_eq!(canonical_json_digest(&a), canonical_json_digest(&b));
+
+    let cfg = json!({
+        "cwd": "/tmp",
+        "providers": [{ "provider": "codex", "enabled": true, "checkedAt": "2026-01-01T00:00:00Z" }],
+        "keybindings": [],
+        "serverTime": 1_700_000_000_000u64,
+        "hostPressure": { "memory": "high" }
+    });
+    let cfg_same = json!({
+        "cwd": "/tmp",
+        "providers": [{ "enabled": true, "provider": "codex" }],
+        "keybindings": []
+    });
+    assert_eq!(
+        server_config_snapshot_digest(&cfg),
+        server_config_snapshot_digest(&cfg_same),
+    );
 }

@@ -165,8 +165,8 @@ impl UsageActivity {
             if let Some(id) = thread.latest_run_id.as_deref().filter(|id| !id.is_empty())
                 && thread.status != "rolled_back"
                 && !thread.is_working_or_waiting()
-                && let Some(end) = thread.latest_run_completed_at.as_ref()
-                && s.observed_completed_at.get(&thread.id) != Some(end)
+                && let Some(end) = thread.latest_run_completed_at.as_deref()
+                && s.observed_completed_at.get(&thread.id).map(String::as_str) != Some(end)
                 && let Some(interval) =
                     RunInterval::new(thread.latest_run_started_at.as_deref(), Some(end))
             {

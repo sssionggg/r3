@@ -311,10 +311,10 @@ fn the_inbox_has_threads_that_never_loaded_and_drops_what_was_answered_elsewhere
         thread.pending_runtime_request = None;
         if thread.id == ASKING {
             thread.status = "waiting".to_owned();
-            thread.pending_runtime_request = Some(PendingRuntimeRequestSummary {
+            thread.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
                 request_id: "req-9".to_owned(),
                 request_kind: None,
-            });
+            }));
         }
     }
     let items = state.attention_items();
@@ -505,7 +505,7 @@ fn a_group_is_snoozed_for_what_is_typed() {
     let (mut state, sent) = live();
     let group = crate::protocol::ThreadGroup { id: "g1".to_owned(), name: "Relay".to_owned() };
     for thread in state.threads.iter_mut().filter(|t| t.id == QUIET || t.id == PINNED) {
-        thread.group = Some(group.clone());
+        thread.group = Some(Box::new(group.clone()));
         thread.status = "idle".to_owned();
     }
     let mut rt = runtime(state);
@@ -852,15 +852,15 @@ fn stale_inactive_approval_cannot_be_reviewed_from_inbox() {
     // Inactive thread's shell moved to req-new, while cached timeline still holds stale req-old.
     if let Some(t) = state.threads.iter_mut().find(|t| t.id == QUIET) {
         t.status = "waiting".into();
-        t.pending_runtime_request = Some(PendingRuntimeRequestSummary {
+        t.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
             request_id: "req-new".into(),
             request_kind: Some("command".into()),
-        });
+        }));
     }
     state.timelines.insert(
         QUIET.into(),
         vec![
-            TimelineItem::ApprovalRequest {
+            TimelineItem::ApprovalRequest(Box::new(crate::protocol::ApprovalRequestItem {
                 id: "item-old".into(),
                 request_id: "req-old".into(),
                 request_kind: "command".into(),
@@ -868,8 +868,8 @@ fn stale_inactive_approval_cannot_be_reviewed_from_inbox() {
                 reason: None,
                 status: "pending".into(),
                 options: None,
-            },
-            TimelineItem::SecretRequest {
+            })),
+            TimelineItem::SecretRequest(Box::new(crate::protocol::SecretRequestItem {
                 id: "sec-old".into(),
                 label: "OLD_KEY".into(),
                 reason: "stale".into(),
@@ -878,7 +878,7 @@ fn stale_inactive_approval_cannot_be_reviewed_from_inbox() {
                 url: None,
                 fields: Vec::new(),
                 status: "pending".into(),
-            },
+            })),
         ],
     );
     let items = state.attention_items();
@@ -938,7 +938,7 @@ fn moving_and_undoing_keyless_pinned_threads_persists_order_keys() {
     // Put two keyless pinned threads at the top so moving + undoing tests keyless pin undo persistence.
     for (idx, id) in [PINNED, QUIET].iter().enumerate() {
         if let Some(t) = state.threads.iter_mut().find(|t| t.id == *id) {
-            t.pinned_at = Some(format!("2026-12-20T0{idx}:00:00Z"));
+            t.pinned_at = Some(format!("2026-12-20T0{idx}:00:00Z").into());
             t.pin_order_key = None;
         }
     }

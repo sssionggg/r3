@@ -758,8 +758,8 @@ pub(crate) fn make_resolved_pr_link(pr: &PullRequestEntry) -> crate::protocol::R
         base_branch: Some(pr.base_branch.clone()),
         checks_state: pr.checks_state.clone(),
         review_decision: pr.review_decision.clone(),
-        additions: Some(pr.additions),
-        deletions: Some(pr.deletions),
+        additions: Some(pr.additions as usize),
+        deletions: Some(pr.deletions as usize),
     }
 }
 
@@ -1564,7 +1564,10 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
         &rel,
     );
     crate::ui::custom::memo(issue_row_key(issue), ver, || {
-        let (pick, start) = (issue.clone(), issue.clone());
+        let pick_scope = issue.scope.clone();
+        let pick_key = issue.key.clone();
+        let start_scope = issue.scope.clone();
+        let start_key = issue.key.clone();
         let mut facts = vec![issue.display_key.clone(), project.clone()];
         match issue.comment_count {
             0 => {}
@@ -1599,10 +1602,18 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
             .gap(9.0)
             .radius(8.0)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let Some(entry) = s
+                    .issues
+                    .iter()
+                    .find(|i| i.scope == pick_scope && i.key == pick_key)
+                    .cloned()
+                else {
+                    return;
+                };
                 let mods = tx.mods();
-                match safe_external_url(&pick.url) {
+                match safe_external_url(&entry.url) {
                     Some(url) if mods.cmd || mods.ctrl => open_external_url(&url),
-                    _ => s.open_issue(&pick),
+                    _ => s.open_issue(&entry),
                 }
             })
             .child(row().pt(5.0).child(status_dot(if is_closed(issue) {
@@ -1645,7 +1656,16 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
                     .control_size(ControlSize::Small)
                     .variant(IconButtonVariant::GhostMuted)
                     .disabled(!can_operate)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.start_issue_thread(&start, tx))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if let Some(entry) = s
+                            .issues
+                            .iter()
+                            .find(|i| i.scope == start_scope && i.key == start_key)
+                            .cloned()
+                        {
+                            s.start_issue_thread(&entry, tx);
+                        }
+                    })
                     .build(k)
                     .shrink_by(0.0),
                 format!("issue-start/{}/{}", issue.scope, issue.key),

@@ -131,7 +131,11 @@ impl AppState {
         self.close_workspace_file();
         self.clear_file_search_results();
         if !self.is_demo() {
-            self.file_entries.clear();
+            if self.file_entries.capacity() > 1024 {
+                self.file_entries = Vec::new();
+            } else {
+                self.file_entries.clear();
+            }
             self.file_entries_cwd = None;
         }
         self.file_index_requested = None;
@@ -143,6 +147,7 @@ impl AppState {
         self.selected_file = None;
         self.selected_file_cwd = None;
         self.selected_file_contents = Rc::from("");
+        self.file_editor = TextEdit::new("");
         self.selected_file_loading = false;
         self.selected_file_error = None;
         self.selected_file_truncated = false;
@@ -332,7 +337,7 @@ impl AppState {
             status.ref_name = Some(branch.clone());
         }
         if let Some(thr) = self.active_thread_mut() {
-            thr.branch = Some(branch.clone());
+            thr.branch = Some(Box::<str>::from(branch.as_str()));
         }
         self.set_notice_banner(format!("Switched branch to {branch}"));
     }

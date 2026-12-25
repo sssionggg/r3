@@ -374,7 +374,7 @@ impl AppState {
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
             t.project_id = project.id.clone();
             if t.model_selection.model.is_empty() {
-                t.model_selection = model;
+                *t.model_selection = model;
             }
         }
         let use_worktree = !self.is_project_scratch(&project) && self.new_thread_worktree;
@@ -406,12 +406,12 @@ impl AppState {
                 .find(|p| p.id == t.project_id)
                 .map(|p| p.workspace_root.clone())
                 .unwrap_or_default();
-            t.branch = Some(if next {
-                "worktree/new-task".to_owned()
+            t.branch = Some(Box::<str>::from(if next {
+                "worktree/new-task"
             } else {
-                "main".to_owned()
-            });
-            t.worktree_path = next.then(|| format!("{root}-wt"));
+                "main"
+            }));
+            t.worktree_path = next.then(|| format!("{root}-wt").into_boxed_str());
         }
         self.sync_active_workspace();
         self.request_focus_composer();
@@ -721,13 +721,13 @@ impl AppState {
             id: spec.id.clone(),
             project_id: spec.project_id.clone(),
             title: spec.title.clone(),
-            model_selection: spec.model_selection.clone(),
+            model_selection: Box::new(spec.model_selection.clone()),
             runtime_mode: spec.runtime_mode.clone(),
             interaction_mode: "default".to_owned(),
-            branch: spec.branch,
-            worktree_path: spec.worktree_path,
-            group: spec.group.clone(),
-            lineage: spec.lineage,
+            branch: spec.branch.map(String::into_boxed_str),
+            worktree_path: spec.worktree_path.map(String::into_boxed_str),
+            group: spec.group.clone().map(Box::new),
+            lineage: spec.lineage.map(Box::new),
             status: if live {
                 "starting".to_owned()
             } else {
@@ -801,7 +801,7 @@ impl AppState {
     /// Ensures `parent` belongs to a sidebar thread group (assigning and syncing a new one if
     /// needed) and returns that group.
     fn ensure_parent_thread_group(&mut self, parent: &ThreadShell) -> ThreadGroup {
-        if let Some(group) = parent.group.clone() {
+        if let Some(group) = parent.group.as_deref().cloned() {
             return group;
         }
         let group = ThreadGroup {
@@ -813,7 +813,7 @@ impl AppState {
             },
         };
         if let Some(p_mut) = self.threads.iter_mut().find(|t| t.id == parent.id) {
-            p_mut.group = Some(group.clone());
+            p_mut.group = Some(Box::new(group.clone()));
         }
         self.send_live_for_thread(
             &parent.id,
@@ -1016,20 +1016,19 @@ impl AppState {
             id: id.clone(),
             project_id: project.id,
             title,
-            model_selection,
+            model_selection: Box::new(model_selection),
             runtime_mode,
             interaction_mode: "default".to_owned(),
             branch: (!live).then(|| {
-                if use_worktree {
+                Box::<str>::from(if use_worktree {
                     "worktree/new-task"
                 } else {
                     "main"
-                }
-                .to_owned()
+                })
             }),
             worktree_path: (!live && use_worktree)
-                .then(|| format!("{}-wt", project.workspace_root)),
-            group,
+                .then(|| format!("{}-wt", project.workspace_root).into_boxed_str()),
+            group: group.map(Box::new),
             status: "idle".to_owned(),
             updated_at: now.clone(),
             created_at: now,
@@ -1256,6 +1255,7 @@ impl AppState {
         self.sync_worktree_setup_subscription(&thread_id);
         self.request_focus_composer();
         self.sync_right_panel_pane();
+        self.item_details.clear_in_diff();
         self.mark_diff_dirty();
         self.prefetch_thread_media(&thread_id);
         self.ensure_active_workspace_snapshot(false);
@@ -1277,6 +1277,10 @@ impl AppState {
         } else {
             None
         };
+        if self.timelines.contains_key(&thread_id) {
+            self.touch_timeline_lru(&thread_id);
+            self.prune_timelines();
+        }
         if self.connection.is_live() && !is_local_draft {
             if !self.timelines.contains_key(&thread_id) {
                 self.loading_threads.insert(thread_id.clone());
@@ -1787,7 +1791,7 @@ impl AppState {
                     url,
                     source: "manual".to_owned(),
                     linked_at: now_iso8601_utc(),
-                    snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                    snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                         state: pr.state,
                         title: pr.title,
                         head_branch: pr.head_branch,
@@ -1799,7 +1803,7 @@ impl AppState {
                         review_decision: pr.review_decision,
                         checks_state: pr.checks_state,
                         mergeability: None,
-                    }),
+                    })),
                 },
             );
         }
@@ -1936,7 +1940,7 @@ impl AppState {
                 self.send_live(ClientCommand::SendMessage {
                     thread_id: thread_id.clone(),
                     message_id: msg_id,
-                    draft,
+                    draft: Box::new(draft),
                     model_selection,
                     title_seed,
                     dispatch_mode: None,
@@ -2014,7 +2018,7 @@ impl AppState {
             if let Some(ref p) = parent {
                 let grp = self.ensure_parent_thread_group(p);
                 let ms = if !p.model_selection.model.is_empty() {
-                    p.model_selection.clone()
+                    (*p.model_selection).clone()
                 } else {
                     self.preferred_new_thread_model(&project)
                 };
@@ -2116,7 +2120,7 @@ impl AppState {
         };
         let group = self.ensure_parent_thread_group(&parent);
         let model_selection = if !parent.model_selection.model.is_empty() {
-            parent.model_selection.clone()
+            (*parent.model_selection).clone()
         } else {
             self.preferred_new_thread_model(&project)
         };
@@ -2139,9 +2143,9 @@ impl AppState {
                         .and_then(|p| p.head_branch.as_deref())
                         .filter(|b| !b.is_empty())
                 {
-                    thr.branch = Some(head.to_owned());
+                    thr.branch = Some(Box::<str>::from(head));
                 }
-                thr.lineage = Some(ThreadLineage::fork_of(&parent));
+                thr.lineage = Some(Box::new(ThreadLineage::fork_of(&parent)));
             }
             if let Some(pr) = pr_link.as_ref() {
                 self.record_pr_quick_fix_thread(pr, tid);

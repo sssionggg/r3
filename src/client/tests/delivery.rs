@@ -38,6 +38,8 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "preview.open",
     "preview.close",
     "subscribeDiscoveredLocalServers",
+    "attachments.createUploadUrl",
+    "assets.createUrl",
 ];
 
 /// How the mock server treats one RPC.
@@ -226,7 +228,7 @@ impl Client {
         self.send(ClientCommand::SendMessage {
             thread_id: "thr-1".to_owned(),
             message_id: format!("msg-{text}"),
-            draft: MessageDraft::text_only(ComposerKind::Main, text.to_owned()),
+            draft: Box::new(MessageDraft::text_only(ComposerKind::Main, text.to_owned())),
             model_selection: None,
             title_seed: None,
             dispatch_mode: None,
@@ -335,7 +337,10 @@ fn queue_changes_survive_a_lost_connection() {
         steer,
         QueueChange::Resume,
     ] {
-        client.send(ClientCommand::ChangeQueue { thread_id: "thr-1".to_owned(), change });
+        client.send(ClientCommand::ChangeQueue {
+            thread_id: "thr-1".to_owned(),
+            change: Box::new(change),
+        });
     }
     client.wait_ws_live();
 
@@ -370,14 +375,14 @@ fn a_queue_change_that_fails_gives_the_message_back() {
     let mut client = Client::serve(|_, _, _| Answer::fail_msg("Run is not queued"));
     let failed = |ev: &ClientEvent| match ev {
         ClientEvent::QueueChangeFailed { change, error, .. } => {
-            Some((change.clone(), error.clone()))
+            Some(((**change).clone(), error.clone()))
         }
         _ => None,
     };
     let change = QueueChange::Cancel(queued("run-1"));
     let cancel = || ClientCommand::ChangeQueue {
         thread_id: "thr-1".to_owned(),
-        change: change.clone(),
+        change: Box::new(change.clone()),
     };
     client.send(cancel());
     assert_eq!(client.wait(failed), (change.clone(), "Run is not queued".to_owned()));
@@ -445,7 +450,7 @@ fn save(replaces: Option<&str>) -> FileSave {
     FileSave {
         cwd: "/repo".to_owned(),
         relative_path: "src/lib.rs".to_owned(),
-        contents: "mine\n".to_owned(),
+        contents: std::sync::Arc::from("mine\n"),
         replaces: replaces.map(|text| vec![file_content_revision(text)]),
     }
 }
@@ -686,13 +691,13 @@ fn comments_on_lines_travel_as_records_the_message_refers_to() {
     client.send_message(&text);
     client.send(ClientCommand::EditQueuedRun {
         thread_id: "thr-1".to_owned(),
-        previous: queued("run-1"),
-        draft: MessageDraft::text_only(ComposerKind::Main, text.clone()),
+        previous: Box::new(queued("run-1")),
+        draft: Box::new(MessageDraft::text_only(ComposerKind::Main, text.clone())),
     });
     client.send(ClientCommand::EditQueuedRun {
         thread_id: "thr-1".to_owned(),
-        previous: queued("run-1"),
-        draft: MessageDraft::text_only(ComposerKind::Main, "Later".to_owned()),
+        previous: Box::new(queued("run-1")),
+        draft: Box::new(MessageDraft::text_only(ComposerKind::Main, "Later".to_owned())),
     });
     let sent = client.wait_for_rpcs(3);
     let mut ids = Vec::new();

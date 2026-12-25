@@ -22,13 +22,9 @@ pub(super) fn request_card(
     let c = &k.c;
     let thread = feed.thread;
     let (id, request_id, status, title) = match item {
-        TimelineItem::ApprovalRequest {
-            id,
-            request_id,
-            status,
-            request_kind,
-            ..
-        } => (id, request_id, status, approval_title(request_kind)),
+        TimelineItem::ApprovalRequest(req) => {
+            (&req.id, &req.request_id, &req.status, approval_title(&req.request_kind))
+        }
         TimelineItem::UserInputRequest {
             id,
             request_id,
@@ -62,7 +58,7 @@ pub(super) fn request_card(
             .is_some_and(|(active_key, _, _, _)| active_key == key);
     let (enabled, state) = request_state(s, &key, status);
     let enabled = enabled && thread.is_some();
-    let glyph = if matches!(item, TimelineItem::ApprovalRequest { .. }) {
+    let glyph = if matches!(item, TimelineItem::ApprovalRequest(_)) {
         &ICON_SHIELD
     } else {
         &ICON_COMPOSE
@@ -70,13 +66,8 @@ pub(super) fn request_card(
     let mut card = super::items::request_card(id, pending && !handled_by_composer, k)
         .min_w(0.0)
         .child(request_header(glyph, title, pending, state, k));
-    if let TimelineItem::ApprovalRequest {
-        prompt,
-        reason,
-        request_kind,
-        ..
-    } = item
-    {
+    if let TimelineItem::ApprovalRequest(req) = item {
+        let (prompt, reason, request_kind) = (&req.prompt, &req.reason, &req.request_kind);
         card = card.child(
             el().w_full()
                 .px(10.0)

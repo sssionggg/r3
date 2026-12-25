@@ -110,7 +110,7 @@ fn new_task_model_trigger(s: &AppState, k: &Kit) -> El {
     let bound = s.edited_task_bound_thread_id().is_some();
     let current = s
         .edited_task_bound_thread()
-        .map(|t| t.model_selection.clone())
+        .map(|t| (*t.model_selection).clone())
         .filter(|m| !m.model.is_empty())
         .or_else(|| s.new_task_model());
     let display = if bound && s.edited_task_bound_thread().is_none() {

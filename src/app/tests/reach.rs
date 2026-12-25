@@ -126,7 +126,7 @@ fn agent(id: &str, text: &str) -> TimelineItem {
 
 fn command(id: &str, lines: usize, exit_code: i32) -> TimelineItem {
     let printed: Vec<String> = (1..=lines).map(|n| format!("row-{n:03}")).collect();
-    TimelineItem::CommandExecution {
+    TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
         id: id.to_owned(),
         title: None,
         command: "cargo test".to_owned(),
@@ -137,12 +137,12 @@ fn command(id: &str, lines: usize, exit_code: i32) -> TimelineItem {
         running: false,
         started_at: Some(AT.to_owned()),
         updated_at: Some(AT.to_owned()),
-    }
+    }))
 }
 
 fn change(id: &str, path: &str, lines: usize) -> TimelineItem {
     let added: String = (1..=lines).map(|n| format!("+added {n}\n")).collect();
-    TimelineItem::FileChange {
+    TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
         id: id.to_owned(),
         file_name: path.to_owned(),
         additions: lines,
@@ -155,7 +155,7 @@ fn change(id: &str, path: &str, lines: usize) -> TimelineItem {
         diff_from: None,
         started_at: None,
         updated_at: None,
-    }
+    }))
 }
 
 fn patch(files: usize, lines: usize) -> String {
@@ -350,20 +350,22 @@ fn quoting_keeps_every_line() {
 #[test]
 fn a_subagent_that_asks_or_fails_is_not_shown_as_done() {
     let (mut state, _sent) = live();
-    let row = |id: &str, child: &str, status: &str| TimelineItem::Subagent {
-        id: id.to_owned(),
-        subagent_id: None,
-        title: format!("Task {id}"),
-        status: status.to_owned(),
-        driver: Some("codex".to_owned()),
-        provider_instance_id: None,
-        origin: None,
-        child_thread_id: Some(child.to_owned()),
-        progress: None,
-        summary: None,
-        started_at: Some(AT.to_owned()),
-        completed_at: Some(AT.to_owned()),
-        updated_at: None,
+    let row = |id: &str, child: &str, status: &str| {
+        TimelineItem::Subagent(Box::new(crate::protocol::SubagentItem {
+            id: id.to_owned(),
+            subagent_id: None,
+            title: format!("Task {id}"),
+            status: status.to_owned(),
+            driver: Some("codex".to_owned()),
+            provider_instance_id: None,
+            origin: None,
+            child_thread_id: Some(child.to_owned()),
+            progress: None,
+            summary: None,
+            started_at: Some(AT.to_owned()),
+            completed_at: Some(AT.to_owned()),
+            updated_at: None,
+        }))
     };
     let child = |state: &AppState, id: &str| {
         let mut child = state.thread_by_id(OTHER).unwrap().clone();
@@ -393,7 +395,7 @@ fn a_subagent_that_asks_or_fails_is_not_shown_as_done() {
     let asks: crate::protocol::PendingRuntimeRequestSummary =
         serde_json::from_value(serde_json::json!({ "requestKind": "command" })).unwrap();
     rt.update(|s, _| {
-        s.thread_by_id_mut("child-asking").unwrap().pending_runtime_request = Some(asks);
+        s.thread_by_id_mut("child-asking").unwrap().pending_runtime_request = Some(Box::new(asks));
     });
     settle(&mut rt);
     assert!(rt.find("subagent-asks/s-asking").is_some());
@@ -843,7 +845,7 @@ fn a_picture_is_found_by_the_thread_it_is_from() {
     let arrives = |state: &mut AppState| {
         state.apply_event(ClientEvent::ThreadItemUpserted {
             thread_id: OTHER.to_owned(),
-            item: agent("a", &format!("Look:\n\n![The panel]({shot})\n")),
+            item: Box::new(agent("a", &format!("Look:\n\n![The panel]({shot})\n"))),
             run_id: None,
         });
         commands(&sent).iter().any(
@@ -870,7 +872,7 @@ fn a_picture_is_found_by_the_thread_it_is_from() {
 
 #[test]
 fn blank_diff_lines_render_without_panicking() {
-    let item = TimelineItem::FileChange {
+    let item = TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
         id: "fc-blank".to_owned(),
         file_name: "src/lib.rs".to_owned(),
         additions: 1,
@@ -881,7 +883,7 @@ fn blank_diff_lines_render_without_panicking() {
         diff_from: None,
         started_at: None,
         updated_at: None,
-    };
+    }));
     let rt = showing(vec![user("u-blank", "Edit"), item]);
     assert!(says(&rt, "src/lib.rs"));
 }
@@ -898,7 +900,7 @@ fn switching_environments_clears_sidebar_search_without_leaking_query() {
     state.apply_event(ClientEvent::Connected {
         base_url: "http://127.0.0.1:4884".to_owned(),
         bearer_token: "tok".to_owned(),
-        descriptor: other_env,
+        descriptor: Box::new(other_env),
         ws_live: true,
         paired_over_https: false,
         via_t3_connect: false,

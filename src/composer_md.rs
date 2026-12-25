@@ -718,19 +718,35 @@ fn render_inline_html(text: &str, start: usize, end: usize, marks: &[MarkRange])
 }
 
 /// Syntax-highlight contiguous `Block::Code` runs inside a composer `TextArea`.
+/// Cached in a small thread-local LRU keyed on text + code-paragraph spans + theme palette so
+/// non-typing redraws (cursor blink, hover, streaming in the timeline) skip re-highlighting.
 pub fn code_block_highlight_spans(edit: &TextEdit, k: &Kit) -> Vec<Span> {
     if edit.is_plain() || !edit.blocks().contains(&Block::Code) {
         return Vec::new();
     }
+    type SyntaxThemeSlot = Option<(u64, SyntaxTheme)>;
+    type CodeHighlightCache = Vec<(u64, Vec<Span>)>;
     thread_local! {
-        static THEMES: RefCell<(Option<SyntaxTheme>, Option<SyntaxTheme>)> =
+        static THEMES: RefCell<(SyntaxThemeSlot, SyntaxThemeSlot)> =
             const { RefCell::new((None, None)) };
-        static LAST: RefCell<Option<(u64, Vec<Span>)>> = const { RefCell::new(None) };
+        static CACHE: RefCell<CodeHighlightCache> = const { RefCell::new(Vec::new()) };
     }
     let dark = is_dark(k);
+    let color_key = |c: rune::Color| [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()];
+    let mut th = FastHasher::new();
+    (
+        dark,
+        color_key(k.c.bg_base),
+        color_key(k.c.text_base),
+        color_key(k.c.text_accent),
+        color_key(k.c.success.fg),
+        color_key(k.c.warning.fg),
+    )
+        .hash(&mut th);
+    let theme_key = th.finish();
     let paras = edit.paragraphs();
     let mut h = FastHasher::new();
-    dark.hash(&mut h);
+    theme_key.hash(&mut h);
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < paras.len() {
@@ -750,21 +766,26 @@ pub fn code_block_highlight_spans(edit: &TextEdit, k: &Kit) -> Vec<Span> {
         i += 1;
     }
     let key = h.finish();
-    if let Some(hit) = LAST.with(|c| {
-        c.borrow()
-            .as_ref()
-            .filter(|(cached_key, _)| *cached_key == key)
-            .map(|(_, spans)| spans.clone())
+    if let Some(hit) = CACHE.with(|c| {
+        let mut entries = c.borrow_mut();
+        if let Some(pos) = entries.iter().position(|(cached_key, _)| *cached_key == key) {
+            let entry = entries.remove(pos);
+            let spans = entry.1.clone();
+            entries.push(entry);
+            Some(spans)
+        } else {
+            None
+        }
     }) {
         return hit;
     }
     let out = THEMES.with(|themes| {
         let mut slot = themes.borrow_mut();
-        let theme = if dark {
-            slot.0.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-        } else {
-            slot.1.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-        };
+        let entry = if dark { &mut slot.0 } else { &mut slot.1 };
+        if entry.as_ref().is_none_or(|(tk, _)| *tk != theme_key) {
+            *entry = Some((theme_key, SyntaxTheme::from_kit(k)));
+        }
+        let theme = &entry.as_ref().unwrap().1;
         let mut out = Vec::new();
         for (start, end) in ranges {
             if let Some(code) = edit.text.get(start..end) {
@@ -775,7 +796,13 @@ pub fn code_block_highlight_spans(edit: &TextEdit, k: &Kit) -> Vec<Span> {
         }
         out
     });
-    LAST.with(|c| *c.borrow_mut() = Some((key, out.clone())));
+    CACHE.with(|c| {
+        let mut entries = c.borrow_mut();
+        if entries.len() >= 4 {
+            entries.remove(0);
+        }
+        entries.push((key, out.clone()));
+    });
     out
 }
 
@@ -809,7 +836,7 @@ fn infer_code_language(code: &str) -> Option<&'static str> {
     {
         return Some("bash");
     }
-    if trimmed.to_ascii_uppercase().starts_with("SELECT ") {
+    if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"SELECT ") {
         return Some("sql");
     }
     None
@@ -1359,5 +1386,27 @@ mod tests {
         pre_soft.insert("bulleted");
         assert!(pre_soft.soft_breaks().is_empty());
         assert_eq!(to_markdown(&pre_soft), "intro\n- bulleted");
+    }
+
+    #[test]
+    fn code_block_highlight_spans_caches_and_detects_sql_case_insensitively() {
+        assert_eq!(infer_code_language("select * from users"), Some("sql"));
+        assert_eq!(infer_code_language("  SELECT id FROM t"), Some("sql"));
+        assert_eq!(infer_code_language("selector"), None);
+
+        let dark = Kit::neutral(true);
+        let light = Kit::neutral(false);
+        let ed = TextEdit::from_parts(
+            "fn hello() -> u32 { 42 }",
+            vec![],
+            vec![Block::Code],
+        );
+        let first = code_block_highlight_spans(&ed, &dark);
+        let second = code_block_highlight_spans(&ed, &dark);
+        assert!(!first.is_empty());
+        assert_eq!(first, second, "cached spans must match uncached spans");
+        let light_spans = code_block_highlight_spans(&ed, &light);
+        assert!(!light_spans.is_empty());
+        assert_ne!(first, light_spans, "theme change must miss cache");
     }
 }

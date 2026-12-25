@@ -104,7 +104,7 @@ impl PrMutableFields<'_> {
             *self.auto_merge_enabled = sum.auto_merge_enabled;
         }
         *self.auto_merge_method = sum.auto_merge_method.clone();
-        *self.merge_queue = sum.merge_queue.clone();
+        *self.merge_queue = sum.merge_queue.as_deref().cloned();
         if !sum.updated_at.is_empty() && sum.updated_at > *self.updated_at {
             *self.updated_at = sum.updated_at.clone();
         }
@@ -146,7 +146,7 @@ fn pr_preview_from_entry(entry: &PullRequestEntry) -> PullRequestPreview {
         number: entry.number,
         title: entry.title.clone(),
         url: entry.url.clone(),
-        author: entry.author.clone(),
+        author: entry.author.as_deref().cloned(),
         state: entry.state.clone(),
         is_draft: entry.is_draft,
         created_at: String::new(),
@@ -401,6 +401,18 @@ impl AppState {
         if self.pending_diff_note.is_some() && self.is_diff_visible() {
             dirty |= self.scroll_to_pending_note(tx);
         }
+        if std::mem::take(&mut self.pending_cold_trim) {
+            tx.request_cold_trim();
+        }
+        if let Some(deadline) = self.pending_banner_wake.get() {
+            const BANNER_WAKE: rune::WakeKey = rune::WakeKey::new(0x6261_6e6e_6572_776b);
+            if now >= deadline {
+                self.pending_banner_wake.set(None);
+                tx.cancel_wake(BANNER_WAKE);
+            } else {
+                tx.wake_after_key(BANNER_WAKE, deadline - now);
+            }
+        }
         if let Some(side_tid) = self.pending_side_chat_scroll_bottom.take() {
             tx.scroll_to_bottom(format!("side-chat-scroll/{side_tid}"));
             dirty = true;
@@ -516,9 +528,21 @@ impl AppState {
         self.clear_active_tooltip();
         self.preserve_timeline_scroll_on_layout_change();
         let key = self.right_panel_scope_key();
-        let entry = self.right_panel_by_thread.entry(key).or_default();
-        entry.is_open = false;
-        entry.maximized = false;
+        let mut was_open = false;
+        if let Some(entry) = self.right_panel_by_thread.get_mut(&key) {
+            was_open = entry.is_open;
+            entry.is_open = false;
+            entry.maximized = false;
+            if entry.surfaces.is_empty() {
+                self.right_panel_by_thread.remove(&key);
+            }
+        }
+        if was_open {
+            self.pending_cold_trim = true;
+            if !self.is_diff_visible() {
+                self.item_details.clear_in_diff();
+            }
+        }
         self.side_chat_model_picker_thread = None;
         self.right_panel_add_menu_open = false;
         self.sync_right_panel_pane();
@@ -623,10 +647,13 @@ impl AppState {
                 next_active_pr = Some(pr.as_ref().clone());
             }
         }
-        let closed_panel = if entry.surfaces.is_empty() && entry.is_open {
-            entry.is_open = false;
-            entry.maximized = false;
-            true
+        let closed_panel = if entry.surfaces.is_empty() {
+            let was_open = entry.is_open;
+            self.right_panel_by_thread.remove(scope_key);
+            if was_open {
+                self.pending_cold_trim = true;
+            }
+            was_open
         } else {
             false
         };
@@ -769,7 +796,7 @@ impl AppState {
             if self.active_pr_view.as_ref().map(|v| v.key.as_str()) == Some(pr_key.as_str()) {
                 self.active_pr_view = None;
             }
-            self.cached_pr_views.remove(&pr_key);
+            self.take_cached_pr_view(&pr_key);
         }
         if surface_id == "terminal" {
             self.terminal_focused = false;
@@ -1223,7 +1250,7 @@ impl AppState {
             self.send_live(ClientCommand::SendMessage {
                 thread_id: side_thread_id.to_owned(),
                 message_id: message_id.clone(),
-                draft: MessageDraft::text_only(ComposerKind::SideChat, text.clone()),
+                draft: Box::new(MessageDraft::text_only(ComposerKind::SideChat, text.clone())),
                 model_selection,
                 title_seed,
                 dispatch_mode: None,
@@ -1540,9 +1567,9 @@ impl AppState {
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;
         if let Some(prev) = self.active_pr_view.take() {
-            self.cached_pr_views.insert(prev.key.clone(), prev);
+            self.cache_pr_view(prev);
         }
-        if let Some(cached) = self.cached_pr_views.remove(&key) {
+        if let Some(cached) = self.take_cached_pr_view(&key) {
             self.active_pr_view = Some(cached);
             return false;
         }
@@ -2098,14 +2125,16 @@ impl AppState {
                     e.number == num && !repo.is_empty() && e.repository.eq_ignore_ascii_case(repo)
                 });
             if matched {
+                let mut mq = e.merge_queue.as_deref().cloned();
                 f(&mut PrMutableFields {
                     state: &mut e.state,
                     is_draft: &mut e.is_draft,
                     auto_merge_enabled: &mut e.auto_merge_enabled,
                     auto_merge_method: &mut e.auto_merge_method,
-                    merge_queue: &mut e.merge_queue,
+                    merge_queue: &mut mq,
                     updated_at: &mut e.updated_at,
                 });
+                e.merge_queue = mq.map(Box::new);
             }
         }
     }
@@ -2130,10 +2159,43 @@ impl AppState {
         self.reconcile_pr_merge_ui();
     }
 
+    /// Stores a background PR view in `cached_pr_views`, keeping full parsed diff/activity
+    /// buffers only for the 6 most recently cached PRs and bounding total entries to 48.
+    pub(super) fn cache_pr_view(&mut self, view: OpenPullRequestView) {
+        const MAX_CACHED_PR_VIEWS: usize = 48;
+        const MAX_HEAVY_CACHED_PR_VIEWS: usize = 6;
+
+        let key = view.key.clone();
+        self.cached_pr_view_order.retain(|k| k != &key);
+        self.cached_pr_view_order.push_back(key.clone());
+        self.cached_pr_views.insert(key, view);
+
+        while self.cached_pr_views.len() > MAX_CACHED_PR_VIEWS {
+            let Some(oldest) = self.cached_pr_view_order.pop_front() else {
+                break;
+            };
+            self.cached_pr_views.remove(&oldest);
+        }
+        let len = self.cached_pr_view_order.len();
+        if len > MAX_HEAVY_CACHED_PR_VIEWS {
+            for key in self.cached_pr_view_order.iter().take(len - MAX_HEAVY_CACHED_PR_VIEWS) {
+                if let Some(v) = self.cached_pr_views.get_mut(key) {
+                    v.evict_heavy_data();
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_cached_pr_view(&mut self, key: &str) -> Option<OpenPullRequestView> {
+        self.cached_pr_view_order.retain(|k| k != key);
+        self.cached_pr_views.remove(key)
+    }
+
     /// Forgets the pull requests of a server that was left, with the replies written to them.
     pub(super) fn forget_pull_request_views(&mut self) {
         self.active_pr_view = None;
         self.cached_pr_views.clear();
+        self.cached_pr_view_order.clear();
         self.pr_page_key = None;
         self.pr_page_detail_open = false;
         self.pr_confirm_merge = None;
@@ -2184,7 +2246,7 @@ impl AppState {
             view.fallback_title = Some(entry.title.clone());
             view.fallback_state = Some(entry.state.clone());
             view.action_busy = self.pr_reviews.busy_action(&view.key);
-            self.cached_pr_views.insert(key.clone(), view);
+            self.cache_pr_view(view);
         }
         if !self.connection.is_live() {
             return;
@@ -3174,6 +3236,9 @@ impl AppState {
             self.minimap_visible_turns.clear();
             self.visible_user_prompts.clear();
             self.timeline_away_from_bottom = false;
+        }
+        if self.active_tab != tab {
+            self.pending_cold_trim = true;
         }
         self.active_tab = tab;
         self.pr_project_menu_open = false;
@@ -4213,7 +4278,7 @@ impl AppState {
 
     /// Forgets the usage of a server that was left.
     pub(super) fn reset_usage(&mut self) {
-        self.usage_summary = UsageSummary::default();
+        self.usage_summary = std::sync::Arc::new(UsageSummary::default());
         self.usage_summary_window = None;
         self.usage_cache.clear();
         self.usage_loading = false;
@@ -4255,7 +4320,7 @@ impl AppState {
         self.usage_error = (!self.usage_loading).then(|| NOT_CONNECTED.to_owned());
         if self.usage_loading {
             self.send_live(ClientCommand::LoadUsageSummary {
-                bounds,
+                bounds: Box::new(bounds),
                 await_refresh,
                 recap_id: None,
             });
@@ -4272,6 +4337,9 @@ impl AppState {
             self.thread_workspace_card_open = self.thread_card_popover;
         }
         if self.thread_card_shown() {
+            if self.diff_dirty {
+                self.rebuild_diff_state();
+            }
             self.refresh_vcs();
         } else {
             self.thread_card_menu = None;
@@ -4379,28 +4447,26 @@ impl AppState {
         if uncommitted_ins > 0 || uncommitted_del > 0 {
             return ("Uncommitted".to_owned(), uncommitted_ins, uncommitted_del);
         }
-        let (mut diff_ins, mut diff_del) = (0usize, 0usize);
-        if self.diff_dirty {
+        let (diff_ins, diff_del) = if self.diff_dirty {
             if let Some(cached) = *self.diff_dirty_counts.borrow() {
-                (diff_ins, diff_del) = cached;
+                cached
             } else {
-                if let Some(raw_patch) = self.active_diff_patch() {
-                    for line in patch_lines(raw_patch).lines() {
-                        if line.starts_with('+') && !line.starts_with("+++") {
-                            diff_ins += 1;
-                        } else if line.starts_with('-') && !line.starts_with("---") {
-                            diff_del += 1;
-                        }
-                    }
-                }
-                *self.diff_dirty_counts.borrow_mut() = Some((diff_ins, diff_del));
+                let totals = self
+                    .active_diff_patch()
+                    .map(|p| count_patch_line_totals(p))
+                    .unwrap_or((0, 0));
+                *self.diff_dirty_counts.borrow_mut() = Some(totals);
+                totals
             }
         } else {
+            let mut ins = 0usize;
+            let mut del = 0usize;
             for f in self.diff_state.files() {
-                diff_ins += f.additions();
-                diff_del += f.deletions();
+                ins += f.additions();
+                del += f.deletions();
             }
-        }
+            (ins, del)
+        };
         if diff_ins > 0 || diff_del > 0 {
             let label = branch
                 .and_then(|b| b.base_ref.as_deref())
@@ -4486,15 +4552,12 @@ impl AppState {
         }
     }
 
-    /// The open file's text for reading: a final newline ends the last line rather than starting
-    /// an empty one, as editors count lines. Edits and saves keep the text as it is.
-    pub fn file_view_text(&self) -> Rc<str> {
-        self.file_view_text_with_hash().0
-    }
-
-    pub fn file_view_text_with_hash(&self) -> (Rc<str>, u64) {
+    /// The open file's text for reading, its content hash, and its precomputed ascending byte
+    /// offsets for each logical line: a final newline ends the last line rather than starting an
+    /// empty one, as editors count lines. Edits and saves keep the text as it is.
+    pub fn file_view_text_cached(&self) -> (Rc<str>, u64, Rc<[usize]>) {
         let mut cache = self.file_view_text.borrow_mut();
-        if !Rc::ptr_eq(&cache.0, &self.selected_file_contents) {
+        if !Rc::ptr_eq(&cache.0, &self.selected_file_contents) || cache.3.is_empty() {
             let full = &self.selected_file_contents;
             let shown = full.strip_suffix('\n').map(|t| t.strip_suffix('\r').unwrap_or(t));
             let view: Rc<str> = match shown {
@@ -4503,9 +4566,23 @@ impl AppState {
             };
             let mut h = crate::ui::theme::FastHasher::new();
             std::hash::Hash::hash(view.as_ref(), &mut h);
-            *cache = (full.clone(), view, std::hash::Hasher::finish(&h));
+            let hash = std::hash::Hasher::finish(&h);
+            let mut starts = Vec::new();
+            starts.push(0usize);
+            for (idx, b) in view.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push(idx + 1);
+                }
+            }
+            *cache = (full.clone(), view, hash, Rc::from(starts));
         }
-        (cache.1.clone(), cache.2)
+        (cache.1.clone(), cache.2, cache.3.clone())
+    }
+
+    /// The open file's text for reading; see [`Self::file_view_text_cached`].
+    #[cfg(test)]
+    pub fn file_view_text(&self) -> Rc<str> {
+        self.file_view_text_cached().0
     }
 
     /// The Files tree is beside the open file. A narrow panel keeps its width for the code until
@@ -4521,8 +4598,11 @@ impl AppState {
 
     /// How many lines the Files viewer shows: those being edited, or the ones of the open file.
     pub fn file_line_count(&self) -> usize {
-        let count = |text: &str| text.bytes().filter(|b| *b == b'\n').count() + 1;
-        if self.file_editing { count(&self.file_editor.text) } else { count(&self.file_view_text()) }
+        if self.file_editing {
+            self.file_editor.text.bytes().filter(|b| *b == b'\n').count() + 1
+        } else {
+            self.file_view_text_cached().2.len()
+        }
     }
 
     /// Where the terminal is on screen. The right panel's tab wins over the drawer, so that only
@@ -4684,6 +4764,7 @@ impl AppState {
     /// Its session keeps running.
     pub fn hide_terminal(&mut self) {
         self.confirm_end_terminal = None;
+        self.leave_terminal_link();
         let host = self.terminal_host();
         let has_panel_terminal = self
             .active_right_panel()
@@ -4782,7 +4863,9 @@ impl AppState {
                 self.terminal_write_bytes(&reply);
             }
         }
-        self.refresh_terminal_link();
+        if self.terminal_host().is_some() {
+            self.refresh_terminal_link();
+        }
     }
 
     pub fn terminal_update_cell_metrics(&mut self, cell_w: f32, cell_h: f32) {
@@ -5207,6 +5290,7 @@ impl AppState {
         self.diff_thread = None;
         self.diff_scope = DiffScope::All;
         self.scoped_diffs.clear();
+        self.scoped_diff_order.clear();
         self.diff_commits = DiffCommits::default();
         self.diff_files_menu = None;
         self.diff_load = DiffLoad::Settled;
@@ -5214,11 +5298,11 @@ impl AppState {
         self.pending_diff_note = None;
     }
 
-    /// Defers full diff parsing while the Diff panel is hidden so thread switches and timeline
-    /// events don't parse unified diffs nobody is looking at.
-    pub(super) fn mark_diff_dirty(&mut self) {
+    /// Defers unified-diff parsing when neither the Diff panel nor the workspace card is visible,
+    /// immediately freeing the previous thread's parsed `FileDiff`s on thread switch.
+    pub(crate) fn mark_diff_dirty(&mut self) {
         *self.diff_dirty_counts.borrow_mut() = None;
-        if self.is_diff_visible() {
+        if self.is_diff_visible() || self.thread_card_shown() {
             self.rebuild_diff_state();
             return;
         }
@@ -5250,6 +5334,7 @@ impl AppState {
             self.diff_scope = DiffScope::All;
             self.diff_load = DiffLoad::Settled;
             self.scoped_diffs.clear();
+            self.scoped_diff_order.clear();
         }
         let mut files: Vec<FileDiff> = Vec::new();
         let patch = self.active_diff_patch();
@@ -5295,9 +5380,10 @@ impl AppState {
         let mut missing = Vec::new();
         if files.is_empty() {
             for item in fallback {
-                let TimelineItem::FileChange { id, file_name, diff_from, .. } = item else {
+                let TimelineItem::FileChange(fc) = item else {
                     continue;
                 };
+                let (id, file_name, diff_from) = (&fc.id, &fc.file_name, &fc.diff_from);
                 let change = self.file_change_of(item);
                 if let Some(patch) = change.patch {
                     files.extend(parse_diff(patch));
@@ -5362,7 +5448,7 @@ impl AppState {
             self.rebuild_diff_state();
             return;
         };
-        if self.diff_thread.as_ref() != Some(&tid) || self.active_diff_patch().is_none() {
+        if self.diff_dirty || self.diff_thread.as_ref() != Some(&tid) || self.active_diff_patch().is_none() {
             self.rebuild_diff_state();
         }
         if !live {
@@ -5507,6 +5593,7 @@ impl AppState {
                 worktree_on_first_send: true,
                 prefill: message.map(|draft| draft.text),
             });
+            self.failed_launch_drafts.remove(&tid);
             self.set_notice_banner("Your message goes to a new fork of the same thread. Send it there to try again.");
             return false;
         }
@@ -5517,16 +5604,17 @@ impl AppState {
         let Some(draft) = self.create_or_launch_thread(
             project,
             String::new(),
-            thread.model_selection,
+            *thread.model_selection,
             thread.runtime_mode,
             true,
-            thread.group,
+            thread.group.map(|g| *g),
             None,
             None,
             link_pr,
         ) else {
             return false;
         };
+        self.failed_launch_drafts.remove(&tid);
         if let Some(base) = setup.base_ref.filter(|base| !base.trim().is_empty()) {
             self.draft_thread_base_ref.insert(draft.clone(), base);
         }
@@ -5571,7 +5659,7 @@ impl AppState {
         {
             bridge.send(ClientCommand::RetryPreparedRun {
                 thread_id: tid.clone(),
-                run_id,
+                run_id: run_id.into_string(),
             });
             bridge.send(ClientCommand::SubscribeWorktreeSetup {
                 thread_id: tid.clone(),
@@ -5630,9 +5718,7 @@ impl AppState {
             self.selected_file.clone(),
         ) {
             let file_cwd = self.selected_file_cwd.clone().unwrap_or(cwd);
-            self.attachment_previews.remove(&key);
-            self.attachment_raw_bytes.remove(&key);
-            self.requested_asset_previews.remove(&key);
+            self.evict_attachment_cache_key(&key);
             self.load_workspace_image_preview(&file_cwd, &path);
         }
     }
@@ -5710,7 +5796,7 @@ impl AppState {
                 if !entries.iter().any(|e| e.path == path) {
                     entries.push(ProjectEntry {
                         path,
-                        kind: "directory".to_owned(),
+                        kind: crate::protocol::ProjectEntryKind::Directory,
                         ignored: None,
                     });
                 }
@@ -5826,7 +5912,7 @@ impl AppState {
                     self.selected_file_error =
                         Some("File is not available in offline demo mode.".to_owned());
                 }
-                self.file_editor = TextEdit::new(&body);
+                self.file_editor = TextEdit::new("");
                 self.selected_file_contents = Rc::from(body);
                 self.resume_unsaved_file();
             }
@@ -5956,4 +6042,29 @@ impl AppState {
             self.scheduled_tasks.retain(|t| t.id != id);
         }
     }
+}
+
+/// Fast zero-allocation count of added/removed lines in a unified diff patch for toolbar badges
+/// when `diff_state` parsing is deferred while the Diff panel is hidden.
+fn count_patch_line_totals(raw_patch: &str) -> (usize, usize) {
+    let mut in_hunk = false;
+    let mut ins = 0usize;
+    let mut del = 0usize;
+    for line in patch_lines(raw_patch).lines() {
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if line.starts_with("diff --git ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+        {
+            in_hunk = false;
+        } else if in_hunk {
+            if line.starts_with('+') {
+                ins += 1;
+            } else if line.starts_with('-') {
+                del += 1;
+            }
+        }
+    }
+    (ins, del)
 }

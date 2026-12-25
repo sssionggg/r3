@@ -8,7 +8,7 @@
 use super::{AppState, OtherServer, ThreadShell};
 use crate::protocol::{ThreadChange, iso8601_utc_from_epoch_ms, parse_iso8601_utc_ms};
 
-fn time_of(at: &Option<String>) -> Option<i64> {
+fn time_of(at: &Option<Box<str>>) -> Option<i64> {
     at.as_deref().and_then(parse_iso8601_utc_ms)
 }
 
@@ -194,13 +194,13 @@ impl AppState {
         match change {
             ThreadChange::Visit { at, .. } => {
                 if time_of(&row.last_visited_at) < parse_iso8601_utc_ms(at) {
-                    row.last_visited_at = Some(at.clone());
+                    row.last_visited_at = Some(Box::<str>::from(at.as_str()));
                 }
                 self.thread_completed_unseen.remove(thread_id);
             }
             ThreadChange::MarkUnread => {
                 if let Some(finished) = time_of(&row.latest_run_completed_at) {
-                    row.last_visited_at = Some(iso8601_utc_from_epoch_ms(finished - 1));
+                    row.last_visited_at = Some(iso8601_utc_from_epoch_ms(finished - 1).into_boxed_str());
                 }
                 self.thread_completed_unseen.insert(thread_id.to_owned());
             }

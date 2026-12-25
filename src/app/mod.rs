@@ -134,24 +134,29 @@ use crate::client::{AuthMode, ClientCommand, ServerBridge};
 use crate::demo::build_demo_workspace;
 use crate::local_server::DiscoveredLocalServer;
 use crate::protocol::{
-    AuthAccessSnapshot, AuthPairingCredentialResult, AuthSessionState,
+    AuthAccessSnapshot, AuthPairingCredentialResult, AuthSessionState, CachedThreadPage,
     DefaultModels, DiffScope, EnvironmentDescriptor, HostPressure, IssueDetail, IssueEntry,
     LineNote, ModelSelection, PeerLinkSummary, ProjectContentMatch, ProjectEntry, ProjectShell,
     ProviderOptionDescriptor, PullRequestEntry, PullRequestPreview, ResolvedThreadPr,
-    ScheduledTaskSummary, ScriptSettings, ServerProvider, ThreadDetailSnapshot, ThreadSearchMatch,
+    ScheduledTaskSummary, ScriptSettings, ServerProvider, ThreadSearchMatch,
     ThreadShell, TimelineItem, UsageSummary, VcsRef, VcsStatus, WorkflowRunsSnapshot,
-    epoch_secs_now, extract_queued_runs_and_active, extract_steered_message_ids,
-    extract_timeline_with_runs, pick_initial_thread,
+    epoch_secs_now, pick_initial_thread,
 };
 use crate::storage::{
-    PersistedState, WarmWorkspaceCache, ensure_dpop_key, load_cached_thread_pages, load_state,
-    load_warm_cache, save_state, save_warm_cache_async,
+    MAX_CACHED_THREAD_PAGES, PersistedState, WarmWorkspaceCache, ensure_dpop_key,
+    load_cached_thread_pages, load_state, load_warm_cache, save_state, save_warm_cache_async,
 };
 use crate::t3_connect::{
     ClerkAuthStep, DpopKeyPair, PersistedCloudAccount, RelayEnvironmentRecord,
 };
 use crate::terminal_vt::GhosttyTerminal;
 use crate::webview::InlineHtmlView;
+
+pub(crate) fn default_image_limits() -> rune::ImageLimits {
+    rune::ImageLimits::new()
+        .with_gpu_only(true)
+        .with_stream_animations_over(4 * 1024 * 1024)
+}
 
 /// Defines `AppState` alongside `AppState::empty(...)` so `Default` fields don't need to be
 /// repeated in `AppState::new`, while non-zero defaults live right beside their field declarations.
@@ -265,16 +270,19 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub threads: crate::tracked::TrackedVec<ThreadShell>,
     pub archived_threads: crate::tracked::TrackedVec<ThreadShell>,
     pub timelines: crate::tracked::TrackedMap<String, crate::tracked::TrackedVec<TimelineItem>>,
+    pub timeline_lru: std::collections::VecDeque<String>,
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
     /// Live `projection.subagents` records per parent thread (reconciles inline subagent rows & side pane headers).
     pub thread_subagents: HashMap<String, Vec<crate::protocol::ProjectedSubagent>>,
     /// Thread IDs (main or side chat) whose timeline fetch is currently in flight.
     pub loading_threads: HashSet<String>,
     pub thread_diffs: HashMap<String, String>,
+    pub thread_diff_order: std::collections::VecDeque<String>,
     /// Checkpoint patches only belong to the thread displayed in the diff panel.
     diff_thread: Option<String>,
-    /// True when diff inputs changed while the Diff panel was hidden and `diff_state` still needs rebuilding.
-    pub(super) diff_dirty: bool,
+    /// True when diff inputs changed while the Diff panel and workspace card were hidden and
+    /// `diff_state` still needs rebuilding.
+    pub(crate) diff_dirty: bool,
     pub(crate) diff_dirty_counts: RefCell<Option<(usize, usize)>>,
     pub diff_scope: DiffScope,
     pub diff_commits: DiffCommits,
@@ -282,6 +290,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub diff_find: panels::InlineFind<rune_kit::diff::DiffLine>,
     /// The patches read for `diff_scope`, of `diff_thread` only.
     pub scoped_diffs: HashMap<DiffScope, String>,
+    pub scoped_diff_order: std::collections::VecDeque<DiffScope>,
     pub diff_state: DiffState,
     pub wide_diff_mode: Option<rune_kit::diff::DiffMode>,
     pub selected_thread: Option<String>,
@@ -444,9 +453,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub selected_file_contents: Rc<str>,
     pub selected_file_loading: bool,
     pub selected_file_error: Option<String>,
-    /// The open file as the viewer shows it (no empty line after a final newline), made once
-    /// per file text; see [`AppState::file_view_text`].
-    file_view_text: std::cell::RefCell<(Rc<str>, Rc<str>, u64)>,
+    /// The open file as the viewer shows it (no empty line after a final newline), its content
+    /// hash, and its precomputed byte line-start offsets, made once per file text; see
+    /// [`AppState::file_view_text_cached`].
+    file_view_text: std::cell::RefCell<(Rc<str>, Rc<str>, u64, Rc<[usize]>)>,
     pub selected_file_truncated: bool,
     pub selected_file_read_only: bool,
     /// Optional 0-based inclusive `(start_line, end_line)` highlight set when opening a file link
@@ -517,6 +527,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub issue_view: Option<IssueView>,
     /// What loaded of the issues opened so far, by `issue_key`.
     pub issue_details: HashMap<String, IssueDetail>,
+    pub issue_detail_order: std::collections::VecDeque<String>,
     /// Monotonic counter tagging each `issues.detail` RPC so late replies can't overwrite newer ones.
     pub issue_detail_generation: u64,
     pub issue_detail_latest_gen: HashMap<String, u64>,
@@ -541,7 +552,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     // Usage
     pub recaps: Recaps,
     pub recent_activity: crate::storage::RecentActivity,
-    pub usage_summary: UsageSummary,
+    pub usage_summary: std::sync::Arc<UsageSummary>,
     /// The range `usage_summary` was loaded for, when that isn't `usage_window`.
     usage_summary_window: Option<UsageWindow>,
     pub usage_window: UsageWindow,
@@ -630,8 +641,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub server_clock_offset_ms: Option<i64>,
     /// Tracks listed threads' working/run state across shell updates to prefetch newly-idle pages.
     pub seen_thread_runs: HashMap<String, SeenThreadRun>,
-    /// Saved bounded snapshots for off-screen finished or prefetched threads (instant open + incremental WS resume).
-    pub cached_thread_pages: HashMap<String, ThreadDetailSnapshot>,
+    /// Saved bounded pages for off-screen finished or prefetched threads (instant open + incremental WS resume).
+    pub cached_thread_pages: HashMap<String, Arc<CachedThreadPage>>,
+    pub cached_thread_page_order: std::collections::VecDeque<String>,
     /// Last known monotonic orchestration sequence per thread so revisiting any loaded or
     /// prefetched thread always resumes incrementally via `afterSequence`.
     pub thread_sequences: HashMap<String, u64>,
@@ -689,14 +701,17 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
 
     // Composer attachments, inline HTML artifacts & drag-and-drop state
     pub window_waker: Option<Waker>,
-    pub image_cache: ImageCache = ImageCache::new(Arc::new(|| {})),
+    pub image_cache: ImageCache = ImageCache::new(Arc::new(|| {}))
+        .with_default_limits(default_image_limits()),
     pub attachment_previews: HashMap<String, Image>,
-    pub attachment_raw_bytes: HashMap<String, Vec<u8>>,
+    pub attachment_preview_order: std::collections::VecDeque<String>,
+    pub attachment_raw_bytes: HashMap<String, Arc<[u8]>>,
     pub attachment_raw_order: std::collections::VecDeque<String>,
     pub image_lightbox: Option<ImageLightboxState>,
     pub requested_asset_previews: HashSet<String>,
     pub(super) media_prefetched_rev: HashMap<String, (u64, bool)>,
     pub html_views: HashMap<String, InlineHtmlView>,
+    pub html_view_order: std::collections::VecDeque<String>,
     pub requested_html_artifacts: HashSet<String>,
     pub composer_attachments: Vec<ComposerAttachment>,
     pub composer_drop_hover: bool,
@@ -751,6 +766,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pending_scroll_to_subkey: Option<String>,
     pub pending_instant_layout: bool,
     pub pending_instant_commit: bool,
+    pub pending_cold_trim: bool,
     // In-thread Find (`⌘F`)
     pub thread_find_open: bool,
     pub thread_find_query: TextEdit,
@@ -858,7 +874,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Comments on the diff that go with the message.
     pub composer_line_notes: Vec<LineNote>,
     pub active_tooltip: Option<ActiveTooltip>,
-    pub usage_cache: HashMap<UsageWindow, UsageSummary>,
+    pub usage_cache: HashMap<UsageWindow, std::sync::Arc<UsageSummary>>,
 
     // Sidebar search history & server-side context search
     pub search_history_open: bool,
@@ -882,8 +898,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pending_commit: Option<commit::PendingCommit>,
     pub active_pr_view: Option<OpenPullRequestView>,
     pub cached_pr_views: HashMap<String, OpenPullRequestView>,
+    pub cached_pr_view_order: std::collections::VecDeque<String>,
     pub pr_hover: HoverCardTimer<String>,
     pub pr_link_previews: HashMap<String, PullRequestPreview>,
+    pub pr_link_preview_order: std::collections::VecDeque<String>,
     pub pr_link_preview_in_flight: HashSet<String>,
     pub pr_link_preview_failed: HashSet<String>,
     pub pr_link_hover: HoverCardTimer<PrLinkHoverState>,
@@ -898,6 +916,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     // Banners & disclosure state
     pub error_banner: Option<String>,
     pub notice_banner: Option<String>,
+    pub(super) pending_banner_wake: Cell<Option<Instant>>,
     pub notice_banner_expires_at: Option<Instant>,
     pub alerts: ThreadAlerts,
     pub notice_banner_undo_for: Option<String>,
@@ -997,16 +1016,16 @@ pub(super) fn apply_root_node_status(
             "failed" => "failed".to_owned(),
             _ => "idle".to_owned(),
         };
-        thread.activity_run_status = Some(status.to_owned());
+        thread.activity_run_status = Some(Box::<str>::from(status));
     }
     if let Some(st) = started_at.filter(|s| !s.is_empty()) {
-        thread.activity_run_started_at = Some(st.to_owned());
+        thread.activity_run_started_at = Some(Box::<str>::from(st));
         if thread.latest_run_started_at.is_none() {
-            thread.latest_run_started_at = Some(st.to_owned());
+            thread.latest_run_started_at = Some(Box::<str>::from(st));
         }
     }
     if let Some(ct) = completed_at.filter(|s| !s.is_empty()) {
-        thread.latest_run_completed_at = Some(ct.to_owned());
+        thread.latest_run_completed_at = Some(Box::<str>::from(ct));
     } else if crate::protocol::is_subagent_status_active(status) {
         thread.latest_run_completed_at = None;
     }
@@ -1321,7 +1340,7 @@ impl AppState {
         self.file_entries = demo.files;
         self.selected_file = initial_file;
         self.list_demo_folders();
-        self.file_editor = TextEdit::new(initial_file_contents.as_ref());
+        self.file_editor = TextEdit::new("");
         self.selected_file_contents = initial_file_contents;
         self.demo_file_contents = demo.file_contents;
         self.pull_requests = demo.pull_requests.into();
@@ -1337,7 +1356,7 @@ impl AppState {
         self.workflows_feed = FeedState::Ready;
         self.scheduled_tasks = demo.scheduled_tasks;
         self.scheduled_tasks_feed = FeedState::Ready;
-        self.usage_summary = demo.usage_summary;
+        self.usage_summary = std::sync::Arc::new(demo.usage_summary);
         self.vcs_status = Some(demo.vcs_status);
         self.vcs_refs = demo.vcs_refs;
         self.terminal_vt.sync_theme(self.is_dark_theme());
@@ -1487,25 +1506,38 @@ impl AppState {
         *self.scroll_restore_guard.borrow_mut() = Some(thread_id.to_owned());
     }
 
-    /// Extracts timeline items, run IDs, history pagination, queued runs, active run, and steered
-    /// message IDs from `detail` into live thread state. Returns `true` when the hydrated timeline
-    /// is non-empty.
-    pub(super) fn hydrate_thread_projection(
+    /// Moves pre-extracted timeline items, run IDs, history pagination, queued runs, active run,
+    /// run stops, and steered message IDs from a compact `CachedThreadPage` into live thread state.
+    /// Returns `true` when the hydrated timeline is non-empty.
+    pub(super) fn hydrate_cached_page(
         &mut self,
         thread_id: &str,
-        detail: &ThreadDetailSnapshot,
+        page: Arc<CachedThreadPage>,
     ) -> bool {
-        let (items, run_ids) = extract_timeline_with_runs(&detail.projection);
-        let (queued_runs, active_run_id) = extract_queued_runs_and_active(&detail.projection);
-        let steered = extract_steered_message_ids(&detail.projection);
+        let page = Arc::try_unwrap(page).unwrap_or_else(|arc| (*arc).clone());
+        let CachedThreadPage {
+            items,
+            run_ids,
+            history_cursor,
+            has_more_history,
+            queued_runs,
+            active_run_id,
+            run_stops,
+            steered_message_ids,
+            shell_hint,
+            subagents,
+            ..
+        } = page;
+        self.upsert_projection_meta(thread_id, shell_hint.map(|s| *s), subagents);
         let has_items = !items.is_empty();
         self.timelines.insert(thread_id.to_owned(), items);
+        self.touch_timeline_lru(thread_id);
         self.timeline_run_ids.insert(thread_id.to_owned(), run_ids);
         self.thread_history.insert(
             thread_id.to_owned(),
             ThreadHistoryState {
-                has_more: detail.has_more_history && detail.history_cursor.is_some(),
-                cursor: detail.history_cursor.clone(),
+                has_more: has_more_history && history_cursor.is_some(),
+                cursor: history_cursor,
                 loading: false,
                 ..ThreadHistoryState::default()
             },
@@ -1520,11 +1552,167 @@ impl AppState {
         } else {
             self.active_run_ids.remove(thread_id);
         }
-        self.set_run_stops(thread_id, crate::protocol::RunStops::from_projection(&detail.projection));
-        for id in steered {
+        self.set_run_stops(thread_id, run_stops);
+        for id in steered_message_ids {
             self.steered_message_ids.insert(id);
         }
+        self.prune_timelines();
         has_items
+    }
+
+    pub(super) fn touch_timeline_lru(&mut self, thread_id: &str) {
+        self.timeline_lru.retain(|id| id != thread_id);
+        self.timeline_lru.push_back(thread_id.to_owned());
+    }
+
+    pub(super) fn prune_timelines(&mut self) {
+        self.prune_timelines_to_cap(24);
+    }
+
+    pub(super) fn prune_timelines_to_cap(&mut self, max_hydrated: usize) {
+        if self.timelines.len() <= max_hydrated {
+            return;
+        }
+        let mut pinned: HashSet<String> = HashSet::new();
+        if let Some(tid) = self.selected_thread.as_ref() {
+            pinned.insert(tid.clone());
+            if let Some(panel) = self.right_panel_by_thread.get(tid) {
+                for surface in &panel.surfaces {
+                    match &surface.kind {
+                        RightPanelSurfaceKind::SideChat { thread_id: stid, .. }
+                        | RightPanelSurfaceKind::Subagent { thread_id: stid, .. } => {
+                            pinned.insert(stid.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(rp_tid) = self.active_right_panel_thread_id() {
+            pinned.insert(rp_tid.to_owned());
+        }
+        pinned.extend(self.popout_threads.keys().cloned());
+        pinned.extend(self.draft_threads.iter().cloned());
+        pinned.extend(self.in_flight_launches.keys().cloned());
+        pinned.extend(self.optimistic_running_threads.keys().cloned());
+        pinned.extend(self.loading_threads.iter().cloned());
+        for t in &self.threads {
+            if t.is_working_or_waiting() {
+                pinned.insert(t.id.clone());
+            }
+        }
+        let mut idx = 0;
+        while self.timelines.len() > max_hydrated && idx < self.timeline_lru.len() {
+            if pinned.contains(&self.timeline_lru[idx]) {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.timeline_lru.remove(idx) {
+                self.timelines.remove(&evict);
+                self.timeline_run_ids.remove(&evict);
+                self.thread_history.remove(&evict);
+                self.thread_subagents.remove(&evict);
+            }
+        }
+    }
+
+    pub(super) fn cache_thread_diff(&mut self, thread_id: String, diff: String) {
+        const MAX_CACHED_THREAD_DIFFS: usize = 6;
+        const MAX_CACHED_THREAD_DIFF_BYTES: usize = 16 * 1024 * 1024;
+
+        self.thread_diff_order.retain(|id| id != &thread_id);
+        self.thread_diff_order.push_back(thread_id.clone());
+        self.thread_diffs.insert(thread_id.clone(), diff);
+
+        let mut total_bytes: usize = self.thread_diffs.values().map(String::len).sum();
+        let mut idx = 0;
+        while (self.thread_diffs.len() > MAX_CACHED_THREAD_DIFFS
+            || (total_bytes > MAX_CACHED_THREAD_DIFF_BYTES && self.thread_diffs.len() > 1))
+            && idx < self.thread_diff_order.len()
+        {
+            let cand = &self.thread_diff_order[idx];
+            if cand == &thread_id || self.selected_thread.as_deref() == Some(cand.as_str()) {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.thread_diff_order.remove(idx)
+                && let Some(removed) = self.thread_diffs.remove(&evict)
+            {
+                total_bytes = total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    pub(super) fn cache_scoped_diff(&mut self, scope: DiffScope, patch: String) {
+        const MAX_CACHED_SCOPED_DIFFS: usize = 6;
+        const MAX_CACHED_SCOPED_DIFF_BYTES: usize = 16 * 1024 * 1024;
+
+        self.scoped_diff_order.retain(|s| s != &scope);
+        self.scoped_diff_order.push_back(scope.clone());
+        self.scoped_diffs.insert(scope.clone(), patch);
+
+        let mut total_bytes: usize = self.scoped_diffs.values().map(String::len).sum();
+        let mut idx = 0;
+        while (self.scoped_diffs.len() > MAX_CACHED_SCOPED_DIFFS
+            || (total_bytes > MAX_CACHED_SCOPED_DIFF_BYTES && self.scoped_diffs.len() > 1))
+            && idx < self.scoped_diff_order.len()
+        {
+            let cand = &self.scoped_diff_order[idx];
+            if cand == &scope || cand == &self.diff_scope {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.scoped_diff_order.remove(idx)
+                && let Some(removed) = self.scoped_diffs.remove(&evict)
+            {
+                total_bytes = total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    pub(super) fn store_cached_thread_page(
+        &mut self,
+        thread_id: String,
+        page: Arc<CachedThreadPage>,
+    ) {
+        self.cached_thread_page_order.retain(|id| id != &thread_id);
+        self.cached_thread_page_order.push_back(thread_id.clone());
+        self.cached_thread_pages.insert(thread_id, page);
+        while self.cached_thread_pages.len() > MAX_CACHED_THREAD_PAGES {
+            let Some(oldest) = self.cached_thread_page_order.pop_front() else {
+                break;
+            };
+            self.cached_thread_pages.remove(&oldest);
+        }
+    }
+
+    pub(super) fn remove_cached_thread_page(
+        &mut self,
+        thread_id: &str,
+    ) -> Option<Arc<CachedThreadPage>> {
+        self.cached_thread_page_order.retain(|id| id != thread_id);
+        self.cached_thread_pages.remove(thread_id)
+    }
+
+    pub(super) fn cache_pr_link_preview(&mut self, key: String, preview: PullRequestPreview) {
+        const MAX_PR_LINK_PREVIEWS: usize = 128;
+        self.pr_link_preview_order.retain(|k| k != &key);
+        self.pr_link_preview_order.push_back(key.clone());
+        self.pr_link_previews.insert(key, preview);
+        while self.pr_link_previews.len() > MAX_PR_LINK_PREVIEWS {
+            let Some(oldest) = self.pr_link_preview_order.pop_front() else {
+                break;
+            };
+            self.pr_link_previews.remove(&oldest);
+        }
+    }
+
+    pub(super) fn note_pr_link_preview_failed(&mut self, key: String) {
+        const MAX_FAILED: usize = 128;
+        if self.pr_link_preview_failed.len() >= MAX_FAILED {
+            self.pr_link_preview_failed.clear();
+        }
+        self.pr_link_preview_failed.insert(key);
     }
 
     /// Resets per-connection server and workspace state shared by `disconnect_from_server`
@@ -1540,10 +1728,12 @@ impl AppState {
             self.forget_server_drafts();
             self.prompt_history.clear();
             self.attachment_previews.clear();
+            self.attachment_preview_order.clear();
             self.attachment_raw_bytes.clear();
             self.attachment_raw_order.clear();
             self.requested_asset_previews.clear();
             self.html_views.clear();
+            self.html_view_order.clear();
             self.requested_html_artifacts.clear();
             self.image_lightbox = None;
             self.bump_panel_net_rev();
@@ -1554,18 +1744,44 @@ impl AppState {
             self.guest_share_urls.clear();
             self.revoking_guest_shares.clear();
             self.pending_guest_share = None;
+            self.steered_message_ids.clear();
+            self.pr_link_previews.clear();
+            self.pr_link_preview_order.clear();
+            self.pr_link_preview_in_flight.clear();
+            self.pr_link_preview_failed.clear();
+            self.issue_detail_order.clear();
+            self.expanded_commands.clear();
+            self.commands_read_live.clear();
+            self.expanded_command_outputs.clear();
+            self.expanded_work_groups.clear();
+            self.expanded_side_chat_parents.clear();
+            self.expanded_reasoning.clear();
+            self.expanded_todos.clear();
+            self.code_block_wrap_overrides.clear();
+            self.observed_completed_at.clear();
+            self.thread_completed_unseen.clear();
+            self.panel_access.reset_server_jobs();
         }
         self.lose_browser_page();
         self.scoped_project_id = None;
         self.project_scope_menu_open = false;
         self.archived_threads.clear();
         self.timelines.clear();
+        self.timeline_lru.clear();
+        self.timeline_run_ids.clear();
+        self.thread_subagents.clear();
+        self.thread_history.clear();
+        self.queued_runs.clear();
+        self.active_run_ids.clear();
+        self.worktree_setups.clear();
+        self.loading_threads.clear();
         self.forget_item_details();
         self.run_stops.clear();
         self.force_stopping.clear();
         self.host_pressure = None;
         self.seen_thread_runs.clear();
         self.cached_thread_pages.clear();
+        self.cached_thread_page_order.clear();
         self.thread_sequences.clear();
         self.in_flight_idle_prefetches.clear();
         self.thread_hover_prefetch_pending = None;
@@ -1577,8 +1793,13 @@ impl AppState {
         self.pending_scroll_to_bottom_instant = false;
         *self.scroll_restore_guard.borrow_mut() = None;
         self.thread_diffs.clear();
+        self.thread_diff_order.clear();
         self.reset_panel_searches();
-        self.file_entries.clear();
+        if self.file_entries.capacity() > 1024 {
+            self.file_entries = Vec::new();
+        } else {
+            self.file_entries.clear();
+        }
         self.file_entries_cwd = None;
         self.file_index_requested = None;
         self.file_tree = WorkspaceTree::default();
@@ -1779,7 +2000,160 @@ impl AppState {
 
     pub fn set_image_waker(&mut self, waker: Waker) {
         self.window_waker = Some(waker.clone());
-        self.image_cache = ImageCache::new(waker);
+        self.image_cache = ImageCache::new(waker).with_default_limits(default_image_limits());
+    }
+
+    pub(super) fn touch_and_prune_html_views(&mut self, keep_id: &str) {
+        self.html_view_order.retain(|id| id != keep_id);
+        self.html_view_order.push_back(keep_id.to_owned());
+        self.prune_html_views(Some(keep_id), 6, 32 * 1024 * 1024);
+    }
+
+    pub(super) fn prune_html_views(
+        &mut self,
+        keep_id: Option<&str>,
+        max_unbacked: usize,
+        max_bytes: usize,
+    ) {
+        let mut pinned: HashSet<&str> = HashSet::new();
+        if let Some(id) = keep_id {
+            pinned.insert(id);
+        }
+        let mut active_tids: Vec<&str> = self
+            .selected_thread
+            .iter()
+            .chain(self.popout_threads.keys())
+            .map(String::as_str)
+            .collect();
+        if let Some(rp_tid) = self.active_right_panel_thread_id() {
+            active_tids.push(rp_tid);
+        }
+        for tid in active_tids {
+            if let Some(items) = self.timelines.get(tid) {
+                for item in items {
+                    if let TimelineItem::HtmlArtifact { attachment_id, .. } = item {
+                        pinned.insert(attachment_id.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut unbacked_count = 0usize;
+        let mut unbacked_bytes = 0usize;
+        let mut candidates: Vec<String> = Vec::new();
+        for id in &self.html_view_order {
+            if let Some(view) = self.html_views.get(id)
+                && !view.slot.is_backed()
+            {
+                unbacked_count += 1;
+                unbacked_bytes = unbacked_bytes
+                    .saturating_add(view.loaded_html.as_ref().map_or(0, String::len));
+                if !pinned.contains(id.as_str()) {
+                    candidates.push(id.clone());
+                }
+            }
+        }
+        for evict in candidates {
+            if unbacked_count <= max_unbacked && unbacked_bytes <= max_bytes {
+                break;
+            }
+            if let Some(view) = self.html_views.remove(&evict) {
+                unbacked_count = unbacked_count.saturating_sub(1);
+                unbacked_bytes = unbacked_bytes
+                    .saturating_sub(view.loaded_html.as_ref().map_or(0, String::len));
+                self.html_view_order.retain(|id| id != &evict);
+                self.requested_html_artifacts.remove(&evict);
+            }
+        }
+    }
+
+    /// Releases the retained Retina damage-copy GPU texture when the window goes off screen.
+    pub fn handle_visibility(&mut self, visible: bool, tx: &mut rune::Tx) {
+        if !visible {
+            tx.release_damage_copy();
+        }
+    }
+
+    /// Periodic sustained-active trim piggybacking on Rune's 30 s cadence while streaming or timers
+    /// keep `on_rest` from firing.
+    pub fn handle_active_trim(&mut self, _tx: &mut rune::Tx) -> bool {
+        self.diff_state.trim_chunks_to_visible();
+        if let Some(view) = self.active_pr_view.as_ref() {
+            view.diff_state.trim_chunks_to_visible();
+        }
+        for view in self.cached_pr_views.values() {
+            view.diff_state.trim_chunks_to_visible();
+        }
+        self.prune_timelines();
+        self.item_details.prune_closed(128, 16 * 1024 * 1024);
+        self.prune_html_views(None, 6, 32 * 1024 * 1024);
+        false
+    }
+
+    /// Trims off-screen caches once the window rests (idle, hidden, minimized, or occluded).
+    pub fn handle_rest(&mut self, _tx: &mut rune::Tx) -> bool {
+        if self.is_diff_visible() {
+            self.diff_state.trim_chunks_to_visible();
+        } else {
+            self.diff_state.rest();
+        }
+        if let Some(view) = self.active_pr_view.as_ref() {
+            if self.is_active_pr_on_screen() {
+                view.diff_state.trim_chunks_to_visible();
+            } else {
+                view.diff_state.rest();
+            }
+        }
+        for view in self.cached_pr_views.values() {
+            view.diff_state.rest();
+        }
+        self.prune_timelines();
+        self.item_details.prune_closed(64, 8 * 1024 * 1024);
+        self.prune_html_views(None, 2, 8 * 1024 * 1024);
+        false
+    }
+
+    /// Aggressive memory-pressure sweep invoked on OS low-memory warnings (macOS GCD pressure).
+    pub fn handle_memory_warning(&mut self, tx: &mut rune::Tx) -> bool {
+        self.diff_state.rest();
+        if let Some(view) = self.active_pr_view.as_ref() {
+            view.diff_state.rest();
+        }
+        for view in self.cached_pr_views.values_mut() {
+            view.evict_heavy_data();
+        }
+        // Keep only the active thread's diff and active diff scope.
+        let keep_thread = self.selected_thread.clone();
+        self.thread_diffs.retain(|tid, _| keep_thread.as_deref() == Some(tid.as_str()));
+        self.thread_diff_order
+            .retain(|tid| self.thread_diffs.contains_key(tid));
+        let keep_scope = self.diff_scope.clone();
+        self.scoped_diffs.retain(|scope, _| *scope == keep_scope);
+        self.scoped_diff_order
+            .retain(|scope| self.scoped_diffs.contains_key(scope));
+
+        // Drop all unpinned hydrated timelines, closed item details, and in-memory cached thread pages (still on disk).
+        self.prune_timelines_to_cap(0);
+        self.item_details.prune_closed(0, 0);
+        self.cached_thread_pages.clear();
+        self.cached_thread_page_order.clear();
+
+        // Drop unbacked off-screen HTML artifacts and non-essential preview/metadata caches.
+        self.prune_html_views(None, 0, 0);
+        self.attachment_raw_bytes.clear();
+        self.attachment_raw_order.clear();
+        self.pr_link_previews.clear();
+        self.pr_link_preview_order.clear();
+        self.pr_link_preview_failed.clear();
+        self.recaps.clear_usage_cache();
+        let open_issue = self.issue_view.as_ref().map(|v| v.key.clone());
+        self.issue_details
+            .retain(|k, _| open_issue.as_deref() == Some(k.as_str()));
+        self.issue_detail_order
+            .retain(|k| self.issue_details.contains_key(k));
+
+        tx.request_cold_trim();
+        false
     }
 
     /// Whether the app draws dark: as the theme does, or else what was picked in Settings, or else
@@ -1805,12 +2179,12 @@ impl AppState {
     }
 
     pub(super) fn schedule_banner_wake(&self, delay: Duration) {
-        if let Some(waker) = self.window_waker.clone() {
-            std::thread::spawn(move || {
-                std::thread::sleep(delay);
-                waker();
-            });
-        }
+        let target = Instant::now() + delay;
+        let next = match self.pending_banner_wake.get() {
+            Some(existing) if existing <= target => existing,
+            _ => target,
+        };
+        self.pending_banner_wake.set(Some(next));
     }
 
     /// Rewrites noisy raw server/RPC errors (e.g. raw `thread:project:<uuid>:<uuid>` IDs)
@@ -2030,8 +2404,8 @@ impl AppState {
                     items.iter().rev().any(|it| {
                         matches!(
                             it,
-                            TimelineItem::Subagent { status, .. }
-                                if crate::protocol::is_subagent_status_active(status)
+                            TimelineItem::Subagent(sub)
+                                if crate::protocol::is_subagent_status_active(&sub.status)
                         )
                     })
                 })
@@ -2139,15 +2513,19 @@ impl AppState {
             return;
         }
         let store = load_cached_thread_pages(expected_env_id);
-        for (tid, entry) in store.pages {
+        let mut entries: Vec<(String, u64, Arc<CachedThreadPage>)> = store
+            .pages
+            .into_iter()
+            .map(|(tid, entry)| (tid, entry.saved_at_epoch_ms, entry.page))
+            .collect();
+        entries.sort_by_key(|(_, ts, _)| *ts);
+        for (tid, _, page) in entries {
             let should_insert = self
                 .cached_thread_pages
                 .get(&tid)
-                .is_none_or(|cur| entry.detail.snapshot_sequence > cur.snapshot_sequence);
+                .is_none_or(|cur| page.snapshot_sequence > cur.snapshot_sequence);
             if should_insert {
-                self.recent_activity.record(expected_env_id, &tid,
-                    crate::protocol::ThreadActivity::from_projection(&tid, &entry.detail.projection));
-                self.cached_thread_pages.insert(tid, entry.detail);
+                self.store_cached_thread_page(tid, page);
             }
         }
     }
@@ -2441,6 +2819,8 @@ impl AppState {
             crate::ui::popout::popout_thread_view,
         )
         .min_size((480.0, 420.0))
+        .ambient_fps(60.0)
+        .unfocused_fps(15.0)
         .chrome(POPOUT_WINDOW_CHROME)
         .on_key(crate::ui::popout::handle_popout_key)
         .on_focus(|s, focused, tx| s.handle_popout_focus(focused, tx))
@@ -2517,6 +2897,7 @@ impl AppState {
         if !kept_in_right_panel {
             self.send_live(ClientCommand::UnsubscribeSideThread(tid));
         }
+        tx.request_cold_trim();
         self.sync_dock_badge();
     }
 
@@ -2594,16 +2975,13 @@ impl AppState {
         if self.timelines.contains_key(thread_id) {
             return None;
         }
-        let detail = self.cached_thread_pages.get(thread_id)?.clone();
-        let seq = detail.snapshot_sequence;
-        let shell_hint = detail.projection.to_thread_shell();
-        let subagents = detail.projection.projected_subagents();
-        self.upsert_projection_meta(thread_id, shell_hint, subagents);
+        let page = self.remove_cached_thread_page(thread_id)?;
+        let seq = page.snapshot_sequence;
         self.thread_sequences
             .entry(thread_id.to_owned())
             .and_modify(|cur| *cur = (*cur).max(seq))
             .or_insert(seq);
-        self.hydrate_thread_projection(thread_id, &detail);
+        self.hydrate_cached_page(thread_id, page);
         Some(seq)
     }
 
@@ -2680,10 +3058,10 @@ impl AppState {
             .filter(|m| !m.model.trim().is_empty())
             .or_else(|| {
                 self.active_thread()
-                    .map(|t| t.model_selection.clone())
+                    .map(|t| (*t.model_selection).clone())
                     .filter(|m| !m.model.trim().is_empty())
             })
-            .or_else(|| project.default_model_selection.clone())
+            .or_else(|| project.default_model_selection.as_deref().cloned())
             .or_else(|| self.available_models().into_iter().next().map(|(_, sel)| sel))
             .unwrap_or_else(|| ModelSelection::new("claude-code", "claude-sonnet-4-6"));
         self.resolve_sticky_model_selection(base, None)
@@ -2825,7 +3203,7 @@ impl AppState {
             return;
         }
         if slot.creation_source.is_none() && sub.origin.as_deref() == Some("provider_native") {
-            slot.creation_source = Some("provider".to_owned());
+            slot.creation_source = Some(Box::<str>::from("provider"));
         }
         apply_root_node_status(
             slot,
