@@ -1471,6 +1471,7 @@ pub enum PaletteAction {
     ToggleModelPicker,
     TogglePlanMode,
     ToggleSettleThread,
+    ToggleUnreadThread,
     SnoozeThreadPreset(&'static str),
     SnoozeThreadCustom,
     MoveThread {

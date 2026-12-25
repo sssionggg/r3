@@ -27,6 +27,7 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         ToggleModelPicker => &ICON_CPU,
         TogglePlanMode => &ICON_LIST_TODO,
         ToggleSettleThread => &ICON_CHECK_CIRCLE,
+        ToggleUnreadThread => &ICON_MAIL,
         ToggleArchiveThread => &ICON_LAYERS,
         TogglePinThread => &ICON_PIN,
         ToggleTerminal | NewTerminal => &ICON_TERMINAL,

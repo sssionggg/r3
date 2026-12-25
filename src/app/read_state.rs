@@ -106,7 +106,51 @@ impl AppState {
     }
 
     pub fn can_mark_unread(&self, thread: &ThreadShell) -> bool {
-        !self.server_tracks_visits() || thread.latest_run_completed_at.is_some()
+        if thread.is_working_or_waiting()
+            || thread.is_archived()
+            || self.draft_threads.contains(&thread.id)
+            || has_nothing_to_show(thread)
+        {
+            return false;
+        }
+        if self.server_tracks_visits() {
+            self.can_organize_threads() && thread.latest_run_completed_at.is_some()
+        } else {
+            true
+        }
+    }
+
+    /// Whether the thread currently counts as unread, including when settled or snoozed.
+    pub fn is_thread_unread(&self, thread: &ThreadShell) -> bool {
+        self.has_unseen_completion(thread)
+            || (!thread.is_working_or_waiting()
+                && !thread.is_archived()
+                && !self.draft_threads.contains(&thread.id)
+                && !has_nothing_to_show(thread)
+                && (self.thread_completed_unseen.contains(&thread.id)
+                    || (self.server_tracks_visits() && is_marked_unread(thread))))
+    }
+
+    pub fn can_toggle_thread_unread(&self, thread: &ThreadShell) -> bool {
+        if self.is_thread_unread(thread) {
+            !self.draft_threads.contains(&thread.id)
+                && (!self.server_tracks_visits() || self.can_organize_threads())
+        } else {
+            self.can_mark_unread(thread)
+        }
+    }
+
+    pub fn mark_thread_read(&mut self, thread_id: &str) {
+        self.close_thread_context_menu();
+        if !self.thread_by_id(thread_id).is_some_and(|t| self.is_thread_unread(t)) {
+            return;
+        }
+        if self.server_tracks_visits() && !self.can_organize_threads() {
+            return;
+        }
+        self.mark_thread_visited(thread_id);
+        self.sync_dock_badge();
+        self.about_thread(thread_id, |s| s.set_notice_banner("Marked thread read"));
     }
 
     pub fn mark_thread_unread(&mut self, thread_id: &str) {
@@ -124,6 +168,24 @@ impl AppState {
         }
         self.sync_dock_badge();
         self.about_thread(thread_id, |s| s.set_notice_banner("Marked thread unread"));
+    }
+
+    pub fn toggle_thread_unread(&mut self, thread_id: &str) {
+        let Some(thread) = self.thread_by_id(thread_id) else {
+            return;
+        };
+        if self.is_thread_unread(thread) {
+            self.mark_thread_read(thread_id);
+        } else {
+            self.mark_thread_unread(thread_id);
+        }
+    }
+
+    pub fn toggle_active_thread_unread(&mut self) {
+        let Some(tid) = self.selected_thread.clone() else {
+            return;
+        };
+        self.toggle_thread_unread(&tid);
     }
 
     /// Shows a thread as read or unread, as the server will have it.

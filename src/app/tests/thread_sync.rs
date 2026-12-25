@@ -345,3 +345,142 @@ fn an_older_server_leaves_reading_to_r3() {
     assert!(state.persisted.thread_last_visited_at.is_empty());
     forget(&sent);
 }
+
+#[test]
+fn mark_unread_shortcut_toggles_read_state_and_respects_guards() {
+    let (state, sent) = state();
+    let mut rt = harness::runtime(state);
+    rt.update(|_, tx| tx.focus("composer-input", false));
+    harness::settle(&mut rt);
+    forget(&sent);
+
+    // ⇧⌘U works while the composer is focused, marks the active thread unread, and ignores repeat.
+    let shortcut = harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.repeat_key(shortcut.clone());
+    harness::settle(&mut rt);
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)), "repeat must not toggle");
+    assert!(told(&sent).is_empty());
+
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, ThreadChange::MarkUnread);
+    assert!(rt.state.has_unseen_completion(row(&rt.state, A)));
+    assert!(rt.state.is_thread_unread(row(&rt.state, A)));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread unread"));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+
+    // Command Palette reflects the flipped state with the ⇧⌘U shortcut badge.
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("palette command while unread");
+    assert_eq!(item.title, "Mark thread read");
+    assert_eq!(item.shortcut, Some("⇧⌘U"));
+
+    // Sidebar context menu offers "Mark read" with the active shortcut hint.
+    harness::right_click(&mut rt, &format!("thread/{A}"));
+    let menu = rt.popup_menu().expect("thread context menu");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread menu entry");
+    assert_eq!(mark_item.title, "Mark read");
+    assert_eq!(mark_item.key_equivalent, "mod+shift+u".parse().ok());
+    harness::dismiss_popup(&mut rt);
+
+    // Pressing ⇧⌘U again toggles it back to read.
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(changes[0].1, ThreadChange::Visit { opened: false, .. }));
+    assert!(!rt.state.has_unseen_completion(row(&rt.state, A)));
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked thread read"));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("palette command while read");
+    assert_eq!(item.title, "Mark thread unread");
+    assert_eq!(item.shortcut, Some("⇧⌘U"));
+
+    // Plain ⌘U still switches to Usage, and ⇧⌘U on Usage does not alter the hidden thread.
+    harness::command(&mut rt, 'u', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    assert!(told(&sent).is_empty());
+
+    // Return to Chat: blocking modal and read-only scope both block ⇧⌘U.
+    harness::command(&mut rt, 'u', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    rt.update(|s, _| s.open_modal(ActiveModal::Settings));
+    harness::settle(&mut rt);
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    rt.update(|s, _| s.close_modals());
+    harness::settle(&mut rt);
+
+    rt.update(|s, _| {
+        s.auth_session.authenticated = true;
+        s.auth_session.scopes = Some(vec!["orchestration:read".to_owned()]);
+        s.auth_session.permissions = None;
+    });
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    assert!(
+        rt.state.palette_items().iter().all(|it| it.id != "cmd-mark-unread"),
+        "read-only client cannot mark unread on a visit-tracking server"
+    );
+
+    // A busy or quiet thread cannot be marked unread either.
+    rt.update(|s, _| {
+        s.auth_session.authenticated = false;
+        s.thread_by_id_mut(A).unwrap().latest_run_quiet = Some(true);
+    });
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    assert!(rt.state.palette_items().iter().all(|it| it.id != "cmd-mark-unread"));
+
+    // Popout window also supports ⇧⌘U for its own thread.
+    let (mut pop_state, pop_sent) = self::state();
+    pop_state.select_thread(B.to_owned());
+    forget(&pop_sent);
+    let mut pop = rune::Runtime::new(
+        pop_state,
+        crate::ui::popout::popout_thread_view,
+        (760.0, 680.0),
+        rune::Env::new(true, 1.0),
+    );
+    pop.on_key = Some(crate::ui::popout::handle_popout_key);
+    pop.set_window_key(Some(&crate::ui::popout::popout_window_key(A)));
+    pop.frame(0.0);
+    pop.key(shortcut.clone());
+    pop.frame(harness::TICK);
+    assert!(pop.state.is_thread_unread(row(&pop.state, A)));
+    assert!(!pop.state.is_thread_unread(row(&pop.state, B)));
+    let pop_changes = told(&pop_sent);
+    assert_eq!(pop_changes.len(), 1);
+    assert_eq!(pop_changes[0].1, ThreadChange::MarkUnread);
+    pop.click(&format!("popout-input/{A}"));
+    pop.frame(harness::TICK);
+    pop.key(shortcut);
+    pop.frame(harness::TICK);
+    assert!(!pop.state.is_thread_unread(row(&pop.state, A)));
+}

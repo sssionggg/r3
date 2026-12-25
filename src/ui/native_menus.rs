@@ -97,7 +97,8 @@ pub fn open_thread_context_menu(
     let can_snooze = s.can_snooze_thread(&thread);
     let can_settle = s.can_settle_thread(&thread);
     let can_organize = s.can_organize_threads();
-    let can_mark_unread = s.can_mark_unread(&thread);
+    let is_unread = s.is_thread_unread(&thread);
+    let can_toggle_unread = s.can_toggle_thread_unread(&thread);
 
     let branch_text = thread
         .branch
@@ -175,8 +176,12 @@ pub fn open_thread_context_menu(
     );
     menu = menu.item(settle_item);
 
-    if !is_busy && !is_draft && !is_archived && can_mark_unread {
-        menu = menu.item(PopupItem::new("mark-unread", "Mark unread").symbol("envelope.badge"));
+    if can_toggle_unread {
+        menu = menu.item(with_hint(
+            PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
+                .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
+            is_active.then_some("mod+shift+u"),
+        ));
     }
 
     menu = menu.separator();
@@ -287,7 +292,13 @@ pub fn open_thread_context_menu(
             }
             "wake" => s.unsnooze_thread(&tid),
             "settle" => s.set_thread_settled(&tid, next_settled),
-            "mark-unread" => s.mark_thread_unread(&tid),
+            "mark-unread" => {
+                if is_unread {
+                    s.mark_thread_read(&tid);
+                } else {
+                    s.mark_thread_unread(&tid);
+                }
+            }
             "rename" => s.start_rename_thread(tid, title),
             "fork" => {
                 s.fork_thread_by_id(&tid);
@@ -904,6 +915,8 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
             let archived = thr.is_archived();
             let can_settle = s.can_settle_thread(&thr);
             let can_snooze = s.can_snooze_thread(&thr);
+            let is_unread = s.is_thread_unread(&thr);
+            let can_toggle_unread = s.can_toggle_thread_unread(&thr);
             let tid_rename = thr.id.clone();
             let title_rename = thr.title.clone();
 
@@ -931,12 +944,22 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                         snooze_submenu(None, true, s.last_custom_snooze.as_deref()),
                     );
                 }
+                menu = menu.item(with_hint(
+                    PopupItem::new("pin", if pinned { "Unpin thread" } else { "Pin thread" })
+                        .symbol(if pinned { "pin.slash" } else { "pin" }),
+                    Some("mod+shift+p"),
+                ));
+                if can_toggle_unread {
+                    menu = menu.item(with_hint(
+                        PopupItem::new(
+                            "mark-unread",
+                            if is_unread { "Mark thread read" } else { "Mark thread unread" },
+                        )
+                        .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
+                        Some("mod+shift+u"),
+                    ));
+                }
                 menu = menu
-                    .item(with_hint(
-                        PopupItem::new("pin", if pinned { "Unpin thread" } else { "Pin thread" })
-                            .symbol(if pinned { "pin.slash" } else { "pin" }),
-                        Some("mod+shift+p"),
-                    ))
                     .separator()
                     .item(PopupItem::new("rename", "Rename thread…").symbol("pencil"))
                     .item(
@@ -972,6 +995,13 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                         "settle" => s.toggle_settle_active_thread(),
                         "wake" => s.toggle_snooze_active_thread(),
                         "pin" => s.toggle_pin_active_thread(),
+                        "mark-unread" => {
+                            if is_unread {
+                                s.mark_thread_read(&thr.id);
+                            } else {
+                                s.mark_thread_unread(&thr.id);
+                            }
+                        }
                         "rename" => s.start_rename_thread(tid_rename, title_rename),
                         "fork" => {
                             s.fork_active_thread();
