@@ -14,7 +14,7 @@ pub use draft_hero::mount_draft_hero_base_popover;
 pub use minimap::mount_minimap_hover_card;
 pub(crate) use items::{
     append_timeline_items_plain, approval_title, spinner_rotate_shader, spinner_rotate_shader_spec,
-    thinking_shimmer_shader_spec,
+    thinking_shimmer_shader, thinking_shimmer_shader_spec,
 };
 pub(crate) use requests::question_option_row;
 pub(crate) use workspace_card::pr_health_visual;

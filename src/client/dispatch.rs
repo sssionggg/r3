@@ -520,6 +520,16 @@ fn handle_rpc_failure(
                 error: failure_text(exit, "Could not fork thread."),
             });
         }
+        Some(PendingRpc::RegenerateThreadTitle {
+            thread_id,
+            command_id,
+        }) => {
+            sink.emit(ClientEvent::ThreadTitleRegenerationFailed {
+                thread_id,
+                command_id,
+                error: failure_text(exit, "Failed to regenerate thread title."),
+            });
+        }
         Some(PendingRpc::RefreshProviderWorkspaceSnapshot {
             environment_id,
             instance_id,
@@ -879,7 +889,8 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::SendMessage { .. }
         | PendingRpc::EditQueuedRun { .. }
-        | PendingRpc::ChangeQueue { .. } => {}
+        | PendingRpc::ChangeQueue { .. }
+        | PendingRpc::RegenerateThreadTitle { .. } => {}
         PendingRpc::ForkThread {
             source_thread_id,
             target_thread_id,
@@ -934,7 +945,7 @@ pub(super) fn handle_rpc_success(
             if let Some(prompt) = initial_prompt
                 && !prompt.trim().is_empty()
             {
-                let title_seed: String = prompt.trim().chars().take(100).collect();
+                let title_seed = crate::protocol::truncate_title_seed(&prompt, 100);
                 let message_id = Uuid::new_v4().to_string();
                 let mut msg_cmd = json!({
                     "type": "message.dispatch",
@@ -1901,14 +1912,28 @@ pub(super) fn handle_shell_stream_item(session: &mut Session, mut val: Value, si
         }
         "thread.updated" => {
             let is_archive_loc = val.get("location").and_then(Value::as_str) == Some("archive");
-            if let Some(thr_val) = val.as_object_mut().and_then(|o| o.remove("thread"))
-                && let Ok(mut thr) = serde_json::from_value::<ThreadShell>(thr_val)
-            {
-                thr.normalize_compact();
-                if is_archive_loc && thr.archived_at.is_none() {
-                    thr.archived_at = Some(Box::<str>::from(thr.updated_at.as_str()));
+            if let Some(mut thr_val) = val.as_object_mut().and_then(|o| o.remove("thread")) {
+                let last_regen = thr_val
+                    .as_object_mut()
+                    .and_then(|o| o.remove("lastTitleRegeneration"))
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::protocol::LastThreadTitleRegeneration>(v)
+                            .ok()
+                    });
+                if let Ok(mut thr) = serde_json::from_value::<ThreadShell>(thr_val) {
+                    thr.normalize_compact();
+                    if is_archive_loc && thr.archived_at.is_none() {
+                        thr.archived_at = Some(Box::<str>::from(thr.updated_at.as_str()));
+                    }
+                    let thread_id = thr.id.clone();
+                    sink.emit(ClientEvent::ThreadUpdated(Box::new(thr)));
+                    if let Some(outcome) = last_regen {
+                        sink.emit(ClientEvent::ThreadTitleRegenerationOutcome {
+                            thread_id,
+                            outcome: Box::new(outcome),
+                        });
+                    }
                 }
-                sink.emit(ClientEvent::ThreadUpdated(Box::new(thr)));
             }
         }
         "thread.patched" => {

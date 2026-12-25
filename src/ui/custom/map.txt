@@ -548,6 +548,8 @@ rail-shell
                 thr-actions
                  inspector-rename
                   label
+                 inspector-regenerate-title
+                  label
                  inspector-pin
                   label
                  inspector-settle

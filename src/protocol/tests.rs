@@ -61,12 +61,48 @@ fn decodes_shell_snapshot_and_applies_patch() {
         "title": "Updated title",
         "status": "running",
         "branch": "feat/rune",
-        "pinnedAt": "2026-12-18T02:00:00Z"
+        "pinnedAt": "2026-12-18T02:00:00Z",
+        "titleRegeneration": {
+            "requestId": "cmd-regen-1",
+            "startedAt": "2026-12-18T02:00:01Z"
+        }
     }));
     assert_eq!(snap.threads[0].title, "Updated title");
     assert!(snap.threads[0].is_busy());
     assert!(snap.threads[0].is_pinned());
+    assert!(snap.threads[0].is_regenerating_title());
     assert_eq!(snap.threads[0].branch.as_deref(), Some("feat/rune"));
+
+    snap.threads[0].apply_patch(&json!({
+        "titleRegeneration": null
+    }));
+    assert!(!snap.threads[0].is_regenerating_title());
+
+    let outcome: LastThreadTitleRegeneration = serde_json::from_value(json!({
+        "requestId": "cmd-regen-1",
+        "status": "renamed",
+        "completedAt": "2026-12-18T02:00:04Z"
+    }))
+    .expect("decode last title regeneration");
+    assert_eq!((outcome.request_id.as_str(), outcome.status.as_str()), ("cmd-regen-1", "renamed"));
+}
+
+#[test]
+fn truncate_title_seed_prefers_word_boundaries_and_handles_unicode() {
+    assert_eq!(truncate_title_seed("  hello\n\tworld  ", 60), "hello world");
+    assert_eq!(
+        truncate_title_seed(
+            "how to speed up CI? it is so slow? or, it is just spending time waiting?",
+            60
+        ),
+        "how to speed up CI? it is so slow? or, it is just spending…"
+    );
+    assert_eq!(
+        truncate_title_seed("Short https://example.com/very/long/path/without/any/spaces/here", 30),
+        "Short https://example.com/ver…"
+    );
+    assert_eq!(truncate_title_seed("修复线程标题生成的问题测试一二三", 10), "修复线程标题生成的…");
+    assert_eq!(truncate_title_seed("   ", 60), "");
 }
 
 #[test]

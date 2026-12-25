@@ -11,6 +11,45 @@ pub fn single_line_title(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Collapses whitespace into single spaces and shortens `raw` to at most `max_chars` Unicode
+/// scalar values, preferring a word boundary and appending `'…'` when shortened.
+pub fn truncate_title_seed(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || collapsed.is_empty() {
+        return String::new();
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let limit = max_chars - 1;
+    let cut_byte = collapsed
+        .char_indices()
+        .nth(limit)
+        .map_or(collapsed.len(), |(idx, _)| idx);
+    let prefix = &collapsed[..cut_byte];
+    let next_is_space = collapsed[cut_byte..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace);
+    let chosen = if next_is_space {
+        prefix
+    } else if let Some(last_space) = prefix.rfind(char::is_whitespace)
+        && prefix[..last_space].chars().count() >= limit / 2
+    {
+        &prefix[..last_space]
+    } else {
+        prefix
+    };
+    let trimmed = chosen.trim_end();
+    if trimmed.is_empty() {
+        return collapsed.chars().take(max_chars).collect();
+    }
+    format!("{trimmed}…")
+}
+
 /// Whether `path` is a raster image file that should be fetched through the server's
 /// `assets.createUrl` binary preview endpoint rather than UTF-8 `projects.readFile`.
 pub fn is_previewable_image_path(path: &str) -> bool {

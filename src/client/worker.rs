@@ -1625,6 +1625,41 @@ pub(super) fn worker_loop(
                     json!({ "title": title }),
                     Some("Thread renamed"),
                 ),
+                ClientCommand::RegenerateThreadTitle {
+                    command_id,
+                    thread_id,
+                } => {
+                    let payload = json!({
+                        "type": "thread.metadata.update",
+                        "commandId": command_id,
+                        "threadId": thread_id,
+                        "regenerateTitle": true,
+                    });
+                    let dispatched = session.as_mut().map(|s| {
+                        s.call_rpc(
+                            "cmd",
+                            "orchestration.dispatchCommand",
+                            payload,
+                            Some(PendingRpc::RegenerateThreadTitle {
+                                thread_id: thread_id.clone(),
+                                command_id: command_id.clone(),
+                            }),
+                        )
+                    });
+                    match dispatched {
+                        Some(Ok(_)) => {}
+                        Some(Err(err)) => sink.emit(ClientEvent::ThreadTitleRegenerationFailed {
+                            thread_id,
+                            command_id,
+                            error: err,
+                        }),
+                        None => sink.emit(ClientEvent::ThreadTitleRegenerationFailed {
+                            thread_id,
+                            command_id,
+                            error: "Could not reach the server to regenerate the title.".to_owned(),
+                        }),
+                    }
+                }
                 ClientCommand::SetThreadPinned {
                     thread_id,
                     pinned,

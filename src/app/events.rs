@@ -1511,6 +1511,11 @@ impl AppState {
                 self.ensure_active_workspace_snapshot(false);
                 self.on_recap_shell_loaded(jiff::Zoned::now());
                 self.try_complete_pending_added_project();
+                self.pending_title_regenerations.retain(|tid, _| {
+                    self.threads
+                        .iter()
+                        .any(|t| t.id == *tid && t.is_regenerating_title())
+                });
             }
             ClientEvent::ShellSynchronized => {
                 self.make_queued_changes(false);
@@ -1613,6 +1618,17 @@ impl AppState {
                     prev_branch.as_deref(),
                     new_branch.as_deref(),
                 );
+                if let Some(outcome) = patch
+                    .get("lastTitleRegeneration")
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::protocol::LastThreadTitleRegeneration>(
+                            v.clone(),
+                        )
+                        .ok()
+                    })
+                {
+                    self.reconcile_title_regeneration_outcome(&thread_id, &outcome);
+                }
                 self.finalize_thread_update(thread_id, now_done, is_side);
             }
             ClientEvent::ThreadRemoved(thread_id) => {
@@ -1623,6 +1639,7 @@ impl AppState {
                 self.in_flight_launches.remove(&thread_id);
                 self.failed_launch_drafts.remove(&thread_id);
                 self.pending_worktree_base.remove(&thread_id);
+                self.pending_title_regenerations.remove(&thread_id);
                 self.optimistic_running_threads.remove(&thread_id);
                 self.pr_quick_fix_threads.retain(|_, tid| tid != &thread_id);
                 let mem_before = self.persisted.pr_thread_memory.len();
@@ -1753,6 +1770,31 @@ impl AppState {
                     }
                 }
                 self.set_error_banner(error);
+            }
+            ClientEvent::ThreadTitleRegenerationFailed {
+                thread_id,
+                command_id,
+                error,
+            } => {
+                if self
+                    .pending_title_regenerations
+                    .get(&thread_id)
+                    .is_some_and(|id| id == &command_id)
+                {
+                    self.pending_title_regenerations.remove(&thread_id);
+                }
+                if let Some(thr) = self.thread_by_id_mut(&thread_id)
+                    && thr
+                        .title_regeneration
+                        .as_ref()
+                        .is_some_and(|r| r.request_id == command_id)
+                {
+                    thr.title_regeneration = None;
+                }
+                self.set_error_banner(error);
+            }
+            ClientEvent::ThreadTitleRegenerationOutcome { thread_id, outcome } => {
+                self.reconcile_title_regeneration_outcome(&thread_id, &outcome);
             }
             ClientEvent::MessageDispatchFailed {
                 thread_id,

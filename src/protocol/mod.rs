@@ -977,6 +977,28 @@ pub struct PendingBackgroundTaskSummary {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
+pub struct ThreadTitleRegeneration {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub started_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct LastThreadTitleRegeneration {
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub completed_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadGuestShareSummary {
     #[serde(default)]
     pub id: String,
@@ -1100,6 +1122,9 @@ pub struct ThreadShell {
     /// The latest run answers a line of background output, such as a monitor's.
     #[serde(default)]
     pub latest_run_background_wake: Option<bool>,
+    /// Active server-side title generation request, while the title is being generated.
+    #[serde(default)]
+    pub title_regeneration: Option<Box<ThreadTitleRegeneration>>,
 }
 
 fn default_runtime_mode() -> String {
@@ -1559,6 +1584,10 @@ impl ThreadShell {
             .unwrap_or_else(|| self.display_activity_timestamp())
     }
 
+    pub fn is_regenerating_title(&self) -> bool {
+        self.title_regeneration.is_some()
+    }
+
     pub fn apply_patch(&mut self, patch: &Value) {
         let Some(obj) = patch.as_object() else {
             return;
@@ -1656,6 +1685,7 @@ impl ThreadShell {
             opt_json "branchPullRequest" => branch_pull_request,
             opt_json "pendingRuntimeRequest" => pending_runtime_request,
             opt_json "latestVisibleMessage" => latest_visible_message,
+            opt_json "titleRegeneration" => title_regeneration,
         );
     }
 }

@@ -438,6 +438,7 @@ pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &m
     thread.id.hash(hasher);
     thread.project_id.hash(hasher);
     thread.title.hash(hasher);
+    thread.is_regenerating_title().hash(hasher);
     thread.status.hash(hasher);
     thread.updated_at.hash(hasher);
     thread.inbox_sort_timestamp().hash(hasher);
@@ -627,7 +628,8 @@ pub(super) fn lab_thread_card(
         let title_el = if renaming {
             inline_rename_input(s, RenameTarget::Thread(&thread.id), k)
         } else {
-            text(crate::protocol::single_line_title(&thread.title))
+            let regenerating = thread.is_regenerating_title();
+            let mut t = text(crate::protocol::single_line_title(&thread.title))
                 .key("card-title")
                 .grow(1.0)
                 .shrink()
@@ -636,12 +638,18 @@ pub(super) fn lab_thread_card(
                 } else {
                     k.ty.ui
                 })
-                .color(if selected {
+                .color(if regenerating {
+                    c.text_muted
+                } else if selected {
                     c.text_base
                 } else {
                     c.text_base.alpha(0.92)
                 })
-                .truncate()
+                .truncate();
+            if regenerating {
+                t = t.shader(crate::ui::timeline::thinking_shimmer_shader(c.text_strong));
+            }
+            t
         };
 
         let mut top_line = row().w_full().h(20.0).gap(7.0).center_y();
@@ -1120,7 +1128,8 @@ pub(super) fn lab_slim_row(
         r = r.child(if renaming {
             inline_rename_input(s, RenameTarget::Thread(&thread.id), k)
         } else {
-            text(crate::protocol::single_line_title(&thread.title))
+            let regenerating = thread.is_regenerating_title();
+            let mut t = text(crate::protocol::single_line_title(&thread.title))
                 .key("card-title")
                 .grow(1.0)
                 .shrink()
@@ -1131,14 +1140,20 @@ pub(super) fn lab_slim_row(
                 } else {
                     k.ty.small
                 })
-                .color(if selected {
+                .color(if regenerating {
+                    c.text_muted
+                } else if selected {
                     c.text_base
                 } else if in_group {
                     c.text_base.alpha(0.88)
                 } else {
                     c.text_muted
                 })
-                .truncate()
+                .truncate();
+            if regenerating {
+                t = t.shader(crate::ui::timeline::thinking_shimmer_shader(c.text_strong));
+            }
+            t
         });
         if with_key {
             r = r.key(format!("thread/{}", thread.id));

@@ -912,6 +912,7 @@ impl AppState {
         self.draft_thread_pr_links.clear();
         self.in_flight_launches.clear();
         self.pending_worktree_base.clear();
+        self.pending_title_regenerations.clear();
         self.project_default_branches.clear();
         self.forked_worktree_pending.clear();
         self.popout_composers.clear();

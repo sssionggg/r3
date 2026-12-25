@@ -250,15 +250,22 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
         let title_rename = thr.title.clone();
         let (state, state_color) = thread_state(thr, k);
 
+        let mut title_el = text(thr.title.clone())
+            .key("thr-title")
+            .font(k.ty.ui_medium)
+            .color(if thr.is_regenerating_title() {
+                c.text_muted
+            } else {
+                c.text_base
+            })
+            .wrap();
+        if thr.is_regenerating_title() {
+            title_el = title_el.shader(crate::ui::timeline::thinking_shimmer_shader(c.text_strong));
+        }
+
         let mut thread_card = card(k)
             .key("inspector-thread-card")
-            .child(
-                text(thr.title.clone())
-                    .key("thr-title")
-                    .font(k.ty.ui_medium)
-                    .color(c.text_base)
-                    .wrap(),
-            )
+            .child(title_el)
             .child(kv("Status", status_label(state, state_color, k), k).key("thr-status"))
             .child(kv_row("Model", s.model_name(&thr.model_selection), false, k).key("thr-model"))
             .child(
@@ -274,6 +281,12 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
         let can_settle = s.can_settle_thread(thr);
         let can_snooze =
             if thr.is_snoozed() { can_operate } else { s.can_snooze_thread(thr) };
+        let can_regenerate_title = s.can_regenerate_thread_title(thr);
+        let regenerate_label = if thr.is_regenerating_title() {
+            "Regenerating…"
+        } else {
+            "Regenerate title"
+        };
         let action = |key: &'static str,
                       label: &'static str,
                       enabled: bool,
@@ -298,6 +311,12 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                         })
                         .build(k),
                 )
+                .child(action(
+                    "inspector-regenerate-title",
+                    regenerate_label,
+                    can_regenerate_title,
+                    AppState::regenerate_active_thread_title,
+                ))
                 .child(action(
                     "inspector-pin",
                     if thr.is_pinned() { "Unpin" } else { "Pin" },

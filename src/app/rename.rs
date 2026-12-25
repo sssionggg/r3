@@ -92,10 +92,99 @@ impl AppState {
             return;
         }
         thread.title = title.clone();
+        thread.title_regeneration = None;
+        self.pending_title_regenerations.remove(&tid);
         self.send_live_for_thread(
             &tid,
             ClientCommand::RenameThread { thread_id: tid.clone(), title },
         );
+    }
+
+    pub fn can_regenerate_thread_title(&self, thread: &crate::protocol::ThreadShell) -> bool {
+        self.can("orchestration:operate")
+            && !self.draft_threads.contains(&thread.id)
+            && !thread.is_archived()
+            && !thread.is_regenerating_title()
+    }
+
+    pub fn regenerate_thread_title(&mut self, thread_id: &str) {
+        let Some(thread) = self.thread_by_id(thread_id) else {
+            return;
+        };
+        if !self.can_regenerate_thread_title(thread) {
+            return;
+        }
+        if !self.connection.is_live() {
+            if self.bridge.is_some() {
+                self.open_modal(super::ActiveModal::Connect);
+            } else {
+                self.set_notice_banner("Connect to a server to regenerate thread titles.");
+            }
+            return;
+        }
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let started_at = crate::protocol::now_iso8601_utc();
+        if let Some(thr) = self.thread_by_id_mut(thread_id) {
+            thr.title_regeneration = Some(Box::new(crate::protocol::ThreadTitleRegeneration {
+                request_id: command_id.clone(),
+                started_at,
+            }));
+        }
+        self.pending_title_regenerations
+            .insert(thread_id.to_owned(), command_id.clone());
+        if !self.send_live_for_thread(
+            thread_id,
+            ClientCommand::RegenerateThreadTitle {
+                command_id: command_id.clone(),
+                thread_id: thread_id.to_owned(),
+            },
+        ) {
+            self.pending_title_regenerations.remove(thread_id);
+            if let Some(thr) = self.thread_by_id_mut(thread_id)
+                && thr
+                    .title_regeneration
+                    .as_ref()
+                    .is_some_and(|r| r.request_id == command_id)
+            {
+                thr.title_regeneration = None;
+            }
+        }
+    }
+
+    pub fn regenerate_active_thread_title(&mut self) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.regenerate_thread_title(&tid);
+        }
+    }
+
+    pub(super) fn reconcile_title_regeneration_outcome(
+        &mut self,
+        thread_id: &str,
+        outcome: &crate::protocol::LastThreadTitleRegeneration,
+    ) {
+        if self
+            .pending_title_regenerations
+            .get(thread_id)
+            .is_none_or(|pending_id| pending_id != &outcome.request_id)
+        {
+            return;
+        }
+        self.pending_title_regenerations.remove(thread_id);
+        match outcome.status.as_str() {
+            "failed" => {
+                let msg = outcome
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or("Failed to regenerate thread title.");
+                self.set_error_banner(msg.to_owned());
+            }
+            "unchanged" => {
+                self.set_notice_banner("Title kept — the current title already fits this thread.");
+            }
+            _ => {}
+        }
     }
 
     /// Renames a group in the header `target` names. A bare group id takes its first header.

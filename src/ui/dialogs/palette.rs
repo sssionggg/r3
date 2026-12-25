@@ -38,6 +38,7 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         MoveThread { up: true } => &ICON_ARROW_UP,
         MoveThread { up: false } => &ICON_ARROW_DOWN,
         StopActiveThread => &ICON_STOP,
+        RegenerateThreadTitle => &ICON_SPARK,
         ForkThread => &ICON_BRANCH,
         OpenThreadFind => &ICON_SEARCH,
         StashDraft => &ICON_STASH,

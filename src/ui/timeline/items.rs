@@ -2179,7 +2179,7 @@ pub(crate) fn thinking_shimmer_shader_spec() -> ShaderSpec {
     SPEC.get_or_init(|| ShaderSpec::new(THINKING_SHIMMER_WGSL)).clone()
 }
 
-pub(super) fn thinking_shimmer_shader(highlight: Color) -> ElementShader {
+pub(crate) fn thinking_shimmer_shader(highlight: Color) -> ElementShader {
     ElementShader::new(thinking_shimmer_shader_spec())
         .with_clock()
         .uniform_color(highlight)
