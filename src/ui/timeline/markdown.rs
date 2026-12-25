@@ -1309,6 +1309,61 @@ pub(super) fn diff_line_rows(lines: Vec<(char, String)>, k: &Kit) -> Vec<El> {
         .collect()
 }
 
+fn has_paired_single_star(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let prev_star = i > 0 && bytes[i - 1] == b'*';
+            let next_star = bytes.get(i + 1) == Some(&b'*');
+            let valid_open = i == 0
+                || line[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '\\');
+            if !prev_star && !next_star && valid_open {
+                let mut j = i + 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'*' {
+                        let prev_close_star = bytes[j - 1] == b'*';
+                        let next_close_star = bytes.get(j + 1) == Some(&b'*');
+                        if !prev_close_star && !next_close_star {
+                            let inner = &line[i + 1..j];
+                            if !inner.is_empty()
+                                && !inner.starts_with(char::is_whitespace)
+                                && !inner.ends_with(char::is_whitespace)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn has_paired_tilde_strike(line: &str) -> bool {
+    let mut rest = line;
+    while let Some(open) = rest.find("~~") {
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("~~") {
+            let inner = &after_open[..close];
+            if !inner.is_empty()
+                && !inner.starts_with(char::is_whitespace)
+                && !inner.ends_with(char::is_whitespace)
+            {
+                return true;
+            }
+        }
+        rest = after_open;
+    }
+    false
+}
+
 pub(super) fn has_markdown_formatting(text: &str) -> bool {
     text.contains("```")
         || text.contains('`')
@@ -1318,11 +1373,25 @@ pub(super) fn has_markdown_formatting(text: &str) -> bool {
         || text.contains("http://")
         || text.lines().any(|line| {
             let t = line.trim_start();
+            let trimmed = t.trim_end();
+            let hashes = t.bytes().take_while(|&b| b == b'#').count();
+            let is_heading =
+                (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ');
+            let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+            let is_ordered = digits > 0
+                && digits <= 4
+                && t.as_bytes().get(digits) == Some(&b'.')
+                && t.as_bytes().get(digits + 1) == Some(&b' ');
             t.starts_with("- ")
                 || t.starts_with("* ")
-                || t.starts_with("# ")
-                || t.starts_with("## ")
+                || t.starts_with("+ ")
+                || t == ">"
                 || t.starts_with("> ")
+                || is_heading
+                || is_ordered
+                || matches!(trimmed, "---" | "***" | "___")
+                || has_paired_single_star(line)
+                || has_paired_tilde_strike(line)
         })
 }
 
@@ -1386,5 +1455,20 @@ mod tests {
         assert!(has_markdown_table("| Col A | Col B |\n| --- | :---: |\n| 1 | 2 |"));
         assert!(has_markdown_table("Col A | Col B\n--- | ---\n1 | 2"));
         assert!(has_markdown_table("> | Quoted | Table |\n> | --- | --- |\n> | a | b |"));
+    }
+
+    #[test]
+    fn has_markdown_formatting_matches_all_composer_constructs_without_false_positives() {
+        assert!(!has_markdown_formatting("plain message"));
+        assert!(!has_markdown_formatting("2 * 3 * 4 = 24"));
+        assert!(!has_markdown_formatting("2*3*4"));
+        assert!(!has_markdown_formatting("approx ~50ms"));
+        assert!(has_markdown_formatting("this is *italic* text"));
+        assert!(has_markdown_formatting("this is ~~old~~ text"));
+        assert!(has_markdown_formatting("1. first item\n2. second item"));
+        assert!(has_markdown_formatting("### Section heading"));
+        assert!(has_markdown_formatting("above\n---\nbelow"));
+        assert!(has_markdown_formatting("+ bullet item"));
+        assert!(has_markdown_formatting(">"));
     }
 }

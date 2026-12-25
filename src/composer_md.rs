@@ -41,7 +41,65 @@ pub fn new_rich_edit(markdown: &str) -> TextEdit {
     let end = ed.text.len();
     ed.anchor = end;
     ed.focus = end;
+    disarm_trailing_marks(&mut ed);
     ed
+}
+
+/// Disarms any inherited inline marks at a collapsed caret sitting at the trailing edge of a
+/// marked run so subsequent typing returns to plain prose instead of extending the mark.
+fn disarm_trailing_marks(edit: &mut TextEdit) {
+    if !edit.is_rich() || edit.anchor != edit.focus {
+        return;
+    }
+    let pos = edit.focus;
+    for mark in markdown_allowed_marks() {
+        if edit.has_mark(&mark) && is_at_mark_trailing_edge(edit, pos, &mark) {
+            edit.remove_mark(&mark);
+        }
+    }
+}
+
+fn is_at_mark_trailing_edge(edit: &TextEdit, pos: usize, mark: &Mark) -> bool {
+    edit.marks()
+        .iter()
+        .any(|m| m.mark.same_kind(mark) && m.end == pos && m.start < pos)
+        && !edit
+            .marks()
+            .iter()
+            .any(|m| m.mark.same_kind(mark) && m.start <= pos && pos < m.end)
+}
+
+fn byte_in_code_mark(edit: &TextEdit, byte: usize) -> bool {
+    edit.marks()
+        .iter()
+        .any(|m| m.mark == Mark::Code && m.start <= byte && byte < m.end)
+}
+
+fn max_backtick_run(s: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in s.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
+}
+
+fn format_code_span(chunk: &str) -> String {
+    let fence_len = max_backtick_run(chunk) + 1;
+    let fence = "`".repeat(fence_len);
+    let needs_pad = chunk.starts_with('`')
+        || chunk.ends_with('`')
+        || (chunk.starts_with(' ') && chunk.ends_with(' ') && !chunk.bytes().all(|b| b == b' '));
+    if needs_pad {
+        format!("{fence} {chunk} {fence}")
+    } else {
+        format!("{fence}{chunk}{fence}")
+    }
 }
 
 /// Serialize a composer `TextEdit` back into clean GitHub-Flavored Markdown.
@@ -58,21 +116,28 @@ pub fn to_markdown(edit: &TextEdit) -> String {
     let soft_breaks = edit.soft_breaks();
     let mut out_lines: Vec<String> = Vec::with_capacity(paras.len() + 4);
     let mut numbered_counters: [usize; 16] = [0; 16];
-    let mut in_code = false;
+    let mut code_fence: Option<String> = None;
 
     for (idx, para) in paras.iter().enumerate() {
         let is_soft_continuation = soft_breaks.binary_search(&(idx as u32)).is_ok();
         if para.block == Block::Code {
-            if !in_code {
-                out_lines.push("```".to_owned());
-                in_code = true;
+            if code_fence.is_none() {
+                let mut max_run = 2usize;
+                let mut scan = idx;
+                while scan < paras.len() && paras[scan].block == Block::Code {
+                    let raw = edit.text.get(paras[scan].range.clone()).unwrap_or("");
+                    max_run = max_run.max(max_backtick_run(raw));
+                    scan += 1;
+                }
+                let fence = "`".repeat(max_run + 1);
+                out_lines.push(fence.clone());
+                code_fence = Some(fence);
             }
             let raw = edit.text.get(para.range.clone()).unwrap_or("");
             out_lines.push(raw.to_owned());
             let next_is_code = paras.get(idx + 1).is_some_and(|p| p.block == Block::Code);
-            if !next_is_code {
-                out_lines.push("```".to_owned());
-                in_code = false;
+            if !next_is_code && let Some(fence) = code_fence.take() {
+                out_lines.push(fence);
             }
             numbered_counters = [0; 16];
             continue;
@@ -259,20 +324,30 @@ fn apply_live_markdown_rules_inner(edit: &mut TextEdit, trigger: Option<char>) -
         return false;
     }
     let before_caret = &edit.text[line_range.start..pos];
+    let code_ranges: Vec<std::ops::Range<usize>> = edit
+        .marks()
+        .iter()
+        .filter(|m| m.mark == Mark::Code && m.start < pos && m.end > line_range.start)
+        .map(|m| m.start.saturating_sub(line_range.start)..m.end.min(pos) - line_range.start)
+        .collect();
 
     // Inline link: `[label](https://...)` or `[label](http://...)`
     if trigger == Some(')')
         && before_caret.ends_with(')')
-        && let Some((rel_start, label, url)) = match_trailing_link(before_caret)
+        && let Some((rel_start, rel_sep, url)) = match_trailing_link(before_caret, &code_ranges)
     {
         let abs_start = line_range.start + rel_start;
-        let label_len = label.len();
+        let abs_sep = line_range.start + rel_sep;
+        let label_end_after = abs_sep - 1;
         edit.undo_group(|e| {
-            e.set_selection(abs_start, pos);
-            e.insert(&label);
-            e.set_selection(abs_start, abs_start + label_len);
+            // Delete `](url)` first, then `[`, preserving any nested marks inside `label`.
+            e.set_selection(abs_sep, pos);
+            e.insert("");
+            e.set_selection(abs_start, abs_start + 1);
+            e.insert("");
+            e.set_selection(abs_start, label_end_after);
             e.set_link(Some(&url));
-            e.set_caret(abs_start + label_len);
+            e.set_caret(label_end_after);
             e.set_link(None);
         });
         return true;
@@ -280,25 +355,29 @@ fn apply_live_markdown_rules_inner(edit: &mut TextEdit, trigger: Option<char>) -
 
     // Paired delimiters: `**bold**`, `~~strike~~`, `` `code` ``, `*italic*`.
     let inline_match = match trigger {
-        Some('*') => match_trailing_delim(before_caret, "**", Mark::Bold)
-            .or_else(|| match_trailing_single_star(before_caret)),
-        Some('~') => match_trailing_delim(before_caret, "~~", Mark::Strike),
-        Some('`') => match_trailing_delim(before_caret, "`", Mark::Code),
+        Some('*') => match_trailing_delim(before_caret, "**", Mark::Bold, &code_ranges)
+            .or_else(|| match_trailing_single_star(before_caret, &code_ranges)),
+        Some('~') => match_trailing_delim(before_caret, "~~", Mark::Strike, &code_ranges),
+        Some('`') => match_trailing_delim(before_caret, "`", Mark::Code, &code_ranges),
         _ => None,
     };
 
-    if let Some((rel_start, inner, mark)) = inline_match {
+    if let Some((rel_start, delim_len, mark)) = inline_match {
         let abs_start = line_range.start + rel_start;
-        let inner_len = inner.len();
+        let inner_end_after = pos - 2 * delim_len;
         edit.undo_group(|e| {
-            e.set_selection(abs_start, pos);
-            e.insert(&inner);
-            e.set_selection(abs_start, abs_start + inner_len);
+            // Delete closing delimiter first, then opening delimiter, so nested marks inside
+            // the wrapped span (e.g. `**check `foo` now**`) stay intact.
+            e.set_selection(pos - delim_len, pos);
+            e.insert("");
+            e.set_selection(abs_start, abs_start + delim_len);
+            e.insert("");
+            e.set_selection(abs_start, inner_end_after);
             e.set_mark(mark.clone());
-            e.set_caret(abs_start + inner_len);
+            e.set_caret(inner_end_after);
             // Disarm the mark at the trailing edge so subsequent typing returns to plain prose.
             if e.has_mark(&mark) {
-                e.toggle_mark(mark);
+                e.remove_mark(&mark);
             }
         });
         return true;
@@ -385,29 +464,67 @@ pub fn handle_markdown_key(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
         }
     }
 
-    // Pressing Space right at the trailing edge of inline `Code` exits `Mark::Code` cleanly so
-    // the user is never trapped typing monospace after navigating back to an inline code span.
+    // Exiting inline `Code` at its trailing edge:
+    // - Space exits `Mark::Code` and inserts a plain space.
+    // - Closing `` ` `` exits `Mark::Code` (and removes any stray unmatched opening `` ` `` right
+    //   before the span) instead of inserting a literal backtick inside the code span.
+    // - Right arrow at the end of the line steps out of `Mark::Code` without moving lines.
     if !ev.mods.cmd
         && !ev.mods.ctrl
         && !ev.mods.alt
         && edit.anchor == edit.focus
         && edit.current_block() != Block::Code
         && edit.has_mark(&Mark::Code)
-        && matches!(&ev.key, Key::Text(s) if s == " ")
     {
         let pos = edit.focus;
-        let at_code_end = edit
+        if let Some(code_start) = edit
             .marks()
             .iter()
-            .any(|m| m.mark == Mark::Code && m.end == pos && m.start < pos)
-            && !edit
-                .marks()
-                .iter()
-                .any(|m| m.mark == Mark::Code && m.start <= pos && pos < m.end);
-        if at_code_end {
-            edit.toggle_mark(Mark::Code);
-            // Fall through to let Rune insert the Space normally without Mark::Code.
-            return false;
+            .find(|m| m.mark == Mark::Code && m.end == pos && m.start < pos)
+            .map(|m| m.start)
+            .filter(|_| {
+                !edit
+                    .marks()
+                    .iter()
+                    .any(|m| m.mark == Mark::Code && m.start <= pos && pos < m.end)
+            })
+        {
+            if matches!(&ev.key, Key::Text(s) if s == " ") {
+                edit.remove_mark(&Mark::Code);
+                // Fall through to let Rune insert the Space normally without Mark::Code.
+                return false;
+            }
+            if matches!(&ev.key, Key::Text(s) if s == "`") {
+                let line_idx = edit.line_of_byte(pos);
+                let line_start = edit.line_range(line_idx).start;
+                let stray_open_tick = code_start > line_start
+                    && edit.text.as_bytes().get(code_start - 1) == Some(&b'`')
+                    && !byte_in_code_mark(edit, code_start - 1)
+                    && (code_start < line_start + 2
+                        || edit.text.as_bytes().get(code_start - 2) != Some(&b'`'));
+                if stray_open_tick {
+                    let open_pos = code_start - 1;
+                    let new_end = pos - 1;
+                    edit.undo_group(|e| {
+                        e.set_selection(open_pos, code_start);
+                        e.insert("");
+                        e.set_caret(new_end);
+                        if e.has_mark(&Mark::Code) {
+                            e.remove_mark(&Mark::Code);
+                        }
+                    });
+                } else {
+                    edit.remove_mark(&Mark::Code);
+                }
+                return true;
+            }
+            if ev.key == Key::Right && !ev.mods.shift {
+                let line_idx = edit.line_of_byte(pos);
+                if pos == edit.line_range(line_idx).end {
+                    edit.remove_mark(&Mark::Code);
+                    return true;
+                }
+            }
         }
     }
 
@@ -466,37 +583,157 @@ pub fn handle_markdown_key(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
     false
 }
 
-/// Convert pasted plain-text Markdown into native Rune rich blocks & marks via `paste_html`
-/// (single atomic undo step, exact caret/selection splice, safe HTML escaping).
-/// Returns `true` when the paste was consumed as rich Markdown, `false` to let Rune handle
-/// plain text or clipboard HTML natively.
+/// Convert pasted plain-text Markdown (or semantic clipboard HTML) into native Rune rich blocks
+/// and marks while keeping inline-code editing ergonomic:
+/// - When the caret sits inside an unmatched opening `` ` `` on the current line and the paste is
+///   single-line plain text without backticks (e.g. a symbol copied from docs or chat whose
+///   clipboard carries `<code>...</code>`), paste plain text so the user's closing `` ` `` turns
+///   the whole span into inline code cleanly.
+/// - Otherwise paste semantic HTML or parsed Markdown as rich content and disarm trailing marks so
+///   punctuation or text typed right after the paste doesn't get trapped inside `Mark::Code`.
+///
+/// Returns `true` when the paste was handled, `false` to let Rune handle plain text natively.
 pub fn try_paste_markdown(edit: &mut TextEdit, plain: &str, clipboard_html: Option<&str>) -> bool {
     if !edit.is_rich() || plain.is_empty() || edit.current_block() == Block::Code {
         return false;
     }
-    // If clipboard already carries semantic rich HTML (from browser/Docs/Slack/Linear), let Rune's
-    // native `paste_html` handle it directly.
+    if has_unclosed_plain_backtick_before_caret(edit)
+        && !plain.contains(['\n', '\r'])
+        && !plain.contains('`')
+    {
+        edit.paste(plain);
+        return true;
+    }
+    // If clipboard carries semantic rich HTML (from browser/Docs/Slack/Linear/r3 timeline),
+    // paste it here so we can disarm trailing inline marks (like `Mark::Code` or `Mark::Link`)
+    // immediately after the paste.
     if let Some(html) = clipboard_html
         && has_semantic_rich_html(html)
     {
-        return false;
+        edit.paste_html(html, plain);
+        disarm_trailing_marks(edit);
+        return true;
     }
     if !looks_like_markdown(plain) {
         return false;
     }
+    let (parsed_plain, parsed_marks, parsed_blocks) = parse_markdown_to_parts(plain);
+    if !plain.contains(['\n', '\r'])
+        && !parsed_plain.contains('\n')
+        && parsed_blocks.len() == 1
+        && parsed_blocks[0] == Block::Paragraph
+    {
+        // Splice single-line inline Markdown directly so exact leading/trailing/multiple ASCII
+        // spaces survive without HTML whitespace collapsing.
+        edit.undo_group(|e| {
+            let (a, b) = e.range();
+            if a < b {
+                e.set_selection(a, b);
+                e.insert("");
+            }
+            for m in markdown_allowed_marks() {
+                if e.has_mark(&m) {
+                    e.remove_mark(&m);
+                }
+            }
+            e.insert(&parsed_plain);
+            for mr in &parsed_marks {
+                e.set_selection(a + mr.start, a + mr.end);
+                e.set_mark(mr.mark.clone());
+            }
+            e.set_caret(a + parsed_plain.len());
+            disarm_trailing_marks(e);
+        });
+        return true;
+    }
     let html = markdown_to_safe_html(plain);
     edit.paste_html(&html, plain);
+    disarm_trailing_marks(edit);
     true
 }
 
+fn has_unclosed_plain_backtick_before_caret(edit: &TextEdit) -> bool {
+    if edit.current_block() == Block::Code || edit.has_mark(&Mark::Code) {
+        return false;
+    }
+    let (a, _) = edit.range();
+    let line_idx = edit.line_of_byte(a);
+    let line_start = edit.line_range(line_idx).start;
+    if a <= line_start {
+        return false;
+    }
+    let bytes = edit.text.as_bytes();
+    let mut single_ticks = 0usize;
+    let mut i = line_start;
+    while i < a {
+        if bytes[i] == b'`' {
+            let run_start = i;
+            while i < a && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - run_start == 1 && !byte_in_code_mark(edit, run_start) {
+                single_ticks += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    single_ticks % 2 == 1
+}
+
 fn has_semantic_rich_html(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    [
-        "<b", "<strong", "<i", "<em", "<code", "<pre", "<ul", "<ol", "<li", "<blockquote", "<h1",
-        "<h2", "<h3", "<h4", "<h5", "<h6", "<del", "<s ", "<s\t", "<s>", "<a ",
-    ]
-    .iter()
-    .any(|tag| lower.contains(tag))
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                i = j + 1;
+                continue;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j > start
+                && j < bytes.len()
+                && (matches!(bytes[j], b'>' | b'/') || bytes[j].is_ascii_whitespace())
+            {
+                let tag = &html[start..j];
+                if [
+                    "b",
+                    "strong",
+                    "i",
+                    "em",
+                    "code",
+                    "pre",
+                    "ul",
+                    "ol",
+                    "li",
+                    "blockquote",
+                    "h1",
+                    "h2",
+                    "h3",
+                    "h4",
+                    "h5",
+                    "h6",
+                    "del",
+                    "s",
+                    "strike",
+                    "a",
+                ]
+                .iter()
+                .any(|&semantic| tag.eq_ignore_ascii_case(semantic))
+                {
+                    return true;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn looks_like_markdown(input: &str) -> bool {
@@ -543,22 +780,25 @@ fn markdown_to_safe_html(markdown: &str) -> String {
                 out.push_str("</code></pre>");
             }
             Block::Bullet(_) | Block::Numbered(_) => {
-                let is_bullet = matches!(paras[i].block, Block::Bullet(_));
                 let start = i;
                 while i < paras.len()
-                    && if is_bullet {
-                        matches!(paras[i].block, Block::Bullet(_))
-                    } else {
-                        matches!(paras[i].block, Block::Numbered(_))
-                    }
+                    && matches!(paras[i].block, Block::Bullet(_) | Block::Numbered(_))
                 {
                     i += 1;
                 }
-                render_list_html(
+                render_nested_list_html(
                     &mut out,
-                    if is_bullet { "ul" } else { "ol" },
                     paras[start..i].iter().map(|p| {
-                        render_inline_html(&temp.text, p.range.start, p.range.end, all_marks)
+                        let (is_bullet, level) = match p.block {
+                            Block::Bullet(lv) => (true, lv),
+                            Block::Numbered(lv) => (false, lv),
+                            _ => unreachable!(),
+                        };
+                        (
+                            is_bullet,
+                            level,
+                            render_inline_html(&temp.text, p.range.start, p.range.end, all_marks),
+                        )
                     }),
                 );
             }
@@ -612,18 +852,53 @@ fn markdown_to_safe_html(markdown: &str) -> String {
     out
 }
 
-fn render_list_html(out: &mut String, tag: &str, lines: impl IntoIterator<Item = String>) {
-    out.push('<');
-    out.push_str(tag);
-    out.push('>');
-    for line in lines {
-        out.push_str("<li>");
-        out.push_str(&line);
-        out.push_str("</li>");
+fn render_nested_list_html(
+    out: &mut String,
+    items: impl IntoIterator<Item = (bool, u8, String)>,
+) {
+    // Each entry tracks whether the open list tag at that nesting depth is `ul` (true) or `ol`.
+    let mut stack: Vec<bool> = Vec::new();
+    let tag_for = |is_bullet: bool| if is_bullet { "ul" } else { "ol" };
+    for (is_bullet, level, body) in items {
+        let target_depth = (level as usize) + 1;
+        while stack.len() > target_depth {
+            let old = stack.pop().unwrap();
+            out.push_str("</li></");
+            out.push_str(tag_for(old));
+            out.push('>');
+        }
+        if stack.len() == target_depth {
+            if stack.last().copied() != Some(is_bullet) {
+                let old = stack.pop().unwrap();
+                out.push_str("</li></");
+                out.push_str(tag_for(old));
+                out.push('>');
+                stack.push(is_bullet);
+                out.push('<');
+                out.push_str(tag_for(is_bullet));
+                out.push_str("><li>");
+            } else {
+                out.push_str("</li><li>");
+            }
+        } else {
+            while stack.len() < target_depth {
+                stack.push(is_bullet);
+                out.push('<');
+                out.push_str(tag_for(is_bullet));
+                out.push('>');
+                if stack.len() < target_depth {
+                    out.push_str("<li>");
+                }
+            }
+            out.push_str("<li>");
+        }
+        out.push_str(&body);
     }
-    out.push_str("</");
-    out.push_str(tag);
-    out.push('>');
+    while let Some(old) = stack.pop() {
+        out.push_str("</li></");
+        out.push_str(tag_for(old));
+        out.push('>');
+    }
 }
 
 #[derive(Default)]
@@ -698,16 +973,15 @@ fn render_inline_html(text: &str, start: usize, end: usize, marks: &[MarkRange])
         let mut piece = escape_html(chunk);
         if m.code {
             piece = format!("<code>{piece}</code>");
-        } else {
-            if m.strike {
-                piece = format!("<del>{piece}</del>");
-            }
-            if m.italic {
-                piece = format!("<i>{piece}</i>");
-            }
-            if m.bold {
-                piece = format!("<b>{piece}</b>");
-            }
+        }
+        if m.strike {
+            piece = format!("<del>{piece}</del>");
+        }
+        if m.italic {
+            piece = format!("<i>{piece}</i>");
+        }
+        if m.bold {
+            piece = format!("<b>{piece}</b>");
         }
         if let Some(url) = m.link {
             piece = format!("<a href=\"{}\">{piece}</a>", escape_html(url));
@@ -893,7 +1167,16 @@ fn is_valid_opening_boundary(line: &str, open_pos: usize) -> bool {
     !prev_ch.is_alphanumeric() && prev_ch != '\\'
 }
 
-fn match_trailing_delim(line: &str, delim: &str, mark: Mark) -> Option<(usize, String, Mark)> {
+fn offset_in_ranges(offset: usize, ranges: &[std::ops::Range<usize>]) -> bool {
+    ranges.iter().any(|r| r.start <= offset && offset < r.end)
+}
+
+fn match_trailing_delim(
+    line: &str,
+    delim: &str,
+    mark: Mark,
+    code_ranges: &[std::ops::Range<usize>],
+) -> Option<(usize, usize, Mark)> {
     let body_end = line.len().checked_sub(delim.len())?;
     if !line.ends_with(delim) || body_end == 0 {
         return None;
@@ -906,29 +1189,39 @@ fn match_trailing_delim(line: &str, delim: &str, mark: Mark) -> Option<(usize, S
     if delim == "**" && before_close.ends_with('*') {
         return None;
     }
-    let open_pos = before_close.rfind(delim)?;
-    if delim == "`" && open_pos > 0 && before_close.as_bytes()[open_pos - 1] == b'`' {
-        return None;
+    let mut search_end = before_close.len();
+    while let Some(open_pos) = before_close[..search_end].rfind(delim) {
+        if offset_in_ranges(open_pos, code_ranges) {
+            search_end = open_pos;
+            continue;
+        }
+        if delim == "`" && open_pos > 0 && before_close.as_bytes()[open_pos - 1] == b'`' {
+            return None;
+        }
+        if delim == "**" && open_pos > 0 && before_close.as_bytes()[open_pos - 1] == b'*' {
+            return None;
+        }
+        if delim != "`" && !is_valid_opening_boundary(line, open_pos) {
+            return None;
+        }
+        let inner = &before_close[open_pos + delim.len()..];
+        if inner.is_empty() || inner.trim().is_empty() {
+            return None;
+        }
+        if delim != "`"
+            && (inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace))
+        {
+            return None;
+        }
+        return Some((open_pos, delim.len(), mark));
     }
-    if delim == "**" && open_pos > 0 && before_close.as_bytes()[open_pos - 1] == b'*' {
-        return None;
-    }
-    if delim != "`" && !is_valid_opening_boundary(line, open_pos) {
-        return None;
-    }
-    let inner = &before_close[open_pos + delim.len()..];
-    if inner.is_empty() || inner.trim().is_empty() {
-        return None;
-    }
-    if delim != "`"
-        && (inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace))
-    {
-        return None;
-    }
-    Some((open_pos, inner.to_owned(), mark))
+    None
 }
 
-fn match_trailing_single_star(line: &str) -> Option<(usize, String, Mark)> {
+fn match_trailing_single_star(
+    line: &str,
+    code_ranges: &[std::ops::Range<usize>],
+) -> Option<(usize, usize, Mark)> {
     if !line.ends_with('*') || line.ends_with("**") || line.len() < 3 {
         return None;
     }
@@ -938,6 +1231,9 @@ fn match_trailing_single_star(line: &str) -> Option<(usize, String, Mark)> {
     while i > 0 {
         i -= 1;
         if bytes[i] == b'*' {
+            if offset_in_ranges(i, code_ranges) {
+                continue;
+            }
             let prev_star = i > 0 && bytes[i - 1] == b'*';
             let next_star = i + 1 < bytes.len() && bytes[i + 1] == b'*';
             if prev_star || next_star {
@@ -951,7 +1247,7 @@ fn match_trailing_single_star(line: &str) -> Option<(usize, String, Mark)> {
                 && !inner.starts_with(char::is_whitespace)
                 && !inner.ends_with(char::is_whitespace)
             {
-                return Some((i, inner.to_owned(), Mark::Italic));
+                return Some((i, 1, Mark::Italic));
             }
             break;
         }
@@ -959,58 +1255,113 @@ fn match_trailing_single_star(line: &str) -> Option<(usize, String, Mark)> {
     None
 }
 
-fn match_trailing_link(line: &str) -> Option<(usize, String, String)> {
+fn match_trailing_link(
+    line: &str,
+    code_ranges: &[std::ops::Range<usize>],
+) -> Option<(usize, usize, String)> {
     let inner_end = line.len().checked_sub(1)?;
     if !line.ends_with(')') {
         return None;
     }
-    let sep = line[..inner_end].rfind("](")?;
+    let mut sep_end = inner_end;
+    let sep = loop {
+        let pos = line[..sep_end].rfind("](")?;
+        if offset_in_ranges(pos, code_ranges) || offset_in_ranges(pos + 1, code_ranges) {
+            sep_end = pos;
+            continue;
+        }
+        break pos;
+    };
     let url = &line[sep + 2..inner_end];
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url.contains(char::is_whitespace)
     {
         return None;
     }
-    let open = line[..sep].rfind('[')?;
+    let mut open_end = sep;
+    let open = loop {
+        let pos = line[..open_end].rfind('[')?;
+        if offset_in_ranges(pos, code_ranges) {
+            open_end = pos;
+            continue;
+        }
+        break pos;
+    };
     let label = &line[open + 1..sep];
     if label.is_empty() || label.contains('[') || label.contains(']') {
         return None;
     }
-    Some((open, label.to_owned(), url.to_owned()))
+    Some((open, sep, url.to_owned()))
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let fc = *trimmed.as_bytes().first()?;
+    if !matches!(fc, b'`' | b'~') {
+        return None;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == fc).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &trimmed[fence_len..];
+    // Per CommonMark §4.5, backtick fence info strings cannot contain backticks.
+    if fc == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((fc, fence_len))
+}
+
+fn is_fence_close(line: &str, fc: u8, open_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let close_len = trimmed.bytes().take_while(|&b| b == fc).count();
+    close_len >= open_len && trimmed[close_len..].trim().is_empty()
 }
 
 fn parse_markdown_to_parts(input: &str) -> (String, Vec<MarkRange>, Vec<Block>) {
     let mut out_text = String::with_capacity(input.len());
     let mut marks: Vec<MarkRange> = Vec::new();
     let mut blocks: Vec<Block> = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence: Option<(u8, usize)> = None;
 
     let raw_lines: Vec<&str> = input.split('\n').collect();
     let mut idx = 0;
     while idx < raw_lines.len() {
         let raw = raw_lines[idx].strip_suffix('\r').unwrap_or(raw_lines[idx]);
-        let trimmed = raw.trim();
-        if trimmed.starts_with("```") {
-            if !in_fence && idx + 1 < raw_lines.len() {
-                in_fence = true;
-                idx += 1;
-                continue;
-            } else if in_fence {
-                in_fence = false;
+        if let Some((fc, fence_len)) = open_fence {
+            if is_fence_close(raw, fc, fence_len) {
+                open_fence = None;
                 idx += 1;
                 continue;
             }
-        }
-        if !blocks.is_empty() {
-            out_text.push('\n');
-        }
-        if in_fence {
+            if !blocks.is_empty() {
+                out_text.push('\n');
+            }
             out_text.push_str(raw);
             blocks.push(Block::Code);
             idx += 1;
             continue;
         }
+        if idx + 1 < raw_lines.len()
+            && let Some(fence) = parse_fence_open(raw)
+        {
+            open_fence = Some(fence);
+            idx += 1;
+            continue;
+        }
 
+        if !blocks.is_empty() {
+            out_text.push('\n');
+        }
+        let trimmed = raw.trim();
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             blocks.push(Block::Rule);
             idx += 1;
@@ -1035,7 +1386,10 @@ fn parse_line_block(line: &str) -> (Block, &str) {
     if (1..=6).contains(&hash_count) && line.as_bytes().get(hash_count) == Some(&b' ') {
         return (Block::Heading(hash_count as u8), &line[hash_count + 1..]);
     }
-    // Blockquote `> `
+    // Blockquote `> ` or empty `>`
+    if line == ">" {
+        return (Block::Quote, "");
+    }
     if let Some(rest) = line.strip_prefix("> ") {
         return (Block::Quote, rest);
     }
@@ -1061,11 +1415,183 @@ fn parse_line_block(line: &str) -> (Block, &str) {
     (Block::Paragraph, line)
 }
 
+const MAX_INLINE_DEPTH: u8 = 8;
+
+/// Match a CommonMark §6.1 backtick code span starting at `src.as_bytes()[start] == b'`'`.
+/// Returns `(decoded_inner, end_byte_exclusive)` when a matching closing backtick run of exact
+/// length exists.
+fn match_code_span_at(src: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let mut open_end = start;
+    while open_end < bytes.len() && bytes[open_end] == b'`' {
+        open_end += 1;
+    }
+    let open_len = open_end - start;
+    let mut j = open_end;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run_start = j;
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            if j - run_start == open_len {
+                let raw_inner = &src[open_end..run_start];
+                let inner = if raw_inner.len() >= 2
+                    && raw_inner.starts_with(' ')
+                    && raw_inner.ends_with(' ')
+                    && !raw_inner.bytes().all(|b| b == b' ')
+                {
+                    &raw_inner[1..raw_inner.len() - 1]
+                } else {
+                    raw_inner
+                };
+                if !inner.is_empty() {
+                    return Some((inner, j));
+                }
+                return None;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Find the closing delimiter `delim` (`**` or `~~`) in `src[content_start..]`, skipping over
+/// backtick code spans. For `**`, when a `***` run ends the match, take its last two `*` so
+/// `***bold italic***` leaves `*bold italic*` for the inner recursive parse.
+fn find_closing_paired_delim(src: &str, content_start: usize, delim: &str) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let dbytes = delim.as_bytes();
+    let dlen = dbytes.len();
+    let mut j = content_start;
+    while j + dlen <= bytes.len() {
+        if bytes[j] == b'`' {
+            if let Some((_, code_end)) = match_code_span_at(src, j) {
+                j = code_end;
+                continue;
+            }
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            continue;
+        }
+        if &bytes[j..j + dlen] == dbytes {
+            let close_pos = if delim == "**"
+                && j + 3 <= bytes.len()
+                && bytes[j + 2] == b'*'
+                && bytes.get(j + 3) != Some(&b'*')
+            {
+                j + 1
+            } else {
+                j
+            };
+            let inner = &src[content_start..close_pos];
+            if !inner.is_empty()
+                && !inner.starts_with(char::is_whitespace)
+                && !inner.ends_with(char::is_whitespace)
+            {
+                return Some(close_pos);
+            }
+        }
+        if let Some(ch) = src[j..].chars().next() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn find_closing_single_star(src: &str, content_start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut j = content_start;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            if let Some((_, code_end)) = match_code_span_at(src, j) {
+                j = code_end;
+                continue;
+            }
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            continue;
+        }
+        if bytes[j] == b'*' {
+            let prev_star = j > content_start && bytes[j - 1] == b'*';
+            let next_star = bytes.get(j + 1) == Some(&b'*');
+            if !prev_star && !next_star {
+                let inner = &src[content_start..j];
+                if !inner.is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                {
+                    return Some(j);
+                }
+            }
+        }
+        if let Some(ch) = src[j..].chars().next() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn find_link_at(src: &str, start: usize) -> Option<(&str, &str, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            if let Some((_, code_end)) = match_code_span_at(src, j) {
+                j = code_end;
+                continue;
+            }
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            continue;
+        }
+        if bytes[j] == b'[' {
+            return None;
+        }
+        if bytes[j] == b']' && bytes.get(j + 1) == Some(&b'(') {
+            let label = &src[start + 1..j];
+            if label.is_empty() {
+                return None;
+            }
+            let url_start = j + 2;
+            let close_paren = src[url_start..].find(')')?;
+            let url = &src[url_start..url_start + close_paren];
+            if (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.contains(char::is_whitespace)
+            {
+                return Some((label, url, url_start + close_paren + 1));
+            }
+            return None;
+        }
+        if let Some(ch) = src[j..].chars().next() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 fn try_parse_paired_delim(
     src: &str,
     i: usize,
     delim: &str,
     mark: Mark,
+    depth: u8,
     out: &mut String,
     marks: &mut Vec<MarkRange>,
 ) -> Option<usize> {
@@ -1073,40 +1599,80 @@ fn try_parse_paired_delim(
     if !src[i..].starts_with(delim) || !is_valid_opening_boundary(src, i) {
         return None;
     }
-    let rel_end = src[i + dlen..].find(delim)?;
-    if rel_end == 0 {
-        return None;
-    }
-    let inner = &src[i + dlen..i + dlen + rel_end];
-    if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
-        return None;
-    }
+    let content_start = i + dlen;
+    let close_pos = find_closing_paired_delim(src, content_start, delim)?;
+    let inner = &src[content_start..close_pos];
     let start = out.len();
-    out.push_str(inner);
-    marks.push(MarkRange::new(start..out.len(), mark));
-    Some(i + dlen + rel_end + dlen)
+    parse_inline_markdown_inner(inner, depth + 1, out, marks);
+    if out.len() > start {
+        marks.push(MarkRange::new(start..out.len(), mark));
+    }
+    Some(close_pos + dlen)
 }
 
 fn parse_inline_markdown(src: &str, out: &mut String, marks: &mut Vec<MarkRange>) {
+    parse_inline_markdown_inner(src, 0, out, marks);
+}
+
+fn parse_inline_markdown_inner(
+    src: &str,
+    depth: u8,
+    out: &mut String,
+    marks: &mut Vec<MarkRange>,
+) {
+    if depth >= MAX_INLINE_DEPTH {
+        out.push_str(src);
+        return;
+    }
     let bytes = src.as_bytes();
     let mut i = 0;
+    let mut after_code_span = false;
     while i < bytes.len() {
-        // Inline code: `` `code` ``
-        if bytes[i] == b'`'
-            && let Some(rel_end) = src[i + 1..].find('`')
-            && rel_end > 0
-        {
-            let start = out.len();
-            let inner = &src[i + 1..i + 1 + rel_end];
-            out.push_str(inner);
-            let end = out.len();
-            marks.push(MarkRange::new(start..end, Mark::Code));
-            i += rel_end + 2;
+        // Unescape `` \` `` sequences emitted solely to separate literal backticks from an
+        // adjacent code span (leaving shell/regex backslashes everywhere else untouched).
+        if bytes[i] == b'\\' && bytes.get(i + 1) == Some(&b'`') {
+            if after_code_span {
+                out.push('`');
+                i += 2;
+                continue;
+            }
+            // Look ahead past consecutive `\` `` ` `` pairs to see if a real code span follows.
+            let mut look = i;
+            while look + 1 < bytes.len() && bytes[look] == b'\\' && bytes[look + 1] == b'`' {
+                look += 2;
+            }
+            if match_code_span_at(src, look).is_some() {
+                while i < look {
+                    out.push('`');
+                    i += 2;
+                }
+                continue;
+            }
+        }
+        // Inline code: CommonMark single- or multi-backtick code span.
+        if bytes[i] == b'`' {
+            if let Some((inner, next_i)) = match_code_span_at(src, i) {
+                let start = out.len();
+                out.push_str(inner);
+                let end = out.len();
+                marks.push(MarkRange::new(start..end, Mark::Code));
+                i = next_i;
+                after_code_span = true;
+                continue;
+            }
+            // No matching closer: emit the whole backtick run literally per CommonMark §6.1.
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            out.push_str(&src[run_start..i]);
+            after_code_span = false;
             continue;
         }
+        after_code_span = false;
         // Bold (`**text**`) and strikethrough (`~~text~~`)
-        if let Some(next_i) = try_parse_paired_delim(src, i, "**", Mark::Bold, out, marks)
-            .or_else(|| try_parse_paired_delim(src, i, "~~", Mark::Strike, out, marks))
+        if let Some(next_i) = try_parse_paired_delim(src, i, "**", Mark::Bold, depth, out, marks)
+            .or_else(|| try_parse_paired_delim(src, i, "~~", Mark::Strike, depth, out, marks))
         {
             i = next_i;
             continue;
@@ -1115,43 +1681,28 @@ fn parse_inline_markdown(src: &str, out: &mut String, marks: &mut Vec<MarkRange>
         if bytes[i] == b'*'
             && !src[i..].starts_with("**")
             && is_valid_opening_boundary(src, i)
-            && let Some(rel_end) = src[i + 1..].find('*')
-            && rel_end > 0
+            && let Some(close_pos) = find_closing_single_star(src, i + 1)
         {
-            let inner = &src[i + 1..i + 1 + rel_end];
-            if !inner.starts_with(char::is_whitespace)
-                && !inner.ends_with(char::is_whitespace)
-                && !inner.contains('*')
-            {
-                let start = out.len();
-                out.push_str(inner);
-                let end = out.len();
-                marks.push(MarkRange::new(start..end, Mark::Italic));
-                i += rel_end + 2;
-                continue;
+            let inner = &src[i + 1..close_pos];
+            let start = out.len();
+            parse_inline_markdown_inner(inner, depth + 1, out, marks);
+            if out.len() > start {
+                marks.push(MarkRange::new(start..out.len(), Mark::Italic));
             }
+            i = close_pos + 1;
+            continue;
         }
         // Link: `[label](https://...)`
         if bytes[i] == b'['
-            && let Some(close_bracket) = src[i + 1..].find("](")
-            && close_bracket > 0
+            && let Some((label, url, next_i)) = find_link_at(src, i)
         {
-            let url_start = i + 1 + close_bracket + 2;
-            if let Some(close_paren) = src[url_start..].find(')') {
-                let label = &src[i + 1..i + 1 + close_bracket];
-                let url = &src[url_start..url_start + close_paren];
-                if (url.starts_with("https://") || url.starts_with("http://"))
-                    && !url.contains(char::is_whitespace)
-                    && !label.contains('[')
-                {
-                    let start = out.len();
-                    out.push_str(label);
-                    let end = out.len();
-                    marks.push(MarkRange::new(start..end, Mark::Link(url.to_owned())));
-                    i = url_start + close_paren + 1;
-                    continue;
-                }
+            let start = out.len();
+            parse_inline_markdown_inner(label, depth + 1, out, marks);
+            if out.len() > start {
+                marks.push(MarkRange::new(start..out.len(), Mark::Link(url.to_owned())));
             }
+            i = next_i;
+            continue;
         }
         // Default: copy next UTF-8 char verbatim.
         if let Some(ch) = src[i..].chars().next() {
@@ -1163,36 +1714,259 @@ fn parse_inline_markdown(src: &str, out: &mut String, marks: &mut Vec<MarkRange>
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OuterMark<'a> {
+    Link(&'a str),
+    Bold,
+    Italic,
+    Strike,
+}
+
+impl OuterMark<'_> {
+    fn priority(self) -> u8 {
+        match self {
+            OuterMark::Link(_) => 0,
+            OuterMark::Bold => 1,
+            OuterMark::Italic => 2,
+            OuterMark::Strike => 3,
+        }
+    }
+
+    fn open_str(self) -> &'static str {
+        match self {
+            OuterMark::Link(_) => "[",
+            OuterMark::Bold => "**",
+            OuterMark::Italic => "*",
+            OuterMark::Strike => "~~",
+        }
+    }
+
+    fn write_close(self, out: &mut String) {
+        match self {
+            OuterMark::Link(url) => {
+                out.push_str("](");
+                out.push_str(url);
+                out.push(')');
+            }
+            OuterMark::Bold => out.push_str("**"),
+            OuterMark::Italic => out.push('*'),
+            OuterMark::Strike => out.push_str("~~"),
+        }
+    }
+}
+
+fn active_outer_marks<'a>(m: &ActiveMarks<'a>) -> Vec<OuterMark<'a>> {
+    let mut out = Vec::with_capacity(4);
+    if let Some(url) = m.link {
+        out.push(OuterMark::Link(url));
+    }
+    if m.bold {
+        out.push(OuterMark::Bold);
+    }
+    if m.italic {
+        out.push(OuterMark::Italic);
+    }
+    if m.strike {
+        out.push(OuterMark::Strike);
+    }
+    out
+}
+
+fn mark_end_run(runs: &[(&str, ActiveMarks<'_>)], from: usize, mark: OuterMark<'_>) -> usize {
+    let mut end = from;
+    while end < runs.len() {
+        let m = &runs[end].1;
+        let has = match mark {
+            OuterMark::Link(u) => m.link == Some(u),
+            OuterMark::Bold => m.bold,
+            OuterMark::Italic => m.italic,
+            OuterMark::Strike => m.strike,
+        };
+        if !has {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+fn escape_trailing_backticks(out: &mut String) {
+    let tick_count = out.bytes().rev().take_while(|&b| b == b'`').count();
+    if tick_count == 0 {
+        return;
+    }
+    out.truncate(out.len() - tick_count);
+    for _ in 0..tick_count {
+        out.push_str("\\`");
+    }
+}
+
+fn push_with_escaped_leading_backticks(out: &mut String, s: &str) {
+    let tick_count = s.bytes().take_while(|&b| b == b'`').count();
+    for _ in 0..tick_count {
+        out.push_str("\\`");
+    }
+    out.push_str(&s[tick_count..]);
+}
+
 fn serialize_inline_range(text: &str, start: usize, end: usize, marks: &[MarkRange]) -> String {
     if start >= end {
         return String::new();
     }
-    let mut out = String::with_capacity(end - start + 16);
+    let mut runs: Vec<(&str, ActiveMarks<'_>)> = Vec::new();
     for_each_marked_run(text, start, end, marks, |chunk, m| {
-        let mut piece = if m.code {
-            if chunk.contains('`') {
-                format!("`` {chunk} ``")
-            } else {
-                format!("`{chunk}`")
-            }
-        } else {
-            let mut s = chunk.to_owned();
-            if m.strike {
-                s = format!("~~{s}~~");
-            }
-            if m.italic {
-                s = format!("*{s}*");
-            }
-            if m.bold {
-                s = format!("**{s}**");
-            }
-            s
-        };
-        if let Some(url) = m.link {
-            piece = format!("[{piece}]({url})");
-        }
-        out.push_str(&piece);
+        runs.push((chunk, m));
     });
+    if runs.is_empty() {
+        return String::new();
+    }
+    if runs.iter().all(|(_, m)| {
+        !m.bold && !m.italic && !m.strike && !m.code && m.link.is_none()
+    }) {
+        return text.get(start..end).unwrap_or("").to_owned();
+    }
+
+    let mut out = String::with_capacity(end - start + 16);
+    let mut stack: Vec<OuterMark<'_>> = Vec::with_capacity(4);
+    let mut prev_was_non_code_text = false;
+    let mut just_closed_code = false;
+
+    for idx in 0..runs.len() {
+        let (chunk, ref m) = runs[idx];
+        let want = active_outer_marks(m);
+
+        // Close any open marks that end before this run (popping nested ones above them too).
+        if let Some(first_ending) = stack.iter().position(|om| !want.contains(om)) {
+            while stack.len() > first_ending {
+                let closing = stack.pop().unwrap();
+                closing.write_close(&mut out);
+                prev_was_non_code_text = false;
+                just_closed_code = false;
+            }
+        }
+
+        let is_plain_run = !m.code && want.is_empty();
+        if is_plain_run {
+            if just_closed_code {
+                push_with_escaped_leading_backticks(&mut out, chunk);
+            } else {
+                out.push_str(chunk);
+            }
+            prev_was_non_code_text = true;
+            just_closed_code = false;
+            continue;
+        }
+
+        // Emphasis-only marks (`Bold`, `Italic`, `Strike`) cannot have whitespace directly inside
+        // their opening/closing delimiters in CommonMark. When an emphasis span begins or ends
+        // with spaces, emit those spaces outside the delimiters.
+        let mut to_open: Vec<OuterMark<'_>> = want
+            .iter()
+            .copied()
+            .filter(|om| !stack.contains(om))
+            .collect();
+        to_open.sort_by(|&a, &b| {
+            mark_end_run(&runs, idx, b)
+                .cmp(&mark_end_run(&runs, idx, a))
+                .then_with(|| a.priority().cmp(&b.priority()))
+        });
+
+        let is_emphasis = |om: &OuterMark<'_>| {
+            matches!(om, OuterMark::Bold | OuterMark::Italic | OuterMark::Strike)
+        };
+        let opening_emphasis_only =
+            !to_open.is_empty() && !m.code && to_open.iter().all(is_emphasis);
+        let closing_emphasis_only = !m.code
+            && stack.iter().chain(to_open.iter()).all(is_emphasis)
+            && stack
+                .iter()
+                .chain(to_open.iter())
+                .all(|&om| mark_end_run(&runs, idx, om) == idx + 1);
+
+        let (lead_ws, rest) = if opening_emphasis_only {
+            let trimmed_start = chunk.trim_start_matches(char::is_whitespace);
+            let lead_len = chunk.len() - trimmed_start.len();
+            if trimmed_start.is_empty() {
+                if closing_emphasis_only {
+                    while let Some(closing) = stack.pop() {
+                        closing.write_close(&mut out);
+                    }
+                }
+                if just_closed_code {
+                    push_with_escaped_leading_backticks(&mut out, chunk);
+                } else {
+                    out.push_str(chunk);
+                }
+                prev_was_non_code_text = true;
+                just_closed_code = false;
+                continue;
+            }
+            (&chunk[..lead_len], trimmed_start)
+        } else {
+            ("", chunk)
+        };
+
+        let (core, trail_ws) = if closing_emphasis_only {
+            let trimmed_end = rest.trim_end_matches(char::is_whitespace);
+            let trail_len = rest.len() - trimmed_end.len();
+            (trimmed_end, &rest[rest.len() - trail_len..])
+        } else {
+            (rest, "")
+        };
+
+        if !lead_ws.is_empty() {
+            out.push_str(lead_ws);
+            prev_was_non_code_text = true;
+            just_closed_code = false;
+        }
+
+        if core.is_empty() && !trail_ws.is_empty() {
+            while let Some(closing) = stack.pop() {
+                closing.write_close(&mut out);
+            }
+            out.push_str(trail_ws);
+            prev_was_non_code_text = true;
+            just_closed_code = false;
+            continue;
+        }
+
+        for om in to_open {
+            out.push_str(om.open_str());
+            stack.push(om);
+            prev_was_non_code_text = false;
+            just_closed_code = false;
+        }
+
+        if m.code {
+            if prev_was_non_code_text {
+                escape_trailing_backticks(&mut out);
+            }
+            out.push_str(&format_code_span(core));
+            prev_was_non_code_text = false;
+            just_closed_code = true;
+        } else {
+            if just_closed_code {
+                push_with_escaped_leading_backticks(&mut out, core);
+            } else {
+                out.push_str(core);
+            }
+            prev_was_non_code_text = !core.is_empty();
+            just_closed_code = false;
+        }
+
+        if !trail_ws.is_empty() {
+            while let Some(closing) = stack.pop() {
+                closing.write_close(&mut out);
+            }
+            out.push_str(trail_ws);
+            prev_was_non_code_text = true;
+            just_closed_code = false;
+        }
+    }
+
+    while let Some(closing) = stack.pop() {
+        closing.write_close(&mut out);
+    }
     out
 }
 
@@ -1408,5 +2182,261 @@ mod tests {
         let light_spans = code_block_highlight_spans(&ed, &light);
         assert!(!light_spans.is_empty());
         assert_ne!(first, light_spans, "theme change must miss cache");
+    }
+
+    #[test]
+    fn pasting_html_code_inside_typed_backticks_and_exiting_code_produces_clean_markdown() {
+        // Exact reproducer: type opening `` ` ``, paste an inline-code symbol whose clipboard
+        // carries `<code>...</code>` (e.g. copied from docs or an r3 message), then close with
+        // `` `? `` and keep typing.
+        let mut ed = new_rich_edit("");
+        ed.insert("can we build a service that replicate `");
+        assert!(try_paste_markdown(
+            &mut ed,
+            "getRecentPrioritizationFees",
+            Some("<p><code>getRecentPrioritizationFees</code></p>"),
+        ));
+        assert_eq!(ed.text, "can we build a service that replicate `getRecentPrioritizationFees");
+        assert!(ed.marks().is_empty(), "inside open backtick, paste stays plain until closing `");
+
+        ed.insert("`");
+        assert!(apply_live_markdown_rules_for_trigger(&mut ed, Some('`')));
+        assert!(!ed.has_mark(&Mark::Code), "mark disarms after closing backtick");
+        ed.insert("? that will save 500-950 RPS?");
+        assert_eq!(
+            to_markdown(&ed),
+            "can we build a service that replicate `getRecentPrioritizationFees`? that will save 500-950 RPS?"
+        );
+
+        // Pasting `<code>` directly (without a leading backtick) keeps `Mark::Code` AND disarms
+        // it at the caret so trailing punctuation stays outside inline code.
+        let mut direct = new_rich_edit("");
+        direct.insert("replicate ");
+        assert!(try_paste_markdown(
+            &mut direct,
+            "getRecentPrioritizationFees",
+            Some("<code>getRecentPrioritizationFees</code>"),
+        ));
+        assert!(!direct.has_mark(&Mark::Code));
+        direct.insert("? yes");
+        assert_eq!(
+            to_markdown(&direct),
+            "replicate `getRecentPrioritizationFees`? yes"
+        );
+
+        // Pasting plain Markdown inline code also disarms `Mark::Code` and preserves leading space.
+        let mut md_paste = new_rich_edit("");
+        md_paste.insert("replicate");
+        assert!(try_paste_markdown(
+            &mut md_paste,
+            " `getRecentPrioritizationFees`",
+            None,
+        ));
+        assert!(!md_paste.has_mark(&Mark::Code));
+        md_paste.insert("?");
+        assert_eq!(
+            to_markdown(&md_paste),
+            "replicate `getRecentPrioritizationFees`?"
+        );
+
+        // Pasting plain Markdown inline code after an already-typed opening `` ` `` then typing
+        // closing `` ` `` absorbs both backticks cleanly.
+        let mut double_wrap = new_rich_edit("");
+        double_wrap.insert("replicate `");
+        assert!(try_paste_markdown(
+            &mut double_wrap,
+            "`getRecentPrioritizationFees`",
+            None,
+        ));
+        double_wrap.insert("`");
+        assert!(apply_live_markdown_rules_for_trigger(&mut double_wrap, Some('`')));
+        double_wrap.insert("?");
+        assert_eq!(
+            to_markdown(&double_wrap),
+            "replicate `getRecentPrioritizationFees`?"
+        );
+    }
+
+    #[test]
+    fn exiting_inline_code_with_backtick_right_arrow_or_draft_reload() {
+        // Reloading a draft ending in inline code disarms `Mark::Code` at the caret.
+        let mut reloaded = new_rich_edit("check `foo`");
+        assert!(!reloaded.has_mark(&Mark::Code));
+        reloaded.insert("?");
+        assert_eq!(to_markdown(&reloaded), "check `foo`?");
+
+        // Navigating back to the end of `Mark::Code` arms inheritance; pressing `` ` `` exits
+        // `Mark::Code` instead of trapping a literal backtick inside it.
+        let mut nav = new_rich_edit("check `foo`");
+        nav.set_caret(nav.text.len());
+        assert!(nav.has_mark(&Mark::Code));
+        let tick = KeyEvent {
+            key: Key::Text("`".to_owned()),
+            mods: Mods::default(),
+        };
+        assert!(handle_markdown_key(&mut nav, &tick));
+        assert!(!nav.has_mark(&Mark::Code));
+        nav.insert("?");
+        assert_eq!(to_markdown(&nav), "check `foo`?");
+
+        // If a stray unmatched plain `` ` `` sits right before `Mark::Code` and the user presses
+        // `` ` `` at the trailing edge, clean up the stray opening backtick and exit `Mark::Code`.
+        let mut stray = TextEdit::from_parts(
+            "use `foo",
+            vec![MarkRange::new(5..8, Mark::Code)],
+            vec![Block::Paragraph],
+        )
+        .allow_marks(markdown_allowed_marks());
+        stray.set_caret(stray.text.len());
+        assert!(handle_markdown_key(&mut stray, &tick));
+        assert!(!stray.has_mark(&Mark::Code));
+        stray.insert("?");
+        assert_eq!(to_markdown(&stray), "use `foo`?");
+
+        // Pressing Right at the end of the line steps out of `Mark::Code`.
+        let mut arrow = new_rich_edit("check `foo`");
+        arrow.set_caret(arrow.text.len());
+        assert!(arrow.has_mark(&Mark::Code));
+        let right = KeyEvent {
+            key: Key::Right,
+            mods: Mods::default(),
+        };
+        assert!(handle_markdown_key(&mut arrow, &right));
+        assert!(!arrow.has_mark(&Mark::Code));
+        arrow.insert("!");
+        assert_eq!(to_markdown(&arrow), "check `foo`!");
+    }
+
+    #[test]
+    fn commonmark_code_spans_backticks_and_adjacent_ticks_round_trip() {
+        // Multi-backtick code spans parse and round-trip cleanly.
+        for (input, expected_text, expected_md) in [
+            ("`` a`b ``", "a`b", "``a`b``"),
+            ("```a``b```", "a``b", "```a``b```"),
+            ("`` ` ``", "`", "`` ` ``"),
+            ("`  foo  `", " foo ", "`  foo  `"),
+            ("check ```inline``` here", "check inline here", "check `inline` here"),
+        ] {
+            let ed = new_rich_edit(input);
+            assert_eq!(ed.text, expected_text, "parse failed for {input:?}");
+            assert!(ed.marks().iter().any(|m| m.mark == Mark::Code));
+            let serialized = to_markdown(&ed);
+            assert_eq!(serialized, expected_md, "serialize failed for {input:?}");
+            let round = new_rich_edit(&serialized);
+            assert_eq!(round.text, ed.text, "round-trip text mismatch for {input:?}");
+            assert_eq!(round.marks(), ed.marks(), "round-trip marks mismatch for {input:?}");
+        }
+
+        // Plain backtick immediately adjacent to a `Mark::Code` span is backslash-escaped so it
+        // never merges into an invalid opening/closing backtick run, and round-trips cleanly.
+        let adj = TextEdit::from_parts(
+            "x `foo`?` y",
+            vec![MarkRange::new(3..8, Mark::Code)],
+            vec![Block::Paragraph],
+        )
+        .allow_marks(markdown_allowed_marks());
+        let md = to_markdown(&adj);
+        assert_eq!(md, "x \\```foo`?``\\` y");
+        let reparsed = new_rich_edit(&md);
+        assert_eq!(reparsed.text, "x `foo`?` y");
+        assert_eq!(reparsed.marks(), adj.marks());
+
+        // Plain shell backslashes without an adjacent code span stay untouched.
+        let shell = "echo \\`date\\` and C:\\foo\\*bar";
+        let sh_ed = new_rich_edit(shell);
+        assert_eq!(to_markdown(&sh_ed), shell);
+    }
+
+    #[test]
+    fn live_triggers_ignore_code_spans_and_preserve_nested_marks() {
+        // Typing `**` later on a line must never match `**` inside an earlier `Mark::Code`.
+        let mut ed = new_rich_edit("");
+        ed.insert("`**kwargs`");
+        assert!(apply_live_markdown_rules_for_trigger(&mut ed, Some('`')));
+        assert_eq!(ed.text, "**kwargs");
+        ed.insert(" and**");
+        assert!(!apply_live_markdown_rules_for_trigger(&mut ed, Some('*')));
+        assert_eq!(to_markdown(&ed), "`**kwargs` and**");
+
+        // Wrapping text containing inline code in bold preserves the nested `Mark::Code` and
+        // serializes as valid nested CommonMark (`**check `foo` now**`).
+        let mut nested = new_rich_edit("");
+        nested.insert("**check `foo`");
+        assert!(apply_live_markdown_rules_for_trigger(&mut nested, Some('`')));
+        nested.insert(" now**");
+        assert!(apply_live_markdown_rules_for_trigger(&mut nested, Some('*')));
+        assert_eq!(nested.text, "check foo now");
+        assert!(nested.marks().iter().any(|m| m.mark == Mark::Bold && m.start == 0 && m.end == 13));
+        assert!(nested.marks().iter().any(|m| m.mark == Mark::Code && m.start == 6 && m.end == 9));
+        assert_eq!(to_markdown(&nested), "**check `foo` now**");
+
+        // Nested Markdown parses and round-trips (`**`code`**`, `***bold italic***`, links).
+        for sample in [
+            "**check `foo` now**",
+            "**`code`**",
+            "***bold italic***",
+            "[**bold** and `code`](https://t3.codes)",
+        ] {
+            let parsed = new_rich_edit(sample);
+            assert_eq!(to_markdown(&parsed), sample, "nested round-trip failed for {sample}");
+        }
+
+        // Bold selection with leading/trailing spaces moves spaces outside `**`.
+        let spaced = TextEdit::from_parts(
+            "hello world ",
+            vec![MarkRange::new(5..12, Mark::Bold)],
+            vec![Block::Paragraph],
+        )
+        .allow_marks(markdown_allowed_marks());
+        assert_eq!(to_markdown(&spaced), "hello **world** ");
+    }
+
+    #[test]
+    fn fences_nested_lists_empty_quotes_and_wrapper_html_work_properly() {
+        // Inline triple backticks followed by another line must NOT open a fenced code block.
+        let inline_ticks = "```foo```\nsecond line";
+        let ed = new_rich_edit(inline_ticks);
+        assert_eq!(ed.blocks(), &[Block::Paragraph, Block::Paragraph]);
+        assert_eq!(ed.text, "foo\nsecond line");
+        assert_eq!(to_markdown(&ed), "`foo`\nsecond line");
+
+        // Fenced block containing ``` inside uses a 4-backtick fence and doesn't close early.
+        let four_fence = "````md\n```rust\nlet x = 1;\n```\n````";
+        let fenced = new_rich_edit(four_fence);
+        assert!(fenced.blocks().iter().all(|b| *b == Block::Code));
+        assert_eq!(fenced.text, "```rust\nlet x = 1;\n```");
+        assert_eq!(to_markdown(&fenced), "````\n```rust\nlet x = 1;\n```\n````");
+
+        // Nested lists preserve indentation levels on Markdown paste.
+        let mut pasted = new_rich_edit("");
+        let nested_list = "- top\n  - child\n    - grand\n- back";
+        assert!(try_paste_markdown(&mut pasted, nested_list, None));
+        assert_eq!(
+            pasted.blocks(),
+            &[
+                Block::Bullet(0),
+                Block::Bullet(1),
+                Block::Bullet(2),
+                Block::Bullet(0),
+            ]
+        );
+        assert_eq!(to_markdown(&pasted), nested_list);
+
+        // Browser wrapper HTML (`<html><body><p>...<br>...</p></body></html>`) without semantic
+        // formatting tags does NOT block Markdown parsing on paste.
+        let mut from_browser = new_rich_edit("");
+        assert!(try_paste_markdown(
+            &mut from_browser,
+            "## Title\n- item `one`",
+            Some("<html><body><p>## Title<br>- item `one`</p></body></html>"),
+        ));
+        assert_eq!(from_browser.blocks(), &[Block::Heading(2), Block::Bullet(0)]);
+        assert_eq!(to_markdown(&from_browser), "## Title\n- item `one`");
+
+        // Multi-paragraph blockquote with empty `>` line round-trips.
+        let quote = "> first\n>\n> second";
+        let q_ed = new_rich_edit(quote);
+        assert_eq!(q_ed.blocks(), &[Block::Quote, Block::Quote, Block::Quote]);
+        assert_eq!(to_markdown(&q_ed), quote);
     }
 }

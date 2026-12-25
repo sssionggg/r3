@@ -972,6 +972,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
         })
         .on_input_paste(|s: &mut AppState, content, _| {
+            s.composer_md_trigger = None;
             if !s.can("orchestration:operate") {
                 return false;
             }
@@ -987,6 +988,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             crate::composer_md::try_paste_markdown(&mut s.composer, content.text(), content.html())
         })
         .on_key_preview(|s: &mut AppState, ev, tx| {
+            s.composer_md_trigger = None;
             // Rune normally consumes Escape by blurring a focused text area before
             // the window handler runs. Give the empty composer the same two presses.
             if ev.key == Key::Escape && s.composer.text.trim().is_empty()
@@ -1011,7 +1013,6 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             {
                 return true;
             }
-            s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
             if !s.model_picker_open
                 && let Some((_, items)) = s.composer_menu_items()
             {
@@ -1035,7 +1036,10 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                         s.dismiss_composer_menu();
                         return true;
                     }
-                    _ if !items.is_empty() => return false,
+                    _ if !items.is_empty() => {
+                        s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+                        return false;
+                    }
                     _ => {}
                 }
             }
@@ -1061,7 +1065,11 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                     return true;
                 }
             }
-            crate::composer_md::handle_markdown_key(&mut s.composer, ev)
+            if crate::composer_md::handle_markdown_key(&mut s.composer, ev) {
+                return true;
+            }
+            s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            false
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
             if !s.model_picker_open
@@ -1955,6 +1963,7 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
             );
         })
         .on_input_paste(move |s: &mut AppState, content, _| {
+            s.popout_md_trigger = None;
             if !s.can("orchestration:operate") {
                 return true;
             }
@@ -1972,8 +1981,12 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
             true
         })
         .on_key_preview(move |s: &mut AppState, ev, _| {
+            s.popout_md_trigger = None;
+            if crate::composer_md::handle_markdown_key(s.popout_composer_mut(&key), ev) {
+                return true;
+            }
             s.popout_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
-            crate::composer_md::handle_markdown_key(s.popout_composer_mut(&key), ev)
+            false
         })
         .on_submit(send.clone())
         .build(&flush_textarea_kit(k))
@@ -2093,6 +2106,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
             );
         })
         .on_input_paste(move |s: &mut AppState, content, _| {
+            s.side_chat_md_trigger = None;
             if !s.can("orchestration:operate") {
                 return false;
             }
@@ -2111,6 +2125,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
             )
         })
         .on_key_preview(move |s: &mut AppState, ev, tx| {
+            s.side_chat_md_trigger = None;
             if s.handle_thread_list_key(ev) {
                 return true;
             }
@@ -2122,13 +2137,16 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
                 s.toggle_thread_interaction_mode(&tid_key_prev);
                 return true;
             }
-            s.side_chat_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
             if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
                 s.send_side_chat_message(&tid_key_submit);
                 tx.scroll_to_bottom(&sk_key_submit);
                 return true;
             }
-            crate::composer_md::handle_markdown_key(s.side_chat_composer_mut(&tid_key_prev), ev)
+            if crate::composer_md::handle_markdown_key(s.side_chat_composer_mut(&tid_key_prev), ev) {
+                return true;
+            }
+            s.side_chat_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            false
         })
         .on_submit(move |s: &mut AppState, tx: &mut Tx| {
             s.send_side_chat_message(&tid_submit);

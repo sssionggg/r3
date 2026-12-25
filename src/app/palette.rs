@@ -2077,9 +2077,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ch.is_empty()
         && !ch.chars().all(char::is_control)
     {
-        s.composer.insert(ch);
-        let trig = crate::composer_md::typing_trigger_for_key(ev);
-        crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
+        if !crate::composer_md::handle_markdown_key(&mut s.composer, ev) {
+            s.composer.insert(ch);
+            let trig = crate::composer_md::typing_trigger_for_key(ev);
+            crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
+        }
         s.composer.focused = true;
         tx.focus("composer-input", false);
         return true;
