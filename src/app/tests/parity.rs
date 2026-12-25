@@ -75,7 +75,7 @@ fn popout_keeps_rich_text_and_files_and_only_mounts_nearby_turns() {
     let mut state = AppState::new_with_fixtures();
     state
         .timelines
-        .insert(OTHER.into(), (0..160).map(user).collect());
+        .insert(OTHER.into(), (0..160).map(user).collect::<Vec<_>>());
     state.composer = new_rich_edit("Main draft");
     let mut rt = Runtime::new(
         state,

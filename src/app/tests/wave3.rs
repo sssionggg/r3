@@ -796,7 +796,7 @@ fn a_narrow_page_shows_the_issues_or_one_of_them() {
     let (mut state, _sent) = live();
     state.switch_tab(WorkspaceTab::PullRequests);
     state.set_pr_issues_subtab(1);
-    state.issues = vec![issue("proj-t3code", "7", "open")];
+    state.issues = vec![issue("proj-t3code", "7", "open")].into();
     let mut rt = sized(state, (700.0, 700.0));
     let row = row_key(&rt);
     assert!(shows(&rt, &row) && !shows(&rt, "issue-detail"));
@@ -1057,7 +1057,7 @@ fn issue_detail_isolates_hosts_projects_races_offline_reconnect_and_narrow_pr_cm
     ghe.host = "git.corp.internal".into();
     let mut gh_b = issue("proj-billing", "7", "open");
     gh_b.host = "github.com".into();
-    state.issues = vec![gh_a.clone(), ghe.clone()];
+    state.issues = vec![gh_a.clone(), ghe.clone()].into();
     state.switch_tab(WorkspaceTab::PullRequests);
     state.set_pr_issues_subtab(1);
     let shown = crate::ui::prs_issues_view::shown_issues(&state);

@@ -79,6 +79,7 @@ impl Pages {
 struct Watched {
     stream: BrowserStream,
     input: Sender<PageInput>,
+    wake: crate::client::SocketWakeSender,
     screen: rune::Pixels,
     events: Receiver<ClientEvent>,
 }
@@ -86,6 +87,7 @@ struct Watched {
 impl Watched {
     fn start(pages: &Pages) -> Self {
         let (input, given) = mpsc::channel();
+        let (wake_tx, wake_rx) = crate::client::socket_wake_pair();
         let (sent, events) = mpsc::channel();
         let screen = rune::Pixels::new();
         let watch = BrowserWatch {
@@ -96,9 +98,17 @@ impl Watched {
             pixels: [1200, 801],
             screen: screen.clone(),
             input: given,
+            wake_tx: wake_tx.clone(),
+            wake_rx,
         };
         let sink = EventSink::new(sent, Arc::default());
-        Self { stream: BrowserStream::start(pages.login(), watch, &sink), input, screen, events }
+        Self {
+            stream: BrowserStream::start(pages.login(), watch, &sink),
+            input,
+            wake: wake_tx,
+            screen,
+            events,
+        }
     }
 
     fn hears(&self) -> PageEvent {
@@ -110,6 +120,7 @@ impl Watched {
 
     fn does(&self, input: PageInput) {
         self.input.send(input).unwrap();
+        self.wake.wake();
     }
 }
 

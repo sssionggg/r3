@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::diff::{DiffView, FoldRow};
@@ -147,76 +150,104 @@ fn queue_row(
     linked_thread: Option<&ThreadShell>,
     k: &Kit,
 ) -> El {
-    let c = &k.c;
     let selected = s.pr_page_key.as_deref() == Some(pr.key().as_str());
-    let mut sub = row().w_full().h(16.0).gap(5.0).center_y().child(num(
-        format!("#{}", pr.number),
-        meta_font(k),
-        c.text_faint,
-    ));
-    for (i, (label, color)) in reasons(pr, lane, k).into_iter().enumerate() {
-        if i > 0 {
-            sub = sub.child(text("·").font(meta_font(k)).color(c.text_faint));
-        }
-        // Only the primary queue reason carries semantic status color; secondary reasons stay quiet.
-        let ink = if i == 0 { color } else { c.text_muted };
-        let font = if i == 0 { meta_medium_font(k) } else { meta_font(k) };
-        sub = sub.child(text(label).font(font).color(ink).truncate().min_w(0.0).shrink());
-    }
-    sub = sub.child(el().grow(1.0));
-    if let Some(t) = linked_thread {
-        sub = sub
-            .children(agent_state(t, s.clock_now_secs(), k))
-            .child(provider_mark(t, 14.0, k));
-    }
     let (_, project, _) = s.resolved_pr_project(pr);
-    let (open, hovered) = (pr.clone(), pr.clone());
-    pressable(row(), selected, k)
-        .key(pr_row_key(pr))
-        .role("button")
-        .label(format!("#{} {}", pr.number, pr.title))
-        .w_full()
-        .px(9.0)
-        .py(7.0)
-        .gap(9.0)
-        .radius(8.0)
-        .on_hover_change(move |s: &mut AppState, over, tx| {
-            if over {
-                tx.defer_hover_enter(std::time::Duration::from_millis(120));
-                s.prefetch_pull_request_entry(&hovered);
+    let rel = format_relative_time(&pr.updated_at);
+    let now = s.clock_now_secs();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.pull_requests.rev().hash(&mut h);
+    pr.key().hash(&mut h);
+    is_dark(k).hash(&mut h);
+    selected.hash(&mut h);
+    lane.key().hash(&mut h);
+    project.hash(&mut h);
+    rel.hash(&mut h);
+    if let Some(t) = linked_thread {
+        let needs = needs_the_user(t);
+        let busy = !needs && t.is_busy();
+        let waiting = !needs && !busy && t.is_waiting();
+        let age = if busy {
+            format_elapsed_since(t.working_started_secs(), now)
+        } else if waiting {
+            format_elapsed_since(t.waiting_started_secs(), now)
+        } else {
+            None
+        };
+        let provider = t.model_selection.instance_id.as_deref().unwrap_or("");
+        (1u8, needs, busy, waiting, age, provider).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
+    let row_ver = h.finish();
+    crate::ui::custom::memo(pr_row_key(pr), row_ver, || {
+        let c = &k.c;
+        let mut sub = row().w_full().h(16.0).gap(5.0).center_y().child(num(
+            format!("#{}", pr.number),
+            meta_font(k),
+            c.text_faint,
+        ));
+        for (i, (label, color)) in reasons(pr, lane, k).into_iter().enumerate() {
+            if i > 0 {
+                sub = sub.child(text("·").font(meta_font(k)).color(c.text_faint));
             }
-        })
-        .on_press(move |s: &mut AppState| s.open_pull_request_entry(&open))
-        .child(row().pt(1.0).child(project_monogram_badge(&project, 16.0, k)))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(pr.title.clone())
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .font(k.ty.ui_medium)
-                                .color(if selected { c.text_strong } else { c.text_base })
-                                .truncate(),
-                        )
-                        .child(
-                            text(format_relative_time(&pr.updated_at))
-                                .font(k.ty.small)
-                                .color(c.text_faint)
-                                .shrink_by(0.0),
-                        ),
-                )
-                .child(sub),
-        )
+            // Only the primary queue reason carries semantic status color; secondary reasons stay quiet.
+            let ink = if i == 0 { color } else { c.text_muted };
+            let font = if i == 0 { meta_medium_font(k) } else { meta_font(k) };
+            sub = sub.child(text(label).font(font).color(ink).truncate().min_w(0.0).shrink());
+        }
+        sub = sub.child(el().grow(1.0));
+        if let Some(t) = linked_thread {
+            sub = sub
+                .children(agent_state(t, now, k))
+                .child(provider_mark(t, 14.0, k));
+        }
+        let (open, hovered) = (pr.clone(), pr.clone());
+        pressable(row(), selected, k)
+            .role("button")
+            .label(format!("#{} {}", pr.number, pr.title))
+            .w_full()
+            .px(9.0)
+            .py(7.0)
+            .gap(9.0)
+            .radius(8.0)
+            .on_hover_change(move |s: &mut AppState, over, tx| {
+                if over {
+                    tx.defer_hover_enter(std::time::Duration::from_millis(120));
+                    s.prefetch_pull_request_entry(&hovered);
+                }
+            })
+            .on_press(move |s: &mut AppState| s.open_pull_request_entry(&open))
+            .child(row().pt(1.0).child(project_monogram_badge(&project, 16.0, k)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(pr.title.clone())
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(k.ty.ui_medium)
+                                    .color(if selected { c.text_strong } else { c.text_base })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(rel.clone())
+                                    .font(k.ty.small)
+                                    .color(c.text_faint)
+                                    .shrink_by(0.0),
+                            ),
+                    )
+                    .child(sub),
+            )
+    })
 }
 
 fn queue_empty(s: &AppState, k: &Kit) -> El {
@@ -274,75 +305,139 @@ fn queue_empty(s: &AppState, k: &Kit) -> El {
     .py(36.0)
 }
 
-/// Precomputes the highest-priority linked thread per PR in a single O(T) pass so rendering N PR
-/// rows never rescans all active + archived threads N times per frame.
-struct PrThreadLookup<'a> {
-    by_repo_num: HashMap<(String, u64), &'a ThreadShell>,
-    by_url: HashMap<String, &'a ThreadShell>,
-    by_proj_num: HashMap<(String, u64), &'a ThreadShell>,
-    by_proj_branch: HashMap<(&'a str, &'a str), &'a ThreadShell>,
-    by_branch: HashMap<&'a str, &'a ThreadShell>,
-    by_id: HashMap<&'a str, &'a ThreadShell>,
+#[derive(Clone, Copy)]
+struct ThreadSlot {
+    archived: bool,
+    idx: usize,
 }
 
-impl<'a> PrThreadLookup<'a> {
-    fn build(s: &'a AppState) -> Self {
-        let mut by_repo_num: HashMap<(String, u64), &'a ThreadShell> = HashMap::new();
-        let mut by_url: HashMap<String, &'a ThreadShell> = HashMap::new();
-        let mut by_proj_num: HashMap<(String, u64), &'a ThreadShell> = HashMap::new();
-        let mut by_proj_branch: HashMap<(&'a str, &'a str), &'a ThreadShell> = HashMap::new();
-        let mut by_branch: HashMap<&'a str, &'a ThreadShell> = HashMap::new();
-        let mut by_id: HashMap<&'a str, &'a ThreadShell> = HashMap::new();
+impl ThreadSlot {
+    fn get(self, s: &AppState) -> Option<&ThreadShell> {
+        if self.archived {
+            s.archived_threads.get(self.idx)
+        } else {
+            s.threads.get(self.idx)
+        }
+    }
+}
+
+/// Precomputes the highest-priority linked thread per PR in a single O(T) pass and caches it
+/// across frames by `(threads.rev(), archived_threads.rev())`.
+struct PrThreadLookup {
+    by_repo_num: HashMap<String, HashMap<u64, ThreadSlot>>,
+    by_url: HashMap<String, ThreadSlot>,
+    by_proj_num: HashMap<String, HashMap<u64, ThreadSlot>>,
+    by_proj_branch: HashMap<String, HashMap<String, ThreadSlot>>,
+    by_branch: HashMap<String, ThreadSlot>,
+    by_id: HashMap<String, ThreadSlot>,
+}
+
+type CachedPrThreadLookup = ((u64, u64), Rc<PrThreadLookup>);
+
+thread_local! {
+    static PR_THREAD_LOOKUP_CACHE: RefCell<Option<CachedPrThreadLookup>> =
+        const { RefCell::new(None) };
+}
+
+impl PrThreadLookup {
+    fn cached(s: &AppState) -> Rc<Self> {
+        let revs = (s.threads.rev(), s.archived_threads.rev());
+        PR_THREAD_LOOKUP_CACHE.with_borrow_mut(|slot| {
+            if let Some((cached_revs, lookup)) = slot.as_ref()
+                && *cached_revs == revs
+            {
+                return Rc::clone(lookup);
+            }
+            let built = Rc::new(Self::build(s));
+            *slot = Some((revs, Rc::clone(&built)));
+            built
+        })
+    }
+
+    fn build(s: &AppState) -> Self {
+        let mut by_repo_num: HashMap<String, HashMap<u64, ThreadSlot>> = HashMap::new();
+        let mut by_url: HashMap<String, ThreadSlot> = HashMap::new();
+        let mut by_proj_num: HashMap<String, HashMap<u64, ThreadSlot>> = HashMap::new();
+        let mut by_proj_branch: HashMap<String, HashMap<String, ThreadSlot>> = HashMap::new();
+        let mut by_branch: HashMap<String, ThreadSlot> = HashMap::new();
+        let mut by_id: HashMap<String, ThreadSlot> = HashMap::new();
 
         let better = |cand: &ThreadShell, cur: &ThreadShell| {
             (cand.is_working_or_waiting(), cand.updated_at.as_str(), std::cmp::Reverse(cand.id.as_str()))
                 > (cur.is_working_or_waiting(), cur.updated_at.as_str(), std::cmp::Reverse(cur.id.as_str()))
         };
-        fn upsert<'b, K: Eq + std::hash::Hash>(
-            map: &mut HashMap<K, &'b ThreadShell>,
-            key: K,
-            t: &'b ThreadShell,
-            better: impl Fn(&ThreadShell, &ThreadShell) -> bool,
-        ) {
+        let upsert = |map: &mut HashMap<String, ThreadSlot>,
+                      key: String,
+                      slot: ThreadSlot,
+                      t: &ThreadShell| {
             match map.get_mut(&key) {
-                Some(cur) if better(t, cur) => *cur = t,
-                Some(_) => {}
+                Some(cur) => {
+                    if cur.get(s).is_none_or(|cur_t| better(t, cur_t)) {
+                        *cur = slot;
+                    }
+                }
                 None => {
-                    map.insert(key, t);
+                    map.insert(key, slot);
                 }
             }
-        }
+        };
+        let upsert_nested_num = |map: &mut HashMap<String, HashMap<u64, ThreadSlot>>,
+                                 outer: String,
+                                 num: u64,
+                                 slot: ThreadSlot,
+                                 t: &ThreadShell| {
+            let inner = map.entry(outer).or_default();
+            match inner.get_mut(&num) {
+                Some(cur) => {
+                    if cur.get(s).is_none_or(|cur_t| better(t, cur_t)) {
+                        *cur = slot;
+                    }
+                }
+                None => {
+                    inner.insert(num, slot);
+                }
+            }
+        };
 
-        for t in s.all_threads_iter() {
+        let iter = s
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (ThreadSlot { archived: false, idx }, t))
+            .chain(
+                s.archived_threads
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| (ThreadSlot { archived: true, idx }, t)),
+            );
+
+        for (slot, t) in iter {
             if !t.is_listed() {
                 continue;
             }
-            by_id.insert(t.id.as_str(), t);
+            by_id.insert(t.id.clone(), slot);
             for linked in t.active_pull_requests() {
                 if !linked.repository.is_empty() {
-                    upsert(
+                    upsert_nested_num(
                         &mut by_repo_num,
-                        (linked.repository.to_ascii_lowercase(), linked.number),
+                        linked.repository.to_ascii_lowercase(),
+                        linked.number,
+                        slot,
                         t,
-                        better,
                     );
                 }
                 if !linked.url.is_empty() {
-                    upsert(&mut by_url, linked.url, t, better);
+                    upsert(&mut by_url, linked.url, slot, t);
                 }
                 if !linked.project_id.is_empty() {
-                    upsert(
-                        &mut by_proj_num,
-                        (linked.project_id, linked.number),
-                        t,
-                        better,
-                    );
+                    upsert_nested_num(&mut by_proj_num, linked.project_id, linked.number, slot, t);
                 }
             }
             if let Some(br) = t.branch.as_deref().filter(|b| !b.is_empty()) {
-                upsert(&mut by_branch, br, t, better);
+                upsert(&mut by_branch, br.to_owned(), slot, t);
                 if !t.project_id.is_empty() {
-                    upsert(&mut by_proj_branch, (t.project_id.as_str(), br), t, better);
+                    let inner = by_proj_branch.entry(t.project_id.clone()).or_default();
+                    upsert(inner, br.to_owned(), slot, t);
                 }
             }
         }
@@ -357,17 +452,18 @@ impl<'a> PrThreadLookup<'a> {
         }
     }
 
-    fn best_for(&self, s: &AppState, pr: &PullRequestEntry) -> Option<&'a ThreadShell> {
+    fn best_for<'a>(&self, s: &'a AppState, pr: &PullRequestEntry) -> Option<&'a ThreadShell> {
         let repo_lower = pr.repository.to_ascii_lowercase();
         if s.persisted.pr_thread_memory_version >= 2
             && let Some(tid) = s.pr_quick_fix_threads.get(&(repo_lower.clone(), pr.number))
-            && let Some(&t) = self.by_id.get(tid.as_str())
+            && let Some(&slot) = self.by_id.get(tid.as_str())
+            && let Some(t) = slot.get(s)
         {
             return Some(t);
         }
         let mut best: Option<&'a ThreadShell> = None;
-        let mut consider = |cand: Option<&'a ThreadShell>| {
-            let Some(t) = cand else { return };
+        let mut consider = |cand: Option<ThreadSlot>| {
+            let Some(t) = cand.and_then(|slot| slot.get(s)) else { return };
             let wins = match best {
                 None => true,
                 Some(cur) => {
@@ -380,7 +476,12 @@ impl<'a> PrThreadLookup<'a> {
             }
         };
         if !repo_lower.is_empty() {
-            consider(self.by_repo_num.get(&(repo_lower, pr.number)).copied());
+            consider(
+                self.by_repo_num
+                    .get(repo_lower.as_str())
+                    .and_then(|m| m.get(&pr.number))
+                    .copied(),
+            );
         }
         if !pr.url.is_empty() {
             consider(self.by_url.get(pr.url.as_str()).copied());
@@ -388,7 +489,8 @@ impl<'a> PrThreadLookup<'a> {
         if !pr.project_id.is_empty() {
             consider(
                 self.by_proj_num
-                    .get(&(pr.project_id.clone(), pr.number))
+                    .get(pr.project_id.as_str())
+                    .and_then(|m| m.get(&pr.number))
                     .copied(),
             );
         }
@@ -398,7 +500,8 @@ impl<'a> PrThreadLookup<'a> {
             } else {
                 consider(
                     self.by_proj_branch
-                        .get(&(pr.project_id.as_str(), pr.head_branch.as_str()))
+                        .get(pr.project_id.as_str())
+                        .and_then(|m| m.get(pr.head_branch.as_str()))
                         .copied(),
                 );
             }
@@ -410,7 +513,7 @@ impl<'a> PrThreadLookup<'a> {
 pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
     let c = &k.c;
     let thread_lookup_cell = std::cell::OnceCell::new();
-    let thread_lookup = || thread_lookup_cell.get_or_init(|| PrThreadLookup::build(s));
+    let thread_lookup = || thread_lookup_cell.get_or_init(|| PrThreadLookup::cached(s));
     let mut list = col().w_full().px(8.0).pb(8.0).gap(1.0);
     let sections = open_pr_sections(s);
     if sections.is_empty() {

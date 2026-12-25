@@ -113,6 +113,35 @@ impl SpanCache {
     }
 }
 
+struct StreamSpanCache {
+    dark: bool,
+    lang_hash: u64,
+    prefix_len: usize,
+    prefix_hash: u64,
+    spans: Vec<Span>,
+}
+
+/// Deterministic highlight prefix length for an unclosed streaming code fence:
+/// - up to 2 KB: highlights up to the last completed newline (1 re-highlight per line instead of per token)
+/// - 2..8 KB: buckets on 512-byte boundaries
+/// - above 8 KB: buckets on 1024-byte boundaries
+///
+/// Pure function of `code` so `RUNE_VERIFY_MEMO=1` always observes identical output for identical input.
+fn streaming_highlight_prefix_len(code: &str) -> usize {
+    let cap = if code.len() > 8192 {
+        code.len() & !1023
+    } else if code.len() > 2048 {
+        code.len() & !511
+    } else {
+        code.len()
+    };
+    let mut boundary = cap.min(code.len());
+    while boundary > 0 && !code.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    code[..boundary].rfind('\n').map_or(0, |idx| idx + 1)
+}
+
 pub(super) fn cached_highlight_spans(
     dark: bool,
     language: &str,
@@ -125,11 +154,52 @@ pub(super) fn cached_highlight_spans(
         static SYNTAX_THEMES: RefCell<(Option<SyntaxTheme>, Option<SyntaxTheme>)> =
             const { RefCell::new((None, None)) };
         static SPAN_CACHE: RefCell<SpanCache> = RefCell::new(SpanCache::new());
+        static STREAM_CACHE: RefCell<Option<StreamSpanCache>> = const { RefCell::new(None) };
     }
-    let cache_key = (dark, fnv1a_str(language), code_hash, code.len());
-    if cacheable
-        && let Some(hit) = SPAN_CACHE.with(|c| c.borrow_mut().get(&cache_key))
-    {
+    let lang_hash = fnv1a_str(language);
+    if !cacheable {
+        let prefix_len = streaming_highlight_prefix_len(code);
+        if prefix_len == 0 {
+            return Vec::new();
+        }
+        let prefix = &code[..prefix_len];
+        let prefix_hash = fnv1a_str(prefix);
+        if let Some(hit) = STREAM_CACHE.with(|c| {
+            let guard = c.borrow();
+            let entry = guard.as_ref()?;
+            (entry.dark == dark
+                && entry.lang_hash == lang_hash
+                && entry.prefix_len == prefix_len
+                && entry.prefix_hash == prefix_hash)
+                .then(|| entry.spans.clone())
+        }) {
+            return hit;
+        }
+        let lang_hint = (!language.is_empty()).then_some(language);
+        let hl = Highlighter::builtin().highlight(lang_hint, prefix);
+        let spans = SYNTAX_THEMES.with(|themes| {
+            let mut slot = themes.borrow_mut();
+            let theme = if dark {
+                slot.0.get_or_insert_with(|| SyntaxTheme::from_kit(k))
+            } else {
+                slot.1.get_or_insert_with(|| SyntaxTheme::from_kit(k))
+            };
+            theme.spans(&hl, 0)
+        });
+        STREAM_CACHE.with(|c| {
+            *c.borrow_mut() = Some(StreamSpanCache {
+                dark,
+                lang_hash,
+                prefix_len,
+                prefix_hash,
+                spans: spans.clone(),
+            });
+        });
+        return spans;
+    }
+
+    let cache_key = (dark, lang_hash, code_hash, code.len());
+    if let Some(hit) = SPAN_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
         return hit;
     }
     let lang_hint = (!language.is_empty()).then_some(language);
@@ -143,9 +213,7 @@ pub(super) fn cached_highlight_spans(
         };
         theme.spans(&hl, 0)
     });
-    if cacheable {
-        SPAN_CACHE.with(|c| c.borrow_mut().insert(cache_key, spans.clone()));
-    }
+    SPAN_CACHE.with(|c| c.borrow_mut().insert(cache_key, spans.clone()));
     spans
 }
 
@@ -399,9 +467,10 @@ pub(super) fn render_markdown_code_block(
         && !trimmed_cmd.ends_with('\\')
         && !has_unsafe_terminal_control_chars(display_code);
 
+    let unclosed_streaming = streaming && !closed;
     let code_hash = fnv1a_str(display_code);
     let mut hasher = FastHasher::new();
-    (dark, s.persisted.compact_chat).hash(&mut hasher);
+    (dark, s.persisted.compact_chat, unclosed_streaming).hash(&mut hasher);
     language.hash(&mut hasher);
     title.hash(&mut hasher);
     code_hash.hash(&mut hasher);
@@ -1360,5 +1429,34 @@ mod tests {
         assert_eq!(lines[2], (' ', "context café".to_owned()));
         assert_eq!(lines[3], ('-', "old — line".to_owned()));
         assert_eq!(lines[4], ('+', "new — line".to_owned()));
+    }
+
+    #[test]
+    fn streaming_fence_prefix_is_deterministic_and_bucketed() {
+        assert_eq!(streaming_highlight_prefix_len("let x = 1;"), 0);
+        let two_lines = "let x = 1;\nlet y = ";
+        assert_eq!(streaming_highlight_prefix_len(two_lines), "let x = 1;\n".len());
+        // Adding tokens on the trailing incomplete line keeps the highlighted prefix identical.
+        assert_eq!(
+            streaming_highlight_prefix_len("let x = 1;\nlet y = 42 + 99"),
+            "let x = 1;\n".len()
+        );
+        // Above 2 KB, growth within the same 512-byte bucket keeps the prefix unchanged.
+        let mut big = "fn f() { let s = \"café\"; }\n".repeat(90);
+        assert!(big.len() > 2048);
+        let p1 = streaming_highlight_prefix_len(&big);
+        assert!(p1 > 0 && big.is_char_boundary(p1));
+        assert!(big[..p1].ends_with('\n'));
+        big.push_str("let tail = 1;\n");
+        if (big.len() & !511) == ((big.len() - "let tail = 1;\n".len()) & !511) {
+            assert_eq!(streaming_highlight_prefix_len(&big), p1);
+        }
+
+        // Calling cached_highlight_spans with cacheable=false is deterministic across cache hits/misses.
+        let kit = crate::ui::theme::t3_kit(true);
+        let a = cached_highlight_spans(true, "rust", two_lines, fnv1a_str(two_lines), false, &kit);
+        let b = cached_highlight_spans(true, "rust", two_lines, fnv1a_str(two_lines), false, &kit);
+        assert_eq!(a.len(), b.len());
+        assert!(!a.is_empty());
     }
 }

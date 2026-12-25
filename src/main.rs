@@ -17,6 +17,7 @@ mod storage;
 mod t3_connect;
 mod terminal_links;
 mod terminal_vt;
+mod tracked;
 mod ui;
 mod webview;
 

@@ -41,9 +41,10 @@ fn render_thread_pr_switcher(
     // PRs aren't buried behind dozens of historical merged PRs on long-lived threads.
     let mut ordered: Vec<&ResolvedThreadPr> = prs.iter().collect();
     ordered.sort_by_key(|pr| {
-        let rank = match pr.state.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("open") | None => 0u8,
-            Some("merged") => 1u8,
+        let rank = match pr.state.as_deref() {
+            None => 0u8,
+            Some(st) if st.eq_ignore_ascii_case("open") => 0u8,
+            Some(st) if st.eq_ignore_ascii_case("merged") => 1u8,
             _ => 2u8,
         };
         (rank, std::cmp::Reverse(pr.number))
@@ -1043,6 +1044,13 @@ pub(crate) fn pr_file_viewed_button(
     btn
 }
 
+fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::ui::theme::FastHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
 pub(crate) fn pr_markdown(body: &str, text_w: f32, k: &Kit) -> El {
     crate::ui::timeline::build_scroll_wide_markdown(
         Markdown::new(body)
@@ -1053,6 +1061,12 @@ pub(crate) fn pr_markdown(body: &str, text_w: f32, k: &Kit) -> El {
         text_w,
         k,
     )
+}
+
+fn pr_markdown_memo(key: String, body: &str, text_w: f32, k: &Kit) -> El {
+    let dark = crate::ui::theme::is_dark(k);
+    let ver = (dark, text_w.to_bits(), hash_str(body), body.len());
+    crate::ui::custom::memo(key, ver, || pr_markdown(body, text_w, k))
 }
 
 /// Runs the PR smart action button according to the 3-state PR thread contract:
@@ -1163,7 +1177,7 @@ pub(crate) fn render_overview(
                             .font(k.ty.ui)
                             .color(c.text_faint)
                     } else {
-                        pr_markdown(desc, text_w, k)
+                        pr_markdown_memo(format!("pr-desc-md/{}", view.key), desc, text_w, k)
                     }),
                 ),
         );
@@ -1206,56 +1220,71 @@ pub(crate) fn render_overview(
             group_label("Reviews and comments", Some(comments.len()), k),
         );
         let hidden = comments.len().saturating_sub(view.comments_shown);
+        let dark = crate::ui::theme::is_dark(k);
+        let width_bits = text_w.to_bits();
         for (idx, comment) in comments.iter().take(view.comments_shown).enumerate() {
             let author = comment
                 .author
                 .as_ref()
-                .map_or_else(|| "Someone".to_owned(), |a| a.login.clone());
-            let mut hdr = row()
-                .w_full()
-                .px(12.0)
-                .py(7.0)
-                .gap(7.0)
-                .center_y()
-                .fill(c.layer_02.alpha(0.32))
-                .child(text(author).font(meta_medium_font(k)).color(c.text_strong));
-            if let Some(rs) = comment.review_state.as_deref().filter(|s| !s.is_empty()) {
-                let state = folded(Some(rs));
-                let (label, color) = match state.as_str() {
-                    "approved" => ("Approved", c.success.fg),
-                    "changes-requested" => ("Requested changes", c.danger.fg),
-                    "dismissed" => ("Dismissed", c.text_muted),
-                    _ => ("Reviewed", c.text_muted),
-                };
-                hdr = hdr.child(text(label).font(meta_medium_font(k)).color(color));
-            }
-            if let Some(path) = comment.path.as_deref().filter(|p| !p.is_empty()) {
-                hdr = hdr.child(
-                    text(path.to_owned())
-                        .font(mono_tiny(k))
-                        .color(c.text_faint)
-                        .truncate()
-                        .shrink(),
-                );
-            }
-            hdr = hdr
-                .child(el().grow(1.0))
-                .child(faint_meta(format_relative_time(&comment.created_at), k));
-
-            let mut card = col()
-                .key(format!("pr-comment/{idx}"))
-                .w_full()
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
-                .clip_rounded(k.radius.md)
-                .child(hdr);
+                .map_or("Someone", |a| a.login.as_str());
+            let rel = format_relative_time(&comment.created_at);
             let txt = comment.body.trim();
-            if !txt.is_empty() {
-                card = card
-                    .child(h_hairline(k))
-                    .child(col().w_full().px(12.0).py(10.0).child(pr_markdown(txt, text_w, k)));
-            }
+            let card_ver = (
+                dark,
+                width_bits,
+                author,
+                comment.review_state.as_deref(),
+                comment.path.as_deref(),
+                rel.as_str(),
+                hash_str(txt),
+                txt.len(),
+            );
+            let card = crate::ui::custom::memo(format!("pr-comment/{idx}"), card_ver, || {
+                let mut hdr = row()
+                    .w_full()
+                    .px(12.0)
+                    .py(7.0)
+                    .gap(7.0)
+                    .center_y()
+                    .fill(c.layer_02.alpha(0.32))
+                    .child(text(author.to_owned()).font(meta_medium_font(k)).color(c.text_strong));
+                if let Some(rs) = comment.review_state.as_deref().filter(|s| !s.is_empty()) {
+                    let state = folded(Some(rs));
+                    let (label, color) = match state.as_str() {
+                        "approved" => ("Approved", c.success.fg),
+                        "changes-requested" => ("Requested changes", c.danger.fg),
+                        "dismissed" => ("Dismissed", c.text_muted),
+                        _ => ("Reviewed", c.text_muted),
+                    };
+                    hdr = hdr.child(text(label).font(meta_medium_font(k)).color(color));
+                }
+                if let Some(path) = comment.path.as_deref().filter(|p| !p.is_empty()) {
+                    hdr = hdr.child(
+                        text(path.to_owned())
+                            .font(mono_tiny(k))
+                            .color(c.text_faint)
+                            .truncate()
+                            .shrink(),
+                    );
+                }
+                hdr = hdr
+                    .child(el().grow(1.0))
+                    .child(faint_meta(rel.clone(), k));
+
+                let mut card = col()
+                    .w_full()
+                    .radius(k.radius.md)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+                    .clip_rounded(k.radius.md)
+                    .child(hdr);
+                if !txt.is_empty() {
+                    card = card
+                        .child(h_hairline(k))
+                        .child(col().w_full().px(12.0).py(10.0).child(pr_markdown(txt, text_w, k)));
+                }
+                card
+            });
             section = section.child(card);
         }
         if hidden > 0 {
@@ -1456,7 +1485,12 @@ pub(crate) fn review_thread_card(
                 .w_full()
                 .gap(4.0)
                 .child(who)
-                .child(pr_markdown(comment.body.trim(), text_w, k)),
+                .child(pr_markdown_memo(
+                    format!("pr-thread-md/{}/{i}", thread.id),
+                    comment.body.trim(),
+                    text_w,
+                    k,
+                )),
         );
     }
     let hidden = thread

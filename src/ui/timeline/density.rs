@@ -2,7 +2,7 @@
 
 //! How tightly a conversation is set, from Settings → Customize → Chat text.
 
-use std::borrow::Cow;
+use std::rc::Rc;
 
 use rune::TextStyle;
 use rune_kit::markdown::TableShrink;
@@ -21,14 +21,16 @@ pub(super) fn bubble_padding(s: &AppState) -> f32 {
 }
 
 /// `k` with the conversation's text sizes. The rest of the app keeps its own.
-pub(crate) fn chat_kit<'a>(s: &AppState, k: &'a Kit) -> Cow<'a, Kit> {
+pub(crate) fn chat_kit(s: &AppState, k: &Kit) -> Rc<Kit> {
     if !s.persisted.compact_chat {
-        return Cow::Borrowed(k);
+        return crate::ui::custom::base_kit_rc(k);
     }
-    let mut k = k.clone();
-    k.ty.body = TextStyle { size: 13.0, line_height: 19.0, ..k.ty.body };
-    k.ty.mono = TextStyle { size: 12.0, line_height: 17.5, ..k.ty.mono };
-    Cow::Owned(k)
+    crate::ui::custom::derived_kit_rc(k, 2, |k| {
+        let mut k = k.clone();
+        k.ty.body = TextStyle { size: 13.0, line_height: 19.0, ..k.ty.body };
+        k.ty.mono = TextStyle { size: 12.0, line_height: 17.5, ..k.ty.mono };
+        k
+    })
 }
 
 /// Markdown style configured with the known column width (`text_w`) so wide tables lay out

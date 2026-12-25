@@ -85,7 +85,8 @@ fn recap_uses_local_mornings_and_the_last_complete_calendar_week() {
             ..thread("child", "2026-12-31T12:00:00Z")
         },
         thread("draft", "2026-12-31T14:00:00Z"),
-    ];
+    ]
+    .into();
     s.archived_threads.push(late);
     s.draft_threads.insert("draft".into());
     let rows = report.activity(&s);
@@ -768,7 +769,8 @@ fn weekly_work_uses_authored_prompts_and_sums_concurrent_runs_once() {
             ..test_thread("a", "", "")
         },
         test_thread("b", "", ""),
-    ];
+    ]
+    .into();
     let encoded = serde_json::to_string(&s.recent_activity).unwrap();
     assert!(!encoded.contains("private content"));
     s.recent_activity = serde_json::from_str(&encoded).unwrap();
@@ -797,7 +799,8 @@ fn weekly_work_ignores_locally_inferred_completion_times() {
         latest_run_started_at: Some("2026-12-14T23:00:00Z".into()),
         latest_run_completed_at: Some(observed.clone()),
         ..test_thread("sleep", "", "")
-    }];
+    }]
+    .into();
     s.observed_completed_at.insert("sleep".into(), observed);
     let mut report = RecapReport::new(RecapKind::Weekly, local("2026-12-22T08:30"));
     report.measure_week(&s);
@@ -1019,7 +1022,8 @@ fn wake_recap_survives_offline_wake_and_same_env_reconnect_and_refreshes_threads
         created_at: "2026-12-22T10:00:00+08:00".into(),
         updated_at: "2026-12-22T15:00:00+08:00".into(),
         ..test_thread("thr-yesterday", "", "")
-    }];
+    }]
+    .into();
     s.on_recap_shell_loaded(local("2026-12-23T11:30"));
     let notice = s.recaps.notice.as_ref().expect("deferred wake notice must appear once live");
     assert_eq!(notice.threads, 1);
@@ -1050,7 +1054,8 @@ fn wake_recap_survives_offline_wake_and_same_env_reconnect_and_refreshes_threads
             updated_at: "2026-12-23T01:15:00+08:00".into(),
             ..test_thread("thr-b", "", "")
         },
-    ];
+    ]
+    .into();
     s.on_recap_shell_loaded(local("2026-12-23T11:31"));
     assert_eq!(
         s.recaps.notice.as_ref().expect("notice refreshed").threads,

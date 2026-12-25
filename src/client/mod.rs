@@ -13,7 +13,7 @@ mod worker;
 mod tests;
 
 pub use browser_stream::{BrowserWatch, PageEvent};
-pub use http::{normalize_base_url, parse_pairing_url};
+pub use http::{SocketWakeSender, normalize_base_url, parse_pairing_url, socket_wake_pair};
 pub use types::*;
 pub(crate) use worker::build_launch_workspace_strategy;
 
@@ -38,14 +38,15 @@ use crate::protocol::{
 use crate::t3_connect::{DpopKeyPair, PersistedCloudAccount, T3ConnectConfig};
 
 use self::browser_stream::{BrowserStream, Login};
+use self::http::{set_nonblocking, set_read_timeout};
 use self::outbox::Outbox;
-use self::http::set_read_timeout;
 use self::worker::worker_loop;
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ServerBridge {
     cmd_tx: Option<mpsc::Sender<ClientCommand>>,
+    wake_tx: Option<SocketWakeSender>,
     event_rx: mpsc::Receiver<ClientEvent>,
     waker: Arc<Mutex<Option<WakeCallback>>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -66,6 +67,8 @@ impl ServerBridge {
     fn spawn_following(only_threads: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCommand>();
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>();
+        let (wake_tx, wake_rx) = socket_wake_pair();
+        let worker_wake_tx = wake_tx.clone();
         let waker: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let worker_waker = Arc::clone(&waker);
 
@@ -73,11 +76,12 @@ impl ServerBridge {
 
         let worker = thread::Builder::new()
             .name("t3-rune-net".to_owned())
-            .spawn(move || worker_loop(cmd_rx, sink))
+            .spawn(move || worker_loop(cmd_rx, worker_wake_tx, wake_rx, sink))
             .expect("spawn t3-rune-net worker");
 
         Self {
             cmd_tx: Some(cmd_tx),
+            wake_tx: Some(wake_tx),
             event_rx,
             waker,
             worker: Some(worker),
@@ -97,8 +101,13 @@ impl ServerBridge {
     -> (Self, mpsc::Receiver<ClientCommand>, mpsc::Sender<ClientEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        let bridge =
-            Self { cmd_tx: Some(cmd_tx), event_rx, waker: Arc::new(Mutex::new(None)), worker: None };
+        let bridge = Self {
+            cmd_tx: Some(cmd_tx),
+            wake_tx: None,
+            event_rx,
+            waker: Arc::new(Mutex::new(None)),
+            worker: None,
+        };
         (bridge, cmd_rx, event_tx)
     }
 
@@ -113,7 +122,11 @@ impl ServerBridge {
     }
 
     pub fn try_send(&self, cmd: ClientCommand) -> bool {
-        self.cmd_tx.as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+        let sent = self.cmd_tx.as_ref().is_some_and(|tx| tx.send(cmd).is_ok());
+        if sent && let Some(wake) = self.wake_tx.as_ref() {
+            wake.wake();
+        }
+        sent
     }
 
     pub fn drain(&self) -> Vec<ClientEvent> {
@@ -136,6 +149,9 @@ impl Drop for ServerBridge {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(ClientCommand::StopLocalServer);
             drop(tx);
+        }
+        if let Some(wake) = self.wake_tx.take() {
+            wake.wake();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -402,6 +418,7 @@ pub(super) struct Session {
     pub(super) last_inbound_at: Instant,
     pub(super) last_activity_at: Instant,
     pub(super) ws_read_timeout: Duration,
+    pub(super) ws_nonblocking: bool,
     pub(super) first_ping_sent_at: Option<Instant>,
     pub(super) last_ping_sent_at: Option<Instant>,
     pub(super) wake_probe_deadline: Option<Instant>,
@@ -461,8 +478,33 @@ impl Session {
         format!("{prefix}-{}", self.next_req_id)
     }
 
+    #[cfg(unix)]
+    pub(super) fn outbox_is_empty(&self) -> bool {
+        self.outbox.is_empty()
+    }
+
+    pub(super) fn ensure_blocking_ws(&mut self) {
+        if self.ws_nonblocking
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_nonblocking(ws, false);
+            self.ws_nonblocking = false;
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn ensure_nonblocking_ws(&mut self) {
+        if !self.ws_nonblocking
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_nonblocking(ws, true);
+            self.ws_nonblocking = true;
+        }
+    }
+
     pub(super) fn send_ws_json(&mut self, value: &impl serde::Serialize) -> Result<(), String> {
         self.note_ws_activity();
+        self.ensure_blocking_ws();
         let Some(ws) = self.ws.as_mut() else {
             return Err("WebSocket is not connected".to_owned());
         };
@@ -489,6 +531,7 @@ impl Session {
         } else {
             Duration::from_millis(5)
         };
+        self.ws_nonblocking = false;
         self.first_ping_sent_at = None;
         self.last_ping_sent_at = None;
         self.wake_probe_deadline = None;
@@ -507,6 +550,7 @@ impl Session {
 
     /// Relaxes the blocking socket read timeout while idle so the worker loop stops waking at
     /// 200 Hz when no frames or commands are moving, while snapping back to 5 ms on activity.
+    #[allow(dead_code)]
     pub(super) fn tune_idle_read_timeout(&mut self, now: Instant) {
         if self.only_threads {
             return;

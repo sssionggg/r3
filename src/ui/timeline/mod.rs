@@ -1116,39 +1116,105 @@ fn render_sticky_prompt_bar(
     )
 }
 
+#[derive(Clone, Copy)]
+struct CachedTurnBase {
+    base_hash: u64,
+    has_subagent: bool,
+}
+
+fn cached_turn_base_hash(
+    parent: &str,
+    items: &[TimelineItem],
+    slice_rev: Option<u64>,
+    turn_start: usize,
+) -> CachedTurnBase {
+    let compute = || {
+        let mut h = crate::ui::theme::FastHasher::new();
+        let mut has_subagent = false;
+        for item in items {
+            hash_timeline_item(item, &mut h);
+            has_subagent |= matches!(item, TimelineItem::Subagent { .. });
+        }
+        CachedTurnBase {
+            base_hash: h.finish(),
+            has_subagent,
+        }
+    };
+    let Some(rev) = slice_rev else {
+        return compute();
+    };
+    thread_local! {
+        static TURN_BASE_CACHE: std::cell::RefCell<
+            std::collections::HashMap<(u64, u64, usize, usize), CachedTurnBase>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (fnv1a_str(parent), rev, turn_start, items.len());
+    if let Some(hit) = TURN_BASE_CACHE.with(|c| c.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let computed = compute();
+    TURN_BASE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(key, computed);
+    });
+    computed
+}
+
 #[cfg(test)]
 pub(crate) fn hash_turn_items(s: &AppState, parent: &str, items: &[TimelineItem]) -> u64 {
     let mut gh = crate::ui::theme::FastHasher::new();
     hash_timeline_global_interactive_state(s, &mut gh);
-    hash_turn_items_with_global(s, parent, items, gh.finish())
+    hash_turn_items_with_global(s, parent, items, None, 0, gh.finish())
 }
 
 fn hash_turn_items_with_global(
     s: &AppState,
     parent: &str,
     items: &[TimelineItem],
+    slice_rev: Option<u64>,
+    turn_start: usize,
     global_interactive: u64,
 ) -> u64 {
     let mut h = crate::ui::theme::FastHasher::new();
     global_interactive.hash(&mut h);
-    let mut has_live_subagent = false;
-    for item in items {
-        hash_timeline_item(item, &mut h);
-        hash_item_detail(s, item, &mut h);
-        (s.hovered_timeline_item.as_deref() == Some(item.id())).hash(&mut h);
-        has_live_subagent |= hash_live_subagent(s, parent, item, &mut h);
+    let base = cached_turn_base_hash(parent, items, slice_rev, turn_start);
+    base.base_hash.hash(&mut h);
+    let hovered_idx = s
+        .hovered_timeline_item
+        .as_deref()
+        .and_then(|hov| items.iter().position(|item| item.id() == hov));
+    hovered_idx.hash(&mut h);
+    if !s.item_details.is_empty() {
+        for (idx, item) in items.iter().enumerate() {
+            if let Some(detail) = s.item_details.get(item.id()) {
+                (idx, detail.revision).hash(&mut h);
+            }
+        }
     }
-    if has_live_subagent {
-        s.clock_now_secs().hash(&mut h);
+    0xFFu8.hash(&mut h);
+    if base.has_subagent {
+        let mut has_live_subagent = false;
+        for item in items {
+            has_live_subagent |= hash_live_subagent(s, parent, item, &mut h);
+        }
+        if has_live_subagent {
+            s.clock_now_secs().hash(&mut h);
+        }
     }
     hash_turn_scoped_interactive_state(s, items, &mut h);
     h.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_turn_block(
     s: &AppState,
     feed: Feed<'_>,
     turn: &[TimelineItem],
+    slice_gen: Option<u64>,
+    turn_start: usize,
     is_active: bool,
     scroll_root_key: &str,
     global_interactive: u64,
@@ -1196,7 +1262,14 @@ fn render_turn_block(
         feed.main,
         feed.width.round() as u32,
         feed.thread_id(),
-        hash_turn_items_with_global(s, feed.thread_id().unwrap_or(""), turn, global_interactive),
+        hash_turn_items_with_global(
+            s,
+            feed.thread_id().unwrap_or(""),
+            turn,
+            slice_gen,
+            turn_start,
+            global_interactive,
+        ),
     );
     memo(key, version, || {
         apply_find_highlight(append_completed_timeline_slice(
@@ -1474,7 +1547,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     // history never changes containers or loses the viewport's anchor.
     let feed = if !items.is_empty() {
         let turns_list = virtual_turns(
-            s, items, &user_positions, None, s.active_timeline_scroll_key(), feed_w, &chat_k,
+            s, items, &user_positions, None, s.active_timeline_scroll_key(), feed_w, Rc::clone(&chat_k),
         );
         let mut wrap = col()
             .key("timeline-content")
@@ -1968,7 +2041,7 @@ pub(super) fn popout_turns(
         Some(thread_id),
         scroll_key.to_owned(),
         feed_w,
-        &chat_kit(s, k),
+        chat_kit(s, k),
     )
 }
 
@@ -1981,7 +2054,7 @@ fn virtual_turns(
     popout: Option<&str>,
     scroll_root_key: String,
     feed_w: f32,
-    chat_k: &Kit,
+    chat_k: Rc<Kit>,
 ) -> El {
     let thread_id = popout.or(s.selected_thread.as_deref()).unwrap_or_default();
     let tail = user_positions.last().map_or(0, |i| i + 1);
@@ -2038,7 +2111,7 @@ fn virtual_turns(
     let rows_key = Rc::clone(&rows_rc);
     let rows_build = Rc::clone(&rows_rc);
     let rows_vis = Rc::clone(&rows_rc);
-    let k_cloned = chat_k.clone();
+    let k_cloned = chat_k;
     let list_key = if popout.is_some() {
         "popout-turns/"
     } else {
@@ -2081,17 +2154,25 @@ fn virtual_turns(
         move |_st: &AppState, i| rows_key[i].key(),
         move |st: &AppState, i| {
             let entry = &rows_build[i];
-            let (live_items, feed) = match popout.as_deref() {
+            let (live_tracked, feed) = match popout.as_deref() {
                 Some(id) => (
-                    st.timelines.get(id).map(Vec::as_slice).unwrap_or_default(),
+                    st.timelines.get(id),
                     Feed {
                         thread: st.thread_by_id(id),
                         main: false,
                         width: feed_w,
                     },
                 ),
-                None => (st.active_timeline(), Feed::main(st, feed_w)),
+                None => (
+                    st.selected_thread
+                        .as_deref()
+                        .and_then(|id| st.timelines.get(id)),
+                    Feed::main(st, feed_w),
+                ),
             };
+            let live_items = live_tracked
+                .map(crate::tracked::TrackedVec::as_slice)
+                .unwrap_or_default();
             let built = match entry {
                 TimelineVirtualRow::LoadEarlier => load_earlier_row(st, &k_cloned),
                 TimelineVirtualRow::OrphanLead(end_idx) => {
@@ -2115,10 +2196,13 @@ fn virtual_turns(
                         return el();
                     }
                     let clamped_end = (*end).min(live_items.len());
+                    let slice_rev = live_tracked.map(|v| v.slice_rev(clamped_end));
                     render_turn_block(
                         st,
                         feed,
                         &live_items[*start..clamped_end],
+                        slice_rev,
+                        *start,
                         *is_last && has_active_turn,
                         &scroll_root_key,
                         global_interactive,

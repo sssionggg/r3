@@ -288,6 +288,13 @@ fn card(k: &Kit) -> El {
         .border(1.0, c.border_weak)
 }
 
+fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = crate::ui::theme::FastHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
 fn prose(body: &str, text_w: f32, k: &Kit) -> El {
     crate::ui::timeline::build_scroll_wide_markdown(
         Markdown::new(body)
@@ -303,25 +310,36 @@ fn prose(body: &str, text_w: f32, k: &Kit) -> El {
 fn comment(comment: &IssueComment, text_w: f32, k: &Kit) -> El {
     let c = &k.c;
     let who = comment.author.as_ref().map_or("Someone", |a| a.login.as_str());
-    let head = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(text(who.to_owned()).font(k.ty.small_medium).color(c.text_base))
-        .children(comment.internal.then(|| {
-            Badge::new("Internal").tinted(BadgeVariant::Warning, k).build(k)
-        }))
-        .child(el().grow(1.0))
-        .child(
-            text(when(&comment.created_at).unwrap_or_default())
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
+    let rel = when(&comment.created_at).unwrap_or_default();
     let body = comment.body.trim();
-    card(k)
-        .key(format!("issue-comment/{}", comment.id))
-        .child(head)
-        .children((!body.is_empty()).then(|| prose(body, text_w, k)))
+    let ver = (
+        crate::ui::theme::is_dark(k),
+        text_w.to_bits(),
+        who,
+        comment.internal,
+        rel.as_str(),
+        hash_str(body),
+        body.len(),
+    );
+    crate::ui::custom::memo(format!("issue-comment/{}", comment.id), ver, || {
+        let head = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(text(who.to_owned()).font(k.ty.small_medium).color(c.text_base))
+            .children(comment.internal.then(|| {
+                Badge::new("Internal").tinted(BadgeVariant::Warning, k).build(k)
+            }))
+            .child(el().grow(1.0))
+            .child(
+                text(rel.clone())
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            );
+        card(k)
+            .child(head)
+            .children((!body.is_empty()).then(|| prose(body, text_w, k)))
+    })
 }
 
 fn comments(detail: &IssueDetail, text_w: f32, k: &Kit) -> El {
@@ -378,7 +396,15 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
             .child(if words.is_empty() {
                 text("No description provided.").font(k.ty.ui).color(c.text_faint)
             } else {
-                prose(words, text_w, k)
+                let ver = (
+                    crate::ui::theme::is_dark(k),
+                    text_w.to_bits(),
+                    hash_str(words),
+                    words.len(),
+                );
+                crate::ui::custom::memo(format!("issue-body-md/{}", view.key), ver, || {
+                    prose(words, text_w, k)
+                })
             }),
     )
     .child(comments(detail, text_w, k))

@@ -305,7 +305,7 @@ pub struct PersistedState {
     pub recent_searches: Vec<String>,
     /// Last-visited ISO timestamps per thread ID, matching Electron's `hasUnseenCompletion` ("Done").
     #[serde(default)]
-    pub thread_last_visited_at: HashMap<String, String>,
+    pub thread_last_visited_at: crate::tracked::TrackedMap<String, String>,
     /// Last model + options selected by the user, reused as the default for new threads.
     #[serde(default)]
     pub last_model_selection: Option<ModelSelection>,
@@ -402,7 +402,7 @@ impl Default for PersistedState {
             working_shelf_enabled: true,
             favorite_models: Vec::new(),
             recent_searches: Vec::new(),
-            thread_last_visited_at: HashMap::new(),
+            thread_last_visited_at: crate::tracked::TrackedMap::new(),
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
@@ -1638,7 +1638,7 @@ mod tests {
             working_shelf_enabled: true,
             favorite_models: Vec::new(),
             recent_searches: vec!["backpressure".to_owned()],
-            thread_last_visited_at: HashMap::new(),
+            thread_last_visited_at: crate::tracked::TrackedMap::new(),
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,

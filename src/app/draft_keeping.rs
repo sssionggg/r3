@@ -281,8 +281,22 @@ impl AppState {
         self.composer_citations.hash(&mut h);
         self.composer_line_notes.hash(&mut h);
         self.diff_note.as_ref().map(|open| &open.body.text).hash(&mut h);
-        unordered(self.composer_drafts.main(), &mut h, content);
-        unordered(&self.composer_drafts.popouts, &mut h, content);
+        self.composer_drafts
+            .main()
+            .cached_hash(1, |m| {
+                let mut h = FastHasher::new();
+                unordered(m, &mut h, content);
+                h.finish()
+            })
+            .hash(&mut h);
+        self.composer_drafts
+            .popouts
+            .cached_hash(2, |m| {
+                let mut h = FastHasher::new();
+                unordered(m, &mut h, content);
+                h.finish()
+            })
+            .hash(&mut h);
         unordered(&self.returned_messages, &mut h, content);
         unordered(&self.popout_composers, &mut h, |edit: &TextEdit, h| edit.hash(h));
         unordered(&self.side_chat_composers, &mut h, |edit: &TextEdit, h| edit.hash(h));

@@ -42,8 +42,8 @@ fn away() -> AppState {
 
 fn reload(state: &mut AppState) {
     let snapshot = ShellSnapshot {
-        projects: state.projects.clone(),
-        threads: state.threads.clone(),
+        projects: state.projects.to_vec(),
+        threads: state.threads.to_vec(),
         ..Default::default()
     };
     state.apply_event(ClientEvent::ShellLoaded(snapshot));

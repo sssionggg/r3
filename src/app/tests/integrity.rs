@@ -797,7 +797,7 @@ pub(super) fn issues_page(issues: Vec<IssueEntry>) -> (Runtime<AppState>, Receiv
     rt.update(move |s, _| {
         s.set_pr_issues_subtab(1);
         s.set_pr_filter_state("open");
-        s.issues = issues;
+        s.issues = issues.into();
     });
     settle(&mut rt);
     forget(&sent);

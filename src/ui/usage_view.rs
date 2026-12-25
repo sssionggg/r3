@@ -328,7 +328,7 @@ fn usage_merge_key(
     h.finish()
 }
 
-fn merge_usage(s: &AppState) -> Rc<MergedUsageView> {
+fn merge_usage(s: &AppState) -> (u64, Rc<MergedUsageView>) {
     thread_local! {
         static CACHE: RefCell<Option<(u64, Rc<MergedUsageView>)>> = const { RefCell::new(None) };
     }
@@ -343,7 +343,7 @@ fn merge_usage(s: &AppState) -> Rc<MergedUsageView> {
             .filter(|(k, _)| *k == key)
             .map(|(_, v)| Rc::clone(v))
     }) {
-        return hit;
+        return (key, hit);
     }
     let merged = Rc::new(merge_summary(
         &s.usage_summary,
@@ -353,7 +353,7 @@ fn merge_usage(s: &AppState) -> Rc<MergedUsageView> {
         times,
     ));
     CACHE.with(|c| *c.borrow_mut() = Some((key, Rc::clone(&merged))));
-    merged
+    (key, merged)
 }
 
 /// When the hour of a bucket starts. Servers write it with milliseconds, and the hours the app
@@ -1044,8 +1044,8 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
     let is_tokens = s.usage_metric == UsageMetric::Tokens;
     let load = s.usage_load();
     let has_numbers = matches!(load, UsageLoad::Ready { .. } | UsageLoad::Stale(_));
-    let merged = if showing_activity || showing_limits || !has_numbers {
-        Rc::new(MergedUsageView::default())
+    let (merged_key, merged) = if showing_activity || showing_limits || !has_numbers {
+        (0u64, Rc::new(MergedUsageView::default()))
     } else {
         merge_usage(s)
     };
@@ -1355,105 +1355,114 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             );
         }
         // 1. Hero 2-column section: Left total + ranked providers | Right GPU stacked bar chart.
-        let hero_font = TextStyle {
-            size: 36.0,
-            weight: 600.0,
-            line_height: 42.0,
-            tracking: -0.5,
-            ..k.ty.body_medium
-        };
-        let hero_value = if is_tokens {
-            format_tokens(merged.total_tokens)
-        } else {
-            format_known_usd(merged.known_cost(None, merged.total_cost))
-        };
         let priced_only = merged.priced_only();
-        let session_word = if merged.sessions == 1 {
-            "session"
-        } else {
-            "sessions"
-        };
-        let hero_sub = if is_tokens {
-            format!("{} {session_word}", group_digits(merged.sessions))
-        } else {
-            format!(
-                "{} {session_word} · estimated at API prices",
-                group_digits(merged.sessions)
-            )
-        };
-
-        let left_col = if narrow { col().w_full() } else { col().w(HERO_SUMMARY_W) };
-        let mut left_col = left_col.shrink_by(0.0).gap(18.0).child(
-            col()
-                .gap(4.0)
-                .child(num(hero_value, hero_font, c.text_strong))
-                .child(text(hero_sub).font(meta_font(k)).color(c.text_muted))
-                .children(priced_only.clone().filter(|_| !is_tokens).map(|note| {
-                    text(note)
-                        .key("usage-priced-only")
-                        .font(meta_medium_font(k))
-                        .color(c.text_base)
-                })),
-        );
-
-        let mut prov_list = col().w_full().gap(14.0);
-        for p in &merged.providers {
-            let p_sessions = if p.sessions == 1 {
-                "1 session".to_owned()
-            } else {
-                format!("{} sessions", group_digits(p.sessions))
-            };
-            let cost = merged.known_cost(Some(&p.provider), p.cost_usd);
-            let right_val = if is_tokens {
-                format_tokens(p.total_tokens)
-            } else {
-                format_known_usd(cost)
-            };
-            let mut subline = Vec::new();
-            if is_tokens {
-                subline.push(format!("{} of tokens", format_percent(p.token_share)));
-                subline.extend(cost.map(format_usd));
-            } else {
-                subline.extend(cost.map(|_| format!("{} of cost", format_percent(p.cost_share))));
-                subline.push(format!("{} tokens", format_tokens(p.total_tokens)));
-            }
-            subline.extend(match merged.unpriced_models_of(&p.provider) {
-                0 => None,
-                n => Some(format!("{n} unpriced")),
-            });
-            let subline = subline.join(" · ");
-            prov_list = prov_list.child(
-                col()
-                    .key(format!("usage-prov/{}", p.provider))
-                    .w_full()
-                    .gap(3.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(7.0)
-                            .center_y()
-                            .child(provider_badge_mark(&p.provider, 15.0, dark, k))
-                            .child(
-                                text(provider_display_name(&p.provider))
-                                    .font(k.ty.ui)
-                                    .color(c.text_base)
-                                    .truncate(),
-                            )
-                            .child(faint_meta(p_sessions, k))
-                            .child(el().grow(1.0))
-                            .child(num(right_val, k.ty.ui_medium, c.text_strong)),
+        let left_col = crate::ui::custom::memo(
+            "usage-hero-left",
+            (dark, is_tokens, narrow, merged_key),
+            || {
+                let hero_font = TextStyle {
+                    size: 36.0,
+                    weight: 600.0,
+                    line_height: 42.0,
+                    tracking: -0.5,
+                    ..k.ty.body_medium
+                };
+                let hero_value = if is_tokens {
+                    format_tokens(merged.total_tokens)
+                } else {
+                    format_known_usd(merged.known_cost(None, merged.total_cost))
+                };
+                let session_word = if merged.sessions == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                };
+                let hero_sub = if is_tokens {
+                    format!("{} {session_word}", group_digits(merged.sessions))
+                } else {
+                    format!(
+                        "{} {session_word} · estimated at API prices",
+                        group_digits(merged.sessions)
                     )
-                    .child(
-                        row().pl(22.0).child(
-                            text(subline)
-                                .font(meta_font(k))
-                                .color(c.text_muted)
-                                .font_features([(*b"tnum", 1)]),
-                        ),
-                    ),
-            );
-        }
-        left_col = left_col.child(prov_list);
+                };
+
+                let left_col = if narrow { col().w_full() } else { col().w(HERO_SUMMARY_W) };
+                let mut left_col = left_col.shrink_by(0.0).gap(18.0).child(
+                    col()
+                        .gap(4.0)
+                        .child(num(hero_value, hero_font, c.text_strong))
+                        .child(text(hero_sub).font(meta_font(k)).color(c.text_muted))
+                        .children(priced_only.clone().filter(|_| !is_tokens).map(|note| {
+                            text(note)
+                                .key("usage-priced-only")
+                                .font(meta_medium_font(k))
+                                .color(c.text_base)
+                        })),
+                );
+
+                let mut prov_list = col().w_full().gap(14.0);
+                for p in &merged.providers {
+                    let p_sessions = if p.sessions == 1 {
+                        "1 session".to_owned()
+                    } else {
+                        format!("{} sessions", group_digits(p.sessions))
+                    };
+                    let cost = merged.known_cost(Some(&p.provider), p.cost_usd);
+                    let right_val = if is_tokens {
+                        format_tokens(p.total_tokens)
+                    } else {
+                        format_known_usd(cost)
+                    };
+                    let mut subline = Vec::new();
+                    if is_tokens {
+                        subline.push(format!("{} of tokens", format_percent(p.token_share)));
+                        subline.extend(cost.map(format_usd));
+                    } else {
+                        subline.extend(
+                            cost.map(|_| format!("{} of cost", format_percent(p.cost_share))),
+                        );
+                        subline.push(format!("{} tokens", format_tokens(p.total_tokens)));
+                    }
+                    subline.extend(match merged.unpriced_models_of(&p.provider) {
+                        0 => None,
+                        n => Some(format!("{n} unpriced")),
+                    });
+                    let subline = subline.join(" · ");
+                    prov_list = prov_list.child(
+                        col()
+                            .key(format!("usage-prov/{}", p.provider))
+                            .w_full()
+                            .gap(3.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(7.0)
+                                    .center_y()
+                                    .child(provider_badge_mark(&p.provider, 15.0, dark, k))
+                                    .child(
+                                        text(provider_display_name(&p.provider))
+                                            .font(k.ty.ui)
+                                            .color(c.text_base)
+                                            .truncate(),
+                                    )
+                                    .child(faint_meta(p_sessions, k))
+                                    .child(el().grow(1.0))
+                                    .child(num(right_val, k.ty.ui_medium, c.text_strong)),
+                            )
+                            .child(
+                                row().pl(22.0).child(
+                                    text(subline)
+                                        .font(meta_font(k))
+                                        .color(c.text_muted)
+                                        .font_features([(*b"tnum", 1)]),
+                                ),
+                            ),
+                    );
+                }
+                left_col = left_col.child(prov_list);
+                left_col
+            },
+        );
 
         let hero_section = if narrow { col() } else { row() }
             .key("usage-hero")
@@ -1464,132 +1473,182 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         content = content.child(hero_section);
 
         // 2. Totals 5-column strip matching Electron `UsagePage.tsx`.
-        let totals_section = col()
-            .key("usage-totals")
-            .w_full()
-            .gap(10.0)
-            .child(
-                row()
+        let compact_totals = content_w < 560.0;
+        let totals_section = crate::ui::custom::memo(
+            "usage-totals",
+            (dark, is_tokens, compact_totals, merged_key),
+            || {
+                col()
                     .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text("Totals").font(k.ty.ui_medium).color(c.text_base))
-                    .child(el().grow(1.0))
-                    // The other totals are tokens, which every model has.
-                    .children(
-                        priced_only
-                            .as_ref()
-                            .map(|note| meta_text(format!("Cache savings: {note}"), k)),
-                    ),
-            )
-            .children({
-                let cells = [
-                    ("Processed tokens", format_tokens(merged.total_tokens)),
-                    ("Cached input", format_tokens(merged.tokens.cached_input_tokens)),
-                    ("Uncached input", format_tokens(merged.tokens.uncached_input_tokens)),
-                    ("Output", format_tokens(merged.tokens.output_tokens)),
-                    (
-                        "Cache savings",
-                        format_known_usd(merged.known_cost(None, merged.cache_savings_usd)),
-                    ),
-                ];
-                let per_line = if content_w < 560.0 { 3 } else { cells.len() };
-                let line = |cells: &[(&'static str, String)]| {
-                    let blanks = per_line - cells.len();
-                    row()
-                        .w_full()
-                        .gap(20.0)
-                        .children(cells.iter().map(|(label, value)| {
-                            minimal_metric(label, value.clone(), k).flex_basis(0.0)
-                        }))
-                        // Keeps the columns of a short last line under the ones above.
-                        .children((0..blanks).map(|_| el().grow(1.0).flex_basis(0.0)))
-                };
-                cells.chunks(per_line).map(line).collect::<Vec<_>>()
-            });
+                    .gap(10.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text("Totals").font(k.ty.ui_medium).color(c.text_base))
+                            .child(el().grow(1.0))
+                            // The other totals are tokens, which every model has.
+                            .children(
+                                priced_only
+                                    .as_ref()
+                                    .map(|note| meta_text(format!("Cache savings: {note}"), k)),
+                            ),
+                    )
+                    .children({
+                        let cells = [
+                            ("Processed tokens", format_tokens(merged.total_tokens)),
+                            ("Cached input", format_tokens(merged.tokens.cached_input_tokens)),
+                            ("Uncached input", format_tokens(merged.tokens.uncached_input_tokens)),
+                            ("Output", format_tokens(merged.tokens.output_tokens)),
+                            (
+                                "Cache savings",
+                                format_known_usd(merged.known_cost(None, merged.cache_savings_usd)),
+                            ),
+                        ];
+                        let per_line = if compact_totals { 3 } else { cells.len() };
+                        let line = |cells: &[(&'static str, String)]| {
+                            let blanks = per_line - cells.len();
+                            row()
+                                .w_full()
+                                .gap(20.0)
+                                .children(cells.iter().map(|(label, value)| {
+                                    minimal_metric(label, value.clone(), k).flex_basis(0.0)
+                                }))
+                                // Keeps the columns of a short last line under the ones above.
+                                .children((0..blanks).map(|_| el().grow(1.0).flex_basis(0.0)))
+                        };
+                        cells.chunks(per_line).map(line).collect::<Vec<_>>()
+                    })
+            },
+        );
         content = content.child(totals_section);
 
         // 3. Proportional Share Bars (`Tokens by type` OR `Cost by type` + `Cost by speed`).
         if merged.total_tokens > 0 {
-            let ink = |alpha: f32| c.text_base.alpha(alpha);
-            let types = usage_colors(dark);
-            let mut shares = if narrow { col().gap(22.0) } else { row().gap(36.0) }
-                .key("usage-shares")
-                .w_full();
-            let mut has_share = false;
-            if is_tokens {
-                let thinking = merged
-                    .tokens
-                    .output_tokens
-                    .min(merged.tokens.reasoning_tokens);
-                let other_out = merged.tokens.output_tokens.saturating_sub(thinking);
-                if let Some(bar) = render_share_bar(
-                    "Tokens by type",
-                    &[
-                        ("Input", merged.tokens.uncached_input_tokens as f64, types.input),
-                        ("Cache read", merged.tokens.cached_input_tokens as f64, types.cache_read),
-                        ("Cache write", merged.tokens.cache_creation_tokens as f64, types.cache_write),
-                        ("Thinking", thinking as f64, types.thinking),
-                        (
-                            if thinking > 0 { "Other output" } else { "Output" },
-                            other_out as f64,
-                            types.output,
-                        ),
-                    ],
-                    format_tokens_f64,
-                    None,
-                    k,
-                ) {
-                    shares = shares.child(bar);
-                    has_share = true;
-                }
+            let has_share = if is_tokens {
+                merged.total_tokens > 0
             } else {
-                let unsplit = if merged.category_cost.unsplit >= 0.005 {
-                    merged.category_cost.unsplit
-                } else {
-                    0.0
-                };
-                if let Some(bar) = render_share_bar(
-                    "Cost by type",
-                    &[
-                        ("Input", merged.category_cost.input, types.input),
-                        ("Cache read", merged.category_cost.cache_read, types.cache_read),
-                        ("Cache write", merged.category_cost.cache_write, types.cache_write),
-                        ("Output", merged.category_cost.output, types.output),
-                        ("Other", unsplit, ink(0.45)),
-                    ],
-                    format_usd,
-                    priced_only,
-                    k,
-                ) {
-                    shares = shares.child(bar);
-                    has_share = true;
-                }
-                if merged.speed_cost.fast + merged.speed_cost.ultrafast > 0.0 {
-                    let (standard_col, fast_col, ultrafast_col) = if dark {
-                        (Color::srgb(0x5b76c8), Color::srgb(0x14b8a6), Color::srgb(0xa78bfa))
+                merged.category_cost.input
+                    + merged.category_cost.cache_read
+                    + merged.category_cost.cache_write
+                    + merged.category_cost.output
+                    + if merged.category_cost.unsplit >= 0.005 {
+                        merged.category_cost.unsplit
                     } else {
-                        (Color::srgb(0x4b63b8), Color::srgb(0x0d9488), Color::srgb(0x7c3aed))
-                    };
-                    if let Some(speed_bar) = render_share_bar(
-                        "Cost by speed",
-                        &[
-                            ("Standard", merged.speed_cost.standard, standard_col),
-                            ("Fast", merged.speed_cost.fast, fast_col),
-                            ("Ultrafast", merged.speed_cost.ultrafast, ultrafast_col),
-                        ],
-                        format_usd,
-                        (merged.speed_cost.premium > 0.005).then(|| {
-                            format!("+{} speed premium", format_usd(merged.speed_cost.premium))
-                        }),
-                        k,
-                    ) {
-                        shares = shares.child(speed_bar);
-                        has_share = true;
+                        0.0
                     }
-                }
-            }
+                    > 0.0
+                    || merged.speed_cost.fast + merged.speed_cost.ultrafast > 0.0
+            };
             if has_share {
+                let shares = crate::ui::custom::memo(
+                    "usage-shares",
+                    (dark, is_tokens, narrow, merged_key),
+                    || {
+                        let ink = |alpha: f32| c.text_base.alpha(alpha);
+                        let types = usage_colors(dark);
+                        let mut shares = if narrow { col().gap(22.0) } else { row().gap(36.0) }
+                            .w_full();
+                        if is_tokens {
+                            let thinking = merged
+                                .tokens
+                                .output_tokens
+                                .min(merged.tokens.reasoning_tokens);
+                            let other_out = merged.tokens.output_tokens.saturating_sub(thinking);
+                            if let Some(bar) = render_share_bar(
+                                "Tokens by type",
+                                &[
+                                    (
+                                        "Input",
+                                        merged.tokens.uncached_input_tokens as f64,
+                                        types.input,
+                                    ),
+                                    (
+                                        "Cache read",
+                                        merged.tokens.cached_input_tokens as f64,
+                                        types.cache_read,
+                                    ),
+                                    (
+                                        "Cache write",
+                                        merged.tokens.cache_creation_tokens as f64,
+                                        types.cache_write,
+                                    ),
+                                    ("Thinking", thinking as f64, types.thinking),
+                                    (
+                                        if thinking > 0 { "Other output" } else { "Output" },
+                                        other_out as f64,
+                                        types.output,
+                                    ),
+                                ],
+                                format_tokens_f64,
+                                None,
+                                k,
+                            ) {
+                                shares = shares.child(bar);
+                            }
+                        } else {
+                            let unsplit = if merged.category_cost.unsplit >= 0.005 {
+                                merged.category_cost.unsplit
+                            } else {
+                                0.0
+                            };
+                            if let Some(bar) = render_share_bar(
+                                "Cost by type",
+                                &[
+                                    ("Input", merged.category_cost.input, types.input),
+                                    ("Cache read", merged.category_cost.cache_read, types.cache_read),
+                                    (
+                                        "Cache write",
+                                        merged.category_cost.cache_write,
+                                        types.cache_write,
+                                    ),
+                                    ("Output", merged.category_cost.output, types.output),
+                                    ("Other", unsplit, ink(0.45)),
+                                ],
+                                format_usd,
+                                priced_only.clone(),
+                                k,
+                            ) {
+                                shares = shares.child(bar);
+                            }
+                            if merged.speed_cost.fast + merged.speed_cost.ultrafast > 0.0 {
+                                let (standard_col, fast_col, ultrafast_col) = if dark {
+                                    (
+                                        Color::srgb(0x5b76c8),
+                                        Color::srgb(0x14b8a6),
+                                        Color::srgb(0xa78bfa),
+                                    )
+                                } else {
+                                    (
+                                        Color::srgb(0x4b63b8),
+                                        Color::srgb(0x0d9488),
+                                        Color::srgb(0x7c3aed),
+                                    )
+                                };
+                                if let Some(speed_bar) = render_share_bar(
+                                    "Cost by speed",
+                                    &[
+                                        ("Standard", merged.speed_cost.standard, standard_col),
+                                        ("Fast", merged.speed_cost.fast, fast_col),
+                                        ("Ultrafast", merged.speed_cost.ultrafast, ultrafast_col),
+                                    ],
+                                    format_usd,
+                                    (merged.speed_cost.premium > 0.005).then(|| {
+                                        format!(
+                                            "+{} speed premium",
+                                            format_usd(merged.speed_cost.premium)
+                                        )
+                                    }),
+                                    k,
+                                ) {
+                                    shares = shares.child(speed_bar);
+                                }
+                            }
+                        }
+                        shares
+                    },
+                );
                 content = content.child(shares);
             }
         }
@@ -1612,204 +1671,245 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 k,
             ));
 
-        let mut table = col().key("usage-breakdown-table").w_full();
-        let hdr_font = meta_font(k);
-        let num_font = k.ty.ui;
-        if s.usage_breakdown == UsageBreakdownMode::Model {
-            // A narrow page leaves the ranks and shares to the bars.
-            let roomy = content_w >= 560.0;
-            table = table
-                .child(
-                    row()
+        let roomy = content_w >= 560.0;
+        let time_columns = (((content_w - 330.0) / 108.0).floor().max(1.0) as usize)
+            .min(TIME_COLUMNS)
+            .min(merged.providers.len());
+        let model_names_hash = if s.usage_breakdown == UsageBreakdownMode::Model {
+            let mut mh = FastHasher::new();
+            for m in &merged.models {
+                s.model_name_for_slug(&m.model).hash(&mut mh);
+            }
+            mh.finish()
+        } else {
+            0
+        };
+        let table = crate::ui::custom::memo(
+            "usage-breakdown-table",
+            (
+                dark,
+                is_tokens,
+                s.usage_breakdown,
+                roomy,
+                time_columns,
+                offset_secs,
+                model_names_hash,
+                merged_key,
+            ),
+            || {
+                let mut table = col().w_full();
+                let hdr_font = meta_font(k);
+                let num_font = k.ty.ui;
+                if s.usage_breakdown == UsageBreakdownMode::Model {
+                    // A narrow page leaves the ranks and shares to the bars.
+                    table = table
+                        .child(
+                            row()
+                                .w_full()
+                                .px(8.0)
+                                .py(8.0)
+                                .gap(12.0)
+                                .center_y()
+                                .children(
+                                    roomy.then(|| {
+                                        text("#").w(24.0).font(hdr_font).color(c.text_faint)
+                                    }),
+                                )
+                                .child(text("Model").grow(1.0).font(hdr_font).color(c.text_faint))
+                                .child(num_cell(88.0, "Cost", c.text_faint, hdr_font))
+                                .children(
+                                    roomy.then(|| num_cell(68.0, "Share", c.text_faint, hdr_font)),
+                                )
+                                .child(num_cell(88.0, "Tokens", c.text_faint, hdr_font)),
+                        )
+                        .child(table_divider(true, k));
+
+                    let peak_val = merged
+                        .models
+                        .iter()
+                        .map(|m| if is_tokens { m.total_tokens as f64 } else { m.cost_usd })
+                        .fold(0.0f64, f64::max);
+
+                    for (idx, m) in merged.models.iter().enumerate() {
+                        let metric_val = if is_tokens {
+                            m.total_tokens as f64
+                        } else {
+                            m.cost_usd
+                        };
+                        let bar = if peak_val > 0.0 {
+                            (metric_val / peak_val) as f32
+                        } else {
+                            0.0
+                        };
+                        let share = if is_tokens {
+                            Some(m.token_share)
+                        } else if m.is_cost_unknown() {
+                            None
+                        } else {
+                            Some(m.cost_share)
+                        };
+                        let pcolor = provider_chart_color(&m.provider, dark);
+                        let mut model_cell = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(provider_badge_mark(&m.provider, 15.0, dark, k))
+                                .child(
+                                    text(s.model_name_for_slug(&m.model))
+                                        .font(k.ty.ui)
+                                        .color(c.text_base)
+                                        .truncate(),
+                                ),
+                        );
+                        let fill_frac = share.map_or(bar, |s| s as f32).clamp(0.0, 1.0);
+                        if fill_frac > 0.0 {
+                            // Scale bars to actual share of total against a full-width track so 37% reads
+                            // honestly as 37% rather than a full bar.
+                            model_cell = model_cell.child(
+                                row()
+                                    .w_full()
+                                    .max_w(192.0)
+                                    .h(4.0)
+                                    .radius(2.0)
+                                    .fill(c.layer_02)
+                                    .clip_rounded(2.0)
+                                    .child(
+                                        el().w_frac(fill_frac)
+                                            .min_w(4.0)
+                                            .h(4.0)
+                                            .radius(2.0)
+                                            .fill(pcolor),
+                                    ),
+                            );
+                        }
+
+                        let (cost_txt, cost_color) = if m.is_cost_unknown() {
+                            ("Unpriced".to_owned(), c.text_faint)
+                        } else {
+                            (format_usd(m.cost_usd), c.text_base)
+                        };
+                        table = table
+                            .child(
+                                row()
+                                    .key(format!("usage-row-{idx}"))
+                                    .w_full()
+                                    .px(8.0)
+                                    .py(10.0)
+                                    .gap(12.0)
+                                    .center_y()
+                                    .children(roomy.then(|| {
+                                        num((idx + 1).to_string(), meta_font(k), c.text_faint)
+                                            .w(24.0)
+                                    }))
+                                    .child(model_cell)
+                                    .child(num_cell(88.0, cost_txt, cost_color, num_font))
+                                    .children(roomy.then(|| {
+                                        num_cell(
+                                            68.0,
+                                            share.map(format_percent).unwrap_or_default(),
+                                            c.text_muted,
+                                            num_font,
+                                        )
+                                    }))
+                                    .child(num_cell(
+                                        88.0,
+                                        format_tokens(m.total_tokens),
+                                        c.text_muted,
+                                        num_font,
+                                    )),
+                            )
+                            .child(table_divider(false, k));
+                    }
+                } else {
+                    // Day / Hour breakdown table (reverse-chronological).
+                    // The date and the two totals keep their columns; providers share what is left.
+                    let has_more = merged.providers.len() > time_columns;
+                    let hdr_row = row()
                         .w_full()
                         .px(8.0)
                         .py(8.0)
                         .gap(12.0)
                         .center_y()
+                        .child(text(time_label).grow(1.0).font(hdr_font).color(c.text_faint))
+                        .children(merged.providers.iter().take(time_columns).map(|p| {
+                            num_cell(
+                                96.0,
+                                provider_display_name(&p.provider),
+                                c.text_faint,
+                                hdr_font,
+                            )
+                        }))
                         .children(
-                            roomy.then(|| text("#").w(24.0).font(hdr_font).color(c.text_faint)),
+                            has_more.then(|| num_cell(96.0, "Others", c.text_faint, hdr_font)),
                         )
-                        .child(text("Model").grow(1.0).font(hdr_font).color(c.text_faint))
-                        .child(num_cell(88.0, "Cost", c.text_faint, hdr_font))
-                        .children(roomy.then(|| num_cell(68.0, "Share", c.text_faint, hdr_font)))
-                        .child(num_cell(88.0, "Tokens", c.text_faint, hdr_font)),
-                )
-                .child(table_divider(true, k));
+                        .child(num_cell(88.0, "Total", c.text_faint, hdr_font))
+                        .child(num_cell(
+                            88.0,
+                            if is_tokens { "Cost" } else { "Tokens" },
+                            c.text_faint,
+                            hdr_font,
+                        ));
+                    table = table.child(hdr_row).child(table_divider(true, k));
 
-            let peak_val = merged
-                .models
-                .iter()
-                .map(|m| if is_tokens { m.total_tokens as f64 } else { m.cost_usd })
-                .fold(0.0f64, f64::max);
-
-            for (idx, m) in merged.models.iter().enumerate() {
-                let metric_val = if is_tokens {
-                    m.total_tokens as f64
-                } else {
-                    m.cost_usd
-                };
-                let bar = if peak_val > 0.0 { (metric_val / peak_val) as f32 } else { 0.0 };
-                let share = if is_tokens {
-                    Some(m.token_share)
-                } else if m.is_cost_unknown() {
-                    None
-                } else {
-                    Some(m.cost_share)
-                };
-                let pcolor = provider_chart_color(&m.provider, dark);
-                let mut model_cell = col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(provider_badge_mark(&m.provider, 15.0, dark, k))
-                        .child(
-                            text(s.model_name_for_slug(&m.model))
-                                .font(k.ty.ui)
-                                .color(c.text_base)
-                                .truncate(),
-                        ),
-                );
-                let fill_frac = share.map_or(bar, |s| s as f32).clamp(0.0, 1.0);
-                if fill_frac > 0.0 {
-                    // Scale bars to actual share of total against a full-width track so 37% reads
-                    // honestly as 37% rather than a full bar.
-                    model_cell = model_cell.child(
-                        row()
-                            .w_full()
-                            .max_w(192.0)
-                            .h(4.0)
-                            .radius(2.0)
-                            .fill(c.layer_02)
-                            .clip_rounded(2.0)
-                            .child(
-                                el().w_frac(fill_frac)
-                                    .min_w(4.0)
-                                    .h(4.0)
-                                    .radius(2.0)
-                                    .fill(pcolor),
-                            ),
-                    );
-                }
-
-                let (cost_txt, cost_color) = if m.is_cost_unknown() {
-                    ("Unpriced".to_owned(), c.text_faint)
-                } else {
-                    (format_usd(m.cost_usd), c.text_base)
-                };
-                table = table
-                    .child(
-                        row()
-                            .key(format!("usage-row-{idx}"))
+                    for (idx, pcol) in merged.periods.iter().rev().enumerate() {
+                        if pcol.total_tokens == 0 && pcol.total_cost <= 0.0 {
+                            continue;
+                        }
+                        let p_label = if merged.hourly {
+                            format_hour_short(&pcol.key, offset_secs)
+                        } else {
+                            format_day_short(&pcol.key)
+                        };
+                        let (primary_total, secondary_total) = if is_tokens {
+                            (format_tokens(pcol.total_tokens), format_usd(pcol.total_cost))
+                        } else {
+                            (format_usd(pcol.total_cost), format_tokens(pcol.total_tokens))
+                        };
+                        let mut r = row()
+                            .key(format!("usage-time-row-{idx}"))
                             .w_full()
                             .px(8.0)
-                            .py(10.0)
+                            .py(9.0)
                             .gap(12.0)
                             .center_y()
-                            .children(roomy.then(|| {
-                                num((idx + 1).to_string(), meta_font(k), c.text_faint).w(24.0)
-                            }))
-                            .child(model_cell)
-                            .child(num_cell(88.0, cost_txt, cost_color, num_font))
-                            .children(roomy.then(|| {
-                                num_cell(
-                                    68.0,
-                                    share.map(format_percent).unwrap_or_default(),
-                                    c.text_muted,
-                                    num_font,
-                                )
-                            }))
-                            .child(num_cell(
-                                88.0,
-                                format_tokens(m.total_tokens),
-                                c.text_muted,
-                                num_font,
-                            )),
-                    )
-                    .child(table_divider(false, k));
-            }
-        } else {
-            // Day / Hour breakdown table (reverse-chronological).
-            // The date and the two totals keep their columns; providers share what is left.
-            let time_columns = (((content_w - 330.0) / 108.0).floor().max(1.0) as usize)
-                .min(TIME_COLUMNS)
-                .min(merged.providers.len());
-            let has_more = merged.providers.len() > time_columns;
-            let hdr_row = row()
-                .w_full()
-                .px(8.0)
-                .py(8.0)
-                .gap(12.0)
-                .center_y()
-                .child(text(time_label).grow(1.0).font(hdr_font).color(c.text_faint))
-                .children(merged.providers.iter().take(time_columns).map(|p| {
-                    num_cell(96.0, provider_display_name(&p.provider), c.text_faint, hdr_font)
-                }))
-                .children(has_more.then(|| num_cell(96.0, "Others", c.text_faint, hdr_font)))
-                .child(num_cell(88.0, "Total", c.text_faint, hdr_font))
-                .child(num_cell(
-                    88.0,
-                    if is_tokens { "Cost" } else { "Tokens" },
-                    c.text_faint,
-                    hdr_font,
-                ));
-            table = table.child(hdr_row).child(table_divider(true, k));
-
-            for (idx, pcol) in merged.periods.iter().rev().enumerate() {
-                if pcol.total_tokens == 0 && pcol.total_cost <= 0.0 {
-                    continue;
+                            .child(text(p_label).grow(1.0).font(k.ty.ui).color(c.text_base));
+                        for p in merged.providers.iter().take(time_columns) {
+                            let cell_txt = pcol.by_provider.get(&p.provider).map_or_else(
+                                || "—".to_owned(),
+                                |&(cost, toks)| {
+                                    if is_tokens {
+                                        format_tokens(toks)
+                                    } else {
+                                        format_usd(cost)
+                                    }
+                                },
+                            );
+                            r = r.child(num_cell(96.0, cell_txt, c.text_muted, num_font));
+                        }
+                        if has_more {
+                            let (cost, tokens) = merged
+                                .providers
+                                .iter()
+                                .skip(time_columns)
+                                .filter_map(|p| pcol.by_provider.get(&p.provider))
+                                .fold((0.0, 0), |(cost, tokens), p| (cost + p.0, tokens + p.1));
+                            let others = match (tokens, is_tokens) {
+                                (0, _) => "—".to_owned(),
+                                (_, true) => format_tokens(tokens),
+                                (_, false) => format_usd(cost),
+                            };
+                            r = r.child(num_cell(96.0, others, c.text_muted, num_font));
+                        }
+                        r = r
+                            .child(num_cell(88.0, primary_total, c.text_base, num_font))
+                            .child(num_cell(88.0, secondary_total, c.text_muted, num_font));
+                        table = table.child(r).child(table_divider(false, k));
+                    }
                 }
-                let p_label = if merged.hourly {
-                    format_hour_short(&pcol.key, offset_secs)
-                } else {
-                    format_day_short(&pcol.key)
-                };
-                let (primary_total, secondary_total) = if is_tokens {
-                    (format_tokens(pcol.total_tokens), format_usd(pcol.total_cost))
-                } else {
-                    (format_usd(pcol.total_cost), format_tokens(pcol.total_tokens))
-                };
-                let mut r = row()
-                    .key(format!("usage-time-row-{idx}"))
-                    .w_full()
-                    .px(8.0)
-                    .py(9.0)
-                    .gap(12.0)
-                    .center_y()
-                    .child(text(p_label).grow(1.0).font(k.ty.ui).color(c.text_base));
-                for p in merged.providers.iter().take(time_columns) {
-                    let cell_txt = pcol.by_provider.get(&p.provider).map_or_else(
-                        || "—".to_owned(),
-                        |&(cost, toks)| {
-                            if is_tokens {
-                                format_tokens(toks)
-                            } else {
-                                format_usd(cost)
-                            }
-                        },
-                    );
-                    r = r.child(num_cell(96.0, cell_txt, c.text_muted, num_font));
-                }
-                if has_more {
-                    let (cost, tokens) = merged
-                        .providers
-                        .iter()
-                        .skip(time_columns)
-                        .filter_map(|p| pcol.by_provider.get(&p.provider))
-                        .fold((0.0, 0), |(cost, tokens), p| (cost + p.0, tokens + p.1));
-                    let others = match (tokens, is_tokens) {
-                        (0, _) => "—".to_owned(),
-                        (_, true) => format_tokens(tokens),
-                        (_, false) => format_usd(cost),
-                    };
-                    r = r.child(num_cell(96.0, others, c.text_muted, num_font));
-                }
-                r = r
-                    .child(num_cell(88.0, primary_total, c.text_base, num_font))
-                    .child(num_cell(88.0, secondary_total, c.text_muted, num_font));
-                table = table.child(r).child(table_divider(false, k));
-            }
-        }
+                table
+            },
+        );
 
         content = content.child(
             col()

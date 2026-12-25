@@ -166,7 +166,11 @@ impl AppState {
         if !open && !thread.is_waiting_on_user() {
             return;
         }
-        let slice = self.timelines.get(&thread.id).map(Vec::as_slice).unwrap_or(&[]);
+        let slice = self
+            .timelines
+            .get(&thread.id)
+            .map(crate::tracked::TrackedVec::as_slice)
+            .unwrap_or(&[]);
         if !open
             && let Some(expected) = shell_req_id
             && !slice

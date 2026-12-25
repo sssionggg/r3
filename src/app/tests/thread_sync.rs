@@ -64,8 +64,8 @@ fn row<'a>(state: &'a AppState, id: &str) -> &'a ThreadShell {
 
 fn snapshot(state: &AppState) -> ShellSnapshot {
     ShellSnapshot {
-        projects: state.projects.clone(),
-        threads: state.threads.clone(),
+        projects: state.projects.to_vec(),
+        threads: state.threads.to_vec(),
         ..Default::default()
     }
 }

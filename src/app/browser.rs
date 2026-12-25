@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rune::{Drag, Key, KeyEvent, Mods, Phase, Pixels, PointerButton, TextEdit, Tx, WheelEvent};
 
 use super::{AppState, ConnectionState, RightPanelSurface, RightPanelSurfaceKind, WorkspaceTab};
-use crate::client::{BrowserWatch, ClientCommand, PageEvent};
+use crate::client::{BrowserWatch, ClientCommand, PageEvent, SocketWakeSender, socket_wake_pair};
 use crate::protocol::{
     BrowserNews, BrowserTab, BrowserTabChange, BrowserTabList, FileRequest, HostSetup, LocalSite,
     PageButton, PageControl, PageDownload, PageFile, PageHolder, PageInput, PageKey, PageMenu,
@@ -103,6 +103,7 @@ pub struct OpenPage {
     thread: String,
     tab: String,
     input: Option<Sender<PageInput>>,
+    input_wake: Option<SocketWakeSender>,
     pub screen: Pixels,
     pub stage: PageStage,
     /// Whether there is a picture of it, which stays while it connects again.
@@ -146,8 +147,11 @@ impl OpenPage {
     }
 
     fn send(&self, input: PageInput) {
-        if let Some(to) = &self.input {
-            let _ = to.send(input);
+        if let Some(to) = &self.input
+            && to.send(input).is_ok()
+            && let Some(wake) = &self.input_wake
+        {
+            wake.wake();
         }
     }
 
@@ -642,11 +646,13 @@ impl AppState {
         };
         self.browser.watched += 1;
         let (input, given) = mpsc::channel();
+        let (wake_tx, wake_rx) = socket_wake_pair();
         let page = OpenPage {
             watch: self.browser.watched,
             thread: thread.clone(),
             tab: tab.clone(),
             input: Some(input),
+            input_wake: Some(wake_tx.clone()),
             screen: Pixels::new(),
             ..OpenPage::default()
         };
@@ -658,6 +664,8 @@ impl AppState {
             pixels: size.map(|side| (side * scale).round() as u32),
             screen: page.screen.clone(),
             input: given,
+            wake_tx,
+            wake_rx,
         })));
         self.browser.page = Some(page);
     }

@@ -45,8 +45,8 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
         other => vec![other],
     };
 
-    for env in envelopes {
-        let Some(tag) = env.get("_tag").and_then(Value::as_str) else {
+    for mut env in envelopes {
+        let Some(tag) = env.get("_tag").and_then(Value::as_str).map(str::to_owned) else {
             continue;
         };
         let req_id = env
@@ -58,29 +58,30 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
             })
             .unwrap_or_default();
 
-        match tag {
+        match tag.as_str() {
             "Chunk" => {
                 if !req_id.is_empty() && session.should_send_ack(&req_id) {
                     let _ = session.send_ws_json(&RpcAckEnvelope::new(&req_id));
                 }
-                let Some(values) = env.get("values").and_then(Value::as_array) else {
+                let Some(values) = env.get_mut("values").and_then(Value::as_array_mut) else {
                     continue;
                 };
+                let values = std::mem::take(values);
                 if session.config_sub_id.as_deref() == Some(req_id.as_str()) {
-                    for val in values {
+                    for val in &values {
                         handle_server_config_stream_item(session, val, sink);
                     }
                 } else if session.shell_sub_id.as_deref() == Some(req_id.as_str()) {
-                    for val in values {
+                    for val in &values {
                         handle_shell_stream_item(session, val, sink);
                     }
                 } else if session.thread_sub_id.as_deref() == Some(req_id.as_str()) {
                     let thread_id = session.subscribed_thread_id.clone().unwrap_or_default();
-                    for val in values {
+                    for val in &values {
                         handle_thread_stream_item(session, &thread_id, val, sink);
                     }
                 } else if let Some(side_tid) = session.side_thread_subs.get(&req_id).cloned() {
-                    for val in values {
+                    for val in &values {
                         handle_thread_stream_item(session, &side_tid, val, sink);
                     }
                 } else if let Some(item_id) = session.watched_item(&req_id) {
@@ -92,7 +93,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                     }
                 } else if session.terminal_sub_id.as_deref() == Some(req_id.as_str()) {
                     let (tid, term_id) = session.terminal_target.clone().unwrap_or_default();
-                    for val in values {
+                    for val in &values {
                         handle_terminal_stream_item(&tid, &term_id, val, sink);
                     }
                 } else if session.terminals_sub_id.as_deref() == Some(req_id.as_str()) {
@@ -111,24 +112,22 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                     }
                 } else if session.workflows_sub_id.as_deref() == Some(req_id.as_str()) {
                     for val in values {
-                        let event =
-                            match serde_json::from_value::<WorkflowRunsSnapshot>(val.clone()) {
-                                Ok(snap) => ClientEvent::WorkflowsLoaded(snap),
-                                Err(err) => ClientEvent::WorkflowsFailed(format!(
-                                    "Invalid workflow list: {err}"
-                                )),
-                            };
+                        let event = match serde_json::from_value::<WorkflowRunsSnapshot>(val) {
+                            Ok(snap) => ClientEvent::WorkflowsLoaded(snap),
+                            Err(err) => ClientEvent::WorkflowsFailed(format!(
+                                "Invalid workflow list: {err}"
+                            )),
+                        };
                         sink.emit(event);
                     }
                 } else if session.scheduled_tasks_sub_id.as_deref() == Some(req_id.as_str()) {
                     for val in values {
-                        let event =
-                            match serde_json::from_value::<ScheduledTaskListResult>(val.clone()) {
-                                Ok(res) => ClientEvent::ScheduledTasksLoaded(res),
-                                Err(err) => ClientEvent::ScheduledTasksFailed(format!(
-                                    "Invalid task list: {err}"
-                                )),
-                            };
+                        let event = match serde_json::from_value::<ScheduledTaskListResult>(val) {
+                            Ok(res) => ClientEvent::ScheduledTasksLoaded(res),
+                            Err(err) => ClientEvent::ScheduledTasksFailed(format!(
+                                "Invalid task list: {err}"
+                            )),
+                        };
                         sink.emit(event);
                     }
                 } else if let Some(watched) = session.repo_of_stream(&req_id) {
@@ -168,7 +167,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                         let snap = if val.is_null() {
                             None
                         } else {
-                            serde_json::from_value::<WorktreeSetupSnapshot>(val.clone()).ok()
+                            serde_json::from_value::<WorktreeSetupSnapshot>(val).ok()
                         };
                         let resolved_tid = snap
                             .as_ref()
@@ -204,7 +203,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                     session.interrupted_req_ids.remove(&req_id);
                     continue;
                 }
-                let Some(exit) = env.get("exit") else {
+                let Some(exit) = env.get_mut("exit") else {
                     continue;
                 };
                 if let Some(item_id) = watched_item
@@ -218,7 +217,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 }
                 match exit.get("_tag").and_then(Value::as_str) {
                     Some("Success") => {
-                        let val = exit.get("value").cloned().unwrap_or(Value::Null);
+                        let val = exit.get_mut("value").map(Value::take).unwrap_or(Value::Null);
                         if was_config_sub && !session.config_received_initial {
                             // Legacy server or mock endpoint closed `subscribeServerConfig`
                             // without sending a snapshot; fall back cleanly to `server.getConfig`.
@@ -766,31 +765,40 @@ pub(super) fn handle_rpc_success(
             requested_thread_id,
             link_pr,
         } => {
-            if let Some(tid) = val
+            let mut val = val;
+            let tid = val
                 .get("threadId")
                 .and_then(Value::as_str)
-                .or(requested_thread_id.as_deref())
-            {
+                .map(str::to_owned)
+                .or(requested_thread_id);
+            if let Some(tid) = tid {
                 let mut parsed_projection = false;
-                if let Some(proj_val) = val.get("projection")
-                    && let Ok(mut proj) = serde_json::from_value::<ThreadProjection>(proj_val.clone())
+                if let Some(proj_val) = val.get_mut("projection").map(Value::take)
+                    && let Ok(mut proj) = serde_json::from_value::<ThreadProjection>(proj_val)
                 {
                     proj.restore_deduped_bodies();
                     parsed_projection = true;
-                    emit_thread_projection(&session.environment_id, tid, &proj, None, false, sink);
+                    emit_thread_projection(
+                        &session.environment_id,
+                        &tid,
+                        &proj,
+                        None,
+                        false,
+                        sink,
+                    );
                 }
-                sink.emit(ClientEvent::ThreadLaunched(tid.to_owned()));
                 let after_seq = parsed_projection
                     .then(|| val.get("sequence").and_then(Value::as_u64))
                     .flatten();
+                sink.emit(ClientEvent::ThreadLaunched(tid.clone()));
                 if session.ws.is_some() {
-                    let _ = session.subscribe_thread(tid, after_seq);
+                    let _ = session.subscribe_thread(&tid, after_seq);
                 } else {
-                    load_and_subscribe_thread(session, tid, sink);
+                    load_and_subscribe_thread(session, &tid, sink);
                 }
                 if let Some(pr) = link_pr.as_ref() {
                     session.link_thread_pr(
-                        tid,
+                        &tid,
                         pr.host.as_deref(),
                         &pr.repository,
                         pr.number,
@@ -1474,21 +1482,21 @@ pub(super) fn handle_rpc_success(
     }
 }
 
-pub(super) fn handle_auth_access_stream_item(val: &Value, sink: &EventSink) {
-    let Some(kind) = val.get("type").and_then(Value::as_str) else {
+pub(super) fn handle_auth_access_stream_item(mut val: Value, sink: &EventSink) {
+    let Some(kind) = val.get("type").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
-    let Some(payload) = val.get("payload") else {
+    let Some(payload) = val.get_mut("payload").map(Value::take) else {
         return;
     };
-    match kind {
+    match kind.as_str() {
         "snapshot" => {
-            if let Ok(snap) = serde_json::from_value::<AuthAccessSnapshot>(payload.clone()) {
+            if let Ok(snap) = serde_json::from_value::<AuthAccessSnapshot>(payload) {
                 sink.emit(ClientEvent::AuthAccessSnapshotLoaded(snap));
             }
         }
         "clientUpserted" => {
-            if let Ok(sess) = serde_json::from_value::<AuthClientSession>(payload.clone()) {
+            if let Ok(sess) = serde_json::from_value::<AuthClientSession>(payload) {
                 sink.emit(ClientEvent::AuthClientUpserted(sess));
             }
         }
@@ -1498,7 +1506,7 @@ pub(super) fn handle_auth_access_stream_item(val: &Value, sink: &EventSink) {
             }
         }
         "pairingLinkUpserted" => {
-            if let Ok(link) = serde_json::from_value::<AuthPairingLink>(payload.clone()) {
+            if let Ok(link) = serde_json::from_value::<AuthPairingLink>(payload) {
                 sink.emit(ClientEvent::AuthPairingLinkUpserted(link));
             }
         }

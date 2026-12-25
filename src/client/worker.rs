@@ -35,11 +35,12 @@ use super::browser_stream::BrowserStream;
 use super::dispatch::handle_ws_message;
 use super::file_save;
 use super::http::{
-    ConnectOutcome, DpopExchangeError, HttpCallError, apply_http_auth, connect_session,
-    connect_t3_connect_session, fetch_descriptor, fetch_host_cloud_link_state, fetch_shell,
-    fetch_thread, fetch_thread_history_page, link_host_to_t3_connect, mint_clerk_jwt_with_rotation,
-    now_epoch_ms, obtain_relay_dpop_token, open_websocket, post_auth_json,
-    renew_t3_connect_session,
+    ConnectOutcome, DpopExchangeError, HttpCallError, SocketWakeReceiver, SocketWakeSender,
+    apply_http_auth, connect_session, connect_t3_connect_session, fetch_descriptor,
+    fetch_host_cloud_link_state, fetch_shell, fetch_thread, fetch_thread_history_page,
+    link_host_to_t3_connect, mint_clerk_jwt_with_rotation, now_epoch_ms, obtain_relay_dpop_token,
+    open_websocket, post_auth_json, renew_t3_connect_session, set_nonblocking,
+    wait_socket_or_wake,
 };
 use super::outbox::{send_or_hand_back, send_vcs_action};
 use super::{
@@ -117,6 +118,7 @@ fn spawn_bounded_thread_http_fetch(
     thread_id: String,
     in_flight: &mut HashSet<String>,
     internal_tx: &mpsc::Sender<WorkerInternal>,
+    wake_tx: &SocketWakeSender,
 ) {
     if !in_flight.insert(thread_id.clone()) {
         return;
@@ -126,6 +128,7 @@ fn spawn_bounded_thread_http_fetch(
     let auth = session.auth.clone();
     let env_id = session.environment_id.clone();
     let itx = internal_tx.clone();
+    let wake = wake_tx.clone();
     thread::spawn(move || {
         let result = fetch_thread(&agent, &base_url, &auth, &thread_id).map(Box::new);
         let _ = itx.send(WorkerInternal::ThreadHttpFinished {
@@ -134,6 +137,7 @@ fn spawn_bounded_thread_http_fetch(
             thread_id,
             result,
         });
+        wake.wake();
     });
 }
 
@@ -141,6 +145,7 @@ fn close_session(session: &mut Option<Session>) {
     if let Some(mut old) = session.take()
         && let Some(mut ws) = old.ws.take()
     {
+        set_nonblocking(&ws, false);
         let _ = ws.close(None);
     }
 }
@@ -374,7 +379,12 @@ fn try_renew_t3_connect(
     }
 }
 
-pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink) {
+pub(super) fn worker_loop(
+    cmd_rx: mpsc::Receiver<ClientCommand>,
+    wake_tx: SocketWakeSender,
+    wake_rx: SocketWakeReceiver,
+    sink: EventSink,
+) {
     let mut session: Option<Session> = None;
     let mut session_gen: u64 = 0;
     let mut in_flight_thread_http: HashSet<String> = HashSet::new();
@@ -389,15 +399,16 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
     let mut latest_cloud_client_token: Option<String> = None;
     let mut relay_dpop_cache: Option<CachedRelayDpopToken> = None;
     let mut next_cmd: Option<ClientCommand> = None;
+    let mut next_internal: Option<WorkerInternal> = None;
     let mut consecutive_cmds: u8 = 0;
 
     loop {
-        while let Ok(WorkerInternal::ThreadHttpFinished {
+        while let Some(WorkerInternal::ThreadHttpFinished {
             session_gen: ev_gen,
             env_id,
             thread_id,
             result,
-        }) = internal_rx.try_recv()
+        }) = next_internal.take().or_else(|| internal_rx.try_recv().ok())
         {
             if ev_gen != session_gen {
                 continue;
@@ -1013,6 +1024,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                             let auth = s.auth.clone();
                             let env_id = s.environment_id.clone();
                             let itx = internal_tx.clone();
+                            let wake = wake_tx.clone();
                             let gen_id = session_gen;
                             thread::spawn(move || {
                                 // Background HTTP-only `/bounded` fetches (never WS `subscribeThread`)
@@ -1028,6 +1040,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                                         thread_id: tid,
                                         result,
                                     });
+                                    wake.wake();
                                 }
                             });
                         }
@@ -1043,6 +1056,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                             thread_id,
                             &mut in_flight_thread_http,
                             &internal_tx,
+                            &wake_tx,
                         );
                     }
                 }
@@ -1060,6 +1074,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                             thread_id,
                             &mut in_flight_thread_http,
                             &internal_tx,
+                            &wake_tx,
                         );
                     }
                 }
@@ -1197,6 +1212,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                                 thread_id,
                                 &mut in_flight_thread_http,
                                 &internal_tx,
+                                &wake_tx,
                             );
                         }
                     }
@@ -3258,6 +3274,7 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                         );
                         if expired_already && s.ws.is_some() {
                             if let Some(mut ws) = s.ws.take() {
+                                set_nonblocking(&ws, false);
                                 let _ = ws.close(None);
                             }
                             s.handle_ws_drop(&sink);
@@ -3439,42 +3456,127 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
                 }
             }
 
-            let read_result = s.ws.as_mut().map(|ws| ws.read());
-
-            if let Some(result) = read_result {
-                match result {
-                    Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
-                        s.note_inbound_frame();
-                        let frame = match &msg {
-                            Message::Text(txt) => Some(txt.as_str()),
-                            Message::Binary(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
-                            _ => None,
-                        };
-                        if let Some(frame) = frame
-                            && let Some(full) = s.frame_assembler.push_frame(frame)
+            #[cfg(unix)]
+            let mut should_poll_wait = false;
+            #[cfg(unix)]
+            if s.ws.is_some() {
+                s.ensure_nonblocking_ws();
+                for _ in 0..64 {
+                    let Some(result) = s.ws.as_mut().map(|ws| ws.read()) else {
+                        break;
+                    };
+                    match result {
+                        Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
+                            s.note_inbound_frame();
+                            let frame = match &msg {
+                                Message::Text(txt) => Some(txt.as_str()),
+                                Message::Binary(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+                                _ => None,
+                            };
+                            if let Some(frame) = frame
+                                && let Some(full) = s.frame_assembler.push_frame(frame)
+                            {
+                                handle_ws_message(s, &full, &sink);
+                            }
+                            // Any command handler inside `handle_ws_message` may have switched the
+                            // socket back to blocking for an outbound ack/RPC; restore nonblocking.
+                            s.ensure_nonblocking_ws();
+                        }
+                        Ok(Message::Ping(payload)) => {
+                            s.note_inbound_frame();
+                            s.ensure_blocking_ws();
+                            if let Some(ws) = s.ws.as_mut() {
+                                let _ = ws.send(Message::Pong(payload));
+                            }
+                            s.ensure_nonblocking_ws();
+                        }
+                        Ok(Message::Pong(_)) => {
+                            s.note_inbound_frame();
+                        }
+                        Err(tungstenite::Error::Io(ref io_err))
+                            if matches!(
+                                io_err.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                            ) =>
                         {
-                            handle_ws_message(s, &full, &sink);
+                            should_poll_wait = true;
+                            break;
                         }
-                    }
-                    Ok(Message::Ping(payload)) => {
-                        s.note_inbound_frame();
-                        if let Some(ws) = s.ws.as_mut() {
-                            let _ = ws.send(Message::Pong(payload));
+                        Ok(Message::Close(_)) | Err(_) => {
+                            s.handle_ws_drop(&sink);
+                            break;
                         }
+                        Ok(_) => {}
                     }
-                    Ok(Message::Pong(_)) => {
-                        s.note_inbound_frame();
+                }
+            }
+
+            #[cfg(unix)]
+            if should_poll_wait && !drop_revoked_session && s.ws.is_some() {
+                // Drain wake pipe BEFORE re-checking command/internal channels so a send racing
+                // with us either lands before our re-check or writes a fresh wake byte into the pipe.
+                wake_rx.drain();
+                match cmd_rx.try_recv() {
+                    Ok(c) => {
+                        next_cmd = Some(c);
+                        should_poll_wait = false;
                     }
-                    Err(tungstenite::Error::Io(ref io_err))
-                        if matches!(
-                            io_err.kind(),
-                            ErrorKind::WouldBlock | ErrorKind::TimedOut
-                        ) =>
-                    {
-                        s.tune_idle_read_timeout(Instant::now());
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                if should_poll_wait
+                    && let Ok(ev) = internal_rx.try_recv()
+                {
+                    next_internal = Some(ev);
+                    should_poll_wait = false;
+                }
+                if should_poll_wait
+                    && let Some(ws) = s.ws.as_ref()
+                {
+                    let wait_dur = next_ws_wait_timeout(s, Instant::now());
+                    wait_socket_or_wake(ws, &wake_rx, wait_dur);
+                }
+            }
+
+            #[cfg(not(unix))]
+            {
+                let read_result = s.ws.as_mut().map(|ws| ws.read());
+
+                if let Some(result) = read_result {
+                    match result {
+                        Ok(msg @ (Message::Text(_) | Message::Binary(_))) => {
+                            s.note_inbound_frame();
+                            let frame = match &msg {
+                                Message::Text(txt) => Some(txt.as_str()),
+                                Message::Binary(bytes) => std::str::from_utf8(bytes.as_ref()).ok(),
+                                _ => None,
+                            };
+                            if let Some(frame) = frame
+                                && let Some(full) = s.frame_assembler.push_frame(frame)
+                            {
+                                handle_ws_message(s, &full, &sink);
+                            }
+                        }
+                        Ok(Message::Ping(payload)) => {
+                            s.note_inbound_frame();
+                            if let Some(ws) = s.ws.as_mut() {
+                                let _ = ws.send(Message::Pong(payload));
+                            }
+                        }
+                        Ok(Message::Pong(_)) => {
+                            s.note_inbound_frame();
+                        }
+                        Err(tungstenite::Error::Io(ref io_err))
+                            if matches!(
+                                io_err.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut
+                            ) =>
+                        {
+                            s.tune_idle_read_timeout(Instant::now());
+                        }
+                        Ok(Message::Close(_)) | Err(_) => s.handle_ws_drop(&sink),
+                        Ok(_) => {}
                     }
-                    Ok(Message::Close(_)) | Err(_) => s.handle_ws_drop(&sink),
-                    Ok(_) => {}
                 }
             }
         }
@@ -3482,6 +3584,39 @@ pub(super) fn worker_loop(cmd_rx: mpsc::Receiver<ClientCommand>, sink: EventSink
             session = None;
         }
     }
+}
+
+#[cfg(unix)]
+fn next_ws_wait_timeout(s: &Session, now: Instant) -> Duration {
+    const IDLE_PING_INTERVAL: Duration = Duration::from_secs(5);
+    const PING_TIMEOUT: Duration = Duration::from_secs(15);
+    const PROBE_REPLY_GRACE: Duration = Duration::from_secs(5);
+
+    let mut deadline = if let Some(first_ping) = s.first_ping_sent_at {
+        let next_ping = s.last_ping_sent_at.unwrap_or(first_ping) + IDLE_PING_INTERVAL;
+        let ping_timeout = (s.last_inbound_at + PING_TIMEOUT).max(first_ping + PROBE_REPLY_GRACE);
+        next_ping.min(ping_timeout)
+    } else {
+        s.last_inbound_at + IDLE_PING_INTERVAL
+    };
+    if let Some(probe) = s.wake_probe_deadline {
+        deadline = deadline.min(probe);
+    }
+    if let Some(retry) = s.renewal_retry_at {
+        deadline = deadline.min(retry);
+    }
+    if let super::SessionAuth::Dpop { connect, .. } = &s.auth {
+        let renew_at = connect
+            .expires_at
+            .checked_sub(Duration::from_secs(300))
+            .unwrap_or(now);
+        deadline = deadline.min(renew_at);
+    }
+    let mut wait = deadline.saturating_duration_since(now);
+    if !s.outbox_is_empty() {
+        wait = wait.min(Duration::from_millis(250));
+    }
+    wait.clamp(Duration::from_millis(1), Duration::from_secs(5))
 }
 
 fn turn_item_answer(key: &RuntimeKey, answer: Value) -> Value {

@@ -15,12 +15,12 @@ use crate::protocol::{
 /// a main composer only takes its own draft, even when both windows show the same thread.
 #[derive(Default)]
 pub struct ComposerDrafts {
-    main: HashMap<String, ComposerContent>,
-    pub(super) popouts: HashMap<String, ComposerContent>,
+    main: crate::tracked::TrackedMap<String, ComposerContent>,
+    pub(super) popouts: crate::tracked::TrackedMap<String, ComposerContent>,
 }
 
 impl ComposerDrafts {
-    pub(super) fn main(&self) -> &HashMap<String, ComposerContent> {
+    pub(super) fn main(&self) -> &crate::tracked::TrackedMap<String, ComposerContent> {
         &self.main
     }
 

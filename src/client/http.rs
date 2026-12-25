@@ -2,8 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
+#[cfg(unix)]
+use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -886,9 +892,112 @@ fn tcp_of(socket: &Socket) -> Option<&TcpStream> {
 }
 
 /// How long a read of the socket waits for something to arrive.
+#[allow(dead_code)]
 pub(super) fn set_read_timeout(socket: &Socket, limit: Duration) {
     if let Some(tcp) = tcp_of(socket) {
         let _ = tcp.set_read_timeout(Some(limit));
+    }
+}
+
+pub(super) fn set_nonblocking(socket: &Socket, nonblocking: bool) {
+    if let Some(tcp) = tcp_of(socket) {
+        let _ = tcp.set_nonblocking(nonblocking);
+    }
+}
+
+/// Sender half of a coalescing pipe waker used to interrupt a `poll(2)` waiting on a WebSocket.
+#[derive(Clone, Debug)]
+pub struct SocketWakeSender {
+    #[cfg(unix)]
+    tx: Arc<UnixStream>,
+    #[cfg(unix)]
+    armed: Arc<AtomicBool>,
+}
+
+/// Receiver half of a coalescing pipe waker polled alongside a WebSocket file descriptor.
+#[derive(Debug)]
+pub struct SocketWakeReceiver {
+    #[cfg(unix)]
+    rx: UnixStream,
+    #[cfg(unix)]
+    armed: Arc<AtomicBool>,
+}
+
+impl SocketWakeSender {
+    pub fn wake(&self) {
+        #[cfg(unix)]
+        if !self.armed.swap(true, Ordering::AcqRel) {
+            let mut stream = &*self.tx;
+            let _ = stream.write(&[1u8]);
+        }
+    }
+}
+
+impl SocketWakeReceiver {
+    pub fn drain(&self) {
+        #[cfg(unix)]
+        {
+            self.armed.store(false, Ordering::Release);
+            let mut stream = &self.rx;
+            let mut buf = [0u8; 64];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn socket_wake_pair() -> (SocketWakeSender, SocketWakeReceiver) {
+    #[cfg(unix)]
+    {
+        let (rx, tx) = UnixStream::pair().expect("create socket wake pair");
+        let _ = rx.set_nonblocking(true);
+        let _ = tx.set_nonblocking(true);
+        let armed = Arc::new(AtomicBool::new(false));
+        (
+            SocketWakeSender {
+                tx: Arc::new(tx),
+                armed: Arc::clone(&armed),
+            },
+            SocketWakeReceiver { rx, armed },
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        (SocketWakeSender {}, SocketWakeReceiver {})
+    }
+}
+
+/// Sleeps until `socket` has readable data, `wake` is signalled, or `timeout` elapses.
+/// Returns `true` when OS-level multiplexing is active (Unix).
+pub(super) fn wait_socket_or_wake(
+    socket: &Socket,
+    wake: &SocketWakeReceiver,
+    timeout: Duration,
+) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(tcp) = tcp_of(socket) else {
+            return false;
+        };
+        let mut fds = [
+            rustix::event::PollFd::new(tcp, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&wake.rx, rustix::event::PollFlags::IN),
+        ];
+        let ts = rustix::event::Timespec {
+            tv_sec: timeout.as_secs() as _,
+            tv_nsec: timeout.subsec_nanos() as _,
+        };
+        let _ = rustix::event::poll(&mut fds, Some(&ts));
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, wake, timeout);
+        false
     }
 }
 
@@ -1258,6 +1367,7 @@ pub(super) fn commit_connected_session(
         } else {
             Duration::from_millis(5)
         },
+        ws_nonblocking: false,
         first_ping_sent_at: None,
         last_ping_sent_at: None,
         wake_probe_deadline: None,

@@ -219,8 +219,8 @@ fn each_server_keeps_its_own_drafts() {
     write(&mut state, "For the first server");
     let first = state.environment.environment_id.clone();
     let shell = |state: &AppState| ShellSnapshot {
-        projects: state.projects.clone(),
-        threads: state.threads.clone(),
+        projects: state.projects.to_vec(),
+        threads: state.threads.to_vec(),
         ..Default::default()
     };
     let here = shell(&state);
@@ -309,8 +309,8 @@ fn remote_origins_and_cloud_accounts_do_not_share_drafts_or_auto_upload_attachme
     };
 
     let shell = ShellSnapshot {
-        projects: state.projects.clone(),
-        threads: state.threads.clone(),
+        projects: state.projects.to_vec(),
+        threads: state.threads.to_vec(),
         ..Default::default()
     };
 

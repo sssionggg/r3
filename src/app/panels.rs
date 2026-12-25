@@ -1008,6 +1008,9 @@ impl AppState {
 
     pub fn open_right_panel_diff(&mut self) {
         self.open_chat_right_panel_surface("diff", RightPanelSurfaceKind::Diff);
+        if self.diff_dirty {
+            self.rebuild_diff_state();
+        }
         self.refresh_active_diff();
     }
 
@@ -4333,11 +4336,22 @@ impl AppState {
         if uncommitted_ins > 0 || uncommitted_del > 0 {
             return ("Uncommitted".to_owned(), uncommitted_ins, uncommitted_del);
         }
-        let mut diff_ins = 0usize;
-        let mut diff_del = 0usize;
-        for f in self.diff_state.files() {
-            diff_ins += f.additions();
-            diff_del += f.deletions();
+        let (mut diff_ins, mut diff_del) = (0usize, 0usize);
+        if self.diff_dirty {
+            if let Some(raw_patch) = self.active_diff_patch() {
+                for line in patch_lines(raw_patch).lines() {
+                    if line.starts_with('+') && !line.starts_with("+++") {
+                        diff_ins += 1;
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        diff_del += 1;
+                    }
+                }
+            }
+        } else {
+            for f in self.diff_state.files() {
+                diff_ins += f.additions();
+                diff_del += f.deletions();
+            }
         }
         if diff_ins > 0 || diff_del > 0 {
             let label = branch
@@ -5146,7 +5160,26 @@ impl AppState {
         self.pending_diff_note = None;
     }
 
+    /// Defers full diff parsing while the Diff panel is hidden so thread switches and timeline
+    /// events don't parse unified diffs nobody is looking at.
+    pub(super) fn mark_diff_dirty(&mut self) {
+        if self.is_diff_visible() {
+            self.rebuild_diff_state();
+            return;
+        }
+        let same_thread = self.diff_thread == self.selected_thread;
+        if !same_thread || self.selected_thread.is_none() {
+            self.reset_panel_searches();
+            self.diff_thread = self.selected_thread.clone();
+            if !self.diff_state.files().is_empty() {
+                self.diff_state.set_files(Vec::new());
+            }
+        }
+        self.diff_dirty = self.selected_thread.is_some();
+    }
+
     pub fn rebuild_diff_state(&mut self) {
+        self.diff_dirty = false;
         let same_thread = self.diff_thread == self.selected_thread;
         if !same_thread || self.selected_thread.is_none() {
             self.reset_panel_searches();
@@ -5257,6 +5290,9 @@ impl AppState {
     /// Asks the server for the open thread's changes again. While it answers, a second call only
     /// notes that the answer will be out of date.
     pub fn refresh_active_diff(&mut self) {
+        if self.diff_dirty && self.is_diff_visible() {
+            self.rebuild_diff_state();
+        }
         let live = self.selected_thread.is_some()
             && match &self.diff_scope {
                 DiffScope::All => self.connection.is_live() && self.bridge.is_some(),

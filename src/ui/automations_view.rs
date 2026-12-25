@@ -877,15 +877,25 @@ fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
             ),
     );
     if let Some(body) = &ask.body {
+        use std::hash::{Hash, Hasher};
         let trimmed = body.trim();
-        body_col = body_col.child(crate::ui::timeline::build_scroll_wide_markdown(
-            Markdown::new(trimmed)
-                .selectable(true)
-                .on_link_tx(AppState::handle_markdown_link_tx)
-                .on_link_hover(AppState::handle_markdown_link_hover),
-            trimmed,
-            840.0,
-            k,
+        let mut bh = crate::ui::theme::FastHasher::new();
+        trimmed.hash(&mut bh);
+        let ver = (crate::ui::theme::is_dark(k), bh.finish(), trimmed.len());
+        body_col = body_col.child(crate::ui::custom::memo(
+            format!("wf-ask-md/{}/{}", q.run_id, q.name),
+            ver,
+            || {
+                crate::ui::timeline::build_scroll_wide_markdown(
+                    Markdown::new(trimmed)
+                        .selectable(true)
+                        .on_link_tx(AppState::handle_markdown_link_tx)
+                        .on_link_hover(AppState::handle_markdown_link_hover),
+                    trimmed,
+                    840.0,
+                    k,
+                )
+            },
         ));
     }
     if !ask.links.is_empty() {
