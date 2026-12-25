@@ -21,7 +21,6 @@ mod issue_detail;
 mod item_details;
 mod line_notes;
 mod message_drafts;
-mod notifications;
 mod open_file;
 mod other_servers;
 mod panel_access;
@@ -71,7 +70,6 @@ pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use issue_detail::{IssueView, issue_identity};
 pub use message_drafts::ComposerContent;
-pub use notifications::{Notification, Notifications, Severity};
 pub use open_file::{FileNameSearch, name_and_line};
 pub use other_servers::{OtherServer, OtherServers, Reach, ThreadElsewhere};
 pub use palette::handle_key;
@@ -878,8 +876,6 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub error_banner: Option<String>,
     pub notice_banner: Option<String>,
     pub notice_banner_expires_at: Option<Instant>,
-    /// What the banners said this session.
-    pub notifications: Notifications,
     pub alerts: ThreadAlerts,
     pub notice_banner_undo_for: Option<String>,
     pub notice_banner_undo_id: Option<u64>,
@@ -1513,7 +1509,7 @@ impl AppState {
         self.last_created_pairing = None;
         if !same_environment {
             // Keep drafts through a failed switch. Only the new server's arrival
-            // makes the previous server's attachments, notifications and references unusable.
+            // makes the previous server's attachments and references unusable.
             self.forget_server_drafts();
             self.prompt_history.clear();
             self.attachment_previews.clear();
@@ -1524,7 +1520,6 @@ impl AppState {
             self.requested_html_artifacts.clear();
             self.image_lightbox = None;
             self.bump_panel_net_rev();
-            self.notifications.clear();
             self.alerts.forget_threads_but(&self.thread_ids_elsewhere());
             self.terminals = Terminals::default();
             *self.browser = Browser::default();
@@ -1830,13 +1825,11 @@ impl AppState {
 
     pub fn set_error_banner(&mut self, raw: impl Into<String>) {
         let msg = crate::protocol::redact_sensitive_text(&self.humanize_server_error(&raw.into()));
-        self.record_notification(Severity::Error, &msg);
         self.error_banner = Some(msg);
     }
 
     pub fn set_notice_banner(&mut self, msg: impl Into<String>) {
         let msg = crate::protocol::redact_sensitive_text(&msg.into());
-        self.record_notification(Severity::Notice, &msg);
         self.notice_banner = Some(msg);
         self.notice_banner_undo_for = None;
         self.notice_banner_undo_id = None;
@@ -1848,7 +1841,6 @@ impl AppState {
     pub fn set_group_undo_notice_banner(&mut self, msg: impl Into<String>) {
         let entry_id = self.sidebar_group_undo_stack.last().map(|e| e.id);
         let msg = msg.into();
-        self.record_notification(Severity::Notice, &msg);
         self.notice_banner_undo_for = Some(msg.clone());
         self.notice_banner_undo_id = entry_id;
         self.notice_banner = Some(msg);
@@ -2070,14 +2062,11 @@ impl AppState {
     }
 
     pub fn poll_banners(&mut self) -> bool {
-        self.note_banners();
-        let now = Instant::now();
-        let copied = self.poll_copied_notification(now);
-        if self.notice_banner_expires_at.is_some_and(|dl| now >= dl) {
+        if self.notice_banner_expires_at.is_some_and(|dl| Instant::now() >= dl) {
             self.clear_notice_banner();
             return true;
         }
-        copied
+        false
     }
 
     /// Hydrates non-secret workspace metadata from the local `0600` warm cache on cold start so

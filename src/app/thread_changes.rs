@@ -186,9 +186,7 @@ impl AppState {
         {
             let name = self.quoted_title(&done.thread_id);
             let how = done.change.participle();
-            self.about_thread(&done.thread_id, |s| {
-                s.set_error_banner(format!("{name} couldn’t be {how}: {error}"));
-            });
+            self.set_error_banner(format!("{name} couldn’t be {how}: {error}"));
             // It is where the user put it, and not where the server has it.
             self.send_live(ClientCommand::RefreshShell);
         }
@@ -297,11 +295,9 @@ impl AppState {
             [] => {}
             [thread_id] => {
                 let name = self.quoted_title(thread_id);
-                self.about_thread(thread_id, |s| {
-                    s.set_notice_banner(format!(
-                        "{name} changed while you were offline, so r3 left it as it is now."
-                    ));
-                });
+                self.set_notice_banner(format!(
+                    "{name} changed while you were offline, so r3 left it as it is now."
+                ));
             }
             many => self.set_notice_banner(format!(
                 "{} threads changed while you were offline, so r3 left them as they are now.",

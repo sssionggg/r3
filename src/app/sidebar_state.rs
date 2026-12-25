@@ -3260,15 +3260,11 @@ impl AppState {
             return;
         };
         if thr.is_busy() {
-            self.about_thread(thread_id, |s| {
-                s.set_notice_banner("Wait for the current turn to finish before forking.");
-            });
+            self.set_notice_banner("Wait for the current turn to finish before forking.");
             return;
         }
         if self.draft_threads.contains(&thr.id) {
-            self.about_thread(thread_id, |s| {
-                s.set_notice_banner("Send a message before forking a draft thread.");
-            });
+            self.set_notice_banner("Send a message before forking a draft thread.");
             return;
         }
         let title = format!("{} (fork)", thr.title);
@@ -3330,9 +3326,7 @@ impl AppState {
         }
         self.pending_instant_commit = true;
         self.advance_selection_after_parking(thread_id, &before_order);
-        self.about_thread(thread_id, |s| {
-            s.set_notice_banner(format!("Thread snoozed ({label})"));
-        });
+        self.set_notice_banner(format!("Thread snoozed ({label})"));
     }
 
     pub fn snooze_thread_preset(&mut self, thread_id: &str, preset: &str) {
@@ -3357,7 +3351,7 @@ impl AppState {
             self.sidebar_snooze_menu_thread = None;
         }
         self.change_thread(thread_id, ThreadChange::Wake);
-        self.about_thread(thread_id, |s| s.set_notice_banner("Thread woken"));
+        self.set_notice_banner("Thread woken");
     }
 
     pub fn toggle_snooze_active_thread(&mut self) {

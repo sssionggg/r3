@@ -7,7 +7,7 @@ use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
 use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
-    ICON_BELL, ICON_CHART, ICON_GEAR, ICON_PR, ICON_SERVER, ICON_THREADS, ICON_ZAP, TabStop as _,
+    ICON_CHART, ICON_GEAR, ICON_PR, ICON_SERVER, ICON_THREADS, ICON_ZAP, TabStop as _,
     icon_tooltip, neutral_selection_fill, num,
 };
 
@@ -143,7 +143,6 @@ pub(super) fn tooltip_side(s: &AppState) -> Placement {
 
 /// The app's pages, down an edge of the window. `top` clears the window buttons.
 pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
-    let c = &k.c;
     let beside = tooltip_side(s);
     let disconnected = s.needs_connection();
     let page = |key: &'static str,
@@ -223,21 +222,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         Some("⇧⌘,"),
         beside,
     );
-    let unread = s.notifications.unread_errors();
-    let news = match unread {
-        0 => "Notifications".to_owned(),
-        1 => "Notifications · 1 new problem".to_owned(),
-        n => format!("Notifications · {n} new problems"),
-    };
-    let notifications = icon_tooltip(
-        tile(&ICON_BELL, &news, false, k)
-            .children((unread > 0).then(|| status_dot(c.danger.fg, k)))
-            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Notifications)),
-        "rail-notifications",
-        "Notifications",
-        None,
-        beside,
-    );
     let settings = icon_tooltip(
         tile(&ICON_GEAR, "Settings", false, k)
             .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Settings)),
@@ -262,7 +246,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         .child(page("rail-usage", &ICON_CHART, "Usage", "⌘4", WorkspaceTab::Usage))
         .children(custom::place::page_tiles(s, k))
         .child(el().key("rail-spacer-drag").w_full().grow(1.0).window_drag())
-        .child(notifications)
         .child(server)
         .child(settings)
 }

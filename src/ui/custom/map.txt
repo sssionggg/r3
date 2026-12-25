@@ -8,7 +8,6 @@ rail-shell
    rail-automations
    rail-usage
    rail-spacer-drag
-   rail-notifications
    rail-server
    rail-settings
   rail-div
@@ -228,7 +227,8 @@ rail-shell
              usage-filter-claude
              usage-filter-antigravity
             usage-hero
-             usage-prov/*
+             usage-hero-left
+              usage-prov/*
              usage-y-tick/*
              usage-chart-canvas
              usage-x-first
@@ -682,12 +682,13 @@ rail-shell
               pr-tab-commits
               pr-detail-scroll
                label
-               b0
-               b1
-                i0
-                 b0
-                i1
-                 b0
+               pr-desc-md/*
+                b0
+                b1
+                 i0
+                  b0
+                 i1
+                  b0
                pr-comment/*
                 b0
         pane-open

@@ -150,7 +150,7 @@ impl AppState {
         }
         self.mark_thread_visited(thread_id);
         self.sync_dock_badge();
-        self.about_thread(thread_id, |s| s.set_notice_banner("Marked thread read"));
+        self.set_notice_banner("Marked thread read");
     }
 
     pub fn mark_thread_unread(&mut self, thread_id: &str) {
@@ -167,7 +167,7 @@ impl AppState {
             self.save_persisted();
         }
         self.sync_dock_badge();
-        self.about_thread(thread_id, |s| s.set_notice_banner("Marked thread unread"));
+        self.set_notice_banner("Marked thread unread");
     }
 
     pub fn toggle_thread_unread(&mut self, thread_id: &str) {

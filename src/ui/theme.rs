@@ -547,13 +547,6 @@ pub static ICON_INBOX: Icon = Icon {
     body: r#"<path d="M22 12h-6l-2 3h-4l-2-3H2" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-/// Lucide `Bell` icon.
-pub static ICON_BELL: Icon = Icon {
-    name: "t3-bell",
-    view: 24.0,
-    body: r#"<path d="M3.26 15.33A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.67C19.41 13.96 18 12.5 18 8A6 6 0 0 0 6 8c0 4.5-1.41 5.96-2.74 7.33Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10.27 21a2 2 0 0 0 3.46 0" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" fill="none"/>"#,
-};
-
 /// Lucide `Mail` icon.
 pub static ICON_MAIL: Icon = Icon {
     name: "t3-mail",

@@ -595,6 +595,14 @@ pub(crate) fn queued_merge_controls(
     out
 }
 
+fn lowercase_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_lowercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 /// Derives `(button_label, tooltip)` for the merge / auto-merge button, shared between the PR
 /// detail drawer (`compact = true`) and the full PR page (`compact = false`).
 pub(crate) fn merge_action_copy(
@@ -642,7 +650,7 @@ pub(crate) fn merge_action_copy(
     } else if let Some(pending) = gate.merge_pending {
         pending.to_owned()
     } else if confirming {
-        format!("Confirm {}", base_label.to_lowercase())
+        format!("Confirm {}", lowercase_first(&base_label))
     } else {
         base_label
     };
@@ -2887,4 +2895,26 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         );
 
     Some(drawer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lowercase_first;
+
+    #[test]
+    fn confirm_merge_preserves_pr_acronym_casing() {
+        assert_eq!(format!("Confirm {}", lowercase_first("Merge PR")), "Confirm merge PR");
+        assert_eq!(
+            format!("Confirm {}", lowercase_first("Auto-merge stack (2)")),
+            "Confirm auto-merge stack (2)"
+        );
+        assert_eq!(
+            format!("Confirm {}", lowercase_first("Squash and merge")),
+            "Confirm squash and merge"
+        );
+        assert_eq!(
+            format!("Confirm {}", lowercase_first("Fast-forward")),
+            "Confirm fast-forward"
+        );
+    }
 }

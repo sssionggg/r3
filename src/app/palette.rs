@@ -301,7 +301,6 @@ impl AppState {
                     });
                 }
             }
-            ActiveModal::Notifications => self.notifications.mark_read(),
             ActiveModal::ReviewApproval
             | ActiveModal::PreparingScratch
             | ActiveModal::ApprovalsInbox
@@ -500,7 +499,6 @@ impl AppState {
             cmd("cmd-tab-automations", "Open automations", "Review workflows and scheduled tasks", Some("⌘3"), SwitchTab(WorkspaceTab::Automations)),
             cmd("cmd-tab-usage", "Open usage and costs", "Token volume, cache savings, and spend by model", Some("⌘4"), SwitchTab(WorkspaceTab::Usage)),
             cmd("cmd-approvals-inbox", "Open approvals inbox", "Approvals, questions and secrets that wait on you, in every thread", Some("⇧⌘I"), OpenModal(ActiveModal::ApprovalsInbox)),
-            cmd("cmd-notifications", "Open notifications", "Errors and notices since r3 started", None, OpenModal(ActiveModal::Notifications)),
             cmd("cmd-daily-recap", "Daily update", "Recap yesterday and see what's ahead", None, OpenModal(ActiveModal::Recap(RecapKind::Daily))),
             cmd("cmd-weekly-recap", "Weekly recap", "See last week's activity, token usage and costs, or share a recap", None, OpenModal(ActiveModal::Recap(RecapKind::Weekly))),
         ]);
@@ -1322,7 +1320,6 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::Connect
         | ActiveModal::ReviewApproval
         | ActiveModal::ApprovalsInbox
-        | ActiveModal::Notifications
         | ActiveModal::CustomSnooze
         | ActiveModal::Recap(_) => {}
     }

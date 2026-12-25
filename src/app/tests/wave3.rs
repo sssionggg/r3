@@ -13,8 +13,7 @@ use super::customize::{apply as apply_look, info, press, runtime, settle, shows}
 use super::integrity::{issue, issues_page};
 use super::*;
 use crate::app::issue_detail::issue_key;
-use crate::app::notifications::NOTIFICATIONS_KEPT;
-use crate::app::{Severity, SnoozeError, SnoozeTarget, parse_snooze_spec};
+use crate::app::{SnoozeError, SnoozeTarget, parse_snooze_spec};
 use crate::client::{ClientCommand, RuntimeKey, ServerBridge};
 use crate::protocol::{
     IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, PendingRuntimeRequestSummary,
@@ -225,7 +224,7 @@ fn hand_made_buttons_are_reached_with_tab() {
     for button in ["palette-toggle", "toolbar-diff", "toolbar-files", "banner-notice-dismiss"] {
         assert!(focusable(&rt, button), "{button}");
     }
-    for tile in ["rail-threads", "rail-prs", "rail-notifications", "rail-attention-badge"] {
+    for tile in ["rail-threads", "rail-prs", "rail-attention-badge"] {
         assert!(focusable(&rt, tile), "{tile}");
     }
     let (rt, _sent) = issues_page(vec![issue("proj-t3code", "7", "open")]);
@@ -365,7 +364,6 @@ fn no_customization_touches_the_inbox() {
     for part in ["approvals-inbox", "approvals-inbox-list", "approvals-inbox-review/a/b"] {
         assert!(why_protected(part).is_some(), "{part}");
     }
-    assert!(why_protected("rail-notifications").is_none());
 
     let (state, _sent) = live();
     let mut rt = runtime(state);
@@ -392,89 +390,6 @@ fn the_threads_tile_still_does_what_it_did() {
     settle(&mut rt);
     assert_ne!(rt.state.is_thread_list_visible(), shown);
     assert_eq!(rt.state.active_modal, ActiveModal::None);
-}
-
-// Notifications
-
-#[test]
-fn what_banners_said_can_be_read_later() {
-    let (state, _sent) = live();
-    let mut rt = runtime(state);
-    rt.update(|s, _| {
-        s.set_notice_banner("Copied branch name");
-        s.set_error_banner("No route to the server");
-        s.set_error_banner("No route to the server");
-        // As the files that don't use the setter do.
-        s.error_banner = Some("Cannot attach an empty file".to_owned());
-    });
-    settle(&mut rt);
-    let said: Vec<_> = rt
-        .state
-        .notifications
-        .entries()
-        .map(|n| (n.severity, n.message.clone(), n.times))
-        .collect();
-    assert_eq!(
-        said,
-        [
-            (Severity::Error, "Cannot attach an empty file".to_owned(), 1),
-            (Severity::Error, "No route to the server".to_owned(), 2),
-            (Severity::Notice, "Copied branch name".to_owned(), 1),
-        ]
-    );
-    assert_eq!(rt.state.notifications.unread_errors(), 2);
-    let label = info(&rt, "rail-notifications").label;
-    assert_eq!(label.as_deref(), Some("Notifications · 2 new problems"));
-
-    let clipboard = rune::clipboard::memory();
-    rt.use_clipboard(&clipboard);
-    click(&mut rt, "rail-notifications");
-    assert_eq!(rt.state.active_modal, ActiveModal::Notifications);
-    assert_eq!(rt.state.notifications.unread_errors(), 0, "opening it reads them");
-    assert!(says(&rt, "2 times"));
-    let id = rt.state.notifications.entries().nth(1).unwrap().id;
-    click(&mut rt, &format!("notifications-copy/{id}"));
-    assert_eq!(clipboard.content().unwrap().text(), "No route to the server");
-    assert_eq!(rt.state.notifications.entries().len(), 3, "copying adds nothing to the list");
-
-    click(&mut rt, "notifications-clear");
-    assert!(rt.state.notifications.is_empty());
-    assert!(shows(&rt, "notifications-empty") && !shows(&rt, "notifications-clear"));
-}
-
-#[test]
-fn a_problem_with_a_thread_leads_to_it() {
-    let (state, _sent) = live();
-    let mut rt = runtime(state);
-    rt.update(|s, _| {
-        s.set_error_banner("No microphone");
-        s.about_thread(QUIET, |s| s.set_error_banner("It could not be queued"));
-        s.set_error_banner("No microphone again");
-    });
-    let about: Vec<_> =
-        rt.state.notifications.entries().map(|n| n.thread_id.as_deref()).collect();
-    assert_eq!(about, [None, Some(QUIET), None], "and not to whichever thread is open");
-    rt.update(|s, _| s.open_modal(ActiveModal::Notifications));
-    settle(&mut rt);
-    let there = keys(&rt, "notifications-thread/");
-    assert_eq!(there.len(), 1);
-    click(&mut rt, &there[0]);
-    assert_eq!(rt.state.active_modal, ActiveModal::None);
-    assert_eq!(rt.state.selected_thread.as_deref(), Some(QUIET));
-}
-
-#[test]
-fn an_answer_the_server_refused_is_kept_with_its_thread() {
-    let (mut state, _sent) = live();
-    let key = RuntimeKey { thread_id: ASKING.to_owned(), request_id: "r".to_owned() };
-    state.runtime_requests.sending.insert(key.clone(), "approved");
-    state.finish_runtime_response(&key, Err("Already answered".to_owned()));
-    let last = state.notifications.entries().next().unwrap();
-    assert_eq!(last.thread_id.as_deref(), Some(ASKING));
-    for i in 0..80 {
-        state.set_error_banner(format!("Error {i}"));
-    }
-    assert_eq!(state.notifications.entries().len(), NOTIFICATIONS_KEPT);
 }
 
 // Snoozing for a time that is typed
@@ -989,16 +904,13 @@ fn stale_inactive_approval_cannot_be_reviewed_from_inbox() {
 }
 
 #[test]
-fn notifications_clear_across_servers_and_snooze_dst_fallback_picks_second_occurrence() {
+fn custom_snooze_clears_across_servers_and_snooze_dst_fallback_picks_second_occurrence() {
     let (mut state, _sent) = live();
-    state.about_thread(QUIET, |s| s.set_error_banner("Server A failure"));
-    assert!(!state.notifications.is_empty());
     state.open_custom_snooze(SnoozeTarget::Thread(QUIET.into()));
     assert!(state.custom_snooze.is_some());
     assert!(crate::custom::protect::is_protected("snooze-until-submit"));
 
     state.disconnect_from_server();
-    assert!(state.notifications.is_empty(), "disconnect must clear notifications");
     assert!(state.custom_snooze.is_none(), "disconnect must clear custom snooze");
 
     // DST fallback in America/New_York on 2026-11-01: 01:00..02:00 happens twice (EDT -04, EST -05).

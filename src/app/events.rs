@@ -1710,7 +1710,7 @@ impl AppState {
                         if let Some(pr) = launch.link_pr {
                             self.draft_thread_pr_links.insert(tid.clone(), pr);
                         }
-                        self.about_thread(&tid, |s| s.give_back_message(&tid, launch.draft, error));
+                        self.give_back_message(&tid, launch.draft, error);
                         return;
                     } else if self
                         .timelines
@@ -1749,7 +1749,7 @@ impl AppState {
                     let pending_id = format!("pending-{message_id}");
                     queue.retain(|q| q.run_id != pending_id);
                 }
-                self.about_thread(&thread_id, |s| s.give_back_message(&thread_id, draft, error));
+                self.give_back_message(&thread_id, draft, error);
             }
             ClientEvent::QueuedRunEditFailed {
                 thread_id,
@@ -1764,7 +1764,7 @@ impl AppState {
                 {
                     *entry = previous;
                 }
-                self.about_thread(&thread_id, |s| s.give_back_message(&thread_id, draft, error));
+                self.give_back_message(&thread_id, draft, error);
             }
             ClientEvent::QueueChangeFailed {
                 thread_id,
@@ -1774,7 +1774,7 @@ impl AppState {
                 if let Some(run) = change.into_run() {
                     self.put_queued_run_back(&thread_id, run);
                 }
-                self.about_thread(&thread_id, |s| s.set_error_banner(error));
+                self.set_error_banner(error);
             }
             ClientEvent::ThreadForked {
                 source_thread_id,
@@ -1840,7 +1840,7 @@ impl AppState {
                         for_pr.map(|b| *b),
                     );
                 } else {
-                    self.about_thread(&source_thread_id, |s| s.set_error_banner(error));
+                    self.set_error_banner(error);
                 }
             }
             ClientEvent::SideChatReady {
@@ -1873,11 +1873,9 @@ impl AppState {
                 if let Some(prompt) = prompt {
                     let draft =
                         MessageDraft::text_only(ComposerKind::Main, format!("/side {prompt}"));
-                    self.about_thread(&source_thread_id, |s| {
-                        s.give_back_message(&source_thread_id, draft, error);
-                    });
+                    self.give_back_message(&source_thread_id, draft, error);
                 } else {
-                    self.about_thread(&source_thread_id, |s| s.set_error_banner(error));
+                    self.set_error_banner(error);
                 }
             }
             ClientEvent::ThreadQueuedRunsUpdated {

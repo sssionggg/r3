@@ -948,9 +948,7 @@ impl AppState {
         }
         if let Some(bridge) = &self.bridge {
             if !bridge.try_send(command) {
-                self.about_thread(&key.thread_id, |s| {
-                    s.set_error_banner("Could not send response. Reconnect and try again.");
-                });
+                self.set_error_banner("Could not send response. Reconnect and try again.");
                 return;
             }
             self.runtime_requests.sending.insert(key, status);
@@ -967,9 +965,7 @@ impl AppState {
         };
         if let Err(error) = result {
             let detail = friendly_runtime_response_error(&error);
-            self.about_thread(&key.thread_id, |s| {
-                s.set_error_banner(format!("Response failed: {detail}"));
-            });
+            self.set_error_banner(format!("Response failed: {detail}"));
             return;
         }
         if self
