@@ -32,7 +32,7 @@ pub(super) fn write_request(save: FileSave) -> Request {
     let mut payload = json!({
         "cwd": save.cwd,
         "relativePath": save.relative_path,
-        "contents": save.contents,
+        "contents": save.contents.as_ref(),
     });
     if let Some(revisions) = &save.replaces {
         payload["ifRevisions"] = json!(revisions);
@@ -47,7 +47,7 @@ pub(super) fn may_replace(save: &FileSave, disk: &ProjectFileReadResult) -> bool
     };
     disk.exists
         && !disk.truncated
-        && (disk.contents == save.contents
+        && (disk.contents.as_str() == save.contents.as_ref()
             || revisions.contains(&file_content_revision(&disk.contents)))
 }
 

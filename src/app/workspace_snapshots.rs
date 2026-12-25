@@ -357,6 +357,11 @@ impl AppState {
                         prov.workspace_snapshots.retain(|s| s.cwd != cwd);
                         if let Some(snap) = snapshot.clone() {
                             prov.workspace_snapshots.push(snap);
+                            if prov.workspace_snapshots.len() > MAX_FETCHED_WORKSPACE_SNAPSHOTS {
+                                let excess = prov.workspace_snapshots.len()
+                                    - MAX_FETCHED_WORKSPACE_SNAPSHOTS;
+                                prov.workspace_snapshots.drain(..excess);
+                            }
                         }
                     }
                 }
@@ -411,6 +416,22 @@ impl AppState {
                 entry.retry_not_before = None;
                 entry.failed_attempts = 0;
             }
+        }
+
+        if self.workspace_snapshot_refreshes.len() > 64 {
+            let live_keys: std::collections::HashSet<(String, String)> = self
+                .fetched_workspace_snapshots
+                .iter()
+                .map(|e| (e.instance_id.clone(), e.snapshot.cwd.clone()))
+                .chain(self.providers.iter().flat_map(|p| {
+                    p.workspace_snapshots
+                        .iter()
+                        .map(|s| (p.instance_id.clone(), s.cwd.clone()))
+                }))
+                .collect();
+            self.workspace_snapshot_refreshes.retain(|k, v| {
+                k == &key || v.in_flight || live_keys.contains(k)
+            });
         }
 
         if schedule_retry_wake {
@@ -547,8 +568,8 @@ mod tests {
             id: "thr-1".to_owned(),
             project_id: "proj-r3".to_owned(),
             title: "Skills".to_owned(),
-            model_selection: ModelSelection::new("antigravity-default", "gemini-4-neon"),
-            worktree_path: Some(String::new()),
+            model_selection: Box::new(ModelSelection::new("antigravity-default", "gemini-4-neon")),
+            worktree_path: Some(Box::<str>::from("")),
             ..ThreadShell::default()
         }]
         .into();
@@ -601,7 +622,7 @@ mod tests {
             cwd: "/work/r3".to_owned(),
             fresh: false,
             token: 1,
-            snapshot: Some(snap),
+            snapshot: Some(Box::new(snap)),
             failed: false,
         });
         assert!(!s.is_active_workspace_skills_scanning());
@@ -750,12 +771,12 @@ mod tests {
             cwd: "/work/r3".to_owned(),
             fresh: false,
             token: 5,
-            snapshot: Some(ServerProviderWorkspaceSnapshot {
+            snapshot: Some(Box::new(ServerProviderWorkspaceSnapshot {
                 cwd: "/work/r3".to_owned(),
                 checked_at: now_iso8601_utc(),
                 slash_commands_pending: Some(true),
                 ..ServerProviderWorkspaceSnapshot::default()
-            }),
+            })),
             failed: false,
         });
         assert!(s.is_active_workspace_skills_scanning());

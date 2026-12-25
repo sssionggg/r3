@@ -293,7 +293,7 @@ struct StrokeMask {
     y: usize,
     w: usize,
     h: usize,
-    coverage: Vec<f32>,
+    coverage: Vec<u8>,
 }
 
 impl StrokeMask {
@@ -309,7 +309,7 @@ impl StrokeMask {
             (from, to.saturating_sub(from))
         };
         let ((x, w), (y, h)) = (bounds(0), bounds(1));
-        let mut mask = Self { x, y, w, h, coverage: vec![0.0; w * h] };
+        let mut mask = Self { x, y, w, h, coverage: vec![0; w * h] };
         for &(a, b) in parts {
             mask.cover_line(a, b, radius);
         }
@@ -335,9 +335,9 @@ impl StrokeMask {
                     (((px - a[0]) * dx + (py - a[1]) * dy) / len_sq).clamp(0.0, 1.0)
                 };
                 let dist = (px - (a[0] + t * dx)).hypot(py - (a[1] + t * dy));
-                let covered = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                let covered = ((radius + 0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8;
                 let slot = &mut self.coverage[row * self.w + col];
-                *slot = slot.max(covered);
+                *slot = (*slot).max(covered);
             }
         }
     }
@@ -349,7 +349,9 @@ impl StrokeMask {
                 return;
             };
             for (px, &cov) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(coverage) {
-                blend_pixel(px, rgba, cov);
+                if cov != 0 {
+                    blend_pixel(px, rgba, f32::from(cov) / 255.0);
+                }
             }
         }
     }

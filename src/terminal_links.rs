@@ -77,7 +77,7 @@ fn url_end(line: &[char], start: usize) -> usize {
     trim_sentence(line, start, end)
 }
 
-fn urls(line: &[char]) -> Vec<FoundLink> {
+fn urls(line: &[char], cursor: Option<usize>) -> Vec<FoundLink> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < line.len() {
@@ -85,7 +85,9 @@ fn urls(line: &[char]) -> Vec<FoundLink> {
         if let Some(scheme) = web {
             let end = url_end(line, at);
             if end > at + scheme.len() {
-                found.push(FoundLink { span: at..end, what: LinkText::Url(text(line, at..end)) });
+                if cursor.is_none_or(|c| (at..end).contains(&c)) {
+                    found.push(FoundLink { span: at..end, what: LinkText::Url(text(line, at..end)) });
+                }
                 at = end;
                 continue;
             }
@@ -95,8 +97,14 @@ fn urls(line: &[char]) -> Vec<FoundLink> {
                 .take_while(|c| !c.is_whitespace() && !"\"'`<>()".contains(**c))
                 .count();
             let end = trim_sentence(line, at, at + len);
-            if let Some(file) = parse_markdown_file_link(&text(line, at..end)) {
+            if cursor.is_none_or(|c| (at..end).contains(&c))
+                && let Some(file) = parse_markdown_file_link(&text(line, at..end))
+            {
                 found.push(FoundLink { span: at..end, what: LinkText::File { file, sure: true } });
+                at = end;
+                continue;
+            }
+            if end > at {
                 at = end;
                 continue;
             }
@@ -146,8 +154,19 @@ fn path_part(line: &[char], at: usize) -> usize {
 /// ` on line 3` or `: line 3`. The words of the last three are no part of the link.
 fn line_after(line: &[char], end: usize) -> Option<(usize, usize)> {
     let number = |at: usize| {
-        let digits = line.get(at..)?.iter().take_while(|c| c.is_ascii_digit()).count();
-        let n = text(line, at..at + digits).parse::<usize>().ok()?;
+        let slice = line.get(at..)?;
+        let mut n: usize = 0;
+        let mut digits = 0usize;
+        for &c in slice {
+            let Some(d) = c.to_digit(10) else {
+                break;
+            };
+            n = n.checked_mul(10)?.checked_add(d as usize)?;
+            digits += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
         Some((n.max(1), at + digits))
     };
     let is = |at: usize, c: char| line.get(at) == Some(&c);
@@ -190,9 +209,30 @@ fn has_extension(path: &str) -> bool {
     })
 }
 
-fn file(line: &[char], span: Range<usize>) -> FoundLink {
-    let path = text(line, span.clone());
+fn has_extension_chars(path: &[char]) -> bool {
+    let start = path.iter().rposition(|c| is_separator(*c)).map_or(0, |i| i + 1);
+    let name = &path[start..];
+    let Some(dot) = name.iter().rposition(|c| *c == '.') else {
+        return false;
+    };
+    let ext = &name[dot + 1..];
+    ext.first().is_some_and(|c| c.is_alphabetic()) && ext.iter().all(|c| is_word(*c))
+}
+
+fn file_if_matches(line: &[char], span: Range<usize>, cursor: Option<usize>) -> Option<FoundLink> {
+    if let Some(c) = cursor
+        && c < span.start
+    {
+        return None;
+    }
     let at_line = line_after(line, span.end);
+    let end = at_line.map_or(span.end, |(_, end)| end);
+    if let Some(c) = cursor
+        && c >= end
+    {
+        return None;
+    }
+    let path = text(line, span.clone());
     let has_folder = path.contains(is_separator);
     let rooted = ["/", "~/", "./", "../"].iter().any(|root| path.starts_with(root))
         || path.get(1..2) == Some(":");
@@ -200,14 +240,16 @@ fn file(line: &[char], span: Range<usize>) -> FoundLink {
         Some(_) => has_folder || has_extension(&path),
         None => rooted || has_folder && has_extension(&path),
     };
-    let path = path.strip_prefix("./").map_or(path.clone(), str::to_owned);
+    let path = match path.strip_prefix("./") {
+        Some(rest) => rest.to_owned(),
+        None => path,
+    };
     let file = ParsedFileLink { path, start_line: at_line.map(|(n, _)| n), end_line: None };
-    let end = at_line.map_or(span.end, |(_, end)| end);
-    FoundLink { span: span.start..end, what: LinkText::File { file, sure } }
+    Some(FoundLink { span: span.start..end, what: LinkText::File { file, sure } })
 }
 
 /// Names in quotes, for the ones that hold what would end them otherwise.
-fn quoted(line: &[char]) -> Vec<FoundLink> {
+fn quoted(line: &[char], cursor: Option<usize>) -> Vec<FoundLink> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < line.len() {
@@ -223,20 +265,29 @@ fn quoted(line: &[char]) -> Vec<FoundLink> {
             continue;
         };
         let name = &line[at + 1..close];
-        let is_path = name.iter().any(|c| is_separator(*c)) || has_extension(&text(line, at + 1..close));
+        let is_path = name.iter().any(|c| is_separator(*c)) || has_extension_chars(name);
         let is_web = name.windows(3).any(|w| w == [':', '/', '/']);
-        if is_path && !is_web && name.iter().any(|c| matches!(c, ' ' | ',' | '\'')) {
-            found.push(file(line, at + 1..close));
+        if is_path
+            && !is_web
+            && name.iter().any(|c| matches!(c, ' ' | ',' | '\''))
+            && let Some(link) = file_if_matches(line, at + 1..close, cursor)
+        {
+            found.push(link);
         }
         at = close + 1;
     }
     found
 }
 
-fn paths(line: &[char]) -> Vec<FoundLink> {
+fn paths(line: &[char], cursor: Option<usize>) -> Vec<FoundLink> {
     let mut found = Vec::new();
     let mut at = 0;
     while at < line.len() {
+        if let Some(c) = cursor
+            && at > c
+        {
+            break;
+        }
         let is_start = at == 0 || !is_first(line[at - 1]) && !is_separator(line[at - 1]);
         if !is_start {
             at += 1;
@@ -271,7 +322,9 @@ fn paths(line: &[char]) -> Vec<FoundLink> {
             end -= dots;
         }
         if end > at {
-            found.push(file(line, at..end));
+            if let Some(link) = file_if_matches(line, at..end, cursor) {
+                found.push(link);
+            }
             at = end;
         } else {
             at += 1;
@@ -280,15 +333,26 @@ fn paths(line: &[char]) -> Vec<FoundLink> {
     found
 }
 
-/// What on the line may be a link. Where two overlap, the first one that names a file is the link.
-pub fn links_on(line: &[char]) -> Vec<FoundLink> {
-    let mut found = urls(line);
+fn find_links(line: &[char], cursor: Option<usize>) -> Vec<FoundLink> {
+    let mut found = urls(line, cursor);
     let addresses: Vec<Range<usize>> = found.iter().map(|link| link.span.clone()).collect();
-    let files = quoted(line).into_iter().chain(paths(line));
+    let files = quoted(line, cursor).into_iter().chain(paths(line, cursor));
     found.extend(files.filter(|file| {
         !addresses.iter().any(|url| file.span.start < url.end && url.start < file.span.end)
     }));
     found
+}
+
+/// What on the line may be a link. Where two overlap, the first one that names a file is the link.
+#[cfg(test)]
+pub fn links_on(line: &[char]) -> Vec<FoundLink> {
+    find_links(line, None)
+}
+
+/// Only the links covering character `cursor` on `line`, avoiding string allocations for every
+/// other token on the line during terminal hover.
+pub fn links_at(line: &[char], cursor: usize) -> Vec<FoundLink> {
+    find_links(line, Some(cursor))
 }
 
 #[cfg(test)]
@@ -378,5 +442,29 @@ mod tests {
             &link.what,
             LinkText::File { file, sure: false } if file.path == "Cargo.toml"
         )));
+    }
+
+    #[test]
+    fn links_at_matches_links_on_for_every_cursor_position() {
+        for raw in [
+            "see https://example.com/a and src/app/mod.rs:42:5 plus `./foo.txt`",
+            "  File \"main.py\", line 12, in f -> http://localhost:3000/test",
+            "plain text without any links at all",
+        ] {
+            let chars: Vec<char> = raw.chars().collect();
+            let all = links_on(&chars);
+            for cursor in 0..=chars.len() {
+                let expected: Vec<FoundLink> = all
+                    .iter()
+                    .filter(|l| l.span.contains(&cursor))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    links_at(&chars, cursor),
+                    expected,
+                    "mismatch at cursor {cursor} on {raw:?}"
+                );
+            }
+        }
     }
 }

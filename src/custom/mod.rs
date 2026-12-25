@@ -38,7 +38,7 @@ use crate::ui::custom::Look;
 use crate::ui::custom::panels::Panels;
 use shortcut::Shortcut;
 use spec::UiDoc;
-use store::{Entry, Stamp, Store, Threads};
+use store::{HistoryHeader, MAX_HISTORY, Stamp, Store, Threads};
 
 /// The icons a customization can name.
 pub use crate::ui::custom::icons::ICON_NAMES;
@@ -57,8 +57,9 @@ pub struct Custom {
     pub doc: UiDoc,
     /// Whether r3 is to look as it ships for now.
     pub off: bool,
-    /// What was in use before each change, oldest first.
-    pub history: Vec<Entry>,
+    /// What was in use before each change, oldest first. Full `before: UiDoc` snapshots stay on
+    /// disk in `history.json` when a [`Store`] is attached, keeping only lightweight headers in RAM.
+    pub history: Vec<HistoryHeader>,
     pub threads: Threads,
     /// `doc`, ready to be applied. Plain while `off`.
     pub look: Rc<Look>,
@@ -102,8 +103,8 @@ pub struct Custom {
     /// When r3 last read or wrote the history.
     history_stamp: Option<(SystemTime, u64)>,
     watch: Option<Receiver<()>>,
-    /// The fonts asked of the window, to notice when they change.
-    pub fonts: Option<(String, String)>,
+    /// The theme font overrides last sent to the window, to notice changes without allocating.
+    pub fonts: Option<(Option<String>, Option<String>)>,
     /// The widths asked of the thread list and the right panel, to notice when they change.
     pub widths: [Option<f32>; 2],
 }
@@ -146,7 +147,7 @@ impl Custom {
         };
         if let Some(store) = &custom.store {
             custom.off = store.is_off();
-            custom.history = store.read_history();
+            custom.history = store.read_history_headers();
             custom.threads = store.read_threads();
             match store.read_doc() {
                 Ok(doc) => custom.doc = doc,
@@ -212,20 +213,62 @@ impl Custom {
         at: i64,
     ) -> Result<(), String> {
         let before = self.put(doc)?;
-        store::record(&mut self.history, name, at, change, before, &self.doc);
-        self.save_history();
+        if let Some(store) = &self.store {
+            let mut full = store.read_history();
+            store::record(&mut full, name, at, change, before, &self.doc);
+            store.write_history(&mut full);
+            self.history_stamp = store.history_stamp();
+            self.history = full.into_iter().map(HistoryHeader::from_disk_entry).collect();
+        } else {
+            let id = self.history.last().map_or(1, |e| e.id + 1);
+            self.history.push(HistoryHeader::in_memory(id, name, at, change, before, &self.doc));
+            let extra = self.history.len().saturating_sub(MAX_HISTORY);
+            if extra > 0 {
+                self.history.drain(..extra);
+            }
+        }
         self.refresh();
         Ok(())
     }
 
+    /// Loads the `UiDoc` that was in use before history entry `id` (from disk when backed by a
+    /// [`Store`], or from the in-memory snapshot in tests).
+    pub fn load_before(&self, id: u64) -> Option<UiDoc> {
+        if let Some(store) = &self.store {
+            store.read_history().into_iter().find(|e| e.id == id).map(|e| e.before)
+        } else {
+            self.history.iter().find(|e| e.id == id).and_then(|e| e.before.clone())
+        }
+    }
+
     /// Goes back to before the last change. Returns that change.
-    pub fn undo(&mut self) -> Result<Option<Entry>, String> {
-        let Some(entry) = self.history.last().cloned() else { return Ok(None) };
+    pub fn undo(&mut self) -> Result<Option<HistoryHeader>, String> {
         // Files that can't be read don't say which theme is in use.
         let known = self.disk_errors.is_empty();
-        self.put(if known { entry.undone(&self.doc) } else { entry.before.clone() })?;
-        self.history.pop();
-        self.save_history();
+        let entry = if let Some(store) = self.store.clone() {
+            let mut full = store.read_history();
+            let Some(entry) = full.pop() else {
+                self.history.clear();
+                return Ok(None);
+            };
+            let target = if known { entry.undone(&self.doc) } else { entry.before.clone() };
+            self.put(target)?;
+            store.write_history(&mut full);
+            self.history_stamp = store.history_stamp();
+            self.history = full.into_iter().map(HistoryHeader::from_disk_entry).collect();
+            HistoryHeader::from_disk_entry(entry)
+        } else {
+            let Some(entry) = self.history.last().cloned() else { return Ok(None) };
+            let target = if known {
+                entry.undone(&self.doc)
+            } else {
+                entry.before.clone()
+            }
+            .unwrap_or_default();
+            self.put(target)?;
+            self.history.pop();
+            entry
+        };
         if let Some(change) = &entry.change {
             self.threads.changes.insert(change.clone(), store::Fate::Undone);
             self.save_threads();
@@ -265,11 +308,10 @@ impl Custom {
         Ok(())
     }
 
-    fn save_history(&mut self) {
-        if let Some(store) = &self.store {
-            store.write_history(&mut self.history);
-            self.history_stamp = store.history_stamp();
-        }
+    pub fn forget_thread(&mut self, thread_id: &str) {
+        self.read_to.remove(thread_id);
+        self.told_keys.remove(thread_id);
+        self.untold.remove(thread_id);
     }
 
     pub fn save_threads(&mut self) {
@@ -334,7 +376,7 @@ impl Custom {
         self.stamp = stamp;
         if recorded {
             self.history_stamp = history;
-            self.take_history(store.read_history());
+            self.take_history(store.read_history_headers());
         }
         let off = store.is_off();
         let was_off = std::mem::replace(&mut self.off, off);
@@ -361,7 +403,7 @@ impl Custom {
     }
 
     /// Takes up a history someone else wrote. The changes that aren't in it any more were undone.
-    fn take_history(&mut self, history: Vec<Entry>) {
+    fn take_history(&mut self, history: Vec<HistoryHeader>) {
         let first = history.first().map_or(0, |e| e.id);
         let before = std::mem::replace(&mut self.history, history);
         for entry in before.into_iter().filter(|e| e.id >= first) {
@@ -417,6 +459,14 @@ impl Custom {
 
     /// Changes whenever a card in the timeline would look different.
     pub fn cards_version(&self) -> u64 {
+        if self.threads.changes.is_empty()
+            && self.opened.is_empty()
+            && self.threads.failures.is_empty()
+            && !self.look.has_rules()
+            && self.history.is_empty()
+        {
+            return 0;
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for (id, fate) in &self.threads.changes {
             (id, *fate as u8).hash(&mut h);
@@ -427,7 +477,8 @@ impl Custom {
         for (id, why) in &self.threads.failures {
             (id, why).hash(&mut h);
         }
-        (self.look.unmet(), self.history.last().map(|e| e.id)).hash(&mut h);
+        self.look.hash_unmet(&mut h);
+        self.history.last().map(|e| e.id).hash(&mut h);
         h.finish()
     }
 }

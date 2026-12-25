@@ -42,7 +42,7 @@ impl AssistantCitation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UserMessageSegment {
     Text(String),
-    Citation(AssistantCitation),
+    Citation(Box<AssistantCitation>),
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -334,7 +334,7 @@ pub fn split_message_with_citations(raw: &str) -> Vec<UserMessageSegment> {
         if !trimmed_before.trim().is_empty() {
             segments.push(UserMessageSegment::Text(trimmed_before.to_owned()));
         }
-        segments.push(UserMessageSegment::Citation(citation));
+        segments.push(UserMessageSegment::Citation(Box::new(citation)));
         found_any = true;
         cursor = match_end;
     }

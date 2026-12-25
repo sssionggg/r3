@@ -24,8 +24,67 @@ use super::spec::{UiDoc, UiSpec, is_valid_id, read_document};
 use super::theme::{Appearance, Theme, UNNAMED};
 use crate::storage::write_private_atomic;
 
+/// Lightweight metadata for a history entry kept in RAM while full `before: UiDoc` snapshots
+/// live on disk in `history.json` and are read on demand for Undo / Restore.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct HistoryHeader {
+    pub id: u64,
+    pub name: String,
+    /// Seconds since 1970.
+    pub at: i64,
+    /// The change in a thread this came from, as in [`Threads::changes`].
+    #[serde(default)]
+    pub change: Option<String>,
+    /// The theme in use right after it, which is empty for r3's own.
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// Populated only when there is no on-disk `Store` (in-memory tests).
+    #[serde(skip)]
+    pub(super) before: Option<UiDoc>,
+}
+
+impl HistoryHeader {
+    pub(super) fn from_disk_entry(entry: Entry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            at: entry.at,
+            change: entry.change,
+            theme: entry.theme,
+            before: None,
+        }
+    }
+
+    pub(super) fn in_memory(
+        id: u64,
+        name: &str,
+        at: i64,
+        change: Option<&str>,
+        before: UiDoc,
+        after: &UiDoc,
+    ) -> Self {
+        Self {
+            id,
+            name: name.to_owned(),
+            at,
+            change: change.map(str::to_owned),
+            theme: Some(after.spec.theme.clone().unwrap_or_default()),
+            before: Some(before),
+        }
+    }
+
+    pub(super) fn undone(&self, now: &UiDoc) -> Option<UiDoc> {
+        let mut before = self.before.clone()?;
+        let current = now.spec.theme.as_deref();
+        if self.theme.as_deref().is_some_and(|after| after != current.unwrap_or_default()) {
+            before.spec.use_theme(current);
+        }
+        Some(before)
+    }
+}
+
 /// How many changes can be undone.
-const MAX_HISTORY: usize = 40;
+pub(super) const MAX_HISTORY: usize = 40;
 const MAX_RECORDS: usize = 600;
 /// How many of a thread's messages with `/ui` are remembered.
 const MAX_ASKS: usize = 60;
@@ -252,6 +311,22 @@ impl Store {
         {
             eprintln!("[r3] couldn't save {name}: {e}");
         }
+    }
+
+    /// Reads only lightweight metadata from `history.json`, skipping up to `MAX_HISTORY` full
+    /// `UiDoc` and panel JS snapshots so they aren't pinned in RAM until Undo / Restore.
+    pub fn read_history_headers(&self) -> Vec<HistoryHeader> {
+        let entries: Vec<Value> = self.read_json("history.json");
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                // Only accept entries that have a `before` object like `Entry` expects.
+                if !entry.get("before").is_some_and(Value::is_object) {
+                    return None;
+                }
+                serde_json::from_value(entry).ok()
+            })
+            .collect()
     }
 
     pub fn read_history(&self) -> Vec<Entry> {

@@ -1277,14 +1277,16 @@ impl AppState {
         self.pr_hover.poll(t, 0.28, 0.22, None)
     }
 
-    pub fn right_panel_scope_key(&self) -> String {
+    pub fn right_panel_scope_key_str(&self) -> &str {
         if self.active_tab == WorkspaceTab::PullRequests {
-            "__pull_requests_page__".to_owned()
+            "__pull_requests_page__"
         } else {
-            self.selected_thread
-                .clone()
-                .unwrap_or_else(|| "__default__".to_owned())
+            self.selected_thread.as_deref().unwrap_or("__default__")
         }
+    }
+
+    pub fn right_panel_scope_key(&self) -> String {
+        self.right_panel_scope_key_str().to_owned()
     }
 
     /// Whether the page on screen has a right panel. Usage and Automations belong to no thread,
@@ -1297,8 +1299,8 @@ impl AppState {
         if !self.has_right_panel_page() {
             return None;
         }
-        let key = self.right_panel_scope_key();
-        self.right_panel_by_thread.get(&key)
+        self.right_panel_by_thread
+            .get(self.right_panel_scope_key_str())
     }
 
     pub fn is_right_panel_open(&self) -> bool {
@@ -1318,20 +1320,58 @@ impl AppState {
 
     pub(super) fn sync_right_panel_pane(&mut self) {
         // The pane keeps its place while a page without one is up; `view` leaves it out there.
+        let scope_key = self.right_panel_scope_key();
         let open = self
             .right_panel_by_thread
-            .get(&self.right_panel_scope_key())
+            .get(&scope_key)
             .is_some_and(|p| p.is_open);
         self.inspector.set_open(open);
+        if self.right_panel_by_thread.len() > 64 {
+            // Drop stale entries for removed threads first, then trim closed entries past the cap.
+            let live_ids: std::collections::HashSet<&str> =
+                self.threads.iter().map(|t| t.id.as_str()).collect();
+            self.right_panel_by_thread.retain(|k, p| {
+                k == &scope_key
+                    || k == "__default__"
+                    || k == "__pull_requests_page__"
+                    || (!p.surfaces.is_empty() && live_ids.contains(k.as_str()))
+            });
+            if self.right_panel_by_thread.len() > 64 {
+                let mut excess = self.right_panel_by_thread.len() - 64;
+                let victims: Vec<String> = self
+                    .right_panel_by_thread
+                    .iter()
+                    .filter(|(k, p)| k.as_str() != scope_key.as_str() && !p.is_open)
+                    .take(excess)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in victims {
+                    self.right_panel_by_thread.remove(&k);
+                    excess = excess.saturating_sub(1);
+                }
+                if excess > 0 {
+                    let more: Vec<String> = self
+                        .right_panel_by_thread
+                        .keys()
+                        .filter(|k| k.as_str() != scope_key.as_str())
+                        .take(excess)
+                        .cloned()
+                        .collect();
+                    for k in more {
+                        self.right_panel_by_thread.remove(&k);
+                    }
+                }
+            }
+        }
         if let Some(active_surface) = self.active_right_panel_surface().cloned()
             && let RightPanelSurfaceKind::PullRequest(pr) = active_surface.kind
         {
             let key = pr.key();
             if self.active_pr_view.as_ref().map(|v| v.key.as_str()) != Some(key.as_str()) {
                 if let Some(prev) = self.active_pr_view.take() {
-                    self.cached_pr_views.insert(prev.key.clone(), prev);
+                    self.cache_pr_view(prev);
                 }
-                if let Some(cached) = self.cached_pr_views.remove(&key) {
+                if let Some(cached) = self.take_cached_pr_view(&key) {
                     self.active_pr_view = Some(cached);
                 } else {
                     self.ensure_pr_view_loaded(self.selected_thread.clone(), *pr);
@@ -1382,7 +1422,7 @@ impl AppState {
                             existing.name = g.name.clone();
                         }
                     })
-                    .or_insert_with(|| (g.clone(), activity));
+                    .or_insert_with(|| ((**g).clone(), activity));
             }
         }
         let mut ranked: Vec<(usize, String, crate::protocol::ThreadGroup)> = by_id
@@ -1413,7 +1453,7 @@ impl AppState {
             self.record_recent_group(&g.id);
         }
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.group = group.clone();
+            t.group = group.clone().map(Box::new);
         }
         self.send_live_for_thread(
             thread_id,
@@ -1474,9 +1514,9 @@ impl AppState {
 
     fn parking_of(thread: &ThreadShell) -> crate::app::SidebarParking {
         crate::app::SidebarParking {
-            settled_override: thread.settled_override.clone(),
-            settled_at: thread.settled_at.clone(),
-            snoozed_until: thread.snoozed_until.clone(),
+            settled_override: thread.settled_override.as_deref().map(str::to_owned),
+            settled_at: thread.settled_at.as_deref().map(str::to_owned),
+            snoozed_until: thread.snoozed_until.as_deref().map(str::to_owned),
             archived: thread.is_archived(),
         }
     }
@@ -1554,7 +1594,7 @@ impl AppState {
         if !settled(target)
             && let Some(until) = snooze
             && let Some(thread) = self.thread_by_id(thread_id)
-            && thread.snoozed_until.as_ref() != Some(&until)
+            && thread.snoozed_until.as_deref() != Some(until.as_str())
         {
             self.change_thread(thread_id, ThreadChange::Snooze { until });
             changed = true;
@@ -1568,11 +1608,11 @@ impl AppState {
             .iter()
             .find(|t| t.id == thread_id && t.deleted_at.is_none())?;
         Some(crate::app::SidebarThreadPlacement {
-            group: t.group.clone(),
-            pinned_at: t.pinned_at.clone(),
-            pin_order_key: t.pin_order_key.clone(),
-            active_order_key: t.active_order_key.clone(),
-            active_order_at: t.active_order_at.clone(),
+            group: t.group.as_deref().cloned(),
+            pinned_at: t.pinned_at.as_deref().map(str::to_owned),
+            pin_order_key: t.pin_order_key.as_deref().map(str::to_owned),
+            active_order_key: t.active_order_key.as_deref().map(str::to_owned),
+            active_order_at: t.active_order_at.as_deref().map(str::to_owned),
         })
     }
 
@@ -1600,11 +1640,11 @@ impl AppState {
         };
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.group = target.group.clone();
-            t.pinned_at = target.pinned_at.clone();
-            t.pin_order_key = target.pin_order_key.clone();
-            t.active_order_key = target.active_order_key.clone();
-            t.active_order_at = target.active_order_at.clone();
+            t.group = target.group.clone().map(Box::new);
+            t.pinned_at = target.pinned_at.as_deref().map(Box::<str>::from);
+            t.pin_order_key = target.pin_order_key.as_deref().map(Box::<str>::from);
+            t.active_order_key = target.active_order_key.as_deref().map(Box::<str>::from);
+            t.active_order_at = target.active_order_at.as_deref().map(Box::<str>::from);
         }
         if let Some(ref g) = target.group {
             self.record_recent_group(&g.id);
@@ -1724,7 +1764,7 @@ impl AppState {
             .threads
             .iter()
             .find(|t| t.id == thread_id)
-            .map(|t| t.group.clone())
+            .map(|t| t.group.as_deref().cloned())
         else {
             return;
         };
@@ -1766,7 +1806,7 @@ impl AppState {
                 .threads
                 .iter()
                 .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
-                .map(|t| t.group.clone())
+                .map(|t| t.group.as_deref().cloned())
             else {
                 continue;
             };
@@ -1826,9 +1866,12 @@ impl AppState {
                 let server_key = pre_undo_pin_keys
                     .get(&tid)
                     .cloned()
-                    .unwrap_or_else(|| self.thread_by_id(&tid).and_then(|t| t.pin_order_key.clone()));
+                    .unwrap_or_else(|| {
+                        self.thread_by_id(&tid)
+                            .and_then(|t| t.pin_order_key.as_deref().map(str::to_owned))
+                    });
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
-                    t.pin_order_key = Some(key.clone());
+                    t.pin_order_key = Some(Box::<str>::from(key.as_str()));
                 }
                 if let Some(pm) = applied_placements.iter_mut().find(|pm| pm.thread_id == tid) {
                     pm.before.pin_order_key = Some(key.clone());
@@ -1888,7 +1931,7 @@ impl AppState {
                     .threads
                     .iter()
                     .find(|t| t.id == mv.thread_id && t.deleted_at.is_none())
-                    .map(|t| t.group.clone())
+                    .map(|t| t.group.as_deref().cloned())
                 else {
                     continue;
                 };
@@ -2123,7 +2166,7 @@ impl AppState {
         self.threads
             .iter()
             .filter(|t| t.deleted_at.is_none())
-            .find_map(|t| t.group.as_ref().filter(|g| g.id == group_id).cloned())
+            .find_map(|t| t.group.as_deref().filter(|g| g.id == group_id).cloned())
     }
 
     fn commit_sidebar_placement_moves(
@@ -2848,7 +2891,7 @@ impl AppState {
         else {
             return;
         };
-        let Some(group) = sample.group.clone() else {
+        let Some(group) = sample.group.as_deref().cloned() else {
             return;
         };
         let Some(project) = self
@@ -2859,7 +2902,7 @@ impl AppState {
             return;
         };
         let model_selection = if !sample.model_selection.model.is_empty() {
-            sample.model_selection.clone()
+            (*sample.model_selection).clone()
         } else {
             self.preferred_new_thread_model(&project)
         };
@@ -2895,7 +2938,7 @@ impl AppState {
                 .threads
                 .iter()
                 .filter(|t| t.is_pinned() && !t.is_archived() && t.deleted_at.is_none())
-                .filter_map(|t| t.pin_order_key.clone())
+                .filter_map(|t| t.pin_order_key.as_deref().map(str::to_owned))
                 .collect();
             let first_existing = existing.iter().min().map(String::as_str);
             super::sidebar_order::order_keys_within(None, first_existing, &existing, ids.len(), None)
@@ -2906,8 +2949,12 @@ impl AppState {
         };
         for (tid, order_key) in ids.into_iter().zip(pin_keys) {
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
-                t.pinned_at = if target_pinned { Some(now.clone()) } else { None };
-                t.pin_order_key = if target_pinned { order_key.clone() } else { None };
+                t.pinned_at = if target_pinned { Some(Box::<str>::from(now.as_str())) } else { None };
+                t.pin_order_key = if target_pinned {
+                    order_key.as_deref().map(Box::<str>::from)
+                } else {
+                    None
+                };
             }
             self.send_live_for_thread(
                 &tid,
@@ -2958,7 +3005,7 @@ impl AppState {
                 .threads
                 .iter()
                 .find(|t| t.id == tid)
-                .and_then(|t| t.group.clone());
+                .and_then(|t| t.group.as_deref().cloned());
             let Some(prev) = before else {
                 continue;
             };
@@ -3058,8 +3105,12 @@ impl AppState {
             None
         };
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.pinned_at = next_pinned.then(now_iso8601_utc);
-            t.pin_order_key = if next_pinned { order_key.clone() } else { None };
+            t.pinned_at = next_pinned.then(|| now_iso8601_utc().into_boxed_str());
+            t.pin_order_key = if next_pinned {
+                order_key.as_deref().map(Box::<str>::from)
+            } else {
+                None
+            };
         }
         self.send_live_for_thread(
             thread_id,
@@ -3294,7 +3345,7 @@ impl AppState {
             forked.title = title;
             forked.pinned_at = None;
             forked.settled_at = None;
-            forked.lineage = Some(crate::protocol::ThreadLineage::fork_of(&thr));
+            forked.lineage = Some(Box::new(crate::protocol::ThreadLineage::fork_of(&thr)));
             if let Some(items) = self.timelines.get(&thr.id).cloned() {
                 self.timelines.insert(new_id.clone(), items);
             }

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -68,20 +70,20 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 };
                 let values = std::mem::take(values);
                 if session.config_sub_id.as_deref() == Some(req_id.as_str()) {
-                    for val in &values {
+                    for val in values {
                         handle_server_config_stream_item(session, val, sink);
                     }
                 } else if session.shell_sub_id.as_deref() == Some(req_id.as_str()) {
-                    for val in &values {
+                    for val in values {
                         handle_shell_stream_item(session, val, sink);
                     }
                 } else if session.thread_sub_id.as_deref() == Some(req_id.as_str()) {
                     let thread_id = session.subscribed_thread_id.clone().unwrap_or_default();
-                    for val in &values {
+                    for val in values {
                         handle_thread_stream_item(session, &thread_id, val, sink);
                     }
                 } else if let Some(side_tid) = session.side_thread_subs.get(&req_id).cloned() {
-                    for val in &values {
+                    for val in values {
                         handle_thread_stream_item(session, &side_tid, val, sink);
                     }
                 } else if let Some(item_id) = session.watched_item(&req_id) {
@@ -142,14 +144,17 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                         session.list_vcs_refs(&cwd);
                     }
                     if let Some(status) = latest {
-                        sink.emit(ClientEvent::VcsStatusLoaded { cwd, status });
+                        sink.emit(ClientEvent::VcsStatusLoaded {
+                            cwd,
+                            status: Box::new(status),
+                        });
                     }
                 } else if session.pr_refresh_sub_id.as_deref() == Some(req_id.as_str()) {
                     for refresh in values.iter().filter_map(PullRequestRefresh::from_wire) {
                         let news = refresh.since(session.last_pr_refresh.as_ref());
                         session.last_pr_refresh = Some(refresh);
                         if let Some(news) = news {
-                            sink.emit(ClientEvent::PullRequestsChanged(news));
+                            sink.emit(ClientEvent::PullRequestsChanged(Box::new(news)));
                         }
                     }
                 } else if let Some(PendingRpc::VcsMutated { message, left_on, .. }) =
@@ -177,7 +182,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                         if !resolved_tid.is_empty() {
                             sink.emit(ClientEvent::WorktreeSetupUpdated {
                                 thread_id: resolved_tid,
-                                snapshot: snap,
+                                snapshot: snap.map(Box::new),
                             });
                         }
                     }
@@ -185,6 +190,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
             }
             "Exit" => {
                 session.clear_stream_tracking(&req_id);
+                let was_interrupted = session.interrupted_req_ids.remove(&req_id);
                 let pending = session.pending_rpcs.remove(&req_id);
                 session.outbox.settle(&req_id);
                 let was_config_sub = session.config_sub_id.as_deref() == Some(req_id.as_str());
@@ -200,7 +206,6 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                     session.watched_commands.remove(item_id);
                 }
                 if session.end_quiet_feed(&req_id) {
-                    session.interrupted_req_ids.remove(&req_id);
                     continue;
                 }
                 let Some(exit) = env.get_mut("exit") else {
@@ -236,6 +241,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                         handle_rpc_failure(
                             session,
                             &req_id,
+                            was_interrupted,
                             pending,
                             exit,
                             was_config_sub,
@@ -257,16 +263,17 @@ fn failure_text(exit: &Value, fallback: &str) -> String {
     redact_sensitive_text(&raw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_rpc_failure(
     session: &mut Session,
     req_id: &str,
+    was_interrupted: bool,
     pending: Option<PendingRpc>,
     exit: &Value,
     was_config_sub: bool,
     was_terminal_sub: bool,
     sink: &EventSink,
 ) {
-    let was_interrupted = session.interrupted_req_ids.remove(req_id);
     if was_terminal_sub
         && !was_interrupted
         && let Some((thread_id, terminal_id)) = session.terminal_target.clone()
@@ -664,6 +671,54 @@ struct AssetDownloadSpec {
     too_large_err: &'static str,
 }
 
+const ASSET_DOWNLOAD_WORKERS: usize = 4;
+const MAX_QUEUED_ASSET_DOWNLOADS: usize = 64;
+
+static ASSET_DOWNLOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn cancel_pending_asset_downloads() {
+    ASSET_DOWNLOAD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+type AssetDownloadJob = Box<dyn FnOnce() + Send + 'static>;
+
+fn enqueue_asset_download_job(job: AssetDownloadJob) -> bool {
+    static POOL: OnceLock<Arc<(Mutex<VecDeque<AssetDownloadJob>>, Condvar)>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let shared = Arc::new((Mutex::new(VecDeque::<AssetDownloadJob>::new()), Condvar::new()));
+        for i in 0..ASSET_DOWNLOAD_WORKERS {
+            let shared_worker = Arc::clone(&shared);
+            let _ = thread::Builder::new()
+                .name(format!("r3-asset-dl-{i}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*shared_worker;
+                    loop {
+                        let next = {
+                            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while queue.is_empty() {
+                                queue = cvar.wait(queue).unwrap_or_else(|e| e.into_inner());
+                            }
+                            queue.pop_front()
+                        };
+                        if let Some(task) = next {
+                            task();
+                        }
+                    }
+                });
+        }
+        shared
+    });
+    let (lock, cvar) = &**pool;
+    let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() >= MAX_QUEUED_ASSET_DOWNLOADS {
+        return false;
+    }
+    queue.push_back(job);
+    drop(queue);
+    cvar.notify_one();
+    true
+}
+
 fn spawn_asset_download(
     session: &Session,
     val: &Value,
@@ -683,7 +738,12 @@ fn spawn_asset_download(
     let agent = session.agent.clone();
     let auth = session.auth.clone();
     let sink = sink.clone();
-    thread::spawn(move || {
+    let expected_gen = ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let sink_full = sink.clone();
+    if !enqueue_asset_download_job(Box::new(move || {
+        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return;
+        }
         let fetched = (|| -> Result<Vec<u8>, String> {
             let req = agent
                 .get(&url)
@@ -701,21 +761,26 @@ fn spawn_asset_download(
             }
             Ok(buf)
         })();
+        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            return;
+        }
         sink.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
-    });
+    })) {
+        let _ = sink_full;
+    }
 }
 
 pub(super) fn handle_rpc_success(
     session: &mut Session,
     pending: PendingRpc,
-    val: Value,
+    mut val: Value,
     sink: &EventSink,
 ) {
     match pending {
         PendingRpc::ServerGetConfig => {
             save_cached_server_config(&session.environment_id, &val);
-            session.wire_config_json = Some(val.clone());
             emit_server_config_snapshot(session, &val, true, sink);
+            session.wire_config_json = Some(val);
         }
         PendingRpc::RefreshProviderWorkspaceSnapshot {
             environment_id,
@@ -725,10 +790,9 @@ pub(super) fn handle_rpc_success(
             token,
         } => {
             let snapshot = val
-                .get("providers")
-                .and_then(|p| {
-                    serde_json::from_value::<Vec<crate::protocol::ServerProvider>>(p.clone()).ok()
-                })
+                .as_object_mut()
+                .and_then(|o| o.remove("providers"))
+                .and_then(|p| serde_json::from_value::<Vec<crate::protocol::ServerProvider>>(p).ok())
                 .and_then(|providers| {
                     providers
                         .into_iter()
@@ -741,7 +805,7 @@ pub(super) fn handle_rpc_success(
                 cwd,
                 fresh,
                 token,
-                snapshot,
+                snapshot: snapshot.map(Box::new),
                 failed: false,
             });
         }
@@ -896,7 +960,7 @@ pub(super) fn handle_rpc_success(
                     PendingRpc::SendMessage {
                         thread_id: target_thread_id.clone(),
                         message_id,
-                        draft: MessageDraft::text_only(ComposerKind::SideChat, prompt),
+                        draft: Box::new(MessageDraft::text_only(ComposerKind::SideChat, prompt)),
                     },
                 );
             }
@@ -908,7 +972,7 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::ScopedDiff { thread_id, scope } => {
             let result = match &scope {
-                DiffScope::Turn(_) => merge_thread_turn_diff(&val)
+                DiffScope::Turn(_) => merge_thread_turn_diff(val)
                     .ok_or_else(|| "Could not read the changes the server sent.".to_owned()),
                 _ => scope.patch_in(&val).ok_or_else(|| {
                     "This server can’t show these changes on their own. Updating it may help."
@@ -930,6 +994,7 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::OpenBrowserTab { thread_id } => {
             let result = BrowserTab::from_wire(&val)
+                .map(Box::new)
                 .ok_or_else(|| "This server can't open pages itself.".to_owned());
             sink.emit(ClientEvent::BrowserTabOpened { thread_id, result });
         }
@@ -950,11 +1015,11 @@ pub(super) fn handle_rpc_success(
         PendingRpc::GetTurnItem { item_id } => {
             sink.emit(ClientEvent::TurnItemLoaded {
                 item_id,
-                result: Ok(TurnItemDetail::from_wire(&val)),
+                result: Ok(TurnItemDetail::from_wire(&val).map(Box::new)),
             });
         }
         PendingRpc::GetThreadDiff { thread_id } => {
-            let event = match merge_thread_turn_diff(&val) {
+            let event = match merge_thread_turn_diff(val) {
                 Some(diff) => ClientEvent::ThreadDiffLoaded { thread_id, diff },
                 None => ClientEvent::ThreadDiffFailed {
                     thread_id,
@@ -1067,7 +1132,10 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::RefreshVcsStatus { cwd } => {
             if let Ok(status) = serde_json::from_value::<VcsStatus>(val) {
-                sink.emit(ClientEvent::VcsStatusLoaded { cwd, status });
+                sink.emit(ClientEvent::VcsStatusLoaded {
+                    cwd,
+                    status: Box::new(status),
+                });
             }
         }
         PendingRpc::PullRequestChecks { key } => {
@@ -1133,6 +1201,7 @@ pub(super) fn handle_rpc_success(
             publish_owner,
         } => {
             let result = serde_json::from_value::<ProjectCreateNewResult>(val)
+                .map(Box::new)
                 .map_err(|err| format!("Invalid create-project reply: {err}"));
             sink.emit(ClientEvent::NewProjectCreated {
                 request_id,
@@ -1169,6 +1238,7 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::StartProjectClone { request_id } => {
             let result = serde_json::from_value::<ProjectCloneStartResult>(val)
+                .map(Box::new)
                 .map_err(|err| format!("Invalid clone reply: {err}"));
             sink.emit(ClientEvent::ProjectCloneStarted { request_id, result });
         }
@@ -1283,7 +1353,7 @@ pub(super) fn handle_rpc_success(
             message,
             merges,
         } => {
-            let summary = serde_json::from_value::<PullRequestEntry>(val.clone())
+            let summary = PullRequestEntry::deserialize(&val)
                 .ok()
                 .filter(|e| e.number > 0)
                 .map(Box::new);
@@ -1351,9 +1421,9 @@ pub(super) fn handle_rpc_success(
             let event = match (recap_id, summary) {
                 (Some(id), summary) => ClientEvent::RecapUsageLoaded {
                     id,
-                    summary: summary.ok(),
+                    summary: summary.ok().map(Box::new),
                 },
-                (None, Ok(summary)) => ClientEvent::UsageSummaryLoaded(summary),
+                (None, Ok(summary)) => ClientEvent::UsageSummaryLoaded(Box::new(summary)),
                 (None, Err(err)) => ClientEvent::UsageSummaryFailed {
                     bounds,
                     error: format!("Invalid usage summary: {err}"),
@@ -1467,7 +1537,8 @@ pub(super) fn handle_rpc_success(
                 move |res| match res {
                     Ok(buf) => ClientEvent::AssetHtmlLoaded {
                         attachment_id,
-                        html: String::from_utf8_lossy(&buf).into_owned(),
+                        html: String::from_utf8(buf)
+                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
                     },
                     Err(error) => ClientEvent::AssetHtmlFailed {
                         attachment_id,
@@ -1497,7 +1568,7 @@ pub(super) fn handle_auth_access_stream_item(mut val: Value, sink: &EventSink) {
         }
         "clientUpserted" => {
             if let Ok(sess) = serde_json::from_value::<AuthClientSession>(payload) {
-                sink.emit(ClientEvent::AuthClientUpserted(sess));
+                sink.emit(ClientEvent::AuthClientUpserted(Box::new(sess)));
             }
         }
         "clientRemoved" => {
@@ -1507,7 +1578,7 @@ pub(super) fn handle_auth_access_stream_item(mut val: Value, sink: &EventSink) {
         }
         "pairingLinkUpserted" => {
             if let Ok(link) = serde_json::from_value::<AuthPairingLink>(payload) {
-                sink.emit(ClientEvent::AuthPairingLinkUpserted(link));
+                sink.emit(ClientEvent::AuthPairingLinkUpserted(Box::new(link)));
             }
         }
         "pairingLinkRemoved" => {
@@ -1616,7 +1687,7 @@ fn emit_server_config_snapshot(
         let offset = server_ms - now_epoch_ms() as i64;
         sink.emit(ClientEvent::ServerClockOffsetUpdated(offset));
     }
-    if let Ok(cfg) = serde_json::from_value::<ServerConfigSnapshot>(config_json.clone()) {
+    if let Ok(cfg) = ServerConfigSnapshot::deserialize(config_json) {
         if let Some(ref env) = cfg.environment {
             session.effective_ack_window = resolve_ack_window(env.capabilities.ws_ack_window);
         }
@@ -1639,58 +1710,57 @@ fn update_and_emit_config_field(
     value: Value,
     sink: &EventSink,
 ) {
-    let updated = if let Some(Value::Object(cfg)) = session.wire_config_json.as_mut() {
-        cfg.insert(field.to_owned(), value);
-        Value::Object(cfg.clone())
-    } else {
+    let Some(mut cfg_val) = session.wire_config_json.take() else {
         return;
     };
-    save_cached_server_config(&session.environment_id, &updated);
-    emit_server_config_snapshot(session, &updated, false, sink);
+    if let Some(cfg) = cfg_val.as_object_mut() {
+        cfg.insert(field.to_owned(), value);
+        save_cached_server_config(&session.environment_id, &cfg_val);
+        emit_server_config_snapshot(session, &cfg_val, false, sink);
+    }
+    session.wire_config_json = Some(cfg_val);
 }
 
-fn handle_server_config_stream_item(session: &mut Session, val: &Value, sink: &EventSink) {
-    let Some(ev_type) = val.get("type").and_then(Value::as_str) else {
+fn handle_server_config_stream_item(session: &mut Session, mut val: Value, sink: &EventSink) {
+    let Some(ev_type) = val.get("type").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
-    match ev_type {
+    match ev_type.as_str() {
         "snapshot" | "compactSnapshot" => {
-            let Some(raw_cfg) = val.get("config") else {
+            let Some(raw_cfg) = val.as_object_mut().and_then(|o| o.remove("config")) else {
                 return;
             };
             let expanded = if ev_type == "compactSnapshot" {
-                expand_compact_server_config(raw_cfg)
+                expand_compact_server_config(&raw_cfg)
             } else {
-                raw_cfg.clone()
+                raw_cfg
             };
             let is_initial = !session.config_received_initial;
             session.config_received_initial = true;
-            session.wire_config_json = Some(expanded.clone());
             save_cached_server_config(&session.environment_id, &expanded);
             emit_server_config_snapshot(session, &expanded, is_initial, sink);
+            session.wire_config_json = Some(expanded);
         }
         "snapshotUnchanged" => {
             let rebuilt = session
                 .wire_config_json
                 .as_ref()
-                .and_then(|cached| expand_snapshot_unchanged_config_json(cached, val));
+                .and_then(|cached| expand_snapshot_unchanged_config_json(cached, &val));
             let Some(expanded) = rebuilt else {
                 fallback_full_config_sub(session);
                 return;
             };
             let is_initial = !session.config_received_initial;
             session.config_received_initial = true;
-            session.wire_config_json = Some(expanded.clone());
             emit_server_config_snapshot(session, &expanded, is_initial, sink);
+            session.wire_config_json = Some(expanded);
         }
         "providerStatuses" => {
-            let Some(payload) = val.get("payload") else {
+            let Some(mut payload) = val.as_object_mut().and_then(|o| o.remove("payload")) else {
                 return;
             };
-            let Some(mut providers) = payload
-                .get("providers")
-                .and_then(Value::as_array)
-                .cloned()
+            let Some(Value::Array(mut providers)) =
+                payload.as_object_mut().and_then(|o| o.remove("providers"))
             else {
                 return;
             };
@@ -1749,25 +1819,30 @@ fn handle_server_config_stream_item(session: &mut Session, val: &Value, sink: &E
         }
         "discoveryUpdated" => {
             if let Some(payload) = val.get("payload")
-                && let Some(cfg) = session.wire_config_json.as_mut()
+                && let Some(mut cfg) = session.wire_config_json.take()
             {
                 let prev_editors = cfg.get("availableEditors").cloned();
-                apply_discovery_update_json(cfg, payload);
-                let updated = cfg.clone();
-                save_cached_server_config(&session.environment_id, &updated);
-                if updated.get("availableEditors") != prev_editors.as_ref() {
-                    emit_server_config_snapshot(session, &updated, false, sink);
+                apply_discovery_update_json(&mut cfg, payload);
+                save_cached_server_config(&session.environment_id, &cfg);
+                if cfg.get("availableEditors") != prev_editors.as_ref() {
+                    emit_server_config_snapshot(session, &cfg, false, sink);
                 }
+                session.wire_config_json = Some(cfg);
             }
         }
         "settingsUpdated" => {
-            if let Some(settings) = val.pointer("/payload/settings") {
-                update_and_emit_config_field(session, "settings", settings.clone(), sink);
+            if let Some(settings) = val
+                .as_object_mut()
+                .and_then(|o| o.get_mut("payload"))
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.remove("settings"))
+            {
+                update_and_emit_config_field(session, "settings", settings, sink);
             }
         }
         "hostPressureUpdated" => {
-            if let Some(payload) = val.get("payload")
-                && let Ok(pressure) = serde_json::from_value::<HostPressure>(payload.clone())
+            if let Some(payload) = val.as_object_mut().and_then(|o| o.remove("payload"))
+                && let Ok(pressure) = serde_json::from_value::<HostPressure>(payload)
             {
                 sink.emit(ClientEvent::HostPressureUpdated(pressure));
             }
@@ -1776,24 +1851,22 @@ fn handle_server_config_stream_item(session: &mut Session, val: &Value, sink: &E
     }
 }
 
-pub(super) fn handle_shell_stream_item(session: &mut Session, val: &Value, sink: &EventSink) {
-    let mut expanded_item = val.clone();
-    expand_shell_wire_value(&mut expanded_item);
-    let val = &expanded_item;
-    let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+pub(super) fn handle_shell_stream_item(session: &mut Session, mut val: Value, sink: &EventSink) {
+    expand_shell_wire_value(&mut val);
+    let Some(kind) = val.get("kind").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
     if let Some(seq) = val.get("sequence").and_then(Value::as_u64) {
         session.shell_sequence = session.shell_sequence.max(seq);
     }
-    match kind {
+    match kind.as_str() {
         "snapshot" => {
             // `resolvedRepositoryIdentityRoots` marks a metadata-only project enrichment refresh
             // whose `projects` array is a subset and whose `threads`/`archivedThreads` are empty
             // (see `apps/server/src/orchestration-v2/ShellStream.ts` & `shellReducer.ts`).
             let is_enrichment = val.get("resolvedRepositoryIdentityRoots").is_some();
-            if let Some(snap_val) = val.get("snapshot")
-                && let Ok(mut snap) = serde_json::from_value::<ShellSnapshot>(snap_val.clone())
+            if let Some(snap_val) = val.as_object_mut().and_then(|o| o.remove("snapshot"))
+                && let Ok(mut snap) = serde_json::from_value::<ShellSnapshot>(snap_val)
             {
                 snap.normalize_compact();
                 if is_enrichment {
@@ -1815,10 +1888,10 @@ pub(super) fn handle_shell_stream_item(session: &mut Session, val: &Value, sink:
         }
         "synchronized" => sink.emit(ClientEvent::ShellSynchronized),
         "project.updated" => {
-            if let Some(proj_val) = val.get("project")
-                && let Ok(proj) = serde_json::from_value::<ProjectShell>(proj_val.clone())
+            if let Some(proj_val) = val.as_object_mut().and_then(|o| o.remove("project"))
+                && let Ok(proj) = serde_json::from_value::<ProjectShell>(proj_val)
             {
-                sink.emit(ClientEvent::ProjectUpdated(proj));
+                sink.emit(ClientEvent::ProjectUpdated(Box::new(proj)));
             }
         }
         "project.removed" => {
@@ -1828,29 +1901,29 @@ pub(super) fn handle_shell_stream_item(session: &mut Session, val: &Value, sink:
         }
         "thread.updated" => {
             let is_archive_loc = val.get("location").and_then(Value::as_str) == Some("archive");
-            if let Some(thr_val) = val.get("thread")
-                && let Ok(mut thr) = serde_json::from_value::<ThreadShell>(thr_val.clone())
+            if let Some(thr_val) = val.as_object_mut().and_then(|o| o.remove("thread"))
+                && let Ok(mut thr) = serde_json::from_value::<ThreadShell>(thr_val)
             {
                 thr.normalize_compact();
                 if is_archive_loc && thr.archived_at.is_none() {
-                    thr.archived_at = Some(thr.updated_at.clone());
+                    thr.archived_at = Some(Box::<str>::from(thr.updated_at.as_str()));
                 }
                 sink.emit(ClientEvent::ThreadUpdated(Box::new(thr)));
             }
         }
         "thread.patched" => {
-            if let (Some(id), Some(patch)) = (
-                val.get("threadId").and_then(Value::as_str),
-                val.get("patch"),
-            ) {
-                sink.emit(ClientEvent::ThreadPatched {
-                    thread_id: id.to_owned(),
-                    patch: patch.clone(),
-                });
+            let id = val
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let patch = val.as_object_mut().and_then(|o| o.remove("patch"));
+            if let (Some(thread_id), Some(patch)) = (id, patch) {
+                sink.emit(ClientEvent::ThreadPatched { thread_id, patch });
             }
         }
         "thread.removed" => {
             if let Some(id) = val.get("threadId").and_then(Value::as_str) {
+                session.thread_sequences.remove(id);
                 sink.emit(ClientEvent::ThreadRemoved(id.to_owned()));
             }
         }
@@ -1889,10 +1962,10 @@ pub(super) fn spawn_thread_snapshot_refresh(
 pub(super) fn handle_thread_stream_item(
     session: &mut Session,
     thread_id: &str,
-    val: &Value,
+    val: Value,
     sink: &EventSink,
 ) {
-    let Some(kind) = val.get("kind").and_then(Value::as_str) else {
+    let Some(kind) = val.get("kind").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
     if let Some(seq) = val.get("sequence").and_then(Value::as_u64)
@@ -1908,9 +1981,9 @@ pub(super) fn handle_thread_stream_item(
             sequence: seq,
         });
     }
-    match kind {
+    match kind.as_str() {
         "snapshot" => {
-            if let Ok(mut snap) = serde_json::from_value::<ThreadDetailSnapshot>(val.clone()) {
+            if let Ok(mut snap) = serde_json::from_value::<ThreadDetailSnapshot>(val) {
                 snap.projection.restore_deduped_bodies();
                 if !thread_id.is_empty() {
                     session
@@ -2004,7 +2077,7 @@ pub(super) fn handle_thread_stream_item(
                     if let Some(item) = TimelineItem::from_turn_item_value(payload, &[]) {
                         sink.emit(ClientEvent::ThreadItemUpserted {
                             thread_id: thread_id.to_owned(),
-                            item,
+                            item: Box::new(item),
                             run_id,
                         });
                     }
@@ -2038,7 +2111,10 @@ pub(super) fn handle_thread_stream_item(
 
                     if is_queued && !run_id.is_empty() {
                         session.queued_run_ids.insert(run_id.clone());
-                    } else if is_rolled_back || is_cancelled_before_start {
+                    } else if matches!(
+                        status,
+                        "completed" | "failed" | "interrupted" | "cancelled" | "rolled_back"
+                    ) {
                         session.queued_run_ids.remove(&run_id);
                     }
 
@@ -2116,9 +2192,8 @@ pub(super) fn handle_thread_stream_item(
                     }
                 }
                 "runtime-request.updated" => {
-                    if let Ok(req) = serde_json::from_value::<crate::protocol::RuntimeRequestRecord>(
-                        payload.clone(),
-                    ) && !req.id.is_empty()
+                    if let Ok(req) = crate::protocol::RuntimeRequestRecord::deserialize(payload)
+                        && !req.id.is_empty()
                     {
                         let status = if req.status == "pending"
                             && req.response_capability_type() == Some("not_resumable")
@@ -2140,9 +2215,7 @@ pub(super) fn handle_thread_stream_item(
                     }
                 }
                 "subagent.updated" => {
-                    if let Ok(subagent) = serde_json::from_value::<
-                        crate::protocol::ProjectedSubagent,
-                    >(payload.clone())
+                    if let Ok(subagent) = crate::protocol::ProjectedSubagent::deserialize(payload)
                         && !subagent.id.is_empty()
                     {
                         sink.emit(ClientEvent::ThreadSubagentUpdated {
@@ -2222,9 +2295,9 @@ pub(super) fn handle_thread_stream_item(
 /// Combines the root patch and any tracked nested repository patches returned by
 /// `orchestration.getTurnDiff` / `orchestration.getFullThreadDiff`, prefixing nested
 /// repo paths with their `relativePath` so every file stays distinguishable.
-fn merge_thread_turn_diff(val: &Value) -> Option<String> {
+fn merge_thread_turn_diff(val: Value) -> Option<String> {
     val.get("diff").and_then(Value::as_str)?;
-    let res = serde_json::from_value::<ThreadDiffResponse>(val.clone()).ok()?;
+    let res = serde_json::from_value::<ThreadDiffResponse>(val).ok()?;
     let mut parts: Vec<String> = Vec::new();
     if !res.diff.trim().is_empty() {
         parts.push(res.diff);

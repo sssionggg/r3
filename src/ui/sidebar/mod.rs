@@ -844,6 +844,8 @@ pub(super) fn build_lab_sidebar(
                     spring: Spring::NONE,
                     edge: rune::edge::NO_MASK,
                 })
+                .virtual_overscan(0.75, 0.35)
+                .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version(key_ver)
                 .virtual_rows(
                     count,
@@ -934,6 +936,8 @@ pub(super) fn build_lab_sidebar(
                     edge: rune::edge::NO_MASK,
                 })
                 .scroll_anchor_off_top()
+                .virtual_overscan(0.75, 0.35)
+                .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version(key_ver)
                 .virtual_row_estimates_version(est_ver)
                 .virtual_row_estimates(move |st: &AppState, i| {
@@ -1525,16 +1529,21 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
 
     let mut total_shown = 0usize;
     for (project, threads) in project_entries {
-        let rows: Vec<El> = threads
-            .into_iter()
-            .map(|thr| boring_thread_row(s, thr, selected.as_ref() == Some(&thr.id), &index, k))
-            .collect();
-        if rows.is_empty() && !s.search.text.trim().is_empty() {
+        let count = threads.len();
+        if count == 0 && !s.search.text.trim().is_empty() {
             continue;
         }
-        total_shown += rows.len();
+        total_shown += count;
         let pid = project.id.clone();
         let collapsed = !filtering && s.collapsed_projects.contains(&project.id);
+        let rows: Vec<El> = if collapsed {
+            Vec::new()
+        } else {
+            threads
+                .into_iter()
+                .map(|thr| boring_thread_row(s, thr, selected.as_ref() == Some(&thr.id), &index, k))
+                .collect()
+        };
         let draft_project = pid.clone();
         let new_in_proj = icon_tooltip(
             IconButton::new(&ICON_PLUS)
@@ -1554,7 +1563,7 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
         );
 
         let section = SidebarSection::new(project.title.clone())
-            .count(rows.len())
+            .count(count)
             .collapsed(collapsed)
             .action(new_in_proj)
             .on_toggle(move |s: &mut AppState, _| s.toggle_project_collapsed(&pid))
@@ -1563,14 +1572,19 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
     }
 
     if !orphan_threads.is_empty() {
-        let rows: Vec<El> = orphan_threads
-            .into_iter()
-            .map(|thr| boring_thread_row(s, thr, selected.as_ref() == Some(&thr.id), &index, k))
-            .collect();
-        total_shown += rows.len();
+        let count = orphan_threads.len();
+        total_shown += count;
         let collapsed = !filtering && s.collapsed_projects.contains("__other__");
+        let rows: Vec<El> = if collapsed {
+            Vec::new()
+        } else {
+            orphan_threads
+                .into_iter()
+                .map(|thr| boring_thread_row(s, thr, selected.as_ref() == Some(&thr.id), &index, k))
+                .collect()
+        };
         let section = SidebarSection::new("Other")
-            .count(rows.len())
+            .count(count)
             .collapsed(collapsed)
             .on_toggle(|s: &mut AppState, _| s.toggle_project_collapsed("__other__"))
             .rows(rows);
@@ -2094,24 +2108,24 @@ mod tests {
                 s.persisted.thread_last_visited_at.insert(id, "2027-01-01T00:00:00Z".to_owned());
             }),
             ("a settled override", |s| {
-                s.threads[0].settled_override = Some("settled".to_owned());
+                s.threads[0].settled_override = Some("settled".into());
             }),
             ("a deleted thread", |s| {
-                s.threads[0].deleted_at = Some("2026-12-18T09:00:00Z".to_owned());
+                s.threads[0].deleted_at = Some("2026-12-18T09:00:00Z".into());
             }),
             ("a thread's parent", |s| {
-                s.threads[0].lineage = Some(crate::protocol::ThreadLineage {
+                s.threads[0].lineage = Some(Box::new(crate::protocol::ThreadLineage {
                     parent_thread_id: Some("someone".to_owned()),
                     relationship_to_parent: Some("subagent".to_owned()),
                     ..Default::default()
-                });
+                }));
             }),
             ("a request in a thread", |s| {
                 s.threads[0].pending_runtime_request =
-                    Some(crate::protocol::PendingRuntimeRequestSummary {
+                    Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
                         request_id: "req".to_owned(),
                         request_kind: Some("command".to_owned()),
-                    });
+                    }));
             }),
             ("a merged pull request", |s| {
                 let link = s

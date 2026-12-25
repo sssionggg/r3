@@ -305,6 +305,9 @@ fn usage_merge_key(
             b.totals.cache_creation_tokens,
             b.totals.reasoning_tokens,
             b.records,
+            b.unpriced_records,
+            b.unpriced_tokens,
+            b.sessions,
         )
             .hash(&mut h);
         (
@@ -651,9 +654,12 @@ fn render_provider_chart(
     render_chart(s, chart_title, labels, series, chart_w, k)
 }
 
-fn set_usage_hover(s: &mut AppState, idx: Option<usize>) {
+fn set_usage_hover(s: &mut AppState, idx: Option<usize>) -> bool {
     if s.usage_chart_hover_idx != idx {
         s.usage_chart_hover_idx = idx;
+        true
+    } else {
+        false
     }
 }
 

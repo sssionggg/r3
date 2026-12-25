@@ -13,6 +13,18 @@ use crate::ui::prs_issues_view::{issue_row_key, shown_issues};
 
 /// Issues kept in memory, so going back to one doesn't start from nothing.
 const KEPT: usize = 40;
+/// Byte budget across cached issue details (body + comments).
+const MAX_ISSUE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ISSUE_GEN_ENTRIES: usize = 128;
+
+fn issue_detail_bytes(detail: &IssueDetail) -> usize {
+    detail.body.len()
+        + detail
+            .comments
+            .iter()
+            .map(|c| c.body.len() + c.id.len())
+            .sum::<usize>()
+}
 
 /// The issue that is open, and how loading it went.
 #[derive(Clone, Debug)]
@@ -122,6 +134,12 @@ impl AppState {
             let scope = view.entry.scope.clone();
             let issue_key = view.entry.key.clone();
             self.issue_detail_latest_gen.insert(key.clone(), generation);
+            if self.issue_detail_latest_gen.len() > MAX_ISSUE_GEN_ENTRIES {
+                let open = self.issue_view.as_ref().map(|v| v.key.as_str());
+                self.issue_detail_latest_gen.retain(|k, _| {
+                    self.issue_details.contains_key(k) || open == Some(k.as_str())
+                });
+            }
             if let Some(bridge) = self.bridge.as_ref() {
                 bridge.send(ClientCommand::LoadIssueDetail {
                     key,
@@ -175,11 +193,28 @@ impl AppState {
             view.loading = false;
             view.error = None;
         }
-        if self.issue_details.len() >= KEPT && !self.issue_details.contains_key(&key) {
-            let open = self.issue_view.as_ref().map(|v| v.key.clone());
-            self.issue_details.retain(|k, _| Some(k) == open.as_ref());
+        self.issue_detail_order.retain(|k| k != &key);
+        self.issue_detail_order.push_back(key.clone());
+        self.issue_details.insert(key.clone(), detail);
+        let mut total_bytes: usize = self.issue_details.values().map(issue_detail_bytes).sum();
+        let open_key = self.issue_view.as_ref().map(|v| v.key.clone());
+        let mut idx = 0;
+        while (self.issue_details.len() > KEPT
+            || (total_bytes > MAX_ISSUE_DETAIL_BYTES && self.issue_details.len() > 1))
+            && idx < self.issue_detail_order.len()
+        {
+            let cand = &self.issue_detail_order[idx];
+            if cand == &key || open_key.as_deref() == Some(cand.as_str()) {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.issue_detail_order.remove(idx)
+                && let Some(removed) = self.issue_details.remove(&evict)
+            {
+                total_bytes = total_bytes.saturating_sub(issue_detail_bytes(&removed));
+                self.issue_detail_latest_gen.remove(&evict);
+            }
         }
-        self.issue_details.insert(key, detail);
     }
 
     pub(super) fn issue_detail_failed(&mut self, key: &str, generation: u64, error: String) {

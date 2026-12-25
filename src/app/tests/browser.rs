@@ -61,7 +61,7 @@ fn news(state: &mut AppState, news: Value) {
 /// The page the app began to watch.
 fn watched(sent: &Receiver<ClientCommand>) -> BrowserWatch {
     let watch = commands(sent).into_iter().rev().find_map(|cmd| match cmd {
-        ClientCommand::WatchBrowserTab(watch) => Some(watch.expect("a page is watched")),
+        ClientCommand::WatchBrowserTab(watch) => Some(*watch.expect("a page is watched")),
         _ => None,
     });
     watch.expect("a page is watched")
@@ -73,7 +73,7 @@ fn page_says(state: &mut AppState, watch: &BrowserWatch, news: PageEvent) {
 
 fn tells(state: &mut AppState, watch: &BrowserWatch, said: Value) {
     let news = PageNews::from_text(&said.to_string()).unwrap();
-    page_says(state, watch, PageEvent::News(news));
+    page_says(state, watch, PageEvent::News(Box::new(news)));
 }
 
 fn control(state: &mut AppState, watch: &BrowserWatch, holder: &str, dialog: Value) {
@@ -175,7 +175,10 @@ fn an_empty_browser_lists_what_runs_on_the_server() {
         let list = json!({ "sessions": [tab_json(A, "t1", "http://localhost:5173/")],
             "serverEpoch": "e", "revision": 1 });
         let tab = BrowserTabList::from_wire(&list).unwrap().tabs.remove(0);
-        s.apply_event(ClientEvent::BrowserTabOpened { thread_id: A.to_owned(), result: Ok(tab) });
+        s.apply_event(ClientEvent::BrowserTabOpened {
+            thread_id: A.to_owned(),
+            result: Ok(Box::new(tab)),
+        });
     });
     settle(&mut rt);
     let sent = commands(&sent);
@@ -625,7 +628,7 @@ fn a_page_is_watched_again_after_the_server_was_gone() {
     rt.update(|s, _| {
         s.last_connected_server_key = s.draft_server_key();
         s.apply_event(ClientEvent::Connected {
-            base_url, bearer_token: String::new(), descriptor, ws_live: true, paired_over_https: false,
+            base_url, bearer_token: String::new(), descriptor: Box::new(descriptor), ws_live: true, paired_over_https: false,
             via_t3_connect: false,
         });
         if s.selected_thread.is_none() {

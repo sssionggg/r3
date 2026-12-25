@@ -5,14 +5,56 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{PullRequestCheck, VcsStatus};
+use super::{PullRequestCheck, VcsBranchChanges, VcsPrSummary, VcsStatus, VcsWorkingTree};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VcsLocalStatus {
+    #[serde(default)]
+    is_repo: bool,
+    #[serde(default)]
+    ref_name: Option<String>,
+    #[serde(default)]
+    is_default_ref: Option<bool>,
+    #[serde(default)]
+    has_working_tree_changes: bool,
+    #[serde(default)]
+    working_tree: VcsWorkingTree,
+    #[serde(default)]
+    branch_changes: Option<VcsBranchChanges>,
+    #[serde(default)]
+    ahead_count: Option<usize>,
+    #[serde(default)]
+    behind_count: Option<usize>,
+    #[serde(default)]
+    ahead_of_default_count: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VcsRemoteStatus {
+    #[serde(default)]
+    has_upstream: Option<bool>,
+    #[serde(default)]
+    ahead_count: Option<usize>,
+    #[serde(default)]
+    behind_count: Option<usize>,
+    #[serde(default)]
+    ahead_of_default_count: Option<usize>,
+    #[serde(default)]
+    branch_changes: Option<VcsBranchChanges>,
+    #[serde(default)]
+    pr: Option<VcsPrSummary>,
+    #[serde(default)]
+    refs_revision: Option<u64>,
+}
 
 /// The Git status of a folder that is being watched. The server sends what it reads in the folder
 /// and what it reads from the remote apart from each other.
 #[derive(Debug, Default)]
 pub struct VcsStatusFeed {
-    local: Value,
-    remote: Value,
+    local: Option<VcsLocalStatus>,
+    remote: Option<VcsRemoteStatus>,
     refs_revision: Option<u64>,
 }
 
@@ -23,42 +65,75 @@ pub struct VcsStatusUpdate {
     pub refs_moved: bool,
 }
 
+fn parse_part<T: serde::de::DeserializeOwned>(event: &Value, name: &str) -> Option<T> {
+    let val = event.get(name)?;
+    if val.is_null() {
+        return None;
+    }
+    T::deserialize(val).ok()
+}
+
 impl VcsStatusFeed {
     /// Takes in one update from the server, and returns the status if it says anything new.
     pub fn apply(&mut self, event: &Value) -> Option<VcsStatusUpdate> {
-        let part = |name: &str| event.get(name).cloned().unwrap_or(Value::Null);
         let (local, remote) = match event.get("_tag")?.as_str()? {
             "snapshot" => {
-                let (local, remote) = (part("local"), part("remote"));
+                let local: Option<VcsLocalStatus> = parse_part(event, "local");
+                let remote: Option<VcsRemoteStatus> = parse_part(event, "remote");
                 // Not read yet, which doesn't make what is known about this branch wrong.
-                let not_yet = remote.is_null() && branch(&local) == branch(&self.local);
+                let not_yet = remote.is_none()
+                    && local.as_ref().and_then(|l| l.ref_name.as_deref())
+                        == self.local.as_ref().and_then(|l| l.ref_name.as_deref());
                 (local, if not_yet { self.remote.clone() } else { remote })
             }
-            "localUpdated" => (part("local"), self.remote.clone()),
-            "remoteUpdated" => (self.local.clone(), part("remote")),
+            "localUpdated" => (parse_part(event, "local"), self.remote.clone()),
+            "remoteUpdated" => (self.local.clone(), parse_part(event, "remote")),
             _ => return None,
         };
-        if local.is_null() || (local == self.local && remote == self.remote) {
+        let local = local?;
+        if self.local.as_ref() == Some(&local) && self.remote == remote {
             return None;
         }
-        let revision = remote.get("refsRevision").and_then(Value::as_u64);
-        let refs_moved = (!self.local.is_null() && branch(&local) != branch(&self.local))
+        let revision = remote.as_ref().and_then(|r| r.refs_revision);
+        let refs_moved = self
+            .local
+            .as_ref()
+            .is_some_and(|prev| prev.ref_name != local.ref_name)
             || (revision.is_some() && self.refs_revision.is_some() && revision != self.refs_revision);
         self.refs_revision = revision.or(self.refs_revision);
-        (self.local, self.remote) = (local, remote);
+        self.local = Some(local);
+        self.remote = remote;
         let status = self.status()?;
         Some(VcsStatusUpdate { status, refs_moved })
     }
 
     pub fn status(&self) -> Option<VcsStatus> {
-        let mut all = self.local.as_object()?.clone();
-        all.extend(self.remote.as_object().cloned().unwrap_or_default());
-        serde_json::from_value(Value::Object(all)).ok()
+        let local = self.local.as_ref()?;
+        let remote = self.remote.as_ref();
+        Some(VcsStatus {
+            is_repo: local.is_repo,
+            ref_name: local.ref_name.clone(),
+            is_default_ref: local.is_default_ref,
+            has_working_tree_changes: local.has_working_tree_changes,
+            working_tree: local.working_tree.clone(),
+            branch_changes: remote
+                .and_then(|r| r.branch_changes.clone())
+                .or_else(|| local.branch_changes.clone()),
+            ahead_count: remote
+                .and_then(|r| r.ahead_count)
+                .or(local.ahead_count)
+                .unwrap_or(0),
+            behind_count: remote
+                .and_then(|r| r.behind_count)
+                .or(local.behind_count)
+                .unwrap_or(0),
+            ahead_of_default_count: remote
+                .and_then(|r| r.ahead_of_default_count)
+                .or(local.ahead_of_default_count)
+                .unwrap_or(0),
+            pr: remote.and_then(|r| r.pr.clone()),
+        })
     }
-}
-
-fn branch(local: &Value) -> Option<&str> {
-    local.get("refName")?.as_str()
 }
 
 /// Something about pull requests changed: an agent pushed, someone merged one here.
@@ -115,7 +190,7 @@ impl PullRequestRefresh {
     pub fn from_wire(value: &Value) -> Option<Self> {
         match value.as_u64() {
             Some(revision) => Some(Self { revision, ..Self::default() }),
-            None => serde_json::from_value(value.clone()).ok(),
+            None => Self::deserialize(value).ok(),
         }
     }
 

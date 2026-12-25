@@ -14,7 +14,7 @@ use crate::app::{
     ReviewPlan,
 };
 use crate::protocol::ReviewVerdict;
-use crate::ui::pr_detail_view::{PrGate, host_name, pr_markdown, view_state, view_title};
+use crate::ui::pr_detail_view::{PrGate, host_name, pr_markdown_memo, view_state, view_title};
 use crate::ui::theme::{
     Button, ICON_MORE_HORIZONTAL, count_label, field_kit, h_rule, icon_tooltip, meta_text,
     segmented, small_button,
@@ -68,7 +68,12 @@ pub(crate) fn line_comment_card(
             })
             .build(k)
         }));
-    card.child(head).child(pr_markdown(comment.body.text.trim(), 656.0, k))
+    card.child(head).child(pr_markdown_memo(
+        format!("pr-md/line/{}", comment.id),
+        comment.body.text.trim(),
+        656.0,
+        k,
+    ))
 }
 
 fn remove_button(key: &str, comment: &LineComment, k: &Kit) -> El {
@@ -288,7 +293,12 @@ fn listed_comment(plan: &ReviewPlan, comment: &LineComment, k: &Kit) -> El {
                 .color(c.warning.fg)
                 .wrap()
         }))
-        .child(pr_markdown(comment.body.text.trim(), 448.0, k))
+        .child(pr_markdown_memo(
+            format!("pr-md/review-confirm/{}", comment.id),
+            comment.body.text.trim(),
+            448.0,
+            k,
+        ))
 }
 
 fn verdict_picker(plan: &ReviewPlan, k: &Kit) -> El {

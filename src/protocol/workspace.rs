@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsWorkingFile {
     pub path: String,
@@ -15,7 +15,7 @@ pub struct VcsWorkingFile {
     pub deletions: usize,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsWorkingTree {
     #[serde(default)]
@@ -31,7 +31,7 @@ pub struct VcsWorkingTree {
     pub deletions: usize,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsPrSummary {
     pub number: u64,
@@ -41,7 +41,7 @@ pub struct VcsPrSummary {
     pub state: String,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VcsBranchChanges {
     #[serde(default)]
@@ -109,11 +109,76 @@ impl VcsListRefsResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProjectEntryKind {
+    #[default]
+    File,
+    Directory,
+}
+
+impl ProjectEntryKind {
+    pub fn is_dir(self) -> bool {
+        matches!(self, Self::Directory)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+        }
+    }
+}
+
+impl PartialEq<&str> for ProjectEntryKind {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for ProjectEntryKind {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl From<&str> for ProjectEntryKind {
+    fn from(s: &str) -> Self {
+        if s == "directory" {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProjectEntryKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KindVisitor;
+        impl serde::de::Visitor<'_> for KindVisitor {
+            type Value = ProjectEntryKind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"file\" or \"directory\"")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ProjectEntryKind::from(v))
+            }
+        }
+        deserializer.deserialize_str(KindVisitor)
+    }
+}
+
+impl Serialize for ProjectEntryKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectEntry {
     pub path: String,
-    pub kind: String,
+    #[serde(default)]
+    pub kind: ProjectEntryKind,
     #[serde(default)]
     pub ignored: Option<bool>,
 }
@@ -548,7 +613,7 @@ pub fn auto_merge_badge_label(
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestEntry {
     #[serde(default)]
-    pub stack: Option<PullRequestStackMembership>,
+    pub stack: Option<Box<PullRequestStackMembership>>,
     #[serde(default)]
     pub viewer: Option<String>,
     #[serde(default)]
@@ -566,7 +631,7 @@ pub struct PullRequestEntry {
     #[serde(default)]
     pub url: String,
     #[serde(default)]
-    pub author: Option<PullRequestActor>,
+    pub author: Option<Box<PullRequestActor>>,
     #[serde(default)]
     pub head_branch: String,
     #[serde(default)]
@@ -586,9 +651,9 @@ pub struct PullRequestEntry {
     #[serde(default)]
     pub review_decision: Option<String>,
     #[serde(default)]
-    pub additions: usize,
+    pub additions: u32,
     #[serde(default)]
-    pub deletions: usize,
+    pub deletions: u32,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -604,7 +669,7 @@ pub struct PullRequestEntry {
     #[serde(default)]
     pub auto_merge_method: Option<String>,
     #[serde(default)]
-    pub merge_queue: Option<PullRequestMergeQueueEntry>,
+    pub merge_queue: Option<Box<PullRequestMergeQueueEntry>>,
 }
 
 impl PullRequestEntry {
@@ -1532,5 +1597,30 @@ impl UsageWindowBounds {
         summary.since_day == self.since_day
             && summary.until_day == self.until_day
             && summary.time_zone == self.time_zone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_entry_kind_round_trips_compactly() {
+        let dir: ProjectEntry = serde_json::from_str(
+            r#"{"path":"src","kind":"directory","parentPath":null}"#,
+        )
+        .unwrap();
+        assert!(dir.kind.is_dir());
+        assert_eq!(dir.kind, "directory");
+        assert_eq!(dir.kind.as_str(), "directory");
+
+        let file: ProjectEntry = serde_json::from_str(
+            r#"{"path":"src/main.rs","kind":"file","parentPath":"src"}"#,
+        )
+        .unwrap();
+        assert!(!file.kind.is_dir());
+        assert_eq!(file.kind, "file");
+        assert_eq!(serde_json::to_string(&dir.kind).unwrap(), "\"directory\"");
+        assert_eq!(serde_json::to_string(&file.kind).unwrap(), "\"file\"");
     }
 }

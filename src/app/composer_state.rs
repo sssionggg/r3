@@ -387,19 +387,129 @@ impl AppState {
         self.annotating_image = None;
     }
 
-    pub fn cache_attachment_raw_bytes(&mut self, cache_key: String, bytes: Vec<u8>) {
+    pub fn cache_attachment_raw_bytes(
+        &mut self,
+        cache_key: String,
+        bytes: impl Into<Arc<[u8]>>,
+    ) {
+        const MAX_RAW_ENTRIES: usize = 32;
+        const MAX_RAW_BYTES: usize = 48 * 1024 * 1024;
+
+        let bytes: Arc<[u8]> = bytes.into();
         if bytes.is_empty() {
             return;
         }
-        if !self.attachment_raw_bytes.contains_key(&cache_key) {
-            self.attachment_raw_order.push_back(cache_key.clone());
-        }
+        self.attachment_raw_order.retain(|k| k != &cache_key);
+        self.attachment_raw_order.push_back(cache_key.clone());
         self.attachment_raw_bytes.insert(cache_key, bytes);
-        while self.attachment_raw_order.len() > 32 {
-            if let Some(evict) = self.attachment_raw_order.pop_front() {
-                self.attachment_raw_bytes.remove(&evict);
+
+        loop {
+            let unique_bytes: usize = {
+                let mut seen_ptrs = HashSet::new();
+                self.attachment_raw_bytes
+                    .values()
+                    .filter(|arc| seen_ptrs.insert(Arc::as_ptr(arc) as *const () as usize))
+                    .map(|arc| arc.len())
+                    .sum()
+            };
+            if self.attachment_raw_bytes.len() <= MAX_RAW_ENTRIES
+                && (unique_bytes <= MAX_RAW_BYTES || self.attachment_raw_bytes.len() <= 1)
+            {
+                break;
+            }
+            let Some(evict) = self.attachment_raw_order.pop_front() else {
+                break;
+            };
+            self.attachment_raw_bytes.remove(&evict);
+        }
+    }
+
+    pub fn cache_attachment_preview(&mut self, cache_key: String, image: Image) {
+        const MAX_ATTACHMENT_PREVIEWS: usize = 96;
+
+        self.attachment_preview_order.retain(|k| k != &cache_key);
+        self.attachment_preview_order.push_back(cache_key.clone());
+        self.attachment_previews.insert(cache_key.clone(), image);
+        if self.attachment_previews.len() <= MAX_ATTACHMENT_PREVIEWS {
+            return;
+        }
+
+        let mut pinned: HashSet<String> = HashSet::new();
+        pinned.insert(cache_key);
+        if let Some(key) = self.selected_file_image_key.as_ref() {
+            pinned.insert(key.clone());
+        }
+        if let Some(lb) = self.image_lightbox.as_ref() {
+            pinned.insert(lb.cache_key.clone());
+        }
+        for att in self
+            .composer_attachments
+            .iter()
+            .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
+            .chain(self.composer_drafts.values().flat_map(|c| &c.attachments))
+            .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
+            .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
+        {
+            pinned.insert(att.local_id.clone());
+            if let ComposerAttachmentStatus::Ready(id) = &att.status {
+                pinned.insert(id.clone());
             }
         }
+        let mut active_tids: Vec<String> = Vec::new();
+        if let Some(tid) = self.selected_thread.as_ref() {
+            active_tids.push(tid.clone());
+        }
+        active_tids.extend(self.popout_threads.keys().cloned());
+        if let Some(rp_tid) = self.active_right_panel_thread_id() {
+            active_tids.push(rp_tid.to_owned());
+        }
+        for tid in &active_tids {
+            if let Some(items) = self.timelines.get(tid) {
+                for item in items {
+                    match item {
+                        TimelineItem::UserMessage { attachments, .. } => {
+                            for att in attachments {
+                                if !att.id.is_empty() {
+                                    pinned.insert(att.id.clone());
+                                }
+                            }
+                        }
+                        TimelineItem::ToolCall {
+                            viewed_image_path: Some(path),
+                            ..
+                        } => {
+                            pinned.insert(Self::media_preview_key(tid, path));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut idx = 0;
+        while self.attachment_previews.len() > MAX_ATTACHMENT_PREVIEWS
+            && idx < self.attachment_preview_order.len()
+        {
+            if pinned.contains(&self.attachment_preview_order[idx]) {
+                idx += 1;
+                continue;
+            }
+            if let Some(evict) = self.attachment_preview_order.remove(idx) {
+                self.attachment_previews.remove(&evict);
+                self.requested_asset_previews.remove(&evict);
+                if self.attachment_raw_bytes.remove(&evict).is_some() {
+                    self.attachment_raw_order.retain(|k| k != &evict);
+                }
+            }
+        }
+    }
+
+    pub(super) fn evict_attachment_cache_key(&mut self, key: &str) {
+        self.attachment_previews.remove(key);
+        self.attachment_preview_order.retain(|k| k != key);
+        self.attachment_raw_bytes.remove(key);
+        self.attachment_raw_order.retain(|k| k != key);
+        self.requested_asset_previews.remove(key);
     }
 
     pub fn active_thread_lightbox_images(&self) -> Vec<(String, String)> {
@@ -453,7 +563,7 @@ impl AppState {
             .attachment_raw_bytes
             .get(cache_key)
             .or_else(|| attachment.and_then(|a| a.raw_bytes.as_ref()))
-            .map(|raw| self.image_cache.load_scaled(raw.clone(), 1600.0, 2.0));
+            .map(|raw| self.image_cache.load_scaled(Arc::clone(raw), 1600.0, 2.0));
         let image = hi_res
             .or_else(|| self.attachment_previews.get(cache_key).cloned())
             .or_else(|| attachment.and_then(|a| a.preview.clone()));
@@ -515,17 +625,18 @@ impl AppState {
         let Some(sess) = self.annotating_image.as_ref() else {
             return false;
         };
-        let baked = match sess.bake_png() {
-            Ok(bytes) => bytes,
+        let baked: Arc<[u8]> = match sess.bake_png() {
+            Ok(bytes) => Arc::from(bytes),
             Err(err) => {
                 self.set_error_banner(err);
                 return false;
             }
         };
+        let old_local_id = sess.local_id.clone();
         let Some(att) = self
             .composer_attachments
             .iter_mut()
-            .find(|a| a.local_id == sess.local_id)
+            .find(|a| a.local_id == old_local_id)
         else {
             self.set_error_banner("The original attachment is no longer in the composer.");
             return false;
@@ -533,6 +644,10 @@ impl AppState {
         // local_id is the upload correlation token echoed by the worker. Rotate it for
         // each replacement so a delayed completion cannot update this image or its cache.
         let local_id = format!("annotated-{}", Uuid::new_v4());
+        let old_server_id = match &att.status {
+            ComposerAttachmentStatus::Ready(id) => Some(id.clone()),
+            _ => None,
+        };
         let uploading = self.connection.is_live() && self.bridge.is_some();
         if uploading && let Some(bridge) = self.bridge.as_ref() {
             if !bridge.try_send(ClientCommand::UploadAttachment {
@@ -540,29 +655,33 @@ impl AppState {
                 kind: "image".to_owned(),
                 name: att.name.clone(),
                 mime_type: "image/png".to_owned(),
-                bytes: baked.clone(),
+                bytes: Arc::clone(&baked),
             }) {
                 self.set_error_banner("Could not upload the annotation. Reconnect and try again.");
                 return false;
             }
-            if let ComposerAttachmentStatus::Ready(old_server_id) = &att.status {
+            if let Some(old_server_id) = old_server_id.as_ref() {
                 bridge.send(ClientCommand::DeletePendingAttachment(old_server_id.clone()));
             }
         }
-        let preview = self.image_cache.load_scaled(baked.clone(), 96.0, 2.0);
+        let preview = self.image_cache.load_scaled(Arc::clone(&baked), 96.0, 2.0);
         self.annotating_image = None;
         att.local_id = local_id.clone();
         att.size_bytes = baked.len() as u64;
         att.mime_type = "image/png".to_owned();
         att.preview = Some(preview.clone());
-        att.raw_bytes = Some(baked.clone());
+        att.raw_bytes = Some(Arc::clone(&baked));
         att.status = if uploading {
             ComposerAttachmentStatus::Uploading
         } else {
             ComposerAttachmentStatus::Ready(local_id.clone())
         };
-        self.attachment_previews.insert(local_id.clone(), preview);
-        self.keep_attached_file(&local_id, &baked);
+        self.evict_attachment_cache_key(&old_local_id);
+        if let Some(old_server_id) = old_server_id.as_deref() {
+            self.evict_attachment_cache_key(old_server_id);
+        }
+        self.cache_attachment_preview(local_id.clone(), preview);
+        self.keep_attached_file(&local_id, Arc::clone(&baked));
         self.cache_attachment_raw_bytes(local_id, baked);
         if !uploading {
             self.set_notice_banner("Saved annotated screenshot");
@@ -583,7 +702,7 @@ impl AppState {
                 && (cur.provider_label() != selection.provider_label()
                     || cur.model != selection.model)
             {
-                self.composer_fanout_models.push(cur);
+                self.composer_fanout_models.push(*cur);
             }
             if self.composer_fanout_models.len() < MAX_COMPARE_MODELS {
                 self.composer_fanout_models.push(selection);
@@ -637,7 +756,7 @@ impl AppState {
         };
         self.child_subagent_threads(tid)
             .into_iter()
-            .filter_map(|t| t.pending_runtime_request.as_ref().map(|req| (t, req)))
+            .filter_map(|t| t.pending_runtime_request.as_deref().map(|req| (t, req)))
             .collect()
     }
 
@@ -835,7 +954,10 @@ impl AppState {
     }
 
     fn change_queue(&self, thread_id: String, change: QueueChange) {
-        self.send_live(ClientCommand::ChangeQueue { thread_id, change });
+        self.send_live(ClientCommand::ChangeQueue {
+            thread_id,
+            change: Box::new(change),
+        });
     }
 
     /// Explicitly queues the current composer draft behind the active run (`queue_after_active`).
@@ -887,13 +1009,13 @@ impl AppState {
         self.send_live(ClientCommand::SendMessage {
             thread_id: tid.clone(),
             message_id: msg_id.clone(),
-            draft: MessageDraft {
+            draft: Box::new(MessageDraft {
                 composer: ComposerKind::Main,
                 text: sent,
                 attachments: ready_attachments.clone(),
                 context_threads,
                 fresh_context: false,
-            },
+            }),
             model_selection,
             title_seed,
             dispatch_mode: Some("queue".to_owned()),
@@ -1708,25 +1830,25 @@ impl AppState {
         }
         let kind = if is_image { "image" } else { "file" }.to_owned();
         let local_id = format!("att-{}", Uuid::new_v4());
+        let bytes: Arc<[u8]> = Arc::from(bytes);
         let size_bytes = bytes.len() as u64;
         let preview = if is_image {
-            let img = self.image_cache.load_scaled(bytes.clone(), 96.0, 2.0);
-            self.attachment_previews
-                .insert(local_id.clone(), img.clone());
-            self.cache_attachment_raw_bytes(local_id.clone(), bytes.clone());
+            let img = self.image_cache.load_scaled(Arc::clone(&bytes), 96.0, 2.0);
+            self.cache_attachment_preview(local_id.clone(), img.clone());
+            self.cache_attachment_raw_bytes(local_id.clone(), Arc::clone(&bytes));
             Some(img)
         } else {
             None
         };
 
         if !self.connection.is_live() && self.bridge.is_some() {
-            self.attachment_previews.remove(&local_id);
+            self.evict_attachment_cache_key(&local_id);
             self.error_banner =
                 Some("Connect to a T3 Code server before attaching files.".to_owned());
             return;
         }
-        self.keep_attached_file(&local_id, &bytes);
-        let raw_bytes = is_image.then(|| bytes.clone());
+        self.keep_attached_file(&local_id, Arc::clone(&bytes));
+        let raw_bytes = is_image.then(|| Arc::clone(&bytes));
         let status = if self.connection.is_live() {
             ComposerAttachmentStatus::Uploading
         } else {
@@ -1770,7 +1892,9 @@ impl AppState {
         };
         if let Some(pos) = attachments.iter().position(|a| a.local_id == local_id) {
             let removed = attachments.remove(pos);
+            self.evict_attachment_cache_key(&removed.local_id);
             if let ComposerAttachmentStatus::Ready(server_id) = removed.status {
+                self.evict_attachment_cache_key(&server_id);
                 self.send_live(ClientCommand::DeletePendingAttachment(server_id));
             }
         }
@@ -2147,7 +2271,7 @@ impl AppState {
             };
             side.pinned_at = None;
             side.settled_at = None;
-            side.lineage = Some(ThreadLineage::side_chat_of(&thr));
+            side.lineage = Some(Box::new(ThreadLineage::side_chat_of(&thr)));
             let mut items = Vec::new();
             let had_prompt = trimmed_prompt.is_some();
             if let Some(p) = trimmed_prompt {
@@ -2372,12 +2496,12 @@ impl AppState {
             project_id: thread.project_id,
             title,
             generate_title,
-            model_selection: model_selection.unwrap_or(thread.model_selection),
+            model_selection: model_selection.unwrap_or(*thread.model_selection),
             runtime_mode: thread.runtime_mode,
             interaction_mode: thread.interaction_mode,
             use_worktree,
             worktree_base_ref,
-            group: thread.group,
+            group: thread.group.map(|g| *g),
             initial_prompt: Some(draft.text),
             initial_message_id: Some(message_id),
             attachments: draft.attachments,
@@ -2503,13 +2627,13 @@ impl AppState {
                     message_id.clone(),
                     draft,
                     title_seed,
-                    model_selection,
+                    model_selection.map(|m| *m),
                 );
             } else {
                 self.send_live(ClientCommand::SendMessage {
                     thread_id: thread_id.to_owned(),
                     message_id: message_id.clone(),
-                    draft,
+                    draft: Box::new(draft),
                     model_selection,
                     title_seed,
                     dispatch_mode: None,
@@ -2634,8 +2758,8 @@ impl AppState {
             entry.attachments = draft.attachments.clone();
             self.send_live(ClientCommand::EditQueuedRun {
                 thread_id,
-                previous,
-                draft,
+                previous: Box::new(previous),
+                draft: Box::new(draft),
             });
             return true;
         }
@@ -2722,13 +2846,13 @@ impl AppState {
                         msg_id,
                         draft,
                         title_seed,
-                        model_selection,
+                        model_selection.map(|m| *m),
                     );
                 } else {
                     self.send_live(ClientCommand::SendMessage {
                         thread_id,
                         message_id: msg_id,
-                        draft,
+                        draft: Box::new(draft),
                         model_selection,
                         title_seed,
                         dispatch_mode: None,
@@ -2952,7 +3076,7 @@ impl AppState {
         }) else {
             return;
         };
-        self.sync_thread_model(tid, selection);
+        self.sync_thread_model(tid, *selection);
     }
 
     pub fn set_active_model_option_str(&mut self, option_id: &str, value: String) {
@@ -2973,7 +3097,7 @@ impl AppState {
         }) else {
             return;
         };
-        self.sync_thread_model(tid, selection);
+        self.sync_thread_model(tid, *selection);
     }
 
     pub fn toggle_active_model_option_bool(&mut self, option_id: &str, default_val: bool) {
@@ -2996,10 +3120,10 @@ impl AppState {
             );
             return;
         }
-        let current_sel = self.thread_by_id(tid).map(|t| t.model_selection.clone());
+        let current_sel = self.thread_by_id(tid).map(|t| (*t.model_selection).clone());
         let resolved = self.resolve_sticky_model_selection(selection, current_sel.as_ref());
         if let Some(thr) = self.thread_by_id_mut(tid) {
-            thr.model_selection = resolved.clone();
+            *thr.model_selection = resolved.clone();
         }
         self.sync_thread_model(tid, resolved);
         if self.selected_thread.as_deref() == Some(tid) {

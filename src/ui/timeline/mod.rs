@@ -110,52 +110,30 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             started_at.hash(h);
             updated_at.hash(h);
         }
-        TimelineItem::CommandExecution {
-            id,
-            title,
-            command,
-            description,
-            output,
-            output_from,
-            exit_code,
-            running,
-            started_at,
-            updated_at,
-        } => {
-            id.hash(h);
-            title.hash(h);
-            command.hash(h);
-            description.hash(h);
-            output.as_deref().map(fnv1a_str).hash(h);
-            output.as_deref().map(str::len).hash(h);
-            output_from.hash(h);
-            exit_code.hash(h);
-            running.hash(h);
-            started_at.hash(h);
-            updated_at.hash(h);
+        TimelineItem::CommandExecution(cmd) => {
+            cmd.id.hash(h);
+            cmd.title.hash(h);
+            cmd.command.hash(h);
+            cmd.description.hash(h);
+            cmd.output.as_deref().map(fnv1a_str).hash(h);
+            cmd.output.as_deref().map(str::len).hash(h);
+            cmd.output_from.hash(h);
+            cmd.exit_code.hash(h);
+            cmd.running.hash(h);
+            cmd.started_at.hash(h);
+            cmd.updated_at.hash(h);
         }
-        TimelineItem::FileChange {
-            id,
-            file_name,
-            additions,
-            deletions,
-            diff_str,
-            old_str,
-            new_str,
-            diff_from,
-            started_at,
-            updated_at,
-        } => {
-            id.hash(h);
-            file_name.hash(h);
-            additions.hash(h);
-            deletions.hash(h);
-            diff_str.as_deref().map(fnv1a_str).hash(h);
-            old_str.as_deref().map(fnv1a_str).hash(h);
-            new_str.as_deref().map(fnv1a_str).hash(h);
-            diff_from.hash(h);
-            started_at.hash(h);
-            updated_at.hash(h);
+        TimelineItem::FileChange(fc) => {
+            fc.id.hash(h);
+            fc.file_name.hash(h);
+            fc.additions.hash(h);
+            fc.deletions.hash(h);
+            fc.diff_str.as_deref().map(fnv1a_str).hash(h);
+            fc.old_str.as_deref().map(fnv1a_str).hash(h);
+            fc.new_str.as_deref().map(fnv1a_str).hash(h);
+            fc.diff_from.hash(h);
+            fc.started_at.hash(h);
+            fc.updated_at.hash(h);
         }
         TimelineItem::ToolCall {
             id,
@@ -211,22 +189,14 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
                 st.status.hash(h);
             }
         }
-        TimelineItem::ApprovalRequest {
-            id,
-            request_id,
-            request_kind,
-            options,
-            prompt,
-            reason,
-            status,
-        } => {
-            id.hash(h);
-            request_id.hash(h);
-            request_kind.hash(h);
-            options.hash(h);
-            prompt.hash(h);
-            reason.hash(h);
-            status.hash(h);
+        TimelineItem::ApprovalRequest(req) => {
+            req.id.hash(h);
+            req.request_id.hash(h);
+            req.request_kind.hash(h);
+            req.options.hash(h);
+            req.prompt.hash(h);
+            req.reason.hash(h);
+            req.status.hash(h);
         }
         TimelineItem::UserInputRequest {
             id,
@@ -243,35 +213,20 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             response_mode.hash(h);
             answered_map.hash(h);
         }
-        TimelineItem::Subagent {
-            id,
-            subagent_id,
-            title,
-            status,
-            driver,
-            provider_instance_id,
-            origin,
-            child_thread_id,
-            progress,
-            summary,
-            started_at,
-            completed_at,
-            updated_at,
-            ..
-        } => {
-            id.hash(h);
-            subagent_id.hash(h);
-            title.hash(h);
-            status.hash(h);
-            driver.hash(h);
-            provider_instance_id.hash(h);
-            origin.hash(h);
-            child_thread_id.hash(h);
-            progress.hash(h);
-            summary.hash(h);
-            started_at.hash(h);
-            completed_at.hash(h);
-            updated_at.hash(h);
+        TimelineItem::Subagent(sub) => {
+            sub.id.hash(h);
+            sub.subagent_id.hash(h);
+            sub.title.hash(h);
+            sub.status.hash(h);
+            sub.driver.hash(h);
+            sub.provider_instance_id.hash(h);
+            sub.origin.hash(h);
+            sub.child_thread_id.hash(h);
+            sub.progress.hash(h);
+            sub.summary.hash(h);
+            sub.started_at.hash(h);
+            sub.completed_at.hash(h);
+            sub.updated_at.hash(h);
         }
         TimelineItem::Checkpoint {
             id,
@@ -299,40 +254,23 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             before_tokens.hash(h);
             after_tokens.hash(h);
         }
-        TimelineItem::SecretRequest {
-            id,
-            label,
-            reason,
-            url,
-            placeholder,
-            delivery,
-            fields,
-            status,
-        } => {
-            id.hash(h);
-            label.hash(h);
-            reason.hash(h);
-            url.hash(h);
-            placeholder.hash(h);
-            delivery.hash(h);
-            fields.hash(h);
-            status.hash(h);
+        TimelineItem::SecretRequest(req) => {
+            req.id.hash(h);
+            req.label.hash(h);
+            req.reason.hash(h);
+            req.url.hash(h);
+            req.placeholder.hash(h);
+            req.delivery.hash(h);
+            req.fields.hash(h);
+            req.status.hash(h);
         }
-        TimelineItem::LinkRequest {
-            id,
-            label,
-            hint,
-            reason,
-            requested_access,
-            status,
-            ..
-        } => {
-            id.hash(h);
-            label.hash(h);
-            hint.hash(h);
-            reason.hash(h);
-            requested_access.hash(h);
-            status.hash(h);
+        TimelineItem::LinkRequest(req) => {
+            req.id.hash(h);
+            req.label.hash(h);
+            req.hint.hash(h);
+            req.reason.hash(h);
+            req.requested_access.hash(h);
+            req.status.hash(h);
         }
         TimelineItem::HandoffRequest {
             id,
@@ -394,6 +332,7 @@ pub(super) fn hash_timeline_global_interactive_state<H: Hasher + Default>(s: &Ap
     s.persisted.compact_chat.hash(h);
     s.can("orchestration:operate").hash(h);
     s.can("access:write").hash(h);
+    s.can("source-control:write").hash(h);
     s.selected_thread.as_deref().and_then(|id| s.terminal_command_cwd(id)).hash(h);
     s.can_respond().hash(h);
     s.selected_thread.hash(h);
@@ -463,21 +402,22 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
             1u8.hash(h);
             id.hash(h);
         }
-        if has_expanded_wg && item.is_work_item() {
-            // Work groups are keyed `wg-{first_item_id}` (or raw id).
+        if has_expanded_wg {
+            // Work groups are keyed `wg-{first_item_id}` (or raw id, e.g. SystemNotice).
             if s.expanded_work_groups.contains(id) {
                 2u8.hash(h);
                 id.hash(h);
-            } else {
-                let wg = format!("wg-{id}");
-                if s.expanded_work_groups.contains(&wg) {
-                    3u8.hash(h);
-                    id.hash(h);
-                }
+            } else if item.is_work_item()
+                && s.expanded_work_groups
+                    .iter()
+                    .any(|g| g.strip_prefix("wg-") == Some(id))
+            {
+                3u8.hash(h);
+                id.hash(h);
             }
         }
         match item {
-            TimelineItem::CommandExecution { .. } => {
+            TimelineItem::CommandExecution(_) => {
                 if has_expanded_cmd && s.expanded_commands.contains(id) {
                     4u8.hash(h);
                     id.hash(h);
@@ -489,6 +429,13 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                 if has_expanded_out && s.expanded_command_outputs.contains(id) {
                     6u8.hash(h);
                     id.hash(h);
+                }
+                if let Some(cb) = copied_code
+                    && (cb.strip_prefix("cmd-log:") == Some(id)
+                        || cb.strip_prefix("cmd-output:") == Some(id))
+                {
+                    11u8.hash(h);
+                    cb.hash(h);
                 }
             }
             TimelineItem::Reasoning { .. } => {
@@ -569,7 +516,7 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                     v.is_native_mounted().hash(h);
                 }
             }
-            TimelineItem::SecretRequest { .. } => {
+            TimelineItem::SecretRequest(_) => {
                 has_secret_req = true;
             }
             _ => {}
@@ -679,9 +626,11 @@ fn hash_live_subagent<H: Hasher>(
     item: &TimelineItem,
     h: &mut H,
 ) -> bool {
-    let TimelineItem::Subagent { subagent_id, status, child_thread_id, .. } = item else {
+    let TimelineItem::Subagent(sub) = item else {
         return false;
     };
+    let (subagent_id, status, child_thread_id) =
+        (&sub.subagent_id, &sub.status, &sub.child_thread_id);
     let live_rec =
         s.subagent_record_for(parent_id, subagent_id.as_deref(), child_thread_id.as_deref());
     if let Some(rec) = live_rec {
@@ -729,9 +678,9 @@ fn append_completed_timeline_slice(
             }
             let group_slice: Vec<&TimelineItem> = slice[start..idx].iter().collect();
             container = container.child(render_completed_work_group(s, feed, &group_slice, k));
-        } else if matches!(slice[idx], TimelineItem::Subagent { .. }) {
+        } else if matches!(slice[idx], TimelineItem::Subagent(_)) {
             let start = idx;
-            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent { .. }) {
+            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent(_)) {
                 idx += 1;
             }
             container =
@@ -844,10 +793,10 @@ fn append_active_timeline_slice(
                     }
                 }
             }
-        } else if matches!(active_slice[aidx], TimelineItem::Subagent { .. }) {
+        } else if matches!(active_slice[aidx], TimelineItem::Subagent(_)) {
             let start = aidx;
             while aidx < active_slice.len()
-                && matches!(active_slice[aidx], TimelineItem::Subagent { .. })
+                && matches!(active_slice[aidx], TimelineItem::Subagent(_))
             {
                 aidx += 1;
             }

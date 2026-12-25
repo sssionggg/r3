@@ -110,12 +110,14 @@ impl Series {
     }
 }
 
-fn set_weekly_hover(s: &mut AppState, idx: Option<usize>) {
+fn set_weekly_hover(s: &mut AppState, idx: Option<usize>) -> bool {
     if let Some(report) = &mut s.recaps.report
         && report.hover_day != idx
     {
         report.hover_day = idx;
+        return true;
     }
+    false
 }
 
 /// The week, a cluster of bars a day. Pointing at a day reads out its values above the plot.

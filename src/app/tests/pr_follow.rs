@@ -13,7 +13,7 @@ use crate::client::ClientCommand;
 use crate::protocol::PullRequestRefresh;
 
 fn refresh(value: serde_json::Value) -> ClientEvent {
-    ClientEvent::PullRequestsChanged(PullRequestRefresh::from_wire(&value).unwrap())
+    ClientEvent::PullRequestsChanged(Box::new(PullRequestRefresh::from_wire(&value).unwrap()))
 }
 
 fn about(number: u64, reason: &str) -> ClientEvent {

@@ -70,18 +70,18 @@ fn recap_uses_local_mornings_and_the_last_complete_calendar_week() {
         ..test_thread(id, "", "")
     };
     let mut late = thread("late", "2027-01-01T02:30:00+08:00");
-    late.latest_visible_message = Some(crate::protocol::LatestVisibleMessage {
+    late.latest_visible_message = Some(Box::new(crate::protocol::LatestVisibleMessage {
         role: "assistant".into(),
         text: "Next day's activity".into(),
         updated_at: "2027-01-01T08:00:00+08:00".into(),
-    });
+    }));
     s.threads = vec![
         thread("too early", "2026-12-30T20:59:59Z"),
         thread("start", "2026-12-30T21:00:00Z"),
         late.clone(),
         thread("end", "2026-12-31T21:00:00Z"),
         ThreadShell {
-            delegated_from: Some(serde_json::json!({})),
+            delegated_from: true,
             ..thread("child", "2026-12-31T12:00:00Z")
         },
         thread("draft", "2026-12-31T14:00:00Z"),
@@ -145,7 +145,7 @@ fn recap_ignores_late_usage_and_preserves_the_chart() {
     ));
     s.apply_event(ClientEvent::RecapUsageLoaded {
         id,
-        summary: Some(summary),
+        summary: Some(Box::new(summary)),
     });
     assert!(matches!(
         s.recaps.report.as_ref().unwrap().usage,
@@ -182,7 +182,7 @@ fn recap_opens_from_wake_and_usage_and_routes_to_pending_work() {
     assert!(rt.find("weekly-activity").is_some());
     rt.update(|s, _| {
         s.recaps.report.as_mut().unwrap().usage =
-            RecapUsage::Ready(Box::new(s.usage_summary.clone()))
+            RecapUsage::Ready(Box::new((*s.usage_summary).clone()))
     });
     rt.frame(0.02);
     assert!(rt.find("weekly-tokens").is_some());
@@ -264,7 +264,7 @@ fn recaps_wait_for_full_data_then_reveal_and_cache_for_reopen() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::RecapUsageLoaded {
             id: weekly_id,
-            summary: Some(weekly_summary.clone()),
+            summary: Some(Box::new(weekly_summary.clone())),
         });
     });
     rt.frame(0.02);
@@ -316,7 +316,7 @@ fn recaps_wait_for_full_data_then_reveal_and_cache_for_reopen() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::RecapUsageLoaded {
             id: daily_id,
-            summary: Some(daily_summary.clone()),
+            summary: Some(Box::new(daily_summary.clone())),
         });
     });
     rt.frame(0.08);
@@ -797,7 +797,7 @@ fn weekly_work_ignores_locally_inferred_completion_times() {
     s.threads = vec![ThreadShell {
         latest_run_id: Some("overnight".into()),
         latest_run_started_at: Some("2026-12-14T23:00:00Z".into()),
-        latest_run_completed_at: Some(observed.clone()),
+        latest_run_completed_at: Some(Box::<str>::from(observed.as_str())),
         ..test_thread("sleep", "", "")
     }]
     .into();
@@ -840,7 +840,7 @@ fn usage_activity_tracks_the_selected_window_even_without_provider_data() {
     use crate::protocol::{Prompt, RunInterval, ThreadActivity};
     let mut s = connected();
     s.switch_tab(WorkspaceTab::Usage);
-    s.usage_summary = UsageSummary::default();
+    s.usage_summary = std::sync::Arc::new(UsageSummary::default());
     let now = jiff::Timestamp::now().as_millisecond();
     let mut activity = ThreadActivity::default();
     for age in [0, 4, 20, 80, 95] {
@@ -976,10 +976,10 @@ fn usage_activity_splits_time_at_local_midnight_and_hourly_window_edges() {
 fn usage_activity_uses_current_sessions_and_fits_small_windows() {
     let mut s = connected();
     apply_scene(&mut s, "usage-activity");
-    let mut stale = s.usage_summary.clone();
+    let mut stale = (*s.usage_summary).clone();
     stale.since_day = "2026-11-19".into();
     stale.sources.clear();
-    s.apply_event(ClientEvent::UsageSummaryLoaded(stale));
+    s.apply_event(ClientEvent::UsageSummaryLoaded(Box::new(stale)));
     assert_eq!(s.usage_summary.distinct_sessions(), 47);
     let rt = mount_sized(s, 700.0, 820.0);
     assert!(shows_text(&rt, "47"));
@@ -999,7 +999,7 @@ fn usage_activity_uses_current_sessions_and_fits_small_windows() {
 fn wake_recap_survives_offline_wake_and_same_env_reconnect_and_refreshes_threads() {
     let reconnect_event = |s: &AppState| ClientEvent::Connected {
         base_url: "http://localhost".into(),
-        descriptor: s.environment.clone(),
+        descriptor: Box::new(s.environment.clone()),
         bearer_token: String::new(),
         ws_live: true,
         paired_over_https: false,

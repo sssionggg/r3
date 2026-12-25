@@ -12,7 +12,7 @@ use super::harness::{
 };
 use super::integrity::apply;
 use super::*;
-use crate::client::{ClientCommand, MessageDraft};
+use crate::client::ClientCommand;
 use crate::composer_md::to_markdown;
 use crate::protocol::{
     BranchCommit, BranchCommits, DiffScope, LineNote, ProjectEntry, split_line_notes,
@@ -310,7 +310,7 @@ fn a_message_that_comes_back_brings_its_comments() {
         write(s, "Look");
         assert!(s.submit_composer());
     });
-    let (message_id, draft): (String, MessageDraft) = commands(&sent)
+    let (message_id, draft) = commands(&sent)
         .into_iter()
         .find_map(|command| match command {
             ClientCommand::SendMessage { message_id, draft, .. } => Some((message_id, draft)),
@@ -338,7 +338,11 @@ fn files_are(rt: &mut Runtime<AppState>, paths: &[&str]) {
 fn entries(paths: &[&str]) -> Vec<ProjectEntry> {
     let entry = |path: &&str| ProjectEntry {
         path: path.trim_end_matches('/').to_owned(),
-        kind: if path.ends_with('/') { "directory" } else { "file" }.to_owned(),
+        kind: if path.ends_with('/') {
+            crate::protocol::ProjectEntryKind::Directory
+        } else {
+            crate::protocol::ProjectEntryKind::File
+        },
         ignored: None,
     };
     paths.iter().map(entry).collect()

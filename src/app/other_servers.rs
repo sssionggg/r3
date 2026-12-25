@@ -432,11 +432,11 @@ impl AppState {
             (Way::Direct(cfg), ..) => bridge.send(ClientCommand::Connect(cfg)),
             (Way::Cloud { .. }, Some(account), Some(dpop_key)) => {
                 bridge.send(ClientCommand::ConnectT3ConnectEnvironment {
-                    account,
+                    account: Box::new(account),
                     dpop_key,
                     environment_id: id,
                     label: name,
-                    cached_session,
+                    cached_session: cached_session.map(Box::new),
                 });
             }
             (Way::Cloud { .. }, ..) => {
@@ -544,7 +544,7 @@ impl AppState {
                 return;
             }
             ClientEvent::ProjectUpdated(project) => {
-                super::upsert_by(&mut server.projects, project, |a, b| a.id == b.id);
+                super::upsert_by(&mut server.projects, *project, |a, b| a.id == b.id);
                 return;
             }
             ClientEvent::ProjectsEnriched(projects) => {

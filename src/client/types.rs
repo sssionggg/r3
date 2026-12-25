@@ -12,7 +12,8 @@ use crate::ssh::{ActiveSshTunnelInfo, DiscoveredSshHost, SshTunnelTarget};
 use crate::protocol::{
     BranchCommits, BrowserNews, BrowserTab, BrowserTabList, DiffScope, LocalSite,
     AuthAccessSnapshot, AuthClientSession, AuthPairingCredentialResult, AuthPairingLink,
-    AuthSessionState, ChatAttachmentSummary, CommandOutputFrame, EnvironmentDescriptor,
+    AuthSessionState, CachedThreadPage, ChatAttachmentSummary, CommandOutputFrame,
+    EnvironmentDescriptor,
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareResult, HostPressure, IssueDetail, IssueListResult, MergeOutcome,
     ModelSelection, PeerLinkSummary, ProjectCloneStartResult, ProjectContentMatch,
     ProjectCreateNewResult, ProjectEntry, ProjectShell, PullRequestActivity, PullRequestChecks,
@@ -21,7 +22,6 @@ use crate::protocol::{
     RunStopChange, RunStops,
     ScheduledTaskListResult, ServerConfigSnapshot, ServerProviderWorkspaceSnapshot, ShellSnapshot,
     SourceControlDiscoveryResult, SourceControlRepositoryInfo, TerminalListNews, ThreadChange,
-    ThreadDetailSnapshot,
     ThreadGroup, ThreadSearchMatch, ThreadShell, TimelineItem, TurnItemDetail, UsageSummary, UsageWindowBounds, VcsRef,
     VcsStatus, WorkflowRunsSnapshot, WorktreeSetupSnapshot,
 };
@@ -152,7 +152,7 @@ pub struct TerminalAttach {
 pub struct FileSave {
     pub cwd: String,
     pub relative_path: String,
-    pub contents: String,
+    pub contents: Arc<str>,
     /// Revisions of the texts this may replace, or `None` to replace any.
     pub replaces: Option<Vec<String>>,
 }
@@ -280,11 +280,11 @@ pub enum ClientCommand {
         dpop_key: Arc<DpopKeyPair>,
     },
     ConnectT3ConnectEnvironment {
-        account: PersistedCloudAccount,
+        account: Box<PersistedCloudAccount>,
         dpop_key: Arc<DpopKeyPair>,
         environment_id: String,
         label: String,
-        cached_session: Option<PersistedConnectHostSession>,
+        cached_session: Option<Box<PersistedConnectHostSession>>,
     },
     /// Reads `GET /api/connect/link-state` on the active host to discover whether it can be linked to T3 Connect.
     FetchHostCloudLinkState,
@@ -351,8 +351,8 @@ pub enum ClientCommand {
     SendMessage {
         thread_id: String,
         message_id: String,
-        draft: MessageDraft,
-        model_selection: Option<ModelSelection>,
+        draft: Box<MessageDraft>,
+        model_selection: Option<Box<ModelSelection>>,
         title_seed: Option<String>,
         /// Optional dispatch mode (`"queue"`, `"steer"`, or `None` for default `start_immediately`).
         dispatch_mode: Option<String>,
@@ -360,13 +360,13 @@ pub enum ClientCommand {
     },
     ChangeQueue {
         thread_id: String,
-        change: QueueChange,
+        change: Box<QueueChange>,
     },
     EditQueuedRun {
         thread_id: String,
         /// The entry before the edit, which the queue shows again if the edit fails.
-        previous: QueuedRunItem,
-        draft: MessageDraft,
+        previous: Box<QueuedRunItem>,
+        draft: Box<MessageDraft>,
     },
     SubscribeWorktreeSetup {
         thread_id: String,
@@ -384,7 +384,7 @@ pub enum ClientCommand {
         kind: String,
         name: String,
         mime_type: String,
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
     },
     DeletePendingAttachment(String),
     FetchAssetImage {
@@ -464,7 +464,7 @@ pub enum ClientCommand {
         initial_prompt: Option<String>,
         /// Whether the user typed the prompt, so that it goes back to them if this fails.
         from_composer: bool,
-        model_selection: Option<ModelSelection>,
+        model_selection: Option<Box<ModelSelection>>,
         runtime_mode: Option<String>,
     },
     SubscribeSideThread(String),
@@ -659,7 +659,7 @@ pub enum ClientCommand {
         tab_id: String,
     },
     /// Watches the page on screen instead of the one watched before.
-    WatchBrowserTab(Option<BrowserWatch>),
+    WatchBrowserTab(Option<Box<BrowserWatch>>),
     WatchLocalSites(bool),
     /// Answers a page that asks for files. With none, it gets none.
     GiveBrowserFiles {
@@ -833,7 +833,7 @@ pub enum ClientCommand {
     RunScheduledTaskNow(String),
     DeleteScheduledTask(String),
     LoadUsageSummary {
-        bounds: UsageWindowBounds,
+        bounds: Box<UsageWindowBounds>,
         await_refresh: bool,
         recap_id: Option<uuid::Uuid>,
     },
@@ -855,7 +855,7 @@ pub enum ClientEvent {
     SshHostsDiscovered(Vec<DiscoveredSshHost>),
     SshTunnelUpdated(Option<ActiveSshTunnelInfo>),
     SshPasswordPrompt {
-        target: SshTunnelTarget,
+        target: Box<SshTunnelTarget>,
         destination: String,
         prompt: String,
         auth_mode: AuthMode,
@@ -865,7 +865,7 @@ pub enum ClientEvent {
     Connected {
         base_url: String,
         bearer_token: String,
-        descriptor: EnvironmentDescriptor,
+        descriptor: Box<EnvironmentDescriptor>,
         ws_live: bool,
         paired_over_https: bool,
         via_t3_connect: bool,
@@ -886,7 +886,7 @@ pub enum ClientEvent {
         label: String,
         detail: String,
     },
-    ConnectHostSessionCached(PersistedConnectHostSession),
+    ConnectHostSessionCached(Box<PersistedConnectHostSession>),
     ConnectHostSessionCleared(String),
     ConnectApprovalPending {
         environment_id: String,
@@ -909,7 +909,7 @@ pub enum ClientEvent {
         cwd: String,
         fresh: bool,
         token: u64,
-        snapshot: Option<ServerProviderWorkspaceSnapshot>,
+        snapshot: Option<Box<ServerProviderWorkspaceSnapshot>>,
         failed: bool,
     },
     HostPressureUpdated(HostPressure),
@@ -917,7 +917,7 @@ pub enum ClientEvent {
     IdleThreadSnapshotCached {
         environment_id: String,
         thread_id: String,
-        detail: Box<ThreadDetailSnapshot>,
+        page: Arc<CachedThreadPage>,
     },
     /// Monotonic sequence update from WS thread snapshots/events so revisiting a loaded thread
     /// always resumes incrementally via `afterSequence`.
@@ -958,7 +958,7 @@ pub enum ClientEvent {
         name: String,
         publish_provider: Option<String>,
         publish_owner: Option<String>,
-        result: Result<ProjectCreateNewResult, String>,
+        result: Result<Box<ProjectCreateNewResult>, String>,
     },
     RepositoryPublished {
         provider: String,
@@ -971,7 +971,7 @@ pub enum ClientEvent {
     },
     ProjectCloneStarted {
         request_id: u64,
-        result: Result<ProjectCloneStartResult, String>,
+        result: Result<Box<ProjectCloneStartResult>, String>,
     },
     ShellLoaded(ShellSnapshot),
     /// The list of threads has everything that happened while the connection was down.
@@ -983,7 +983,7 @@ pub enum ClientEvent {
     },
     ProjectsEnriched(Vec<ProjectShell>),
     ArchivedThreadsLoaded(Vec<ThreadShell>),
-    ProjectUpdated(ProjectShell),
+    ProjectUpdated(Box<ProjectShell>),
     ProjectRemoved(String),
     ThreadUpdated(Box<ThreadShell>),
     ThreadPatched {
@@ -999,18 +999,18 @@ pub enum ClientEvent {
     MessageDispatchFailed {
         thread_id: String,
         message_id: String,
-        draft: MessageDraft,
+        draft: Box<MessageDraft>,
         error: String,
     },
     QueuedRunEditFailed {
         thread_id: String,
-        previous: QueuedRunItem,
-        draft: MessageDraft,
+        previous: Box<QueuedRunItem>,
+        draft: Box<MessageDraft>,
         error: String,
     },
     QueueChangeFailed {
         thread_id: String,
-        change: QueueChange,
+        change: Box<QueueChange>,
         error: String,
     },
     ThreadForked {
@@ -1075,7 +1075,7 @@ pub enum ClientEvent {
     },
     WorktreeSetupUpdated {
         thread_id: String,
-        snapshot: Option<WorktreeSetupSnapshot>,
+        snapshot: Option<Box<WorktreeSetupSnapshot>>,
     },
     ThreadHistoryPageLoaded {
         thread_id: String,
@@ -1098,7 +1098,7 @@ pub enum ClientEvent {
     },
     ThreadItemUpserted {
         thread_id: String,
-        item: TimelineItem,
+        item: Box<TimelineItem>,
         run_id: Option<String>,
     },
     ThreadItemRemoved {
@@ -1152,7 +1152,7 @@ pub enum ClientEvent {
     TurnItemLoaded {
         item_id: String,
         /// `None` when the server no longer has the item.
-        result: Result<Option<TurnItemDetail>, String>,
+        result: Result<Option<Box<TurnItemDetail>>, String>,
     },
     /// Part of the thread's changes: any scope but all of them.
     ScopedDiffFinished {
@@ -1241,7 +1241,7 @@ pub enum ClientEvent {
     },
     VcsStatusLoaded {
         cwd: String,
-        status: VcsStatus,
+        status: Box<VcsStatus>,
     },
     VcsStatusFailed {
         cwd: String,
@@ -1286,7 +1286,7 @@ pub enum ClientEvent {
     BrowserTabsChanged(Vec<BrowserNews>),
     BrowserTabOpened {
         thread_id: String,
-        result: Result<BrowserTab, String>,
+        result: Result<Box<BrowserTab>, String>,
     },
     /// From the page that is being watched as `watch`.
     BrowserPage {
@@ -1300,9 +1300,9 @@ pub enum ClientEvent {
         result: Result<(), String>,
     },
     AuthAccessSnapshotLoaded(AuthAccessSnapshot),
-    AuthClientUpserted(AuthClientSession),
+    AuthClientUpserted(Box<AuthClientSession>),
     AuthClientRemoved(String),
-    AuthPairingLinkUpserted(AuthPairingLink),
+    AuthPairingLinkUpserted(Box<AuthPairingLink>),
     AuthPairingLinkRemoved(String),
     PairingCodeCreated(AuthPairingCredentialResult),
     PeerLinksLoaded(Vec<PeerLinkSummary>),
@@ -1334,7 +1334,7 @@ pub enum ClientEvent {
         detail: Box<PullRequestDetail>,
     },
     /// The server says that pull requests changed.
-    PullRequestsChanged(PullRequestRefresh),
+    PullRequestsChanged(Box<PullRequestRefresh>),
     /// `None` when this host has no way to read them by themselves.
     PullRequestChecksLoaded {
         key: String,
@@ -1420,15 +1420,15 @@ pub enum ClientEvent {
         id: String,
         result: Result<Option<Box<crate::protocol::ScheduledTaskSummary>>, String>,
     },
-    UsageSummaryLoaded(UsageSummary),
+    UsageSummaryLoaded(Box<UsageSummary>),
     UsageSummaryFailed {
-        bounds: UsageWindowBounds,
+        bounds: Box<UsageWindowBounds>,
         error: String,
     },
     ProviderLimitsRefreshed(Result<(), String>),
     RecapUsageLoaded {
         id: uuid::Uuid,
-        summary: Option<UsageSummary>,
+        summary: Option<Box<UsageSummary>>,
     },
     Notice(String),
     Error(String),

@@ -74,23 +74,23 @@ fn preview_servers(s: &mut AppState, dark: bool) {
     build.projects = vec![project("proj-ios", "acme/ios-app"), project("proj-infra", "acme/infra")];
     let thread = |id: &str, project: &str, title: &str, status: &str, at: &str| {
         let mut thread = demo_thread(id, project, title, status, at);
-        thread.latest_run_completed_at = status.is_empty().then(|| at.to_owned());
+        thread.latest_run_completed_at = status.is_empty().then(|| Box::<str>::from(at));
         thread
     };
     let mut asks =
         thread("far-asks", "proj-infra", "Move the backups to the new region", "waiting", "2026-12-18T04:25:00Z");
-    asks.pending_runtime_request = Some(PendingRuntimeRequestSummary {
+    asks.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-far".to_owned(),
         request_kind: Some("command_execution".to_owned()),
-    });
+    }));
     let mut runs = thread("far-runs", "proj-ios", "Archive and upload build 412", "running", "2026-12-18T04:10:00Z");
-    runs.latest_run_started_at = Some("2026-12-18T04:10:00Z".to_owned());
+    runs.latest_run_started_at = Some("2026-12-18T04:10:00Z".into());
     let done = thread("far-done", "proj-ios", "Fix the crash when a photo is shared", "", "2026-12-18T03:40:00Z");
     s.persisted.thread_last_visited_at.insert(done.id.clone(), "2026-12-18T02:00:00Z".to_owned());
     let mut pinned = thread("far-pinned", "proj-infra", "On-call notes", "", "2026-12-17T09:00:00Z");
-    pinned.pinned_at = Some("2026-12-10T09:00:00Z".to_owned());
+    pinned.pinned_at = Some("2026-12-10T09:00:00Z".into());
     let mut settled = thread("far-settled", "proj-ios", "Dark mode for the widgets", "", "2026-12-16T09:00:00Z");
-    settled.settled_at = Some("2026-12-17T21:00:00Z".to_owned());
+    settled.settled_at = Some("2026-12-17T21:00:00Z".into());
     build.threads = vec![asks, runs, done, pinned, settled];
     let mut laptop = OtherServer::new("env-laptop".to_owned(), "Travel laptop".to_owned());
     laptop.reach = Reach::Offline;
@@ -167,7 +167,7 @@ fn page_says(s: &mut AppState, news: PageEvent) {
 
 fn page_tells(s: &mut AppState, said: serde_json::Value) {
     if let Some(news) = PageNews::from_text(&said.to_string()) {
-        page_says(s, PageEvent::News(news));
+        page_says(s, PageEvent::News(Box::new(news)));
     }
 }
 
@@ -383,7 +383,7 @@ fn pr_link_snap(
         url: format!("https://github.com/{repo}/pull/{number}"),
         source: "created".to_owned(),
         linked_at: linked_at.to_owned(),
-        snapshot: Some(snapshot),
+        snapshot: Some(Box::new(snapshot)),
     }
 }
 
@@ -432,13 +432,13 @@ fn side_chat_thread(
     updated_at: &str,
 ) -> ThreadShell {
     ThreadShell {
-        lineage: Some(ThreadLineage {
+        lineage: Some(Box::new(ThreadLineage {
             parent_thread_id: Some(parent_id.to_owned()),
             relationship_to_parent: Some("side_chat".to_owned()),
             root_thread_id: Some(parent_id.to_owned()),
             side_chat: Some(true),
             ..Default::default()
-        }),
+        })),
         ..demo_thread(id, project_id, title, status, updated_at)
     }
 }
@@ -536,17 +536,17 @@ fn setup_electron_parity_chat(s: &mut AppState) {
     parent.id = "thr-perf-root".to_owned();
     parent.title = "Improve Performance by 10x".to_owned();
     parent.status = "idle".to_owned();
-    parent.group = Some(grp);
+    parent.group = Some(Box::new(grp));
     let mut child1 = parent.clone();
     child1.id = "thr-perf-c1".to_owned();
     child1.title = "Review delta updates for top 5 caches".to_owned();
-    child1.lineage = Some(ThreadLineage {
+    child1.lineage = Some(Box::new(ThreadLineage {
         parent_thread_id: Some("thr-perf-root".to_owned()),
         relationship_to_parent: Some("fork".to_owned()),
         root_thread_id: Some("thr-perf-root".to_owned()),
         side_chat: None,
         workflow_step: None,
-    });
+    }));
     let mut child2 = child1.clone();
     child2.id = "thr-perf-c2".to_owned();
     child2.title = "Worker retry backoff and cap pruning".to_owned();
@@ -626,18 +626,18 @@ fn setup_electron_parity_chat(s: &mut AppState) {
     sub.id = "thr-sub-demo".to_owned();
     sub.title = "Codebase Reviewer".to_owned();
     sub.group = None;
-    sub.lineage = Some(ThreadLineage {
+    sub.lineage = Some(Box::new(ThreadLineage {
         parent_thread_id: Some(tid.clone()),
         relationship_to_parent: Some("subagent".to_owned()),
         root_thread_id: Some(tid),
         side_chat: None,
         workflow_step: None,
-    });
+    }));
     sub.status = "waiting".to_owned();
-    sub.pending_runtime_request = Some(PendingRuntimeRequestSummary {
+    sub.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-demo".to_owned(),
         request_kind: Some("command".to_owned()),
-    });
+    }));
     s.threads.push(sub);
 }
 
@@ -650,7 +650,7 @@ fn setup_run_stop(s: &mut AppState) {
     s.select_thread(THREAD.to_owned());
     if let Some(thread) = s.threads.iter_mut().find(|t| t.id == THREAD) {
         thread.status = "running".to_owned();
-        thread.active_run_id = Some("run-1".to_owned());
+        thread.active_run_id = Some("run-1".into());
     }
     s.apply_event(ClientEvent::ThreadRunStopChanged {
         thread_id: THREAD.to_owned(),
@@ -672,7 +672,7 @@ fn setup_command_output(s: &mut AppState) {
         thread.status = "running".to_owned();
     }
     let command = |id: &str, title: &str, command: &str, exit_code: Option<i32>| {
-        TimelineItem::CommandExecution {
+        TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
             id: id.to_owned(),
             title: Some(title.to_owned()),
             description: None,
@@ -683,19 +683,21 @@ fn setup_command_output(s: &mut AppState) {
             running: exit_code.is_none(),
             started_at: None,
             updated_at: None,
-        }
+        }))
     };
-    let edit = |id: &str, file_name: &str| TimelineItem::FileChange {
-        id: id.to_owned(),
-        file_name: file_name.to_owned(),
-        additions: 1,
-        deletions: 1,
-        diff_str: None,
-        old_str: None,
-        new_str: None,
-        diff_from: Some(THREAD.to_owned()),
-        started_at: None,
-        updated_at: None,
+    let edit = |id: &str, file_name: &str| {
+        TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
+            id: id.to_owned(),
+            file_name: file_name.to_owned(),
+            additions: 1,
+            deletions: 1,
+            diff_str: None,
+            old_str: None,
+            new_str: None,
+            diff_from: Some(THREAD.to_owned()),
+            started_at: None,
+            updated_at: None,
+        }))
     };
     s.timelines.insert(
         THREAD.to_owned(),
@@ -735,13 +737,13 @@ fn setup_command_output(s: &mut AppState) {
         },
         ClientEvent::TurnItemLoaded {
             item_id: "out-edit".to_owned(),
-            result: Ok(Some(TurnItemDetail {
+            result: Ok(Some(Box::new(TurnItemDetail {
                 diff: Some(
                     "@@ -4,3 +4,3 @@\n fn drain(&mut self) {\n-    self.queue.pop();\n+    self.queue.clear();\n }\n"
                         .to_owned(),
                 ),
                 ..TurnItemDetail::default()
-            })),
+            }))),
         },
         ClientEvent::TurnItemLoaded {
             item_id: "out-lost".to_owned(),
@@ -880,7 +882,7 @@ pub const SCENES: &[SceneEntry] = &[
         preview_workspace(s, true);
         let side_id = "thr-side-demo".to_owned();
         let mut side = side_chat_thread(&side_id, "proj-t3code", "thr-rune-port", "Side chat", "idle", "2026-12-18T03:55:00Z");
-        side.model_selection = ModelSelection::new("codex", "gpt-5.4");
+        side.model_selection = Box::new(ModelSelection::new("codex", "gpt-5.4"));
         side.runtime_mode = "full-access".to_owned();
         side.interaction_mode = "default".to_owned();
         s.threads.push(side);
@@ -896,13 +898,13 @@ pub const SCENES: &[SceneEntry] = &[
     ("sidebar-side-chats", |s| {
         preview_setup(s, true);
         let mut working = side_chat_thread("sc-working-1", "proj-t3code", "thr-rune-port", "Verify PR #115 allocator fix", "running", "2026-12-18T04:01:00Z");
-        working.activity_run_started_at = Some("2026-12-18T04:01:00Z".to_owned());
+        working.activity_run_started_at = Some("2026-12-18T04:01:00Z".into());
         s.threads.push(working);
         s.threads.push(side_chat_thread("sc-done-1", "proj-t3code", "thr-ws-backpressure", "Compare WebSocket ack latency", "idle", "2026-12-18T04:00:00Z"));
         s.thread_completed_unseen.insert("sc-done-1".to_owned());
         s.threads.push(side_chat_thread("sc-idle-1", "proj-connect", "thr-connect-quic", "Notes on QUIC reconnect", "idle", "2026-12-17T20:00:00Z"));
         s.threads.push(ThreadShell {
-            settled_at: Some("2026-12-17T10:00:00Z".to_owned()),
+            settled_at: Some("2026-12-17T10:00:00Z".into()),
             ..demo_thread("thr-settled-parent", "proj-connect", "Improve Worker Queue v2", "", "2026-12-17T10:00:00Z")
         });
         s.threads.push(side_chat_thread("sc-standalone-1", "proj-connect", "thr-settled-parent", "Review Pull Request #104", "idle", "2026-12-18T03:58:00Z"));
@@ -927,7 +929,7 @@ pub const SCENES: &[SceneEntry] = &[
             RecapKind::Weekly,
             "2026-12-21T08:30:00Z[UTC]".parse().unwrap(),
         );
-        let mut usage = s.usage_summary.clone();
+        let mut usage = (*s.usage_summary).clone();
         usage.since_day = report.first.to_string();
         usage.until_day = report.last.to_string();
         for b in &mut usage.buckets {
@@ -942,7 +944,11 @@ pub const SCENES: &[SceneEntry] = &[
     ("usage", setup_usage_scene),
     ("usage-unpriced", |s| {
         preview_tab(s, false, WorkspaceTab::Usage);
-        for bucket in s.usage_summary.buckets.iter_mut().filter(|b| b.provider == "codex") {
+        for bucket in std::sync::Arc::make_mut(&mut s.usage_summary)
+            .buckets
+            .iter_mut()
+            .filter(|b| b.provider == "codex")
+        {
             (bucket.cost_usd, bucket.unpriced_records) = (0.0, bucket.records);
         }
     }),
@@ -976,13 +982,13 @@ pub const SCENES: &[SceneEntry] = &[
             name: "Unify price quote adapters".to_owned(),
         };
         s.threads.push(ThreadShell {
-            group: Some(grp.clone()),
-            branch: Some("feat/catalog-stream".to_owned()),
+            group: Some(Box::new(grp.clone())),
+            branch: Some("feat/catalog-stream".into()),
             ..demo_thread("thr-grp-1", "proj-t3code", "Stream-based catalog discovery", "", "2026-12-18T14:55:00Z")
         });
         s.threads.push(ThreadShell {
-            group: Some(grp),
-            branch: Some("feat/search-cache".to_owned()),
+            group: Some(Box::new(grp)),
+            branch: Some("feat/search-cache".into()),
             pull_requests: vec![
                 pr_link("acme/orders-core-rs", 3814, "2026-12-18T14:50:00Z", "open", "Optimize cache & indexer"),
                 pr_link("acme/orders-core-rs", 3815, "2026-12-18T14:51:00Z", "open", "Follow-up metrics guard"),
@@ -1030,14 +1036,14 @@ pub const SCENES: &[SceneEntry] = &[
         for i in 1..=6 {
             let mut working = thread(format!("shelf-w{i}"), format!("Working thread {i}"));
             working.status = "running".to_owned();
-            working.latest_run_started_at = Some("2026-12-18T09:00:00Z".to_owned());
+            working.latest_run_started_at = Some("2026-12-18T09:00:00Z".into());
             let mut snoozed = thread(format!("shelf-z{i}"), format!("Snoozed thread {i}"));
-            snoozed.snoozed_until = Some("2027-01-04T09:00:00Z".to_owned());
+            snoozed.snoozed_until = Some("2027-01-04T09:00:00Z".into());
             let mut settled = thread(format!("shelf-s{i}"), format!("Settled thread {i}"));
-            settled.settled_at = Some("2026-12-17T09:00:00Z".to_owned());
+            settled.settled_at = Some("2026-12-17T09:00:00Z".into());
             s.threads.extend([working, snoozed, settled]);
             let mut archived = thread(format!("shelf-a{i}"), format!("Archived thread {i}"));
-            archived.archived_at = Some("2026-12-16T09:00:00Z".to_owned());
+            archived.archived_at = Some("2026-12-16T09:00:00Z".into());
             s.archived_threads.push(archived);
         }
         s.working_shelf_open = true;
@@ -1112,7 +1118,7 @@ pub const SCENES: &[SceneEntry] = &[
         preview_setup(s, true);
         s.environment.label = "Demo Mac Studio".to_owned();
         if let Some(thr) = s.threads.first_mut() {
-            thr.worktree_path = Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".to_owned());
+            thr.worktree_path = Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".into());
             thr.pull_requests.push(pr_link_snap(
                 "t3tools/t3code",
                 3796,
@@ -1397,13 +1403,13 @@ pub const SCENES: &[SceneEntry] = &[
             name: "Unify price quote adapters".to_owned(),
         };
         s.threads.push(ThreadShell {
-            group: Some(grp.clone()),
-            branch: Some("feat/quote-adapter".to_owned()),
+            group: Some(Box::new(grp.clone())),
+            branch: Some("feat/quote-adapter".into()),
             ..demo_thread("thr-grp-1", "proj-t3code", "Wire first quote adapter", "", "2026-12-18T14:55:00Z")
         });
         s.threads.push(ThreadShell {
-            group: Some(grp),
-            branch: Some("feat/quote-tests".to_owned()),
+            group: Some(Box::new(grp)),
+            branch: Some("feat/quote-tests".into()),
             ..demo_thread("thr-grp-2", "proj-t3code", "Add quote routing tests", "", "2026-12-18T14:50:00Z")
         });
         let now_secs = SystemTime::now()
@@ -1420,18 +1426,20 @@ pub const SCENES: &[SceneEntry] = &[
             now_secs.saturating_sub(369) % 60,
         );
         if let Some(items) = s.timelines.get_mut("thr-rune-port") {
-            items.push(TimelineItem::CommandExecution {
-                id: "live-cmd".to_owned(),
-                title: Some("Running git grep".to_owned()),
-                command: "git grep -n \"boringSidebarEnabled\" apps/web/src/".to_owned(),
-                description: None,
-                running: false,
-                output_from: None,
-                exit_code: Some(0),
-                output: None,
-                started_at: Some(started_iso.clone()),
-                updated_at: Some(started_iso.clone()),
-            });
+            items.push(TimelineItem::CommandExecution(Box::new(
+                crate::protocol::CommandExecutionItem {
+                    id: "live-cmd".to_owned(),
+                    title: Some("Running git grep".to_owned()),
+                    command: "git grep -n \"boringSidebarEnabled\" apps/web/src/".to_owned(),
+                    description: None,
+                    running: false,
+                    output_from: None,
+                    exit_code: Some(0),
+                    output: None,
+                    started_at: Some(started_iso.clone()),
+                    updated_at: Some(started_iso.clone()),
+                },
+            )));
             items.push(TimelineItem::Reasoning {
                 id: "live-r1".to_owned(),
                 text: "Identified the UI toggle target in SidebarThreadHeader and verified clean collapsible WorkLog grouping.".to_owned(),
@@ -1839,7 +1847,7 @@ pub const SCENES: &[SceneEntry] = &[
             t.status = "completed".to_owned();
             t.pinned_at = None;
             t.group = None;
-            t.latest_run_completed_at = Some("2026-12-19T09:25:00Z".to_owned());
+            t.latest_run_completed_at = Some("2026-12-19T09:25:00Z".into());
             t.pending_background_tasks = vec![PendingBackgroundTaskSummary {
                 task_id: "subagent-1".to_owned(),
                 kind: "subagent".to_owned(),
@@ -1874,7 +1882,7 @@ pub const SCENES: &[SceneEntry] = &[
                     started_at: None,
                     updated_at: None,
                 },
-                TimelineItem::CommandExecution {
+                TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                     id: "cmd-compact".to_owned(),
                     title: Some("Ran cargo test".to_owned()),
                     description: None,
@@ -1885,7 +1893,7 @@ pub const SCENES: &[SceneEntry] = &[
                     running: false,
                     started_at: None,
                     updated_at: None,
-                },
+                })),
                 TimelineItem::Reasoning {
                     id: "r-live".to_owned(),
                     text: "Extracting the rounding helper removes duplicate code across the totals pass".to_owned(),
@@ -1921,7 +1929,8 @@ pub const SCENES: &[SceneEntry] = &[
                 [24, 28, 38, 255]
             }
         }) {
-            let preview = s.image_cache.load_scaled(png.clone(), 640.0, 2.0);
+            let png: std::sync::Arc<[u8]> = std::sync::Arc::from(png);
+            let preview = s.image_cache.load_scaled(std::sync::Arc::clone(&png), 640.0, 2.0);
             s.composer_attachments.push(ComposerAttachment {
                 local_id: "att-demo".to_owned(),
                 kind: "image".to_owned(),

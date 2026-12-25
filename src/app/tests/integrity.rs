@@ -66,7 +66,7 @@ pub(super) fn usage_for(state: &AppState, cost: f64) -> UsageSummary {
 /// Usage with 30 days of it loaded.
 fn usage_page() -> (Runtime<AppState>, Receiver<ClientCommand>) {
     let (mut state, sent) = live();
-    state.usage_summary = UsageSummary::default();
+    state.usage_summary = std::sync::Arc::new(UsageSummary::default());
     state.usage_window = UsageWindow::Days30;
     state.usage_metric = UsageMetric::Cost;
     state.switch_tab(WorkspaceTab::Usage);
@@ -75,7 +75,13 @@ fn usage_page() -> (Runtime<AppState>, Receiver<ClientCommand>) {
 
 fn fail_usage(rt: &mut Runtime<AppState>, error: &str) {
     let bounds = rt.state.usage_bounds.clone();
-    apply(rt, ClientEvent::UsageSummaryFailed { bounds, error: error.to_owned() });
+    apply(
+        rt,
+        ClientEvent::UsageSummaryFailed {
+            bounds: Box::new(bounds),
+            error: error.to_owned(),
+        },
+    );
 }
 
 #[test]
@@ -102,7 +108,7 @@ fn usage_that_fails_to_load_says_so_and_tries_again() {
     assert_eq!(rt.state.usage_load(), UsageLoad::Loading);
 
     let summary = usage_for(&rt.state, 12.5);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(summary));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(summary)));
     assert!(rt.find("usage-error").is_none());
     assert!(says(&rt, "$12.50"));
 }
@@ -111,7 +117,7 @@ fn usage_that_fails_to_load_says_so_and_tries_again() {
 fn numbers_of_the_last_range_are_marked_until_the_new_one_loads() {
     let (mut rt, _sent) = usage_page();
     let month = usage_for(&rt.state, 30.0);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(month.clone()));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month.clone())));
     assert!(rt.find("usage-stale").is_none());
     assert!(rt.find("usage-loading-indicator").is_none());
 
@@ -122,7 +128,7 @@ fn numbers_of_the_last_range_are_marked_until_the_new_one_loads() {
     assert!(says(&rt, "Showing 30 days until 7 days loads…"));
 
     // The month answers late. It belongs to no range on screen.
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(month));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month)));
     assert_eq!(rt.state.usage_load(), UsageLoad::Stale(UsageWindow::Days30));
 
     // A week that can't load doesn't leave the month's numbers under its name.
@@ -162,11 +168,11 @@ fn unpriced_usage(state: &AppState, free: usize) -> UsageSummary {
 fn a_cost_says_how_many_models_it_leaves_out() {
     let (mut rt, _sent) = usage_page();
     let all_priced = unpriced_usage(&rt.state, 0);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(all_priced));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(all_priced)));
     assert!(reads(&rt, "$30.00") && !reads(&rt, "Priced only") && !reads(&rt, "unpriced"));
 
     let partly = unpriced_usage(&rt.state, 2);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(partly.clone()));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(partly.clone())));
     let is_said = |rt: &Runtime<AppState>, line: &str| {
         rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some(line))
     };
@@ -186,12 +192,12 @@ fn a_cost_says_how_many_models_it_leaves_out() {
     // A model that lost the price of some of its records is in the sum, if not whole.
     let mut some_records = unpriced_usage(&rt.state, 0);
     some_records.buckets[0].unpriced_records = 1;
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(some_records));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(some_records)));
     assert!(is_said(&rt, "Priced only") && reads(&rt, "$30.00"));
 
     let mut unknown = partly;
     unknown.buckets.remove(0);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(unknown));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(unknown)));
     assert!(is_said(&rt, "Priced only · 2 unpriced"));
     assert!(!reads(&rt, "$"), "nothing here has a price");
 }
@@ -200,7 +206,7 @@ fn a_cost_says_how_many_models_it_leaves_out() {
 fn a_range_picked_offline_is_not_shown_with_another_ones_numbers() {
     let (mut rt, _sent) = usage_page();
     let month = usage_for(&rt.state, 30.0);
-    apply(&mut rt, ClientEvent::UsageSummaryLoaded(month));
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month)));
     rt.update(|s, _| s.connection = ConnectionState::Disconnected);
     click(&mut rt, "usage-win-90d");
     assert!(matches!(rt.state.usage_load(), UsageLoad::Failed(_)));
@@ -573,7 +579,7 @@ fn a_new_connection_loads_what_the_last_one_was_asked_for() {
     state.apply_event(ClientEvent::Connected {
         base_url: "http://127.0.0.1:3773".to_owned(),
         bearer_token: String::new(),
-        descriptor: state.environment.clone(),
+        descriptor: Box::new(state.environment.clone()),
         ws_live: true,
         paired_over_https: false,
         via_t3_connect: false,

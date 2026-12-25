@@ -68,13 +68,13 @@ pub struct ConversationMessage {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TodoStep {
     pub step: String,
     pub status: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Hash)]
+#[derive(Clone, Debug, Deserialize, Serialize, Hash)]
 pub struct ApprovalOption {
     pub decision: String,
     pub label: String,
@@ -127,7 +127,7 @@ fn deserialize_user_input_options<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-#[derive(Clone, Debug, Deserialize, Hash)]
+#[derive(Clone, Debug, Deserialize, Serialize, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputOption {
     #[serde(default)]
@@ -139,7 +139,7 @@ pub struct UserInputOption {
     pub preview: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Hash)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputQuestion {
     #[serde(default, deserialize_with = "deserialize_or_default")]
@@ -180,7 +180,7 @@ pub struct SecretRequestField {
     pub optional: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ToolActivityKind {
     Read,
     Edit,
@@ -189,7 +189,88 @@ pub enum ToolActivityKind {
     Other,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CommandExecutionItem {
+    pub id: String,
+    pub title: Option<String>,
+    pub command: String,
+    pub description: Option<String>,
+    pub output: Option<String>,
+    /// The thread to ask for what the command printed, when the server left it out.
+    pub output_from: Option<String>,
+    pub exit_code: Option<i32>,
+    pub running: bool,
+    pub started_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileChangeItem {
+    pub id: String,
+    pub file_name: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub diff_str: Option<String>,
+    pub old_str: Option<String>,
+    pub new_str: Option<String>,
+    /// The thread to ask for the change itself, when the server left it out.
+    pub diff_from: Option<String>,
+    pub started_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApprovalRequestItem {
+    pub id: String,
+    pub request_id: String,
+    pub request_kind: String,
+    pub options: Option<Vec<ApprovalOption>>,
+    pub prompt: String,
+    pub reason: Option<String>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SecretRequestItem {
+    pub id: String,
+    pub label: String,
+    pub reason: String,
+    pub url: Option<String>,
+    pub placeholder: Option<String>,
+    pub delivery: Option<String>,
+    pub fields: Vec<SecretRequestField>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LinkRequestItem {
+    pub id: String,
+    pub url: Option<String>,
+    pub reason: String,
+    pub label: Option<String>,
+    pub hint: Option<String>,
+    pub requested_access: Option<String>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SubagentItem {
+    pub id: String,
+    pub subagent_id: Option<String>,
+    pub title: String,
+    pub status: String,
+    pub driver: Option<String>,
+    pub provider_instance_id: Option<String>,
+    pub origin: Option<String>,
+    pub child_thread_id: Option<String>,
+    pub progress: Option<String>,
+    pub summary: Option<String>,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum TimelineItem {
     UserMessage {
         id: String,
@@ -212,32 +293,8 @@ pub enum TimelineItem {
         started_at: Option<String>,
         updated_at: Option<String>,
     },
-    CommandExecution {
-        id: String,
-        title: Option<String>,
-        command: String,
-        description: Option<String>,
-        output: Option<String>,
-        /// The thread to ask for what the command printed, when the server left it out.
-        output_from: Option<String>,
-        exit_code: Option<i32>,
-        running: bool,
-        started_at: Option<String>,
-        updated_at: Option<String>,
-    },
-    FileChange {
-        id: String,
-        file_name: String,
-        additions: usize,
-        deletions: usize,
-        diff_str: Option<String>,
-        old_str: Option<String>,
-        new_str: Option<String>,
-        /// The thread to ask for the change itself, when the server left it out.
-        diff_from: Option<String>,
-        started_at: Option<String>,
-        updated_at: Option<String>,
-    },
+    CommandExecution(Box<CommandExecutionItem>),
+    FileChange(Box<FileChangeItem>),
     ToolCall {
         id: String,
         kind: ToolActivityKind,
@@ -266,15 +323,7 @@ pub enum TimelineItem {
         started_at: Option<String>,
         updated_at: Option<String>,
     },
-    ApprovalRequest {
-        id: String,
-        request_id: String,
-        request_kind: String,
-        options: Option<Vec<ApprovalOption>>,
-        prompt: String,
-        reason: Option<String>,
-        status: String,
-    },
+    ApprovalRequest(Box<ApprovalRequestItem>),
     UserInputRequest {
         id: String,
         request_id: String,
@@ -283,25 +332,8 @@ pub enum TimelineItem {
         response_mode: Option<String>,
         answered_map: std::collections::BTreeMap<String, String>,
     },
-    SecretRequest {
-        id: String,
-        label: String,
-        reason: String,
-        url: Option<String>,
-        placeholder: Option<String>,
-        delivery: Option<String>,
-        fields: Vec<SecretRequestField>,
-        status: String,
-    },
-    LinkRequest {
-        id: String,
-        url: Option<String>,
-        reason: String,
-        label: Option<String>,
-        hint: Option<String>,
-        requested_access: Option<String>,
-        status: String,
-    },
+    SecretRequest(Box<SecretRequestItem>),
+    LinkRequest(Box<LinkRequestItem>),
     HandoffRequest {
         id: String,
         label: Option<String>,
@@ -313,21 +345,7 @@ pub enum TimelineItem {
         summary: String,
         status: String,
     },
-    Subagent {
-        id: String,
-        subagent_id: Option<String>,
-        title: String,
-        status: String,
-        driver: Option<String>,
-        provider_instance_id: Option<String>,
-        origin: Option<String>,
-        child_thread_id: Option<String>,
-        progress: Option<String>,
-        summary: Option<String>,
-        started_at: Option<String>,
-        completed_at: Option<String>,
-        updated_at: Option<String>,
-    },
+    Subagent(Box<SubagentItem>),
     Checkpoint {
         id: String,
         checkpoint_id: String,
@@ -392,8 +410,9 @@ fn bool_opt(obj: &Map<String, Value>, key: &str) -> Option<bool> {
 
 impl TimelineItem {
     pub fn missing_command(&self) -> bool {
-        matches!(self, Self::ApprovalRequest {request_kind, prompt, ..}
-            if request_kind == "command" && (prompt.trim().is_empty() || prompt == MISSING_APPROVAL_PROMPT))
+        matches!(self, Self::ApprovalRequest(req)
+            if req.request_kind == "command"
+                && (req.prompt.trim().is_empty() || req.prompt == MISSING_APPROVAL_PROMPT))
     }
 
     pub fn id(&self) -> &str {
@@ -401,22 +420,22 @@ impl TimelineItem {
             Self::UserMessage { id, .. }
             | Self::AssistantMessage { id, .. }
             | Self::Reasoning { id, .. }
-            | Self::CommandExecution { id, .. }
-            | Self::FileChange { id, .. }
             | Self::ToolCall { id, .. }
             | Self::HtmlArtifact { id, .. }
             | Self::ProposedPlan { id, .. }
             | Self::TodoList { id, .. }
-            | Self::ApprovalRequest { id, .. }
             | Self::UserInputRequest { id, .. }
-            | Self::SecretRequest { id, .. }
-            | Self::LinkRequest { id, .. }
             | Self::HandoffRequest { id, .. }
             | Self::FeedbackRequest { id, .. }
-            | Self::Subagent { id, .. }
             | Self::Checkpoint { id, .. }
             | Self::Compaction { id, .. }
             | Self::Notice { id, .. } => id,
+            Self::CommandExecution(cmd) => &cmd.id,
+            Self::FileChange(fc) => &fc.id,
+            Self::ApprovalRequest(req) => &req.id,
+            Self::SecretRequest(req) => &req.id,
+            Self::LinkRequest(req) => &req.id,
+            Self::Subagent(sub) => &sub.id,
         }
     }
 
@@ -424,8 +443,8 @@ impl TimelineItem {
         matches!(
             self,
             Self::Reasoning { .. }
-                | Self::CommandExecution { .. }
-                | Self::FileChange { .. }
+                | Self::CommandExecution(_)
+                | Self::FileChange(_)
                 | Self::ToolCall { .. }
         )
     }
@@ -433,9 +452,9 @@ impl TimelineItem {
     pub fn is_work_running(&self) -> bool {
         match self {
             Self::Reasoning { streaming, .. } => *streaming,
-            Self::CommandExecution { running, .. } => *running,
+            Self::CommandExecution(cmd) => cmd.running,
             Self::ToolCall { running, .. } => *running,
-            Self::Subagent { status, .. } => is_subagent_status_active(status),
+            Self::Subagent(sub) => is_subagent_status_active(&sub.status),
             _ => false,
         }
     }
@@ -443,16 +462,6 @@ impl TimelineItem {
     pub fn work_timestamps(&self) -> (Option<&str>, Option<&str>) {
         match self {
             Self::Reasoning {
-                started_at,
-                updated_at,
-                ..
-            }
-            | Self::CommandExecution {
-                started_at,
-                updated_at,
-                ..
-            }
-            | Self::FileChange {
                 started_at,
                 updated_at,
                 ..
@@ -466,12 +475,10 @@ impl TimelineItem {
                 started_at,
                 updated_at,
                 ..
-            }
-            | Self::Subagent {
-                started_at,
-                updated_at,
-                ..
             } => (started_at.as_deref(), updated_at.as_deref()),
+            Self::CommandExecution(cmd) => (cmd.started_at.as_deref(), cmd.updated_at.as_deref()),
+            Self::FileChange(fc) => (fc.started_at.as_deref(), fc.updated_at.as_deref()),
+            Self::Subagent(sub) => (sub.started_at.as_deref(), sub.updated_at.as_deref()),
             _ => (None, None),
         }
     }
@@ -561,7 +568,7 @@ impl TimelineItem {
                 let output = str_opt(obj, "output");
                 let withheld =
                     is_running || bool_opt(obj, "outputOmitted").unwrap_or(false);
-                Some(Self::CommandExecution {
+                Some(Self::CommandExecution(Box::new(CommandExecutionItem {
                     id,
                     title: str_trimmed(obj, "title"),
                     command: str_or(obj, "input", ""),
@@ -575,7 +582,7 @@ impl TimelineItem {
                     running: is_running,
                     started_at: started_at_opt,
                     updated_at: updated_at_opt,
-                })
+                })))
             }
             "file_change" => {
                 let file_name = str_or(obj, "fileName", "file");
@@ -604,7 +611,7 @@ impl TimelineItem {
                 // Nothing on the item says that the change was left out, only that it isn't there.
                 let withheld =
                     !is_running && diff_str.is_none() && old_str.is_none() && new_str.is_none();
-                Some(Self::FileChange {
+                Some(Self::FileChange(Box::new(FileChangeItem {
                     id,
                     file_name,
                     additions,
@@ -615,7 +622,7 @@ impl TimelineItem {
                     diff_from: withheld.then(|| str_non_empty(obj, "threadId")).flatten(),
                     started_at: started_at_opt,
                     updated_at: updated_at_opt,
-                })
+                })))
             }
             "proposed_plan" => Some(Self::ProposedPlan {
                 id,
@@ -718,7 +725,7 @@ impl TimelineItem {
                     updated_at: updated_at_opt,
                 })
             }
-            "approval_request" => Some(Self::ApprovalRequest {
+            "approval_request" => Some(Self::ApprovalRequest(Box::new(ApprovalRequestItem {
                 request_id: str_or(obj, "requestId", &id),
                 request_kind: str_or(obj, "requestKind", "command"),
                 options: obj.get("options").and_then(Value::as_array).map(|options| {
@@ -731,7 +738,7 @@ impl TimelineItem {
                 reason: str_opt(obj, "reason"),
                 id,
                 status,
-            }),
+            }))),
             "user_input_request" => {
                 let questions = obj
                     .get("questions")
@@ -778,7 +785,7 @@ impl TimelineItem {
                             .collect()
                     })
                     .unwrap_or_default();
-                Some(Self::SecretRequest {
+                Some(Self::SecretRequest(Box::new(SecretRequestItem {
                     id,
                     label: str_or(obj, "label", "Secret credential"),
                     reason: str_or(obj, "reason", ""),
@@ -787,9 +794,9 @@ impl TimelineItem {
                     delivery: str_opt(obj, "delivery"),
                     fields,
                     status: str_or(obj, "secretStatus", &status),
-                })
+                })))
             }
-            "link_request" => Some(Self::LinkRequest {
+            "link_request" => Some(Self::LinkRequest(Box::new(LinkRequestItem {
                 id,
                 url: str_ref(obj, "url").and_then(safe_external_url),
                 reason: str_or(obj, "reason", ""),
@@ -797,7 +804,7 @@ impl TimelineItem {
                 hint: str_opt(obj, "hint"),
                 requested_access: str_opt(obj, "requestedAccess"),
                 status: str_or(obj, "linkStatus", &status),
-            }),
+            }))),
             "handoff_request" => Some(Self::HandoffRequest {
                 id,
                 label: str_opt(obj, "label"),
@@ -819,7 +826,7 @@ impl TimelineItem {
             }
             "subagent" => {
                 let raw_title = first_str(obj, &["title", "role", "prompt"]).unwrap_or("Subagent");
-                Some(Self::Subagent {
+                Some(Self::Subagent(Box::new(SubagentItem {
                     id,
                     subagent_id: str_non_empty(obj, "subagentId"),
                     title: super::format_subagent_display_title(raw_title),
@@ -833,7 +840,7 @@ impl TimelineItem {
                     started_at: started_at_opt,
                     completed_at: str_non_empty(obj, "completedAt"),
                     updated_at: updated_at_opt,
-                })
+                })))
             }
             "checkpoint" => {
                 let stale = obj.get("status").and_then(Value::as_str) == Some("stale");
@@ -1380,6 +1387,23 @@ pub fn normalize_compaction_items(
     items: &mut Vec<TimelineItem>,
     run_ids: &std::collections::HashMap<String, String>,
 ) {
+    let needs_work = items.iter().any(|item| match item {
+        TimelineItem::Compaction { .. } => true,
+        TimelineItem::UserMessage {
+            text, attachments, ..
+        } => {
+            attachments.is_empty()
+                && text
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.eq_ignore_ascii_case(b"/compact"))
+        }
+        _ => false,
+    });
+    if !needs_work {
+        return;
+    }
+
     let mut compacted_runs: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for item in items.iter() {
         if let TimelineItem::Compaction { id, .. } = item
@@ -1555,7 +1579,11 @@ fn match_question_answer_echo(
 /// `UserInputRequest` so the user sees one clean completed question card instead of a duplicate
 /// `↪ Steer` bubble repeating every question and answer verbatim.
 pub fn collapse_answered_question_echo_messages(items: &mut Vec<TimelineItem>) {
-    if items.len() < 2 {
+    if items.len() < 2
+        || !items
+            .iter()
+            .any(|item| matches!(item, TimelineItem::UserInputRequest { .. }))
+    {
         return;
     }
     let mut out: Vec<TimelineItem> = Vec::with_capacity(items.len());
@@ -1630,9 +1658,7 @@ pub fn reconcile_runtime_request_items(
                 answered_map,
                 ..
             } => (request_id, status, Some((response_mode, answered_map))),
-            TimelineItem::ApprovalRequest {
-                request_id, status, ..
-            } => (request_id, status, None),
+            TimelineItem::ApprovalRequest(req) => (&mut req.request_id, &mut req.status, None),
             _ => continue,
         };
         let Some(req) = requests.iter().rev().find(|r| r.id == *request_id) else {
@@ -1688,19 +1714,15 @@ pub fn reconcile_subagent_items(
         return;
     }
     for item in items.iter_mut() {
-        let TimelineItem::Subagent {
-            subagent_id,
-            child_thread_id,
-            ..
-        } = &*item
-        else {
+        let TimelineItem::Subagent(sub) = &*item else {
             continue;
         };
-        let matched = subagent_id
+        let matched = sub
+            .subagent_id
             .as_deref()
             .and_then(|sid| subagents.iter().rev().find(|s| s.id == sid))
             .or_else(|| {
-                child_thread_id.as_deref().and_then(|cid| {
+                sub.child_thread_id.as_deref().and_then(|cid| {
                     subagents
                         .iter()
                         .rev()
@@ -1714,7 +1736,10 @@ pub fn reconcile_subagent_items(
 }
 
 fn apply_projected_subagent_to_item(item: &mut TimelineItem, rec: &super::ProjectedSubagent) {
-    let TimelineItem::Subagent {
+    let TimelineItem::Subagent(sub) = item else {
+        return;
+    };
+    let SubagentItem {
         subagent_id,
         title,
         status,
@@ -1728,10 +1753,7 @@ fn apply_projected_subagent_to_item(item: &mut TimelineItem, rec: &super::Projec
         completed_at,
         updated_at,
         ..
-    } = item
-    else {
-        return;
-    };
+    } = &mut **sub;
     if subagent_id.is_none() && !rec.id.is_empty() {
         *subagent_id = Some(rec.id.clone());
     }

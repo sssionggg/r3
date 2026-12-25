@@ -378,33 +378,22 @@ fn search_results(s: &AppState, k: &Kit) -> El {
     )
 }
 
-/// Computes the byte range covering 0-based inclusive logical lines `start_line..=end_line`.
-fn byte_range_for_lines(src: &str, start_line: usize, end_line: usize) -> Option<(usize, usize)> {
+/// Computes the byte range covering 0-based inclusive logical lines `start_line..=end_line`
+/// in O(1) using precomputed `line_starts`.
+fn byte_range_for_lines(
+    src: &str,
+    line_starts: &[usize],
+    start_line: usize,
+    end_line: usize,
+) -> Option<(usize, usize)> {
     if src.is_empty() {
         return None;
     }
-    let mut line_idx = 0usize;
-    let mut line_start = 0usize;
-    let mut range_start: Option<usize> = None;
-    let mut range_end: Option<usize> = None;
-    for (idx, b) in src.bytes().enumerate() {
-        if b == b'\n' {
-            if line_idx == start_line {
-                range_start = Some(line_start);
-            }
-            if line_idx == end_line {
-                range_end = Some(idx.max(line_start));
-                break;
-            }
-            line_idx += 1;
-            line_start = idx + 1;
-        }
-    }
-    if range_start.is_none() && line_idx == start_line {
-        range_start = Some(line_start);
-    }
-    let start = range_start?;
-    let end = range_end.unwrap_or(src.len()).max(start);
+    let start = *line_starts.get(start_line)?;
+    let end = line_starts
+        .get(end_line + 1)
+        .map_or(src.len(), |next| next.saturating_sub(1))
+        .max(start);
     Some((start, end))
 }
 
@@ -522,8 +511,12 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
         let image_key = s.selected_file_image_key.as_deref();
         let preview_image = image_key.and_then(|key| s.attachment_previews.get(key));
         let lang = language_for_path(path);
-        let (view_text, view_text_hash) = s.file_view_text_with_hash();
-        let line_count = s.file_line_count();
+        let (view_text, view_text_hash, line_starts) = s.file_view_text_cached();
+        let line_count = if s.file_editing {
+            s.file_line_count()
+        } else {
+            line_starts.len()
+        };
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
 
         let header_meta_label = if s.selected_file_loading {
@@ -910,6 +903,8 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         k.find_highlight(range.clone(), i == find.current)
                     });
                     let mut view = CodeView::shared(view_text.clone())
+                        .by_line(true)
+                        .line_starts(&line_starts)
                         .text_highlights(marks)
                         .key(key.clone())
                         .language_opt(lang.map(str::to_owned))
@@ -924,6 +919,7 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         view = view.active_line(Some(clamped_start));
                         if let Some((b_start, b_end)) = byte_range_for_lines(
                             view_text.as_ref(),
+                            &line_starts,
                             clamped_start,
                             clamped_end,
                         ) && b_end > b_start

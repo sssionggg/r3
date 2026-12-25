@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -26,6 +27,35 @@ pub const TERM_PAD_X: f32 = 12.0;
 pub const TERM_PAD_Y: f32 = 8.0;
 /// The width a window needs for the terminal's title to go beside the tabs.
 const TITLE_W: f32 = 1100.0;
+
+const TERM_ROW_KEYS: [&str; 120] = [
+    "term-row/0", "term-row/1", "term-row/2", "term-row/3", "term-row/4", "term-row/5",
+    "term-row/6", "term-row/7", "term-row/8", "term-row/9", "term-row/10", "term-row/11",
+    "term-row/12", "term-row/13", "term-row/14", "term-row/15", "term-row/16", "term-row/17",
+    "term-row/18", "term-row/19", "term-row/20", "term-row/21", "term-row/22", "term-row/23",
+    "term-row/24", "term-row/25", "term-row/26", "term-row/27", "term-row/28", "term-row/29",
+    "term-row/30", "term-row/31", "term-row/32", "term-row/33", "term-row/34", "term-row/35",
+    "term-row/36", "term-row/37", "term-row/38", "term-row/39", "term-row/40", "term-row/41",
+    "term-row/42", "term-row/43", "term-row/44", "term-row/45", "term-row/46", "term-row/47",
+    "term-row/48", "term-row/49", "term-row/50", "term-row/51", "term-row/52", "term-row/53",
+    "term-row/54", "term-row/55", "term-row/56", "term-row/57", "term-row/58", "term-row/59",
+    "term-row/60", "term-row/61", "term-row/62", "term-row/63", "term-row/64", "term-row/65",
+    "term-row/66", "term-row/67", "term-row/68", "term-row/69", "term-row/70", "term-row/71",
+    "term-row/72", "term-row/73", "term-row/74", "term-row/75", "term-row/76", "term-row/77",
+    "term-row/78", "term-row/79", "term-row/80", "term-row/81", "term-row/82", "term-row/83",
+    "term-row/84", "term-row/85", "term-row/86", "term-row/87", "term-row/88", "term-row/89",
+    "term-row/90", "term-row/91", "term-row/92", "term-row/93", "term-row/94", "term-row/95",
+    "term-row/96", "term-row/97", "term-row/98", "term-row/99", "term-row/100", "term-row/101",
+    "term-row/102", "term-row/103", "term-row/104", "term-row/105", "term-row/106", "term-row/107",
+    "term-row/108", "term-row/109", "term-row/110", "term-row/111", "term-row/112", "term-row/113",
+    "term-row/114", "term-row/115", "term-row/116", "term-row/117", "term-row/118", "term-row/119",
+];
+
+fn term_row_key(row_idx: usize) -> Cow<'static, str> {
+    TERM_ROW_KEYS
+        .get(row_idx)
+        .map_or_else(|| Cow::Owned(format!("term-row/{row_idx}")), |&k| Cow::Borrowed(k))
+}
 
 fn terminal_font(bold: bool, italic: bool) -> TextStyle {
     let mut style = TextStyle::new(
@@ -310,16 +340,18 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
     let scrolled_up = snap.scrollbar.is_scrolled_up();
     let ended = s.terminal_has_ended();
 
+    let win_w = rune::memo::window_size().map_or(f32::INFINITY, |(w, _)| w);
+    let show_title = !in_right_panel && win_w >= TITLE_W;
     // What the program calls its window, or the folder the shell is in.
-    let title_label = if !snap.title.trim().is_empty() {
+    let title_label = if !show_title {
+        String::new()
+    } else if !snap.title.trim().is_empty() {
         snap.title.clone()
     } else if let Some(pwd) = snap.pwd.as_deref() {
         pwd.to_owned()
     } else {
         s.active_workspace_cwd().unwrap_or_default()
     };
-    let win_w = rune::memo::window_size().map_or(f32::INFINITY, |(w, _)| w);
-    let show_title = !in_right_panel && win_w >= TITLE_W;
     let tabs = s.terminal_tabs();
     let focused = s.terminal_focused;
     // Harmonize r3's own dark VT default (`rgb(10, 10, 10)`) with the dark canvas, while keeping
@@ -685,7 +717,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
             .hash(&mut rh);
         let row_ver = rh.finish();
         let y = TERM_PAD_Y + row_idx as f32 * cell_h;
-        surface = surface.child(memo(format!("term-row/{row_idx}"), row_ver, || {
+        surface = surface.child(memo(term_row_key(row_idx), row_ver, || {
             build_terminal_row(
                 row_data,
                 y,

@@ -182,7 +182,7 @@ pub(crate) fn view_entry(s: &AppState, view: &OpenPullRequestView) -> PullReques
         }
         entry.is_draft = d.is_draft;
         if d.author.is_some() {
-            entry.author = d.author.clone();
+            entry.author = d.author.clone().map(Box::new);
         }
         if !d.head_branch.is_empty() {
             entry.head_branch = d.head_branch.clone();
@@ -198,13 +198,13 @@ pub(crate) fn view_entry(s: &AppState, view: &OpenPullRequestView) -> PullReques
             entry.mergeability = d.mergeability.clone();
         }
         entry.rebase_required = d.rebase_required;
-        entry.additions = d.additions;
-        entry.deletions = d.deletions;
+        entry.additions = d.additions as u32;
+        entry.deletions = d.deletions as u32;
         if d.auto_merge_enabled.is_some() {
             entry.auto_merge_enabled = d.auto_merge_enabled;
         }
         entry.auto_merge_method = d.auto_merge_method.clone();
-        entry.merge_queue = d.merge_queue.clone();
+        entry.merge_queue = d.merge_queue.clone().map(Box::new);
     }
     entry
 }
@@ -324,7 +324,7 @@ impl PrGate {
         let is_own_pr = {
             let author = match detail {
                 Some(d) => d.author.as_ref(),
-                None => list_entry.and_then(|e| e.author.as_ref()),
+                None => list_entry.and_then(|e| e.author.as_deref()),
             }
             .map(|a| a.login.trim())
             .filter(|l| !l.is_empty());
@@ -388,7 +388,7 @@ impl PrGate {
         } else {
             folded(list_entry.map(|e| e.mergeability.as_str()))
         };
-        let stack_position = view.stack_position(list_entry.and_then(|e| e.stack.as_ref()));
+        let stack_position = view.stack_position(list_entry.and_then(|e| e.stack.as_deref()));
         let stack_base = view
             .stack
             .as_ref()
@@ -413,7 +413,7 @@ impl PrGate {
         let conflicting = matches!(effective_mergeability.as_str(), "conflicting" | "dirty");
         let merge_queue = detail
             .map(|d| d.merge_queue.clone())
-            .unwrap_or_else(|| list_entry.and_then(|e| e.merge_queue.clone()));
+            .unwrap_or_else(|| list_entry.and_then(|e| e.merge_queue.as_deref().cloned()));
         let auto_merge_enabled = detail
             .and_then(|d| d.auto_merge_enabled)
             .or_else(|| list_entry.and_then(|e| e.auto_merge_enabled));
@@ -1071,7 +1071,7 @@ pub(crate) fn pr_markdown(body: &str, text_w: f32, k: &Kit) -> El {
     )
 }
 
-fn pr_markdown_memo(key: String, body: &str, text_w: f32, k: &Kit) -> El {
+pub(crate) fn pr_markdown_memo(key: String, body: &str, text_w: f32, k: &Kit) -> El {
     let dark = crate::ui::theme::is_dark(k);
     let ver = (dark, text_w.to_bits(), hash_str(body), body.len());
     crate::ui::custom::memo(key, ver, || pr_markdown(body, text_w, k))
@@ -1335,6 +1335,44 @@ pub(crate) fn render_overview(
     body
 }
 
+fn review_thread_comment_ids(
+    act: &crate::protocol::PullRequestActivity,
+) -> std::collections::HashSet<&str> {
+    if act.review_threads.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    act.review_threads
+        .iter()
+        .flat_map(|t| t.comments.iter().map(|tc| tc.id.as_str()))
+        .collect()
+}
+
+fn comment_is_visible_in_conversation(
+    c: &PullRequestComment,
+    in_thread: &std::collections::HashSet<&str>,
+) -> bool {
+    if in_thread.contains(c.id.as_str()) {
+        return false;
+    }
+    let said_nothing = c.body.trim().is_empty()
+        && !matches!(
+            folded(c.review_state.as_deref()).as_str(),
+            "approved" | "changes-requested"
+        );
+    !said_nothing
+}
+
+fn conversation_count(view: &OpenPullRequestView) -> usize {
+    let Some(act) = view.activity.as_ref() else {
+        return 0;
+    };
+    let in_thread = review_thread_comment_ids(act);
+    act.comments
+        .iter()
+        .filter(|c| comment_is_visible_in_conversation(c, &in_thread))
+        .count()
+}
+
 /// Comments that aren't on a line: those show as review threads, and some hosts list them twice.
 /// Sorted newest first (top) to oldest last (bottom) so the latest review/update is immediately
 /// visible at the top of the PR Overview.
@@ -1342,22 +1380,12 @@ pub(crate) fn conversation(view: &OpenPullRequestView) -> Vec<&PullRequestCommen
     let Some(act) = view.activity.as_ref() else {
         return Vec::new();
     };
+    let in_thread = review_thread_comment_ids(act);
     let mut indexed: Vec<(usize, &PullRequestComment)> = act
         .comments
         .iter()
         .enumerate()
-        .filter(|(_, c)| {
-            let in_thread = act
-                .review_threads
-                .iter()
-                .any(|t| t.comments.iter().any(|tc| tc.id == c.id));
-            let said_nothing = c.body.trim().is_empty()
-                && !matches!(
-                    folded(c.review_state.as_deref()).as_str(),
-                    "approved" | "changes-requested"
-                );
-            !in_thread && !said_nothing
-        })
+        .filter(|(_, c)| comment_is_visible_in_conversation(c, &in_thread))
         .collect();
     indexed.sort_by(|(idx_a, a), (idx_b, b)| {
         let ta = parse_iso8601_utc_ms(&a.created_at);
@@ -1815,7 +1843,7 @@ fn render_files(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
     let toolbar = pr_files_toolbar(view, "pr-drawer-files-toolbar", 2.0, 0.0, None, true, k).pb(4.0);
 
     let mut list = col().w_full().gap(4.0).child(toolbar);
-    if view.diff.as_ref().is_some_and(|d| d.truncated || d.next_cursor.is_some()) {
+    if view.diff.as_ref().is_some_and(|d| d.truncated || d.has_more) {
         list = list.child(open_on_host(
             "pr-files-rest".to_owned(),
             format!("Too big to show in full. See the rest on {} ↗", host_name(view)),
@@ -1967,7 +1995,7 @@ pub(crate) fn tab_count(view: &OpenPullRequestView, tab: PrViewTab) -> Option<us
     let (detail, activity) = (view.detail.as_ref(), view.activity.as_ref());
     match tab {
         PrViewTab::Conversation => {
-            activity.map(|a| conversation(view).len() + a.review_threads.len())
+            activity.map(|a| conversation_count(view) + a.review_threads.len())
         }
         PrViewTab::Files => detail
             .map(|d| d.changed_files)

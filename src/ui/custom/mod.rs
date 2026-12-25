@@ -114,6 +114,18 @@ impl Look {
         self.rules.iter().filter(|r| !r.met.get()).map(|r| r.id.as_str()).collect()
     }
 
+    /// Hashes unmet rule IDs without allocating a temporary `Vec<&str>`.
+    pub fn hash_unmet(&self, state: &mut impl std::hash::Hasher) {
+        let mut count = 0usize;
+        for r in &self.rules {
+            if !r.met.get() {
+                r.id.hash(state);
+                count += 1;
+            }
+        }
+        count.hash(state);
+    }
+
     pub fn kit_rc(&self, dark: bool) -> Rc<Kit> {
         let mut kits = self.kits.borrow_mut();
         Rc::clone(kits[usize::from(dark)].get_or_insert_with(|| {
@@ -638,7 +650,9 @@ fn set_up(s: &AppState, dark: bool) -> Rc<Kit> {
         Some(Len::Full) => 8000.0,
     });
     REV.set(look.rev ^ s.custom.cards_version().rotate_left(17));
-    ACTIVE.with_borrow_mut(|active| *active = Some((look, Rc::clone(&kit))));
+    ACTIVE.with_borrow_mut(|active| {
+        *active = look.has_rules().then(|| (look, Rc::clone(&kit)));
+    });
     kit
 }
 
@@ -647,6 +661,10 @@ pub fn begin_popout(s: &AppState, dark: bool) -> Rc<Kit> {
     let kit = set_up(s, dark);
     PAGE.set("threads");
     kit
+}
+
+fn has_active_rules() -> bool {
+    ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|(look, _)| look.has_rules()))
 }
 
 fn active() -> Option<(Rc<Look>, Rc<Kit>)> {
@@ -746,9 +764,17 @@ pub fn memo<'a>(
 ) -> El {
     let id = id.into();
     let version = (version, REV.get(), PAGE.get());
-    let Some((look, kit)) = active() else { return rune::memo(id, version, build) };
-    rune::memo(id.clone(), version, || {
-        look.dress_part(build(), Some(&id), surroundings(&id), &kit)
+    if !has_active_rules() {
+        return rune::memo(id, version, build);
+    }
+    // Look up `ACTIVE` only on memo cache miss so memo hits clone neither `Kit` nor `id`.
+    let id_ref: &str = id.as_ref();
+    rune::memo(id_ref, version, || {
+        let el = build();
+        match active() {
+            Some((look, kit)) => look.dress_part(el, Some(id_ref), surroundings(id_ref), &kit),
+            None => el,
+        }
     })
 }
 

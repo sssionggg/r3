@@ -25,7 +25,7 @@ use crate::protocol::{
     EnvironmentDescriptor, ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION,
     SOCKET_ACK_WINDOW_QUERY_PARAM, SOCKET_FRAME_PARTS_QUERY_PARAM, ShellSnapshot,
     SocketFrameAssembler, TOKEN_EXCHANGE_GRANT_TYPE, ThreadDetailSnapshot, ThreadHistoryPage,
-    TimelineItem, TokenExchangeResponse, WebSocketTicketResponse, expand_shell_wire_value,
+    TimelineItem, TokenExchangeResponse, WebSocketTicketResponse, expand_shell_wire_ids_only,
     extract_history_page_items, is_loopback_host, pick_initial_thread, redact_sensitive_text,
     resolve_ack_window,
 };
@@ -617,7 +617,7 @@ pub(super) fn fetch_shell(
     let mut raw = resp
         .into_json::<Value>()
         .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
-    expand_shell_wire_value(&mut raw);
+    expand_shell_wire_ids_only(&mut raw);
     let mut snap = serde_json::from_value::<ShellSnapshot>(raw)
         .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
     snap.normalize_compact();
@@ -1305,7 +1305,9 @@ pub(super) fn commit_connected_session(
     let shell_sequence = shell.snapshot_sequence;
     let ws_live = ws.is_some();
 
-    let cached_cfg = load_cached_server_config(&descriptor.environment_id);
+    let cached_cfg = (!sink.only_threads)
+        .then(|| load_cached_server_config(&descriptor.environment_id))
+        .flatten();
     let cached_shell_thread_families = cached_cfg
         .as_ref()
         .and_then(|c| c.get("shellThreadFamilies"))
@@ -1390,7 +1392,7 @@ pub(super) fn commit_connected_session(
     sink.emit(ClientEvent::Connected {
         base_url,
         bearer_token: persisted_bearer,
-        descriptor,
+        descriptor: Box::new(descriptor),
         ws_live,
         paired_over_https,
         via_t3_connect,
@@ -1834,7 +1836,7 @@ pub(super) fn connect_t3_connect_session(
                     sink.only_threads,
                 ) {
                     Ok(ready) => {
-                        sink.emit(ClientEvent::ConnectHostSessionCached(cached_to_store));
+                        sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
                         return ConnectOutcome::Connected(Box::new(commit_connected_session(
                             ready,
                             agent,
@@ -1938,7 +1940,7 @@ pub(super) fn renew_t3_connect_session(
         &access_token,
         ttl,
     );
-    sink.emit(ClientEvent::ConnectHostSessionCached(cached_to_store));
+    sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
 
     session.agent = agent;
     session.base_url = http_base_url;

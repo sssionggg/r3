@@ -3,7 +3,7 @@
 mod work;
 pub use work::{UsageActivity, WorkPeriod, WorkStats};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::{Timestamp, ToSpan, Zoned, civil::Date};
 use rune::{ClipboardImage, Pixels, PowerEvent, task::Reply};
@@ -110,8 +110,8 @@ impl PrStatusCounts {
             PrLane::Draft => self.draft += 1,
             PrLane::Merged if in_period => {
                 self.merged_yesterday += 1;
-                self.merged_additions = self.merged_additions.saturating_add(pr.additions);
-                self.merged_deletions = self.merged_deletions.saturating_add(pr.deletions);
+                self.merged_additions = self.merged_additions.saturating_add(pr.additions as usize);
+                self.merged_deletions = self.merged_deletions.saturating_add(pr.deletions as usize);
             }
             PrLane::Closed if in_period => {
                 self.closed_yesterday += 1;
@@ -338,9 +338,15 @@ pub struct Recaps {
     pub notice: Option<WakeNotice>,
     pub report: Option<RecapReport>,
     usage_cache: HashMap<(Date, Date, String), UsageSummary>,
+    usage_cache_order: VecDeque<(Date, Date, String)>,
 }
 
 impl Recaps {
+    pub(super) fn clear_usage_cache(&mut self) {
+        self.usage_cache.clear();
+        self.usage_cache_order.clear();
+    }
+
     pub fn poll_share(&mut self) -> bool {
         let Some(share) = self.report.as_mut().and_then(|r| r.share.as_mut()) else {
             return false;
@@ -389,7 +395,16 @@ impl Recaps {
         let cache_key = report.cache_key();
         report.usage = match summary {
             Some(summary) if bounds.matches(&summary) => {
+                const MAX_RECAP_USAGE_CACHE: usize = 16;
+                self.usage_cache_order.retain(|k| k != &cache_key);
+                self.usage_cache_order.push_back(cache_key.clone());
                 self.usage_cache.insert(cache_key, summary.clone());
+                while self.usage_cache.len() > MAX_RECAP_USAGE_CACHE {
+                    let Some(oldest) = self.usage_cache_order.pop_front() else {
+                        break;
+                    };
+                    self.usage_cache.remove(&oldest);
+                }
                 RecapUsage::Ready(Box::new(summary))
             }
             _ => RecapUsage::Unavailable,
@@ -578,6 +593,7 @@ impl AppState {
         self.recaps.notice = None;
         self.recaps.report = None;
         self.recaps.usage_cache.clear();
+        self.recaps.usage_cache_order.clear();
         self.recaps.launch_checked_env = None;
         self.usage_activity.take();
         self.usage_cache.clear();
@@ -589,7 +605,7 @@ impl AppState {
     /// Preserves an active wake banner, sleep timer, and pending morning return when reconnecting
     /// to the same environment (e.g. post-wake `WakeProbe` or T3 Connect token renewal).
     pub(super) fn reset_recaps_on_reconnect(&mut self) {
-        self.recaps.usage_cache.clear();
+        self.recaps.clear_usage_cache();
         self.usage_activity.take();
         self.usage_cache.clear();
         if let Some(report) = &mut self.recaps.report
@@ -659,7 +675,7 @@ impl AppState {
         if can_read && !matches!(report.usage, RecapUsage::Ready(_) | RecapUsage::Loading(_)) {
             let id = Uuid::new_v4();
             report.usage = if bridge.try_send(ClientCommand::LoadUsageSummary {
-                bounds: report.bounds(),
+                bounds: Box::new(report.bounds()),
                 await_refresh,
                 recap_id: Some(id),
             }) {

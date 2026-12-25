@@ -20,15 +20,15 @@ fn state() -> (AppState, Receiver<ClientCommand>) {
     let (mut state, sent) = harness::live();
     state.environment.capabilities.thread_visited_tracking = Some(true);
     for thread in &mut state.threads {
-        thread.last_visited_at = Some("2026-12-24T00:00:00Z".to_owned());
+        thread.last_visited_at = Some("2026-12-24T00:00:00Z".into());
         if thread.id == B || thread.id == A {
             thread.status = "completed".to_owned();
             thread.activity_run_status = None;
             thread.pending_runtime_request = None;
             thread.pending_background_tasks.clear();
             thread.last_error = None;
-            thread.latest_run_id = Some("run-1".to_owned());
-            thread.latest_run_completed_at = Some(DONE_AT.to_owned());
+            thread.latest_run_id = Some("run-1".into());
+            thread.latest_run_completed_at = Some(DONE_AT.into());
             thread.settled_at = None;
             thread.settled_override = None;
             thread.snoozed_until = None;

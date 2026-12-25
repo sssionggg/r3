@@ -879,12 +879,27 @@ fn kill_and_wait(child: &mut Child) {
     let _ = child.wait();
 }
 
+const MAX_SSH_STDERR_BYTES: u64 = 64 * 1024;
+
 fn drain_child_stderr(child: &mut Child) -> String {
-    let mut buf = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut buf);
+    let mut buf = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let _ = err.take(MAX_SSH_STDERR_BYTES).read_to_end(&mut buf);
     }
-    redact_sensitive_text(buf.trim())
+    let text = String::from_utf8_lossy(&buf);
+    redact_sensitive_text(text.trim())
+}
+
+/// Continuously drains `stderr` of a long-lived `ssh` process so kernel pipe buffers never fill up
+/// and block the tunnel process.
+fn spawn_stderr_drain(child: &mut Child) {
+    if let Some(mut err) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("r3-ssh-stderr".to_owned())
+            .spawn(move || {
+                let _ = std::io::copy(&mut err, &mut std::io::sink());
+            });
+    }
 }
 
 fn stderr_or_else(stderr: String, fallback: impl FnOnce() -> String) -> String {
@@ -1084,6 +1099,7 @@ impl SshTunnelManager {
             }
 
             if http_agent.get(&probe_url).call().is_ok() {
+                spawn_stderr_drain(&mut child);
                 self.target = Some(target);
                 self.local_port = Some(local_port);
                 self.control_path = Some(control_path);
@@ -1151,6 +1167,7 @@ impl SshTunnelManager {
             ));
         }
 
+        spawn_stderr_drain(&mut child);
         self.forwards.insert(
             remote_port,
             PortForwardProcess { local_port, child },

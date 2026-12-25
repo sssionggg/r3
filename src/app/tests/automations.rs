@@ -412,7 +412,7 @@ fn a_change_outlives_a_reconnect_but_not_its_server_or_its_task() {
         let event = ClientEvent::Connected {
             base_url: "http://127.0.0.1:3773".to_owned(),
             bearer_token: String::new(),
-            descriptor,
+            descriptor: Box::new(descriptor),
             ws_live: true,
             paired_over_https: false,
             via_t3_connect: false,

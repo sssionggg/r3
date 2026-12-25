@@ -165,10 +165,14 @@ impl AppState {
         if self.runtime_requests.dismissed.contains(key) {
             return None;
         }
-        self.timelines.get(&key.thread_id)?.iter().find(|item| {
-            matches!(item, TimelineItem::ApprovalRequest { request_id, status, .. }
-                | TimelineItem::UserInputRequest { request_id, status, .. }
-                if request_id == &key.request_id && is_runtime_request_pending(status))
+        self.timelines.get(&key.thread_id)?.iter().find(|item| match item {
+            TimelineItem::ApprovalRequest(req) => {
+                req.request_id == key.request_id && is_runtime_request_pending(&req.status)
+            }
+            TimelineItem::UserInputRequest { request_id, status, .. } => {
+                request_id == &key.request_id && is_runtime_request_pending(status)
+            }
+            _ => false,
         })
     }
 
@@ -433,16 +437,17 @@ impl AppState {
             key.thread_id != thread_id
                 || items.is_some_and(|items| {
                     items.iter().any(|item| {
-                        matches!(item, TimelineItem::ApprovalRequest { request_id, status, .. }
-                            if request_id == &key.request_id && is_runtime_request_pending(status))
+                        matches!(item, TimelineItem::ApprovalRequest(req)
+                            if req.request_id == key.request_id && is_runtime_request_pending(&req.status))
                     })
                 })
         });
         // A secret answered from another device leaves nothing to type here.
         for item in items.into_iter().flatten() {
-            if let TimelineItem::SecretRequest { id, status, .. } = item
-                && !is_runtime_request_pending(status)
+            if let TimelineItem::SecretRequest(req) = item
+                && !is_runtime_request_pending(&req.status)
             {
+                let id = &req.id;
                 self.secret_inputs.remove(id);
                 self.secret_field_inputs.retain(|(req_id, _), _| req_id != id);
                 self.secret_revealed_fields.retain(|(req_id, _)| req_id != id);
@@ -480,8 +485,10 @@ impl AppState {
                 .get(&key.thread_id)
                 .is_none_or(|items| {
                     !items.iter().any(|item| match item {
-                        TimelineItem::ApprovalRequest { request_id, status, .. }
-                        | TimelineItem::UserInputRequest { request_id, status, .. } => {
+                        TimelineItem::ApprovalRequest(a) => {
+                            a.request_id == req.request_id && is_runtime_request_pending(&a.status)
+                        }
+                        TimelineItem::UserInputRequest { request_id, status, .. } => {
                             request_id == &req.request_id && is_runtime_request_pending(status)
                         }
                         _ => false,
@@ -500,7 +507,7 @@ impl AppState {
             && self.is_approval_still_current(&key, in_popout)
             && matches!(
                 self.pending_request(&key),
-                Some(TimelineItem::ApprovalRequest { .. })
+                Some(TimelineItem::ApprovalRequest(_))
             )
         {
             if let Some(tid) = popout_thread {
@@ -524,10 +531,10 @@ impl AppState {
     }
 
     pub fn can_offer_approval(&self, item: &TimelineItem, decision: &str) -> bool {
-        let TimelineItem::ApprovalRequest { options, .. } = item else {
+        let TimelineItem::ApprovalRequest(req) = item else {
             return false;
         };
-        match options {
+        match &req.options {
             None => matches!(decision, "accept" | "acceptForSession" | "decline"),
             Some(options) => options.iter().any(|option| {
                 option.decision == decision
@@ -565,11 +572,11 @@ impl AppState {
             self.active_modal = ActiveModal::None;
             key
         };
-        let Some(item @ TimelineItem::ApprovalRequest { prompt, .. }) = self.pending_request(&key)
+        let Some(item @ TimelineItem::ApprovalRequest(req)) = self.pending_request(&key)
         else {
             return;
         };
-        if prompt != reviewed_prompt
+        if req.prompt != reviewed_prompt
             || !self.can_offer_approval(item, decision)
             || (item.missing_command() && decision.starts_with("accept"))
         {
@@ -629,7 +636,7 @@ impl AppState {
         if let Some(answers) = answers {
             let model_selection = if message_mode {
                 self.thread_by_id(&key.thread_id)
-                    .map(|t| t.model_selection.clone())
+                    .map(|t| (*t.model_selection).clone())
                     .filter(|m| !m.model.trim().is_empty())
             } else {
                 None
@@ -648,10 +655,14 @@ impl AppState {
     /// Whether `key` names a secret or a feedback report the agent is still waiting for.
     fn is_waiting_for_answer(&self, key: &RuntimeKey) -> bool {
         self.timelines.get(&key.thread_id).is_some_and(|items| {
-            items.iter().any(|item| {
-                matches!(item, TimelineItem::SecretRequest { id, status, .. }
-                    | TimelineItem::FeedbackRequest { id, status, .. }
-                    if id == &key.request_id && is_runtime_request_pending(status))
+            items.iter().any(|item| match item {
+                TimelineItem::SecretRequest(req) => {
+                    req.id == key.request_id && is_runtime_request_pending(&req.status)
+                }
+                TimelineItem::FeedbackRequest { id, status, .. } => {
+                    id == &key.request_id && is_runtime_request_pending(status)
+                }
+                _ => false,
             })
         })
     }
@@ -698,10 +709,10 @@ impl AppState {
 
     fn pending_secret_fields(&self, key: &RuntimeKey) -> Option<Vec<crate::protocol::SecretRequestField>> {
         self.timelines.get(&key.thread_id)?.iter().find_map(|item| match item {
-            TimelineItem::SecretRequest { id, status, fields, .. }
-                if id == &key.request_id && is_runtime_request_pending(status) =>
+            TimelineItem::SecretRequest(req)
+                if req.id == key.request_id && is_runtime_request_pending(&req.status) =>
             {
-                Some(fields.clone())
+                Some(req.fields.clone())
             }
             _ => None,
         })
@@ -781,15 +792,10 @@ impl AppState {
             return false;
         };
         let target = items.iter().rev().find_map(|item| {
-            let TimelineItem::SecretRequest {
-                id,
-                fields,
-                status,
-                ..
-            } = item
-            else {
+            let TimelineItem::SecretRequest(req) = item else {
                 return None;
             };
+            let (id, fields, status) = (&req.id, &req.fields, &req.status);
             if !is_runtime_request_pending(status) {
                 return None;
             }
@@ -984,28 +990,30 @@ impl AppState {
         if let Some(items) = self.timelines.get_mut(&key.thread_id) {
             for item in items {
                 let status = match item {
-                    TimelineItem::ApprovalRequest { request_id, status, .. }
-                    | TimelineItem::UserInputRequest { request_id, status, .. }
+                    TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
+                        &mut req.status
+                    }
+                    TimelineItem::UserInputRequest { request_id, status, .. }
                         if request_id == &key.request_id =>
                     {
                         status
                     }
-                    TimelineItem::SecretRequest { id, status, .. } if id == &key.request_id => {
+                    TimelineItem::SecretRequest(req) if req.id == key.request_id => {
                         notice = if label == "saved" {
                             "Secret submitted securely"
                         } else {
                             "Secret request declined"
                         };
-                        status
+                        &mut req.status
                     }
                     TimelineItem::FeedbackRequest { id, status, .. } if id == &key.request_id => {
                         notice =
                             if label == "sent" { "Feedback sent" } else { "Feedback declined" };
                         status
                     }
-                    TimelineItem::LinkRequest { id, status, .. } if id == &key.request_id => {
+                    TimelineItem::LinkRequest(req) if req.id == key.request_id => {
                         notice = "Link request declined";
-                        status
+                        &mut req.status
                     }
                     TimelineItem::HandoffRequest { id, status, .. } if id == &key.request_id => {
                         notice = "Handoff request declined";

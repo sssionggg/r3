@@ -16,7 +16,7 @@ const A: &str = "thr-rune-port";
 const SOURCE: &str = "thr-source";
 
 fn command(id: &str, running: bool) -> TimelineItem {
-    TimelineItem::CommandExecution {
+    TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
         id: id.to_owned(),
         title: None,
         command: format!("make {id}"),
@@ -27,11 +27,11 @@ fn command(id: &str, running: bool) -> TimelineItem {
         running,
         started_at: None,
         updated_at: None,
-    }
+    }))
 }
 
 fn edit(id: &str) -> TimelineItem {
-    TimelineItem::FileChange {
+    TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
         id: id.to_owned(),
         file_name: format!("src/{id}.rs"),
         additions: 1,
@@ -42,7 +42,7 @@ fn edit(id: &str) -> TimelineItem {
         diff_from: Some(A.to_owned()),
         started_at: None,
         updated_at: None,
-    }
+    }))
 }
 
 fn showing(items: Vec<TimelineItem>, streams: bool) -> (Runtime<AppState>, Receiver<ClientCommand>) {
@@ -92,7 +92,7 @@ fn toggle(rt: &mut Runtime<AppState>, id: &str) {
 fn ended(rt: &mut Runtime<AppState>, id: &str) {
     let event = ClientEvent::ThreadItemUpserted {
         thread_id: A.to_owned(),
-        item: command(id, false),
+        item: Box::new(command(id, false)),
         run_id: None,
     };
     rt.update(|s, _| s.apply_event(event));
@@ -112,7 +112,7 @@ fn loaded(rt: &mut Runtime<AppState>, id: &str, result: Result<Value, &str>) {
     let event = ClientEvent::TurnItemLoaded {
         item_id: id.to_owned(),
         result: result
-            .map(|item| TurnItemDetail::from_wire(&json!({ "item": item })))
+            .map(|item| TurnItemDetail::from_wire(&json!({ "item": item })).map(Box::new))
             .map_err(str::to_owned),
     };
     rt.update(|s, _| s.apply_event(event));
@@ -235,7 +235,7 @@ fn an_edit_loads_what_it_changed_once() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadItemUpserted {
             thread_id: A.to_owned(),
-            item: edit("e1"),
+            item: Box::new(edit("e1")),
             run_id: None,
         });
     });

@@ -201,7 +201,8 @@ fn queue_row(
                 .children(agent_state(t, now, k))
                 .child(provider_mark(t, 14.0, k));
         }
-        let (open, hovered) = (pr.clone(), pr.clone());
+        let hover_key = pr.key();
+        let open_key = hover_key.clone();
         pressable(row(), selected, k)
             .role("button")
             .label(format!("#{} {}", pr.number, pr.title))
@@ -213,10 +214,18 @@ fn queue_row(
             .on_hover_change(move |s: &mut AppState, over, tx| {
                 if over {
                     tx.defer_hover_enter(std::time::Duration::from_millis(120));
-                    s.prefetch_pull_request_entry(&hovered);
+                    if let Some(entry) =
+                        s.pull_requests.iter().find(|p| p.key() == hover_key).cloned()
+                    {
+                        s.prefetch_pull_request_entry(&entry);
+                    }
                 }
             })
-            .on_press(move |s: &mut AppState| s.open_pull_request_entry(&open))
+            .on_press(move |s: &mut AppState| {
+                if let Some(entry) = s.pull_requests.iter().find(|p| p.key() == open_key).cloned() {
+                    s.open_pull_request_entry(&entry);
+                }
+            })
             .child(row().pt(1.0).child(project_monogram_badge(&project, 16.0, k)))
             .child(
                 col()
@@ -1639,7 +1648,7 @@ fn header(s: &AppState, view: &OpenPullRequestView, pr: &PullRequestEntry, w: f3
             text(byline).font(k.ty.small).color(c.text_muted).shrink().min_w(0.0).truncate(),
         );
     }
-    if let Some((pos, total)) = view.stack_position(pr.stack.as_ref()) {
+    if let Some((pos, total)) = view.stack_position(pr.stack.as_deref()) {
         meta = meta.child(stack_position_badge(pos, total, k));
     }
     if !pr.head_branch.is_empty() {
@@ -1729,7 +1738,7 @@ fn tabs(s: &AppState, view: &OpenPullRequestView, pr: &PullRequestEntry, k: &Kit
     out = out.child(el().grow(1.0));
     let (added, removed) = match view.detail.as_ref() {
         Some(d) if d.additions + d.deletions > 0 => (d.additions, d.deletions),
-        _ => (pr.additions, pr.deletions),
+        _ => (pr.additions as usize, pr.deletions as usize),
     };
     if added + removed > 0 {
         out = out.child(diff_stat(added, removed, k));
@@ -1806,7 +1815,7 @@ fn files_body(s: &AppState, view: &OpenPullRequestView, pad: f32, k: &Kit) -> El
         .min_h(0.0)
         .child(toolbar)
         .child(h_rule(k));
-    if diff.truncated || diff.next_cursor.is_some() {
+    if diff.truncated || diff.has_more {
         let url = view.url.clone();
         body = body
             .child(note(

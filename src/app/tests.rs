@@ -13,6 +13,7 @@ mod guards;
 mod harness;
 mod integrity;
 mod item_details;
+mod memory;
 mod navigation;
 mod other_servers;
 mod overlays;
@@ -293,8 +294,8 @@ fn submits_secret_request_and_wipes_plaintext_from_memory() {
     let resolved = rt.state.active_timeline().iter().any(|item| {
         matches!(
             item,
-            TimelineItem::SecretRequest { id, status, .. }
-                if id == "w-secret" && status == "saved"
+            TimelineItem::SecretRequest(req)
+                if req.id == "w-secret" && req.status == "saved"
         )
     });
     assert!(resolved, "secret request item should transition to saved");
@@ -465,7 +466,7 @@ fn renders_orphan_threads_and_hides_subagents_in_sidebar() {
             ..test_thread("thr-orphan", "proj-missing", "Orphan thread still visible")
         },
         ThreadShell {
-            lineage: Some(test_lineage("thr-orphan", "subagent")),
+            lineage: Some(Box::new(test_lineage("thr-orphan", "subagent"))),
             updated_at: "2026-12-18T05:00:00Z".to_owned(),
             ..test_thread("thread:subagent:1", "proj-missing", "Hidden subagent")
         },
@@ -498,12 +499,12 @@ fn lab_sidebar_scopes_projects_groups_threads_and_toggles_shelves() {
         name: "Quote Engine Upgrade".to_owned(),
     };
     state.threads.push(ThreadShell {
-        group: Some(grp.clone()),
+        group: Some(Box::new(grp.clone())),
         updated_at: "2026-12-18T02:20:00Z".to_owned(),
         ..test_thread("thr-grp-1", "proj-t3code", "Optimize route quote cache")
     });
     state.threads.push(ThreadShell {
-        group: Some(grp),
+        group: Some(Box::new(grp)),
         updated_at: "2026-12-18T02:15:00Z".to_owned(),
         ..test_thread("thr-grp-2", "proj-t3code", "Bench quote latency p99")
     });
@@ -562,7 +563,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
                 started_at: Some("2026-12-18T15:00:01Z".to_owned()),
                 updated_at: Some("2026-12-18T15:00:10Z".to_owned()),
             },
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                 id: "c1".to_owned(),
                 title: None,
                 command: "git grep sidebar".to_owned(),
@@ -573,7 +574,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
                 output: Some("ok".to_owned()),
                 started_at: Some("2026-12-18T15:00:10Z".to_owned()),
                 updated_at: Some("2026-12-18T15:00:15Z".to_owned()),
-            },
+            })),
             TimelineItem::TodoList {
                 id: "todo-1".to_owned(),
                 explanation: None,
@@ -592,7 +593,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
             },
             assistant_msg("a1", "Done with phase 1."),
             // Live active turn items: completed tool summary + running tool at the bottom
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                 id: "live-c0".to_owned(),
                 title: Some("Running cargo check".to_owned()),
                 command: "cargo check".to_owned(),
@@ -603,7 +604,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
                 output: None,
                 started_at: Some("2026-12-18T15:01:00Z".to_owned()),
                 updated_at: Some("2026-12-18T15:01:05Z".to_owned()),
-            },
+            })),
             TimelineItem::ToolCall {
                 id: "live-read-1".to_owned(),
                 kind: crate::protocol::ToolActivityKind::Read,
@@ -614,7 +615,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
                 started_at: Some("2026-12-18T15:01:05Z".to_owned()),
                 updated_at: Some("2026-12-18T15:01:06Z".to_owned()),
             },
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                 id: "live-cargo".to_owned(),
                 title: Some("Running cargo".to_owned()),
                 command: "cargo build --release".to_owned(),
@@ -625,7 +626,7 @@ fn folds_completed_work_group_and_previews_latest_two_live_steps() {
                 output: None,
                 started_at: Some("2026-12-18T15:01:12Z".to_owned()),
                 updated_at: None,
-            },
+            })),
         ],
     );
 
@@ -963,13 +964,13 @@ fn deleted_cancelled_and_rolled_back_messages_disappear_immediately() {
     );
     state.apply_event(ClientEvent::ThreadItemUpserted {
         thread_id: "thr-del".to_owned(),
-        item: TimelineItem::AssistantMessage {
+        item: Box::new(TimelineItem::AssistantMessage {
             id: "it-a2".to_owned(),
             message_id: "a2".to_owned(),
             text: "Reply to roll back".to_owned(),
             streaming: false,
             timestamp: "now".to_owned(),
-        },
+        }),
         run_id: Some("run-2".to_owned()),
     });
     assert_eq!(state.active_timeline().len(), 3);
@@ -1201,18 +1202,18 @@ fn floating_thread_workspace_card_actions_and_toggle() {
         if let Some(thr) = s.threads.iter_mut().find(|t| t.id == parent_tid) {
             for n in 110..118u64 {
                 thr.pull_requests.push(crate::protocol::ThreadPullRequestLink {
-                    snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                    snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                         state: Some("open".to_owned()),
                         title: Some(format!("PR #{n} optimization")),
                         ..Default::default()
-                    }),
+                    })),
                     ..test_pr_link("t3tools/t3code", n)
                 });
             }
         }
         for i in 0..6 {
             s.threads.push(ThreadShell {
-                lineage: Some(test_lineage(&parent_tid, "side_chat")),
+                lineage: Some(Box::new(test_lineage(&parent_tid, "side_chat"))),
                 updated_at: format!("2026-12-18T03:1{i}:00Z"),
                 ..test_thread(&format!("sc-card-{i}"), "proj-t3code", &format!("Side chat investigation #{i}"))
             });
@@ -1381,21 +1382,21 @@ fn working_shelf_order_stays_stable_when_updated_at_streams() {
         ThreadShell {
             status: "running".to_owned(),
             created_at: "2026-12-18T01:00:00Z".to_owned(),
-            latest_user_authored_message_at: Some("2026-12-18T01:10:00Z".to_owned()),
+            latest_user_authored_message_at: Some("2026-12-18T01:10:00Z".into()),
             updated_at: "2026-12-18T01:11:00Z".to_owned(),
             ..test_thread("w-1", "p1", "First started")
         },
         ThreadShell {
             status: "running".to_owned(),
             created_at: "2026-12-18T01:00:00Z".to_owned(),
-            latest_user_authored_message_at: Some("2026-12-18T01:20:00Z".to_owned()),
+            latest_user_authored_message_at: Some("2026-12-18T01:20:00Z".into()),
             updated_at: "2026-12-18T01:21:00Z".to_owned(),
             ..test_thread("w-2", "p1", "Second started")
         },
         ThreadShell {
             status: "running".to_owned(),
             created_at: "2026-12-18T01:00:00Z".to_owned(),
-            latest_user_authored_message_at: Some("2026-12-18T01:30:00Z".to_owned()),
+            latest_user_authored_message_at: Some("2026-12-18T01:30:00Z".into()),
             updated_at: "2026-12-18T01:31:00Z".to_owned(),
             ..test_thread("w-3", "p1", "Third started")
         },
@@ -1457,7 +1458,7 @@ fn sidebar_search_history_clock_and_context_search_snippets() {
                 ..Default::default()
             }],
             threads: vec![ThreadShell {
-                settled_override: Some("settled".to_owned()),
+                settled_override: Some("settled".into()),
                 updated_at: "2026-12-10T10:00:00Z".to_owned(),
                 ..test_thread("thr-old-settled", "proj-t3code", "Historical shader pass")
             }],
@@ -1480,11 +1481,11 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
     state.load_preview_fixtures();
     let tid = state.threads[0].id.clone();
     state.threads[0].pull_requests.push(crate::protocol::ThreadPullRequestLink {
-        snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
             state: Some("open".to_owned()),
             title: Some("Multi-PR follow-up".to_owned()),
             ..Default::default()
-        }),
+        })),
         ..test_pr_link("t3tools/t3code", 3796)
     });
 
@@ -1562,13 +1563,13 @@ fn pr_badge_hover_card_lists_all_linked_prs_and_opens_clicked_pr() {
     state.load_preview_fixtures();
     let tid = state.threads[0].id.clone();
     state.threads[0].worktree_path =
-        Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".to_owned());
+        Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".into());
     state.threads[0].pull_requests.push(crate::protocol::ThreadPullRequestLink {
-        snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
             state: Some("merged".to_owned()),
             title: Some("Follow-up multi-PR popover".to_owned()),
             ..Default::default()
-        }),
+        })),
         ..test_pr_link("t3tools/t3code", 3796)
     });
 
@@ -1747,7 +1748,7 @@ fn search_clear_button_done_badge_and_palette_keyboard_navigation() {
             .unwrap()
             .clone();
         finished.status = "idle".to_owned();
-        finished.latest_run_completed_at = Some(now_iso8601_utc());
+        finished.latest_run_completed_at = Some(now_iso8601_utc().into());
         s.apply_event(ClientEvent::ThreadUpdated(Box::new(finished)));
     });
     rt.frame(3.0 / 60.0);
@@ -2293,13 +2294,13 @@ fn side_chat_electron_parity_dedups_user_message_adds_context_chip_and_reopens_f
 
     state.apply_event(ClientEvent::ThreadItemUpserted {
         thread_id: side_tid.clone(),
-        item: TimelineItem::UserMessage {
+        item: Box::new(TimelineItem::UserMessage {
             id: "server-turn-item-1".to_owned(),
             message_id: sent_mid,
             text: "what is the main thread about?".to_owned(),
             attachments: Vec::new(),
             timestamp: "now".to_owned(),
-        },
+        }),
         run_id: None,
     });
     let user_msg_count = state
@@ -2359,13 +2360,13 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
         ..ProjectShell::default()
     });
     state.threads.push(ThreadShell {
-        branch: Some("feat/batch-query-index".to_owned()),
+        branch: Some("feat/batch-query-index".into()),
         updated_at: "2026-12-18T15:00:00Z".to_owned(),
         pull_requests: vec![test_pr_link("acme/orders-core-rs", 104)],
         ..test_thread("thr-pr-104", "proj-t3code", "Batch query index thread")
     });
     state.threads.push(ThreadShell {
-        branch: Some("feat/rebase-cache".to_owned()),
+        branch: Some("feat/rebase-cache".into()),
         updated_at: "2026-12-18T15:01:00Z".to_owned(),
         pull_requests: vec![test_pr_link("acme/orders-core-rs", 105)],
         ..test_thread("thr-pr-105", "proj-t3code", "Rebase cache eviction PR")
@@ -2373,10 +2374,10 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
     state.pull_requests = vec![
         PullRequestEntry {
             project_title: "t3code".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "octocat".to_owned(),
                 name: None,
-            }),
+            })),
             head_branch: "feat/batch-query-index".to_owned(),
             base_branch: "main".to_owned(),
             checks_state: Some("passing".to_owned()),
@@ -2385,10 +2386,10 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
         },
         PullRequestEntry {
             project_title: "t3code".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "octocat".to_owned(),
                 name: None,
-            }),
+            })),
             head_branch: "feat/rebase-cache".to_owned(),
             base_branch: "main".to_owned(),
             mergeability: "conflicting".to_owned(),
@@ -2398,10 +2399,10 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
         },
         PullRequestEntry {
             project_title: "t3code".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "monalisa".to_owned(),
                 name: None,
-            }),
+            })),
             head_branch: "feat/index-cache".to_owned(),
             base_branch: "main".to_owned(),
             mergeability: "conflicting".to_owned(),
@@ -2412,10 +2413,10 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
         },
         PullRequestEntry {
             project_title: "billing-api".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "octocat".to_owned(),
                 name: None,
-            }),
+            })),
             checks_state: Some("passing".to_owned()),
             review_decision: Some("approved".to_owned()),
             ..test_pr("proj-billing", "acme/billing-api", 204, "Share cached ledger cursor")
@@ -2582,10 +2583,10 @@ fn pull_request_page_answers_comments_on_the_code_and_moves_on_after_a_merge() {
     state.load_preview_fixtures();
     state.pr_viewers.insert("github.com".to_owned(), "octocat".to_owned());
     let pr = |number: u64, review: &str| PullRequestEntry {
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         checks_state: Some("passing".to_owned()),
         review_decision: Some(review.to_owned()),
         ..test_pr("proj-t3code", "acme/shop", number, &format!("Change {number}"))
@@ -2817,13 +2818,13 @@ fn sidebar_surfaces_side_chats_nested_under_parent_and_in_working_and_side_chats
     state.load_preview_fixtures();
     // Add 3 side chats across parent threads: 1 Working, 1 idle (read), and 1 unseen Done.
     state.threads.push(ThreadShell {
-        lineage: Some(test_lineage("thr-rune-port", "side_chat")),
+        lineage: Some(Box::new(test_lineage("thr-rune-port", "side_chat"))),
         status: "running".to_owned(),
         updated_at: "2026-12-18T04:01:00Z".to_owned(),
         ..test_thread("sc-run", "proj-t3code", "Running side investigation")
     });
     state.threads.push(ThreadShell {
-        lineage: Some(test_lineage("thr-ws-backpressure", "side_chat")),
+        lineage: Some(Box::new(test_lineage("thr-ws-backpressure", "side_chat"))),
         updated_at: "2026-12-18T03:00:00Z".to_owned(),
         ..test_thread("sc-idle", "proj-t3code", "Idle side notes")
     });
@@ -2831,12 +2832,12 @@ fn sidebar_surfaces_side_chats_nested_under_parent_and_in_working_and_side_chats
     // Add a settled parent with an idle Side Chat to verify standalone Side Chat cards
     // render directly in the main threads feed (since there is no separate Side Chats shelf).
     state.threads.push(ThreadShell {
-        settled_at: Some("2026-12-17T00:00:00Z".to_owned()),
+        settled_at: Some("2026-12-17T00:00:00Z".into()),
         updated_at: "2026-12-17T00:00:00Z".to_owned(),
         ..test_thread("thr-settled-sc-parent", "proj-t3code", "Old settled parent")
     });
     state.threads.push(ThreadShell {
-        lineage: Some(test_lineage("thr-settled-sc-parent", "side_chat")),
+        lineage: Some(Box::new(test_lineage("thr-settled-sc-parent", "side_chat"))),
         updated_at: "2026-12-18T03:30:00Z".to_owned(),
         ..test_thread("sc-standalone", "proj-t3code", "Standalone side chat from settled parent")
     });
@@ -2989,7 +2990,7 @@ fn latest_ux_and_github_pr_batch_regressions() {
         });
     }
     state.threads.push(ThreadShell {
-        settled_at: Some("2026-12-10T01:00:00Z".to_owned()),
+        settled_at: Some("2026-12-10T01:00:00Z".into()),
         updated_at: "2026-12-10T01:00:00Z".to_owned(),
         ..test_thread("thr-settled-deep", "proj-zero-prs", "Settled Andromeda Migration")
     });
@@ -3260,21 +3261,21 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
         thr.pull_requests.clear();
         for n in [120u64, 119] {
             thr.pull_requests.push(crate::protocol::ThreadPullRequestLink {
-                snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                     state: Some("open".to_owned()),
                     title: Some(format!("Open PR #{n}")),
                     ..Default::default()
-                }),
+                })),
                 ..test_pr_link("acme/orders-core-rs", n)
             });
         }
         for n in 101..107u64 {
             thr.pull_requests.push(crate::protocol::ThreadPullRequestLink {
-                snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                     state: Some("merged".to_owned()),
                     title: Some(format!("Merged PR #{n}")),
                     ..Default::default()
-                }),
+                })),
                 ..test_pr_link("acme/orders-core-rs", n)
             });
         }
@@ -3288,7 +3289,7 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
             ..test_thread(&format!("thr-work-sticky-{i}"), "proj-t3code", &format!("Running job #{i}"))
         });
         state.threads.push(ThreadShell {
-            settled_at: Some(format!("2026-12-17T04:1{i}:00Z")),
+            settled_at: Some(format!("2026-12-17T04:1{i}:00Z").into()),
             updated_at: format!("2026-12-17T04:1{i}:00Z"),
             ..test_thread(&format!("thr-settled-sticky-{i}"), "proj-t3code", &format!("Settled job #{i}"))
         });
@@ -3316,8 +3317,8 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
     rt.update(|s, tx| {
         let side_id = "sc-narrow-clip".to_owned();
         s.threads.push(ThreadShell {
-            lineage: Some(test_lineage(&parent_tid, "side_chat")),
-            model_selection: ModelSelection::new("codex", "gpt-5.4"),
+            lineage: Some(Box::new(test_lineage(&parent_tid, "side_chat"))),
+            model_selection: Box::new(ModelSelection::new("codex", "gpt-5.4")),
             updated_at: "2026-12-18T04:20:00Z".to_owned(),
             ..test_thread(&side_id, "proj-t3code", "Batch N-way routing")
         });
@@ -3888,11 +3889,11 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
             t.status = "idle".to_owned();
             if t.id == "thr-relay-reconnect" {
                 t.updated_at = "2026-12-18T01:00:00Z".to_owned();
-                t.latest_run_completed_at = Some("2026-12-18T01:00:00Z".to_owned());
+                t.latest_run_completed_at = Some("2026-12-18T01:00:00Z".into());
                 t.created_at = "2026-12-18T01:00:00Z".to_owned();
             } else if t.id == "thr-rune-port" {
                 t.updated_at = "2026-12-19T05:00:00Z".to_owned();
-                t.latest_run_completed_at = Some("2026-12-19T05:00:00Z".to_owned());
+                t.latest_run_completed_at = Some("2026-12-19T05:00:00Z".into());
                 t.created_at = "2026-12-19T05:00:00Z".to_owned();
             }
         }
@@ -3910,11 +3911,11 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
         side_done.archived_at = None;
         side_done.deleted_at = None;
         side_done.group = None;
-        side_done.lineage = Some(test_lineage("thr-relay-reconnect", "side-chat"));
+        side_done.lineage = Some(Box::new(test_lineage("thr-relay-reconnect", "side-chat")));
         s.threads.push(side_done.clone());
         // Side chat finishes cleanly -> stamps latest_run_completed_at & promotes parent!
         side_done.status = "idle".to_owned();
-        side_done.latest_run_completed_at = Some("2099-01-01T00:00:00Z".to_owned());
+        side_done.latest_run_completed_at = Some("2099-01-01T00:00:00Z".into());
         s.apply_event(ClientEvent::ThreadUpdated(Box::new(side_done)));
     });
     let active_order: Vec<&str> = rt
@@ -4087,7 +4088,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
             t.status = "completed".to_owned();
             t.pinned_at = None;
             t.group = None;
-            t.latest_run_completed_at = Some(now_iso8601_utc());
+            t.latest_run_completed_at = Some(now_iso8601_utc().into());
             t.pending_background_tasks = vec![crate::protocol::PendingBackgroundTaskSummary {
                 task_id: "subagent-1".to_owned(),
                 kind: "subagent".to_owned(),
@@ -4566,7 +4567,7 @@ fn electron_parity_find_history_stash_queues_setup_and_quit_guard() {
 
         s.apply_event(ClientEvent::WorktreeSetupUpdated {
             thread_id: tid.clone(),
-            snapshot: Some(crate::protocol::WorktreeSetupSnapshot {
+            snapshot: Some(Box::new(crate::protocol::WorktreeSetupSnapshot {
                 thread_id: tid.clone(),
                 phase: "running".to_owned(),
                 started_at: "2026-12-20T02:00:00Z".to_owned(),
@@ -4590,7 +4591,7 @@ fn electron_parity_find_history_stash_queues_setup_and_quit_guard() {
                 }],
                 error: None,
                 sequence: 1,
-            }),
+            })),
         });
         // Working vs Waiting precedence: busy thread with pending background task is Working, not Waiting!
         if let Some(thr) = s.threads.iter_mut().find(|t| t.id == tid) {
@@ -4717,10 +4718,10 @@ fn electron_parity_pr_bg_launch_sidebar_cleanup_and_group_menu() {
         project_title: "t3code".to_owned(),
         head_branch: "perf/delta-caches".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "alice".to_owned(),
             name: None,
-        }),
+        })),
         checks_state: Some("passing".to_owned()),
         review_decision: Some("changes_requested".to_owned()),
         mergeability: "mergeable".to_owned(),
@@ -4804,11 +4805,11 @@ fn electron_parity_pr_bg_launch_sidebar_cleanup_and_group_menu() {
     parent.status = "idle".to_owned();
     parent.settled_at = None;
     parent.snoozed_until = None;
-    parent.group = Some(group.clone());
+    parent.group = Some(Box::new(group.clone()));
     let mut child = parent.clone();
     child.id = child_id.clone();
     child.title = "Review Child Followup".to_owned();
-    child.lineage = Some(test_lineage(&parent_id, "fork"));
+    child.lineage = Some(Box::new(test_lineage(&parent_id, "fork")));
     state.threads.push(parent);
     state.threads.push(child);
     state.persisted.saved_environments.clear(); // single host => env label hidden
@@ -4974,12 +4975,12 @@ fn electron_parity_quotes_steer_fanout_subagents_speech_and_annotate() {
     let mut sub = state.threads[0].clone();
     sub.id = "thr-subagent-1".to_owned();
     sub.title = "Rust Diff Reviewer".to_owned();
-    sub.lineage = Some(test_lineage(&tid, "subagent"));
+    sub.lineage = Some(Box::new(test_lineage(&tid, "subagent")));
     sub.status = "waiting".to_owned();
-    sub.pending_runtime_request = Some(crate::protocol::PendingRuntimeRequestSummary {
+    sub.pending_runtime_request = Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
         request_id: "req-sub-1".to_owned(),
         request_kind: Some("command".to_owned()),
-    });
+    }));
     state.threads.push(sub);
 
     // 5. Speech controller state machine streams dictation into composer
@@ -5022,7 +5023,7 @@ fn electron_parity_quotes_steer_fanout_subagents_speech_and_annotate() {
         mime_type: "image/png".to_owned(),
         size_bytes: white_png.len() as u64,
         preview: Some(preview),
-        raw_bytes: Some(white_png.clone()),
+        raw_bytes: Some(std::sync::Arc::from(white_png.clone())),
         status: ComposerAttachmentStatus::Ready("srv-att-1".to_owned()),
     });
     assert!(state.open_image_annotation("att-ann-1"));
@@ -5081,7 +5082,7 @@ fn working_subthread_moves_to_working_shelf_and_done_floats_to_top() {
     // highlighted/selected (clearing its Done badge).
     state.threads.push(ThreadShell {
         created_at: "2026-12-19T10:00:00Z".to_owned(),
-        latest_run_completed_at: Some("2026-12-19T12:00:00Z".to_owned()),
+        latest_run_completed_at: Some("2026-12-19T12:00:00Z".into()),
         updated_at: "2026-12-19T12:00:00Z".to_owned(),
         ..test_thread("thr-older-done", "proj-t3code", "Earlier done thread")
     });
@@ -5097,15 +5098,15 @@ fn working_subthread_moves_to_working_shelf_and_done_floats_to_top() {
         name: "Feature parent".to_owned(),
     };
     state.threads.push(ThreadShell {
-        group: Some(grp.clone()),
+        group: Some(Box::new(grp.clone())),
         created_at: "2026-12-10T00:00:00Z".to_owned(),
         updated_at: "2026-12-10T00:00:00Z".to_owned(),
         ..test_thread("thr-grp-root", "proj-t3code", "Feature parent")
     });
     state.threads.push(ThreadShell {
         status: "running".to_owned(),
-        group: Some(grp),
-        lineage: Some(test_lineage("thr-grp-root", "fork")),
+        group: Some(Box::new(grp)),
+        lineage: Some(Box::new(test_lineage("thr-grp-root", "fork"))),
         created_at: "2026-12-10T01:00:00Z".to_owned(),
         updated_at: "2026-12-10T01:00:00Z".to_owned(),
         ..test_thread("thr-grp-working-sub", "proj-t3code", "Review PR subthread")
@@ -5113,7 +5114,7 @@ fn working_subthread_moves_to_working_shelf_and_done_floats_to_top() {
     // A running side chat must still stay OUT of the Working shelf.
     state.threads.push(ThreadShell {
         status: "running".to_owned(),
-        lineage: Some(test_lineage("thr-grp-root", "side_chat")),
+        lineage: Some(Box::new(test_lineage("thr-grp-root", "side_chat"))),
         ..test_thread("sc-working-sub", "proj-t3code", "Quick side question")
     });
     state.selected_thread = Some("thr-older-idle".to_owned());
@@ -5293,7 +5294,7 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
                 timestamp: "now".to_owned(),
             },
             assistant_msg("a-commentary", "Running workspace checks now."),
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                 id: "cmd-1".to_owned(),
                 command: "cargo test".to_owned(),
                 title: Some("Ran cargo test".to_owned()),
@@ -5304,7 +5305,7 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
                 exit_code: Some(0),
                 started_at: Some("2026-12-19T19:04:05Z".to_owned()),
                 updated_at: Some("2026-12-19T19:04:10Z".to_owned()),
-            },
+            })),
             assistant_msg("a-final", "All checks passed cleanly."),
         ],
     );
@@ -5564,7 +5565,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
     let base_badge = state.dock_badge_count();
     state.threads.push(ThreadShell {
         status: "error".to_owned(),
-        last_error: Some("Needs user action".to_owned()),
+        last_error: Some("Needs user action".into()),
         updated_at: "2026-12-20T12:00:00Z".to_owned(),
         ..test_thread("thr-badge-attn", "proj-t3code", "Needs approval")
     });
@@ -5651,7 +5652,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
     state.apply_event(ClientEvent::IdleThreadSnapshotCached {
         environment_id: env_id.clone(),
         thread_id: "thr-badge-attn".to_owned(),
-        detail: Box::new(newer_detail),
+        page: std::sync::Arc::new(crate::protocol::CachedThreadPage::from_detail(&newer_detail)),
     });
     assert_eq!(
         state
@@ -5663,7 +5664,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
     state.apply_event(ClientEvent::IdleThreadSnapshotCached {
         environment_id: env_id,
         thread_id: "thr-badge-attn".to_owned(),
-        detail: Box::new(older_detail),
+        page: std::sync::Arc::new(crate::protocol::CachedThreadPage::from_detail(&older_detail)),
     });
     assert_eq!(
         state
@@ -5783,7 +5784,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
         s.last_working_tick_sec = now - 2;
         s.threads.push(ThreadShell {
             status: "running".to_owned(),
-            latest_run_started_at: Some(crate::protocol::iso8601_utc_from_epoch_secs(now - 5)),
+            latest_run_started_at: Some(crate::protocol::iso8601_utc_from_epoch_secs(now - 5).into()),
             updated_at: crate::protocol::iso8601_utc_from_epoch_secs(now - 5),
             ..test_thread("thr-smooth-timer", "proj-t3code", "Smooth timer")
         });
@@ -5793,7 +5794,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
 }
 
 fn entry(path: &str, kind: &str) -> ProjectEntry {
-    ProjectEntry { path: path.to_owned(), kind: kind.to_owned(), ignored: None }
+    ProjectEntry { path: path.to_owned(), kind: kind.into(), ignored: None }
 }
 
 fn tree_rows(tree: &WorkspaceTree) -> Vec<&str> {
@@ -6308,7 +6309,7 @@ fn thread_hover_intent_prefetch_debounces_and_hydrates_in_flight_click() {
         s.apply_event(ClientEvent::IdleThreadSnapshotCached {
             environment_id: env_id,
             thread_id: target_tid.clone(),
-            detail: Box::new(detail),
+            page: std::sync::Arc::new(crate::protocol::CachedThreadPage::from_detail(&detail)),
         });
     });
 
@@ -6336,8 +6337,8 @@ fn thread_hover_intent_prefetch_debounces_and_hydrates_in_flight_click() {
     ));
     assert!(matches!(
         &items[2],
-        TimelineItem::Subagent { title, summary, .. }
-            if title == "Audit transport" && summary.as_deref() == Some("All clear")
+        TimelineItem::Subagent(sub)
+            if sub.title == "Audit transport" && sub.summary.as_deref() == Some("All clear")
     ));
 }
 
@@ -6346,8 +6347,8 @@ fn settled_shelf_stays_bounded_above_bottom_and_never_crushes_active_list() {
     let mut state = AppState::new_with_fixtures();
     for i in 0..110 {
         state.threads.push(ThreadShell {
-            settled_override: Some("settled".to_owned()),
-            settled_at: Some(format!("2026-12-{:02}T10:00:00Z", 1 + (i % 20))),
+            settled_override: Some("settled".into()),
+            settled_at: Some(format!("2026-12-{:02}T10:00:00Z", 1 + (i % 20)).into()),
             created_at: "2026-12-01T00:00:00Z".to_owned(),
             updated_at: "2026-12-10T00:00:00Z".to_owned(),
             ..test_thread(&format!("thr-settled-{i:03}"), "proj-t3code", &format!("Settled thread #{i}"))
@@ -6819,10 +6820,10 @@ fn pr_page_filters_by_project_author_status_and_search_tokens() {
     state.pull_requests = vec![
         PullRequestEntry {
             project_title: "t3code".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "alice".to_owned(),
                 name: None,
-            }),
+            })),
             checks_state: Some("failing".to_owned()),
             labels: vec![crate::protocol::PullRequestLabel {
                 name: "bug".to_owned(),
@@ -6832,20 +6833,20 @@ fn pr_page_filters_by_project_author_status_and_search_tokens() {
         PullRequestEntry {
             project_title: "billing-api".to_owned(),
             is_draft: true,
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "bob".to_owned(),
                 name: None,
-            }),
+            })),
             checks_state: Some("passing".to_owned()),
             viewer_review_requested: true,
             ..test_pr("proj-billing", "acme/billing-api", 202, "Draft invoice ledger")
         },
         PullRequestEntry {
             project_title: "billing-api".to_owned(),
-            author: Some(crate::protocol::PullRequestActor {
+            author: Some(Box::new(crate::protocol::PullRequestActor {
                 login: "charlie".to_owned(),
                 name: None,
-            }),
+            })),
             checks_state: Some("passing".to_owned()),
             viewer_review_requested: false,
             ..test_pr("proj-billing", "acme/billing-api", 303, "Other teammate PR without review request")
@@ -6990,10 +6991,10 @@ fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
     state.pr_viewers.insert("github.com".to_owned(), "alice".to_owned());
     let unlinked_pr = PullRequestEntry {
         project_title: "t3code".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "alice".to_owned(),
             name: None,
-        }),
+        })),
         review_decision: Some("changes-requested".to_owned()),
         mergeability: "conflicting".to_owned(),
         head_branch: "fix/retry-backoff".to_owned(),
@@ -7152,10 +7153,10 @@ fn sidebar_starting_and_queued_runs_stay_working_with_continuous_timer() {
     let started_17m_ago = crate::protocol::iso8601_utc_from_epoch_secs(now - 17 * 60 - 15);
     let tid = "thr-rune-port".to_owned();
     if let Some(thr) = state.threads.iter_mut().find(|t| t.id == tid) {
-        thr.pinned_at = Some("2026-12-20T00:00:00Z".to_owned());
+        thr.pinned_at = Some("2026-12-20T00:00:00Z".into());
         thr.status = "starting".to_owned();
-        thr.activity_run_status = Some("starting".to_owned());
-        thr.activity_run_started_at = Some(started_17m_ago.clone());
+        thr.activity_run_status = Some("starting".into());
+        thr.activity_run_started_at = Some(started_17m_ago.clone().into());
     }
 
     let mut rt = mount(state);
@@ -7173,7 +7174,7 @@ fn sidebar_starting_and_queued_runs_stay_working_with_continuous_timer() {
     rt.update(|s, _| {
         if let Some(thr) = s.threads.iter_mut().find(|t| t.id == tid) {
             thr.status = "queued".to_owned();
-            thr.activity_run_status = Some("queued".to_owned());
+            thr.activity_run_status = Some("queued".into());
         }
     });
     rt.frame(1.0 / 60.0);
@@ -7185,7 +7186,7 @@ fn sidebar_starting_and_queued_runs_stay_working_with_continuous_timer() {
     rt.update(|s, _| {
         if let Some(thr) = s.threads.iter_mut().find(|t| t.id == tid) {
             thr.status = "preparing".to_owned();
-            thr.activity_run_status = Some("preparing".to_owned());
+            thr.activity_run_status = Some("preparing".into());
         }
     });
     rt.frame(2.0 / 60.0);
@@ -7361,10 +7362,10 @@ fn review_actions_require_write_access_and_a_confirmed_response() {
         );
     }
     let s = &mut rt.state;
-    let Some(TimelineItem::ApprovalRequest { prompt, .. }) = s.pending_request(&key) else {
+    let Some(TimelineItem::ApprovalRequest(req)) = s.pending_request(&key) else {
         panic!("expected command");
     };
-    let prompt = prompt.clone();
+    let prompt = req.prompt.clone();
     s.auth_session.permissions = Some(vec![]);
     s.decide_approval("accept", &prompt);
     assert!(s.pending_request(&key).is_some());
@@ -7661,13 +7662,13 @@ fn sidebar_settle_keeps_group_order_adjacent_selection_and_vlist_stable() {
 
     // Group A has a fresh member (24m ago) and an older member (1d ago).
     state.threads.push(ThreadShell {
-        group: Some(grp_a.clone()),
+        group: Some(Box::new(grp_a.clone())),
         created_at: "2026-12-21T07:30:00Z".to_owned(),
         updated_at: "2026-12-21T07:30:00Z".to_owned(),
         ..test_thread("thr-a-recent", "proj-t3code", "Rebase & fix perf(core)")
     });
     state.threads.push(ThreadShell {
-        group: Some(grp_a),
+        group: Some(Box::new(grp_a)),
         created_at: "2026-12-20T01:00:00Z".to_owned(),
         updated_at: "2026-12-20T01:00:00Z".to_owned(),
         ..test_thread("thr-a-older", "proj-t3code", "Batched cache entry hydration")
@@ -7675,13 +7676,13 @@ fn sidebar_settle_keeps_group_order_adjacent_selection_and_vlist_stable() {
 
     // Group B sits between Group A's recent and older members in timestamp (12h ago).
     state.threads.push(ThreadShell {
-        group: Some(grp_b.clone()),
+        group: Some(Box::new(grp_b.clone())),
         created_at: "2026-12-20T20:00:00Z".to_owned(),
         updated_at: "2026-12-20T20:00:00Z".to_owned(),
         ..test_thread("thr-b-1", "proj-t3code", "Improve Performance by 10x")
     });
     state.threads.push(ThreadShell {
-        group: Some(grp_b),
+        group: Some(Box::new(grp_b)),
         created_at: "2026-12-20T18:00:00Z".to_owned(),
         updated_at: "2026-12-20T18:00:00Z".to_owned(),
         ..test_thread("thr-b-2", "proj-t3code", "Worker failure and cap pruning")
@@ -7774,7 +7775,7 @@ fn waiting_banner_and_multiline_command_stay_single_line_until_expanded() {
         tid.clone(),
         vec![
             user_msg("u-wait", "Run docker build"),
-            TimelineItem::CommandExecution {
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
                 id: "cmd-docker".to_owned(),
                 title: None,
                 command: huge_script.clone(),
@@ -7785,7 +7786,7 @@ fn waiting_banner_and_multiline_command_stay_single_line_until_expanded() {
                 running: false,
                 started_at: Some("2026-12-21T08:00:00Z".to_owned()),
                 updated_at: Some("2026-12-21T08:02:30Z".to_owned()),
-            },
+            })),
             assistant_msg("a-wait", "Running two docker buildx tests now."),
         ],
     );
@@ -7846,7 +7847,7 @@ fn idle_subagents_hidden_from_composer_and_visible_in_inspector() {
     sub1.status = "idle".to_owned();
     sub1.pending_runtime_request = None;
     sub1.pending_background_tasks.clear();
-    sub1.lineage = Some(test_lineage(&tid, "subagent"));
+    sub1.lineage = Some(Box::new(test_lineage(&tid, "subagent")));
     let mut sub2 = sub1.clone();
     sub2.id = "thr-sub-done-2".to_owned();
     sub2.title = "Conflict Checker".to_owned();
@@ -8128,7 +8129,7 @@ fn assistant_citation_protocol_round_trips_electron_wire_format() {
     assert_eq!(
         segs,
         vec![
-            UserMessageSegment::Citation(parsed.clone()),
+            UserMessageSegment::Citation(Box::new(parsed.clone())),
             UserMessageSegment::Text("Also check memory usage.".to_owned()),
         ]
     );
@@ -8401,7 +8402,7 @@ fn custom_answer_is_editable_and_clears_when_resolved_elsewhere() {
     *status = "completed".into();
     rt.state.apply_event(ClientEvent::ThreadItemUpserted {
         thread_id: key.thread_id.clone(),
-        item: question,
+        item: Box::new(question),
         run_id: None,
     });
     assert!(!rt.state.runtime_requests.drafts.contains_key(&key));
@@ -8477,20 +8478,22 @@ fn subagent_inline_rows_side_pane_hydration_and_live_updates() {
     //    (simulating `omitIdleSubagents=1` / provider-native subagents omitted from shell snapshot).
     let mut state = AppState::new_with_fixtures();
     let parent_id = state.selected_thread.clone().expect("parent selected");
-    let make_sub = |idx: usize, child_id: &str, title: &str| TimelineItem::Subagent {
-        id: format!("item-sa-{idx}"),
-        subagent_id: Some(format!("sa-{idx}")),
-        title: title.to_owned(),
-        status: "running".to_owned(),
-        driver: Some("antigravity".to_owned()),
-        provider_instance_id: None,
-        origin: Some("provider_native".to_owned()),
-        child_thread_id: Some(child_id.to_owned()),
-        progress: Some("Scanning crates".to_owned()),
-        summary: None,
-        started_at: Some("2026-12-21T15:00:00Z".to_owned()),
-        completed_at: None,
-        updated_at: Some("2026-12-21T15:05:00Z".to_owned()),
+    let make_sub = |idx: usize, child_id: &str, title: &str| {
+        TimelineItem::Subagent(Box::new(crate::protocol::SubagentItem {
+            id: format!("item-sa-{idx}"),
+            subagent_id: Some(format!("sa-{idx}")),
+            title: title.to_owned(),
+            status: "running".to_owned(),
+            driver: Some("antigravity".to_owned()),
+            provider_instance_id: None,
+            origin: Some("provider_native".to_owned()),
+            child_thread_id: Some(child_id.to_owned()),
+            progress: Some("Scanning crates".to_owned()),
+            summary: None,
+            started_at: Some("2026-12-21T15:00:00Z".to_owned()),
+            completed_at: None,
+            updated_at: Some("2026-12-21T15:05:00Z".to_owned()),
+        }))
     };
     state.timelines.insert(
         parent_id.clone(),
@@ -8541,10 +8544,10 @@ fn subagent_inline_rows_side_pane_hydration_and_live_updates() {
 
     // 4. Hydrate the unlisted provider-native subagent via ThreadProjectionMeta + ThreadTimelineLoaded.
     let child_shell = ThreadShell {
-        creation_source: Some("provider".to_owned()),
-        lineage: Some(ThreadLineage { root_thread_id: None, ..test_lineage(&parent_id, "subagent") }),
+        creation_source: Some("provider".into()),
+        lineage: Some(Box::new(ThreadLineage { root_thread_id: None, ..test_lineage(&parent_id, "subagent") })),
         status: "running".to_owned(),
-        latest_run_started_at: Some("2026-12-21T15:00:00Z".to_owned()),
+        latest_run_started_at: Some("2026-12-21T15:00:00Z".into()),
         ..test_thread("thr-sub-unlisted-1", "", "Adapters & Test Harness Refactorer")
     };
     rt.update(|s, _| {
@@ -8631,7 +8634,7 @@ fn sidebar_pinned_section_header_badge_and_filter_trigger() {
         .map(|t| t.id.clone())
         .expect("top-level thread");
     if let Some(t) = state.threads.iter_mut().find(|t| t.id == target_id) {
-        t.pinned_at = Some("2026-12-21T10:00:00Z".to_owned());
+        t.pinned_at = Some("2026-12-21T10:00:00Z".into());
     }
     state.auth_session.permissions = Some(vec!["orchestration:operate".into()]);
     state.connection = ConnectionState::Connected {
@@ -8720,11 +8723,11 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
         deletions: Some(2),
     };
     let make_link = |num: u64, st: &str| ThreadPullRequestLink {
-        snapshot: Some(ThreadPullRequestSnapshot {
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
             state: Some(st.to_owned()),
             title: Some(format!("PR #{num}")),
             ..Default::default()
-        }),
+        })),
         ..test_pr_link("acme/orders-core-rs", num)
     };
 
@@ -8993,10 +8996,10 @@ fn pr_magic_button_rejects_parent_threads_stays_hidden_without_action_and_forks_
         review_decision: Some("review-required".to_owned()),
         head_branch: "fix/codec-frame-limit".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         ..test_pr(&project_id, "acme/orders-core-rs", 221, "fix(codec): enforce frame size limits")
     };
     let pr_222 = PullRequestEntry {
@@ -9004,10 +9007,10 @@ fn pr_magic_button_rejects_parent_threads_stays_hidden_without_action_and_forks_
         review_decision: Some("approved".to_owned()),
         head_branch: "perf/tighten-cache".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         ..test_pr(&project_id, "acme/orders-core-rs", 222, "perf(cache): tighten pool bounds")
     };
     let pr_223 = PullRequestEntry {
@@ -9015,17 +9018,17 @@ fn pr_magic_button_rejects_parent_threads_stays_hidden_without_action_and_forks_
         review_decision: Some("review-required".to_owned()),
         head_branch: "fix/single-pr-feature".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         ..test_pr(&project_id, "acme/orders-core-rs", 223, "fix(service): single PR feature")
     };
 
     // Multi-PR parent thread linked to #221 and #222, even with
     // `fork` lineage from an unrelated parent and stale v0 `pr_thread_memory`.
     let multi_pr_parent = ThreadShell {
-        lineage: Some(test_lineage("thr-unrelated-root", "fork")),
+        lineage: Some(Box::new(test_lineage("thr-unrelated-root", "fork"))),
         pull_requests: vec![
             test_pr_link(&pr_221.repository, pr_221.number),
             test_pr_link(&pr_222.repository, pr_222.number),
@@ -9169,10 +9172,10 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
         mergeability: "conflicting".to_owned(),
         head_branch: "t3/cache-quality-6-stale-entries".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         ..test_pr(&project_id, "acme/orders-core-rs", 3906, "feat(cache-quality): Stale-entry detection, eviction penalties, and alerts")
     };
 
@@ -9182,7 +9185,7 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
     // - is currently `waiting` on background subagents (`is_busy() == false`, `is_waiting() == true`).
     let rebase_thr = ThreadShell {
         status: "running".to_owned(),
-        activity_run_status: Some("running".to_owned()),
+        activity_run_status: Some("running".into()),
         blocked_on_thread_wait: Some(true),
         pull_requests: vec![
             crate::protocol::ThreadPullRequestLink {
@@ -9221,7 +9224,7 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
     rt.update(|s, _| {
         if let Some(t) = s.threads.iter_mut().find(|t| t.id == "thr-rebase-3906") {
             t.status = "idle".to_owned();
-            t.activity_run_status = Some("completed".to_owned());
+            t.activity_run_status = Some("completed".into());
             t.blocked_on_thread_wait = None;
         }
     });
@@ -9366,7 +9369,7 @@ fn markdown_thread_links_parse_relabel_and_open_like_electron() {
     let side_tid = "thr-side-check".to_owned();
     state.threads.push(test_thread(&target_tid, &project_id, "Optimize Pipeline & indexer batch ingestion (5s -> <500ms)"));
     state.threads.push(ThreadShell {
-        lineage: Some(test_lineage(&origin_tid, "side-chat")),
+        lineage: Some(Box::new(test_lineage(&origin_tid, "side-chat"))),
         ..test_thread(&side_tid, &project_id, "Side check")
     });
     state.timelines.entry(origin_tid.clone()).or_default().push(
@@ -9445,10 +9448,10 @@ fn pr_detail_loaded_overlays_stale_conflicts_and_flips_rebase_to_address_feedbac
         review_decision: Some("changes-requested".to_owned()),
         head_branch: "t3/cache-quality-6-stale-entries".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "octocat".to_owned(),
             name: None,
-        }),
+        })),
         ..test_pr(&project_id, "acme/orders-core-rs", 1260, "feat(cache-quality): Phase 1 stale-entry detection [6/7]")
     };
     state.pull_requests.push(stale_pr.clone());
@@ -9469,7 +9472,7 @@ fn pr_detail_loaded_overlays_stale_conflicts_and_flips_rebase_to_address_feedbac
             key: "acme/orders-core-rs#1260".to_owned(),
             detail: Box::new(PullRequestDetail {
                 project_id: project_id.clone(),
-                author: stale_pr.author.clone(),
+                author: stale_pr.author.as_deref().cloned(),
                 mergeability: "mergeable".to_owned(),
                 rebase_required: Some(false),
                 review_decision: Some("changes-requested".to_owned()),
@@ -9834,10 +9837,10 @@ fn pr_merge_queue_renders_in_header_and_status_card_and_refresh_button_spins_and
         base_branch: "main".to_owned(),
         auto_merge_enabled: Some(true),
         auto_merge_method: Some("squash".to_owned()),
-        merge_queue: Some(PullRequestMergeQueueEntry {
+        merge_queue: Some(Box::new(PullRequestMergeQueueEntry {
             state: "awaiting-checks".to_owned(),
             position: 1,
-        }),
+        })),
         ..test_pr("proj-acme", "acme/orders", 707, "feat: stack tip [7/7]")
     };
     state.pull_requests.insert(0, pr_707.clone());
@@ -9891,10 +9894,10 @@ fn pr_merge_queue_renders_in_header_and_status_card_and_refresh_button_spins_and
             message: "Merged PR #707".to_owned(),
             summary: Some(Box::new(PullRequestEntry {
                 auto_merge_enabled: Some(true),
-                merge_queue: Some(PullRequestMergeQueueEntry {
+                merge_queue: Some(Box::new(PullRequestMergeQueueEntry {
                     state: "queued".to_owned(),
                     position: 2,
-                }),
+                })),
                 ..test_pr("", "acme/orders", 707, "")
             })),
             merge: None,
@@ -10028,7 +10031,7 @@ fn unified_refresh_spins_and_gpu_loading_indicators_animate_and_stop_cleanly() {
     // Usage tab: loading empty state + refresh icon button.
     rt.update(|s, _| {
         s.switch_tab(WorkspaceTab::Usage);
-        s.usage_summary.buckets.clear();
+        std::sync::Arc::make_mut(&mut s.usage_summary).buckets.clear();
         s.usage_loading = true;
     });
     rt.frame(4.0);
@@ -10127,11 +10130,11 @@ fn icon_tooltip_clears_on_press_and_same_frame_unmount_without_orphaned_anchor()
         thr.pull_requests.insert(
             0,
             crate::protocol::ThreadPullRequestLink {
-                snapshot: Some(crate::protocol::ThreadPullRequestSnapshot {
+                snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
                     state: Some("open".to_owned()),
                     title: Some("Open PR #3820".to_owned()),
                     ..Default::default()
-                }),
+                })),
                 ..test_pr_link("acme/orders-core-rs", 3820)
             },
         );
@@ -10380,7 +10383,7 @@ fn pr_status_card_thread_rows_align_open_thread_and_order_working_above_waiting(
     let link = test_pr_link(&pr.repository, pr.number);
     state.threads.push(ThreadShell {
         status: "running".to_owned(),
-        activity_run_started_at: Some("2026-12-22T06:00:00Z".to_owned()),
+        activity_run_started_at: Some("2026-12-22T06:00:00Z".into()),
         updated_at: "2026-12-22T06:02:00Z".to_owned(),
         pull_requests: vec![link.clone()],
         ..test_thread("thr-pr-working", "proj-acme", "Resolve conflicts")
@@ -10722,13 +10725,13 @@ fn completed_user_input_wraps_long_answer_and_collapses_duplicate_steer_echo_mes
     state.timelines.insert(tid.clone(), vec![pending_q]);
     state.apply_event(ClientEvent::ThreadItemUpserted {
         thread_id: tid.clone(),
-        item: TimelineItem::UserMessage {
+        item: Box::new(TimelineItem::UserMessage {
             id: "u-live-echo".to_owned(),
             message_id: "m-live-echo".to_owned(),
             text: echo_text,
             attachments: Vec::new(),
             timestamp: "2026-12-23T07:55:00Z".to_owned(),
-        },
+        }),
         run_id: None,
     });
     let live_items = state.timelines.get(&tid).unwrap();
@@ -10788,10 +10791,10 @@ fn thread_context_menu_add_to_group_shows_all_groups_and_surfaces_newly_created_
         t.archived_at = None;
         t.snoozed_until = None;
         t.status = "idle".to_owned();
-        t.group = Some(crate::protocol::ThreadGroup {
+        t.group = Some(Box::new(crate::protocol::ThreadGroup {
             id: format!("grp-{idx}"),
             name: (*name).to_owned(),
-        });
+        }));
         state.threads.push(t);
     }
 
@@ -10884,7 +10887,7 @@ fn sidebar_drag_and_drop_moves_thread_into_and_out_of_groups() {
     let make_thread = |id: &str, title: &str, updated: &str, group: Option<crate::protocol::ThreadGroup>| {
         ThreadShell {
             updated_at: updated.to_owned(),
-            group,
+            group: group.map(Box::new),
             ..test_thread(id, &proj_id, title)
         }
     };
@@ -11132,7 +11135,7 @@ fn sidebar_group_drag_supports_cmd_z_undo_redo_and_preserves_composer_undo() {
     };
     let make_thread = |id: &str, title: &str, group: Option<crate::protocol::ThreadGroup>| {
         ThreadShell {
-            group,
+            group: group.map(Box::new),
             updated_at: "2026-12-23T12:00:00Z".to_owned(),
             ..test_thread(id, &project_id, title)
         }
@@ -11277,10 +11280,10 @@ fn pr_page_cmd_enter_starts_an_agent_and_enter_only_writes_its_prompt() {
         head_branch: format!("fix/pr-{number}"),
         base_branch: "main".to_owned(),
         project_title: "shop".to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "dev".to_owned(),
             name: None,
-        }),
+        })),
         updated_at: "2026-12-23T12:00:00Z".to_owned(),
         mergeability: "conflicting".to_owned(),
         ..test_pr(&project_id, "acme/shop", number, title)
@@ -11561,10 +11564,10 @@ fn sidebar_drag_reorders_threads_group_members_whole_groups_and_pins_with_undo()
         ThreadShell {
             created_at: updated_at.to_owned(),
             updated_at: updated_at.to_owned(),
-            latest_run_completed_at: Some(updated_at.to_owned()),
-            group,
-            pinned_at: pinned_at.map(str::to_owned),
-            settled_override: settled.then(|| "settled".to_owned()),
+            latest_run_completed_at: Some(updated_at.into()),
+            group: group.map(Box::new),
+            pinned_at: pinned_at.map(Box::<str>::from),
+            settled_override: settled.then(|| "settled".into()),
             ..test_thread(id, &proj_id, title)
         }
     };
@@ -11723,11 +11726,11 @@ fn remote_saved_environment_is_not_overwritten_by_another_origin_with_same_id() 
     state.apply_event(ClientEvent::Connected {
         base_url: "https://impostor.example".to_owned(),
         bearer_token: "impostor-token".to_owned(),
-        descriptor: crate::protocol::EnvironmentDescriptor {
+        descriptor: Box::new(crate::protocol::EnvironmentDescriptor {
             environment_id: "env-shared".to_owned(),
             label: "Impostor".to_owned(),
             ..Default::default()
-        },
+        }),
         ws_live: true,
         paired_over_https: true,
         via_t3_connect: false,
@@ -11754,14 +11757,14 @@ fn server_switch_clears_sensitive_caches_drops_stale_snapshots_and_enforces_revo
     state.environment.environment_id = "env-a".to_owned();
     state.last_connected_server_key = Some("env-a@direct:https://a.example".to_owned());
     state.prompt_history.push("secret prompt on server A".to_owned());
-    state.attachment_raw_bytes.insert("att-1".to_owned(), vec![1, 2, 3]);
+    state.attachment_raw_bytes.insert("att-1".to_owned(), std::sync::Arc::from(vec![1, 2, 3]));
     state.attachment_raw_order.push_back("att-1".to_owned());
 
     // 1. Stale IdleThreadSnapshotCached from a different environment_id must be dropped.
     state.apply_event(ClientEvent::IdleThreadSnapshotCached {
         environment_id: "env-stale".to_owned(),
         thread_id: "thr-stale-leak".to_owned(),
-        detail: Box::new(crate::protocol::ThreadDetailSnapshot {
+        page: std::sync::Arc::new(crate::protocol::CachedThreadPage {
             snapshot_sequence: 1,
             ..Default::default()
         }),
@@ -11775,11 +11778,11 @@ fn server_switch_clears_sensitive_caches_drops_stale_snapshots_and_enforces_revo
     state.apply_event(ClientEvent::Connected {
         base_url: "https://b.example".to_owned(),
         bearer_token: "tok-b".to_owned(),
-        descriptor: crate::protocol::EnvironmentDescriptor {
+        descriptor: Box::new(crate::protocol::EnvironmentDescriptor {
             environment_id: "env-b".to_owned(),
             label: "Server B".to_owned(),
             ..Default::default()
-        },
+        }),
         ws_live: true,
         paired_over_https: true,
         via_t3_connect: false,

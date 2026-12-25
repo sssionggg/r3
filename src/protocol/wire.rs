@@ -35,7 +35,7 @@ pub struct SocketFrameAssembler {
 
 impl SocketFrameAssembler {
     pub fn reset(&mut self) {
-        self.buf.clear();
+        self.buf = String::new();
         self.overflowed = false;
     }
 
@@ -46,7 +46,7 @@ impl SocketFrameAssembler {
         if let Some(part) = frame.strip_prefix(SOCKET_FRAME_PART_PREFIX) {
             if !self.overflowed {
                 if self.buf.len().saturating_add(part.len()) > MAX_ASSEMBLED_WS_FRAME_BYTES {
-                    self.buf.clear();
+                    self.buf = String::new();
                     self.overflowed = true;
                 } else {
                     self.buf.push_str(part);
@@ -56,14 +56,14 @@ impl SocketFrameAssembler {
         }
         if self.overflowed {
             self.overflowed = false;
-            self.buf.clear();
+            self.buf = String::new();
             return None;
         }
         if self.buf.is_empty() {
             return Some(std::borrow::Cow::Borrowed(frame));
         }
         if self.buf.len().saturating_add(frame.len()) > MAX_ASSEMBLED_WS_FRAME_BYTES {
-            self.buf.clear();
+            self.buf = String::new();
             return None;
         }
         self.buf.push_str(frame);
@@ -72,48 +72,173 @@ impl SocketFrameAssembler {
     }
 }
 
-fn write_canonical_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_string(s) {
-                out.push_str(&encoded);
-            } else {
-                out.push_str("\"\"");
+struct Fnv1aUtf16 {
+    hash: u64,
+}
+
+impl Fnv1aUtf16 {
+    const fn new() -> Self {
+        Self { hash: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    #[inline]
+    fn write_unit(&mut self, unit: u16) {
+        for byte in unit.to_le_bytes() {
+            self.hash ^= u64::from(byte);
+            self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    #[inline]
+    fn write_ascii_byte(&mut self, byte: u8) {
+        self.write_unit(u16::from(byte));
+    }
+
+    #[inline]
+    fn write_ascii(&mut self, s: &str) {
+        for &b in s.as_bytes() {
+            self.write_ascii_byte(b);
+        }
+    }
+
+    #[inline]
+    fn write_str_utf16(&mut self, s: &str) {
+        for unit in s.encode_utf16() {
+            self.write_unit(unit);
+        }
+    }
+
+    fn write_json_str(&mut self, s: &str) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.write_ascii_byte(b'"');
+        for ch in s.chars() {
+            match ch {
+                '"' => self.write_ascii("\\\""),
+                '\\' => self.write_ascii("\\\\"),
+                '\x08' => self.write_ascii("\\b"),
+                '\x0c' => self.write_ascii("\\f"),
+                '\n' => self.write_ascii("\\n"),
+                '\r' => self.write_ascii("\\r"),
+                '\t' => self.write_ascii("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let b = c as u8;
+                    self.write_ascii("\\u00");
+                    self.write_ascii_byte(HEX[(b >> 4) as usize]);
+                    self.write_ascii_byte(HEX[(b & 0x0f) as usize]);
+                }
+                c => {
+                    let mut buf = [0u16; 2];
+                    for &mut unit in c.encode_utf16(&mut buf) {
+                        self.write_unit(unit);
+                    }
+                }
             }
         }
+        self.write_ascii_byte(b'"');
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:016x}", self.hash)
+    }
+}
+
+impl std::fmt::Write for Fnv1aUtf16 {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.write_str_utf16(s);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DigestFilter {
+    None,
+    RootServerConfig,
+    Provider { drop_catalog_lists: bool },
+    SkipCheckedAt,
+}
+
+fn hash_canonical_json(value: &Value, filter: DigestFilter, out: &mut Fnv1aUtf16) {
+    use std::fmt::Write as _;
+    match value {
+        Value::Null => out.write_ascii("null"),
+        Value::Bool(b) => out.write_ascii(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::String(s) => out.write_json_str(s),
         Value::Array(items) => {
-            out.push('[');
+            out.write_ascii_byte(b'[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_ascii_byte(b',');
                 }
-                write_canonical_json(item, out);
+                hash_canonical_json(item, DigestFilter::None, out);
             }
-            out.push(']');
+            out.write_ascii_byte(b']');
         }
         Value::Object(map) => {
-            out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
+            out.write_ascii_byte(b'{');
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|key| match filter {
+                    DigestFilter::None => true,
+                    DigestFilter::RootServerConfig => !matches!(
+                        key.as_str(),
+                        "environmentThemes"
+                            | "usageLimitSources"
+                            | "hostPressure"
+                            | "lastEventLoopStall"
+                            | "serverTime"
+                    ),
+                    DigestFilter::Provider { drop_catalog_lists } => {
+                        !matches!(key.as_str(), "checkedAt" | "loadedCatalogDigest")
+                            && !(drop_catalog_lists
+                                && matches!(key.as_str(), "slashCommands" | "skills"))
+                    }
+                    DigestFilter::SkipCheckedAt => key.as_str() != "checkedAt",
+                })
+                .collect();
             // Match JavaScript `Object.keys().sort()` UTF-16 code-unit order.
             keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             for (i, key) in keys.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_ascii_byte(b',');
                 }
-                if let Ok(encoded_key) = serde_json::to_string(key) {
-                    out.push_str(&encoded_key);
-                }
-                out.push(':');
-                if let Some(val) = map.get(*key) {
-                    write_canonical_json(val, out);
-                } else {
-                    out.push_str("null");
+                out.write_json_str(key);
+                out.write_ascii_byte(b':');
+                let Some(val) = map.get(*key) else {
+                    out.write_ascii("null");
+                    continue;
+                };
+                match (filter, key.as_str(), val) {
+                    (DigestFilter::RootServerConfig, "providers", Value::Array(providers)) => {
+                        out.write_ascii_byte(b'[');
+                        for (pi, provider) in providers.iter().enumerate() {
+                            if pi > 0 {
+                                out.write_ascii_byte(b',');
+                            }
+                            let provider_filter = if let Some(pobj) = provider.as_object() {
+                                let drop_catalog_lists =
+                                    pobj.get("catalogDigest").is_some_and(|v| !v.is_null());
+                                DigestFilter::Provider { drop_catalog_lists }
+                            } else {
+                                DigestFilter::None
+                            };
+                            hash_canonical_json(provider, provider_filter, out);
+                        }
+                        out.write_ascii_byte(b']');
+                    }
+                    (
+                        DigestFilter::Provider { .. },
+                        "usageLimits" | "versionAdvisory",
+                        Value::Object(_),
+                    ) => {
+                        hash_canonical_json(val, DigestFilter::SkipCheckedAt, out);
+                    }
+                    _ => hash_canonical_json(val, DigestFilter::None, out),
                 }
             }
-            out.push('}');
+            out.write_ascii_byte(b'}');
         }
     }
 }
@@ -121,36 +246,9 @@ fn write_canonical_json(value: &Value, out: &mut String) {
 /// Deterministic 64-bit FNV-1a hex digest of canonical JSON encoded as UTF-16LE code units.
 /// Bit-for-bit identical to `packages/contracts/src/canonicalDigest.ts`.
 pub fn canonical_json_digest(value: &Value) -> String {
-    let mut canonical = String::new();
-    write_canonical_json(value, &mut canonical);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for unit in canonical.encode_utf16() {
-        for byte in unit.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    format!("{hash:016x}")
-}
-
-fn normalize_provider_for_snapshot_digest(provider: &Value) -> Value {
-    let Some(obj) = provider.as_object() else {
-        return provider.clone();
-    };
-    let mut out = obj.clone();
-    out.remove("checkedAt");
-    out.remove("loadedCatalogDigest");
-    if out.get("catalogDigest").is_some_and(|v| !v.is_null()) {
-        out.remove("slashCommands");
-        out.remove("skills");
-    }
-    if let Some(Value::Object(ul)) = out.get_mut("usageLimits") {
-        ul.remove("checkedAt");
-    }
-    if let Some(Value::Object(va)) = out.get_mut("versionAdvisory") {
-        va.remove("checkedAt");
-    }
-    Value::Object(out)
+    let mut hasher = Fnv1aUtf16::new();
+    hash_canonical_json(value, DigestFilter::None, &mut hasher);
+    hasher.finish_hex()
 }
 
 /// Deterministic digest of a `ServerConfig` snapshot, matching
@@ -159,16 +257,9 @@ pub fn server_config_snapshot_digest(config: &Value) -> Option<String> {
     if !config.is_object() {
         return None;
     }
-    let mut normalized = strip_transient_server_config_fields(config);
-    if let Some(Value::Array(providers)) = normalized
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("providers"))
-    {
-        for p in providers.iter_mut() {
-            *p = normalize_provider_for_snapshot_digest(p);
-        }
-    }
-    Some(canonical_json_digest(&normalized))
+    let mut hasher = Fnv1aUtf16::new();
+    hash_canonical_json(config, DigestFilter::RootServerConfig, &mut hasher);
+    Some(hasher.finish_hex())
 }
 
 /// Strips transient / stream-only fields from a `ServerConfig` JSON value before caching on disk.
@@ -556,6 +647,33 @@ fn expand_compact_snapshot_container(container: &mut Value) {
         for t in archived {
             expand_compact_thread_row(t);
         }
+    }
+}
+
+/// Resolves only `compactIds` (`ids` table) in-place, skipping `compactShell` JSON-DOM default
+/// insertions when the caller immediately deserializes and runs `ShellSnapshot::normalize_compact`.
+pub fn expand_shell_wire_ids_only(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let ids: Option<Vec<String>> = obj.remove("ids").and_then(|v| {
+        v.as_array().map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+    });
+    if let Some(ref table) = ids {
+        if let Some(snapshot) = obj.get_mut("snapshot") {
+            expand_snapshot_ids(snapshot, table);
+        }
+        if let Some(thread) = obj.get_mut("thread") {
+            expand_thread_ids(thread, table);
+        }
+        if let Some(project) = obj.get_mut("project") {
+            expand_project_ids(project, table);
+        }
+        expand_snapshot_ids(val, table);
     }
 }
 

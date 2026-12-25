@@ -11,7 +11,7 @@ pub const MAX_IDLE_PAGES_PER_UPDATE: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeenThreadRun {
     pub working: bool,
-    pub run_id: Option<String>,
+    pub run_id: Option<Box<str>>,
 }
 
 /// Returns up to `MAX_IDLE_PAGES_PER_UPDATE` listed threads that transitioned from working to
@@ -90,8 +90,8 @@ mod tests {
             project_id: "p1".to_owned(),
             title: id.to_owned(),
             status: status.to_owned(),
-            latest_run_id: run_id.map(str::to_owned),
-            latest_run_completed_at: completed_at.map(str::to_owned),
+            latest_run_id: run_id.map(Box::<str>::from),
+            latest_run_completed_at: completed_at.map(Box::<str>::from),
             updated_at: completed_at.unwrap_or("2026-12-20T00:00:00Z").to_owned(),
             ..ThreadShell::default()
         }
@@ -130,16 +130,16 @@ mod tests {
             .collect();
         initial.push(mk_thread("t-active", "running", Some("r1"), None));
         let mut settled = mk_thread("t-settled", "running", Some("r1"), None);
-        settled.settled_at = Some("2026-12-20T01:00:00Z".to_owned());
+        settled.settled_at = Some("2026-12-20T01:00:00Z".into());
         initial.push(settled);
         let mut snoozed = mk_thread("t-snoozed", "running", Some("r1"), None);
-        snoozed.snoozed_until = Some("2099-01-01T00:00:00Z".to_owned());
+        snoozed.snoozed_until = Some("2099-01-01T00:00:00Z".into());
         initial.push(snoozed);
         assert!(threads_that_went_idle(&mut seen, &initial, &excluded).is_empty());
 
         for (idx, t) in initial.iter_mut().enumerate() {
             t.status = "idle".to_owned();
-            t.latest_run_completed_at = Some(format!("2026-12-20T00:{idx:02}:00Z"));
+            t.latest_run_completed_at = Some(format!("2026-12-20T00:{idx:02}:00Z").into());
         }
         let idle = threads_that_went_idle(&mut seen, &initial, &excluded);
         assert_eq!(idle.len(), MAX_IDLE_PAGES_PER_UPDATE);

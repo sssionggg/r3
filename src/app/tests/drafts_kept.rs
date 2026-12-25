@@ -56,7 +56,9 @@ fn uploads(sent: &Receiver<ClientCommand>) -> Vec<(String, Vec<u8>)> {
     commands(sent)
         .into_iter()
         .filter_map(|command| match command {
-            ClientCommand::UploadAttachment { local_id, bytes, .. } => Some((local_id, bytes)),
+            ClientCommand::UploadAttachment { local_id, bytes, .. } => {
+                Some((local_id, bytes.to_vec()))
+            }
             _ => None,
         })
         .collect()
@@ -65,7 +67,10 @@ fn uploads(sent: &Receiver<ClientCommand>) -> Vec<(String, Vec<u8>)> {
 fn connected_to(id: &str) -> ClientEvent {
     ClientEvent::Connected {
         base_url: "http://127.0.0.1:3773".to_owned(),
-        descriptor: EnvironmentDescriptor { environment_id: id.to_owned(), ..Default::default() },
+        descriptor: Box::new(EnvironmentDescriptor {
+            environment_id: id.to_owned(),
+            ..Default::default()
+        }),
         bearer_token: String::new(),
         ws_live: true,
         paired_over_https: false,
@@ -298,10 +303,10 @@ fn remote_origins_and_cloud_accounts_do_not_share_drafts_or_auto_upload_attachme
     let (mut state, sent) = folder.start();
     let connect_remote = |url: &str, env_id: &str, via_t3_connect: bool| ClientEvent::Connected {
         base_url: url.to_owned(),
-        descriptor: EnvironmentDescriptor {
+        descriptor: Box::new(EnvironmentDescriptor {
             environment_id: env_id.to_owned(),
             ..Default::default()
-        },
+        }),
         bearer_token: String::new(),
         ws_live: true,
         paired_over_https: true,

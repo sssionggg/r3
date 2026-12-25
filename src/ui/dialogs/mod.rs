@@ -467,17 +467,9 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
     let popout_owned = popout.map(str::to_owned);
     let mut body = col().w_full().gap(12.0);
     let mut footer = row().w_full().center_y().gap(8.0);
-    if let Some(
-        item @ crate::protocol::TimelineItem::ApprovalRequest {
-            request_kind,
-            prompt,
-            reason,
-            request_id,
-            options,
-            ..
-        },
-    ) = request
-    {
+    if let Some(item @ crate::protocol::TimelineItem::ApprovalRequest(req)) = request {
+        let (request_kind, prompt, reason, request_id, options) =
+            (&req.request_kind, &req.prompt, &req.reason, &req.request_id, &req.options);
         // Where it comes from, close above what it is.
         let mut asks = col().w_full().gap(4.0);
         if let Some(thread) = review_key.and_then(|rk| s.thread_by_id(&rk.thread_id)) {

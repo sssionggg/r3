@@ -148,6 +148,16 @@ pub struct Live {
     broken: RefCell<Option<String>>,
 }
 
+impl Drop for Live {
+    fn drop(&mut self) {
+        // Break any Rc/JS cycles held via Input `Press` handlers or host closures before dropping VM.
+        self.host.inputs.borrow_mut().clear();
+        self.host.wants.borrow_mut().clear();
+        self.host.waker.borrow_mut().take();
+        self.last.borrow_mut().take();
+    }
+}
+
 pub struct Panels {
     live: BTreeMap<String, Rc<Live>>,
     data: Rc<RefCell<Value>>,
@@ -1074,12 +1084,19 @@ impl Panels {
                 dirty = true;
             }
         }
+        let mut id_buf = String::new();
         for live in self.live.values() {
             for (key, input) in live.host.inputs.borrow().iter() {
-                let id = format!("{}/{key}", live.id);
-                let was = self.seen.insert(id.clone(), input.value.clone());
-                if was.is_some_and(|was| was != input.value)
-                    && let Some(edit) = edits.get_mut(&id)
+                id_buf.clear();
+                id_buf.push_str(&live.id);
+                id_buf.push('/');
+                id_buf.push_str(key);
+                if self.seen.get(&id_buf).map(String::as_str) == Some(input.value.as_str()) {
+                    continue;
+                }
+                let was = self.seen.insert(id_buf.clone(), input.value.clone());
+                if was.is_some()
+                    && let Some(edit) = edits.get_mut(&id_buf)
                     && *edit.text != *input.value
                 {
                     let focused = edit.focused;

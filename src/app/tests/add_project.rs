@@ -150,11 +150,11 @@ fn new_project_flow_creates_project_publishes_and_hides_empty_draft_from_sidebar
             name: "My Cool App".to_owned(),
             publish_provider: Some("github".to_owned()),
             publish_owner: Some("demo".to_owned()),
-            result: Ok(ProjectCreateNewResult {
+            result: Ok(Box::new(ProjectCreateNewResult {
                 project_id: "proj-my-cool-app".to_owned(),
                 workspace_root: "/Users/demo/Projects/my-cool-app".to_owned(),
                 commit_error: None,
-            }),
+            })),
         },
     );
 
@@ -521,12 +521,12 @@ fn remote_clone_flow_handles_setup_required_github_lookup_and_git_url_back_navig
         &mut rt,
         ClientEvent::ProjectCloneStarted {
             request_id: clone_req,
-            result: Ok(ProjectCloneStartResult {
+            result: Ok(Box::new(ProjectCloneStartResult {
                 project_id: "proj-rune".to_owned(),
                 cwd: "/Users/demo/src/rune".to_owned(),
                 remote_url: "https://github.com/anomalyco/rune.git".to_owned(),
                 repository: None,
-            }),
+            })),
         },
     );
     assert_eq!(rt.state.active_modal, ActiveModal::None);

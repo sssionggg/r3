@@ -23,51 +23,130 @@ fn why(err: SocketError) -> String {
 
 /// The name of a file as it goes into a header.
 fn header_name(path: &Path) -> String {
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let clean = |c: char| match c {
-        '"' => "%22".to_owned(),
-        '\r' => "%0D".to_owned(),
-        '\n' => "%0A".to_owned(),
-        c => c.to_string(),
-    };
-    name.chars().map(clean).collect()
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '"' => out.push_str("%22"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
-fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
-    let mut form = Vec::new();
-    let mut total_bytes: u64 = 0;
-    for path in paths {
-        let name = header_name(path);
-        let cannot = |e: io::Error| format!("Could not read {name}: {e}");
-        let file = fs::File::open(path).map_err(cannot)?;
-        let meta = file.metadata().map_err(cannot)?;
-        if !meta.is_file() {
-            return Err(format!("Could not read {name}: not a regular file"));
-        }
-        let remaining = MAX_UPLOAD.saturating_sub(total_bytes);
-        if meta.len() > remaining {
-            return Err("Those files are too large to give to a page.".to_owned());
-        }
-        let mut bytes = Vec::with_capacity(meta.len().min(remaining) as usize);
-        file.take(remaining.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(cannot)?;
-        if bytes.len() as u64 > remaining {
-            return Err("Those files are too large to give to a page.".to_owned());
-        }
-        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-        form.extend_from_slice(
-            format!(
+enum PartChunk {
+    Bytes { data: Vec<u8>, pos: usize },
+    File { file: fs::File, remaining: u64 },
+}
+
+/// Streams a multipart/form-data upload straight from open files without buffering up to 200 MiB
+/// in memory.
+struct MultipartReader {
+    chunks: std::collections::VecDeque<PartChunk>,
+    content_length: u64,
+}
+
+impl MultipartReader {
+    fn new(paths: &[PathBuf], boundary: &str) -> Result<Self, String> {
+        let mut chunks = std::collections::VecDeque::with_capacity(paths.len() * 3 + 1);
+        let mut total_bytes: u64 = 0;
+        let mut content_length: u64 = 0;
+        for path in paths {
+            let name = header_name(path);
+            let cannot = |e: io::Error| format!("Could not read {name}: {e}");
+            let file = fs::File::open(path).map_err(cannot)?;
+            let meta = file.metadata().map_err(cannot)?;
+            if !meta.is_file() {
+                return Err(format!("Could not read {name}: not a regular file"));
+            }
+            let remaining = MAX_UPLOAD.saturating_sub(total_bytes);
+            let file_len = meta.len();
+            if file_len > remaining {
+                return Err("Those files are too large to give to a page.".to_owned());
+            }
+            total_bytes = total_bytes.saturating_add(file_len);
+            let header = format!(
                 "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
                  filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
             )
-            .as_bytes(),
-        );
-        form.extend_from_slice(&bytes);
-        form.extend_from_slice(b"\r\n");
+            .into_bytes();
+            content_length = content_length
+                .saturating_add(header.len() as u64)
+                .saturating_add(file_len)
+                .saturating_add(2);
+            chunks.push_back(PartChunk::Bytes { data: header, pos: 0 });
+            if file_len > 0 {
+                chunks.push_back(PartChunk::File { file, remaining: file_len });
+            }
+            chunks.push_back(PartChunk::Bytes { data: b"\r\n".to_vec(), pos: 0 });
+        }
+        let closing = format!("--{boundary}--\r\n").into_bytes();
+        content_length = content_length.saturating_add(closing.len() as u64);
+        chunks.push_back(PartChunk::Bytes { data: closing, pos: 0 });
+        Ok(Self { chunks, content_length })
     }
-    form.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Ok(form)
+
+    fn content_length(&self) -> u64 {
+        self.content_length
+    }
+}
+
+impl io::Read for MultipartReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(front) = self.chunks.front_mut() {
+            match front {
+                PartChunk::Bytes { data, pos } => {
+                    let avail = &data[*pos..];
+                    if avail.is_empty() {
+                        self.chunks.pop_front();
+                        continue;
+                    }
+                    let n = avail.len().min(buf.len());
+                    buf[..n].copy_from_slice(&avail[..n]);
+                    *pos += n;
+                    if *pos == data.len() {
+                        self.chunks.pop_front();
+                    }
+                    return Ok(n);
+                }
+                PartChunk::File { file, remaining } => {
+                    if *remaining == 0 {
+                        self.chunks.pop_front();
+                        continue;
+                    }
+                    let want = (*remaining).min(buf.len() as u64) as usize;
+                    let n = file.read(&mut buf[..want])?;
+                    if n == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "file shrank while uploading",
+                        ));
+                    }
+                    *remaining -= n as u64;
+                    if *remaining == 0 {
+                        self.chunks.pop_front();
+                    }
+                    return Ok(n);
+                }
+            }
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(test)]
+fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
+    let mut reader = MultipartReader::new(paths, boundary)?;
+    let expected = reader.content_length();
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    assert_eq!(out.len() as u64, expected, "content-length matches streamed bytes");
+    Ok(out)
 }
 
 /// Marks a downloaded file with macOS `com.apple.quarantine` so Gatekeeper checks it on first open
@@ -95,14 +174,16 @@ pub(super) fn give(
     paths: &[PathBuf],
 ) -> Result<(), String> {
     let boundary = format!("r3-{}", uuid::Uuid::new_v4().simple());
-    let form = form(paths, &boundary)?;
+    let reader = MultipartReader::new(paths, &boundary)?;
+    let content_length = reader.content_length().to_string();
     let query = [("threadId", thread_id), ("tabId", tab_id), ("chooser", request)];
     let url = login.media_url("upload", &query).map_err(why)?;
     // Large files take a while to arrive in the page.
     build_http_agent(8, 120)
         .post(url.as_str())
         .set("content-type", &format!("multipart/form-data; boundary={boundary}"))
-        .send_bytes(&form)
+        .set("content-length", &content_length)
+        .send(reader)
         .map_err(|e| redact_sensitive_text(&classify_http_error(e).message()))?;
     Ok(())
 }

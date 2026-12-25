@@ -391,15 +391,20 @@ pub(super) fn elsewhere_sections(
         .map(|(server, project, threads)| {
             let folder = format!("{}/{project}", server.id);
             let collapsed = !filtering && s.collapsed_projects.contains(&folder);
-            let rows: Vec<El> = threads
-                .iter()
-                .map(|it| elsewhere_classic_row(it, selected == Some(it.thread.id.as_str()), k))
-                .collect();
+            let count = threads.len();
+            let rows: Vec<El> = if collapsed {
+                Vec::new()
+            } else {
+                threads
+                    .iter()
+                    .map(|it| elsewhere_classic_row(it, selected == Some(it.thread.id.as_str()), k))
+                    .collect()
+            };
             let section = SidebarSection::new(format!("{project} · {}", place_name(server)))
-                .count(rows.len())
+                .count(count)
                 .collapsed(collapsed)
                 .on_toggle(move |s: &mut AppState, _| s.toggle_project_collapsed(&folder));
-            (rows.len(), section.rows(rows))
+            (count, section.rows(rows))
         })
         .collect()
 }

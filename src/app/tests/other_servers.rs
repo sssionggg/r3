@@ -65,9 +65,9 @@ fn thread(id: &str, project: &str, title: &str, hour: u32) -> ThreadShell {
         status: "completed".to_owned(),
         created_at: "2026-12-01T00:00:00Z".to_owned(),
         updated_at: at.clone(),
-        latest_run_id: Some("run-1".to_owned()),
-        latest_run_completed_at: Some(at),
-        last_visited_at: Some("2026-12-21T00:00:00Z".to_owned()),
+        latest_run_id: Some("run-1".into()),
+        latest_run_completed_at: Some(at.into_boxed_str()),
+        last_visited_at: Some("2026-12-21T00:00:00Z".into()),
         ..harness::test_thread(id, project, title)
     }
 }
@@ -94,7 +94,7 @@ fn connected_to(id: &str, label: &str) -> ClientEvent {
     ClientEvent::Connected {
         base_url: format!("http://{id}.example.test"),
         bearer_token: format!("token-of-{id}"),
-        descriptor: descriptor(id, label),
+        descriptor: Box::new(descriptor(id, label)),
         ws_live: true,
         paired_over_https: false,
         via_t3_connect: false,
@@ -404,7 +404,7 @@ fn the_list_follows_what_the_server_says() {
     patch(&mut rt, BUILD, "far-1", json!({ "title": "Crash on every launch" }));
     assert!(shows_text(&rt, "Crash on every launch"));
     assert!(shows_text(&rt, "acme/app"));
-    say(&mut rt, BUILD, ClientEvent::ProjectUpdated(project("p-app", "acme/phone")));
+    say(&mut rt, BUILD, ClientEvent::ProjectUpdated(Box::new(project("p-app", "acme/phone"))));
     assert!(shows_text(&rt, "acme/phone") && !shows_text(&rt, "acme/app"));
 
     let new = thread("far-3", "p-app", "Translate the settings", 11);
@@ -417,7 +417,7 @@ fn the_list_follows_what_the_server_says() {
 
     // A subagent's question shows on the thread it works for.
     let mut child = thread("far-sub", "p-app", "Look for the cause", 9);
-    child.lineage = Some(test_lineage("far-1", "subagent"));
+    child.lineage = Some(Box::new(test_lineage("far-1", "subagent")));
     child.status = "waiting".to_owned();
     say(&mut rt, BUILD, ClientEvent::ThreadUpdated(Box::new(child)));
     assert!(!shows(&rt, &far_key("far-sub")) && !shows_text(&rt, "Approval"));
@@ -438,7 +438,7 @@ fn threads_of_all_servers_are_in_one_order() {
     // The pinned ones come first, the open server's before the others.
     patch(&mut rt, BUILD, "far-1", json!({ "pinnedAt": "2026-12-20T00:00:00Z" }));
     rt.update(|s, _| {
-        s.thread_by_id_mut("near-2").unwrap().pinned_at = Some("2026-12-19T00:00:00Z".to_owned());
+        s.thread_by_id_mut("near-2").unwrap().pinned_at = Some("2026-12-19T00:00:00Z".into());
     });
     settle(&mut rt);
     let pinned_first =
@@ -449,7 +449,7 @@ fn threads_of_all_servers_are_in_one_order() {
     let (mut state, sent) = at_home();
     let group = ThreadGroup { id: "g".to_owned(), name: "Website".to_owned() };
     for thread in &mut state.threads {
-        thread.group = Some(group.clone());
+        thread.group = Some(Box::new(group.clone()));
     }
     let (rt, _sent) = both_from((state, sent));
     let grouped =
@@ -465,7 +465,7 @@ fn the_shelves_hold_threads_of_all_servers() {
         s.working_shelf_open = true;
         s.settled_shelf_open = true;
         s.snoozed_shelf_open = true;
-        s.thread_by_id_mut("near-2").unwrap().settled_at = Some("2026-12-20T12:00:00Z".to_owned());
+        s.thread_by_id_mut("near-2").unwrap().settled_at = Some("2026-12-20T12:00:00Z".into());
     });
     patch(&mut rt, BUILD, "far-1", json!({ "settledAt": "2026-12-20T13:00:00Z" }));
     patch(&mut rt, BUILD, "far-2", json!({

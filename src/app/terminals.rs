@@ -19,7 +19,7 @@ use crate::protocol::{
     ProjectScript, TerminalListNews, TerminalSummary, address_to_open, terminal_label,
     terminal_number,
 };
-use crate::terminal_links::{LinkText, links_on};
+use crate::terminal_links::{LinkText, links_at};
 
 /// The terminal a thread starts with.
 const FIRST: &str = "term-1";
@@ -111,6 +111,15 @@ impl Terminals {
         }
     }
 
+    pub(super) fn forget_thread(&mut self, thread_id: &str) {
+        if let Some(listed) = self.listed.as_mut() {
+            listed.remove(thread_id);
+        }
+        self.opened.retain(|(t, _)| t != thread_id);
+        self.closing.retain(|(t, _)| t != thread_id);
+        self.shown.remove(thread_id);
+    }
+
     fn hear(&mut self, news: TerminalListNews) {
         match news {
             TerminalListNews::All(all) => {
@@ -133,8 +142,13 @@ impl Terminals {
                 }
             }
             TerminalListNews::Gone { thread_id, terminal_id } => {
-                if let Some(of_thread) = self.listed.as_mut().and_then(|l| l.get_mut(&thread_id)) {
+                if let Some(listed) = self.listed.as_mut()
+                    && let Some(of_thread) = listed.get_mut(&thread_id)
+                {
                     of_thread.retain(|t| t.terminal_id != terminal_id);
+                    if of_thread.is_empty() {
+                        listed.remove(&thread_id);
+                    }
                 }
                 self.forget(&thread_id, &terminal_id);
                 self.closing.remove(&(thread_id, terminal_id));
@@ -192,15 +206,22 @@ impl AppState {
     }
 
     /// The terminal to show for a thread: the last one looked at, or one that still runs.
-    fn terminal_to_show(&self, thread: &str) -> String {
-        let ids = self.terminal_ids(thread);
+    fn pick_terminal_to_show(&self, thread: &str, ids: &[String]) -> String {
         if let Some(shown) = self.terminals.shown.get(thread)
             && ids.contains(shown)
         {
             return shown.clone();
         }
         let ended = |id: &String| self.terminals.summary(thread, id).is_some_and(|t| t.has_ended());
-        ids.into_iter().find(|id| !ended(id)).unwrap_or_else(|| FIRST.to_owned())
+        ids.iter()
+            .find(|id| !ended(id))
+            .cloned()
+            .unwrap_or_else(|| FIRST.to_owned())
+    }
+
+    fn terminal_to_show(&self, thread: &str) -> String {
+        let ids = self.terminal_ids(thread);
+        self.pick_terminal_to_show(thread, &ids)
     }
 
     /// The terminals of the open thread, in the order of their tabs.
@@ -208,8 +229,8 @@ impl AppState {
         let Some(thread) = self.selected_thread.as_deref() else {
             return Vec::new();
         };
-        let on_screen = self.terminal_to_show(thread);
         let mut ids = self.terminal_ids(thread);
+        let on_screen = self.pick_terminal_to_show(thread, &ids);
         if !ids.contains(&on_screen) {
             ids.insert(0, on_screen.clone());
         }
@@ -279,7 +300,10 @@ impl AppState {
             .and_then(|t| self.project_for(&t.project_id))
             .map(|p| p.workspace_root.clone())
             .filter(|root| !root.is_empty());
-        let worktree_path = thread.and_then(|t| t.worktree_path.clone()).filter(|p| !p.is_empty());
+        let worktree_path = thread
+            .and_then(|t| t.worktree_path.as_deref())
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
         self.send_live(ClientCommand::TerminalAttach(TerminalAttach {
             thread_id,
             terminal_id,
@@ -660,7 +684,7 @@ impl AppState {
             };
             return Some(TerminalLink { target, cells: line.cells(span.clone()) });
         }
-        let here = links_on(&line.text).into_iter().filter(|link| link.span.contains(&line.at));
+        let here = links_at(&line.text, line.at);
         for link in here {
             let target = match link.what {
                 LinkText::Url(url) => TerminalTarget::Url(url),

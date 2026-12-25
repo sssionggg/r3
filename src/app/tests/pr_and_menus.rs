@@ -50,7 +50,8 @@ fn multi_field_secret_request_parses_submits_values_and_maps_error_codes() {
     .expect("secret_request parses");
 
     match &parsed {
-        TimelineItem::SecretRequest { fields, .. } => {
+        TimelineItem::SecretRequest(req) => {
+            let fields = &req.fields;
             assert_eq!(fields.len(), 3);
             assert_eq!(fields[0].name, "user");
             assert!(!fields[0].secret);
@@ -174,7 +175,7 @@ fn multi_field_secret_request_parses_submits_values_and_maps_error_codes() {
     );
     assert!(matches!(
         &rt.state.timelines[&tid][0],
-        TimelineItem::SecretRequest { status, .. } if status == "saved"
+        TimelineItem::SecretRequest(req) if req.status == "saved"
     ));
 }
 
@@ -301,7 +302,7 @@ fn multi_field_secret_request_interactive_focus_reveal_paste_and_escape_safety()
     rt.update(|s, _| {
         s.apply_event(ClientEvent::ThreadItemUpserted {
             thread_id: tid.clone(),
-            item: settled_item,
+            item: Box::new(settled_item),
             run_id: None,
         });
     });
@@ -550,10 +551,10 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
         project_title: if pid == "proj-t3code" { "t3code" } else { "connect" }.to_owned(),
         created_at: created.to_owned(),
         updated_at: updated.to_owned(),
-        author: Some(crate::protocol::PullRequestActor {
+        author: Some(Box::new(crate::protocol::PullRequestActor {
             login: "alice".to_owned(),
             name: None,
-        }),
+        })),
         review_decision: Some("approved".to_owned()),
         checks_state: Some("passing".to_owned()),
         mergeability: "mergeable".to_owned(),
@@ -565,19 +566,19 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
     // - #101 + #102 stacked together (stack #101, created 02:00 & 03:00)
     // - #103 (created 04:00, updated 04:00 — newest creation, oldest update)
     let mut pr101 = mk("proj-t3code", "t3tools/t3code", 101, "2026-12-20T02:00:00Z", "2026-12-20T02:00:00Z");
-    pr101.stack = Some(PullRequestStackMembership {
+    pr101.stack = Some(Box::new(PullRequestStackMembership {
         number: 101,
         position: 1,
         size: 2,
         base: "main".to_owned(),
-    });
+    }));
     let mut pr102 = mk("proj-t3code", "t3tools/t3code", 102, "2026-12-20T03:00:00Z", "2026-12-20T03:00:00Z");
-    pr102.stack = Some(PullRequestStackMembership {
+    pr102.stack = Some(Box::new(PullRequestStackMembership {
         number: 101,
         position: 2,
         size: 2,
         base: "pr-101".to_owned(),
-    });
+    }));
     let pr100 = mk("proj-connect", "t3tools/connect", 100, "2026-12-20T01:00:00Z", "2026-12-20T09:00:00Z");
     let pr103 = mk("proj-t3code", "t3tools/t3code", 103, "2026-12-20T04:00:00Z", "2026-12-20T04:00:00Z");
 
@@ -681,11 +682,11 @@ fn new_project_and_unlinked_local_thread_never_inherit_random_linked_pr() {
     let proj_id = state.projects[0].id.clone();
     let mut owner = test_thread("thr-pr-owner", &proj_id, "Stream owner thread");
     owner.pull_requests.push(ThreadPullRequestLink {
-        snapshot: Some(ThreadPullRequestSnapshot {
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
             state: Some("open".to_owned()),
             title: Some("fix(stream): ack dynamic subscription".to_owned()),
             ..Default::default()
-        }),
+        })),
         ..test_pr_link("acme/orders-core-rs", 3892)
     });
     let fresh = test_thread("thr-fresh-local", &proj_id, "Brand new local thread");

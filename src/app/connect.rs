@@ -772,11 +772,11 @@ impl AppState {
         self.cloud_busy = true;
         if let Some(bridge) = self.bridge.as_ref() {
             bridge.send(ClientCommand::ConnectT3ConnectEnvironment {
-                account,
+                account: Box::new(account),
                 dpop_key,
                 environment_id,
                 label,
-                cached_session,
+                cached_session: cached_session.map(Box::new),
             });
         }
     }

@@ -260,7 +260,7 @@ fn sight_of(thread: &ThreadShell, child: Option<&ThreadShell>) -> Sight {
         asks,
         finished: finished_at
             .and_then(parse_iso8601_utc_ms)
-            .map(|at| (thread.latest_run_id.clone(), at)),
+            .map(|at| (thread.latest_run_id.as_deref().map(str::to_owned), at)),
         wake: thread.latest_run_background_wake == Some(true),
         quiet: !thread.is_in_inbox()
             || thread.latest_run_quiet == Some(true)
@@ -407,7 +407,9 @@ impl AppState {
                 // It is looked at again once the server is back.
                 continue;
             }
-            let run = self.thread_anywhere(&id).and_then(|(_, t)| t.latest_run_id.clone());
+            let run = self
+                .thread_anywhere(&id)
+                .and_then(|(_, t)| t.latest_run_id.as_deref().map(str::to_owned));
             if let Some(seen) = self.alerts.seen.get_mut(&id) {
                 seen.handled = Some((run, finished_at));
             }

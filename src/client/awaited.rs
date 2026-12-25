@@ -151,6 +151,166 @@ impl Session {
         self.fail_requests(PendingRpc::is_awaited);
     }
 
+    /// Drains all non-outbox `pending_rpcs` after a socket drop so large in-flight payloads (such
+    /// as `CreateAttachmentUploadUrl { bytes }`) and UI loading spinners are never orphaned.
+    pub(super) fn drain_orphaned_rpcs(&mut self) {
+        let mut keys: Vec<String> = self
+            .pending_rpcs
+            .keys()
+            .filter(|id| !self.outbox.has_sent(id))
+            .cloned()
+            .collect();
+        keys.sort();
+        for id in keys {
+            let Some(rpc) = self.pending_rpcs.remove(&id) else {
+                continue;
+            };
+            let event = match rpc {
+                PendingRpc::CreateAttachmentUploadUrl { local_id, .. } => {
+                    Some(ClientEvent::AttachmentUploadFailed {
+                        local_id,
+                        error: "The connection dropped before the attachment upload could start."
+                            .to_owned(),
+                    })
+                }
+                PendingRpc::CreateAssetUrl { cache_key } => {
+                    Some(ClientEvent::AssetImageFailed {
+                        cache_key,
+                        error: "The connection dropped before the image loaded.".to_owned(),
+                    })
+                }
+                PendingRpc::CreateAssetHtmlUrl { attachment_id } => {
+                    Some(ClientEvent::AssetHtmlFailed {
+                        attachment_id,
+                        error: "The connection dropped before the HTML artifact loaded.".to_owned(),
+                    })
+                }
+                PendingRpc::GetThreadDiff { thread_id }
+                | PendingRpc::ReviewDiffPreview { thread_id, .. } => {
+                    Some(ClientEvent::ThreadDiffFailed {
+                        thread_id,
+                        error: "The connection dropped before the changes loaded.".to_owned(),
+                    })
+                }
+                PendingRpc::ScopedDiff { thread_id, scope } => {
+                    Some(ClientEvent::ScopedDiffFinished {
+                        thread_id,
+                        scope,
+                        result: Err("The connection dropped before the changes loaded.".to_owned()),
+                    })
+                }
+                PendingRpc::VcsMutated { cwd, .. } => Some(ClientEvent::VcsActionFinished {
+                    cwd,
+                    result: Err(
+                        "The connection dropped before the server confirmed the Git action."
+                            .to_owned(),
+                    ),
+                }),
+                PendingRpc::PullRequestStack { key } => Some(ClientEvent::PullRequestStackFailed {
+                    key,
+                    error: "The connection dropped before the stack loaded.".to_owned(),
+                }),
+                PendingRpc::PullRequestPreview { key } => {
+                    Some(ClientEvent::PullRequestPreviewFailed { key })
+                }
+                PendingRpc::BranchCommits { cwd } => Some(ClientEvent::BranchCommitsFinished {
+                    cwd,
+                    result: Err("The connection dropped before the commits loaded.".to_owned()),
+                }),
+                PendingRpc::OpenBrowserTab { thread_id } => Some(ClientEvent::BrowserTabOpened {
+                    thread_id,
+                    result: Err("The connection dropped before the page opened.".to_owned()),
+                }),
+                PendingRpc::ListProjectEntries { cwd, directory_path: None } => {
+                    Some(ClientEvent::ProjectIndexFailed { cwd })
+                }
+                PendingRpc::ListProjectEntries { cwd, directory_path: Some(directory_path) } => {
+                    Some(ClientEvent::ProjectFolderFailed { cwd, directory_path })
+                }
+                PendingRpc::SearchProjectEntries { cwd, query } => {
+                    Some(ClientEvent::ProjectEntriesFound {
+                        cwd,
+                        query,
+                        result: Err("The connection dropped before the search finished.".to_owned()),
+                    })
+                }
+                PendingRpc::SearchThreads { query } => {
+                    Some(ClientEvent::ThreadSearchFailed { query })
+                }
+                PendingRpc::ForkThread {
+                    source_thread_id,
+                    for_pr,
+                    prefill,
+                    ..
+                } => Some(ClientEvent::ThreadForkFailed {
+                    source_thread_id,
+                    for_pr,
+                    prefill,
+                    error: "The connection dropped before the server confirmed the fork."
+                        .to_owned(),
+                }),
+                PendingRpc::EnsureScratchProject { request_id } => {
+                    Some(ClientEvent::ScratchProjectResolved {
+                        request_id,
+                        result: Err("The connection dropped before the scratch folder opened."
+                            .to_owned()),
+                    })
+                }
+                PendingRpc::ProjectCreated {
+                    project_id,
+                    title,
+                    workspace_root,
+                } => Some(ClientEvent::ProjectCreated {
+                    project_id,
+                    title,
+                    workspace_root,
+                    result: Err("The connection dropped before the project was added.".to_owned()),
+                }),
+                PendingRpc::DiscoverSourceControl => Some(ClientEvent::SourceControlDiscovered(
+                    Err("The connection dropped before provider status loaded.".to_owned()),
+                )),
+                PendingRpc::CreateNewProject {
+                    request_id,
+                    name,
+                    publish_provider,
+                    publish_owner,
+                } => Some(ClientEvent::NewProjectCreated {
+                    request_id,
+                    name,
+                    publish_provider,
+                    publish_owner,
+                    result: Err("The connection dropped before the project was created.".to_owned()),
+                }),
+                PendingRpc::PublishSourceControlRepository { provider } => {
+                    Some(ClientEvent::RepositoryPublished {
+                        provider,
+                        result: Err(
+                            "The connection dropped before the repository was published.".to_owned(),
+                        ),
+                    })
+                }
+                PendingRpc::LookupSourceControlRepository {
+                    request_id,
+                    provider,
+                } => Some(ClientEvent::RepositoryLookedUp {
+                    request_id,
+                    provider,
+                    result: Err("The connection dropped before repository lookup finished.".to_owned()),
+                }),
+                PendingRpc::StartProjectClone { request_id } => {
+                    Some(ClientEvent::ProjectCloneStarted {
+                        request_id,
+                        result: Err("The connection dropped before cloning started.".to_owned()),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(event) = event {
+                self.outbox.report(event);
+            }
+        }
+    }
+
     fn fail_requests(&mut self, which: impl Fn(&PendingRpc) -> bool) {
         let mut lost: Vec<String> = self
             .pending_rpcs

@@ -277,7 +277,7 @@ pub struct PageControl {
     /// Whether this sign-in may use the page at all.
     pub can_operate: bool,
     pub holder: PageHolder,
-    pub dialog: Option<PageDialog>,
+    pub dialog: Option<Box<PageDialog>>,
 }
 
 impl PageControl {
@@ -364,13 +364,13 @@ impl PageNews {
                     _ => PageHolder::Nobody,
                 },
                 dialog: val.get("dialog").filter(|dialog| !dialog.is_null()).and_then(|dialog| {
-                    Some(PageDialog {
+                    Some(Box::new(PageDialog {
                         id: text(dialog, "dialogId"),
                         kind: text(dialog, "type")?,
                         message: text(dialog, "message").unwrap_or_default(),
                         default_value: text(dialog, "defaultValue").unwrap_or_default(),
                         sign_in: text(dialog, "authChallengeId"),
-                    })
+                    }))
                 }),
             }),
             "clipboard" => Self::Copied(text(val, "text")?),
@@ -485,7 +485,7 @@ pub enum PageInput {
     Reload { ignore_cache: bool },
     Stop,
     Choose { menu: String, index: usize },
-    Answer { accept: bool, text: Option<String>, sign_in: Option<PageSignIn> },
+    Answer { accept: bool, text: Option<String>, sign_in: Option<Box<PageSignIn>> },
 }
 
 /// A name and password for a site. It is never kept, and says nothing about itself.
@@ -567,7 +567,8 @@ impl PageInput {
                 if let Some(text) = text {
                     said["promptText"] = json!(text);
                 }
-                if let Some(PageSignIn { challenge, name, password }) = sign_in {
+                if let Some(sign_in) = sign_in {
+                    let PageSignIn { challenge, name, password } = &**sign_in;
                     said["authChallengeId"] = json!(challenge);
                     said["username"] = json!(name);
                     said["password"] = json!(password);
@@ -870,7 +871,8 @@ mod tests {
             name: "alice".to_owned(),
             password: "hunter2".to_owned(),
         };
-        let answer = PageInput::Answer { accept: true, text: None, sign_in: Some(sign_in) };
+        let answer =
+            PageInput::Answer { accept: true, text: None, sign_in: Some(Box::new(sign_in)) };
         assert!(!format!("{answer:?}").contains("hunter2"), "a password is never logged");
         assert_eq!(sent(answer)["password"], "hunter2");
     }

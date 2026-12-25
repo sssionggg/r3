@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -8,7 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{
-    Color, El, Span, TextHighlight, Tx, col, el, icon,
+    Color, El, TextHighlight, Tx, col, el, icon,
     row, text,
 };
 use rune_kit::markdown::{Dialect, TableShrink};
@@ -32,8 +33,6 @@ use crate::ui::theme::{
     mono_small, mono_tiny,
 };
 
-
-pub(super) const SYNTAX_SPAN_CACHE_LIMIT: usize = 1024;
 
 /// Plain text and Markdown fold case the same way, so both mark the same words.
 fn find_case() -> Case {
@@ -73,148 +72,43 @@ pub(super) fn fnv1a_str(s: &str) -> u64 {
     h.finish()
 }
 
-type SpanCacheKey = (bool, u64, u64, usize);
-
-struct SpanCache {
-    tick: u64,
-    entries: HashMap<SpanCacheKey, (u64, Vec<Span>)>,
-}
-
-impl SpanCache {
-    fn new() -> Self {
-        Self {
-            tick: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    fn get(&mut self, key: &SpanCacheKey) -> Option<Vec<Span>> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let entry = self.entries.get_mut(key)?;
-        entry.0 = tick;
-        Some(entry.1.clone())
-    }
-
-    fn insert(&mut self, key: SpanCacheKey, spans: Vec<Span>) {
-        if self.entries.len() >= SYNTAX_SPAN_CACHE_LIMIT {
-            // Evict the oldest 25% of entries instead of wiping the entire cache.
-            let evict = (SYNTAX_SPAN_CACHE_LIMIT / 4).max(1);
-            let mut ages: Vec<(SpanCacheKey, u64)> =
-                self.entries.iter().map(|(k, (t, _))| (*k, *t)).collect();
-            let mid = evict.min(ages.len().saturating_sub(1));
-            ages.select_nth_unstable_by_key(mid, |(_, t)| *t);
-            for (k, _) in ages.into_iter().take(evict) {
-                self.entries.remove(&k);
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.entries.insert(key, (self.tick, spans));
-    }
-}
-
-struct StreamSpanCache {
+#[derive(Clone, Copy, PartialEq)]
+struct SyntaxThemeKey {
     dark: bool,
-    lang_hash: u64,
-    prefix_len: usize,
-    prefix_hash: u64,
-    spans: Vec<Span>,
+    text_base: Color,
+    bg_base: Color,
+    text_muted: Color,
+    text_faint: Color,
+    text_contrast: Color,
+    added: Color,
+    removed: Color,
 }
 
-/// Deterministic highlight prefix length for an unclosed streaming code fence:
-/// - up to 2 KB: highlights up to the last completed newline (1 re-highlight per line instead of per token)
-/// - 2..8 KB: buckets on 512-byte boundaries
-/// - above 8 KB: buckets on 1024-byte boundaries
-///
-/// Pure function of `code` so `RUNE_VERIFY_MEMO=1` always observes identical output for identical input.
-fn streaming_highlight_prefix_len(code: &str) -> usize {
-    let cap = if code.len() > 8192 {
-        code.len() & !1023
-    } else if code.len() > 2048 {
-        code.len() & !511
-    } else {
-        code.len()
+fn syntax_theme_for_kit(k: &Kit) -> SyntaxTheme {
+    let key = SyntaxThemeKey {
+        dark: k.dark,
+        text_base: k.c.text_base,
+        bg_base: k.c.bg_base,
+        text_muted: k.c.text_muted,
+        text_faint: k.c.text_faint,
+        text_contrast: k.c.text_contrast,
+        added: k.role_color(rune_kit::TextRole::Added),
+        removed: k.role_color(rune_kit::TextRole::Removed),
     };
-    let mut boundary = cap.min(code.len());
-    while boundary > 0 && !code.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    code[..boundary].rfind('\n').map_or(0, |idx| idx + 1)
-}
-
-pub(super) fn cached_highlight_spans(
-    dark: bool,
-    language: &str,
-    code: &str,
-    code_hash: u64,
-    cacheable: bool,
-    k: &Kit,
-) -> Vec<Span> {
     thread_local! {
-        static SYNTAX_THEMES: RefCell<(Option<SyntaxTheme>, Option<SyntaxTheme>)> =
-            const { RefCell::new((None, None)) };
-        static SPAN_CACHE: RefCell<SpanCache> = RefCell::new(SpanCache::new());
-        static STREAM_CACHE: RefCell<Option<StreamSpanCache>> = const { RefCell::new(None) };
+        static CACHED: RefCell<Option<(SyntaxThemeKey, SyntaxTheme)>> = const { RefCell::new(None) };
     }
-    let lang_hash = fnv1a_str(language);
-    if !cacheable {
-        let prefix_len = streaming_highlight_prefix_len(code);
-        if prefix_len == 0 {
-            return Vec::new();
+    CACHED.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some((cached_key, theme)) = *guard
+            && cached_key == key
+        {
+            return theme;
         }
-        let prefix = &code[..prefix_len];
-        let prefix_hash = fnv1a_str(prefix);
-        if let Some(hit) = STREAM_CACHE.with(|c| {
-            let guard = c.borrow();
-            let entry = guard.as_ref()?;
-            (entry.dark == dark
-                && entry.lang_hash == lang_hash
-                && entry.prefix_len == prefix_len
-                && entry.prefix_hash == prefix_hash)
-                .then(|| entry.spans.clone())
-        }) {
-            return hit;
-        }
-        let lang_hint = (!language.is_empty()).then_some(language);
-        let hl = Highlighter::builtin().highlight(lang_hint, prefix);
-        let spans = SYNTAX_THEMES.with(|themes| {
-            let mut slot = themes.borrow_mut();
-            let theme = if dark {
-                slot.0.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-            } else {
-                slot.1.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-            };
-            theme.spans(&hl, 0)
-        });
-        STREAM_CACHE.with(|c| {
-            *c.borrow_mut() = Some(StreamSpanCache {
-                dark,
-                lang_hash,
-                prefix_len,
-                prefix_hash,
-                spans: spans.clone(),
-            });
-        });
-        return spans;
-    }
-
-    let cache_key = (dark, lang_hash, code_hash, code.len());
-    if let Some(hit) = SPAN_CACHE.with(|c| c.borrow_mut().get(&cache_key)) {
-        return hit;
-    }
-    let lang_hint = (!language.is_empty()).then_some(language);
-    let hl = Highlighter::builtin().highlight(lang_hint, code);
-    let spans = SYNTAX_THEMES.with(|themes| {
-        let mut slot = themes.borrow_mut();
-        let theme = if dark {
-            slot.0.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-        } else {
-            slot.1.get_or_insert_with(|| SyntaxTheme::from_kit(k))
-        };
-        theme.spans(&hl, 0)
-    });
-    SPAN_CACHE.with(|c| c.borrow_mut().insert(cache_key, spans.clone()));
-    spans
+        let theme = SyntaxTheme::from_kit(k);
+        *guard = Some((key, theme));
+        theme
+    })
 }
 
 /// Who wrote a message, which decides how its Markdown reads.
@@ -467,10 +361,10 @@ pub(super) fn render_markdown_code_block(
         && !trimmed_cmd.ends_with('\\')
         && !has_unsafe_terminal_control_chars(display_code);
 
-    let unclosed_streaming = streaming && !closed;
+    let live_streaming = streaming && !closed;
     let code_hash = fnv1a_str(display_code);
     let mut hasher = FastHasher::new();
-    (dark, s.persisted.compact_chat, unclosed_streaming).hash(&mut hasher);
+    (dark, s.persisted.compact_chat, live_streaming).hash(&mut hasher);
     language.hash(&mut hasher);
     title.hash(&mut hasher);
     code_hash.hash(&mut hasher);
@@ -484,7 +378,7 @@ pub(super) fn render_markdown_code_block(
 
     memo(format!("codeblock/{block_key}"), version, || {
         let c = &k.c;
-        let copy_payload = display_code.to_owned();
+        let shared_code: Rc<str> = Rc::from(display_code);
 
         // Header leading label: emerald `$_` badge for shell blocks (matching T3 Code), or title/language.
         let leading = if let Some(t) = title {
@@ -550,11 +444,11 @@ pub(super) fn render_markdown_code_block(
         if let Some((owner, cwd)) = target.filter(|_| can_run) {
             let owner = owner.to_owned();
             let cwd = cwd.to_owned();
-            let cmd_to_run = trimmed_cmd.to_owned();
+            let cmd_to_run = Rc::clone(&shared_code);
             actions = actions.child(icon_tooltip(
                 icon_tile(24.0, 6.0, "Run in terminal", &ICON_PLAY, 12.5, c.icon_muted, k)
                     .on_press(move |s: &mut AppState| {
-                        s.run_command_in_terminal(&owner, &cwd, &cmd_to_run)
+                        s.run_command_in_terminal(&owner, &cwd, cmd_to_run.trim())
                     }),
                 format!("cb-run/{block_key}"),
                 "Run in terminal",
@@ -564,6 +458,7 @@ pub(super) fn render_markdown_code_block(
         }
 
         let copy_key = block_key.to_owned();
+        let copy_payload = Rc::clone(&shared_code);
         let copy_label = if copied { "Copied" } else { "Copy code" };
         actions = actions.child(icon_tooltip(
             icon_tile(
@@ -576,7 +471,7 @@ pub(super) fn render_markdown_code_block(
                 k,
             )
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                tx.copy(copy_payload.clone());
+                tx.copy(copy_payload.as_ref().to_owned());
                 s.mark_code_block_copied(copy_key.clone());
             }),
             format!("cb-copy/{block_key}"),
@@ -596,19 +491,29 @@ pub(super) fn render_markdown_code_block(
             .child(el().grow(1.0))
             .child(actions);
 
-        let spans = cached_highlight_spans(
-            dark,
-            language,
-            display_code,
-            code_hash,
-            !(streaming && !closed),
-            k,
-        );
+        let lang_hint = (!language.is_empty()).then_some(language);
+        let syntax_theme = syntax_theme_for_kit(k);
+        let hl = Highlighter::builtin();
+        let color_spans = if live_streaming {
+            hl.color_spans_streaming(lang_hint, display_code, &syntax_theme, 0)
+        } else {
+            hl.shared_color_spans(lang_hint, display_code, &syntax_theme, 0)
+        };
 
-        let mut code_text = text(display_code.to_owned())
+        let mut code_text = text(shared_code)
             .font(k.ty.mono)
-            .color(c.text_base)
-            .spans(spans)
+            .color(c.text_base);
+        if let Some(spans) = color_spans {
+            if !spans.is_empty() {
+                code_text = code_text.color_spans_shared(spans);
+            }
+        } else {
+            let spans = hl.shared_spans(lang_hint, display_code, &syntax_theme, 0);
+            if !spans.is_empty() {
+                code_text = code_text.spans(spans.to_vec());
+            }
+        }
+        code_text = code_text
             .text_highlights(
                 find.map(|f| f.in_text(display_code, find_keyed, k)).unwrap_or_default(),
             )
@@ -877,7 +782,7 @@ fn lookup_markdown_image(
         .map(|img| (raw_src.to_owned(), img.clone()))
 }
 
-fn markdown_images_version(s: &AppState, owner: Option<&str>, src: &str) -> u64 {
+pub(super) fn markdown_images_version(s: &AppState, owner: Option<&str>, src: &str) -> u64 {
     if !src.contains("![") {
         return 0;
     }
@@ -897,7 +802,7 @@ fn markdown_images_version(s: &AppState, owner: Option<&str>, src: &str) -> u64 
     h.finish()
 }
 
-fn markdown_thread_links_version(s: &AppState, src: &str) -> u64 {
+pub(super) fn markdown_thread_links_version(s: &AppState, src: &str) -> u64 {
     if !src.contains("<t3-thread://") {
         return 0;
     }
@@ -968,6 +873,44 @@ pub(crate) fn attach_wide_table_scroll_bars(node: &mut El, avail_w: f32, k: &Kit
     }
 }
 
+/// Returns true only when `src` contains a GFM table delimiter row (a line of `|`, `-`, `:`, and
+/// spaces containing both `|` and `-`) immediately following a non-empty header row. Avoids
+/// expanding Rune's internal Markdown memo tree for Rust closures, shell pipes, or TS unions.
+pub(crate) fn has_markdown_table(src: &str) -> bool {
+    if !src.contains('|') {
+        return false;
+    }
+    let mut prev_has_text = false;
+    for line in src.lines() {
+        let t = line.trim().trim_start_matches('>').trim();
+        if t.is_empty() {
+            prev_has_text = false;
+            continue;
+        }
+        if prev_has_text {
+            let mut has_pipe = false;
+            let mut has_dash = false;
+            let mut valid = true;
+            for b in t.bytes() {
+                match b {
+                    b'|' => has_pipe = true,
+                    b'-' => has_dash = true,
+                    b':' | b' ' | b'\t' => {}
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if valid && has_pipe && has_dash {
+                return true;
+            }
+        }
+        prev_has_text = true;
+    }
+    false
+}
+
 /// Builds a non-chat Markdown block (PR/issue descriptions, comments, automation cards) with
 /// horizontal scrolling and bottom scrollbars for wide tables and code blocks.
 pub(crate) fn build_scroll_wide_markdown(markdown: Markdown, src: &str, text_w: f32, k: &Kit) -> El {
@@ -976,27 +919,30 @@ pub(crate) fn build_scroll_wide_markdown(markdown: Markdown, src: &str, text_w: 
         .scroll_wide(true)
         .style(scroll_wide_markdown_style(w, k))
         .build(k);
-    if src.contains('|') {
+    if has_markdown_table(src) {
         attach_wide_table_scroll_bars(&mut built, w, k);
     }
     built
 }
 
 /// Markdown at the conversation's text size and spacing, with inline server/workspace images
-/// wired to `AppState::attachment_previews` and click-to-zoom lightbox.
-pub(super) fn chat_markdown(
+/// wired to `AppState::attachment_previews` and click-to-zoom lightbox. Borrows `src` without
+/// cloning when no thread autolinks need relabeling; pass the returned `Cow<str>` to [`styled_prose`].
+pub(super) fn chat_markdown<'a>(
     s: &AppState,
     owner: Option<&str>,
-    src: &str,
+    src: &'a str,
     text_w: f32,
     k: &Kit,
-) -> Markdown {
+) -> (Markdown, Cow<'a, str>) {
     let rendered_src = if src.contains("<t3-thread://") {
-        crate::protocol::relabel_thread_autolinks(src, |link| s.resolve_thread_link_label(link))
+        Cow::Owned(crate::protocol::relabel_thread_autolinks(src, |link| {
+            s.resolve_thread_link_label(link)
+        }))
     } else {
-        src.to_owned()
+        Cow::Borrowed(src)
     };
-    let mut markdown = Markdown::new(rendered_src)
+    let mut markdown = Markdown::borrowed()
         .selectable(true)
         .scroll_wide(true)
         .style(markdown_style(s, text_w, k));
@@ -1045,7 +991,7 @@ pub(super) fn chat_markdown(
                 });
         }
     }
-    markdown
+    (markdown, rendered_src)
 }
 
 /// Rune caches Markdown blocks internally. Attach bottom horizontal scrollbars to wide tables
@@ -1053,6 +999,7 @@ pub(super) fn chat_markdown(
 pub(super) fn styled_prose(
     s: &AppState,
     markdown: Markdown,
+    src: &str,
     has_table: bool,
     text_w: f32,
     k: &Kit,
@@ -1065,7 +1012,7 @@ pub(super) fn styled_prose(
             expose_blocks(child);
         }
     }
-    let mut prose = markdown.build(k);
+    let mut prose = markdown.build_str(k, src);
     if has_table {
         attach_wide_table_scroll_bars(&mut prose, text_w, k);
     }
@@ -1111,29 +1058,34 @@ pub(super) fn render_message_markdown(
         }
         keyed
     };
-    let prose_view = |prose: &str, keyed: bool| {
-        chat_markdown(s, owner, prose, width_f, k)
+    let build_prose = |prose: &str, keyed: bool, has_table: bool, stream_key: Option<String>| {
+        let (mut md, src) = chat_markdown(s, owner, prose, width_f, k);
+        md = md
             .dialect(author.dialect())
             .wrap_anywhere(true)
             .highlights(find.map(|f| f.in_markdown(prose, keyed)).unwrap_or_default())
             .on_link_tx(AppState::handle_markdown_link_tx)
-            .on_link_hover(AppState::handle_markdown_link_hover)
+            .on_link_hover(AppState::handle_markdown_link_hover);
+        if let Some(key) = stream_key {
+            md = md.key(key).streaming(true).streaming_motion(false);
+        }
+        styled_prose(s, md, &src, has_table, width_f, k)
     };
     let segments = split_markdown_fences(body);
     if segments.len() == 1
         && let MarkdownSegment::Prose(prose) = &segments[0]
     {
         let keyed = take_key(&|f| f.is_in_message(prose));
-        let has_table = prose.contains('|');
+        let has_table = has_markdown_table(prose);
         if streaming {
-            return styled_prose(s, prose_view(prose, keyed).key(format!("md/{msg_id}")), has_table, width_f, k);
+            return build_prose(prose, keyed, has_table, Some(format!("md/{msg_id}")));
         }
         let img_ver = markdown_images_version(s, owner, prose);
         let thr_ver = markdown_thread_links_version(s, prose);
         return memo(
             format!("md/{msg_id}"),
             (look, fnv1a_str(prose), prose.len(), find, keyed, img_ver, thr_ver),
-            || styled_prose(s, prose_view(prose, keyed), has_table, width_f, k),
+            || build_prose(prose, keyed, has_table, None),
         );
     }
 
@@ -1152,22 +1104,16 @@ pub(super) fn render_message_markdown(
             MarkdownSegment::Prose(prose) => {
                 if !prose.trim().is_empty() {
                     let keyed = take_key(&|f| f.is_in_message(&prose));
-                    let has_table = prose.contains('|');
+                    let has_table = has_markdown_table(&prose);
                     let key = format!("md/{msg_id}/p-{seg_idx}");
                     if streaming && is_last {
-                        stack = stack.child(styled_prose(
-                            s,
-                            prose_view(&prose, keyed).key(key),
-                            has_table,
-                            width_f,
-                            k,
-                        ));
+                        stack = stack.child(build_prose(&prose, keyed, has_table, Some(key)));
                     } else {
                         let img_ver = markdown_images_version(s, owner, &prose);
                         let thr_ver = markdown_thread_links_version(s, &prose);
                         let ver = (look, fnv1a_str(&prose), prose.len(), find, keyed, img_ver, thr_ver);
                         stack = stack.child(memo(key, ver, || {
-                            styled_prose(s, prose_view(&prose, keyed), has_table, width_f, k)
+                            build_prose(&prose, keyed, has_table, None)
                         }));
                     }
                 }
@@ -1432,31 +1378,13 @@ mod tests {
     }
 
     #[test]
-    fn streaming_fence_prefix_is_deterministic_and_bucketed() {
-        assert_eq!(streaming_highlight_prefix_len("let x = 1;"), 0);
-        let two_lines = "let x = 1;\nlet y = ";
-        assert_eq!(streaming_highlight_prefix_len(two_lines), "let x = 1;\n".len());
-        // Adding tokens on the trailing incomplete line keeps the highlighted prefix identical.
-        assert_eq!(
-            streaming_highlight_prefix_len("let x = 1;\nlet y = 42 + 99"),
-            "let x = 1;\n".len()
-        );
-        // Above 2 KB, growth within the same 512-byte bucket keeps the prefix unchanged.
-        let mut big = "fn f() { let s = \"café\"; }\n".repeat(90);
-        assert!(big.len() > 2048);
-        let p1 = streaming_highlight_prefix_len(&big);
-        assert!(p1 > 0 && big.is_char_boundary(p1));
-        assert!(big[..p1].ends_with('\n'));
-        big.push_str("let tail = 1;\n");
-        if (big.len() & !511) == ((big.len() - "let tail = 1;\n".len()) & !511) {
-            assert_eq!(streaming_highlight_prefix_len(&big), p1);
-        }
-
-        // Calling cached_highlight_spans with cacheable=false is deterministic across cache hits/misses.
-        let kit = crate::ui::theme::t3_kit(true);
-        let a = cached_highlight_spans(true, "rust", two_lines, fnv1a_str(two_lines), false, &kit);
-        let b = cached_highlight_spans(true, "rust", two_lines, fnv1a_str(two_lines), false, &kit);
-        assert_eq!(a.len(), b.len());
-        assert!(!a.is_empty());
+    fn has_markdown_table_rejects_pipes_in_code_and_detects_gfm_tables() {
+        assert!(!has_markdown_table("plain paragraph"));
+        assert!(!has_markdown_table("use `|x| x + 1` in Rust"));
+        assert!(!has_markdown_table("run `cat a | grep b`\n---"));
+        assert!(!has_markdown_table("type Result = Ok | Err;\nnext line"));
+        assert!(has_markdown_table("| Col A | Col B |\n| --- | :---: |\n| 1 | 2 |"));
+        assert!(has_markdown_table("Col A | Col B\n--- | ---\n1 | 2"));
+        assert!(has_markdown_table("> | Quoted | Table |\n> | --- | --- |\n> | a | b |"));
     }
 }

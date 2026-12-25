@@ -73,12 +73,12 @@ fn first_of<'a>(texts: impl IntoIterator<Item = Option<&'a str>>) -> String {
 fn asked(item: &TimelineItem) -> Option<(AttentionKind, &str, String, String)> {
     use AttentionKind as K;
     let (kind, id, status, what, summary) = match item {
-        TimelineItem::ApprovalRequest { request_id, request_kind, prompt, reason, status, .. } => (
+        TimelineItem::ApprovalRequest(req) => (
             K::Approval,
-            request_id,
-            status,
-            approval_title(request_kind),
-            first_of([Some(prompt.as_str()), reason.as_deref()]),
+            &req.request_id,
+            &req.status,
+            approval_title(&req.request_kind),
+            first_of([Some(req.prompt.as_str()), req.reason.as_deref()]),
         ),
         TimelineItem::UserInputRequest { request_id, questions, status, .. } => (
             K::Question,
@@ -90,17 +90,17 @@ fn asked(item: &TimelineItem) -> Option<(AttentionKind, &str, String, String)> {
             },
             first_of(questions.iter().flat_map(|q| [Some(q.question.as_str()), Some(q.header.as_str())])),
         ),
-        TimelineItem::SecretRequest { id, label, reason, status, .. } => {
-            let what = first_of([Some(label.as_str())]);
+        TimelineItem::SecretRequest(req) => {
+            let what = first_of([Some(req.label.as_str())]);
             let what = if what.is_empty() { "Secret".to_owned() } else { format!("Secret: {what}") };
-            (K::Secret, id, status, what, first_line(reason))
+            (K::Secret, &req.id, &req.status, what, first_line(&req.reason))
         }
-        TimelineItem::LinkRequest { id, label, reason, url, status, .. } => (
+        TimelineItem::LinkRequest(req) => (
             K::Link,
-            id,
-            status,
+            &req.id,
+            &req.status,
             "Link request".to_owned(),
-            first_of([label.as_deref(), Some(reason.as_str()), url.as_deref()]),
+            first_of([req.label.as_deref(), Some(req.reason.as_str()), req.url.as_deref()]),
         ),
         TimelineItem::HandoffRequest { id, label, continuation_prompt, status } => (
             K::Handoff,

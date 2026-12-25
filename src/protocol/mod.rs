@@ -747,7 +747,7 @@ pub struct ProjectShell {
     #[serde(default)]
     pub workspace_root: String,
     #[serde(default)]
-    pub default_model_selection: Option<ModelSelection>,
+    pub default_model_selection: Option<Box<ModelSelection>>,
     #[serde(default)]
     pub pinned_at: Option<String>,
     #[serde(default)]
@@ -762,12 +762,36 @@ pub struct ProjectShell {
     pub scripts: Vec<ProjectScript>,
 }
 
+const LATEST_VISIBLE_MESSAGE_MAX_CHARS: usize = 512;
+
+fn deserialize_capped_preview_text<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<String, D::Error> {
+    let mut text = String::deserialize(d)?;
+    if text.chars().count() > LATEST_VISIBLE_MESSAGE_MAX_CHARS {
+        let end = text
+            .char_indices()
+            .nth(LATEST_VISIBLE_MESSAGE_MAX_CHARS)
+            .map_or(text.len(), |(idx, _)| idx);
+        text.truncate(end);
+        text.shrink_to_fit();
+    }
+    Ok(text)
+}
+
+fn deserialize_delegated_from_bool<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<bool, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(matches!(v, Some(Value::Object(_) | Value::Bool(true))))
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatestVisibleMessage {
     #[serde(default)]
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_capped_preview_text")]
     pub text: String,
     #[serde(default)]
     pub updated_at: String,
@@ -882,7 +906,7 @@ pub struct ThreadPullRequestLink {
     #[serde(default)]
     pub linked_at: String,
     #[serde(default)]
-    pub snapshot: Option<ThreadPullRequestSnapshot>,
+    pub snapshot: Option<Box<ThreadPullRequestSnapshot>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
@@ -971,35 +995,39 @@ pub struct ThreadShell {
     pub project_id: String,
     pub title: String,
     #[serde(default)]
-    pub model_selection: ModelSelection,
+    pub model_selection: Box<ModelSelection>,
     #[serde(default = "default_runtime_mode")]
     pub runtime_mode: String,
     #[serde(default = "default_interaction_mode")]
     pub interaction_mode: String,
     #[serde(default)]
-    pub branch: Option<String>,
+    pub branch: Option<Box<str>>,
     #[serde(default)]
-    pub worktree_path: Option<String>,
+    pub worktree_path: Option<Box<str>>,
     #[serde(default)]
-    pub lineage: Option<ThreadLineage>,
+    pub lineage: Option<Box<ThreadLineage>>,
     #[serde(default)]
-    pub guest_share: Option<ThreadGuestShareSummary>,
+    pub guest_share: Option<Box<ThreadGuestShareSummary>>,
     #[serde(default)]
-    pub creation_source: Option<String>,
+    pub creation_source: Option<Box<str>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_delegated_from_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub delegated_from: bool,
     #[serde(default)]
-    pub delegated_from: Option<Value>,
+    pub handoff: Option<Box<ThreadHandoff>>,
     #[serde(default)]
-    pub handoff: Option<ThreadHandoff>,
-    #[serde(default)]
-    pub group: Option<ThreadGroup>,
+    pub group: Option<Box<ThreadGroup>>,
     #[serde(default)]
     pub pull_requests: Vec<ThreadPullRequestLink>,
     #[serde(default)]
-    pub linked_pull_request: Option<ThreadLinkedPullRequest>,
+    pub linked_pull_request: Option<Box<ThreadLinkedPullRequest>>,
     #[serde(default)]
-    pub branch_pull_request: Option<ThreadLinkedPullRequest>,
+    pub branch_pull_request: Option<Box<ThreadLinkedPullRequest>>,
     #[serde(default)]
-    pub running_subagent_count: Option<usize>,
+    pub running_subagent_count: Option<u32>,
     #[serde(default)]
     pub pending_background_tasks: Vec<PendingBackgroundTaskSummary>,
     #[serde(default)]
@@ -1007,62 +1035,62 @@ pub struct ThreadShell {
     #[serde(default)]
     pub handoff_blocked: Option<bool>,
     #[serde(default)]
-    pub activity_run_status: Option<String>,
+    pub activity_run_status: Option<Box<str>>,
     #[serde(default)]
-    pub activity_run_started_at: Option<String>,
+    pub activity_run_started_at: Option<Box<str>>,
     #[serde(default = "default_status")]
     pub status: String,
     #[serde(default)]
-    pub last_error: Option<String>,
+    pub last_error: Option<Box<str>>,
     #[serde(default)]
-    pub pending_runtime_request: Option<PendingRuntimeRequestSummary>,
+    pub pending_runtime_request: Option<Box<PendingRuntimeRequestSummary>>,
     #[serde(default)]
-    pub latest_visible_message: Option<LatestVisibleMessage>,
+    pub latest_visible_message: Option<Box<LatestVisibleMessage>>,
     #[serde(default)]
-    pub latest_run_id: Option<String>,
+    pub latest_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub latest_run_requested_at: Option<String>,
+    pub latest_run_requested_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_run_started_at: Option<String>,
+    pub latest_run_started_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_run_completed_at: Option<String>,
+    pub latest_run_completed_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_user_message_at: Option<String>,
+    pub latest_user_message_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_user_authored_message_at: Option<String>,
+    pub latest_user_authored_message_at: Option<Box<str>>,
     #[serde(default)]
-    pub unsettled_at: Option<String>,
+    pub unsettled_at: Option<Box<str>>,
     #[serde(default)]
-    pub active_order_key: Option<String>,
+    pub active_order_key: Option<Box<str>>,
     #[serde(default)]
-    pub active_order_at: Option<String>,
+    pub active_order_at: Option<Box<str>>,
     #[serde(default)]
-    pub pin_order_key: Option<String>,
+    pub pin_order_key: Option<Box<str>>,
     #[serde(default)]
-    pub item_count: usize,
+    pub item_count: u32,
     #[serde(default)]
-    pub visible_item_count: Option<usize>,
+    pub visible_item_count: Option<u32>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
     #[serde(default)]
-    pub archived_at: Option<String>,
+    pub archived_at: Option<Box<str>>,
     #[serde(default)]
-    pub settled_override: Option<String>,
+    pub settled_override: Option<Box<str>>,
     #[serde(default)]
-    pub settled_at: Option<String>,
+    pub settled_at: Option<Box<str>>,
     #[serde(default)]
-    pub pinned_at: Option<String>,
+    pub pinned_at: Option<Box<str>>,
     #[serde(default)]
-    pub snoozed_until: Option<String>,
+    pub snoozed_until: Option<Box<str>>,
     #[serde(default)]
-    pub active_run_id: Option<String>,
+    pub active_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub deleted_at: Option<String>,
+    pub deleted_at: Option<Box<str>>,
     /// Up to when the user has seen this thread, on any device. Absent from older servers.
     #[serde(default)]
-    pub last_visited_at: Option<String>,
+    pub last_visited_at: Option<Box<str>>,
     /// The latest run was a scheduled check that had nothing to say.
     #[serde(default)]
     pub latest_run_quiet: Option<bool>,
@@ -1213,7 +1241,7 @@ impl ThreadShell {
         self.lineage
             .as_ref()
             .is_some_and(|l| l.relationship_to_parent.as_deref() == Some("subagent"))
-            || self.delegated_from.as_ref().is_some_and(Value::is_object)
+            || self.delegated_from
     }
 
     pub fn is_provider_native_subagent(&self) -> bool {
@@ -1326,36 +1354,124 @@ impl ThreadShell {
     /// Computes Electron's sidebar PR badge: `"{number}"` when 1 PR is linked, `"+{count}"` when
     /// multiple PRs are linked, with aggregate state color (`open` > `draft` > `merged` > `closed`).
     pub fn pr_badge(&self) -> Option<ThreadPrBadge> {
-        let prs = self.active_pull_requests();
-        let primary = prs.first()?.clone();
-        let state_of = |pr: &ResolvedThreadPr| -> &'static str {
-            match pr.state.as_deref() {
-                Some("merged") => "merged",
-                Some("closed") => "closed",
-                _ if pr.is_draft => "draft",
-                _ => "open",
+        let state_rank = |state: Option<&str>, is_draft: bool| -> u8 {
+            match state {
+                Some("merged") => 2,
+                Some("closed") => 1,
+                _ if is_draft => 3,
+                _ => 4,
             }
         };
-        let state = if prs.len() == 1 {
-            state_of(&primary)
-        } else if prs.iter().any(|p| state_of(p) == "open") {
-            "open"
-        } else if prs.iter().any(|p| state_of(p) == "draft") {
-            "draft"
-        } else if prs.iter().any(|p| state_of(p) == "merged") {
-            "merged"
-        } else {
-            "closed"
+        let rank_name = |rank: u8| -> &'static str {
+            match rank {
+                4 => "open",
+                3 => "draft",
+                2 => "merged",
+                _ => "closed",
+            }
         };
-        let text = if prs.len() > 1 {
-            format!("+{}", prs.len())
+
+        let mut seen: Vec<(u64, &str)> = Vec::new();
+        let mut primary_link: Option<&ThreadPullRequestLink> = None;
+        let mut best_rank: u8 = 0;
+
+        for link in &self.pull_requests {
+            if link.number == 0 || link.source == "stack-dismissed" {
+                continue;
+            }
+            if seen.iter().any(|&(num, repo)| {
+                num == link.number
+                    && (repo.is_empty()
+                        || link.repository.is_empty()
+                        || repo.eq_ignore_ascii_case(&link.repository))
+            }) {
+                continue;
+            }
+            seen.push((link.number, link.repository.as_str()));
+            if primary_link.is_none() {
+                primary_link = Some(link);
+            }
+            let snap = link.snapshot.as_deref();
+            let rank = state_rank(
+                snap.and_then(|s| s.state.as_deref()),
+                snap.and_then(|s| s.is_draft).unwrap_or(false),
+            );
+            best_rank = best_rank.max(rank);
+        }
+
+        let (total_count, primary) = if let Some(link) = primary_link {
+            let snap = link.snapshot.as_deref();
+            let primary = ResolvedThreadPr {
+                project_id: self.project_id.clone(),
+                host: (!link.host.is_empty()).then(|| link.host.clone()),
+                repository: link.repository.clone(),
+                number: link.number,
+                url: link.url.clone(),
+                state: snap.and_then(|s| s.state.clone()),
+                is_draft: snap.and_then(|s| s.is_draft).unwrap_or(false),
+                title: snap.and_then(|s| s.title.clone()),
+                head_branch: snap.and_then(|s| s.head_branch.clone()),
+                base_branch: snap.and_then(|s| s.base_branch.clone()),
+                checks_state: snap.and_then(|s| s.checks_state.clone()),
+                review_decision: snap.and_then(|s| s.review_decision.clone()),
+                additions: snap.and_then(|s| s.additions),
+                deletions: snap.and_then(|s| s.deletions),
+            };
+            (seen.len(), primary)
+        } else {
+            let mut fallback_primary: Option<&ThreadLinkedPullRequest> = None;
+            let mut fallback_nums: [u64; 2] = [0; 2];
+            let mut count = 0usize;
+            for fallback in [
+                self.linked_pull_request.as_deref(),
+                self.branch_pull_request.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if fallback.number == 0 || fallback_nums[..count].contains(&fallback.number) {
+                    continue;
+                }
+                fallback_nums[count] = fallback.number;
+                count += 1;
+                if fallback_primary.is_none() {
+                    fallback_primary = Some(fallback);
+                }
+            }
+            let fallback = fallback_primary?;
+            best_rank = 4; // "open"
+            let primary = ResolvedThreadPr {
+                project_id: if fallback.project_id.is_empty() {
+                    self.project_id.clone()
+                } else {
+                    fallback.project_id.clone()
+                },
+                host: None,
+                repository: fallback.repository.clone(),
+                number: fallback.number,
+                url: fallback.url.clone(),
+                state: None,
+                is_draft: false,
+                title: None,
+                head_branch: None,
+                base_branch: None,
+                checks_state: None,
+                review_decision: None,
+                additions: None,
+                deletions: None,
+            };
+            (count, primary)
+        };
+
+        let text = if total_count > 1 {
+            format!("+{total_count}")
         } else {
             primary.number.to_string()
         };
         Some(ThreadPrBadge {
             text,
-            state: state.to_owned(),
-            total_count: prs.len(),
+            state: rank_name(best_rank).to_owned(),
+            total_count,
             primary,
         })
     }
@@ -1458,12 +1574,12 @@ impl ThreadShell {
             };
             (@one $target:ident, $obj:ident, usize $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key).and_then(Value::as_u64) {
-                    $target.$field = v as usize;
+                    $target.$field = v as u32;
                 }
             };
             (@one $target:ident, $obj:ident, opt_str $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key) {
-                    $target.$field = v.as_str().map(str::to_owned);
+                    $target.$field = v.as_str().map(Box::<str>::from);
                 }
             };
             (@one $target:ident, $obj:ident, opt_bool $key:literal => $field:ident) => {
@@ -1473,12 +1589,12 @@ impl ThreadShell {
             };
             (@one $target:ident, $obj:ident, opt_usize $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key) {
-                    $target.$field = v.as_u64().map(|n| n as usize);
+                    $target.$field = v.as_u64().map(|n| n as u32);
                 }
             };
             (@one $target:ident, $obj:ident, json $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key)
-                    && let Ok(parsed) = serde_json::from_value(v.clone())
+                    && let Ok(parsed) = serde::Deserialize::deserialize(v)
                 {
                     $target.$field = parsed;
                 }
@@ -1488,7 +1604,7 @@ impl ThreadShell {
                     $target.$field = if v.is_null() {
                         None
                     } else {
-                        serde_json::from_value(v.clone()).ok()
+                        serde::Deserialize::deserialize(v).ok()
                     };
                 }
             };
@@ -1606,11 +1722,20 @@ impl ShellSnapshot {
 impl ThreadShell {
     /// Restores derived fields omitted by `compactShell=1`.
     pub fn normalize_compact(&mut self) {
+        if self.runtime_mode.is_empty() {
+            self.runtime_mode = "full-access".to_owned();
+        }
+        if self.interaction_mode.is_empty() {
+            self.interaction_mode = "default".to_owned();
+        }
+        if self.status.is_empty() {
+            self.status = "idle".to_owned();
+        }
         if self.updated_at.is_empty() {
             self.updated_at = self
                 .settled_at
-                .clone()
-                .unwrap_or_else(|| self.created_at.clone());
+                .as_deref()
+                .map_or_else(|| self.created_at.clone(), str::to_owned);
         }
         if self.visible_item_count.is_none() {
             self.visible_item_count = Some(self.item_count);
@@ -1637,6 +1762,54 @@ pub struct ThreadDetailSnapshot {
     /// Set by `/bounded?compactTurnItems=1` when local visible items were omitted from `turnItems`.
     #[serde(default)]
     pub turn_items_omit_local_visible: bool,
+}
+
+/// Compact, pre-extracted thread page kept in memory and on disk instead of the raw
+/// `ThreadDetailSnapshot` (`Vec<Value>` DOM), eliminating raw JSON retention and UI-thread
+/// re-parsing on thread switch.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CachedThreadPage {
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub items: Vec<TimelineItem>,
+    #[serde(default)]
+    pub run_ids: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub history_cursor: Option<String>,
+    #[serde(default)]
+    pub has_more_history: bool,
+    #[serde(default)]
+    pub queued_runs: Vec<QueuedRunItem>,
+    #[serde(default)]
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub run_stops: RunStops,
+    #[serde(default)]
+    pub steered_message_ids: Vec<String>,
+    #[serde(default)]
+    pub shell_hint: Option<Box<ThreadShell>>,
+    #[serde(default)]
+    pub subagents: Vec<ProjectedSubagent>,
+}
+
+impl CachedThreadPage {
+    pub fn from_detail(detail: &ThreadDetailSnapshot) -> Self {
+        let (items, run_ids) = extract_timeline_with_runs(&detail.projection);
+        let (queued_runs, active_run_id) = extract_queued_runs_and_active(&detail.projection);
+        Self {
+            snapshot_sequence: detail.snapshot_sequence,
+            items,
+            run_ids,
+            history_cursor: detail.history_cursor.clone(),
+            has_more_history: detail.has_more_history,
+            queued_runs,
+            active_run_id,
+            run_stops: RunStops::from_projection(&detail.projection),
+            steered_message_ids: extract_steered_message_ids(&detail.projection),
+            shell_hint: detail.projection.to_thread_shell().map(Box::new),
+            subagents: detail.projection.projected_subagents(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1704,7 +1877,7 @@ pub struct ThreadRunRecord {
     pub user_message_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct QueuedRunItem {
     pub run_id: String,
     pub message_id: String,
@@ -1940,7 +2113,7 @@ impl ThreadProjection {
     pub fn projected_subagents(&self) -> Vec<ProjectedSubagent> {
         self.subagents
             .iter()
-            .filter_map(|v| serde_json::from_value::<ProjectedSubagent>(v.clone()).ok())
+            .filter_map(|v| ProjectedSubagent::deserialize(v).ok())
             .filter(|s| !s.id.is_empty())
             .collect()
     }
@@ -1948,7 +2121,7 @@ impl ThreadProjection {
     pub fn projected_runtime_requests(&self) -> Vec<RuntimeRequestRecord> {
         self.runtime_requests
             .iter()
-            .filter_map(|v| serde_json::from_value::<RuntimeRequestRecord>(v.clone()).ok())
+            .filter_map(|v| RuntimeRequestRecord::deserialize(v).ok())
             .filter(|r| !r.id.is_empty())
             .collect()
     }
@@ -2023,12 +2196,12 @@ impl ThreadProjection {
             .visible_turn_items
             .len()
             .max(self.turn_items.len())
-            .max(self.messages.len());
+            .max(self.messages.len()) as u32;
         Some(ThreadShell {
             id: self.thread.id.clone(),
             project_id: self.thread.project_id.clone(),
             title: self.thread.title.clone(),
-            model_selection: self.thread.model_selection.clone().unwrap_or_default(),
+            model_selection: Box::new(self.thread.model_selection.clone().unwrap_or_default()),
             runtime_mode: self
                 .thread
                 .runtime_mode
@@ -2039,27 +2212,28 @@ impl ThreadProjection {
                 .interaction_mode
                 .clone()
                 .unwrap_or_else(default_interaction_mode),
-            branch: self.thread.branch.clone(),
-            worktree_path: self.thread.worktree_path.clone(),
-            lineage: self.thread.lineage.clone(),
-            guest_share: self.thread.guest_share.clone(),
-            creation_source: self.thread.creation_source.clone(),
-            activity_run_status,
-            activity_run_started_at,
+            branch: self.thread.branch.as_deref().map(Box::<str>::from),
+            worktree_path: self.thread.worktree_path.as_deref().map(Box::<str>::from),
+            lineage: self.thread.lineage.clone().map(Box::new),
+            guest_share: self.thread.guest_share.clone().map(Box::new),
+            creation_source: self.thread.creation_source.as_deref().map(Box::<str>::from),
+            activity_run_status: activity_run_status.map(String::into_boxed_str),
+            activity_run_started_at: activity_run_started_at.map(String::into_boxed_str),
             status,
-            last_error: self.thread.last_error.clone(),
+            last_error: self.thread.last_error.as_deref().map(Box::<str>::from),
             latest_run_started_at: self
                 .thread
                 .latest_run_started_at
-                .clone()
-                .or_else(|| root_node.and_then(|n| n.started_at.clone())),
-            latest_run_completed_at,
+                .as_deref()
+                .or_else(|| root_node.and_then(|n| n.started_at.as_deref()))
+                .map(Box::<str>::from),
+            latest_run_completed_at: latest_run_completed_at.map(String::into_boxed_str),
             item_count,
             visible_item_count: Some(item_count),
             created_at: self.thread.created_at.clone(),
             updated_at,
-            archived_at: self.thread.archived_at.clone(),
-            deleted_at: self.thread.deleted_at.clone(),
+            archived_at: self.thread.archived_at.as_deref().map(Box::<str>::from),
+            deleted_at: self.thread.deleted_at.as_deref().map(Box::<str>::from),
             ..ThreadShell::default()
         })
     }

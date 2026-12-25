@@ -26,7 +26,7 @@ fn live() -> (AppState, Receiver<ClientCommand>) {
     let (mut state, sent) = harness::live();
     for (id, cwd) in [(A, REPO_A), (B, REPO_B)] {
         let thread = state.threads.iter_mut().find(|t| t.id == id).unwrap();
-        thread.worktree_path = Some(cwd.to_owned());
+        thread.worktree_path = Some(cwd.into());
     }
     state.select_thread(B.to_owned());
     state.select_thread(A.to_owned());
@@ -64,7 +64,10 @@ fn repo(files: &[&str]) -> VcsStatus {
 }
 
 fn status_loads(state: &mut AppState, cwd: &str, status: VcsStatus) {
-    state.apply_event(ClientEvent::VcsStatusLoaded { cwd: cwd.to_owned(), status });
+    state.apply_event(ClientEvent::VcsStatusLoaded {
+        cwd: cwd.to_owned(),
+        status: Box::new(status),
+    });
 }
 
 fn patch(paths: &[&str]) -> String {
@@ -877,7 +880,7 @@ fn worktree_launch_does_not_leak_root_checkout_branch_and_tracks_rename_and_defa
     });
     state.apply_event(ClientEvent::VcsStatusLoaded {
         cwd: project_root.clone(),
-        status: VcsStatus {
+        status: Box::new(VcsStatus {
             is_repo: true,
             ref_name: Some("fix/dynamic-cache-snapshot".to_owned()),
             branch_changes: Some(crate::protocol::VcsBranchChanges {
@@ -886,7 +889,7 @@ fn worktree_launch_does_not_leak_root_checkout_branch_and_tracks_rename_and_defa
                 deletions: 232,
             }),
             ..VcsStatus::default()
-        },
+        }),
     });
     assert_eq!(
         state.resolve_worktree_base_ref(&project_id, Some(&draft_id), None),
@@ -949,11 +952,11 @@ fn worktree_launch_does_not_leak_root_checkout_branch_and_tracks_rename_and_defa
     rt.update(|s, _| {
         s.apply_event(ClientEvent::VcsStatusLoaded {
             cwd: wt_path.clone(),
-            status: VcsStatus {
+            status: Box::new(VcsStatus {
                 is_repo: true,
                 ref_name: Some("t3/tmp-abc".to_owned()),
                 ..VcsStatus::default()
-            },
+            }),
         });
     });
     forget(&sent);

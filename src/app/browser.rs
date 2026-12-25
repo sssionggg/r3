@@ -10,7 +10,7 @@ mod keys;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
 
 use rune::{Drag, Key, KeyEvent, Mods, Phase, Pixels, PointerButton, TextEdit, Tx, WheelEvent};
@@ -102,7 +102,7 @@ pub struct OpenPage {
     watch: u64,
     thread: String,
     tab: String,
-    input: Option<Sender<PageInput>>,
+    input: Option<SyncSender<PageInput>>,
     input_wake: Option<SocketWakeSender>,
     pub screen: Pixels,
     pub stage: PageStage,
@@ -148,7 +148,7 @@ impl OpenPage {
 
     fn send(&self, input: PageInput) {
         if let Some(to) = &self.input
-            && to.send(input).is_ok()
+            && to.try_send(input).is_ok()
             && let Some(wake) = &self.input_wake
         {
             wake.wake();
@@ -185,6 +185,13 @@ impl Browser {
     /// What was asked for may be open, or not. The list tells once the server is back.
     pub(super) fn forget_opening(&mut self) {
         self.opening.clear();
+    }
+
+    pub(super) fn forget_thread(&mut self, thread_id: &str) {
+        self.tabs.remove(thread_id);
+        self.shown.remove(thread_id);
+        self.opening.remove(thread_id);
+        self.closing.retain(|(t, _)| t != thread_id);
     }
 
     /// The field for one of the answers to what the page asks.
@@ -277,6 +284,9 @@ impl Browser {
                 self.closing.remove(&(thread_id.clone(), tab_id.clone()));
                 let at = at?;
                 let gone = of.tabs.remove(at);
+                if of.tabs.is_empty() && !of.is_listed {
+                    self.tabs.remove(&thread_id);
+                }
                 let was_shown =
                     matches!(self.shown.get(&thread_id), Some(Shown::Tab(id)) if *id == tab_id);
                 if was_shown {
@@ -301,14 +311,16 @@ impl Browser {
 
     /// Puts the address on screen into the field, unless the user is typing in it.
     fn follow_address(&mut self, thread: Option<&str>) {
-        let tab = thread.and_then(|thread| self.to_show(thread));
-        let url = tab.map(|tab| tab.url.clone()).unwrap_or_default();
+        let url = thread
+            .and_then(|thread| self.to_show(thread))
+            .map_or("", |tab| tab.url.as_str());
         if self.address_of == url {
             return;
         }
-        self.address_of.clone_from(&url);
+        let next = url.to_owned();
+        self.address_of = next;
         if !self.address.focused {
-            self.address = TextEdit::new(url);
+            self.address = TextEdit::new(self.address_of.as_str());
         }
     }
 }
@@ -433,8 +445,7 @@ impl AppState {
 
     /// After the tab on screen, or what is in it, changed.
     fn follow_browser_tab(&mut self) {
-        let thread = self.selected_thread.clone();
-        self.browser.follow_address(thread.as_deref());
+        self.browser.follow_address(self.selected_thread.as_deref());
         self.sync_browser_page();
     }
 
@@ -559,8 +570,21 @@ impl AppState {
         let ConnectionState::Connected { base_url, .. } = &self.connection else {
             return false;
         };
-        let host = url::Url::parse(base_url).ok().and_then(|url| url.host_str().map(str::to_owned));
-        self.active_ssh_tunnel.is_some() || !host.is_some_and(|host| is_loopback_host(&host))
+        if self.active_ssh_tunnel.is_some() {
+            return true;
+        }
+        // Fast host extraction without allocating a parsed `Url` or `String` on every render.
+        let rest = base_url
+            .split_once("://")
+            .map_or(base_url.as_str(), |(_, after)| after);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = if let Some(bracketed) = authority.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        !is_loopback_host(host)
     }
 
     /// The address on screen, if this machine's own browser can open it too.
@@ -634,18 +658,24 @@ impl AppState {
         let shown = self
             .shown_browser_tab()
             .filter(|_| self.is_browser_visible())
-            .map(|tab| (tab.thread_id.clone(), tab.tab_id.clone()));
-        let watched = self.browser.page.as_ref().map(|page| (page.thread.clone(), page.tab.clone()));
+            .map(|tab| (tab.thread_id.as_str(), tab.tab_id.as_str()));
+        let watched = self
+            .browser
+            .page
+            .as_ref()
+            .map(|page| (page.thread.as_str(), page.tab.as_str()));
         if shown == watched {
             return;
         }
-        let ready = shown.filter(|_| self.connection.is_live());
+        let ready = shown
+            .filter(|_| self.connection.is_live())
+            .map(|(thread, tab)| (thread.to_owned(), tab.to_owned()));
         let Some(((thread, tab), (size, scale))) = ready.zip(self.browser.room) else {
             self.stop_browser_page();
             return;
         };
         self.browser.watched += 1;
-        let (input, given) = mpsc::channel();
+        let (input, given) = mpsc::sync_channel(256);
         let (wake_tx, wake_rx) = socket_wake_pair();
         let page = OpenPage {
             watch: self.browser.watched,
@@ -656,7 +686,7 @@ impl AppState {
             screen: Pixels::new(),
             ..OpenPage::default()
         };
-        self.send_live(ClientCommand::WatchBrowserTab(Some(BrowserWatch {
+        self.send_live(ClientCommand::WatchBrowserTab(Some(Box::new(BrowserWatch {
             id: page.watch,
             thread_id: thread,
             tab_id: tab,
@@ -666,7 +696,7 @@ impl AppState {
             input: given,
             wake_tx,
             wake_rx,
-        })));
+        }))));
         self.browser.page = Some(page);
     }
 
@@ -765,7 +795,7 @@ impl AppState {
             PageEvent::Refused => page.stage = PageStage::Refused,
             PageEvent::NeedsSetup(setup) => page.stage = PageStage::NeedsSetup(setup),
             PageEvent::Unavailable(why) => page.stage = PageStage::Unavailable(why),
-            PageEvent::News(news) => self.page_news(news),
+            PageEvent::News(news) => self.page_news(*news),
         }
     }
 
@@ -1092,10 +1122,12 @@ impl AppState {
             return;
         };
         let password = std::mem::replace(&mut page.password, TextEdit::new(""));
-        let sign_in = dialog.sign_in.filter(|_| accept).map(|challenge| PageSignIn {
-            challenge,
-            name: page.name.text.clone(),
-            password: password.text.clone(),
+        let sign_in = dialog.sign_in.filter(|_| accept).map(|challenge| {
+            Box::new(PageSignIn {
+                challenge,
+                name: page.name.text.clone(),
+                password: password.text.clone(),
+            })
         });
         let text = (accept && dialog.kind == "prompt").then(|| page.answer.text.clone());
         page.send(PageInput::Answer { accept, text, sign_in });

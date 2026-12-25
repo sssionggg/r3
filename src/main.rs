@@ -37,6 +37,12 @@ pub(crate) use crate::demo::scenes::SCENES;
 const SCENES: &[SceneEntry] = &[];
 
 fn setup(s: &mut AppState, waker: Waker) {
+    if !cfg!(test) {
+        rune::ImageCache::set_gpu_budget(Some(rune::GpuBudget {
+            resident: 48 * 1024 * 1024,
+            volatile: 64 * 1024 * 1024,
+        }));
+    }
     let img_waker = waker.clone();
     s.set_image_waker(img_waker);
     s.custom.watch(waker.clone());
@@ -109,8 +115,15 @@ fn main() {
 
     App::new(spec)
         .window_key("main")
+        .ambient_fps(60.0)
+        .unfocused_fps(30.0)
+        .release_gpu_when_minimized(std::time::Duration::from_secs(30))
         .on_popup_menu(|s, req, _| s.fallback_popup_menu = Some(req))
         .on_focus(|s, focused, _| s.handle_window_focus(focused))
+        .on_visibility(AppState::handle_visibility)
+        .on_active_trim(AppState::handle_active_trim)
+        .on_rest(AppState::handle_rest)
+        .on_memory_warning(AppState::handle_memory_warning)
         .on_power(|s, ev, _| s.handle_power_event(ev))
         .on_network_change(|s, status, _| s.handle_network_change(status))
         .on_reopen(|s, _has_visible, tx| {

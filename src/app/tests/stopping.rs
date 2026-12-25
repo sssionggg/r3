@@ -17,7 +17,7 @@ fn working() -> (Runtime<AppState>, Receiver<ClientCommand>) {
     let (mut state, sent) = harness::live();
     let thread = state.thread_by_id_mut(A).unwrap();
     thread.status = "running".to_owned();
-    thread.active_run_id = Some("run-1".to_owned());
+    thread.active_run_id = Some("run-1".into());
     thread.pending_background_tasks.clear();
     state.select_thread(A.to_owned());
     let rt = harness::runtime(state);
@@ -113,7 +113,7 @@ fn a_stop_of_an_earlier_run_says_nothing_about_the_next() {
         let thread = s.thread_by_id_mut(A).unwrap();
         thread.status = "idle".to_owned();
         thread.active_run_id = None;
-        thread.latest_run_id = Some("run-0".to_owned());
+        thread.latest_run_id = Some("run-0".into());
     });
     settle(&mut rt);
     assert!(rt.state.run_stop(A).is_none());

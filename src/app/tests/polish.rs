@@ -44,16 +44,16 @@ fn child_of(state: &AppState, parent: &str, id: &str, relationship: &str) -> Thr
     child.group = None;
     child.pinned_at = None;
     child.pending_runtime_request = None;
-    child.lineage = Some(test_lineage(parent, relationship));
+    child.lineage = Some(Box::new(test_lineage(parent, relationship)));
     child
 }
 
 fn asks_to_run(thread: &mut ThreadShell) {
     thread.status = "waiting".to_owned();
-    thread.pending_runtime_request = Some(crate::protocol::PendingRuntimeRequestSummary {
+    thread.pending_runtime_request = Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
         request_id: format!("req-{}", thread.id),
         request_kind: Some("command".to_owned()),
-    });
+    }));
 }
 
 #[test]

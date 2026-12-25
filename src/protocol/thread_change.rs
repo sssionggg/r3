@@ -56,27 +56,27 @@ impl ThreadPlace {
 impl ThreadShell {
     pub fn place(&self) -> ThreadPlace {
         ThreadPlace {
-            settled_override: self.settled_override.clone(),
-            settled_at: self.settled_at.clone(),
-            unsettled_at: self.unsettled_at.clone(),
-            snoozed_until: self.snoozed_until.clone(),
-            archived_at: self.archived_at.clone(),
+            settled_override: self.settled_override.as_deref().map(str::to_owned),
+            settled_at: self.settled_at.as_deref().map(str::to_owned),
+            unsettled_at: self.unsettled_at.as_deref().map(str::to_owned),
+            snoozed_until: self.snoozed_until.as_deref().map(str::to_owned),
+            archived_at: self.archived_at.as_deref().map(str::to_owned),
         }
     }
 
     pub fn set_place(&mut self, place: ThreadPlace) {
-        self.settled_override = place.settled_override;
-        self.settled_at = place.settled_at;
-        self.unsettled_at = place.unsettled_at;
-        self.snoozed_until = place.snoozed_until;
-        self.archived_at = place.archived_at;
+        self.settled_override = place.settled_override.map(String::into_boxed_str);
+        self.settled_at = place.settled_at.map(String::into_boxed_str);
+        self.unsettled_at = place.unsettled_at.map(String::into_boxed_str);
+        self.snoozed_until = place.snoozed_until.map(String::into_boxed_str);
+        self.archived_at = place.archived_at.map(String::into_boxed_str);
     }
 
     pub fn progress(&self) -> ThreadProgress {
         ThreadProgress {
-            latest_run_id: self.latest_run_id.clone(),
+            latest_run_id: self.latest_run_id.as_deref().map(str::to_owned),
             status: self.status.clone(),
-            item_count: self.item_count,
+            item_count: self.item_count as usize,
             request_id: self.pending_runtime_request.as_ref().map(|r| r.request_id.clone()),
         }
     }

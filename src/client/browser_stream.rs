@@ -64,7 +64,7 @@ pub enum PageEvent {
     Drawn,
     /// It is connected, but no picture came.
     NotDrawn,
-    News(PageNews),
+    News(Box<PageNews>),
     /// The tab was closed.
     Gone,
     /// This sign-in can't see the page.
@@ -116,6 +116,10 @@ pub(super) struct BrowserStream {
     stop: Arc<AtomicBool>,
     wake: SocketWakeSender,
     login: Arc<Mutex<Login>>,
+    /// Shared with the `Pictures` decoder thread so dropping the stream immediately discards any
+    /// queued JPEG frame and wakes the decoder thread to exit even while `Follower` is blocked on
+    /// network connect.
+    pictures_tray: Arc<(Mutex<Tray>, Condvar)>,
 }
 
 impl BrowserStream {
@@ -124,10 +128,12 @@ impl BrowserStream {
         let wake = watch.wake_tx.clone();
         let login = Arc::new(Mutex::new(login));
         let room = Room { size: watch.size, pixels: watch.pixels };
+        let pictures = Pictures::new(watch.id, watch.screen.clone(), sink.clone());
+        let pictures_tray = Arc::clone(&pictures.tray);
         let follower = Follower {
             stop: Arc::clone(&stop),
             login: Arc::clone(&login),
-            pictures: Pictures::new(watch.id, watch.screen.clone(), sink.clone()),
+            pictures,
             sink: sink.clone(),
             watch,
             waiting: VecDeque::new(),
@@ -136,7 +142,7 @@ impl BrowserStream {
             refusals: 0,
         };
         thread::spawn(move || follower.run());
-        Self { stop, wake, login }
+        Self { stop, wake, login, pictures_tray }
     }
 
     pub(super) fn renew(&self, login: Login) {
@@ -148,6 +154,13 @@ impl Drop for BrowserStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.wake.wake();
+        let (tray, wake) = &*self.pictures_tray;
+        {
+            let mut held = lock(tray);
+            held.newest = None;
+            held.done = true;
+        }
+        wake.notify_one();
     }
 }
 
@@ -261,6 +274,9 @@ impl Follower {
     }
 
     fn connect(&self) -> Result<Socket, SocketError> {
+        if self.is_stopped() {
+            return Err(SocketError::Other("stopped".to_owned()));
+        }
         let login = lock(&self.login).clone();
         let [width, height] = self.room.pixels.map(|side| side.max(1).to_string());
         let mut url = login.media_url(
@@ -272,6 +288,9 @@ impl Follower {
                 ("maxHeight", &height),
             ],
         )?;
+        if self.is_stopped() {
+            return Err(SocketError::Other("stopped".to_owned()));
+        }
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme).map_err(|()| SocketError::Other("Not a web address".to_owned()))?;
         connect_socket(&url)
@@ -393,7 +412,7 @@ impl Follower {
                             }
                             _ => {}
                         }
-                        self.say(PageEvent::News(news));
+                        self.say(PageEvent::News(Box::new(news)));
                     }
                     Ok(Message::Close(frame)) => {
                         let (code, reason) = frame.map_or((1005, String::new()), |f| {
@@ -549,7 +568,13 @@ impl Pictures {
                     continue;
                 };
                 drop(held);
-                let limits = rune_jpeg::DecodeLimits::default();
+                let limits = rune_jpeg::DecodeLimits {
+                    max_width: 4096,
+                    max_height: 4096,
+                    max_pixels: 16_777_216,
+                    max_bytes: 64 * 1024 * 1024,
+                    ..rune_jpeg::DecodeLimits::default()
+                };
                 let Ok(decoded) = rune_jpeg::decode_rgba8(&picture, limits) else {
                     continue;
                 };

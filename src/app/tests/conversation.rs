@@ -52,7 +52,7 @@ fn pick(state: &mut AppState, id: &str) {
 }
 
 fn file(path: &str) -> ProjectEntry {
-    ProjectEntry { path: path.to_owned(), kind: "file".to_owned(), ignored: None }
+    ProjectEntry { path: path.to_owned(), kind: crate::protocol::ProjectEntryKind::File, ignored: None }
 }
 
 /// The texts sent to the server as messages, with how each one was sent.
@@ -114,7 +114,7 @@ fn a_mention_finds_files_far_down_the_list() {
 
     // Another workspace has other files.
     let elsewhere = state.threads.iter_mut().find(|t| t.id == B).unwrap();
-    elsewhere.worktree_path = Some("/work/b".to_owned());
+    elsewhere.worktree_path = Some("/work/b".into());
     state.select_thread(B.to_owned());
     write(&mut state, "See @needle");
     assert!(labels(&state).is_empty());
@@ -514,7 +514,7 @@ fn a_mark_lands_where_it_is_drawn_on_a_wide_image() {
         mime_type: "image/png".to_owned(),
         size_bytes: png.len() as u64,
         preview: Some(preview),
-        raw_bytes: Some(png),
+        raw_bytes: Some(std::sync::Arc::from(png)),
         status: ComposerAttachmentStatus::Ready("srv-wide".to_owned()),
     }];
     assert!(state.open_image_annotation("wide"));

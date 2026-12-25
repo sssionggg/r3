@@ -222,13 +222,13 @@ fn build_heavy_state() -> AppState {
                     url: format!("https://github.com/acme/{}/pull/{}", project_names[proj_idx], 3800 + i),
                     source: "created".to_owned(),
                     linked_at: "2026-12-18T14:00:00Z".to_owned(),
-                    snapshot: Some(ThreadPullRequestSnapshot {
+                    snapshot: Some(Box::new(ThreadPullRequestSnapshot {
                         state: Some(if i % 8 == 0 { "merged" } else { "open" }.to_owned()),
                         title: Some(format!("Optimize subsystem #{i}")),
                         additions: Some(120 + i),
                         deletions: Some(40),
                         ..Default::default()
-                    }),
+                    })),
                 }]
             } else {
                 Vec::new()
@@ -240,9 +240,9 @@ fn build_heavy_state() -> AppState {
                     "{}: improve throughput and memory layout #{i}",
                     project_names[proj_idx]
                 ),
-                branch: Some(format!("perf/opt-{i}")),
+                branch: Some(format!("perf/opt-{i}").into()),
                 status: if is_busy { "running" } else { "idle" }.to_owned(),
-                settled_at: is_settled.then(|| "2026-12-18T12:00:00Z".to_owned()),
+                settled_at: is_settled.then(|| Box::<str>::from("2026-12-18T12:00:00Z")),
                 updated_at: format!(
                     "2026-12-18T{:02}:{:02}:00Z",
                     (i / 60) % 24,
@@ -296,13 +296,13 @@ fn bench_heavy_workspace() {
     step_frame(&mut rt, &mut t, |s, _| {
         s.apply_event(ClientEvent::ThreadItemUpserted {
             thread_id: "thr-heavy-0".to_owned(),
-            item: TimelineItem::AssistantMessage {
+            item: Box::new(TimelineItem::AssistantMessage {
                 id: "stream-live-1".to_owned(),
                 message_id: "stream-live-1".to_owned(),
                 text: "Streaming analysis:\n\n```rust\n".to_owned(),
                 streaming: true,
                 timestamp: "now".to_owned(),
-            },
+            }),
             run_id: None,
         });
     });
