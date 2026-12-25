@@ -25,6 +25,8 @@ pub mod theme;
 pub mod timeline;
 pub mod usage_view;
 
+use std::hash::{Hash, Hasher};
+
 use rune::{Color, Cursor, Cx, El, IntoPressHandler, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::shell::{INSPECTOR, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
@@ -154,10 +156,52 @@ fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
 
 fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     let c = &k.c;
+    let dark = theme::is_dark(k);
+    let show_labels = width >= TOOLBAR_LABELS_W;
+    let show_script_name = width >= TOOLBAR_SCRIPT_W;
+
+    if s.needs_connection() && s.on_threads_page() {
+        let trailing_ver = (dark, show_labels, true);
+        let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
+            let palette_trigger = row()
+                .role("button")
+                .tab_stop(k)
+                .label("Open command palette")
+                .h(CONTROL_H_TOOLBAR)
+                .mr(0.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .fill(if dark { c.layer_01.alpha(0.75) } else { c.layer_01 })
+                .border(1.0, c.border_weak)
+                .hover_fill(c.layer_02)
+                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::CommandPalette))
+                .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
+                .children(
+                    show_labels
+                        .then(|| text("Commands").font(theme::meta_font(k)).color(c.text_muted)),
+                )
+                .child(text("⌘K").font(k.ty.small).color(c.text_faint));
+            row().shrink_by(0.0).gap(2.0).center_y().child(icon_tooltip(
+                palette_trigger,
+                "palette-toggle",
+                "Open command palette",
+                Some("⌘K"),
+                Placement::Bottom,
+            ))
+        });
+        return Toolbar::new()
+            .label("Workspace toolbar")
+            .leading(text("r3").font(k.ty.ui_medium).color(c.text_base))
+            .trailing(trailing_group);
+    }
+
     let active = s.active_thread();
     let project_name = active
         .and_then(|t| s.project_for(&t.project_id))
-        .map(|p| p.title.clone());
+        .map(|p| p.title.as_str());
     let title = active
         .map(|t| crate::protocol::single_line_title(&t.title))
         .or_else(|| {
@@ -183,58 +227,12 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         .and_then(|t| t.lineage.as_ref())
         .and_then(|l| l.parent_thread_id.as_deref())
         .and_then(|pid| {
-            s.threads
-                .iter()
-                .chain(s.archived_threads.iter())
-                .find(|t| t.id == pid)
-                .map(|t| (t.id.clone(), crate::protocol::single_line_title(&t.title)))
+            s.thread_by_id(pid)
+                .map(|t| (t.id.as_str(), crate::protocol::single_line_title(&t.title)))
         });
 
-    // Electron top-level history navigation (`←` `→`) + `ChatHeader` breadcrumb (`[JR] project / title`).
     let can_back = s.can_navigate_back();
     let can_forward = s.can_navigate_forward();
-    let nav_group = row()
-        .gap(2.0)
-        .center_y()
-        .shrink_by(0.0)
-        .child(toolbar_icon_btn(
-            "nav-back",
-            &ICON_ARROW_LEFT,
-            "Navigate back",
-            "⌘[",
-            false,
-            !can_back,
-            |s: &mut AppState, tx: &mut Tx| {
-                if s.navigate_thread_back() {
-                    s.apply_pending_layout_effects(tx);
-                }
-            },
-            k,
-        ))
-        .child(toolbar_icon_btn(
-            "nav-forward",
-            &ICON_ARROW_RIGHT,
-            "Navigate forward",
-            "⌘]",
-            false,
-            !can_forward,
-            |s: &mut AppState, tx: &mut Tx| {
-                if s.navigate_thread_forward() {
-                    s.apply_pending_layout_effects(tx);
-                }
-            },
-            k,
-        ));
-
-    let mut leading_group = row()
-        .key("toolbar-leading")
-        .gap(6.0)
-        .center_y()
-        .min_w(0.0)
-        .shrink()
-        .child(nav_group)
-        .child(theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0));
-
     let hub_title = match s.active_tab {
         WorkspaceTab::PullRequests => Some(("Pull requests & issues".to_owned(), false)),
         WorkspaceTab::Automations => Some(("Automations".to_owned(), false)),
@@ -242,255 +240,391 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         WorkspaceTab::Panel => Some((s.panel_page_title(), true)),
         WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => None,
     };
-    if let Some((hub_title, truncate)) = hub_title {
-        let mut label = text(hub_title)
-            .key("toolbar-hub-title")
-            .font(k.ty.ui_medium)
-            .color(c.text_base);
-        if truncate {
-            label = label.truncate();
+    let main_script = s.main_script();
+    let script_w = match main_script {
+        None => 0.0,
+        Some(_) if show_script_name => 180.0,
+        Some(_) => 45.0,
+    };
+    let proj_max_w = project_name
+        .and_then(|_| breadcrumb_project_w(width, script_w, parent_thread.is_some()));
+    let parent_max_w = parent_thread.as_ref().map(|_| (width * 0.18).min(180.0));
+    let active_status = active.map(|thr| {
+        let child = s.child_ask_for(&thr.id);
+        let attention = theme::thread_attention_with(thr, child, k);
+        (attention, thr.is_busy())
+    });
+
+    let leading_ver = {
+        let mut lh = theme::FastHasher::new();
+        dark.hash(&mut lh);
+        can_back.hash(&mut lh);
+        can_forward.hash(&mut lh);
+        if let Some((ref hub, trunc)) = hub_title {
+            (1u8, hub.as_str(), trunc).hash(&mut lh);
+        } else {
+            0u8.hash(&mut lh);
+            project_name.hash(&mut lh);
+            proj_max_w.map(f32::to_bits).hash(&mut lh);
+            if let Some((pid, ref ptitle)) = parent_thread {
+                (1u8, pid, ptitle.as_str(), parent_max_w.map(f32::to_bits)).hash(&mut lh);
+            } else {
+                0u8.hash(&mut lh);
+            }
+            title.hash(&mut lh);
+            match active_status {
+                Some((Some((lbl, col)), busy)) => {
+                    (
+                        2u8,
+                        lbl,
+                        col.r.to_bits(),
+                        col.g.to_bits(),
+                        col.b.to_bits(),
+                        col.a.to_bits(),
+                        busy,
+                    )
+                        .hash(&mut lh);
+                }
+                Some((None, busy)) => (1u8, busy).hash(&mut lh),
+                None => 0u8.hash(&mut lh),
+            }
         }
-        leading_group = leading_group.child(label);
-    } else {
-        if let Some(proj) = project_name {
-            leading_group = leading_group.child(
-                sidebar::project_monogram_badge(&proj, 16.0, k).key("toolbar-proj-icon"),
-            );
-            // The monogram already names the project, so in a tight toolbar its name makes way
-            // for the title. Where there is room for it, the title is what shortens.
-            let script_w = match s.main_script() {
-                None => 0.0,
-                Some(_) if width >= TOOLBAR_SCRIPT_W => 180.0,
-                Some(_) => 45.0,
-            };
-            if let Some(max_w) = breadcrumb_project_w(width, script_w, parent_thread.is_some()) {
+        lh.finish()
+    };
+
+    let leading_group = custom::memo("toolbar-leading", leading_ver, || {
+        // Electron top-level history navigation (`←` `→`) + `ChatHeader` breadcrumb (`[JR] project / title`).
+        let nav_group = row()
+            .gap(2.0)
+            .center_y()
+            .shrink_by(0.0)
+            .child(toolbar_icon_btn(
+                "nav-back",
+                &ICON_ARROW_LEFT,
+                "Navigate back",
+                "⌘[",
+                false,
+                !can_back,
+                |s: &mut AppState, tx: &mut Tx| {
+                    if s.navigate_thread_back() {
+                        s.apply_pending_layout_effects(tx);
+                    }
+                },
+                k,
+            ))
+            .child(toolbar_icon_btn(
+                "nav-forward",
+                &ICON_ARROW_RIGHT,
+                "Navigate forward",
+                "⌘]",
+                false,
+                !can_forward,
+                |s: &mut AppState, tx: &mut Tx| {
+                    if s.navigate_thread_forward() {
+                        s.apply_pending_layout_effects(tx);
+                    }
+                },
+                k,
+            ));
+
+        let mut leading_group = row()
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .shrink()
+            .child(nav_group)
+            .child(theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0));
+
+        if let Some((hub_title, truncate)) = hub_title {
+            let mut label = text(hub_title)
+                .key("toolbar-hub-title")
+                .font(k.ty.ui_medium)
+                .color(c.text_base);
+            if truncate {
+                label = label.truncate();
+            }
+            leading_group = leading_group.child(label);
+        } else {
+            if let Some(proj) = project_name {
+                leading_group = leading_group.child(
+                    sidebar::project_monogram_badge(proj, 16.0, k).key("toolbar-proj-icon"),
+                );
+                // The monogram already names the project, so in a tight toolbar its name makes way
+                // for the title. Where there is room for it, the title is what shortens.
+                if let Some(max_w) = proj_max_w {
+                    leading_group = leading_group
+                        .child(
+                            text(proj.to_owned())
+                                .key("toolbar-proj-name")
+                                .max_w(max_w)
+                                .font(k.ty.ui)
+                                .color(c.text_muted)
+                                .truncate()
+                                // After `truncate`, which lets the text shrink.
+                                .shrink_by(0.0),
+                        )
+                        .child(
+                            text("/")
+                                .key("toolbar-proj-sep")
+                                .shrink_by(0.0)
+                                .font(k.ty.ui)
+                                .color(c.text_faint),
+                        );
+                }
+            }
+            if let Some((parent_id, parent_title)) = parent_thread {
+                let parent_id = parent_id.to_owned();
                 leading_group = leading_group
                     .child(
-                        text(proj)
-                            .key("toolbar-proj-name")
-                            .max_w(max_w)
-                            .font(k.ty.ui)
-                            .color(c.text_muted)
-                            .truncate()
-                            // After `truncate`, which lets the text shrink.
-                            .shrink_by(0.0),
+                        row()
+                            .key("toolbar-parent-thread")
+                            .role("button")
+                            .label(format!("Open parent thread: {parent_title}"))
+                            .px(3.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .tab_stop(k)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(c.layer_02)
+                            .shrink()
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.select_thread(parent_id.clone());
+                                s.apply_pending_layout_effects(tx);
+                            })
+                            .child(
+                                text(parent_title)
+                                    .max_w(parent_max_w.unwrap_or(180.0))
+                                    .font(k.ty.ui)
+                                    .color(c.text_muted)
+                                    .truncate(),
+                            ),
                     )
                     .child(
                         text("/")
-                            .key("toolbar-proj-sep")
-                            .shrink_by(0.0)
+                            .key("toolbar-parent-sep")
                             .font(k.ty.ui)
                             .color(c.text_faint),
                     );
             }
-        }
-        if let Some((parent_id, parent_title)) = parent_thread {
-            leading_group = leading_group
-                .child(
-                    row()
-                        .key("toolbar-parent-thread")
-                        .role("button")
-                        .label(format!("Open parent thread: {parent_title}"))
-                        .px(3.0)
-                        .py(1.0)
-                        .radius(4.0)
-                        .tab_stop(k)
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(c.layer_02)
-                        .shrink()
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.select_thread(parent_id.clone());
-                            s.apply_pending_layout_effects(tx);
-                        })
-                        .child(
-                            text(parent_title)
-                                .max_w((width * 0.18).min(180.0))
-                                .font(k.ty.ui)
-                                .color(c.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    text("/")
-                        .key("toolbar-parent-sep")
-                        .font(k.ty.ui)
-                        .color(c.text_faint),
-                );
-        }
-        leading_group = leading_group.child(
-            text(title)
-                .key("toolbar-thread-title")
-                .min_w(0.0)
-                .shrink()
-                .font(k.ty.ui_medium)
-                .color(c.text_base)
-                .truncate(),
-        );
-        if let Some(thr) = active {
-            let child = s.child_ask_for(&thr.id);
-            if let Some((label, color)) = theme::thread_attention_with(thr, child, k) {
-                leading_group = leading_group.child(
-                    row()
-                        .key("toolbar-thread-status")
-                        .px(6.0)
-                        .py(2.0)
-                        .radius(5.0)
-                        .shrink_by(0.0)
-                        .fill(color.alpha(0.12))
-                        .child(text(label).font(k.ty.small_medium).color(color)),
-                );
-            } else if thr.is_busy() {
-                leading_group = leading_group.child(status_dot(c.text_accent));
+            leading_group = leading_group.child(
+                text(title)
+                    .key("toolbar-thread-title")
+                    .min_w(0.0)
+                    .shrink()
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base)
+                    .truncate(),
+            );
+            if let Some((attention, busy)) = active_status {
+                if let Some((label, color)) = attention {
+                    leading_group = leading_group.child(
+                        row()
+                            .key("toolbar-thread-status")
+                            .px(6.0)
+                            .py(2.0)
+                            .radius(5.0)
+                            .shrink_by(0.0)
+                            .fill(color.alpha(0.12))
+                            .child(text(label).font(k.ty.small_medium).color(color)),
+                    );
+                } else if busy {
+                    leading_group = leading_group.child(status_dot(c.text_accent));
+                }
             }
         }
-    }
+        leading_group
+    });
 
+    let on_threads_page = s.on_threads_page();
+    let needs_conn = s.needs_connection();
     let right_panel_open = s.is_right_panel_open();
-
-    // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
-    // Command Palette (⌘K) + Thread Details card (⇧⌘D) + Terminal drawer (⌘J) + Tabbed Right Panel (⌘\).
     let has_card = active.is_some()
         && !s.is_active_thread_draft_hero()
         && matches!(
             s.active_tab,
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files
         );
-    let card_toggle = has_card.then(|| {
-        toolbar_icon_btn(
-            "thread-card-toggle",
-            &ICON_DOCK_CARD,
-            "Toggle thread details",
-            "⇧⌘D",
-            s.thread_card_shown(),
-            false,
-            |s: &mut AppState| s.toggle_thread_workspace_card(),
-            k,
-        )
-    });
-    let palette_trigger = row()
-        .role("button")
-        .tab_stop(k)
-        .label("Open command palette")
-        .h(CONTROL_H_TOOLBAR)
-        .mr(if s.on_threads_page() && !s.needs_connection() { 6.0 } else { 0.0 })
-        .px(8.0)
-        .gap(6.0)
-        .radius(k.radius.sm)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .fill(if theme::is_dark(k) { c.layer_01.alpha(0.75) } else { c.layer_01 })
-        .border(1.0, c.border_weak)
-        .hover_fill(c.layer_02)
-        .on_press(|s: &mut AppState| s.open_modal(ActiveModal::CommandPalette))
-        .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
-        .children((width >= TOOLBAR_LABELS_W).then(|| {
-            text("Commands").font(theme::meta_font(k)).color(c.text_muted)
-        }))
-        .child(text("⌘K").font(k.ty.small).color(c.text_faint));
-    let workspace_actions = has_card.then(|| {
-        let action = |tab, glyph: &'static rune::Icon, label: &'static str, key, shortcut| {
-            let selected = right_panel_open
-                && s.active_right_panel_surface()
-                    .is_some_and(|surface| surface.id.eq_ignore_ascii_case(label));
-            let mut button = row()
-                .role("button")
-                .tab_stop(k)
-                .label(label)
-                .h(CONTROL_H_TOOLBAR)
-                .px(6.0)
-                .gap(4.0)
-                .radius(k.radius.sm)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
-                .fill(if selected {
-                    theme::neutral_selection_fill(k)
+    let active_surface_id = right_panel_open
+        .then(|| s.active_right_panel_surface().map(|surface| surface.id.as_str()))
+        .flatten();
+    let diff_selected = active_surface_id.is_some_and(|id| id.eq_ignore_ascii_case("Diff"));
+    let files_selected = active_surface_id.is_some_and(|id| id.eq_ignore_ascii_case("Files"));
+    let card_shown = has_card && s.thread_card_shown();
+    let terminal_active = on_threads_page && s.terminal_host().is_some();
+    let has_right_panel = on_threads_page && s.has_right_panel_page();
+
+    let trailing_ver = {
+        let mut th = theme::FastHasher::new();
+        dark.hash(&mut th);
+        on_threads_page.hash(&mut th);
+        needs_conn.hash(&mut th);
+        show_labels.hash(&mut th);
+        show_script_name.hash(&mut th);
+        has_card.hash(&mut th);
+        right_panel_open.hash(&mut th);
+        diff_selected.hash(&mut th);
+        files_selected.hash(&mut th);
+        card_shown.hash(&mut th);
+        terminal_active.hash(&mut th);
+        has_right_panel.hash(&mut th);
+        if has_card {
+            let can_term = s.can("terminal:operate");
+            can_term.hash(&mut th);
+            if can_term {
+                s.can_open_terminal().hash(&mut th);
+                if let Some(sc) = main_script {
+                    (1u8, sc.id.as_str(), sc.name.as_str(), sc.command.as_str()).hash(&mut th);
+                    (s.project_scripts().len() > 1).hash(&mut th);
                 } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.switch_tab(tab);
-                    s.apply_pending_layout_effects(tx);
-                })
-                .child(icon(glyph, 14.0).color(if selected { c.text_base } else { c.icon_muted }));
-            if width >= TOOLBAR_LABELS_W {
-                button = button.child(text(label).font(k.ty.small_medium).color(if selected {
-                    c.text_base
-                } else {
-                    c.text_muted
-                }));
+                    0u8.hash(&mut th);
+                }
             }
-            icon_tooltip(button, key, label, Some(shortcut), Placement::Bottom)
-        };
-        row()
+        }
+        th.finish()
+    };
+
+    let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
+        // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
+        // Command Palette (⌘K) + Thread Details card (⇧⌘D) + Terminal drawer (⌘J) + Tabbed Right Panel (⌘\).
+        let card_toggle = has_card.then(|| {
+            toolbar_icon_btn(
+                "thread-card-toggle",
+                &ICON_DOCK_CARD,
+                "Toggle thread details",
+                "⇧⌘D",
+                card_shown,
+                false,
+                |s: &mut AppState| s.toggle_thread_workspace_card(),
+                k,
+            )
+        });
+        let palette_trigger = row()
+            .role("button")
+            .tab_stop(k)
+            .label("Open command palette")
+            .h(CONTROL_H_TOOLBAR)
+            .mr(if on_threads_page && !needs_conn { 6.0 } else { 0.0 })
+            .px(8.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(if dark { c.layer_01.alpha(0.75) } else { c.layer_01 })
+            .border(1.0, c.border_weak)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::CommandPalette))
+            .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
+            .children(
+                show_labels.then(|| text("Commands").font(theme::meta_font(k)).color(c.text_muted)),
+            )
+            .child(text("⌘K").font(k.ty.small).color(c.text_faint));
+        let workspace_actions = has_card.then(|| {
+            let action = |tab,
+                          glyph: &'static rune::Icon,
+                          label: &'static str,
+                          key,
+                          shortcut,
+                          selected: bool| {
+                let mut button = row()
+                    .role("button")
+                    .tab_stop(k)
+                    .label(label)
+                    .h(CONTROL_H_TOOLBAR)
+                    .px(6.0)
+                    .gap(4.0)
+                    .radius(k.radius.sm)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .fill(if selected {
+                        theme::neutral_selection_fill(k)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.switch_tab(tab);
+                        s.apply_pending_layout_effects(tx);
+                    })
+                    .child(
+                        icon(glyph, 14.0).color(if selected { c.text_base } else { c.icon_muted }),
+                    );
+                if show_labels {
+                    button = button.child(text(label).font(k.ty.small_medium).color(
+                        if selected {
+                            c.text_base
+                        } else {
+                            c.text_muted
+                        },
+                    ));
+                }
+                icon_tooltip(button, key, label, Some(shortcut), Placement::Bottom)
+            };
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(action(
+                    WorkspaceTab::Diff,
+                    &theme::ICON_DIFF,
+                    "Diff",
+                    "toolbar-diff",
+                    "⌘5",
+                    diff_selected,
+                ))
+                .child(action(
+                    WorkspaceTab::Files,
+                    &theme::ICON_FOLDER,
+                    "Files",
+                    "toolbar-files",
+                    "⌘6",
+                    files_selected,
+                ))
+                .children(script_button(s, width, k))
+                .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
+        });
+        let trailing_group = row()
+            .shrink_by(0.0)
             .gap(2.0)
             .center_y()
-            .child(action(
-                WorkspaceTab::Diff,
-                &theme::ICON_DIFF,
-                "Diff",
-                "toolbar-diff",
-                "⌘5",
-            ))
-            .child(action(
-                WorkspaceTab::Files,
-                &theme::ICON_FOLDER,
-                "Files",
-                "toolbar-files",
-                "⌘6",
-            ))
-            .children(script_button(s, width, k))
-            .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
-    });
-    let trailing_group = row()
-        .shrink_by(0.0)
-        .gap(2.0)
-        .center_y()
-        .child(icon_tooltip(
-            palette_trigger,
-            "palette-toggle",
-            "Open command palette",
-            Some("⌘K"),
-            Placement::Bottom,
-        ));
-    if s.needs_connection() && s.on_threads_page() {
-        return Toolbar::new()
-            .label("Workspace toolbar")
-            .leading(text("r3").font(k.ty.ui_medium).color(c.text_base))
-            .trailing(trailing_group);
-    }
-    let trailing_group = if s.on_threads_page() {
-        trailing_group
-            .children(workspace_actions)
-            .children(card_toggle)
-            .child(toolbar_icon_btn(
-                "terminal-toggle",
-                &ICON_PANEL_BOTTOM,
-                "Toggle terminal drawer",
-                "⌘J",
-                s.terminal_host().is_some(),
-                false,
-                |s: &mut AppState| s.toggle_terminal(),
-                k,
-            ))
-            .children(s.has_right_panel_page().then(|| {
-                toolbar_icon_btn(
-                    "inspector-toggle",
-                    &INSPECTOR,
-                    "Toggle right panel",
-                    "⌘\\",
-                    right_panel_open,
+            .child(icon_tooltip(
+                palette_trigger,
+                "palette-toggle",
+                "Open command palette",
+                Some("⌘K"),
+                Placement::Bottom,
+            ));
+        if on_threads_page {
+            trailing_group
+                .children(workspace_actions)
+                .children(card_toggle)
+                .child(toolbar_icon_btn(
+                    "terminal-toggle",
+                    &ICON_PANEL_BOTTOM,
+                    "Toggle terminal drawer",
+                    "⌘J",
+                    terminal_active,
                     false,
-                    |s: &mut AppState, tx: &mut Tx| {
-                        s.toggle_right_panel();
-                        s.apply_pending_layout_effects(tx);
-                    },
+                    |s: &mut AppState| s.toggle_terminal(),
                     k,
-                )
-            }))
-    } else {
-        trailing_group
-    };
+                ))
+                .children(has_right_panel.then(|| {
+                    toolbar_icon_btn(
+                        "inspector-toggle",
+                        &INSPECTOR,
+                        "Toggle right panel",
+                        "⌘\\",
+                        right_panel_open,
+                        false,
+                        |s: &mut AppState, tx: &mut Tx| {
+                            s.toggle_right_panel();
+                            s.apply_pending_layout_effects(tx);
+                        },
+                        k,
+                    )
+                }))
+        } else {
+            trailing_group
+        }
+    });
 
     Toolbar::new()
         .label("Workspace toolbar")
@@ -525,7 +659,7 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         {
             return;
         }
-        let Some(thr) = s.threads.iter().find(|t| t.id == tid) else {
+        let Some(thr) = s.thread_by_id(tid) else {
             return;
         };
         let valid_state = if tip.anchor_key.starts_with("row-unsnooze/") {

@@ -3192,7 +3192,9 @@ impl AppState {
             }
             ClientEvent::PullRequestDiffLoaded { key, diff } => {
                 if let Some(view) = self.pr_view_mut(&key) {
-                    let mut next = DiffState::new(parse_diff(&diff.patch));
+                    let mut parsed = parse_diff(&diff.patch);
+                    crate::ui::diff_view::trim_diff_word_changes(&mut parsed);
+                    let mut next = DiffState::new(parsed);
                     for i in 0..next.files().len() {
                         next.set_collapsed(i, true);
                     }

@@ -534,7 +534,8 @@ pub(super) fn render_model_picker_popover(
         .collect();
 
     let query = s.model_picker_search.text.trim().to_ascii_lowercase();
-    let is_searching = !query.is_empty();
+    let query_terms: Vec<&str> = query.split_whitespace().collect();
+    let is_searching = !query_terms.is_empty();
     let active_rail = if s.model_picker_provider.is_empty() {
         usable_providers
             .first()
@@ -661,8 +662,12 @@ pub(super) fn render_model_picker_popover(
             .map(|(health, _)| health.label());
         for m in &prov.models {
             if is_searching {
-                let hay = format!("{} {} {}", m.name, m.slug, prov.label()).to_ascii_lowercase();
-                if !hay.contains(&query) {
+                let prov_label = prov.label();
+                if !query_terms.iter().all(|term| {
+                    crate::app::contains_ignore_ascii_case(&m.name, term)
+                        || crate::app::contains_ignore_ascii_case(&m.slug, term)
+                        || crate::app::contains_ignore_ascii_case(prov_label, term)
+                }) {
                     continue;
                 }
             } else if active_rail == "favorites" {

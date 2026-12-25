@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::hash::{Hash, Hasher};
+
 use rune::{Color, Cursor, El, Key, LineFill, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
 use rune_kit::{
     ButtonVariant, CodeEditor, CodeView, ControlSize, Divider, IconButton,
@@ -301,59 +303,72 @@ fn file_tree(s: &AppState, k: &Kit) -> El {
 }
 
 fn search_results(s: &AppState, k: &Kit) -> El {
-    let c = &k.c;
-    let mut list_content = col().w_full().px(8.0).py(8.0).gap(3.0);
-    list_content = list_content.child(
-        row()
-            .w_full()
-            .px(6.0)
-            .py(4.0)
-            .gap(6.0)
-            .center_y()
-            .child(match s.file_search_matches.len() {
-                0 => text("No file contains that.").font(k.ty.small).color(c.text_muted).wrap(),
-                n => group_label("Matches", Some(n), k),
-            }),
-    );
+    let mut vh = crate::ui::theme::FastHasher::new();
+    crate::ui::theme::is_dark(k).hash(&mut vh);
+    s.selected_file.hash(&mut vh);
+    s.file_search_matches.len().hash(&mut vh);
+    for m in s.file_search_matches.iter().take(MATCHES_SHOWN) {
+        m.path.hash(&mut vh);
+        m.line_number.hash(&mut vh);
+        m.line_content.hash(&mut vh);
+    }
+    let ver = vh.finish();
+    let list_content = crate::ui::custom::memo("files-search-results", ver, || {
+        let c = &k.c;
+        let mut list_content = col().w_full().px(8.0).py(8.0).gap(3.0);
+        list_content = list_content.child(
+            row()
+                .w_full()
+                .px(6.0)
+                .py(4.0)
+                .gap(6.0)
+                .center_y()
+                .child(match s.file_search_matches.len() {
+                    0 => text("No file contains that.").font(k.ty.small).color(c.text_muted).wrap(),
+                    n => group_label("Matches", Some(n), k),
+                }),
+        );
 
-    for (idx, m) in s.file_search_matches.iter().take(MATCHES_SHOWN).enumerate() {
-        let path_click = m.path.clone();
-        let line_click = m.line_number;
-        let path_drag = m.path.clone();
-        let active = s.selected_file.as_deref() == Some(m.path.as_str());
-        let mut item = pressable(col(), active, k)
-            .key(format!("file-match-{idx}"))
-            .role("button")
-            .w_full()
-            .px(8.0)
-            .py(6.0)
-            .gap(2.0)
-            .radius(k.radius.sm)
-            .drag_out(move |s: &AppState| s.drag_item_for_workspace_file(&path_drag))
-            .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-                s.open_workspace_file_at_line(path_click.clone(), line_click);
-                s.apply_pending_layout_effects(tx);
-            });
-        item = item
-            .child(
-                text(format!("{}:{}", m.path, m.line_number))
-                    .font(k.ty.small.mono())
-                    .color(c.text_base)
-                    .truncate_head(),
-            )
-            .child(
-                text(m.line_content.trim().to_owned())
-                    .font(k.ty.small)
-                    .color(c.text_muted)
-                    .truncate(),
-            );
-        list_content = list_content.child(item);
-    }
-    if s.file_search_matches.len() > MATCHES_SHOWN {
-        list_content = list_content.child(row().px(6.0).py(4.0).child(
-            meta_text(format!("Showing the first {MATCHES_SHOWN}. Search for something longer to narrow it down."), k).wrap(),
-        ));
-    }
+        for (idx, m) in s.file_search_matches.iter().take(MATCHES_SHOWN).enumerate() {
+            let path_click = m.path.clone();
+            let line_click = m.line_number;
+            let path_drag = m.path.clone();
+            let active = s.selected_file.as_deref() == Some(m.path.as_str());
+            let mut item = pressable(col(), active, k)
+                .key(format!("file-match-{idx}"))
+                .role("button")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(2.0)
+                .radius(k.radius.sm)
+                .drag_out(move |s: &AppState| s.drag_item_for_workspace_file(&path_drag))
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    s.open_workspace_file_at_line(path_click.clone(), line_click);
+                    s.apply_pending_layout_effects(tx);
+                });
+            item = item
+                .child(
+                    text(format!("{}:{}", m.path, m.line_number))
+                        .font(k.ty.small.mono())
+                        .color(c.text_base)
+                        .truncate_head(),
+                )
+                .child(
+                    text(m.line_content.trim().to_owned())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                );
+            list_content = list_content.child(item);
+        }
+        if s.file_search_matches.len() > MATCHES_SHOWN {
+            list_content = list_content.child(row().px(6.0).py(4.0).child(
+                meta_text(format!("Showing the first {MATCHES_SHOWN}. Search for something longer to narrow it down."), k).wrap(),
+            ));
+        }
+        list_content
+    });
 
     scroll_pane(
         "files-list-area",
@@ -507,7 +522,7 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
         let image_key = s.selected_file_image_key.as_deref();
         let preview_image = image_key.and_then(|key| s.attachment_previews.get(key));
         let lang = language_for_path(path);
-        let view_text = s.file_view_text();
+        let (view_text, view_text_hash) = s.file_view_text_with_hash();
         let line_count = s.file_line_count();
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
 
@@ -852,10 +867,10 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
             }
         } else {
             let find = &s.files_find;
-            let marks = find.matches.iter().enumerate().map(|(i, (_, range))| {
-                k.find_highlight(range.clone(), i == find.current)
-            });
             let code = if s.file_editing {
+                let marks = find.matches.iter().enumerate().map(|(i, (_, range))| {
+                    k.find_highlight(range.clone(), i == find.current)
+                });
                 CodeEditor::new(&s.file_editor)
                     .text_highlights(marks)
                     .on_change(|s: &mut AppState, _| s.update_files_find())
@@ -872,35 +887,58 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                     })
                     .build(&code_kit(k))
             } else {
-                let mut view = CodeView::shared(view_text.clone())
-                    .text_highlights(marks)
-                    .key(format!("file-code-view-{path}"))
-                    .language_opt(lang.map(str::to_owned))
-                    .line_numbers(true)
-                    .style(k.ty.mono)
-                    .plain()
-                    .scroll_bar(true);
-                if let Some((start_0, end_0)) = s.selected_file_highlight_lines {
-                    let max_line = line_count.saturating_sub(1);
-                    let clamped_start = start_0.min(max_line);
-                    let clamped_end = end_0.min(max_line).max(clamped_start);
-                    view = view.active_line(Some(clamped_start));
-                    if let Some((b_start, b_end)) = byte_range_for_lines(
-                        view_text.as_ref(),
-                        clamped_start,
-                        clamped_end,
-                    ) && b_end > b_start
-                    {
-                        view = view
-                            .line_fill(
-                                LineFill::new(b_start, b_end)
-                                    .bg(c.bg_accent.alpha(0.16))
-                                    .left_bar(2.5, c.bg_accent),
-                            )
-                            .line_fills_include_gutter(true);
+                let mut ch = crate::ui::theme::FastHasher::new();
+                crate::ui::theme::is_dark(k).hash(&mut ch);
+                path.hash(&mut ch);
+                lang.hash(&mut ch);
+                view_text_hash.hash(&mut ch);
+                view_text.len().hash(&mut ch);
+                line_count.hash(&mut ch);
+                s.selected_file_highlight_lines.hash(&mut ch);
+                find.matches.len().hash(&mut ch);
+                if !find.matches.is_empty() {
+                    find.current.hash(&mut ch);
+                    for (_, r) in &find.matches {
+                        r.start.hash(&mut ch);
+                        r.end.hash(&mut ch);
                     }
                 }
-                view.build(&code_kit(k))
+                let code_ver = ch.finish();
+                let key = format!("file-code-view-{path}");
+                crate::ui::custom::memo(key.clone(), code_ver, || {
+                    let marks = find.matches.iter().enumerate().map(|(i, (_, range))| {
+                        k.find_highlight(range.clone(), i == find.current)
+                    });
+                    let mut view = CodeView::shared(view_text.clone())
+                        .text_highlights(marks)
+                        .key(key.clone())
+                        .language_opt(lang.map(str::to_owned))
+                        .line_numbers(true)
+                        .style(k.ty.mono)
+                        .plain()
+                        .scroll_bar(true);
+                    if let Some((start_0, end_0)) = s.selected_file_highlight_lines {
+                        let max_line = line_count.saturating_sub(1);
+                        let clamped_start = start_0.min(max_line);
+                        let clamped_end = end_0.min(max_line).max(clamped_start);
+                        view = view.active_line(Some(clamped_start));
+                        if let Some((b_start, b_end)) = byte_range_for_lines(
+                            view_text.as_ref(),
+                            clamped_start,
+                            clamped_end,
+                        ) && b_end > b_start
+                        {
+                            view = view
+                                .line_fill(
+                                    LineFill::new(b_start, b_end)
+                                        .bg(c.bg_accent.alpha(0.16))
+                                        .left_bar(2.5, c.bg_accent),
+                                )
+                                .line_fills_include_gutter(true);
+                        }
+                    }
+                    view.build(&code_kit(k))
+                })
             };
 
             scroll_pane(

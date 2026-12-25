@@ -35,6 +35,16 @@ use crate::custom::protect::{is_protected, is_structural, may_hold_protected};
 use crate::ui::theme::CHAT_COLUMN_MAX_WIDTH;
 use crate::custom::spec::{Align, Anchor, Direction, Len, Rule, ShadowKind, Style, UiSpec};
 
+pub(crate) const KIT_SLOT_FLUSH_TEXTAREA: usize = 0;
+pub(crate) const KIT_SLOT_CODE: usize = 1;
+pub(crate) const KIT_SLOT_CHAT_COMPACT: usize = 2;
+pub(crate) const KIT_SLOT_SOLID: usize = 3;
+pub(crate) const KIT_SLOT_DIFF: usize = 4;
+pub(crate) const KIT_SLOT_SWITCH: usize = 5;
+pub(crate) const KIT_SLOT_FIELD: usize = 6;
+pub(crate) const KIT_SLOT_META_BTN: usize = 7;
+const DERIVED_KIT_SLOTS: usize = 8;
+
 /// The document, ready to be applied.
 pub struct Look {
     /// Different for every look, so a memo built under another one is built again.
@@ -48,7 +58,7 @@ pub struct Look {
     /// Whether any rule asks what an element is inside of.
     needs_path: bool,
     kits: RefCell<[Option<Rc<Kit>>; 2]>,
-    derived_kits: RefCell<[[Option<Rc<Kit>>; 2]; 3]>,
+    derived_kits: RefCell<[[Option<Rc<Kit>>; 2]; DERIVED_KIT_SLOTS]>,
 }
 
 struct Ready {
@@ -90,7 +100,7 @@ impl Look {
             loose,
             spec,
             kits: RefCell::new([None, None]),
-            derived_kits: RefCell::new([[None, None], [None, None], [None, None]]),
+            derived_kits: RefCell::new(std::array::from_fn(|_| [None, None])),
         }
     }
 
@@ -671,6 +681,8 @@ pub(crate) fn derived_kit_rc(k: &Kit, slot: usize, build: impl FnOnce(&Kit) -> K
 /// them by itself.
 fn surroundings(id: &str) -> &'static [&'static str] {
     match id.split_once('/').map_or(id, |(kind, _)| kind) {
+        "nav-rail" => &["rail-shell", "rail-row"],
+        "toolbar-leading" | "toolbar-trailing" => &["rail-content", "split", "toolbar"],
         "sidebar-shell" => &["rail-content", "split"],
         "thread" | "search-result" | "group-row" | "group-member" | "pinned-section-header"
         | "pinned-active-divider" => {

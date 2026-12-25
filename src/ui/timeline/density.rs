@@ -25,7 +25,7 @@ pub(crate) fn chat_kit(s: &AppState, k: &Kit) -> Rc<Kit> {
     if !s.persisted.compact_chat {
         return crate::ui::custom::base_kit_rc(k);
     }
-    crate::ui::custom::derived_kit_rc(k, 2, |k| {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_CHAT_COMPACT, |k| {
         let mut k = k.clone();
         k.ty.body = TextStyle { size: 13.0, line_height: 19.0, ..k.ty.body };
         k.ty.mono = TextStyle { size: 12.0, line_height: 17.5, ..k.ty.mono };

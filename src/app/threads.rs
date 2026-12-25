@@ -174,23 +174,27 @@ impl AppState {
     pub fn new_thread_picker_entries(&self) -> Vec<Option<&ProjectShell>> {
         let query = self.new_thread_search.text.trim().to_ascii_lowercase();
         let current = self.active_thread().map(|t| t.project_id.as_str());
-        let matches_host = self.environment.label.to_ascii_lowercase().contains(&query);
+        let matches_host =
+            super::types::contains_ignore_ascii_case(&self.environment.label, &query);
         let mut projects: Vec<_> = self
             .projects
             .iter()
             .filter(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
             .filter(|p| {
                 matches_host
-                    || p.title.to_ascii_lowercase().contains(&query)
-                    || p.workspace_root.to_ascii_lowercase().contains(&query)
+                    || super::types::contains_ignore_ascii_case(&p.title, &query)
+                    || super::types::contains_ignore_ascii_case(&p.workspace_root, &query)
             })
             .collect();
-        projects.sort_by_cached_key(|p| {
-            (
-                Some(p.id.as_str()) != current,
-                p.pinned_at.is_none(),
-                p.title.to_ascii_lowercase(),
-            )
+        projects.sort_by(|a, b| {
+            (Some(a.id.as_str()) != current, a.pinned_at.is_none())
+                .cmp(&(Some(b.id.as_str()) != current, b.pinned_at.is_none()))
+                .then_with(|| {
+                    a.title
+                        .bytes()
+                        .map(|c| c.to_ascii_lowercase())
+                        .cmp(b.title.bytes().map(|c| c.to_ascii_lowercase()))
+                })
         });
         let mut entries: Vec<_> = projects.into_iter().map(Some).collect();
         if let Some(folder) = &self.scratch_workspace_root
@@ -198,7 +202,7 @@ impl AppState {
                 || "no project".contains(&query)
                 || "scratch".contains(&query)
                 || "without a project".contains(&query)
-                || folder.to_ascii_lowercase().contains(&query))
+                || super::types::contains_ignore_ascii_case(folder, &query))
         {
             let preferred = entries
                 .iter()

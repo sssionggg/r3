@@ -221,6 +221,23 @@ pub(crate) struct WorkingTimerCache {
     pub other: Vec<OtherWorkingEntry>,
 }
 
+/// Revision-keyed O(1) lookup caches for threads, projects, child asks, and rail badge counts.
+#[derive(Default)]
+pub(crate) struct EntityIndexCache {
+    pub threads_rev: u64,
+    pub archived_rev: u64,
+    pub projects_rev: u64,
+    pub thread_idx: HashMap<String, usize>,
+    pub archived_idx: HashMap<String, usize>,
+    pub project_idx: HashMap<String, usize>,
+    pub selected_cache: Option<(String, Option<(bool, usize)>)>,
+    pub child_asks_rev: u64,
+    pub child_asks: HashMap<String, usize>,
+    pub waiting_on_user_count: usize,
+    pub prs_cache_key: Option<(u64, u64)>,
+    pub prs_waiting_count: usize,
+}
+
 define_app_state! {
 pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub bridge: Option<ServerBridge>,
@@ -424,7 +441,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub selected_file_error: Option<String>,
     /// The open file as the viewer shows it (no empty line after a final newline), made once
     /// per file text; see [`AppState::file_view_text`].
-    file_view_text: std::cell::RefCell<(Rc<str>, Rc<str>)>,
+    file_view_text: std::cell::RefCell<(Rc<str>, Rc<str>, u64)>,
     pub selected_file_truncated: bool,
     pub selected_file_read_only: bool,
     /// Optional 0-based inclusive `(start_line, end_line)` highlight set when opening a file link
@@ -579,6 +596,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// even across server clock skew or missing `latestRunCompletedAt` fields.
     pub observed_completed_at: crate::tracked::TrackedMap<String, String>,
     pub(crate) working_timer_cache: RefCell<WorkingTimerCache>,
+    pub(crate) entity_cache: RefCell<EntityIndexCache>,
     pub(super) dock_badge_cache_key: Option<(bool, u64, u64, u64, u64)>,
     pub(super) window_title_cache_key: Option<(WorkspaceTab, Option<String>, u64, u64, u64)>,
     pub thread_workspace_card_open: bool = true,
@@ -1269,7 +1287,11 @@ impl AppState {
         let initial_diff = selected_thread
             .as_deref()
             .and_then(|id| demo.thread_diffs.get(id))
-            .map(|patch| DiffState::new(parse_diff(patch)))
+            .map(|patch| {
+                let mut parsed = parse_diff(patch);
+                crate::ui::diff_view::trim_diff_word_changes(&mut parsed);
+                DiffState::new(parsed)
+            })
             .unwrap_or_else(|| DiffState::new(Vec::new()));
 
         self.environment = demo.environment;
@@ -2808,9 +2830,79 @@ impl AppState {
         );
     }
 
+    pub(crate) fn refresh_thread_idx_cache(&self, cache: &mut EntityIndexCache) {
+        let t_rev = self.threads.rev();
+        let a_rev = self.archived_threads.rev();
+        if cache.threads_rev != t_rev {
+            cache.threads_rev = t_rev;
+            cache.thread_idx.clear();
+            cache.thread_idx.reserve(self.threads.len());
+            for (i, t) in self.threads.iter().enumerate() {
+                cache.thread_idx.entry(t.id.clone()).or_insert(i);
+            }
+            cache.selected_cache = None;
+        }
+        if cache.archived_rev != a_rev {
+            cache.archived_rev = a_rev;
+            cache.archived_idx.clear();
+            cache.archived_idx.reserve(self.archived_threads.len());
+            for (i, t) in self.archived_threads.iter().enumerate() {
+                cache.archived_idx.entry(t.id.clone()).or_insert(i);
+            }
+            cache.selected_cache = None;
+        }
+    }
+
+    pub(crate) fn ensure_child_asks_cache(&self) {
+        let t_rev = self.threads.rev();
+        if self.entity_cache.borrow().child_asks_rev == t_rev {
+            return;
+        }
+        let asks_map = sidebar_index::child_asks_among(&self.threads);
+        let mut cache = self.entity_cache.borrow_mut();
+        self.refresh_thread_idx_cache(&mut cache);
+        cache.child_asks.clear();
+        for (parent_id, child) in &asks_map {
+            if let Some(&idx) = cache.thread_idx.get(child.id.as_str()) {
+                cache.child_asks.insert((*parent_id).to_owned(), idx);
+            }
+        }
+        cache.waiting_on_user_count = self
+            .threads
+            .iter()
+            .filter(|t| {
+                t.is_in_inbox()
+                    && (t.is_waiting_on_user() || asks_map.contains_key(t.id.as_str()))
+            })
+            .count();
+        cache.child_asks_rev = t_rev;
+    }
+
     pub fn active_thread(&self) -> Option<&ThreadShell> {
         let id = self.selected_thread.as_deref()?;
-        self.all_threads_iter().find(|t| t.id == id)
+        let slot = {
+            let mut cache = self.entity_cache.borrow_mut();
+            self.refresh_thread_idx_cache(&mut cache);
+            if let Some((cached_id, slot)) = cache.selected_cache.as_ref()
+                && cached_id == id
+            {
+                *slot
+            } else {
+                let resolved = cache
+                    .thread_idx
+                    .get(id)
+                    .copied()
+                    .map(|i| (false, i))
+                    .or_else(|| cache.archived_idx.get(id).copied().map(|i| (true, i)));
+                cache.selected_cache = Some((id.to_owned(), resolved));
+                resolved
+            }
+        }?;
+        if slot.0 {
+            self.archived_threads.get(slot.1)
+        } else {
+            self.threads.get(slot.1)
+        }
     }
 
     pub fn active_thread_mut(&mut self) -> Option<&mut ThreadShell> {
@@ -2822,7 +2914,20 @@ impl AppState {
     }
 
     pub fn project_for(&self, project_id: &str) -> Option<&ProjectShell> {
-        self.projects.iter().find(|p| p.id == project_id)
+        let idx = {
+            let mut cache = self.entity_cache.borrow_mut();
+            let p_rev = self.projects.rev();
+            if cache.projects_rev != p_rev {
+                cache.projects_rev = p_rev;
+                cache.project_idx.clear();
+                cache.project_idx.reserve(self.projects.len());
+                for (i, p) in self.projects.iter().enumerate() {
+                    cache.project_idx.entry(p.id.clone()).or_insert(i);
+                }
+            }
+            cache.project_idx.get(project_id).copied()
+        }?;
+        self.projects.get(idx)
     }
 
     /// Whether `thread_id` is currently waiting for a freshly requested Git worktree to be created.

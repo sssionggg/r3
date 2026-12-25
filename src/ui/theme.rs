@@ -1593,10 +1593,12 @@ pub fn pressable(row: El, selected: bool, k: &Kit) -> El {
 
 /// The kit for a `Switch`. Its track is a surface while it is off, and where words have to be
 /// readable on every surface, the strongest one can be the color of the card it lies on.
-pub fn switch_kit(k: &Kit) -> Kit {
-    let mut k = k.clone();
-    k.c.layer_04 = k.c.border_strong;
-    k
+pub fn switch_kit(k: &Kit) -> std::rc::Rc<Kit> {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_SWITCH, |k| {
+        let mut k = k.clone();
+        k.c.layer_04 = k.c.border_strong;
+        k
+    })
 }
 
 /// An on/off setting. `label` is what it turns on, for screen readers: the row beside it already
@@ -1895,26 +1897,30 @@ pub fn pr_state_rank(pr: &ResolvedThreadPr) -> u8 {
 
 /// The kit for form fields. The kit fills a field with the sidebar's color, which sits into a
 /// dark card but makes a light one look disabled: there a field is white.
-pub fn field_kit(k: &Kit) -> Kit {
-    let mut k = k.clone();
-    if !is_dark(&k) {
-        k.c.bg_base = Color::WHITE;
-    }
-    k
+pub fn field_kit(k: &Kit) -> std::rc::Rc<Kit> {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_FIELD, |k| {
+        let mut k = k.clone();
+        if !is_dark(&k) {
+            k.c.bg_base = Color::WHITE;
+        }
+        k
+    })
 }
 
 /// The kit for a diff in a pane. The kit gives unchanged lines the sidebar's color, which is a
 /// dark band in a pane: they belong to the pane.
-pub fn diff_kit(k: &Kit) -> Kit {
-    let mut k = k.clone();
-    k.c.bg_base = k.c.bg_deep;
-    k
+pub fn diff_kit(k: &Kit) -> std::rc::Rc<Kit> {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_DIFF, |k| {
+        let mut k = k.clone();
+        k.c.bg_base = k.c.bg_deep;
+        k
+    })
 }
 
 /// The kit for a file in a pane. The kit gives line numbers a band of the card color that stops
 /// under the last line: they sit on the pane instead.
 pub fn code_kit(k: &Kit) -> std::rc::Rc<Kit> {
-    crate::ui::custom::derived_kit_rc(k, 1, |k| {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_CODE, |k| {
         let mut k = k.clone();
         k.c.layer_01 = k.c.bg_deep;
         k.c.border_muted = Color::TRANSPARENT;

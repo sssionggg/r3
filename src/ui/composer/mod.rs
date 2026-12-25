@@ -260,7 +260,7 @@ fn citation_chip(
 /// Returns a `Kit` whose `TextArea` has zero inner padding so plain inputs inside padded cards
 /// (composer, side chat, inline citation editor) align flush with chips, thumbnails, and icons.
 pub(crate) fn flush_textarea_kit(k: &Kit) -> std::rc::Rc<Kit> {
-    crate::ui::custom::derived_kit_rc(k, 0, |k| {
+    crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_FLUSH_TEXTAREA, |k| {
         let mut out = k.clone();
         let base = out
             .metrics

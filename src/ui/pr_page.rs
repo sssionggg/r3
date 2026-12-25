@@ -1798,8 +1798,8 @@ fn files_body(s: &AppState, view: &OpenPullRequestView, pad: f32, k: &Kit) -> El
     let gate = PrGate::of(s, view);
     let toolbar = pr_files_toolbar(view, "pr-files-toolbar", pad, 8.0, Some(c.bg_base), false, k);
 
-    let kit = k.clone();
-    let header_kit = k.clone();
+    let kit = crate::ui::custom::base_kit_rc(k);
+    let header_kit = Rc::clone(&kit);
     let mut body = col()
         .w_full()
         .grow(1.0)

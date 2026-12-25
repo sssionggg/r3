@@ -23,7 +23,13 @@ use super::rows::*;
 /// Splits a search snippet into a single-line window centered on the first query match, returning
 /// `(segment_text, is_highlighted)` runs so matched terms render bold white like Electron.
 pub(super) fn build_highlighted_snippet_runs(raw_snippet: &str, query: &str) -> Vec<(String, bool)> {
-    let clean: String = raw_snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut clean = String::with_capacity(raw_snippet.len().min(256));
+    for word in raw_snippet.split_whitespace() {
+        if !clean.is_empty() {
+            clean.push(' ');
+        }
+        clean.push_str(word);
+    }
     if clean.is_empty() {
         return Vec::new();
     }
@@ -34,6 +40,72 @@ pub(super) fn build_highlighted_snippet_runs(raw_snippet: &str, query: &str) -> 
         .collect();
     if terms.is_empty() {
         return vec![(clean, false)];
+    }
+
+    // Fast path for ASCII snippets (zero Vec<char> allocations).
+    if clean.is_ascii() && terms.iter().all(|t| t.is_ascii()) {
+        let bytes = clean.as_bytes();
+        let n = bytes.len();
+        let mut mask = vec![false; n];
+        let mut first_hit: Option<usize> = None;
+        for term in &terms {
+            let tb = term.as_bytes();
+            let tl = tb.len();
+            if tl == 0 || tl > n {
+                continue;
+            }
+            for i in 0..=(n - tl) {
+                if bytes[i..i + tl]
+                    .iter()
+                    .zip(tb)
+                    .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+                {
+                    if first_hit.is_none_or(|h| i < h) {
+                        first_hit = Some(i);
+                    }
+                    mask[i..i + tl].fill(true);
+                }
+            }
+        }
+        let (win_start, win_end, prefix_dots, suffix_dots) = if let Some(hit) = first_hit {
+            let start = hit.saturating_sub(18);
+            let end = (start + 66).min(n);
+            (start, end, start > 0, end < n)
+        } else {
+            let end = n.min(66);
+            (0, end, false, end < n)
+        };
+        let mut runs: Vec<(String, bool)> = Vec::new();
+        if prefix_dots {
+            runs.push(("…".to_owned(), false));
+        }
+        let mut idx = win_start;
+        while idx < win_end {
+            let hl = mask[idx];
+            let mut end = idx + 1;
+            while end < win_end && mask[end] == hl {
+                end += 1;
+            }
+            let seg = &clean[idx..end];
+            if let Some(last) = runs.last_mut()
+                && last.1 == hl
+            {
+                last.0.push_str(seg);
+            } else {
+                runs.push((seg.to_owned(), hl));
+            }
+            idx = end;
+        }
+        if suffix_dots {
+            if let Some(last) = runs.last_mut()
+                && !last.1
+            {
+                last.0.push('…');
+            } else {
+                runs.push(("…".to_owned(), false));
+            }
+        }
+        return runs;
     }
 
     let lower_chars: Vec<char> = clean.chars().map(|c| c.to_ascii_lowercase()).collect();

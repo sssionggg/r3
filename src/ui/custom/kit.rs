@@ -323,7 +323,11 @@ fn keep_readable(k: &mut Kit) {
 /// The kit for what asks for a decision or reports something. Elsewhere a card can be see-through,
 /// and the canvas so unlike the cards that no ink can be read on both; here every word can be read
 /// wherever it is.
-pub fn solid(k: &Kit) -> Kit {
+pub fn solid(k: &Kit) -> std::rc::Rc<Kit> {
+    super::derived_kit_rc(k, super::KIT_SLOT_SOLID, build_solid)
+}
+
+fn build_solid(k: &Kit) -> Kit {
     let mut k = k.clone();
     let c = &mut k.c;
     let canvas = c.bg_deep;
@@ -375,9 +379,10 @@ mod tests {
     #[test]
     fn a_switch_that_is_off_stands_out_from_its_card() {
         for k in [t3_kit(true), t3_kit(false)] {
-            for k in [solid(&k), k] {
+            let s = solid(&k);
+            for k in [&*s, &k] {
                 let card = over(k.c.layer_01, k.c.bg_deep);
-                let track = over(switch_kit(&k).c.layer_04, card);
+                let track = over(switch_kit(k).c.layer_04, card);
                 assert!(contrast(track, card) >= 1.5, "{:?} on {card:?}", track);
             }
         }
