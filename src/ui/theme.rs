@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
@@ -1181,12 +1180,83 @@ pub fn count_label(n: usize, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// Fast non-cryptographic 64-bit hasher for UI memo keys (avoids SipHash overhead on hot
+/// per-frame view-hashing paths).
+#[derive(Clone, Copy, Default)]
+pub struct FastHasher(u64);
+
+impl FastHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+        h ^= h >> 33;
+        h
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.add(u64::from_ne_bytes(chunk));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_ne_bytes(tail) ^ (rem.len() as u64));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
 /// Hashes an unordered collection (`HashMap` / `HashSet`) into `h` independently of iteration
 /// order by feeding `len` and the XOR of per-item hashes.
-pub fn hash_unordered<I, F>(len: usize, items: I, h: &mut DefaultHasher, mut f: F)
+pub fn hash_unordered<H, I, F>(len: usize, items: I, h: &mut H, mut f: F)
 where
+    H: Hasher + Default,
     I: IntoIterator,
-    F: FnMut(I::Item, &mut DefaultHasher),
+    F: FnMut(I::Item, &mut H),
 {
     len.hash(h);
     if len == 0 {
@@ -1194,7 +1264,7 @@ where
     }
     let mut xor = 0u64;
     for item in items {
-        let mut ih = DefaultHasher::new();
+        let mut ih = H::default();
         f(item, &mut ih);
         xor ^= ih.finish();
     }

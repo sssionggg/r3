@@ -47,7 +47,7 @@ pub struct Look {
     loose: Vec<usize>,
     /// Whether any rule asks what an element is inside of.
     needs_path: bool,
-    kits: RefCell<[Option<Kit>; 2]>,
+    kits: RefCell<[Option<Rc<Kit>>; 2]>,
 }
 
 struct Ready {
@@ -101,24 +101,25 @@ impl Look {
         self.rules.iter().filter(|r| !r.met.get()).map(|r| r.id.as_str()).collect()
     }
 
-    pub fn kit(&self, dark: bool) -> Kit {
+    pub fn kit_rc(&self, dark: bool) -> Rc<Kit> {
         let mut kits = self.kits.borrow_mut();
-        kits[usize::from(dark)]
-            .get_or_insert_with(|| {
-                let own = crate::ui::theme::t3_kit(dark);
-                let k = kit::with_theme(own, self.spec.current_theme(), dark);
-                match self.spec.layout.text_scale {
-                    Some(scale) => k.with_text_scale(scale),
-                    None => k,
-                }
+        Rc::clone(kits[usize::from(dark)].get_or_insert_with(|| {
+            let own = crate::ui::theme::t3_kit(dark);
+            let k = kit::with_theme(own, self.spec.current_theme(), dark);
+            Rc::new(match self.spec.layout.text_scale {
+                Some(scale) => k.with_text_scale(scale),
+                None => k,
             })
-            .clone()
+        }))
     }
 
     /// The rules for an element, in the order they apply.
     fn rules_for(&self, e: &El, key: Option<&str>, scene: &Scene<'_>) -> Vec<usize> {
-        let mut found: Vec<usize> =
-            key.and_then(|k| self.exact.get(k)).cloned().unwrap_or_default();
+        let exact = key.and_then(|k| self.exact.get(k));
+        if exact.is_none() && self.loose.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<usize> = exact.cloned().unwrap_or_default();
         found.extend(&self.loose);
         found.retain(|i| self.rules[*i].fits(e, key, scene));
         found.sort_unstable();
@@ -549,7 +550,7 @@ fn move_node(root: &mut El, from: &[usize], to: &[usize], place: &Anchor) {
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Option<(Rc<Look>, Kit)>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<(Rc<Look>, Rc<Kit>)>> = const { RefCell::new(None) };
     /// Goes into every memo's version: the look, and how the cards about it stand.
     static REV: Cell<u64> = const { Cell::new(0) };
     static PAGE: Cell<&'static str> = const { Cell::new("threads") };
@@ -572,14 +573,14 @@ pub fn page_name(s: &AppState) -> &'static str {
 }
 
 /// Starts building a window: returns the kit to build it with, and has [`memo`] use `s`'s look.
-pub fn begin(s: &AppState, dark: bool) -> Kit {
+pub fn begin(s: &AppState, dark: bool) -> Rc<Kit> {
     s.custom.panels.begin_drawing();
     set_up(s, dark)
 }
 
-fn set_up(s: &AppState, dark: bool) -> Kit {
+fn set_up(s: &AppState, dark: bool) -> Rc<Kit> {
     let look = Rc::clone(&s.custom.look);
-    let kit = look.kit(dark);
+    let kit = look.kit_rc(dark);
     PAGE.set(page_name(s));
     CHAT_W.set(match look.spec.layout.chat_width {
         None => CHAT_COLUMN_MAX_WIDTH,
@@ -587,18 +588,18 @@ fn set_up(s: &AppState, dark: bool) -> Kit {
         Some(Len::Full) => 8000.0,
     });
     REV.set(look.rev ^ s.custom.cards_version().rotate_left(17));
-    ACTIVE.with_borrow_mut(|active| *active = Some((look, kit.clone())));
+    ACTIVE.with_borrow_mut(|active| *active = Some((look, Rc::clone(&kit))));
     kit
 }
 
 /// [`begin`] for a thread in a window of its own, whatever page the main window is on.
-pub fn begin_popout(s: &AppState, dark: bool) -> Kit {
+pub fn begin_popout(s: &AppState, dark: bool) -> Rc<Kit> {
     let kit = set_up(s, dark);
     PAGE.set("threads");
     kit
 }
 
-fn active() -> Option<(Rc<Look>, Kit)> {
+fn active() -> Option<(Rc<Look>, Rc<Kit>)> {
     ACTIVE.with_borrow(|active| {
         active.as_ref().filter(|(look, _)| look.has_rules()).cloned()
     })

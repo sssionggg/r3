@@ -160,6 +160,8 @@ pub struct InlineFind<L> {
     pub open: bool,
     pub query: TextEdit,
     pub matches: Vec<(L, std::ops::Range<usize>)>,
+    /// Index from line key to its contiguous slice in `matches` for O(1) line highlight lookup.
+    pub by_key: HashMap<L, std::ops::Range<usize>>,
     pub current: usize,
 }
 
@@ -169,6 +171,7 @@ impl<L> Default for InlineFind<L> {
             open: false,
             query: TextEdit::new(""),
             matches: Vec::new(),
+            by_key: HashMap::new(),
             current: 0,
         }
     }
@@ -5101,6 +5104,7 @@ impl AppState {
         let find = &mut self.diff_find;
         let prev = find.current;
         find.matches.clear();
+        find.by_key.clear();
         find.current = 0;
         if find.query.text.is_empty() {
             return;
@@ -5113,8 +5117,14 @@ impl AppState {
                     (None, Some(n)) => LineRef::new(Side::Old, n),
                     _ => continue,
                 };
+                let start = find.matches.len();
+                let key = DiffLine { file, at };
                 for range in Fold::default().find(&line.text, &find.query.text) {
-                    find.matches.push((DiffLine { file, at }, range));
+                    find.matches.push((key, range));
+                }
+                let end = find.matches.len();
+                if end > start {
+                    find.by_key.insert(key, start..end);
                 }
             }
         }
@@ -5230,7 +5240,9 @@ impl AppState {
             .map(|(_, file)| file.path().to_owned())
             .collect();
         let files_changed = self.diff_state.files() != files;
-        self.diff_state.set_files(files);
+        if files_changed || !files.is_empty() {
+            self.diff_state.set_files(files);
+        }
         for path in folded {
             if let Some(i) = self.diff_state.file_index(&path) {
                 self.diff_state.set_collapsed(i, true);

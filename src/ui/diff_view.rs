@@ -654,12 +654,19 @@ fn diff_lines(s: &AppState, k: &Kit) -> El {
             if !find.open || find.matches.is_empty() {
                 return Vec::new();
             }
-            find.matches
+            let Some(span) = find.by_key.get(&rune_kit::diff::DiffLine { file, at }).cloned()
+            else {
+                return Vec::new();
+            };
+            find.matches[span.clone()]
                 .iter()
                 .enumerate()
-                .filter(|(_, (line, _))| line.file == file && line.at == at)
-                .map(|(i, (_, range))| {
-                    let kind = if i == find.current { Mark::Active } else { Mark::Match };
+                .map(|(offset, (_, range))| {
+                    let kind = if span.start + offset == find.current {
+                        Mark::Active
+                    } else {
+                        Mark::Match
+                    };
                     (range.clone(), kind)
                 })
                 .collect()

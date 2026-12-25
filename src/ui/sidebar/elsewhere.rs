@@ -31,10 +31,6 @@ impl ShelfRow<'_> {
             Self::Elsewhere(it) => it.thread,
         }
     }
-
-    pub(super) fn is_here(&self, thread_id: &str) -> bool {
-        matches!(self, Self::Here(thread) if thread.id == thread_id)
-    }
 }
 
 /// A shelf with the threads of all servers.

@@ -60,7 +60,7 @@ use crate::ui::theme::{
     voice_listening_pill,
 };
 
-pub(super) fn hash_timeline_item(item: &TimelineItem, h: &mut std::collections::hash_map::DefaultHasher) {
+pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
     std::mem::discriminant(item).hash(h);
     match item {
         TimelineItem::UserMessage {
@@ -373,22 +373,24 @@ pub(super) fn hash_timeline_item(item: &TimelineItem, h: &mut std::collections::
 }
 
 /// What was loaded for `item` after its thread.
-pub(super) fn hash_item_detail(
+pub(super) fn hash_item_detail<H: Hasher>(
     s: &AppState,
     item: &TimelineItem,
-    h: &mut std::collections::hash_map::DefaultHasher,
+    h: &mut H,
 ) {
     s.item_details.get(item.id()).map(|detail| detail.revision).hash(h);
 }
 
-pub(super) fn hash_str_set_xor(
+pub(super) fn hash_str_set_xor<H: Hasher + Default>(
     set: &std::collections::HashSet<String>,
-    h: &mut std::collections::hash_map::DefaultHasher,
+    h: &mut H,
 ) {
     hash_unordered(set.len(), set, h, |entry, eh| entry.hash(eh));
 }
 
-pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collections::hash_map::DefaultHasher) {
+/// Interactive state shared across all turns in the active timeline; computed once per frame in
+/// `virtual_turns` instead of repeating linear thread/timeline scans for every mounted turn.
+pub(super) fn hash_timeline_global_interactive_state<H: Hasher + Default>(s: &AppState, h: &mut H) {
     s.persisted.compact_chat.hash(h);
     s.can("orchestration:operate").hash(h);
     s.can("access:write").hash(h);
@@ -416,6 +418,198 @@ pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collect
         |ck, ch| ck.hash(ch),
     );
     s.can("source-control:write").hash(h);
+    s.thread_find_open.hash(h);
+    if s.thread_find_open {
+        s.thread_find_query.text.hash(h);
+        s.thread_find_active_item.hash(h);
+    }
+    hash_unordered(
+        s.attachment_previews.len(),
+        &s.attachment_previews,
+        h,
+        |(k, img), ih| {
+            k.hash(ih);
+            img.is_ready().hash(ih);
+            img.error().is_some().hash(ih);
+            img.size().hash(ih);
+        },
+    );
+}
+
+/// Scopes per-item interactive flags (expanded commands/reasoning/todos/work-groups, copy flash,
+/// code-block wraps, html views, secret inputs) to items actually inside `items`, so toggling one
+/// item only invalidates the turn containing it.
+fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
+    s: &AppState,
+    items: &[TimelineItem],
+    h: &mut H,
+) {
+    let has_expanded_wg = !s.expanded_work_groups.is_empty();
+    let has_expanded_cmd = !s.expanded_commands.is_empty();
+    let has_read_live = !s.commands_read_live.is_empty();
+    let has_expanded_out = !s.expanded_command_outputs.is_empty();
+    let has_expanded_reasoning = !s.expanded_reasoning.is_empty();
+    let has_expanded_todos = !s.expanded_todos.is_empty();
+    let has_steered = !s.steered_message_ids.is_empty();
+    let has_wraps = !s.code_block_wrap_overrides.is_empty();
+    let copied_code = s.copied_code_block.as_deref();
+    let copied_msg = s.copied_message_id.as_deref();
+    let flashed = s.flashed_item.as_ref().map(|(id, _)| id.as_str());
+    let mut has_secret_req = false;
+
+    for item in items {
+        let id = item.id();
+        if flashed == Some(id) {
+            1u8.hash(h);
+            id.hash(h);
+        }
+        if has_expanded_wg && item.is_work_item() {
+            // Work groups are keyed `wg-{first_item_id}` (or raw id).
+            if s.expanded_work_groups.contains(id) {
+                2u8.hash(h);
+                id.hash(h);
+            } else {
+                let wg = format!("wg-{id}");
+                if s.expanded_work_groups.contains(&wg) {
+                    3u8.hash(h);
+                    id.hash(h);
+                }
+            }
+        }
+        match item {
+            TimelineItem::CommandExecution { .. } => {
+                if has_expanded_cmd && s.expanded_commands.contains(id) {
+                    4u8.hash(h);
+                    id.hash(h);
+                }
+                if has_read_live && s.commands_read_live.contains(id) {
+                    5u8.hash(h);
+                    id.hash(h);
+                }
+                if has_expanded_out && s.expanded_command_outputs.contains(id) {
+                    6u8.hash(h);
+                    id.hash(h);
+                }
+            }
+            TimelineItem::Reasoning { .. } => {
+                if has_expanded_reasoning && s.expanded_reasoning.contains(id) {
+                    7u8.hash(h);
+                    id.hash(h);
+                }
+            }
+            TimelineItem::TodoList { .. } => {
+                if has_expanded_todos && s.expanded_todos.contains(id) {
+                    8u8.hash(h);
+                    id.hash(h);
+                }
+            }
+            TimelineItem::UserMessage { message_id, .. }
+            | TimelineItem::AssistantMessage { message_id, .. } => {
+                if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
+                    9u8.hash(h);
+                    id.hash(h);
+                }
+                if has_steered
+                    && (s.steered_message_ids.contains(id)
+                        || s.steered_message_ids.contains(message_id))
+                {
+                    10u8.hash(h);
+                    id.hash(h);
+                }
+                if let Some(cb) = copied_code
+                    && (cb.contains(id) || cb.contains(message_id.as_str()))
+                {
+                    11u8.hash(h);
+                    cb.hash(h);
+                }
+                if has_wraps {
+                    let mut wx = 0u64;
+                    for (bk, w) in &s.code_block_wrap_overrides {
+                        if bk.contains(id) || bk.contains(message_id.as_str()) {
+                            let mut wh = H::default();
+                            bk.hash(&mut wh);
+                            w.hash(&mut wh);
+                            wx ^= wh.finish();
+                        }
+                    }
+                    wx.hash(h);
+                }
+            }
+            TimelineItem::ProposedPlan { .. } => {
+                if copied_msg == Some(id) {
+                    9u8.hash(h);
+                    id.hash(h);
+                }
+                if let Some(cb) = copied_code
+                    && cb.contains(id)
+                {
+                    11u8.hash(h);
+                    cb.hash(h);
+                }
+                if has_wraps {
+                    let mut wx = 0u64;
+                    for (bk, w) in &s.code_block_wrap_overrides {
+                        if bk.contains(id) {
+                            let mut wh = H::default();
+                            bk.hash(&mut wh);
+                            w.hash(&mut wh);
+                            wx ^= wh.finish();
+                        }
+                    }
+                    wx.hash(h);
+                }
+            }
+            TimelineItem::HtmlArtifact { attachment_id, .. } => {
+                if let Some(v) = s.html_views.get(attachment_id) {
+                    12u8.hash(h);
+                    attachment_id.hash(h);
+                    v.height.to_bits().hash(h);
+                    v.loaded_html.is_some().hash(h);
+                    v.error.as_deref().hash(h);
+                    v.is_native_mounted().hash(h);
+                }
+            }
+            TimelineItem::SecretRequest { .. } => {
+                has_secret_req = true;
+            }
+            _ => {}
+        }
+    }
+
+    if has_secret_req {
+        hash_unordered(
+            s.secret_inputs.len(),
+            &s.secret_inputs,
+            h,
+            |(sid, edit), sh| {
+                sid.hash(sh);
+                edit.hash(sh);
+            },
+        );
+        hash_unordered(
+            s.secret_field_inputs.len(),
+            &s.secret_field_inputs,
+            h,
+            |((sid, field), edit), sh| {
+                sid.hash(sh);
+                field.hash(sh);
+                edit.hash(sh);
+            },
+        );
+        hash_unordered(
+            s.secret_revealed_fields.len(),
+            &s.secret_revealed_fields,
+            h,
+            |(sid, field), sh| {
+                sid.hash(sh);
+                field.hash(sh);
+            },
+        );
+    }
+}
+
+pub(super) fn hash_timeline_interactive_state<H: Hasher + Default>(s: &AppState, h: &mut H) {
+    hash_timeline_global_interactive_state(s, h);
     hash_str_set_xor(&s.expanded_work_groups, h);
     hash_str_set_xor(&s.expanded_commands, h);
     hash_str_set_xor(&s.commands_read_live, h);
@@ -435,22 +629,6 @@ pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collect
     s.flashed_item.as_ref().map(|(id, _)| id).hash(h);
     s.copied_message_id.hash(h);
     s.steered_message_ids.len().hash(h);
-    s.thread_find_open.hash(h);
-    if s.thread_find_open {
-        s.thread_find_query.text.hash(h);
-        s.thread_find_active_item.hash(h);
-    }
-    hash_unordered(
-        s.attachment_previews.len(),
-        &s.attachment_previews,
-        h,
-        |(k, img), ih| {
-            k.hash(ih);
-            img.is_ready().hash(ih);
-            img.error().is_some().hash(ih);
-            img.size().hash(ih);
-        },
-    );
     hash_unordered(
         s.html_views.len(),
         &s.html_views,
@@ -495,11 +673,11 @@ pub(super) fn hash_timeline_interactive_state(s: &AppState, h: &mut std::collect
 
 /// Hashes what a subagent's row reads besides the item itself: its record and its thread, which
 /// change while the item doesn't. Whether it is still running.
-fn hash_live_subagent(
+fn hash_live_subagent<H: Hasher>(
     s: &AppState,
     parent_id: &str,
     item: &TimelineItem,
-    h: &mut std::collections::hash_map::DefaultHasher,
+    h: &mut H,
 ) -> bool {
     let TimelineItem::Subagent { subagent_id, status, child_thread_id, .. } = item else {
         return false;
@@ -938,8 +1116,21 @@ fn render_sticky_prompt_bar(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn hash_turn_items(s: &AppState, parent: &str, items: &[TimelineItem]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut gh = crate::ui::theme::FastHasher::new();
+    hash_timeline_global_interactive_state(s, &mut gh);
+    hash_turn_items_with_global(s, parent, items, gh.finish())
+}
+
+fn hash_turn_items_with_global(
+    s: &AppState,
+    parent: &str,
+    items: &[TimelineItem],
+    global_interactive: u64,
+) -> u64 {
+    let mut h = crate::ui::theme::FastHasher::new();
+    global_interactive.hash(&mut h);
     let mut has_live_subagent = false;
     for item in items {
         hash_timeline_item(item, &mut h);
@@ -950,7 +1141,7 @@ pub(crate) fn hash_turn_items(s: &AppState, parent: &str, items: &[TimelineItem]
     if has_live_subagent {
         s.clock_now_secs().hash(&mut h);
     }
-    hash_timeline_interactive_state(s, &mut h);
+    hash_turn_scoped_interactive_state(s, items, &mut h);
     h.finish()
 }
 
@@ -960,6 +1151,7 @@ fn render_turn_block(
     turn: &[TimelineItem],
     is_active: bool,
     scroll_root_key: &str,
+    global_interactive: u64,
     k: &Kit,
 ) -> El {
     let (turn_item, body_slice) = turn.split_first().expect("turn starts with a prompt");
@@ -1004,7 +1196,7 @@ fn render_turn_block(
         feed.main,
         feed.width.round() as u32,
         feed.thread_id(),
-        hash_turn_items(s, feed.thread_id().unwrap_or(""), turn),
+        hash_turn_items_with_global(s, feed.thread_id().unwrap_or(""), turn, global_interactive),
     );
     memo(key, version, || {
         apply_find_highlight(append_completed_timeline_slice(
@@ -1819,7 +2011,7 @@ fn virtual_turns(
         });
     }
 
-    let mut key_ver_h = std::collections::hash_map::DefaultHasher::new();
+    let mut key_ver_h = crate::ui::theme::FastHasher::new();
     s.persisted.compact_chat.hash(&mut key_ver_h);
     thread_id.hash(&mut key_ver_h);
     for vr in &vrows {
@@ -1833,6 +2025,9 @@ fn virtual_turns(
         }
     }
     let key_ver = key_ver_h.finish();
+    let mut global_ih = crate::ui::theme::FastHasher::new();
+    hash_timeline_global_interactive_state(s, &mut global_ih);
+    let global_interactive = global_ih.finish();
     let row_height = if popout.is_some() {
         260.0
     } else {
@@ -1926,6 +2121,7 @@ fn virtual_turns(
                         &live_items[*start..clamped_end],
                         *is_last && has_active_turn,
                         &scroll_root_key,
+                        global_interactive,
                         &k_cloned,
                     )
                 }

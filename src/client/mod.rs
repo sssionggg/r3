@@ -400,6 +400,8 @@ pub(super) struct Session {
     pub(super) queued_run_ids: HashSet<String>,
     pub(super) shell_sequence: u64,
     pub(super) last_inbound_at: Instant,
+    pub(super) last_activity_at: Instant,
+    pub(super) ws_read_timeout: Duration,
     pub(super) first_ping_sent_at: Option<Instant>,
     pub(super) last_ping_sent_at: Option<Instant>,
     pub(super) wake_probe_deadline: Option<Instant>,
@@ -460,6 +462,7 @@ impl Session {
     }
 
     pub(super) fn send_ws_json(&mut self, value: &impl serde::Serialize) -> Result<(), String> {
+        self.note_ws_activity();
         let Some(ws) = self.ws.as_mut() else {
             return Err("WebSocket is not connected".to_owned());
         };
@@ -478,14 +481,56 @@ impl Session {
         self.browser_tabs_sub_id = None;
         self.local_sites_sub_id = None;
         self.config_received_initial = false;
-        self.last_inbound_at = Instant::now();
+        let now = Instant::now();
+        self.last_inbound_at = now;
+        self.last_activity_at = now;
+        self.ws_read_timeout = if self.only_threads {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(5)
+        };
         self.first_ping_sent_at = None;
         self.last_ping_sent_at = None;
         self.wake_probe_deadline = None;
     }
 
+    pub(super) fn note_ws_activity(&mut self) {
+        self.last_activity_at = Instant::now();
+        if !self.only_threads
+            && self.ws_read_timeout != Duration::from_millis(5)
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_read_timeout(ws, Duration::from_millis(5));
+            self.ws_read_timeout = Duration::from_millis(5);
+        }
+    }
+
+    /// Relaxes the blocking socket read timeout while idle so the worker loop stops waking at
+    /// 200 Hz when no frames or commands are moving, while snapping back to 5 ms on activity.
+    pub(super) fn tune_idle_read_timeout(&mut self, now: Instant) {
+        if self.only_threads {
+            return;
+        }
+        let idle = now.saturating_duration_since(self.last_activity_at);
+        let desired = if idle >= Duration::from_secs(2) {
+            Duration::from_millis(50)
+        } else if idle >= Duration::from_millis(500) {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(5)
+        };
+        if desired != self.ws_read_timeout
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_read_timeout(ws, desired);
+            self.ws_read_timeout = desired;
+        }
+    }
+
     pub(super) fn note_inbound_frame(&mut self) {
-        self.last_inbound_at = Instant::now();
+        let now = Instant::now();
+        self.last_inbound_at = now;
+        self.note_ws_activity();
         self.first_ping_sent_at = None;
         self.last_ping_sent_at = None;
     }

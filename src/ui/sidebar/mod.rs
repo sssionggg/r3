@@ -14,6 +14,8 @@ use search::*;
 
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -24,14 +26,15 @@ use rune_kit::{
 };
 
 use crate::app::{
-    ActiveModal, AppState, SearchCursor, SidebarDropTarget, SidebarFolders, SidebarListSection,
-    SidebarThreadDrag, ThreadElsewhere, ThreadFilter, latest_settled_first, latest_working_first,
-    next_to_wake_first, step_selection,
+    ActiveModal, AppState, SearchCursor, SidebarDropTarget, SidebarFolders, SidebarIndex,
+    SidebarListSection, SidebarThreadDrag, ThreadElsewhere, ThreadFilter, latest_settled_first,
+    latest_working_first, next_to_wake_first, step_selection,
 };
 use crate::protocol::{ThreadPrBadge, ThreadShell};
 use crate::ui::custom::{list_row, memo};
 use crate::ui::theme::{
-    Button, CONTROL_H_MD, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_COMPOSE,
+    Button, CONTROL_H_MD, FastHasher, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY, ICON_CLOSE,
+    ICON_COMPOSE,
     ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, SCROLL_FADE, TabStop as _,
     close_icon_btn, h_hairline, hash_unordered, icon_tile, icon_tooltip, is_dark, loading_spinner,
     meta_font, meta_medium_font, num, pr_look, project_hue, status_dot,
@@ -198,7 +201,207 @@ fn shelf_heights(room: f32, wanted: &[f32], mins: &[f32]) -> Vec<f32> {
     heights
 }
 
-pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
+#[derive(Clone)]
+enum CachedShelfRow {
+    Here(String),
+    Archived(String),
+    Elsewhere { server_id: String, thread_id: String },
+}
+
+impl CachedShelfRow {
+    fn from_shelf(row: &ShelfRow<'_>) -> Self {
+        match row {
+            ShelfRow::Here(t) => Self::Here(t.id.clone()),
+            ShelfRow::Elsewhere(it) => Self::Elsewhere {
+                server_id: it.server.id.clone(),
+                thread_id: it.thread.id.clone(),
+            },
+        }
+    }
+
+    fn is_here(&self, thread_id: &str) -> bool {
+        matches!(self, Self::Here(id) if id == thread_id)
+    }
+}
+
+struct CachedLabSidebar {
+    data_hash: u64,
+    collapsed_groups_hash: u64,
+    has_groups: bool,
+    selected_thread: Option<String>,
+    index: Rc<SidebarIndex>,
+    flat_entries: Rc<Vec<LabVirtualEntry>>,
+    key_ver: u64,
+    base_est_ver: u64,
+    working: Vec<CachedShelfRow>,
+    snoozed: Vec<CachedShelfRow>,
+    settled: Vec<CachedShelfRow>,
+    archived: Vec<CachedShelfRow>,
+}
+
+fn cached_lab_sidebar(
+    s: &AppState,
+    data_hash: u64,
+    show_project_name: bool,
+) -> Rc<CachedLabSidebar> {
+    thread_local! {
+        static CACHE: RefCell<Option<Rc<CachedLabSidebar>>> = const { RefCell::new(None) };
+    }
+    let mut cgh = FastHasher::new();
+    hash_unordered(s.collapsed_groups.len(), &s.collapsed_groups, &mut cgh, |g, gh| g.hash(gh));
+    let collapsed_groups_hash = cgh.finish();
+
+    let hit = CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let entry = borrow.as_ref()?;
+        if entry.data_hash == data_hash
+            && entry.collapsed_groups_hash == collapsed_groups_hash
+            && (!entry.has_groups || entry.selected_thread == s.selected_thread)
+        {
+            Some(Rc::clone(entry))
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = hit {
+        return entry;
+    }
+
+    let index = Rc::new(s.sidebar_index());
+    let parts = s.partition_lab_threads();
+    let others = s.threads_elsewhere();
+    let pinned = parts.pinned;
+    let active = parts.active;
+    let working = shelf_rows_of(&parts.working, &others.working, latest_working_first);
+    let snoozed = shelf_rows_of(&parts.snoozed, &others.snoozed, next_to_wake_first);
+    let settled = shelf_rows_of(&parts.settled, &others.settled, latest_settled_first);
+    let elsewhere_entry = |it: &ThreadElsewhere<'_>| LabVirtualEntry::Elsewhere {
+        server_id: it.server.id.clone(),
+        thread_id: it.thread.id.clone(),
+    };
+
+    let has_groups = pinned
+        .iter()
+        .chain(&active)
+        .any(|t| t.group.as_ref().is_some_and(|g| !g.id.is_empty()));
+
+    let mut flat_entries = Vec::with_capacity(pinned.len() + active.len() + 10);
+    if !pinned.is_empty() || !others.pinned.is_empty() {
+        flat_entries.push(LabVirtualEntry::PinnedHeader {
+            count: pinned.len() + others.pinned.len(),
+        });
+        collect_lab_section_entries(
+            s,
+            SidebarListSection::Pinned,
+            &pinned,
+            show_project_name,
+            &mut flat_entries,
+        );
+        flat_entries.extend(others.pinned.iter().map(elsewhere_entry));
+        if !active.is_empty() || !others.active.is_empty() {
+            flat_entries.push(LabVirtualEntry::Divider);
+        }
+    }
+    let mut done = 0;
+    for it in &others.active {
+        let until = parts.active_places.partition_point(|place| *place <= it.place);
+        collect_lab_section_entries(
+            s,
+            SidebarListSection::Active,
+            &active[done..until],
+            show_project_name,
+            &mut flat_entries,
+        );
+        flat_entries.push(elsewhere_entry(it));
+        done = until;
+    }
+    collect_lab_section_entries(
+        s,
+        SidebarListSection::Active,
+        &active[done..],
+        show_project_name,
+        &mut flat_entries,
+    );
+
+    let mut key_ver_h = FastHasher::new();
+    let mut base_est_ver_h = FastHasher::new();
+    for entry in &flat_entries {
+        match entry {
+            LabVirtualEntry::PinnedHeader { count } => {
+                4u8.hash(&mut key_ver_h);
+                count.hash(&mut key_ver_h);
+                22.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+            LabVirtualEntry::Card {
+                thread_id, section, ..
+            } => {
+                0u8.hash(&mut key_ver_h);
+                section.hash(&mut key_ver_h);
+                thread_id.hash(&mut key_ver_h);
+                54.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+            LabVirtualEntry::Divider => {
+                1u8.hash(&mut key_ver_h);
+                9.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+            LabVirtualEntry::Elsewhere { server_id, thread_id } => {
+                5u8.hash(&mut key_ver_h);
+                server_id.hash(&mut key_ver_h);
+                thread_id.hash(&mut key_ver_h);
+                54.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+            LabVirtualEntry::GroupHeader {
+                collapse_id,
+                section,
+                ..
+            } => {
+                2u8.hash(&mut key_ver_h);
+                section.hash(&mut key_ver_h);
+                collapse_id.hash(&mut key_ver_h);
+                35.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+            LabVirtualEntry::GroupMember {
+                thread_id,
+                section,
+                is_first,
+                is_last,
+                ..
+            } => {
+                3u8.hash(&mut key_ver_h);
+                section.hash(&mut key_ver_h);
+                is_first.hash(&mut key_ver_h);
+                is_last.hash(&mut key_ver_h);
+                thread_id.hash(&mut key_ver_h);
+                54.0f32.to_bits().hash(&mut base_est_ver_h);
+            }
+        }
+    }
+
+    let built = Rc::new(CachedLabSidebar {
+        data_hash,
+        collapsed_groups_hash,
+        has_groups,
+        selected_thread: if has_groups { s.selected_thread.clone() } else { None },
+        index,
+        flat_entries: Rc::new(flat_entries),
+        key_ver: key_ver_h.finish(),
+        base_est_ver: base_est_ver_h.finish(),
+        working: working.iter().map(CachedShelfRow::from_shelf).collect(),
+        snoozed: snoozed.iter().map(CachedShelfRow::from_shelf).collect(),
+        settled: settled.iter().map(CachedShelfRow::from_shelf).collect(),
+        archived: parts.archived.iter().map(|t| CachedShelfRow::Archived(t.id.clone())).collect(),
+    });
+    CACHE.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&built)));
+    built
+}
+
+pub(super) fn build_lab_sidebar(
+    s: &AppState,
+    width: f32,
+    data_hash: u64,
+    win_h: f32,
+    k: &Kit,
+) -> El {
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
     let is_searching = !s.search.text.trim().is_empty();
@@ -442,7 +645,6 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
     let mut sticky_shelves: Option<El> = None;
 
     let now_secs = s.clock_now_secs();
-    let index = Rc::new(s.sidebar_index());
 
     if show_recent_searches {
         list_body = list_body.child(render_search_history_view(s, k));
@@ -521,15 +723,43 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                     ),
             );
         } else {
+            #[derive(Clone, Copy)]
+            enum SearchRowLoc {
+                Thread(usize),
+                Extra(usize),
+                Elsewhere,
+            }
             let cursor = s.search.focused.then(|| s.search_result_index(&results));
             let match_ids = results;
-            let mut key_ver_h = std::collections::hash_map::DefaultHasher::new();
-            for id in &match_ids {
+            let mut key_ver_h = FastHasher::new();
+            let mut result_slot: HashMap<&str, usize> = HashMap::with_capacity(match_ids.len());
+            for (idx, id) in match_ids.iter().enumerate() {
                 id.hash(&mut key_ver_h);
+                result_slot.insert(id.as_str(), idx);
             }
             let key_ver = key_ver_h.finish();
             let count = match_ids.len();
+            let mut locs = vec![SearchRowLoc::Elsewhere; count];
+            for (i, t) in s.threads.iter().enumerate() {
+                if let Some(&slot) = result_slot.get(t.id.as_str()) {
+                    locs[slot] = SearchRowLoc::Thread(i);
+                }
+            }
+            for (i, t) in s.thread_search_extra_threads.iter().enumerate() {
+                if let Some(&slot) = result_slot.get(t.id.as_str())
+                    && matches!(locs[slot], SearchRowLoc::Elsewhere)
+                {
+                    locs[slot] = SearchRowLoc::Extra(i);
+                }
+            }
+            let project_titles: Rc<HashMap<String, String>> = Rc::new(
+                s.projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.title.clone()))
+                    .collect(),
+            );
             let ids_rc = Rc::new(match_ids);
+            let locs_rc = Rc::new(locs);
             let ids_key = Rc::clone(&ids_rc);
             let ids_build = Rc::clone(&ids_rc);
             let k_cloned = k.clone();
@@ -548,15 +778,23 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                     move |_st: &AppState, i| Cow::Owned(format!("search-result/{}", ids_key[i])),
                     move |st: &AppState, i| {
                         let tid = &ids_build[i];
-                        let thr = st
-                            .threads
-                            .iter()
-                            .find(|t| &t.id == tid)
-                            .or_else(|| {
-                                st.thread_search_extra_threads
-                                    .iter()
-                                    .find(|t| &t.id == tid)
-                            });
+                        let thr = match locs_rc[i] {
+                            SearchRowLoc::Thread(idx) => st
+                                .threads
+                                .get(idx)
+                                .filter(|t| &t.id == tid)
+                                .or_else(|| st.threads.iter().find(|t| &t.id == tid)),
+                            SearchRowLoc::Extra(idx) => st
+                                .thread_search_extra_threads
+                                .get(idx)
+                                .filter(|t| &t.id == tid)
+                                .or_else(|| {
+                                    st.thread_search_extra_threads
+                                        .iter()
+                                        .find(|t| &t.id == tid)
+                                }),
+                            SearchRowLoc::Elsewhere => None,
+                        };
                         let Some(thr) = thr else {
                             let found = st.other_servers.find_thread(tid);
                             let found = found.and_then(|(o, _)| st.thread_elsewhere(&o.id, tid));
@@ -566,10 +804,12 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                             return list_row("sidebar-search-vlist", &format!("search-result/{tid}"), row);
                         };
                         let m = st.thread_search_matches.get(tid);
+                        let proj_hint = project_titles.get(&thr.project_id).map(String::as_str);
                         let row = render_search_result_row(
                             st,
                             thr,
                             m,
+                            proj_hint,
                             cursor == Some(i),
                             now_secs,
                             &k_cloned,
@@ -581,116 +821,32 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
         }
     } else {
         let cards = CardLayout { width, now_secs };
-        let parts = s.partition_lab_threads();
-        let others = s.threads_elsewhere();
-        let pinned = parts.pinned;
-        let active = parts.active;
-        let working = shelf_rows_of(&parts.working, &others.working, latest_working_first);
-        let snoozed = shelf_rows_of(&parts.snoozed, &others.snoozed, next_to_wake_first);
-        let settled = shelf_rows_of(&parts.settled, &others.settled, latest_settled_first);
-        let archived: Vec<ShelfRow<'_>> = parts.archived.iter().map(|t| ShelfRow::Here(t)).collect();
-        let elsewhere_entry = |it: &ThreadElsewhere<'_>| LabVirtualEntry::Elsewhere {
-            server_id: it.server.id.clone(),
-            thread_id: it.thread.id.clone(),
-        };
         let show_project_name = scoped_project.is_none();
+        let cached = cached_lab_sidebar(s, data_hash, show_project_name);
+        let index = Rc::clone(&cached.index);
+        let working = &cached.working;
+        let snoozed = &cached.snoozed;
+        let settled = &cached.settled;
+        let archived = &cached.archived;
 
-        let mut flat_entries = Vec::with_capacity(pinned.len() + active.len() + 10);
-        if !pinned.is_empty() || !others.pinned.is_empty() {
-            flat_entries.push(LabVirtualEntry::PinnedHeader {
-                count: pinned.len() + others.pinned.len(),
-            });
-            collect_lab_section_entries(
-                s,
-                SidebarListSection::Pinned,
-                &pinned,
-                show_project_name,
-                &mut flat_entries,
-            );
-            flat_entries.extend(others.pinned.iter().map(elsewhere_entry));
-            if !active.is_empty() || !others.active.is_empty() {
-                flat_entries.push(LabVirtualEntry::Divider);
-            }
-        }
-        // The other servers' threads go in between by the same order. The threads of a group have
-        // one place, so none comes between them.
-        let mut done = 0;
-        for it in &others.active {
-            let until = parts.active_places.partition_point(|place| *place <= it.place);
-            collect_lab_section_entries(
-                s,
-                SidebarListSection::Active,
-                &active[done..until],
-                show_project_name,
-                &mut flat_entries,
-            );
-            flat_entries.push(elsewhere_entry(it));
-            done = until;
-        }
-        collect_lab_section_entries(
-            s,
-            SidebarListSection::Active,
-            &active[done..],
-            show_project_name,
-            &mut flat_entries,
-        );
-
-        if !flat_entries.is_empty() {
-            let mut key_ver_h = std::collections::hash_map::DefaultHasher::new();
-            let mut est_ver_h = std::collections::hash_map::DefaultHasher::new();
-            for entry in &flat_entries {
-                match entry {
-                    LabVirtualEntry::PinnedHeader { count } => {
-                        4u8.hash(&mut key_ver_h);
-                        count.hash(&mut key_ver_h);
-                    }
-                    LabVirtualEntry::Card {
-                        thread_id, section, ..
-                    } => {
-                        0u8.hash(&mut key_ver_h);
-                        section.hash(&mut key_ver_h);
-                        thread_id.hash(&mut key_ver_h);
-                    }
-                    LabVirtualEntry::Divider => 1u8.hash(&mut key_ver_h),
-                    LabVirtualEntry::Elsewhere { server_id, thread_id } => {
-                        5u8.hash(&mut key_ver_h);
-                        server_id.hash(&mut key_ver_h);
-                        thread_id.hash(&mut key_ver_h);
-                    }
-                    LabVirtualEntry::GroupHeader {
-                        collapse_id,
-                        section,
-                        ..
-                    } => {
-                        2u8.hash(&mut key_ver_h);
-                        section.hash(&mut key_ver_h);
-                        collapse_id.hash(&mut key_ver_h);
-                    }
-                    LabVirtualEntry::GroupMember {
-                        thread_id,
-                        section,
-                        is_first,
-                        is_last,
-                        ..
-                    } => {
-                        3u8.hash(&mut key_ver_h);
-                        section.hash(&mut key_ver_h);
-                        is_first.hash(&mut key_ver_h);
-                        is_last.hash(&mut key_ver_h);
-                        thread_id.hash(&mut key_ver_h);
-                    }
+        if !cached.flat_entries.is_empty() {
+            let key_ver = cached.key_ver;
+            let est_ver = if !index.has_any_side_chats() && s.sidebar_snooze_menu_thread.is_none() {
+                cached.base_est_ver
+            } else {
+                let mut est_ver_h = FastHasher::new();
+                for entry in cached.flat_entries.iter() {
+                    estimate_lab_virtual_entry_height(s, entry, &index)
+                        .to_bits()
+                        .hash(&mut est_ver_h);
                 }
-                estimate_lab_virtual_entry_height(s, entry)
-                    .to_bits()
-                    .hash(&mut est_ver_h);
-            }
-            let key_ver = key_ver_h.finish();
-            let est_ver = est_ver_h.finish();
-            let count = flat_entries.len();
-            let entries_rc = Rc::new(flat_entries);
-            let entries_key = Rc::clone(&entries_rc);
-            let entries_est = Rc::clone(&entries_rc);
-            let entries_build = Rc::clone(&entries_rc);
+                est_ver_h.finish()
+            };
+            let count = cached.flat_entries.len();
+            let entries_key = Rc::clone(&cached.flat_entries);
+            let entries_est = Rc::clone(&cached.flat_entries);
+            let entries_build = Rc::clone(&cached.flat_entries);
+            let index_est = Rc::clone(&index);
             let index_rows = Rc::clone(&index);
             let k_cloned = k.clone();
             // Always virtualize with uniform flat rows, tight per-row estimates, and
@@ -708,7 +864,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 .virtual_rows_version(key_ver)
                 .virtual_row_estimates_version(est_ver)
                 .virtual_row_estimates(move |st: &AppState, i| {
-                    estimate_lab_virtual_entry_height(st, &entries_est[i])
+                    estimate_lab_virtual_entry_height(st, &entries_est[i], &index_est)
                 })
                 .virtual_rows(
                     count,
@@ -785,7 +941,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                     + open_h(s.settled_shelf_open && settled_more, 1, SLIM_ROW_H),
                 open_h(s.archived_shelf_open, archived.len(), SLIM_ROW_H),
             ];
-            let headers = [&working, &snoozed, &settled, &archived]
+            let headers = [working, snoozed, settled, archived]
                 .iter()
                 .filter(|threads| !threads.is_empty())
                 .count() as f32;
@@ -860,19 +1016,37 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
 
                 if s.working_shelf_open {
                     let mut working_list = col().gap(2.0);
-                    for row in &working {
-                        working_list = working_list.child(match row {
-                            ShelfRow::Here(thr) => lab_thread_card(
-                                s,
-                                thr,
-                                show_project_name,
-                                false,
-                                &index,
-                                cards,
-                                k,
-                            ),
-                            ShelfRow::Elsewhere(it) => elsewhere_card(s, it, cards, k),
-                        });
+                    for row in working {
+                        let item = match row {
+                            CachedShelfRow::Here(id) => index.thread(s, id).map(|thr| {
+                                lab_thread_card(
+                                    s,
+                                    thr,
+                                    show_project_name,
+                                    false,
+                                    &index,
+                                    cards,
+                                    k,
+                                )
+                            }),
+                            CachedShelfRow::Archived(id) => index.archived_thread(s, id).map(|thr| {
+                                lab_thread_card(
+                                    s,
+                                    thr,
+                                    show_project_name,
+                                    false,
+                                    &index,
+                                    cards,
+                                    k,
+                                )
+                            }),
+                            CachedShelfRow::Elsewhere { server_id, thread_id } => s
+                                .thread_elsewhere(server_id, thread_id)
+                                .map(|it| elsewhere_card(s, &it, cards, k)),
+                        };
+                        if let Some(el) = item {
+                            working_list = working_list.child(el);
+                        }
                     }
                     shelf_rows = shelf_rows.child(bounded_shelf_list(
                         "shelf-working-area",
@@ -882,8 +1056,9 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                         WORKING_ROW_H,
                         working_list,
                     ));
-                } else if let Some(sel_id) = s.selected_thread.as_deref()
-                    && let Some(sel_thr) = parts.working.iter().find(|t| t.id == sel_id)
+                } else if kept_working_row
+                    && let Some(sel_id) = s.selected_thread.as_deref()
+                    && let Some(sel_thr) = index.thread(s, sel_id)
                 {
                     shelf_rows = shelf_rows.child(lab_thread_card(
                         s,
@@ -901,7 +1076,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                               keys: (&'static str, &'static str, &'static str),
                               label: &'static str,
                               total: usize,
-                              visible: &[ShelfRow<'_>],
+                              visible: &[CachedShelfRow],
                               open: bool,
                               on_toggle: fn(&mut AppState),
                               heights: (f32, f32),
@@ -922,12 +1097,20 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 if open {
                     let mut list = col().gap(2.0);
                     for row in visible {
-                        list = list.child(match row {
-                            ShelfRow::Here(thr) => {
-                                lab_slim_row(s, thr, false, true, &index, now_secs, k)
-                            }
-                            ShelfRow::Elsewhere(it) => elsewhere_slim_row(s, it, now_secs, k),
-                        });
+                        let item = match row {
+                            CachedShelfRow::Here(id) => index
+                                .thread(s, id)
+                                .map(|thr| lab_slim_row(s, thr, false, true, &index, now_secs, k)),
+                            CachedShelfRow::Archived(id) => index
+                                .archived_thread(s, id)
+                                .map(|thr| lab_slim_row(s, thr, false, true, &index, now_secs, k)),
+                            CachedShelfRow::Elsewhere { server_id, thread_id } => s
+                                .thread_elsewhere(server_id, thread_id)
+                                .map(|it| elsewhere_slim_row(s, &it, now_secs, k)),
+                        };
+                        if let Some(el) = item {
+                            list = list.child(el);
+                        }
                     }
                     list = list.children(extra);
                     target = target.child(bounded_shelf_list(
@@ -942,7 +1125,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 ("shelf-snoozed", "shelf-snoozed-area", "shelf-snoozed-list"),
                 "Snoozed",
                 snoozed.len(),
-                &snoozed,
+                snoozed,
                 s.snoozed_shelf_open,
                 AppState::toggle_snoozed_shelf,
                 (wanted[1], snoozed_h),
@@ -990,7 +1173,7 @@ pub(super) fn build_lab_sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -
                 ("shelf-archived", "shelf-archived-area", "shelf-archived-list"),
                 "Archived",
                 archived.len(),
-                &archived,
+                archived,
                 s.archived_shelf_open,
                 AppState::toggle_archived_shelf,
                 (wanted[3], archived_h),
@@ -1391,6 +1574,7 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
         return false;
     }
     let asks = std::cell::OnceCell::new();
+    let settled_visible = std::cell::OnceCell::new();
     let shown = |t: &ThreadShell, nested: bool| {
         if !t.is_listed()
             || !s.thread_visible_in_sidebar(&t.id)
@@ -1411,11 +1595,16 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
                 s.archived_shelf_open
             } else {
                 s.settled_shelf_open
-                    && s.partition_lab_threads()
-                        .settled
-                        .iter()
-                        .take(s.settled_visible_limit)
-                        .any(|row| row.id == t.id)
+                    && settled_visible
+                        .get_or_init(|| {
+                            s.partition_lab_threads()
+                                .settled
+                                .into_iter()
+                                .take(s.settled_visible_limit)
+                                .map(|row| row.id.as_str())
+                                .collect::<Vec<_>>()
+                        })
+                        .contains(&t.id.as_str())
             };
             return open
                 && !nested
@@ -1464,85 +1653,15 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
     })
 }
 
-pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    is_dark(k).hash(&mut h);
+/// Hash of the thread/project/partition data that determines the lab sidebar index and
+/// flattened row list (independent of hover, menus, open shelves, and wall-clock ticks).
+fn sidebar_data_hash(s: &AppState) -> u64 {
+    let mut h = FastHasher::new();
     s.boring_sidebar_enabled.hash(&mut h);
-    width.to_bits().hash(&mut h);
-    s.connection.is_live().hash(&mut h);
-    s.can("orchestration:operate").hash(&mut h);
-    s.can_organize_threads().hash(&mut h);
-    s.search.hash(&mut h);
-    s.search_cursor.hash(&mut h);
-    s.search_history_open.hash(&mut h);
-    s.thread_search_pending.hash(&mut h);
-    s.thread_search_last_dispatched.hash(&mut h);
-    s.thread_search_error.hash(&mut h);
-    hash_unordered(
-        s.thread_search_matches.len(),
-        &s.thread_search_matches,
-        &mut h,
-        |(tid, m), mh| {
-            tid.hash(mh);
-            m.source.hash(mh);
-            m.snippet.hash(mh);
-            m.message_id.hash(mh);
-            m.quality.map(f64::to_bits).hash(mh);
-        },
-    );
-    s.thread_search_extra_threads.len().hash(&mut h);
-    for thread in &s.thread_search_extra_threads {
-        hash_thread_shell_meta(thread, &mut h);
-    }
     s.scoped_project_id.hash(&mut h);
-    s.project_scope_menu_open.hash(&mut h);
-    s.selected_thread.hash(&mut h);
-    s.sidebar_hovered_thread.hash(&mut h);
-    s.sidebar_hovered_group.hash(&mut h);
-    s.sidebar_dragging_thread.hash(&mut h);
-    s.sidebar_drag_target.hash(&mut h);
-    s.sidebar_snooze_menu_thread.hash(&mut h);
-    s.sidebar_group_menu.hash(&mut h);
-    s.sidebar_thread_menu.hash(&mut h);
-    s.environment.label.hash(&mut h);
-    s.persisted.saved_environments.len().hash(&mut h);
-    s.pending_open_thread.as_ref().map(|p| (&p.server, &p.thread_id)).hash(&mut h);
     s.other_servers.rev().hash(&mut h);
-    s.renaming_thread.hash(&mut h);
-    if s.renaming_thread.is_some() {
-        s.rename_input.hash(&mut h);
-    }
-    s.renaming_group.hash(&mut h);
-    if s.renaming_group.is_some() {
-        s.rename_group_input.hash(&mut h);
-    }
     s.working_shelf_enabled.hash(&mut h);
-    s.working_shelf_open.hash(&mut h);
     s.active_right_panel_side_chat_id().hash(&mut h);
-    hash_unordered(
-        s.expanded_side_chat_parents.len(),
-        &s.expanded_side_chat_parents,
-        &mut h,
-        |p, eh| p.hash(eh),
-    );
-    hash_unordered(
-        s.collapsed_side_chat_parents.len(),
-        &s.collapsed_side_chat_parents,
-        &mut h,
-        |p, ch| p.hash(ch),
-    );
-    s.snoozed_shelf_open.hash(&mut h);
-    s.settled_shelf_open.hash(&mut h);
-    s.archived_shelf_open.hash(&mut h);
-    // Open shelves are sized from the window.
-    let shelf_open = s.working_shelf_open
-        || s.snoozed_shelf_open
-        || s.settled_shelf_open
-        || s.archived_shelf_open;
-    shelf_open.then_some(win_h.to_bits()).hash(&mut h);
-    s.settled_visible_limit.hash(&mut h);
-    std::mem::discriminant(&s.thread_filter).hash(&mut h);
-    s.persisted.recent_searches.hash(&mut h);
     hash_unordered(
         s.thread_completed_unseen.len(),
         &s.thread_completed_unseen,
@@ -1571,18 +1690,6 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
             at.hash(vh);
         },
     );
-    hash_unordered(
-        s.collapsed_groups.len(),
-        &s.collapsed_groups,
-        &mut h,
-        |g, gh| g.hash(gh),
-    );
-    hash_unordered(
-        s.collapsed_projects.len(),
-        &s.collapsed_projects,
-        &mut h,
-        |p, ph| p.hash(ph),
-    );
 
     s.projects.len().hash(&mut h);
     for p in &s.projects {
@@ -1601,7 +1708,7 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
     s.draft_threads.len().hash(&mut h);
     let mut draft_vis_xor = 0u64;
     for id in &s.draft_threads {
-        let mut dh = std::collections::hash_map::DefaultHasher::new();
+        let mut dh = FastHasher::new();
         id.hash(&mut dh);
         s.thread_visible_in_sidebar(id).hash(&mut dh);
         draft_vis_xor ^= dh.finish();
@@ -1611,6 +1718,102 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
     for t in &s.archived_threads {
         hash_thread_shell_meta(t, &mut h);
     }
+    h.finish()
+}
+
+pub(super) fn sidebar_memo_version_with_data(
+    s: &AppState,
+    data_hash: u64,
+    width: f32,
+    win_h: f32,
+    k: &Kit,
+) -> u64 {
+    let mut h = FastHasher::new();
+    data_hash.hash(&mut h);
+    is_dark(k).hash(&mut h);
+    width.to_bits().hash(&mut h);
+    s.connection.is_live().hash(&mut h);
+    s.can("orchestration:operate").hash(&mut h);
+    s.can_organize_threads().hash(&mut h);
+    s.search.hash(&mut h);
+    s.search_cursor.hash(&mut h);
+    s.search_history_open.hash(&mut h);
+    s.thread_search_pending.hash(&mut h);
+    s.thread_search_last_dispatched.hash(&mut h);
+    s.thread_search_error.hash(&mut h);
+    hash_unordered(
+        s.thread_search_matches.len(),
+        &s.thread_search_matches,
+        &mut h,
+        |(tid, m), mh| {
+            tid.hash(mh);
+            m.source.hash(mh);
+            m.snippet.hash(mh);
+            m.message_id.hash(mh);
+            m.quality.map(f64::to_bits).hash(mh);
+        },
+    );
+    s.thread_search_extra_threads.len().hash(&mut h);
+    for thread in &s.thread_search_extra_threads {
+        hash_thread_shell_meta(thread, &mut h);
+    }
+    s.project_scope_menu_open.hash(&mut h);
+    s.selected_thread.hash(&mut h);
+    s.sidebar_hovered_thread.hash(&mut h);
+    s.sidebar_hovered_group.hash(&mut h);
+    s.sidebar_dragging_thread.hash(&mut h);
+    s.sidebar_drag_target.hash(&mut h);
+    s.sidebar_snooze_menu_thread.hash(&mut h);
+    s.sidebar_group_menu.hash(&mut h);
+    s.sidebar_thread_menu.hash(&mut h);
+    s.environment.label.hash(&mut h);
+    s.persisted.saved_environments.len().hash(&mut h);
+    s.pending_open_thread.as_ref().map(|p| (&p.server, &p.thread_id)).hash(&mut h);
+    s.renaming_thread.hash(&mut h);
+    if s.renaming_thread.is_some() {
+        s.rename_input.hash(&mut h);
+    }
+    s.renaming_group.hash(&mut h);
+    if s.renaming_group.is_some() {
+        s.rename_group_input.hash(&mut h);
+    }
+    s.working_shelf_open.hash(&mut h);
+    hash_unordered(
+        s.expanded_side_chat_parents.len(),
+        &s.expanded_side_chat_parents,
+        &mut h,
+        |p, eh| p.hash(eh),
+    );
+    hash_unordered(
+        s.collapsed_side_chat_parents.len(),
+        &s.collapsed_side_chat_parents,
+        &mut h,
+        |p, ch| p.hash(ch),
+    );
+    s.snoozed_shelf_open.hash(&mut h);
+    s.settled_shelf_open.hash(&mut h);
+    s.archived_shelf_open.hash(&mut h);
+    // Open shelves are sized from the window.
+    let shelf_open = s.working_shelf_open
+        || s.snoozed_shelf_open
+        || s.settled_shelf_open
+        || s.archived_shelf_open;
+    shelf_open.then_some(win_h.to_bits()).hash(&mut h);
+    s.settled_visible_limit.hash(&mut h);
+    std::mem::discriminant(&s.thread_filter).hash(&mut h);
+    s.persisted.recent_searches.hash(&mut h);
+    hash_unordered(
+        s.collapsed_groups.len(),
+        &s.collapsed_groups,
+        &mut h,
+        |g, gh| g.hash(gh),
+    );
+    hash_unordered(
+        s.collapsed_projects.len(),
+        &s.collapsed_projects,
+        &mut h,
+        |p, ph| p.hash(ph),
+    );
 
     let now_secs = s.clock_now_secs();
     if sidebar_shows_seconds(s, now_secs) {
@@ -1630,7 +1833,7 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
                 None
             };
             if let Some(start) = start {
-                let mut eh = std::collections::hash_map::DefaultHasher::new();
+                let mut eh = FastHasher::new();
                 t.id.hash(&mut eh);
                 ((now_secs - start).max(0) / 60).hash(&mut eh);
                 elapsed_xor ^= eh.finish();
@@ -1641,8 +1844,14 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
     h.finish()
 }
 
+#[cfg(test)]
+pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit) -> u64 {
+    sidebar_memo_version_with_data(s, sidebar_data_hash(s), width, win_h, k)
+}
+
 pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
-    let version = sidebar_memo_version(s, width, win_h, k);
+    let data_hash = sidebar_data_hash(s);
+    let version = sidebar_memo_version_with_data(s, data_hash, width, win_h, k);
     memo("sidebar-shell", version, || {
         let inner = if s.boring_sidebar_enabled {
             col()
@@ -1657,7 +1866,7 @@ pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
                 .w_full()
                 .h_full()
                 .min_h(0.0)
-                .child(build_lab_sidebar(s, width, win_h, k))
+                .child(build_lab_sidebar(s, width, data_hash, win_h, k))
         };
         col().w_full().h_full().min_h(0.0).child(inner)
     })

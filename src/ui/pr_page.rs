@@ -409,13 +409,15 @@ impl<'a> PrThreadLookup<'a> {
 
 pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
     let c = &k.c;
-    let thread_lookup = PrThreadLookup::build(s);
+    let thread_lookup_cell = std::cell::OnceCell::new();
+    let thread_lookup = || thread_lookup_cell.get_or_init(|| PrThreadLookup::build(s));
     let mut list = col().w_full().px(8.0).pb(8.0).gap(1.0);
     let sections = open_pr_sections(s);
     if sections.is_empty() {
         list = list.child(queue_empty(s, k));
     }
     for (section, prs) in sections {
+        let lookup = thread_lookup();
         match section {
             PrSectionKind::Lane(lane) => {
                 list = list.child(
@@ -432,7 +434,7 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                         .child(text(prs.len().to_string()).font(k.ty.small).color(c.text_faint)),
                 );
                 for pr in prs {
-                    list = list.child(queue_row(s, pr, lane, thread_lookup.best_for(s, pr), k));
+                    list = list.child(queue_row(s, pr, lane, lookup.best_for(s, pr), k));
                 }
             }
             PrSectionKind::Project { id, title } => {
@@ -454,7 +456,7 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                         s,
                         pr,
                         classify_pr_lane(s, pr),
-                        thread_lookup.best_for(s, pr),
+                        lookup.best_for(s, pr),
                         k,
                     ));
                 }
@@ -465,7 +467,7 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                         s,
                         pr,
                         classify_pr_lane(s, pr),
-                        thread_lookup.best_for(s, pr),
+                        lookup.best_for(s, pr),
                         k,
                     ));
                 }
@@ -504,12 +506,13 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                 .child(text(counts).font(k.ty.small).color(c.text_faint)),
         );
         if shown {
+            let lookup = thread_lookup();
             for pr in done {
                 list = list.child(queue_row(
                     s,
                     pr,
                     classify_pr_lane(s, pr),
-                    thread_lookup.best_for(s, pr),
+                    lookup.best_for(s, pr),
                     k,
                 ));
             }
