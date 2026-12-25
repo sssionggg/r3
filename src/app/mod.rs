@@ -201,6 +201,28 @@ macro_rules! define_app_state {
     (@val $init:expr) => { $init };
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WorkingThreadEntry {
+    pub idx: usize,
+    pub is_busy: bool,
+    pub has_bg_tasks: bool,
+    pub start_secs: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OtherWorkingEntry {
+    pub id: String,
+    pub start_secs: Option<i64>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkingTimerCache {
+    pub key: (u64, u64, u64),
+    pub main: Vec<WorkingThreadEntry>,
+    pub archived: Vec<WorkingThreadEntry>,
+    pub other: Vec<OtherWorkingEntry>,
+}
+
 define_app_state! {
 pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub bridge: Option<ServerBridge>,
@@ -220,10 +242,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub providers: Vec<ServerProvider>,
     pub default_models: DefaultModels,
     pub model_capability_profiles: HashMap<String, Vec<ProviderOptionDescriptor>>,
-    pub projects: Vec<ProjectShell>,
-    pub threads: Vec<ThreadShell>,
-    pub archived_threads: Vec<ThreadShell>,
-    pub timelines: HashMap<String, Vec<TimelineItem>>,
+    pub projects: crate::tracked::TrackedVec<ProjectShell>,
+    pub threads: crate::tracked::TrackedVec<ThreadShell>,
+    pub archived_threads: crate::tracked::TrackedVec<ThreadShell>,
+    pub timelines: crate::tracked::TrackedMap<String, crate::tracked::TrackedVec<TimelineItem>>,
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
     /// Live `projection.subagents` records per parent thread (reconciles inline subagent rows & side pane headers).
     pub thread_subagents: HashMap<String, Vec<crate::protocol::ProjectedSubagent>>,
@@ -232,6 +254,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_diffs: HashMap<String, String>,
     /// Checkpoint patches only belong to the thread displayed in the diff panel.
     diff_thread: Option<String>,
+    /// True when diff inputs changed while the Diff panel was hidden and `diff_state` still needs rebuilding.
+    pub(super) diff_dirty: bool,
     pub diff_scope: DiffScope,
     pub diff_commits: DiffCommits,
     pub files_find: panels::InlineFind<usize>,
@@ -465,10 +489,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// The pull request that the open question is about closing.
     pr_confirm_close: Option<String>,
     pub pr_viewers: HashMap<String, String>,
-    pub pull_requests: Vec<PullRequestEntry>,
+    pub pull_requests: crate::tracked::TrackedVec<PullRequestEntry>,
     pub(super) pr_project_index: std::cell::RefCell<Option<(u64, panels::PrProjectIndex)>>,
     pub(super) pr_project_index_pinned: Cell<bool>,
-    pub issues: Vec<IssueEntry>,
+    pub issues: crate::tracked::TrackedVec<IssueEntry>,
     /// The issue open on the page.
     pub issue_view: Option<IssueView>,
     /// What loaded of the issues opened so far, by `issue_key`.
@@ -551,11 +575,14 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// `active:{group}`.
     pub renaming_group: Option<String>,
     pub rename_group_input: TextEdit,
-    pub thread_completed_unseen: HashSet<String>,
+    pub thread_completed_unseen: crate::tracked::TrackedSet<String>,
     /// Local wall-clock UTC timestamp when each thread was observed transitioning from
     /// working/waiting to done, ensuring completed threads/groups/projects always rise to the top
     /// even across server clock skew or missing `latestRunCompletedAt` fields.
-    pub observed_completed_at: HashMap<String, String>,
+    pub observed_completed_at: crate::tracked::TrackedMap<String, String>,
+    pub(crate) working_timer_cache: RefCell<WorkingTimerCache>,
+    pub(super) dock_badge_cache_key: Option<(bool, u64, u64, u64, u64)>,
+    pub(super) window_title_cache_key: Option<(WorkspaceTab, Option<String>, u64, u64, u64)>,
     pub thread_workspace_card_open: bool = true,
     /// Whether the chat stage has room for the Thread Details card beside the conversation.
     /// The view sets it on every render.
@@ -647,6 +674,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub attachment_raw_order: std::collections::VecDeque<String>,
     pub image_lightbox: Option<ImageLightboxState>,
     pub requested_asset_previews: HashSet<String>,
+    pub(super) media_prefetched_rev: HashMap<String, (u64, bool)>,
     pub html_views: HashMap<String, InlineHtmlView>,
     pub requested_html_artifacts: HashSet<String>,
     pub composer_attachments: Vec<ComposerAttachment>,
@@ -1253,14 +1281,19 @@ impl AppState {
         self.auth_access = demo.auth_access;
         self.peer_links = demo.peer_links;
         self.providers = demo.providers;
-        self.projects = demo.projects;
+        self.projects = demo.projects.into();
         self.scratch_workspace_root = Some("~/scratch".to_owned());
-        self.threads = demo.threads;
+        self.threads = demo.threads.into();
         self.archived_threads.clear();
-        self.timelines = demo.timelines;
+        self.timelines = demo
+            .timelines
+            .into_iter()
+            .map(|(id, items)| (id, items.into()))
+            .collect();
         self.thread_diffs = demo.thread_diffs;
         self.diff_state = initial_diff;
         self.diff_thread = selected_thread.clone();
+        self.diff_dirty = false;
         self.selected_thread = selected_thread;
         self.file_entries = demo.files;
         self.selected_file = initial_file;
@@ -1268,7 +1301,7 @@ impl AppState {
         self.file_editor = TextEdit::new(initial_file_contents.as_ref());
         self.selected_file_contents = initial_file_contents;
         self.demo_file_contents = demo.file_contents;
-        self.pull_requests = demo.pull_requests;
+        self.pull_requests = demo.pull_requests.into();
         self.pr_viewers.clear();
         self.pr_viewers.insert("github.com".to_owned(), "octocat".to_owned());
         self.issue_details = demo
@@ -1276,7 +1309,7 @@ impl AppState {
             .into_iter()
             .map(|detail| (issue_detail::issue_key(&detail.summary), detail))
             .collect();
-        self.issues = demo.issues;
+        self.issues = demo.issues.into();
         self.workflows = demo.workflows;
         self.workflows_feed = FeedState::Ready;
         self.scheduled_tasks = demo.scheduled_tasks;
@@ -1858,6 +1891,72 @@ impl AppState {
         }
     }
 
+    pub(crate) fn working_timer_cache(&self) -> std::cell::Ref<'_, WorkingTimerCache> {
+        let key = (
+            self.threads.rev(),
+            self.archived_threads.rev(),
+            self.other_servers.rev(),
+        );
+        {
+            let mut cache = self.working_timer_cache.borrow_mut();
+            if cache.key != key {
+                cache.key = key;
+                cache.main.clear();
+                for (idx, t) in self.threads.iter().enumerate() {
+                    if !t.is_working_or_waiting() {
+                        continue;
+                    }
+                    let start_secs = if t.is_waiting() {
+                        t.waiting_started_secs()
+                    } else {
+                        t.working_started_secs()
+                    };
+                    cache.main.push(WorkingThreadEntry {
+                        idx,
+                        is_busy: t.is_busy(),
+                        has_bg_tasks: !t.pending_background_tasks.is_empty(),
+                        start_secs,
+                    });
+                }
+                cache.archived.clear();
+                for (idx, t) in self.archived_threads.iter().enumerate() {
+                    if !t.is_working_or_waiting() {
+                        continue;
+                    }
+                    let start_secs = if t.is_waiting() {
+                        t.waiting_started_secs()
+                    } else {
+                        t.working_started_secs()
+                    };
+                    cache.archived.push(WorkingThreadEntry {
+                        idx,
+                        is_busy: t.is_busy(),
+                        has_bg_tasks: !t.pending_background_tasks.is_empty(),
+                        start_secs,
+                    });
+                }
+                cache.other.clear();
+                for other in self.other_servers.list() {
+                    for t in &other.threads {
+                        if !t.is_working_or_waiting() {
+                            continue;
+                        }
+                        let start_secs = if t.is_waiting() {
+                            t.waiting_started_secs()
+                        } else {
+                            t.working_started_secs()
+                        };
+                        cache.other.push(OtherWorkingEntry {
+                            id: t.id.clone(),
+                            start_secs,
+                        });
+                    }
+                }
+            }
+        }
+        self.working_timer_cache.borrow()
+    }
+
     /// Refreshes `Working <elapsed>` / `Waiting <elapsed>` / `Working for <Xm Ys>` timers on
     /// exact second boundaries (or exact `start + 60s` minute boundaries when all busy threads are
     /// at least 60s and no timeline header displays seconds), scheduling `tx.wake_after` so Rune
@@ -1869,39 +1968,36 @@ impl AppState {
         let mut needs_1hz = false;
         let mut next_minute_change_secs: Option<i64> = None;
 
-        for t in &self.threads {
-            if !t.is_working_or_waiting() {
-                continue;
-            }
-            any_active = true;
-            let start = if t.is_waiting() {
-                t.waiting_started_secs()
-            } else {
-                t.working_started_secs()
-            };
-            let actively_read_live =
-                (t.is_busy() || !t.pending_background_tasks.is_empty())
-                    && self.is_thread_actively_read(&t.id);
-            match start {
-                Some(s) if (now_secs - s) < 60 => {
-                    needs_1hz = true;
-                }
-                Some(_) if actively_read_live => {
-                    // Active timeline header shows `Working for Xm Ys` and `Waiting · ... 2m 30s`
-                    // with 1-second resolution.
-                    needs_1hz = true;
-                }
-                Some(s) => {
-                    let elapsed = (now_secs - s).max(0);
-                    let next_flip = s + ((elapsed / 60) + 1) * 60;
-                    next_minute_change_secs = Some(match next_minute_change_secs {
-                        Some(cur) => cur.min(next_flip),
-                        None => next_flip,
-                    });
-                }
-                None => {
-                    if actively_read_live {
+        {
+            let cache = self.working_timer_cache();
+            for entry in &cache.main {
+                let Some(t) = self.threads.get(entry.idx) else {
+                    continue;
+                };
+                any_active = true;
+                let actively_read_live =
+                    (entry.is_busy || entry.has_bg_tasks) && self.is_thread_actively_read(&t.id);
+                match entry.start_secs {
+                    Some(s) if (now_secs - s) < 60 => {
                         needs_1hz = true;
+                    }
+                    Some(_) if actively_read_live => {
+                        // Active timeline header shows `Working for Xm Ys` and `Waiting · ... 2m 30s`
+                        // with 1-second resolution.
+                        needs_1hz = true;
+                    }
+                    Some(s) => {
+                        let elapsed = (now_secs - s).max(0);
+                        let next_flip = s + ((elapsed / 60) + 1) * 60;
+                        next_minute_change_secs = Some(match next_minute_change_secs {
+                            Some(cur) => cur.min(next_flip),
+                            None => next_flip,
+                        });
+                    }
+                    None => {
+                        if actively_read_live {
+                            needs_1hz = true;
+                        }
                     }
                 }
             }
@@ -1961,16 +2057,10 @@ impl AppState {
             // OR the wall-clock minute changes.
             let prev = self.last_working_tick_sec;
             (now_secs / 60) != (prev / 60)
-                || self.threads.iter().any(|t| {
-                    if !t.is_working_or_waiting() {
-                        return false;
-                    }
-                    let start = if t.is_waiting() {
-                        t.waiting_started_secs()
-                    } else {
-                        t.working_started_secs()
-                    };
-                    start.is_some_and(|s| ((now_secs - s) / 60) != ((prev - s) / 60))
+                || self.working_timer_cache().main.iter().any(|entry| {
+                    entry
+                        .start_secs
+                        .is_some_and(|s| ((now_secs - s) / 60) != ((prev - s) / 60))
                 })
         };
         if changed {
@@ -2007,20 +2097,20 @@ impl AppState {
             self.environment.label = cache.environment_label;
         }
         if self.projects.is_empty() && !cache.projects.is_empty() {
-            self.projects = cache.projects;
+            self.projects = cache.projects.into();
         }
         if self.threads.is_empty() && !cache.threads.is_empty() {
-            self.threads = cache.threads;
+            self.threads = cache.threads.into();
             self.selected_thread = pick_initial_thread(&self.threads).map(|t| t.id.clone());
         }
         if self.pull_requests.is_empty() && !cache.pull_requests.is_empty() {
-            self.pull_requests = cache.pull_requests;
+            self.pull_requests = cache.pull_requests.into();
         }
         if self.pr_viewers.is_empty() && !cache.pr_viewers.is_empty() {
             self.pr_viewers = cache.pr_viewers;
         }
         if self.issues.is_empty() && !cache.issues.is_empty() {
-            self.issues = cache.issues;
+            self.issues = cache.issues.into();
         }
         self.show_queued_changes();
         self.restore_drafts();
@@ -2082,7 +2172,19 @@ impl AppState {
     /// Syncs the native macOS Dock / taskbar badge: hidden while any app window has focus,
     /// showing `dock_badge_count()` when unfocused. Deduplicates OS calls.
     pub fn sync_dock_badge(&mut self) {
-        let target = if self.any_window_focused() {
+        let focused = self.any_window_focused();
+        let cache_key = (
+            focused,
+            self.threads.rev(),
+            self.thread_completed_unseen.rev(),
+            self.other_servers.rev(),
+            self.persisted.thread_last_visited_at.rev(),
+        );
+        if self.dock_badge_cache_key == Some(cache_key) {
+            return;
+        }
+        self.dock_badge_cache_key = Some(cache_key);
+        let target = if focused {
             None
         } else {
             let n = self.dock_badge_count();
@@ -2495,7 +2597,7 @@ impl AppState {
         let cache = WarmWorkspaceCache {
             environment_id: self.environment.environment_id.clone(),
             environment_label: self.environment.label.clone(),
-            projects: self.projects.clone(),
+            projects: self.projects.to_vec(),
             // Threads that aren't on the server are kept with their drafts.
             // Strip message preview text so warm-cache.json retains metadata only.
             threads: self
@@ -2508,9 +2610,9 @@ impl AppState {
                     shell
                 })
                 .collect(),
-            pull_requests: self.pull_requests.clone(),
+            pull_requests: self.pull_requests.to_vec(),
             pr_viewers: self.pr_viewers.clone(),
-            issues: self.issues.clone(),
+            issues: self.issues.to_vec(),
             cached_server_config: None,
         };
         save_warm_cache_async(cache);
@@ -2925,7 +3027,10 @@ impl AppState {
         let Some(id) = self.selected_thread.as_deref() else {
             return &[];
         };
-        self.timelines.get(id).map(Vec::as_slice).unwrap_or(&[])
+        self.timelines
+            .get(id)
+            .map(crate::tracked::TrackedVec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The agent on the server that a thread with this model runs on.

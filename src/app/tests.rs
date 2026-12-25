@@ -469,7 +469,8 @@ fn renders_orphan_threads_and_hides_subagents_in_sidebar() {
             updated_at: "2026-12-18T05:00:00Z".to_owned(),
             ..test_thread("thread:subagent:1", "proj-missing", "Hidden subagent")
         },
-    ];
+    ]
+    .into();
 
     let env = Env {
         system_dark: true,
@@ -1398,7 +1399,8 @@ fn working_shelf_order_stays_stable_when_updated_at_streams() {
             updated_at: "2026-12-18T01:31:00Z".to_owned(),
             ..test_thread("w-3", "p1", "Third started")
         },
-    ];
+    ]
+    .into();
 
     let before: Vec<&str> = state
         .lab_working_threads()
@@ -2428,7 +2430,8 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
             state: "closed".to_owned(),
             ..test_pr("proj-billing", "acme/billing-api", 201, "Closed experimental draft")
         },
-    ];
+    ]
+    .into();
     state.switch_tab(WorkspaceTab::PullRequests);
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
@@ -2591,7 +2594,8 @@ fn pull_request_page_answers_comments_on_the_code_and_moves_on_after_a_merge() {
         pr(1, "changes-requested"),
         pr(2, "approved"),
         pr(3, "approved"),
-    ];
+    ]
+    .into();
     state.switch_tab(WorkspaceTab::PullRequests);
     let mut rt = mount(state);
 
@@ -3749,7 +3753,7 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
         });
     });
     assert_eq!(
-        rt.state.timelines.get(&draft_id).map(Vec::len),
+        rt.state.timelines.get(&draft_id).map(|v| v.len()),
         Some(1),
         "optimistic local user message must survive a concurrent empty snapshot"
     );
@@ -6846,7 +6850,8 @@ fn pr_page_filters_by_project_author_status_and_search_tokens() {
             viewer_review_requested: false,
             ..test_pr("proj-billing", "acme/billing-api", 303, "Other teammate PR without review request")
         },
-    ];
+    ]
+    .into();
     state.switch_tab(WorkspaceTab::PullRequests);
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
@@ -6939,7 +6944,8 @@ fn pr_page_excludes_umbrella_catch_all_project_and_filters_external_prs_by_repo(
             viewer_review_requested: true,
             ..test_pr("proj-home", "acme/legacy-svn", 25105, "Untracked external legacy PR")
         },
-    ];
+    ]
+    .into();
     state.switch_tab(WorkspaceTab::PullRequests);
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
@@ -6994,7 +7000,7 @@ fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
         base_branch: "main".to_owned(),
         ..test_pr("proj-t3code", "acme/t3code", 777, "Tighten retry backoff")
     };
-    state.pull_requests = vec![unlinked_pr.clone()];
+    state.pull_requests = vec![unlinked_pr.clone()].into();
     state.switch_tab(WorkspaceTab::PullRequests);
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
@@ -7093,7 +7099,7 @@ fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
         .state
         .timelines
         .get(&first_tid)
-        .map_or(0, Vec::len);
+        .map_or(0, |v| v.len());
     rt.update(crate::ui::pr_page::start_agent_in_background);
     rt.frame(5.0 / 60.0);
     assert_eq!(
@@ -7111,7 +7117,7 @@ fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
         "background follow-up must start running in the remembered thread"
     );
     assert_eq!(
-        rt.state.timelines.get(&first_tid).map_or(0, Vec::len),
+        rt.state.timelines.get(&first_tid).map_or(0, |v| v.len()),
         msgs_before + 1,
         "background follow-up must append the UserMessage to the remembered thread"
     );
@@ -8745,7 +8751,8 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
             mergeability: "mergeable".to_owned(),
             ..test_pr("", "acme/orders-core-rs", 505, "")
         },
-    ];
+    ]
+    .into();
 
     let (ic_conflict, col_conflict, lbl_conflict) =
         pr_health_visual(&state, None, &make_pr(501, "open", false), &k);
@@ -9524,7 +9531,7 @@ fn stacked_pr_merge_uses_stack_heads_filters_merge_methods_and_blocks_draft_laye
         checks_state: Some("passing".to_owned()),
         ..test_pr(&project_id, "acme/core", 102, "feat: stack layer 2")
     };
-    state.pull_requests = vec![pr1, pr2.clone()];
+    state.pull_requests = vec![pr1, pr2.clone()].into();
 
     let env = Env {
         system_dark: true,
@@ -11280,7 +11287,7 @@ fn pr_page_cmd_enter_starts_an_agent_and_enter_only_writes_its_prompt() {
     };
     let pr1 = make_pr(901, "Fix conflicts with Enter");
     let pr2 = make_pr(902, "Fix conflicts with Cmd+Enter");
-    state.pull_requests = vec![pr1.clone(), pr2.clone()];
+    state.pull_requests = vec![pr1.clone(), pr2.clone()].into();
     state.switch_tab(WorkspaceTab::PullRequests);
     state.open_pull_request_entry(&pr1);
     let initial_threads = state.threads.len();
@@ -11343,7 +11350,7 @@ fn pr_page_cmd_enter_starts_an_agent_and_enter_only_writes_its_prompt() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     let draft = rt.state.selected_thread.clone().expect("a thread to send it in");
     assert!(rt.state.composer.text.contains("902"), "{}", rt.state.composer.text);
-    assert!(rt.state.timelines.get(&draft).is_none_or(Vec::is_empty), "nothing was sent");
+    assert!(rt.state.timelines.get(&draft).is_none_or(|v| v.is_empty()), "nothing was sent");
     assert!(
         rt.state.thread_by_id(&draft).is_some_and(|t| !t.is_busy()),
         "no agent may run before the user sends the prompt"
@@ -11571,7 +11578,8 @@ fn sidebar_drag_reorders_threads_group_members_whole_groups_and_pins_with_undo()
         make_thread("a3", "Alpha Three", "2026-12-23T09:10:00Z", Some(grp_alpha.clone()), None, false),
         make_thread("s1", "Standalone One", "2026-12-23T09:05:00Z", None, None, false),
         make_thread("s2", "Standalone Two", "2026-12-23T09:00:00Z", None, None, false),
-    ];
+    ]
+    .into();
     state.selected_thread = Some("a1".to_owned());
 
     let mut rt = Runtime::new(state, view, (1280.0, 900.0), Env::new(true, 1.0));

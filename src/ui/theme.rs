@@ -1913,11 +1913,13 @@ pub fn diff_kit(k: &Kit) -> Kit {
 
 /// The kit for a file in a pane. The kit gives line numbers a band of the card color that stops
 /// under the last line: they sit on the pane instead.
-pub fn code_kit(k: &Kit) -> Kit {
-    let mut k = k.clone();
-    k.c.layer_01 = k.c.bg_deep;
-    k.c.border_muted = Color::TRANSPARENT;
-    k
+pub fn code_kit(k: &Kit) -> std::rc::Rc<Kit> {
+    crate::ui::custom::derived_kit_rc(k, 1, |k| {
+        let mut k = k.clone();
+        k.c.layer_01 = k.c.bg_deep;
+        k.c.border_muted = Color::TRANSPARENT;
+        k
+    })
 }
 
 /// The box of a checkbox whose whole row can be pressed.

@@ -48,6 +48,7 @@ pub struct Look {
     /// Whether any rule asks what an element is inside of.
     needs_path: bool,
     kits: RefCell<[Option<Rc<Kit>>; 2]>,
+    derived_kits: RefCell<[[Option<Rc<Kit>>; 2]; 3]>,
 }
 
 struct Ready {
@@ -89,6 +90,7 @@ impl Look {
             loose,
             spec,
             kits: RefCell::new([None, None]),
+            derived_kits: RefCell::new([[None, None], [None, None], [None, None]]),
         }
     }
 
@@ -113,39 +115,66 @@ impl Look {
         }))
     }
 
-    /// The rules for an element, in the order they apply.
-    fn rules_for(&self, e: &El, key: Option<&str>, scene: &Scene<'_>) -> Vec<usize> {
+    fn derived_kit_rc(&self, k: &Kit, slot: usize, build: impl FnOnce(&Kit) -> Kit) -> Rc<Kit> {
+        let dark = crate::ui::theme::is_dark(k);
+        let base = self.kit_rc(dark);
+        if !std::ptr::eq(k, Rc::as_ptr(&base)) {
+            return Rc::new(build(k));
+        }
+        let mut cache = self.derived_kits.borrow_mut();
+        Rc::clone(cache[slot][usize::from(dark)].get_or_insert_with(|| Rc::new(build(&base))))
+    }
+
+    /// Collects the rules for an element, in the order they apply, reusing `scratch`.
+    fn collect_rules_into(&self, e: &El, key: Option<&str>, scene: &Scene<'_>, scratch: &mut Vec<usize>) {
+        scratch.clear();
         let exact = key.and_then(|k| self.exact.get(k));
         if exact.is_none() && self.loose.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut found: Vec<usize> = exact.cloned().unwrap_or_default();
-        found.extend(&self.loose);
-        found.retain(|i| self.rules[*i].fits(e, key, scene));
-        found.sort_unstable();
-        found
+        if let Some(exact) = exact {
+            scratch.extend_from_slice(exact);
+        }
+        scratch.extend_from_slice(&self.loose);
+        scratch.retain(|i| self.rules[*i].fits(e, key, scene));
+        scratch.sort_unstable();
     }
 
     /// Changes `e` and what is inside it. Returns whether a rule hides it.
-    fn dress(&self, e: &mut El, key: Option<&str>, scene: &mut Scene<'_>, words: &Style) -> bool {
-        if key.is_some_and(is_protected) {
-            return false;
-        }
-        let found = self.rules_for(e, key, scene);
+    fn dress(
+        &self,
+        e: &mut El,
+        key_override: Option<&str>,
+        scene: &mut Scene<'_>,
+        scratch: &mut Vec<usize>,
+        words: &Style,
+    ) -> bool {
         let mut style = Style::default();
-        for i in found {
-            let ready = &self.rules[i];
-            style.overlay(&ready.rule.set);
-            if ready.rule.place.is_none() {
-                ready.met.set(true);
+        let path_push: Option<String> = {
+            let key = key_override.or(e.key.as_deref());
+            if key.is_some_and(is_protected) {
+                return false;
             }
-        }
-        if style.hide == Some(true)
-            && !key.is_some_and(is_structural)
-            && !holds_protected(e)
-        {
-            return true;
-        }
+            self.collect_rules_into(e, key, scene, scratch);
+            for &i in scratch.iter() {
+                let ready = &self.rules[i];
+                style.overlay(&ready.rule.set);
+                if ready.rule.place.is_none() {
+                    ready.met.set(true);
+                }
+            }
+            if style.hide == Some(true)
+                && !key.is_some_and(is_structural)
+                && !holds_protected(e)
+            {
+                return true;
+            }
+            if self.needs_path {
+                key.map(str::to_owned)
+            } else {
+                None
+            }
+        };
 
         let mut inherited = Cow::Borrowed(words);
         if style.has_text() {
@@ -154,18 +183,20 @@ impl Look {
         set_words(e, &inherited, scene.k);
         set_box(e, &style, scene.k);
 
-        if let Some(key) = key.filter(|_| self.needs_path) {
-            scene.path.push(key.to_owned());
-        }
+        let pushed_path = if let Some(key) = path_push {
+            scene.path.push(key);
+            true
+        } else {
+            false
+        };
         let mut i = 0;
         let all = e.children.len();
         while i < e.children.len() {
-            let child_key = e.children[i].key.as_deref().map(str::to_owned);
             let hidden = if e.children[i].memo_children().is_some() {
                 // Dressed when it was built; only its parent can take it out.
-                self.hides(&e.children[i], child_key.as_deref(), scene)
+                self.hides(&e.children[i], e.children[i].key.as_deref(), scene, scratch)
             } else {
-                self.dress(&mut e.children[i], child_key.as_deref(), scene, &inherited)
+                self.dress(&mut e.children[i], None, scene, scratch, &inherited)
             };
             if hidden {
                 e.children.remove(i);
@@ -178,20 +209,28 @@ impl Look {
         if e.children.len() < all && e.children.iter().all(is_line) {
             e.children.clear();
         }
-        if key.is_some() && self.needs_path {
+        if pushed_path {
             scene.path.pop();
         }
         false
     }
 
-    fn hides(&self, e: &El, key: Option<&str>, scene: &Scene<'_>) -> bool {
-        !key.is_some_and(|k| is_protected(k) || is_structural(k))
-            && self
-                .rules_for(e, key, scene)
-                .into_iter()
-                .filter_map(|i| self.rules[i].rule.set.hide)
-                .next_back()
-                == Some(true)
+    fn hides(
+        &self,
+        e: &El,
+        key: Option<&str>,
+        scene: &Scene<'_>,
+        scratch: &mut Vec<usize>,
+    ) -> bool {
+        if key.is_some_and(|k| is_protected(k) || is_structural(k)) {
+            return false;
+        }
+        self.collect_rules_into(e, key, scene, scratch);
+        scratch
+            .iter()
+            .filter_map(|&i| self.rules[i].rule.set.hide)
+            .next_back()
+            == Some(true)
             && !holds_protected(e)
     }
 
@@ -213,11 +252,11 @@ impl Look {
                 }
             }
         }
-        let own = e.key.as_deref().map(str::to_owned);
-        if key.or(own.as_deref()).is_some_and(is_protected) {
+        if key.or(e.key.as_deref()).is_some_and(is_protected) {
             return e;
         }
-        if self.dress(&mut e, key.or(own.as_deref()), &mut scene, &words) {
+        let mut scratch = Vec::new();
+        if self.dress(&mut e, key, &mut scene, &mut scratch, &words) {
             return el();
         }
         self.move_rules(&mut e, false);
@@ -605,6 +644,29 @@ fn active() -> Option<(Rc<Look>, Rc<Kit>)> {
     })
 }
 
+/// Returns the active frame's `Rc<Kit>` when `k` points to it, avoiding per-frame `Kit` clones.
+pub(crate) fn base_kit_rc(k: &Kit) -> Rc<Kit> {
+    ACTIVE.with_borrow(|active| {
+        if let Some((_, kit)) = active.as_ref()
+            && std::ptr::eq(k, Rc::as_ptr(kit))
+        {
+            return Rc::clone(kit);
+        }
+        Rc::new(k.clone())
+    })
+}
+
+/// Returns a cached derived `Rc<Kit>` stored on the active `Look` when `k` matches the active
+/// frame's kit, falling back to `build(k)` for standalone test kits.
+pub(crate) fn derived_kit_rc(k: &Kit, slot: usize, build: impl FnOnce(&Kit) -> Kit) -> Rc<Kit> {
+    ACTIVE.with_borrow(|active| {
+        if let Some((look, _)) = active.as_ref() {
+            return look.derived_kit_rc(k, slot, build);
+        }
+        Rc::new(build(k))
+    })
+}
+
 /// The keys around a memoized part. It is built before the elements it goes in, so it can't see
 /// them by itself.
 fn surroundings(id: &str) -> &'static [&'static str] {
@@ -624,6 +686,13 @@ fn surroundings(id: &str) -> &'static [&'static str] {
             "workspace-main",
             "chat-main-column",
             "timeline-content",
+        ],
+        "usage-hero-left" | "usage-totals" | "usage-shares" | "usage-breakdown-table" => &[
+            "rail-content",
+            "split",
+            "usage-workspace",
+            "usage-area",
+            "usage-scroll",
         ],
         _ => &["rail-content", "split"],
     }
@@ -651,9 +720,14 @@ pub fn list_row(list: &str, key: &str, row: El) -> El {
     let inside = surroundings(key);
     if row.memo_children().is_some() {
         // Dressed when it was built, so all that is left is to take it out.
-        let path = inside.iter().map(|s| (*s).to_owned()).collect();
+        let path = if look.needs_path {
+            inside.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
         let scene = Scene { k: &kit, page: PAGE.get(), path };
-        return if look.hides(&row, Some(key), &scene) { el() } else { row };
+        let mut scratch = Vec::new();
+        return if look.hides(&row, Some(key), &scene, &mut scratch) { el() } else { row };
     }
     // Some rows only put room around the part the key is for.
     let wraps = row.children.iter().any(|e| e.key.as_deref() == Some(key));

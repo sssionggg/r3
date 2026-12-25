@@ -152,7 +152,7 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let items = s
         .timelines
         .get(thread_id)
-        .map(Vec::as_slice)
+        .map(crate::tracked::TrackedVec::as_slice)
         .unwrap_or(&[]);
     let scroll_key = format!("popout-scroll/{thread_id}");
     let feed_w = (cx.window_size().0 - 40.0).max(200.0).floor();

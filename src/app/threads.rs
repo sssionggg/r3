@@ -1252,7 +1252,7 @@ impl AppState {
         self.sync_worktree_setup_subscription(&thread_id);
         self.request_focus_composer();
         self.sync_right_panel_pane();
-        self.rebuild_diff_state();
+        self.mark_diff_dirty();
         self.prefetch_thread_media(&thread_id);
         self.ensure_active_workspace_snapshot(false);
         let is_local_draft = self.draft_threads.contains(&thread_id);

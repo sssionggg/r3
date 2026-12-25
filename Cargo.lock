@@ -1325,6 +1325,7 @@ dependencies = [
  "rune-notify",
  "rune-objc",
  "rune-psychoscript",
+ "rustix",
  "serde",
  "serde_json",
  "tungstenite",

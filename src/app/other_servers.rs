@@ -620,7 +620,7 @@ impl AppState {
         }
         let mut server = OtherServer::new(left.environment_id.clone(), left.label.clone());
         server.tracks_visits = self.server_tracks_visits();
-        server.projects = self.projects.clone();
+        server.projects = self.projects.to_vec();
         server.threads = self
             .threads
             .iter()

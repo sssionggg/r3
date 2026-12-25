@@ -7,7 +7,6 @@
 //! replaces.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use super::AppState;
 use super::types::{contains_ignore_ascii_case, thread_find_item_match};
@@ -60,12 +59,16 @@ impl ItemDetail {
 
 #[derive(Default)]
 pub struct ItemDetails {
-    by_item: HashMap<String, ItemDetail>,
+    by_item: crate::tracked::TrackedMap<String, ItemDetail>,
 }
 
 impl ItemDetails {
     pub fn get(&self, item_id: &str) -> Option<&ItemDetail> {
         self.by_item.get(item_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_item.is_empty()
     }
 }
 
@@ -244,8 +247,8 @@ impl AppState {
             }
             Err(error) => detail.status = DetailStatus::Failed(error),
         }
-        if detail.in_diff && self.is_diff_visible() {
-            self.rebuild_diff_state();
+        if detail.in_diff {
+            self.mark_diff_dirty();
         }
     }
 

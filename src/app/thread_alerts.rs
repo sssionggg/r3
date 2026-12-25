@@ -341,13 +341,13 @@ impl AppState {
             Why::Finished => "Finished".to_owned(),
             Why::NeedsYou => {
                 let own = asks(thread).filter(|_| thread.is_waiting_on_user());
-                let threads = server.map_or(&self.threads, |s| &s.threads);
+                let threads = server.map_or(self.threads.as_slice(), |s| s.threads.as_slice());
                 let child = || asks(child_asks_among(threads).get(thread_id)?);
                 let Some((_, what)) = own.or_else(child).or_else(|| asks(thread)) else { return };
                 what
             }
         };
-        let projects = server.map_or(&self.projects, |s| &s.projects);
+        let projects = server.map_or(self.projects.as_slice(), |s| s.projects.as_slice());
         let project = projects.iter().find(|p| p.id == thread.project_id);
         let project = project.map(|p| single_line_title(&p.title)).filter(|p| !p.trim().is_empty());
         let at_server = server.map(|s| single_line_title(&s.label));

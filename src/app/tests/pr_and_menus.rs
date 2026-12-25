@@ -480,7 +480,8 @@ fn pr_and_issues_filters_show_only_tracked_projects_and_allow_forks() {
             project_title: "legacy-app".to_owned(),
             ..test_pr("proj-archived", "acme/legacy-app", 42, "Archived PR")
         },
-    ];
+    ]
+    .into();
     state.issues = vec![
         IssueEntry {
             project_id: "proj-t3code".to_owned(),
@@ -504,7 +505,8 @@ fn pr_and_issues_filters_show_only_tracked_projects_and_allow_forks() {
             url: "https://github.com/acme/untracked-svc/issues/8".to_owned(),
             ..Default::default()
         },
-    ];
+    ]
+    .into();
     state.switch_tab(WorkspaceTab::PullRequests);
 
     assert!(
@@ -583,7 +585,7 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
     let mut pr200 = mk("proj-t3code", "t3tools/t3code", 200, "2026-12-20T05:00:00Z", "2026-12-20T05:00:00Z");
     pr200.mergeability = "conflicting".to_owned();
 
-    state.pull_requests = vec![pr100, pr102, pr101, pr103, pr200];
+    state.pull_requests = vec![pr100, pr102, pr101, pr103, pr200].into();
     state.switch_tab(WorkspaceTab::PullRequests);
     let mut rt = runtime(state);
 
@@ -613,7 +615,7 @@ fn pr_list_up_down_navigation_and_calm_ordering_without_bouncing() {
 
     // Partial server refresh with `mergeability: "unknown"` preserves known `"conflicting"` so #200
     // never bounces out of Needs fixing!
-    let mut refreshed = rt.state.pull_requests.clone();
+    let mut refreshed = rt.state.pull_requests.to_vec();
     if let Some(p) = refreshed.iter_mut().find(|p| p.number == 200) {
         p.mergeability = "unknown".to_owned();
         p.created_at.clear();
@@ -768,7 +770,8 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
             base_branch: "main".to_owned(),
             ..test_pr(&proj_id, "t3tools/t3code", 3841, "Batch byte search")
         },
-    ];
+    ]
+    .into();
 
     let mut rt = runtime(state);
     rt.update(|s, _| {

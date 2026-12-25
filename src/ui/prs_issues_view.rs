@@ -1550,97 +1550,110 @@ fn issues_empty(s: &AppState, k: &Kit) -> El {
 fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El {
     let c = &k.c;
     let open = s.is_issue_open(issue);
-    let (pick, start) = (issue.clone(), issue.clone());
     let (_, project) = s.resolved_issue_project(issue);
-    let mut facts = vec![issue.display_key.clone(), project];
-    match issue.comment_count {
-        0 => {}
-        1 => facts.push("1 comment".to_owned()),
-        n => facts.push(format!("{n} comments")),
-    }
-    let mut sub = row().w_full().h(18.0).gap(6.0).center_y().clip_x().child(
-        text(facts.join(" · "))
-            .font(k.ty.small)
-            .color(c.text_muted)
-            .shrink()
-            .min_w(0.0)
-            .truncate(),
+    let rel = format_relative_time(&issue.updated_at);
+    let dark = crate::ui::theme::is_dark(k);
+    let ver = (
+        s.issues.rev(),
+        &issue.scope,
+        &issue.key,
+        dark,
+        open,
+        can_operate,
+        &project,
+        &rel,
     );
-    for label in issue.labels.iter().take(1) {
-        sub = sub.child(
-            Badge::new(label.name.clone())
-                .tinted(BadgeVariant::Subtle, k)
-                .build(k)
-                .shrink_by(0.0),
-        );
-    }
-    pressable(row(), open, k)
-        .key(issue_row_key(issue))
-        .role("button")
-        .label(format!("{} {}, {}", issue.display_key, issue.title, issue.state.name))
-        // The palette moves focus to the issue it opened, which has to show.
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .focus_ring_always()
-        .w_full()
-        .px(9.0)
-        .py(7.0)
-        .gap(9.0)
-        .radius(8.0)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            let mods = tx.mods();
-            match safe_external_url(&pick.url) {
-                Some(url) if mods.cmd || mods.ctrl => open_external_url(&url),
-                _ => s.open_issue(&pick),
-            }
-        })
-        .child(row().pt(5.0).child(status_dot(if is_closed(issue) {
-            merged_color(k)
-        } else {
-            c.success.fg
-        })))
-        .child(
-            col()
-                .grow(1.0)
+    crate::ui::custom::memo(issue_row_key(issue), ver, || {
+        let (pick, start) = (issue.clone(), issue.clone());
+        let mut facts = vec![issue.display_key.clone(), project.clone()];
+        match issue.comment_count {
+            0 => {}
+            1 => facts.push("1 comment".to_owned()),
+            n => facts.push(format!("{n} comments")),
+        }
+        let mut sub = row().w_full().h(18.0).gap(6.0).center_y().clip_x().child(
+            text(facts.join(" · "))
+                .font(k.ty.small)
+                .color(c.text_muted)
                 .shrink()
                 .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(issue.title.clone())
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .font(k.ty.ui_medium)
-                                .color(if open { c.text_strong } else { c.text_base })
-                                .truncate(),
-                        )
-                        .child(
-                            text(format_relative_time(&issue.updated_at))
-                                .font(k.ty.small)
-                                .color(c.text_faint)
-                                .shrink_by(0.0),
-                        ),
-                )
-                .child(sub),
-        )
-        .child(icon_tooltip(
-            IconButton::new(&ICON_SPARK)
-                .label("Start thread")
-                .control_size(ControlSize::Small)
-                .variant(IconButtonVariant::GhostMuted)
-                .disabled(!can_operate)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| s.start_issue_thread(&start, tx))
-                .build(k)
-                .shrink_by(0.0),
-            format!("issue-start/{}/{}", issue.scope, issue.key),
-            issue_view::START_THREAD_HINT,
-            None,
-            Placement::Left,
-        ))
+                .truncate(),
+        );
+        for label in issue.labels.iter().take(1) {
+            sub = sub.child(
+                Badge::new(label.name.clone())
+                    .tinted(BadgeVariant::Subtle, k)
+                    .build(k)
+                    .shrink_by(0.0),
+            );
+        }
+        pressable(row(), open, k)
+            .role("button")
+            .label(format!("{} {}, {}", issue.display_key, issue.title, issue.state.name))
+            // The palette moves focus to the issue it opened, which has to show.
+            .focus_ring(2.0, -2.0, c.border_focus)
+            .focus_ring_always()
+            .w_full()
+            .px(9.0)
+            .py(7.0)
+            .gap(9.0)
+            .radius(8.0)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let mods = tx.mods();
+                match safe_external_url(&pick.url) {
+                    Some(url) if mods.cmd || mods.ctrl => open_external_url(&url),
+                    _ => s.open_issue(&pick),
+                }
+            })
+            .child(row().pt(5.0).child(status_dot(if is_closed(issue) {
+                merged_color(k)
+            } else {
+                c.success.fg
+            })))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(issue.title.clone())
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(k.ty.ui_medium)
+                                    .color(if open { c.text_strong } else { c.text_base })
+                                    .truncate(),
+                            )
+                            .child(
+                                text(rel.clone())
+                                    .font(k.ty.small)
+                                    .color(c.text_faint)
+                                    .shrink_by(0.0),
+                            ),
+                    )
+                    .child(sub),
+            )
+            .child(icon_tooltip(
+                IconButton::new(&ICON_SPARK)
+                    .label("Start thread")
+                    .control_size(ControlSize::Small)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .disabled(!can_operate)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| s.start_issue_thread(&start, tx))
+                    .build(k)
+                    .shrink_by(0.0),
+                format!("issue-start/{}/{}", issue.scope, issue.key),
+                issue_view::START_THREAD_HINT,
+                None,
+                Placement::Left,
+            ))
+    })
 }
 
 fn issues_list(s: &AppState, w: f32, k: &Kit) -> El {

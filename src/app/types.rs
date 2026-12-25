@@ -1029,7 +1029,7 @@ pub enum UsageMetric {
     Limits,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum UsageBreakdownMode {
     #[default]
     Model,

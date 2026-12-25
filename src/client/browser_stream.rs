@@ -18,7 +18,10 @@ use serde_json::json;
 use tungstenite::{Bytes, Error as WsError, Message};
 use url::Url;
 
-use super::http::{Socket, SocketError, connect_socket, fetch_descriptor, mint_ws_ticket};
+use super::http::{
+    Socket, SocketError, SocketWakeReceiver, SocketWakeSender, connect_socket, fetch_descriptor,
+    mint_ws_ticket, set_nonblocking, wait_socket_or_wake,
+};
 use super::{ClientEvent, EventSink, SessionAuth};
 use crate::protocol::{HostSetup, PageInput, PageNews};
 
@@ -48,6 +51,8 @@ pub struct BrowserWatch {
     /// Where the pictures go.
     pub screen: rune::Pixels,
     pub input: mpsc::Receiver<PageInput>,
+    pub wake_tx: SocketWakeSender,
+    pub wake_rx: SocketWakeReceiver,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,12 +114,14 @@ fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A page that is being watched, until this is dropped.
 pub(super) struct BrowserStream {
     stop: Arc<AtomicBool>,
+    wake: SocketWakeSender,
     login: Arc<Mutex<Login>>,
 }
 
 impl BrowserStream {
     pub(super) fn start(login: Login, watch: BrowserWatch, sink: &EventSink) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = watch.wake_tx.clone();
         let login = Arc::new(Mutex::new(login));
         let room = Room { size: watch.size, pixels: watch.pixels };
         let follower = Follower {
@@ -129,7 +136,7 @@ impl BrowserStream {
             refusals: 0,
         };
         thread::spawn(move || follower.run());
-        Self { stop, login }
+        Self { stop, wake, login }
     }
 
     pub(super) fn renew(&self, login: Login) {
@@ -140,6 +147,7 @@ impl BrowserStream {
 impl Drop for BrowserStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake.wake();
     }
 }
 
@@ -290,21 +298,35 @@ impl Follower {
         let mut asked_again = 0;
         let mut link = Link { control: None, takes_frame_cap: false, asked: self.room, sized: None };
         let mut ends_for = None;
+        let mut nonblocking = false;
         self.pictures.start_over();
         loop {
             self.take_input();
             if self.is_stopped() {
+                if nonblocking {
+                    set_nonblocking(&socket, false);
+                }
                 let _ = socket.close(None);
                 return End::Stopped;
             }
-            if link.write(&mut socket, &mut self.waiting, self.room).is_err() {
-                return ends_for.map_or(End::Lost, End::For);
+            if link.has_pending_write(&self.waiting, self.room) {
+                if nonblocking {
+                    set_nonblocking(&socket, false);
+                    nonblocking = false;
+                }
+                if link.write(&mut socket, &mut self.waiting, self.room).is_err() {
+                    return ends_for.map_or(End::Lost, End::For);
+                }
             }
             let is_late = ASK_AGAIN.get(asked_again).is_some_and(|at| connected.elapsed() > *at);
             if is_late && link.takes_frame_cap && !self.pictures.any() {
                 asked_again += 1;
                 // Only another size makes it look again.
                 link.asked.pixels[1] += 1;
+                if nonblocking {
+                    set_nonblocking(&socket, false);
+                    nonblocking = false;
+                }
                 if link.write_frame_cap(&mut socket).is_err() {
                     return ends_for.map_or(End::Lost, End::For);
                 }
@@ -313,61 +335,120 @@ impl Follower {
                 said_not_drawn = true;
                 self.say(PageEvent::NotDrawn);
             }
-            match socket.read() {
-                Ok(Message::Binary(picture)) => {
-                    (self.failures, self.refusals) = (0, 0);
-                    if socket.send(Message::Text(r#"{"type":"ack"}"#.into())).is_err() {
-                        return End::Lost;
-                    }
-                    // An empty one only measures how long the answer takes.
-                    if !picture.is_empty() {
-                        self.pictures.show(picture);
-                    }
+            #[cfg(unix)]
+            {
+                if !nonblocking {
+                    set_nonblocking(&socket, true);
+                    nonblocking = true;
                 }
-                Ok(Message::Text(said)) => {
-                    let Some(news) = PageNews::from_text(&said) else {
-                        continue;
-                    };
-                    match &news {
-                        PageNews::TakesFrameCap => {
-                            link.takes_frame_cap = true;
-                            continue;
-                        }
-                        PageNews::Control(control) => {
-                            let had = link.control.replace(control.clone());
-                            if control.is_yours() && !had.is_some_and(|had| had.is_yours()) {
-                                link.sized = None;
+            }
+            let mut drained_empty = false;
+            let max_batch = if cfg!(unix) { 32 } else { 1 };
+            for _ in 0..max_batch {
+                match socket.read() {
+                    Ok(Message::Binary(picture)) => {
+                        (self.failures, self.refusals) = (0, 0);
+                        if nonblocking {
+                            set_nonblocking(&socket, false);
+                            #[cfg(not(unix))]
+                            {
+                                nonblocking = false;
                             }
                         }
-                        PageNews::HostSetup(setup) => {
-                            ends_for = Some(PageEvent::NeedsSetup(setup.clone()));
-                            continue;
+                        if socket.send(Message::Text(r#"{"type":"ack"}"#.into())).is_err() {
+                            return End::Lost;
                         }
-                        PageNews::Unavailable(why) => {
-                            ends_for = Some(PageEvent::Unavailable(why.clone()));
-                            continue;
+                        // An empty one only measures how long the answer takes.
+                        if !picture.is_empty() {
+                            self.pictures.show(picture);
                         }
-                        _ => {}
+                        #[cfg(unix)]
+                        {
+                            set_nonblocking(&socket, true);
+                            nonblocking = true;
+                        }
                     }
-                    self.say(PageEvent::News(news));
+                    Ok(Message::Text(said)) => {
+                        let Some(news) = PageNews::from_text(&said) else {
+                            continue;
+                        };
+                        match &news {
+                            PageNews::TakesFrameCap => {
+                                link.takes_frame_cap = true;
+                                continue;
+                            }
+                            PageNews::Control(control) => {
+                                let had = link.control.replace(control.clone());
+                                if control.is_yours() && !had.is_some_and(|had| had.is_yours()) {
+                                    link.sized = None;
+                                }
+                            }
+                            PageNews::HostSetup(setup) => {
+                                ends_for = Some(PageEvent::NeedsSetup(setup.clone()));
+                                continue;
+                            }
+                            PageNews::Unavailable(why) => {
+                                ends_for = Some(PageEvent::Unavailable(why.clone()));
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        self.say(PageEvent::News(news));
+                    }
+                    Ok(Message::Close(frame)) => {
+                        let (code, reason) = frame.map_or((1005, String::new()), |f| {
+                            (u16::from(f.code), f.reason.to_string())
+                        });
+                        return match code {
+                            4404 => End::For(PageEvent::Gone),
+                            4503 => ends_for
+                                .or_else(|| {
+                                    HostSetup::from_text(&reason).map(PageEvent::NeedsSetup)
+                                })
+                                .map_or(End::Lost, End::For),
+                            4500 => End::For(ends_for.unwrap_or(PageEvent::Unavailable(reason))),
+                            1008 | 4401 => End::Refused,
+                            _ => End::Lost,
+                        };
+                    }
+                    Ok(_) => {}
+                    Err(WsError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        drained_empty = true;
+                        break;
+                    }
+                    Err(_) => return ends_for.map_or(End::Lost, End::For),
                 }
-                Ok(Message::Close(frame)) => {
-                    let (code, reason) =
-                        frame.map_or((1005, String::new()), |f| (u16::from(f.code), f.reason.to_string()));
-                    return match code {
-                        4404 => End::For(PageEvent::Gone),
-                        4503 => ends_for
-                            .or_else(|| HostSetup::from_text(&reason).map(PageEvent::NeedsSetup))
-                            .map_or(End::Lost, End::For),
-                        4500 => End::For(ends_for.unwrap_or(PageEvent::Unavailable(reason))),
-                        1008 | 4401 => End::Refused,
-                        _ => End::Lost,
-                    };
+            }
+            if drained_empty {
+                self.watch.wake_rx.drain();
+                self.take_input();
+                if self.is_stopped() || link.has_pending_write(&self.waiting, self.room) {
+                    continue;
                 }
-                Ok(_) => {}
-                Err(WsError::Io(e))
-                    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-                Err(_) => return ends_for.map_or(End::Lost, End::For),
+                let mut wait = Duration::from_secs(5);
+                if !self.pictures.any() {
+                    let elapsed = connected.elapsed();
+                    if !said_not_drawn {
+                        wait = wait.min(FIRST_PICTURE.saturating_sub(elapsed));
+                    }
+                    if link.takes_frame_cap
+                        && let Some(&at) = ASK_AGAIN.get(asked_again)
+                    {
+                        wait = wait.min(at.saturating_sub(elapsed));
+                    }
+                }
+                if let Some(sized_at) = link.sized
+                    && link.wants_resize(self.room)
+                {
+                    wait = wait.min(ROOM_EVERY.saturating_sub(sized_at.elapsed()));
+                }
+                let wait = wait.clamp(Duration::from_millis(1), Duration::from_secs(5));
+                wait_socket_or_wake(&socket, &self.watch.wake_rx, wait);
             }
         }
     }
@@ -384,6 +465,17 @@ struct Link {
 }
 
 impl Link {
+    fn wants_resize(&self, room: Room) -> bool {
+        let is_yours = self.control.as_ref().is_some_and(crate::protocol::PageControl::is_yours);
+        (is_yours && (self.sized.is_none() || self.asked.size != room.size))
+            || (self.takes_frame_cap && worth_asking(self.asked.pixels, room.pixels))
+    }
+
+    fn has_pending_write(&self, waiting: &VecDeque<PageInput>, room: Room) -> bool {
+        !waiting.is_empty()
+            || (self.wants_resize(room)
+                && !self.sized.is_some_and(|at| at.elapsed() < ROOM_EVERY))
+    }
     fn write(
         &mut self,
         socket: &mut Socket,

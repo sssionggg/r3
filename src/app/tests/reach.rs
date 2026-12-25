@@ -599,7 +599,7 @@ fn a_search_that_failed_says_so_and_is_sent_again() {
 #[test]
 fn a_found_message_is_scrolled_to_and_stands_out_for_a_moment() {
     let (mut state, _sent) = live();
-    let items = (0..60)
+    let items: Vec<TimelineItem> = (0..60)
         .flat_map(|n| {
             let reply = format!("Answer {n}.\n\n{}", "It goes on for a while. ".repeat(20));
             [user(&format!("u{n}"), &format!("Question {n}")), agent(&format!("a{n}"), &reply)]

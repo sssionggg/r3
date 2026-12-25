@@ -1547,10 +1547,15 @@ pub(super) fn build_boring_sidebar(s: &AppState, k: &Kit) -> El {
 
 /// Whether a thread of another server shows elapsed seconds in the list.
 fn elsewhere_shows_seconds(s: &AppState, now: i64) -> bool {
-    let ticks = |t: &ThreadShell| is_working_sub_minute(t, now);
-    if !s.other_servers.list().iter().flat_map(|o| &o.threads).any(ticks) {
+    let any_sub_min = s
+        .working_timer_cache()
+        .other
+        .iter()
+        .any(|e| e.start_secs.is_some_and(|start| (now - start) < 60));
+    if !any_sub_min {
         return false;
     }
+    let ticks = |t: &ThreadShell| is_working_sub_minute(t, now);
     let others = s.threads_elsewhere();
     let shown = [
         (true, &others.pinned),
@@ -1571,6 +1576,18 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
         || s.search_history_open
         || (s.search.focused && !s.persisted.recent_searches.is_empty())
     {
+        return false;
+    }
+    if elsewhere_shows_seconds(s, now) {
+        return true;
+    }
+    let cache = s.working_timer_cache();
+    let has_sub_min_local = cache
+        .main
+        .iter()
+        .chain(cache.archived.iter())
+        .any(|e| e.start_secs.is_some_and(|start| (now - start) < 60));
+    if !has_sub_min_local {
         return false;
     }
     let asks = std::cell::OnceCell::new();
@@ -1630,11 +1647,8 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
                 g.id.is_empty() || !s.collapsed_groups.contains(&format!("{section}:{}", g.id))
             })
     };
-    if elsewhere_shows_seconds(s, now) {
-        return true;
-    }
-    s.all_threads_iter().any(|t| {
-        if t.deleted_at.is_some() || t.needs_attention() || !is_working_sub_minute(t, now) {
+    let check_entry = |t: &ThreadShell| {
+        if t.deleted_at.is_some() || t.needs_attention() {
             return false;
         }
         if t.is_side_chat() {
@@ -1650,6 +1664,13 @@ fn sidebar_shows_seconds(s: &AppState, now: i64) -> bool {
         } else {
             shown(t, false)
         }
+    };
+    cache.main.iter().any(|e| {
+        e.start_secs.is_some_and(|start| (now - start) < 60)
+            && s.threads.get(e.idx).is_some_and(check_entry)
+    }) || cache.archived.iter().any(|e| {
+        e.start_secs.is_some_and(|start| (now - start) < 60)
+            && s.archived_threads.get(e.idx).is_some_and(check_entry)
     })
 }
 
@@ -1662,48 +1683,64 @@ fn sidebar_data_hash(s: &AppState) -> u64 {
     s.other_servers.rev().hash(&mut h);
     s.working_shelf_enabled.hash(&mut h);
     s.active_right_panel_side_chat_id().hash(&mut h);
-    hash_unordered(
-        s.thread_completed_unseen.len(),
-        &s.thread_completed_unseen,
-        &mut h,
-        |id, uh| id.hash(uh),
-    );
-    hash_unordered(
-        s.observed_completed_at.len(),
-        &s.observed_completed_at,
-        &mut h,
-        |(id, ts), oh| {
-            id.hash(oh);
-            ts.hash(oh);
-        },
-    );
+    s.thread_completed_unseen
+        .cached_hash(1, |set| {
+            let mut sh = FastHasher::new();
+            hash_unordered(set.len(), set, &mut sh, |id, uh| id.hash(uh));
+            sh.finish()
+        })
+        .hash(&mut h);
+    s.observed_completed_at
+        .cached_hash(1, |map| {
+            let mut mh = FastHasher::new();
+            hash_unordered(map.len(), map, &mut mh, |(id, ts), oh| {
+                id.hash(oh);
+                ts.hash(oh);
+            });
+            mh.finish()
+        })
+        .hash(&mut h);
     s.server_tracks_visits().hash(&mut h);
     for queued in s.persisted.queued_thread_changes.iter().filter(|q| q.change.is_about_reading()) {
         queued.command_id.hash(&mut h);
     }
-    hash_unordered(
-        s.persisted.thread_last_visited_at.len(),
-        &s.persisted.thread_last_visited_at,
-        &mut h,
-        |(id, at), vh| {
-            id.hash(vh);
-            at.hash(vh);
-        },
-    );
+    s.persisted
+        .thread_last_visited_at
+        .cached_hash(1, |map| {
+            let mut mh = FastHasher::new();
+            hash_unordered(map.len(), map, &mut mh, |(id, at), vh| {
+                id.hash(vh);
+                at.hash(vh);
+            });
+            mh.finish()
+        })
+        .hash(&mut h);
 
-    s.projects.len().hash(&mut h);
-    for p in &s.projects {
-        p.id.hash(&mut h);
-        p.title.hash(&mut h);
-        p.pinned_at.is_some().hash(&mut h);
-        p.archived_at.is_some().hash(&mut h);
-        p.updated_at.hash(&mut h);
-    }
+    s.projects
+        .cached_hash(1, |projects| {
+            let mut ph = FastHasher::new();
+            projects.len().hash(&mut ph);
+            for p in projects {
+                p.id.hash(&mut ph);
+                p.title.hash(&mut ph);
+                p.pinned_at.is_some().hash(&mut ph);
+                p.archived_at.is_some().hash(&mut ph);
+                p.updated_at.hash(&mut ph);
+            }
+            ph.finish()
+        })
+        .hash(&mut h);
 
-    s.threads.len().hash(&mut h);
-    for t in &s.threads {
-        hash_thread_shell_meta(t, &mut h);
-    }
+    s.threads
+        .cached_hash(1, |threads| {
+            let mut th = FastHasher::new();
+            threads.len().hash(&mut th);
+            for t in threads {
+                hash_thread_shell_meta(t, &mut th);
+            }
+            th.finish()
+        })
+        .hash(&mut h);
     s.selected_draft_was_listed.hash(&mut h);
     s.draft_threads.len().hash(&mut h);
     let mut draft_vis_xor = 0u64;
@@ -1714,10 +1751,16 @@ fn sidebar_data_hash(s: &AppState) -> u64 {
         draft_vis_xor ^= dh.finish();
     }
     draft_vis_xor.hash(&mut h);
-    s.archived_threads.len().hash(&mut h);
-    for t in &s.archived_threads {
-        hash_thread_shell_meta(t, &mut h);
-    }
+    s.archived_threads
+        .cached_hash(1, |threads| {
+            let mut th = FastHasher::new();
+            threads.len().hash(&mut th);
+            for t in threads {
+                hash_thread_shell_meta(t, &mut th);
+            }
+            th.finish()
+        })
+        .hash(&mut h);
     h.finish()
 }
 
@@ -1823,18 +1866,31 @@ pub(super) fn sidebar_memo_version_with_data(
         // Hash per-thread elapsed minutes so "Working 1m" -> "Working 2m" flips at `start + 60k`
         // rather than lagging up to 59s behind the wall-clock minute boundary.
         let mut elapsed_xor = 0u64;
-        let others = s.other_servers.list().iter().flat_map(|o| &o.threads);
-        for t in s.all_threads_iter().chain(others) {
-            let start = if t.is_waiting() {
-                t.waiting_started_secs()
-            } else if t.is_busy() {
-                t.working_started_secs()
-            } else {
-                None
-            };
-            if let Some(start) = start {
+        let cache = s.working_timer_cache();
+        for entry in &cache.main {
+            if let Some(start) = entry.start_secs
+                && let Some(t) = s.threads.get(entry.idx)
+            {
                 let mut eh = FastHasher::new();
                 t.id.hash(&mut eh);
+                ((now_secs - start).max(0) / 60).hash(&mut eh);
+                elapsed_xor ^= eh.finish();
+            }
+        }
+        for entry in &cache.archived {
+            if let Some(start) = entry.start_secs
+                && let Some(t) = s.archived_threads.get(entry.idx)
+            {
+                let mut eh = FastHasher::new();
+                t.id.hash(&mut eh);
+                ((now_secs - start).max(0) / 60).hash(&mut eh);
+                elapsed_xor ^= eh.finish();
+            }
+        }
+        for entry in &cache.other {
+            if let Some(start) = entry.start_secs {
+                let mut eh = FastHasher::new();
+                entry.id.hash(&mut eh);
                 ((now_secs - start).max(0) / 60).hash(&mut eh);
                 elapsed_xor ^= eh.finish();
             }

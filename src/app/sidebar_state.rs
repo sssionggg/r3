@@ -99,8 +99,11 @@ pub fn latest_working_first(a: &ThreadShell, b: &ThreadShell) -> std::cmp::Order
 
 /// The order of the Snoozed shelf.
 pub fn next_to_wake_first(a: &ThreadShell, b: &ThreadShell) -> std::cmp::Ordering {
-    let wakes = |t: &ThreadShell| t.snoozed_until.clone().unwrap_or_default();
-    wakes(a).cmp(&wakes(b)).then_with(|| a.id.cmp(&b.id))
+    a.snoozed_until
+        .as_deref()
+        .unwrap_or("")
+        .cmp(b.snoozed_until.as_deref().unwrap_or(""))
+        .then_with(|| a.id.cmp(&b.id))
 }
 
 /// The order of the Settled shelf.
@@ -346,6 +349,26 @@ impl AppState {
     }
 
     pub fn sync_window_title(&mut self) {
+        if self.active_tab != WorkspaceTab::Panel {
+            let tg = self.threads.rev();
+            let ag = self.archived_threads.rev();
+            let pg = self.projects.rev();
+            if self.window_title_cache_key.as_ref().is_some_and(
+                |(tab, sel, prev_tg, prev_ag, prev_pg)| {
+                    *tab == self.active_tab
+                        && sel.as_deref() == self.selected_thread.as_deref()
+                        && *prev_tg == tg
+                        && *prev_ag == ag
+                        && *prev_pg == pg
+                },
+            ) {
+                return;
+            }
+            self.window_title_cache_key =
+                Some((self.active_tab, self.selected_thread.clone(), tg, ag, pg));
+        } else {
+            self.window_title_cache_key = None;
+        }
         let unchanged = match self.active_tab {
             WorkspaceTab::PullRequests => self.last_window_title == "Pull requests — r3",
             WorkspaceTab::Automations => self.last_window_title == "Automations — r3",
@@ -1307,6 +1330,9 @@ impl AppState {
             }
         } else if !self.is_right_panel_open() {
             self.right_panel_add_menu_open = false;
+        }
+        if self.diff_dirty && self.is_diff_visible() {
+            self.rebuild_diff_state();
         }
     }
 

@@ -218,7 +218,7 @@ fn embedded_thread_stage(
     let items = s
         .timelines
         .get(thread_id)
-        .map(Vec::as_slice)
+        .map(crate::tracked::TrackedVec::as_slice)
         .unwrap_or(&[]);
 
     let mut feed = col()

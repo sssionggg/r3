@@ -712,7 +712,8 @@ fn pr_project_filter_and_refresh_fetch_open_prs_separately_and_follow_cursors() 
             archived_at: Some("2026-01-01T00:00:00Z".to_owned()),
             ..Default::default()
         },
-    ];
+    ]
+    .into();
     state.pull_requests.clear();
     commands(&sent);
 

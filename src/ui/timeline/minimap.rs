@@ -278,20 +278,45 @@ fn minimap_step_btn(
 /// tracking and press-and-drag scrubbing across all turns.
 pub(super) fn render_timeline_minimap(s: &AppState, items: &[TimelineItem], k: &Kit) -> Option<El> {
     let dark = is_dark(k);
-    let mut mh = crate::ui::theme::FastHasher::new();
-    let mut user_turn_count = 0usize;
-    for it in items {
-        if let TimelineItem::UserMessage { id, text, .. } = it {
-            user_turn_count += 1;
-            id.hash(&mut mh);
-            text.len().hash(&mut mh);
-            fnv1a_str(text).hash(&mut mh);
+    let items_rev = s
+        .selected_thread
+        .as_deref()
+        .and_then(|id| s.timelines.get(id))
+        .map(crate::tracked::TrackedVec::rev);
+    let (user_turn_count, turns_hash) = {
+        thread_local! {
+            static MINIMAP_TURNS_CACHE: std::cell::RefCell<Option<(u64, usize, u64)>> =
+                const { std::cell::RefCell::new(None) };
         }
-    }
+        if let Some(rev) = items_rev
+            && let Some((cached_rev, count, hash)) = MINIMAP_TURNS_CACHE.with(|c| *c.borrow())
+            && cached_rev == rev
+        {
+            (count, hash)
+        } else {
+            let mut th = crate::ui::theme::FastHasher::new();
+            let mut count = 0usize;
+            for it in items {
+                if let TimelineItem::UserMessage { id, text, .. } = it {
+                    count += 1;
+                    id.hash(&mut th);
+                    text.len().hash(&mut th);
+                    fnv1a_str(text).hash(&mut th);
+                }
+            }
+            let hash = th.finish();
+            if let Some(rev) = items_rev {
+                MINIMAP_TURNS_CACHE.with(|c| *c.borrow_mut() = Some((rev, count, hash)));
+            }
+            (count, hash)
+        }
+    };
     if user_turn_count < TIMELINE_MINIMAP_MIN_ITEMS {
         return None;
     }
 
+    let mut mh = crate::ui::theme::FastHasher::new();
+    turns_hash.hash(&mut mh);
     dark.hash(&mut mh);
     s.selected_thread.hash(&mut mh);
     user_turn_count.hash(&mut mh);

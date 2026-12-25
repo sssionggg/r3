@@ -541,7 +541,8 @@ mod tests {
             title: "r3".to_owned(),
             workspace_root: "/work/r3".to_owned(),
             ..ProjectShell::default()
-        }];
+        }]
+        .into();
         s.threads = vec![ThreadShell {
             id: "thr-1".to_owned(),
             project_id: "proj-r3".to_owned(),
@@ -549,7 +550,8 @@ mod tests {
             model_selection: ModelSelection::new("antigravity-default", "gemini-4-neon"),
             worktree_path: Some(String::new()),
             ..ThreadShell::default()
-        }];
+        }]
+        .into();
         s.selected_thread = Some("thr-1".to_owned());
         s.providers = vec![antigravity_provider(None)];
         s

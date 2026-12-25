@@ -54,6 +54,11 @@ impl Outbox {
         }
     }
 
+    #[cfg(unix)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
     /// The server answered.
     pub(super) fn settle(&mut self, req_id: &str) {
         self.messages
@@ -301,6 +306,7 @@ impl Session {
     /// Closes a socket that no longer works and connects again without waiting.
     pub(super) fn abandon_socket(&mut self) {
         if let Some(mut ws) = self.ws.take() {
+            super::http::set_nonblocking(&ws, false);
             let _ = ws.close(None);
         }
         self.reset_ws_transport_state();

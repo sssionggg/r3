@@ -331,7 +331,7 @@ impl AppState {
     #[cfg(any(test, debug_assertions))]
     pub fn preview_ui_reply(&mut self, asked: &str, reply: &str) {
         let Some(thread) = self.selected_thread.clone() else { return };
-        let n = self.timelines.get(&thread).map_or(0, Vec::len);
+        let n = self.timelines.get(&thread).map_or(0, |v| v.len());
         let id = format!("ui-mu-{n}");
         let words = Words::User(format!("/ui {asked}"));
         let (shown, _) = self.message_for_agent(&thread, &id, words, false);

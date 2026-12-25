@@ -142,6 +142,20 @@ impl AppState {
     }
 
     pub fn prefetch_thread_media(&mut self, thread_id: &str) {
+        let live = self.connection.is_live() && self.bridge.is_some();
+        let Some(items) = self.timelines.get(thread_id) else {
+            return;
+        };
+        let rev = items.rev();
+        let len = items.len();
+        if self.media_prefetched_rev.get(thread_id) == Some(&(rev, live)) {
+            return;
+        }
+        self.prefetch_media_in_range(thread_id, 0..len);
+        self.media_prefetched_rev.insert(thread_id.to_owned(), (rev, live));
+    }
+
+    fn prefetch_media_in_range(&mut self, thread_id: &str, range: std::ops::Range<usize>) {
         let mut to_fetch_imgs: Vec<(String, serde_json::Value)> = Vec::new();
         let mut to_fetch_html: Vec<(String, String, f32)> = Vec::new();
         const MAX_PREFETCH_IMAGES: usize = 48;
@@ -176,7 +190,9 @@ impl AppState {
             }
         };
         if let Some(items) = self.timelines.get(thread_id) {
-            for item in items.iter().rev() {
+            let start = range.start.min(items.len());
+            let end = range.end.min(items.len());
+            for item in items[start..end].iter().rev() {
                 match item {
                     TimelineItem::HtmlArtifact {
                         attachment_id,
@@ -1376,7 +1392,7 @@ impl AppState {
                     let is_empty_timeline = self
                         .timelines
                         .get(&thread_id)
-                        .is_none_or(Vec::is_empty);
+                        .is_none_or(|v| v.is_empty());
                     let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
                     // Populate empty timelines immediately — including an active thread whose
                     // user clicked in while a hover prefetch or cold HTTP `/bounded` fetch was
@@ -1388,7 +1404,7 @@ impl AppState {
                             if has_items {
                                 self.restore_thread_scroll(&thread_id);
                             }
-                            self.rebuild_diff_state();
+                            self.mark_diff_dirty();
                         }
                         if self.is_conversation_open(&thread_id) {
                             self.prefetch_thread_media(&thread_id);
@@ -1427,8 +1443,8 @@ impl AppState {
                     })
                     .cloned()
                     .collect();
-                self.projects = snap.projects;
-                self.threads = snap.threads;
+                self.projects = snap.projects.into();
+                self.threads = snap.threads.into();
                 for (tid, is_side) in newly_done {
                     self.finish_run(tid, is_side);
                 }
@@ -1449,7 +1465,7 @@ impl AppState {
                     }
                 }
                 if !snap.archived_threads.is_empty() {
-                    self.archived_threads = snap.archived_threads;
+                    self.archived_threads = snap.archived_threads.into();
                 }
                 self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 let still_exists = self
@@ -1479,7 +1495,7 @@ impl AppState {
                     self.subscribe_missing_visible_timelines(true);
                 }
                 self.last_working_tick_sec = self.adjusted_epoch_ms().div_euclid(1000);
-                self.rebuild_diff_state();
+                self.mark_diff_dirty();
                 self.persist_warm_cache();
                 self.detect_and_prefetch_idle_threads();
                 self.prewarm_top_inbox_threads();
@@ -1504,7 +1520,7 @@ impl AppState {
             }
             ClientEvent::ArchivedThreadsLoaded(mut archived) => {
                 archived.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-                self.archived_threads = archived;
+                self.archived_threads = archived.into();
             }
             ClientEvent::ProjectUpdated(project) => {
                 upsert_by(&mut self.projects, project, |a, b| a.id == b.id);
@@ -1699,7 +1715,7 @@ impl AppState {
                     } else if self
                         .timelines
                         .get(&tid)
-                        .is_some_and(Vec::is_empty)
+                        .is_some_and(|v| v.is_empty())
                     {
                         self.draft_threads.insert(tid);
                     }
@@ -2051,7 +2067,7 @@ impl AppState {
                 let was_empty = self
                     .timelines
                     .get(&thread_id)
-                    .is_none_or(Vec::is_empty);
+                    .is_none_or(|v| v.is_empty());
                 let prev_history = self.thread_history.get(&thread_id).cloned();
                 let preserve_earlier = prev_history
                     .as_ref()
@@ -2110,7 +2126,7 @@ impl AppState {
                     if was_empty && !self.active_timeline().is_empty() {
                         self.restore_thread_scroll(&thread_id);
                     }
-                    self.rebuild_diff_state();
+                    self.mark_diff_dirty();
                 }
                 if self.is_conversation_open(&thread_id) {
                     self.prefetch_thread_media(&thread_id);
@@ -2167,7 +2183,8 @@ impl AppState {
                     .into_iter()
                     .filter(|it| !existing_ids.contains(it.id()))
                     .collect();
-                let added_any = !prepended.is_empty();
+                let added_count = prepended.len();
+                let added_any = added_count > 0;
                 // If an earlier page introduces a UserMessage, its last UserMessage adopts any
                 // leading orphan items (`OrphanLead`) into `turn/{adopter_id}`.
                 let orphan_adopter_turn_key = if had_leading_orphan {
@@ -2183,7 +2200,7 @@ impl AppState {
                 let header_removed = prev_had_header && !next_has_more;
                 if added_any {
                     prepended.append(existing);
-                    *existing = prepended;
+                    *existing = prepended.into();
                 }
                 if is_active && (added_any || header_removed) {
                     self.pending_scroll_to_bottom = false;
@@ -2243,8 +2260,8 @@ impl AppState {
                         loaded_earlier_pages: prev_loaded + usize::from(added_any),
                     },
                 );
-                if self.is_conversation_open(&thread_id) {
-                    self.prefetch_thread_media(&thread_id);
+                if added_any && self.is_conversation_open(&thread_id) {
+                    self.prefetch_media_in_range(&thread_id, 0..added_count);
                 }
             }
             ClientEvent::ThreadHistoryPageFailed { thread_id, error } => {
@@ -2334,6 +2351,7 @@ impl AppState {
                     TimelineItem::AssistantMessage { text, .. } => text.contains("!["),
                     _ => false,
                 };
+                let item_id_for_media = may_have_media.then(|| item.id().to_owned());
                 upsert_by(items, item, |a, b| a.id() == b.id());
                 if question || user_msg {
                     crate::protocol::collapse_answered_question_echo_messages(items);
@@ -2355,8 +2373,14 @@ impl AppState {
                 {
                     self.refresh_active_diff();
                 }
-                if may_have_media && self.is_conversation_open(&thread_id) {
-                    self.prefetch_thread_media(&thread_id);
+                if let Some(mid) = item_id_for_media
+                    && self.is_conversation_open(&thread_id)
+                    && let Some(idx) = self
+                        .timelines
+                        .get(&thread_id)
+                        .and_then(|tl| tl.iter().rposition(|it| it.id() == mid))
+                {
+                    self.prefetch_media_in_range(&thread_id, idx..idx + 1);
                 }
             }
             ClientEvent::ThreadItemRemoved {
@@ -2461,7 +2485,7 @@ impl AppState {
                     }
                 }
                 if updated && self.selected_thread.as_deref() == Some(thread_id.as_str()) {
-                    self.rebuild_diff_state();
+                    self.mark_diff_dirty();
                 }
             }
             ClientEvent::ThreadTextDelta {
@@ -2473,13 +2497,18 @@ impl AppState {
                 done,
             } => {
                 let maybe_completed_image = done || (target == "message" && chunk.contains(')'));
-                let items = self.timelines.entry(thread_id.clone()).or_default();
+                let items = if let Some(existing) = self.timelines.get_mut(&thread_id) {
+                    existing
+                } else {
+                    self.timelines.entry(thread_id.clone()).or_default()
+                };
                 let lookup_id = mirror_item_id.as_deref().unwrap_or(id.as_str());
-                if let Some(existing) = items.iter_mut().rev().find(|it| {
+                let found_idx = items.iter().rposition(|it| {
                     it.id() == lookup_id
                         || matches!(it, TimelineItem::AssistantMessage { message_id, .. } if message_id == &id)
-                }) {
-                    match existing {
+                });
+                let touched_idx = if let Some(idx) = found_idx {
+                    items.mutate_at(idx, |existing| match existing {
                         TimelineItem::AssistantMessage { text, streaming, .. }
                         | TimelineItem::Reasoning { text, streaming, .. }
                         | TimelineItem::ProposedPlan {
@@ -2493,8 +2522,10 @@ impl AppState {
                             }
                         }
                         _ => {}
-                    }
+                    });
+                    Some(idx)
                 } else if target == "message" && !chunk.is_empty() {
+                    let idx = items.len();
                     items.push(TimelineItem::AssistantMessage {
                         id: lookup_id.to_owned(),
                         message_id: id,
@@ -2502,9 +2533,15 @@ impl AppState {
                         streaming: !done,
                         timestamp: "streaming".to_owned(),
                     });
-                }
-                if maybe_completed_image && self.is_conversation_open(&thread_id) {
-                    self.prefetch_thread_media(&thread_id);
+                    Some(idx)
+                } else {
+                    None
+                };
+                if maybe_completed_image
+                    && self.is_conversation_open(&thread_id)
+                    && let Some(idx) = touched_idx
+                {
+                    self.prefetch_media_in_range(&thread_id, idx..idx + 1);
                 }
             }
             ClientEvent::CommandOutputArrived { item_id, frame } => {
@@ -2529,7 +2566,7 @@ impl AppState {
                 if open {
                     self.finish_refresh_spin(RefreshTarget::Diff);
                     if !same || diff_view_is_empty(self) {
-                        self.rebuild_diff_state();
+                        self.mark_diff_dirty();
                     }
                     let load = std::mem::take(&mut self.diff_load);
                     if load == (DiffLoad::Loading { again: true }) && self.is_diff_visible() {
@@ -2637,7 +2674,7 @@ impl AppState {
                     self.vcs_status = Some(status);
                     self.vcs_error = None;
                     if rebuild {
-                        self.rebuild_diff_state();
+                        self.mark_diff_dirty();
                     }
                 }
             }
@@ -2870,7 +2907,7 @@ impl AppState {
                             deduped.push(incoming);
                         }
                     }
-                    self.pull_requests = deduped;
+                    self.pull_requests = deduped.into();
                 } else {
                     // Never wipe existing PRs on the first partial batch of a multi-state refresh;
                     // upsert each batch smoothly in-place and prune stale items only once all
@@ -3314,7 +3351,7 @@ impl AppState {
                     if refresh_epoch > 0 {
                         self.issue_refresh_epoch_started = refresh_epoch;
                     }
-                    self.issues = res.entries;
+                    self.issues = res.entries.into();
                 } else {
                     for incoming in res.entries {
                         let incoming_id = super::issue_detail::issue_identity(&incoming);

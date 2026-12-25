@@ -773,11 +773,11 @@ fn customizations_are_there_after_a_restart_and_follow_their_files() {
 
 /// The conversation in `A`, to go on with after a restart.
 pub(super) fn conversation(rt: &Runtime<AppState>) -> Vec<TimelineItem> {
-    rt.state.timelines[A].clone()
+    rt.state.timelines[A].to_vec()
 }
 
 fn seed_timeline_a() -> Vec<TimelineItem> {
-    live().0.timelines[A].clone()
+    live().0.timelines[A].to_vec()
 }
 
 pub(super) fn with_store(store: &TempStore) -> (Runtime<AppState>, Receiver<ClientCommand>) {

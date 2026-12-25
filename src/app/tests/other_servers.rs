@@ -108,8 +108,8 @@ fn at_home() -> (AppState, Receiver<ClientCommand>) {
     state.auth_session = AuthSessionState::default();
     state.persisted.saved_environments =
         vec![saved(HOME, "Home server"), saved(BUILD, "Build server")];
-    state.projects = vec![project("p-site", "acme/site")];
-    state.threads = near();
+    state.projects = vec![project("p-site", "acme/site")].into();
+    state.threads = near().into();
     state.persisted.thread_last_visited_at.clear();
     state.thread_completed_unseen.clear();
     state.select_thread("near-1".to_owned());
