@@ -49,9 +49,9 @@ rail-shell
                    card-project-icon
                    card-title
                   card-bottom
-                   card-project
                    card-env-icon
                    card-env-label
+                   card-project
                    card-bottom-spacer
                    row-done/*
                  thread/*
@@ -59,11 +59,10 @@ rail-shell
                    card-top
                     card-project-icon
                     pin-badge/*
+                     card-project-icon
                     card-title
                    card-bottom
                     card-project
-                    card-env-icon
-                    card-env-label
                     card-bottom-spacer
                     row-settle/*
                     row-working/*
@@ -81,8 +80,9 @@ rail-shell
                   thread/*
                    card-body
                     card-top
-                     card-project-icon
                      pin-badge/*
+                      card-project-icon
+                     card-project-icon
                      card-title
                     card-bottom
                      card-project
@@ -91,6 +91,7 @@ rail-shell
                      card-provider-badge
             sidebar-sticky-shelves-wrap
              sidebar-sticky-shelves
+              shelf-working-div
               shelf-working
               shelf-working-area
                shelf-working-list
@@ -103,6 +104,7 @@ rail-shell
                    card-project
                    card-bottom-spacer
                    row-working/*
+              shelf-snoozed-div
               shelf-snoozed
               shelf-snoozed-area
                shelf-snoozed-list
@@ -114,7 +116,6 @@ rail-shell
                  card-project-icon
                  card-title
                 card-bottom
-                 card-project
                  card-env-icon
                  card-env-label
                  card-bottom-spacer
@@ -128,6 +129,7 @@ rail-shell
                   card-project
                   card-bottom-spacer
                   row-working/*
+              shelf-settled-div
               shelf-settled
               shelf-settled-list
                thread/*
@@ -140,6 +142,7 @@ rail-shell
                shelf-settled-list
                 thread/*
                  card-title
+              shelf-archived-div
               shelf-archived
               shelf-archived-area
                shelf-archived-list
@@ -158,10 +161,6 @@ rail-shell
           icon
          toolbar-nav-div
          toolbar-hub-title
-         usage-open-daily-recap
-          label
-         usage-open-weekly-recap
-          label
          toolbar-proj-icon
          toolbar-proj-name
          toolbar-proj-sep
@@ -169,10 +168,10 @@ rail-shell
          toolbar-thread-status
        spacer
        trailing
+        palette-toggle
         toolbar-diff
         toolbar-files
         toolbar-actions-div
-        palette-toggle
         thread-card-toggle
          icon
         terminal-toggle
@@ -185,6 +184,12 @@ rail-shell
          usage-workspace
           usage-header
            usage-range
+           usage-recap-actions
+            usage-open-daily-recap
+             label
+            usage-open-weekly-recap
+             label
+           usage-recap-div
            usage-window-toggle
             indicator
             usage-win-24h
@@ -292,7 +297,6 @@ rail-shell
            pr-status-card/*
             pr-page-thread/*
              pr-page-open-thread/*
-              label
            pr-page-tab/*
            pr-page-scroll/*
          chat-workspace
@@ -403,7 +407,6 @@ rail-shell
                   todo-toggle/*
                  subagents-block/*
                   item/*
-                   subagent-asks/*
                  active-work-block
                   working-turn-header
                   item/*
@@ -412,23 +415,22 @@ rail-shell
                    work-group/*
                   subagents-block/*
                    item/*
-                    subagent-asks/*
                  active-work-block-*
                   thinking-live-row
                worktree-setup-card
                 worktree-setup-cancel
                  label
                 wt-stage/*
+            timeline-sticky-prompt-wrap
+             timeline-sticky-prompt-strip
+              timeline-sticky-prompt
+             timeline-sticky-prompt-fade
             timeline-minimap
              timeline-minimap-ticks
               minimap-prev
               timeline-minimap-rail
                minimap-tick/*
               minimap-next
-            timeline-sticky-prompt-wrap
-             timeline-sticky-prompt-strip
-              timeline-sticky-prompt
-             timeline-sticky-prompt-fade
             thread-workspace-card-popover
              thread-workspace-card
               card-open-files
@@ -496,7 +498,6 @@ rail-shell
               composer-queue-btn
                label
               composer-stop
-               icon
               composer-send
                icon
          terminal-drawer
@@ -528,6 +529,10 @@ rail-shell
                rp-tab/*
                 rp-tab-close/*
                rp-add-toggle
+                icon
+              side-chat-header/*
+               side-chat-add/*
+               side-chat-delete/*
                 icon
               rp-maximize-toggle
                icon
@@ -585,10 +590,6 @@ rail-shell
                inspector-connect
                 label
              rp-side-chat/*
-              side-chat-header/*
-               side-chat-add/*
-               side-chat-delete/*
-                icon
               side-chat-area/*
                side-chat-scroll/*
                 item/*
@@ -617,13 +618,11 @@ rail-shell
              files-workspace
               files-viewer-pane
                files-tree-toggle
-                icon
                file-header-name
                file-header-dir
                files-find
                 icon
                file-edit
-                label
                file-code-area
                 file-code-scroll
                  file-code-view-*
@@ -636,6 +635,13 @@ rail-shell
                       code
              diff-workspace
               diff-bar
+               diff-scope
+                diff-all
+                diff-uncommitted
+                diff-commit
+                 label
+                diff-turn/*
+               diff-scope-div
                diff-find
                 icon
                diff-refresh
@@ -645,15 +651,6 @@ rail-shell
                  label
                 diff-mode-split
                  label
-              diff-scope
-               diff-all
-                label
-               diff-uncommitted
-                label
-               diff-commit
-                label
-               diff-turn/*
-                label
               diff-drag-file-strip
                diff-file-chip-*
               thread-diff-view

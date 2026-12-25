@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use rune::color::hex;
-use rune::{Color, Cursor, El, Icon, IntoPressHandler, Tx, col, el, oklch, row, text};
+use rune::{Color, Cursor, El, Icon, IntoPressHandler, Shadow, TextStyle, Tx, col, el, oklch, row, text};
 use rune_kit::{
     BadgeMetrics, ButtonSkin, ButtonVariant, ControlSize, Kit, PaletteFocus,
     PaletteSeed, Placement, SegmentedControl, SegmentedLook, SegmentedMetrics, Switch,
@@ -623,6 +623,22 @@ pub fn provider_color(provider: &str, dark: bool) -> Color {
     }
 }
 
+/// Chart-tuned provider presentation color: keeps upstream icon hues intact via
+/// [`provider_color`], while softening Codex's stark monochrome (`#f5f5f5` / `#141414`) so stacked
+/// usage bars stay balanced against Claude and Antigravity.
+pub fn provider_chart_color(provider: &str, dark: bool) -> Color {
+    let lower = provider.to_ascii_lowercase();
+    if lower.contains("codex") || lower.contains("openai") {
+        if dark {
+            hex("#c9c9d4").unwrap_or(Color::WHITE)
+        } else {
+            hex("#3f3f4a").unwrap_or(Color::BLACK)
+        }
+    } else {
+        provider_color(provider, dark)
+    }
+}
+
 pub fn provider_display_name(provider: &str) -> &str {
     let lower = provider.to_ascii_lowercase();
     if lower.contains("claude") {
@@ -794,6 +810,7 @@ fn build_t3_kit(dark: bool) -> Kit {
     // The kit gives knobs the text color, which is a black knob on a blue track in the light theme.
     k.c.knob = Color::WHITE;
     k.c.knob_on = Color::WHITE;
+    apply_t3_elevation(&mut k);
     k.metrics.segmented = Some(SegmentedMetrics {
         padding_x: 10.0,
         radius: 8.0,
@@ -805,20 +822,121 @@ fn build_t3_kit(dark: bool) -> Kit {
     k.metrics.badge = Some(BadgeMetrics {
         height: 18.0,
         padding_x: 6.0,
-        radius: 5.0,
+        radius: 4.0,
         ..BadgeMetrics::kit(&k)
     });
     k
 }
 
+/// Standard 3-tier elevation recipes calibrated for dark and light modes.
+/// Leaves out outer spread rings so each surface controls its hairline via `.border(...)` and
+/// user customization border rules continue to work cleanly.
+pub fn apply_t3_elevation(k: &mut Kit) {
+    if is_dark(k) {
+        k.elevation.raised = vec![
+            Shadow { y: 1.0, blur: 2.0, color: Color::BLACK.alpha(0.30), ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.04),
+                inset: true,
+                ..Shadow::default()
+            },
+        ];
+        k.elevation.floating = vec![
+            Shadow { y: 2.0, blur: 6.0, color: Color::BLACK.alpha(0.30), ..Shadow::default() },
+            Shadow { y: 12.0, blur: 32.0, color: Color::BLACK.alpha(0.45), ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.05),
+                inset: true,
+                ..Shadow::default()
+            },
+        ];
+        k.elevation.overlay = vec![
+            Shadow { y: 4.0, blur: 12.0, color: Color::BLACK.alpha(0.35), ..Shadow::default() },
+            Shadow { y: 24.0, blur: 64.0, color: Color::BLACK.alpha(0.55), ..Shadow::default() },
+            Shadow {
+                y: 1.0,
+                blur: 0.5,
+                color: Color::WHITE.alpha(0.06),
+                inset: true,
+                ..Shadow::default()
+            },
+        ];
+    } else {
+        k.elevation.raised = vec![Shadow {
+            y: 1.0,
+            blur: 2.0,
+            color: Color::BLACK.alpha(0.06),
+            ..Shadow::default()
+        }];
+        k.elevation.floating = vec![
+            Shadow { y: 2.0, blur: 6.0, color: Color::BLACK.alpha(0.06), ..Shadow::default() },
+            Shadow { y: 12.0, blur: 32.0, color: Color::BLACK.alpha(0.12), ..Shadow::default() },
+        ];
+        k.elevation.overlay = vec![
+            Shadow { y: 4.0, blur: 12.0, color: Color::BLACK.alpha(0.08), ..Shadow::default() },
+            Shadow { y: 24.0, blur: 64.0, color: Color::BLACK.alpha(0.18), ..Shadow::default() },
+        ];
+    }
+}
+
+fn apply_shadow_layers(mut e: El, layers: &[Shadow]) -> El {
+    for &s in layers.iter().rev() {
+        e = if s.inset || s.spread != 0.0 {
+            e.box_shadow(s)
+        } else {
+            e.drop_shadow(s.x, s.y, s.blur, s.color)
+        };
+    }
+    e
+}
+
+/// Subtle raised elevation for composer cards, active pill thumbs, and grounded cards.
+pub fn elevate_raised(e: El, k: &Kit) -> El {
+    apply_shadow_layers(e, &k.elevation.raised)
+}
+
+/// Floating elevation for menus, pickers, toasts, and the floating thread workspace card.
+pub fn elevate_floating(e: El, k: &Kit) -> El {
+    apply_shadow_layers(e, &k.elevation.floating)
+}
+
+/// Modal overlay elevation for Command Palette, Settings, Connect, and approval dialogs.
+pub fn elevate_overlay(e: El, k: &Kit) -> El {
+    apply_shadow_layers(e, &k.elevation.overlay)
+}
+
 /// How a segmented control is drawn, in the colors of `k`.
+/// Follows macOS depth semantics: a recessed track with a lifted thumb (`layer_01` white on
+/// `layer_02` groove in light mode; `layer_02` on `bg_deep` groove in dark mode).
 pub fn segmented_look(k: &Kit) -> SegmentedLook {
-    SegmentedLook {
-        track_border_width: 1.0,
-        track_border_color: k.c.border_weak,
-        indicator_fill: k.c.layer_02,
-        indicator_border_width: 0.0,
-        ..SegmentedLook::kit(k)
+    if is_dark(k) {
+        SegmentedLook {
+            track_fill: k.c.bg_deep,
+            track_border_width: 1.0,
+            track_border_color: k.c.border_weak,
+            indicator_fill: k.c.layer_02,
+            indicator_border_width: 0.5,
+            indicator_border_color: Color::WHITE.alpha(0.08),
+            active_ink: k.c.text_strong,
+            inactive_ink: k.c.text_muted,
+            ..SegmentedLook::kit(k)
+        }
+    } else {
+        SegmentedLook {
+            track_fill: k.c.layer_02,
+            track_border_width: 1.0,
+            track_border_color: k.c.border_muted,
+            indicator_fill: k.c.layer_01,
+            indicator_border_width: 0.5,
+            indicator_border_color: Color::BLACK.alpha(0.08),
+            active_ink: k.c.text_strong,
+            inactive_ink: k.c.text_muted,
+            ..SegmentedLook::kit(k)
+        }
     }
 }
 
@@ -848,7 +966,7 @@ fn build_t3_palette(dark: bool) -> Kit {
         k.c.surface_base = hex("#0f0f13").unwrap_or(k.c.surface_base);
         k.c.surface_raised = hex("#191920").unwrap_or(k.c.surface_raised);
         k.c.surface_weak = hex("#24242e").unwrap_or(k.c.surface_weak);
-        k.c.surface_float = hex("#191920").unwrap_or(k.c.surface_float);
+        k.c.surface_float = hex("#1d1d25").unwrap_or(k.c.surface_float);
 
         // Crisp dark borders with readable separation across panes, cards, and inputs.
         k.c.border_muted = hex("#22222c").unwrap_or(k.c.border_muted);
@@ -857,13 +975,14 @@ fn build_t3_palette(dark: bool) -> Kit {
         k.c.border_strong = hex("#525264").unwrap_or(k.c.border_strong);
         k.c.border_focus = accent;
 
-        // Crisp dark typography: strong headings, high-contrast prose, legible muted/faint captions.
+        // Even 4-step dark ink ladder: clear separation across strong / base / muted / faint while
+        // every level clears WCAG AA (>= 4.5:1) even on `layer_03`.
         k.c.text_strong = hex("#ffffff").unwrap_or(k.c.text_strong);
-        k.c.text_base = hex("#f2f2f6").unwrap_or(k.c.text_base);
-        k.c.text_muted = hex("#a4a4b2").unwrap_or(k.c.text_muted);
-        k.c.text_faint = hex("#9898a8").unwrap_or(k.c.text_faint);
+        k.c.text_base = hex("#e4e4ea").unwrap_or(k.c.text_base);
+        k.c.text_muted = hex("#b8b8c4").unwrap_or(k.c.text_muted);
+        k.c.text_faint = hex("#9696a4").unwrap_or(k.c.text_faint);
         k.c.text_accent = link;
-        k.c.icon_muted = hex("#a0a0ae").unwrap_or(k.c.icon_muted);
+        k.c.icon_muted = hex("#a8a8b6").unwrap_or(k.c.icon_muted);
         k.c.icon_accent = link;
         k.c.bg_accent = accent;
 
@@ -871,7 +990,7 @@ fn build_t3_palette(dark: bool) -> Kit {
         // darken a button already lighter than it.
         k.c.hover = Color::WHITE.alpha(0.07);
         k.c.pressed = Color::WHITE.alpha(0.12);
-        k.c.scrim = Color::BLACK.alpha(0.68);
+        k.c.scrim = Color::BLACK.alpha(0.56);
         k.c.success.fg = hex("#4ade80").unwrap_or(k.c.success.fg);
         k.c.warning.fg = hex("#fbbf24").unwrap_or(k.c.warning.fg);
         k.c.danger.fg = hex("#f87171").unwrap_or(k.c.danger.fg);
@@ -879,7 +998,7 @@ fn build_t3_palette(dark: bool) -> Kit {
 
         // Markdown link & inline code roles matching Electron (`--info-foreground: #51a2ff`, neutral code ink).
         k.roles.link = Some(link);
-        k.roles.code = Some(hex("#f2f2f6").unwrap_or(k.c.text_base));
+        k.roles.code = Some(k.c.text_base);
         k
     } else {
         let accent = hex("#1b4ed8").unwrap_or_else(|| oklch(0.488, 0.217, 264.0));
@@ -892,7 +1011,7 @@ fn build_t3_palette(dark: bool) -> Kit {
             PaletteFocus::Accent,
         );
         // High-contrast light surface ladder: crisp `#ffffff` cards lifted cleanly off `#f6f6f9` canvas
-        // and `#ededf2` sidebar, with `#e5e5ec` bubbles and solid borders.
+        // and `#ededf2` sidebar, with `#e6e6ee` bubbles and quiet neutral borders.
         k.c.page = hex("#f6f6f9").unwrap_or(k.c.page);
         k.c.bg_deep = hex("#f6f6f9").unwrap_or(k.c.bg_deep);
         k.c.bg_base = hex("#ededf2").unwrap_or(k.c.bg_base);
@@ -905,15 +1024,15 @@ fn build_t3_palette(dark: bool) -> Kit {
         k.c.surface_raised = Color::WHITE;
         k.c.surface_weak = hex("#e6e6ee").unwrap_or(k.c.surface_weak);
         k.c.surface_float = Color::WHITE;
-        k.c.border_muted = hex("#dcdce5").unwrap_or(k.c.border_muted);
-        k.c.border_weak = hex("#cfcfe0").unwrap_or(k.c.border_weak);
-        k.c.border_base = hex("#b8b8c8").unwrap_or(k.c.border_base);
-        k.c.border_strong = hex("#9494a8").unwrap_or(k.c.border_strong);
+        k.c.border_muted = hex("#e0e0e6").unwrap_or(k.c.border_muted);
+        k.c.border_weak = hex("#d6d6de").unwrap_or(k.c.border_weak);
+        k.c.border_base = hex("#c4c4cc").unwrap_or(k.c.border_base);
+        k.c.border_strong = hex("#9a9aa6").unwrap_or(k.c.border_strong);
         k.c.border_focus = accent;
         k.c.bg_accent = accent;
         k.c.text_strong = hex("#09090b").unwrap_or(k.c.text_strong);
         k.c.text_base = hex("#18181b").unwrap_or(k.c.text_base);
-        k.c.text_muted = hex("#4c4c57").unwrap_or(k.c.text_muted);
+        k.c.text_muted = hex("#44444e").unwrap_or(k.c.text_muted);
         k.c.text_faint = hex("#5b5b68").unwrap_or(k.c.text_faint);
         k.c.text_accent = accent;
         k.c.icon_muted = hex("#4c4c57").unwrap_or(k.c.icon_muted);
@@ -921,28 +1040,71 @@ fn build_t3_palette(dark: bool) -> Kit {
         k.c.hover = Color::BLACK.alpha(0.07);
         k.c.pressed = Color::BLACK.alpha(0.13);
         k.c.success.fg = hex("#047857").unwrap_or(k.c.success.fg);
-        k.c.warning.fg = hex("#b45309").unwrap_or(k.c.warning.fg);
+        k.c.warning.fg = hex("#92400e").unwrap_or(k.c.warning.fg);
         k.c.danger.fg = hex("#b91c1c").unwrap_or(k.c.danger.fg);
         k.c.info.fg = accent;
-        k.c.scrim = Color::BLACK.alpha(0.38);
+        k.c.scrim = Color::BLACK.alpha(0.32);
 
         k.roles.link = Some(accent);
         k.roles.code = Some(hex("#18181b").unwrap_or(k.c.text_base));
         k
     };
 
-    // Match Electron thread prose & monospace sizing (`text-sm leading-relaxed`, 12.5px mono).
+    // Match Electron thread prose & monospace sizing (`text-sm leading-relaxed`, 12.5px mono),
+    // and establish a legible 12/16 metadata tier (`text_xsmall`) between 11px micro badges and
+    // 13px UI copy.
     k.ty.body = rune::TextStyle::new(14.0, 400.0).lh(22.75);
     k.ty.body_medium = rune::TextStyle::new(14.0, 500.0).lh(22.75);
+    k.ty.text_xsmall = rune::TextStyle::new(12.0, 400.0).lh(16.0);
+    k.ty.text_xsmall_medium = rune::TextStyle::new(12.0, 500.0).lh(16.0);
     k.ty.mono = rune::TextStyle::new(12.5, 400.0).lh(19.5).mono();
+    k.radius.xs = 4.0;
     k.radius.sm = 6.0;
     k.radius.md = 8.0;
     k.radius.lg = 12.0;
+    k.radius.xl = 16.0;
     k
 }
 
 /// Editorial chat column max-width matching `--chat-content-max-width: 46rem` (736px).
 pub const CHAT_COLUMN_MAX_WIDTH: f32 = 736.0;
+
+/// Standard inline control height ladder (compact / toolbar / medium / primary).
+pub const CONTROL_H_SM: f32 = 24.0;
+pub const CONTROL_H_TOOLBAR: f32 = 28.0;
+pub const CONTROL_H_MD: f32 = 30.0;
+pub const CONTROL_H_LG: f32 = 32.0;
+
+/// Readable 12/16 metadata type tier (timestamps, status labels, counts, descriptions).
+pub fn meta_font(k: &Kit) -> TextStyle {
+    k.ty.text_xsmall
+}
+
+/// Medium-weight 12/16 metadata type tier.
+pub fn meta_medium_font(k: &Kit) -> TextStyle {
+    k.ty.text_xsmall_medium
+}
+
+/// Secondary monospace style derived from `k.ty.mono` so custom user `mono_font` overrides apply
+/// everywhere (logs, code headers, diffs, paths) instead of falling back to generic system mono.
+pub fn mono_small(k: &Kit) -> TextStyle {
+    TextStyle { size: k.text_size(12.0), line_height: k.text_size(17.5), ..k.ty.mono }
+}
+
+/// Compact 11/14 monospace style derived from `k.ty.mono` for keycaps and tight badges.
+pub fn mono_tiny(k: &Kit) -> TextStyle {
+    TextStyle { size: k.text_size(11.0), line_height: k.text_size(14.0), ..k.ty.mono }
+}
+
+/// Proportional text element rendered with OpenType tabular figures (`tnum`) for crisp, jitter-free
+/// KPIs, timers, counters, and diff statistics.
+pub fn num(label: impl Into<String>, style: TextStyle, color: Color) -> El {
+    text(label.into())
+        .font(style)
+        .color(color)
+        .font_features([(*b"tnum", 1)])
+        .shrink_by(0.0)
+}
 
 pub fn project_hue(name: &str) -> f32 {
     let hash = name
@@ -967,13 +1129,13 @@ pub fn status_label(label: impl Into<String>, color: Color, k: &Kit) -> El {
 
 /// [`status_label`] for a row that already starts with its dot.
 pub fn status_text(label: impl Into<String>, color: Color, k: &Kit) -> El {
-    text(label.into()).font(k.ty.small_medium).color(color).shrink_by(0.0)
+    text(label.into()).font(meta_medium_font(k)).color(color).shrink_by(0.0)
 }
 
 /// Small text set for reading over more than one line. The kit's small type is spaced for
 /// single-line labels.
 pub fn small_prose(k: &Kit) -> rune::TextStyle {
-    k.ty.small.lh(k.text_size(16.0))
+    TextStyle { line_height: k.text_size(17.0), ..k.ty.text_xsmall }
 }
 
 /// Pulls a borderless button at the end of a row out by its own padding, so that its label,
@@ -985,7 +1147,12 @@ pub fn flush_end(button: El, k: &Kit) -> El {
 
 /// A quiet fact beside a title: a count, a version, a schedule.
 pub fn meta_text(label: impl Into<String>, k: &Kit) -> El {
-    text(label.into()).font(k.ty.small).color(k.c.text_muted).shrink_by(0.0)
+    text(label.into()).font(meta_font(k)).color(k.c.text_muted).shrink_by(0.0)
+}
+
+/// Low-emphasis metadata (timestamps, paths, secondary counts) using the faint ink tier.
+pub fn faint_meta(label: impl Into<String>, k: &Kit) -> El {
+    text(label.into()).font(meta_font(k)).color(k.c.text_faint).shrink_by(0.0)
 }
 
 /// `waiting_for_input` or `full-access` from the server, as words: `Waiting for input`.
@@ -1108,10 +1275,11 @@ where
 pub fn diff_stat(added: usize, removed: usize, k: &Kit) -> El {
     let c = &k.c;
     let side = |sign: char, n: usize, color: Color| {
-        text(format!("{sign}{}", group_digits(n as u64)))
-            .font(k.ty.small.mono())
-            .color(if n > 0 { color } else { c.text_faint })
-            .shrink_by(0.0)
+        num(
+            format!("{sign}{}", group_digits(n as u64)),
+            meta_medium_font(k),
+            if n > 0 { color } else { c.text_faint },
+        )
     };
     row()
         .gap(6.0)
@@ -1127,39 +1295,38 @@ pub fn group_label(label: impl Into<String>, count: Option<usize>, k: &Kit) -> E
     row()
         .gap(6.0)
         .center_y()
-        .child(text(label.into()).font(k.ty.small_medium).color(c.text_muted).shrink_by(0.0))
-        .children(count.map(|n| {
-            text(group_digits(n as u64)).font(k.ty.small).color(c.text_faint).shrink_by(0.0)
-        }))
+        .child(text(label.into()).font(meta_medium_font(k)).color(c.text_muted).shrink_by(0.0))
+        .children(count.map(|n| num(group_digits(n as u64), meta_font(k), c.text_faint)))
 }
 
 /// The key or keys that do something, beside what they do.
 pub fn key_cap(label: impl Into<String>, k: &Kit) -> El {
     let c = &k.c;
     row()
-        .min_w(20.0)
-        .px(5.5)
-        .py(2.0)
-        .radius(5.0)
+        .min_w(18.0)
+        .h(18.0)
+        .px(5.0)
+        .radius(k.radius.xs)
         .center()
         .shrink_by(0.0)
         .fill(c.layer_02)
-        .border(1.0, c.border_base)
-        .child(text(label.into()).font(k.ty.small).color(c.text_base))
+        .border(1.0, c.border_weak)
+        .child(text(label.into()).font(k.ty.small).color(c.text_muted))
 }
 
 /// Compact monospace keyboard-shortcut badge used in hover tooltips and inline option rows.
 pub fn key_cap_mono(label: &str, k: &Kit) -> El {
     let c = &k.c;
     row()
+        .min_w(18.0)
         .h(18.0)
         .px(5.0)
-        .radius(4.0)
+        .radius(k.radius.xs)
         .center()
         .shrink_by(0.0)
         .fill(c.layer_02)
         .border(1.0, c.border_weak)
-        .child(text(label).font(k.ty.small.mono()).color(c.text_muted))
+        .child(text(label).font(mono_tiny(k)).color(c.text_muted))
 }
 
 /// Full-width 1px horizontal divider rule in `k.c.border_weak`.
@@ -1167,9 +1334,19 @@ pub fn h_rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_weak)
 }
 
+/// Full-width 1px quiet internal hairline divider in `k.c.border_muted`.
+pub fn h_hairline(k: &Kit) -> El {
+    el().w_full().h(1.0).fill(k.c.border_muted)
+}
+
 /// Full-height 1px vertical divider rule in `k.c.border_weak`.
 pub fn v_rule(k: &Kit) -> El {
     el().w(1.0).h_full().fill(k.c.border_weak)
+}
+
+/// Full-height 1px quiet vertical hairline divider in `k.c.border_muted`.
+pub fn v_hairline(k: &Kit) -> El {
+    el().w(1.0).h_full().fill(k.c.border_muted)
 }
 
 /// Square clickable icon tile (`role("button")`, centered glyph, pointer cursor, subtle hover).
@@ -1191,7 +1368,7 @@ pub fn icon_tile(
         .radius(radius)
         .center()
         .cursor(Cursor::Pointer)
-        .hover_fill(k.c.layer_02)
+        .hover_fill(k.c.hover)
         .child(rune::icon(glyph, icon_size).color(color))
 }
 
@@ -1299,16 +1476,22 @@ pub fn voice_listening_pill(key: impl Into<String>, level: f32, show_label: bool
 }
 
 /// Recessed segmented-pill track housing [`pill_segment`] options.
+/// Mirrors [`segmented_look`] depth polarity across dark and light modes.
 /// Callers can chain `.key(...)`, `.gap(...)`, `.radius(...)`, and `.child(...)`.
 pub fn pill_track(k: &Kit) -> El {
     let c = &k.c;
+    let (fill, border) = if is_dark(k) {
+        (c.bg_deep, c.border_weak)
+    } else {
+        (c.layer_02, c.border_muted)
+    };
     row()
         .px(2.0)
         .py(2.0)
-        .gap(1.0)
-        .radius(7.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(fill)
+        .border(1.0, border)
 }
 
 /// Selectable segment inside a [`pill_track`], with an optional leading icon.
@@ -1322,33 +1505,34 @@ pub fn pill_segment(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let dark = is_dark(k);
     let key = key.into();
+    let active_fill = if dark { c.layer_02 } else { c.layer_01 };
     let mut seg = row()
         .role("button")
         .label(label)
         .a11y_selected(active)
-        .h(24.0)
+        .h(CONTROL_H_SM)
         .px(8.0)
         .gap(4.0)
-        .radius(5.0)
+        .radius(k.radius.sm)
         .center_y()
         .cursor(Cursor::Pointer)
-        .hover_fill(c.layer_02)
-        .fill(if active {
-            c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
+        .hover_fill(if active { active_fill } else { c.hover })
+        .fill(if active { active_fill } else { Color::TRANSPARENT })
         .children(leading)
         .child(
             text(label)
                 .font(if active {
-                    k.ty.small_medium
+                    meta_medium_font(k)
                 } else {
-                    k.ty.small
+                    meta_font(k)
                 })
-                .color(if active { c.text_base } else { c.text_muted }),
+                .color(if active { c.text_strong } else { c.text_muted }),
         );
+    if active {
+        seg = elevate_raised(seg, k);
+    }
     if !key.is_empty() {
         seg = seg.key(key);
     }
@@ -1851,9 +2035,17 @@ impl Button {
                     .icon(Color::WHITE),
             );
         }
-        matches!(self.variant, ButtonVariant::Outline | ButtonVariant::Neutral).then(|| {
-            ButtonSkin::for_variant(k, self.variant).ring(Some((1.0, c.border_base)))
-        })
+        match self.variant {
+            ButtonVariant::Outline | ButtonVariant::Neutral => {
+                Some(ButtonSkin::for_variant(k, self.variant).ring(Some((1.0, c.border_base))))
+            }
+            ButtonVariant::Ghost => Some(
+                ButtonSkin::for_variant(k, ButtonVariant::Ghost)
+                    .ink(c.text_muted)
+                    .icon(c.icon_muted),
+            ),
+            _ => None,
+        }
     }
 
     pub fn build(self, k: &Kit) -> El {
@@ -1895,7 +2087,17 @@ pub fn destructive_fill(k: &Kit) -> Color {
 }
 
 pub fn selection_fill(k: &Kit) -> Color {
-    k.c.bg_accent.alpha(if is_dark(k) { 0.19 } else { 0.11 })
+    k.c.bg_accent.alpha(if is_dark(k) { 0.16 } else { 0.10 })
+}
+
+/// Neutral structural selection fill for secondary navigation rails, palette scopes, and picker
+/// provider columns so electric accent stays focused on active content selection.
+pub fn neutral_selection_fill(k: &Kit) -> Color {
+    if is_dark(k) {
+        k.c.layer_02
+    } else {
+        Color::BLACK.alpha(0.06)
+    }
 }
 
 pub fn sidebar_row_fill(k: &Kit, selected: bool, hovered: bool) -> Color {

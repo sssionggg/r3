@@ -25,9 +25,10 @@ use crate::ui::prs_issues_view::{
 use crate::ui::sidebar::{format_elapsed_since, project_monogram_badge};
 use crate::ui::theme::{
     Button, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED,
-    ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_PR_MERGED, ICON_SPARK, TabStop as _, count_label,
-    diff_kit, diff_stat, h_rule, icon_tooltip, is_dark, loading_spinner, pr_look, pressable,
-    provider_badge_mark, small_button, status_dot,
+    ICON_CLOCK_HISTORY, ICON_CLOSE, ICON_PR_MERGED, ICON_SPARK, TabStop as _, centered_status,
+    count_label, diff_kit, diff_stat, h_hairline, h_rule, icon_tooltip, is_dark, loading_spinner,
+    meta_font, meta_medium_font, num, pr_look, pressable, provider_badge_mark, small_button,
+    status_dot,
 };
 
 /// Below this width a pull request's buttons go under its title.
@@ -148,16 +149,19 @@ fn queue_row(
 ) -> El {
     let c = &k.c;
     let selected = s.pr_page_key.as_deref() == Some(pr.key().as_str());
-    let mut sub = row().w_full().h(16.0).gap(5.0).center_y().child(
-        text(format!("#{}", pr.number)).font(k.ty.small).color(c.text_faint).shrink_by(0.0),
-    );
+    let mut sub = row().w_full().h(16.0).gap(5.0).center_y().child(num(
+        format!("#{}", pr.number),
+        meta_font(k),
+        c.text_faint,
+    ));
     for (i, (label, color)) in reasons(pr, lane, k).into_iter().enumerate() {
         if i > 0 {
-            sub = sub.child(text("·").font(k.ty.small).color(c.text_faint));
+            sub = sub.child(text("·").font(meta_font(k)).color(c.text_faint));
         }
-        sub = sub.child(
-            text(label).font(k.ty.small_medium).color(color).truncate().min_w(0.0).shrink(),
-        );
+        // Only the primary queue reason carries semantic status color; secondary reasons stay quiet.
+        let ink = if i == 0 { color } else { c.text_muted };
+        let font = if i == 0 { meta_medium_font(k) } else { meta_font(k) };
+        sub = sub.child(text(label).font(font).color(ink).truncate().min_w(0.0).shrink());
     }
     sub = sub.child(el().grow(1.0));
     if let Some(t) = linked_thread {
@@ -241,44 +245,33 @@ fn queue_empty(s: &AppState, k: &Kit) -> El {
     } else {
         ("No pull requests", "Sign in to GitHub or GitLab on the server to see them.")
     };
-    let heading = if is_loading {
-        row()
-            .gap(7.0)
-            .center_y()
-            .child(loading_spinner(13.0, c.text_muted))
-            .child(text(title).font(k.ty.ui_medium).color(c.text_muted))
-    } else {
-        text(title).font(k.ty.ui_medium).color(c.text_muted)
-    };
-    let mut note = col()
-        .key("pr-queue-empty")
-        .w_full()
-        .px(9.0)
-        .py(18.0)
-        .gap(6.0)
-        .child(heading)
-        .child(text(hint.to_owned()).font(k.ty.small).color(c.text_faint).wrap());
-    if filtered {
-        note = note.child(
-            row().child(
-                small_button("pr-empty-clear-filters", "Clear filters", ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| {
-                        s.pr_search_query = rune::TextEdit::new("");
-                        s.clear_all_pr_filters();
-                    })
-                    .build(k),
-            ),
-        );
+    let action = if filtered {
+        Some(row().pt(4.0).child(
+            small_button("pr-empty-clear-filters", "Clear filters", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| {
+                    s.pr_search_query = rune::TextEdit::new("");
+                    s.clear_all_pr_filters();
+                })
+                .build(k),
+        ))
     } else if failed {
-        note = note.child(
-            row().pt(4.0).child(
-                small_button("pr-queue-retry", "Try again", ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.refresh_prs_and_issues())
-                    .build(k),
-            ),
-        );
-    }
-    note
+        Some(row().pt(4.0).child(
+            small_button("pr-queue-retry", "Try again", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.refresh_prs_and_issues())
+                .build(k),
+        ))
+    } else {
+        None
+    };
+    centered_status(
+        is_loading.then(|| loading_spinner(14.0, c.text_muted)),
+        title,
+        Some(hint),
+        action,
+        k,
+    )
+    .key("pr-queue-empty")
+    .py(36.0)
 }
 
 /// Precomputes the highest-priority linked thread per PR in a single O(T) pass so rendering N PR
@@ -937,6 +930,7 @@ fn status_card(
     }
 
     let now_secs = s.clock_now_secs();
+    let header_has_open_cta = header_open_thread_id(s, pr).is_some();
     let mut active_threads = Vec::new();
     let mut idle_threads = Vec::new();
     for t in s.threads_linked_to_pr(pr).into_iter().take(3) {
@@ -947,33 +941,63 @@ fn status_card(
         } else {
             crate::protocol::single_line_title(&t.title)
         };
-        let tid = t.id.clone();
-        let thread = row()
-            .key(format!("pr-page-thread/{}", t.id))
-            .w_full()
-            .px(14.0)
-            .py(8.0)
-            .gap(11.0)
-            .center_y()
-            .child(row().size(18.0, 18.0).center().shrink_by(0.0).child(provider_mark(t, 15.0, k)))
-            .child(
-                text(title)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(if active { k.ty.ui_medium } else { k.ty.ui })
-                    .color(if active { c.text_strong } else { c.text_muted })
-                    .truncate(),
-            )
-            .children(state)
-            .child(row_button(
+        let tid_row = t.id.clone();
+        let tid_btn = t.id.clone();
+        let trailing = if header_has_open_cta {
+            // The PR header already offers the primary `Open thread` CTA; keep every linked row
+            // cleanly clickable with a subtle aligned chevron instead of repeating the button.
+            row()
+                .key(format!("pr-page-open-thread/{}", t.id))
+                .role("button")
+                .label(format!("Open thread: {title}"))
+                .size(24.0, 24.0)
+                .radius(k.radius.sm)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.hover)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_thread_with_prefill(tid_btn.clone(), None, tx);
+                })
+                .child(icon(&ICON_CHEVRON_RIGHT, 12.0).color(c.icon_muted))
+        } else {
+            row_button(
                 &format!("pr-page-open-thread/{}", t.id),
                 "Open thread",
                 k,
                 move |s, tx| {
-                    s.open_thread_with_prefill(tid.clone(), None, tx);
+                    s.open_thread_with_prefill(tid_btn.clone(), None, tx);
                 },
-            ));
+            )
+        };
+        let thread = pressable(
+            row()
+                .key(format!("pr-page-thread/{}", t.id))
+                .role("button")
+                .label(format!("Open thread: {title}"))
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .gap(11.0)
+                .center_y(),
+            false,
+            k,
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.open_thread_with_prefill(tid_row.clone(), None, tx);
+        })
+        .child(row().size(18.0, 18.0).center().shrink_by(0.0).child(provider_mark(t, 15.0, k)))
+        .child(
+            text(title)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(if active { k.ty.ui_medium } else { k.ty.ui })
+                .color(if active { c.text_strong } else { c.text_muted })
+                .truncate(),
+        )
+        .children(state)
+        .child(trailing);
         if active {
             active_threads.push(thread);
         } else {
@@ -1004,13 +1028,13 @@ fn status_card(
         .w_full()
         .max_h(max_h)
         .scroll(ScrollSpec::default())
-        .radius(10.0)
+        .radius(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
-        .clip_rounded(10.0);
+        .clip_rounded(k.radius.lg);
     for (i, r) in rows.into_iter().enumerate() {
         if i > 0 {
-            card = card.child(h_rule(k));
+            card = card.child(h_hairline(k));
         }
         card = card.child(r);
     }
@@ -1250,6 +1274,28 @@ pub(crate) fn open_active_pr_thread(s: &mut AppState, tx: &mut Tx) -> bool {
     };
     s.open_thread_with_prefill(tid, None, tx);
     true
+}
+
+/// The thread opened by the PR header's `Open thread` button, if `main_actions` renders one.
+fn header_open_thread_id(s: &AppState, pr: &PullRequestEntry) -> Option<String> {
+    let lane = classify_pr_lane(s, pr);
+    let pr_action = s.pr_action_thread_for_pr(pr);
+    if matches!(lane, PrLane::Merged | PrLane::Closed) {
+        return if pr_action.is_some() {
+            None
+        } else {
+            existing_thread_id(s, pr)
+        };
+    }
+    if let Some(tid) = thread_to_open(s, pr) {
+        return Some(tid);
+    }
+    let existing_tid = existing_thread_id(s, pr)?;
+    let agent_btn = agent_button(s, pr);
+    (matches!(lane, PrLane::FixAndShip | PrLane::ReadyToMerge | PrLane::Waiting | PrLane::Draft)
+        && !s.is_pr_authored_by_other_user(pr)
+        && (agent_btn.is_some() || pr_action.is_none_or(|a| a.id != existing_tid)))
+    .then_some(existing_tid)
 }
 
 /// Pure navigation button that opens an existing PR thread with an untouched composer (no prefill,
@@ -1552,7 +1598,7 @@ fn back_button(k: &Kit) -> El {
 }
 
 fn tabs(s: &AppState, view: &OpenPullRequestView, pr: &PullRequestEntry, k: &Kit) -> El {
-    let mut out = row().w_full().gap(2.0).center_y().role("tablist");
+    let mut out = row().w_full().gap(4.0).center_y().role("tablist");
     for tab in PrViewTab::ALL {
         let key = match tab {
             PrViewTab::Conversation => "pr-page-tab/conversation",
@@ -1603,33 +1649,47 @@ fn files_body(s: &AppState, view: &OpenPullRequestView, pad: f32, k: &Kit) -> El
             .children(action)
     };
     if let Some(err) = view.diff_error.as_deref() {
-        return note(
-            &format!("Couldn’t load the changed files. {err}"),
-            Some(row_button("pr-page-diff-retry", "Try again", k, |s, _| s.retry_active_pr_diff())),
-        );
+        return centered_status(
+            None,
+            "Couldn’t load the changed files",
+            Some(err),
+            Some(row_button(
+                "pr-page-diff-retry",
+                "Try again",
+                k,
+                |s, _| s.retry_active_pr_diff(),
+            )),
+            k,
+        )
+        .grow(1.0)
+        .min_h(0.0);
     }
     let Some(diff) = view.diff.as_ref() else {
         if s.connection.is_live() {
-            return row()
-                .w_full()
-                .px(pad)
-                .py(14.0)
-                .gap(8.0)
-                .center_y()
-                .child(loading_spinner(13.5, c.text_muted))
-                .child(
-                    text("Loading changed files…")
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.ui)
-                        .color(c.text_muted)
-                        .wrap(),
-                );
+            return centered_status(
+                Some(loading_spinner(14.0, c.text_muted)),
+                "Loading changed files…",
+                None,
+                None,
+                k,
+            )
+            .grow(1.0)
+            .min_h(0.0);
         }
-        return note("Connect to a server to see the changed files.", None);
+        return centered_status(
+            None,
+            "Changed files unavailable",
+            Some("Connect to a server to see the changed files."),
+            None,
+            k,
+        )
+        .grow(1.0)
+        .min_h(0.0);
     };
     if view.diff_state.files().is_empty() {
-        return note("No changed files.", None);
+        return centered_status(None, "No changed files", None, None, k)
+            .grow(1.0)
+            .min_h(0.0);
     }
     let all_collapsed = view.all_files_collapsed();
     let gate = PrGate::of(s, view);
@@ -1752,7 +1812,6 @@ pub(crate) fn has_page_pr(s: &AppState) -> bool {
 }
 
 pub(crate) fn detail(s: &AppState, w: f32, h: f32, k: &Kit) -> El {
-    let c = &k.c;
     let pane = col()
         .key("pr-page-detail")
         .grow(1.0)
@@ -1762,10 +1821,32 @@ pub(crate) fn detail(s: &AppState, w: f32, h: f32, k: &Kit) -> El {
         .min_h(0.0);
     let Some(view) = page_view(s) else {
         return if open_pr_sections(s).is_empty() {
-            pane
+            if !s.connection.is_live() {
+                pane.child(
+                    centered_status(
+                        None,
+                        "Not connected",
+                        Some("Connect to a server to inspect pull requests."),
+                        None,
+                        k,
+                    )
+                    .grow(1.0)
+                    .min_h(0.0),
+                )
+            } else {
+                pane
+            }
         } else {
-            pane.center().child(
-                text("Choose a pull request from the list.").font(k.ty.ui).color(c.text_faint),
+            pane.child(
+                centered_status(
+                    None,
+                    "Choose a pull request from the list",
+                    Some("Select a pull request on the left to inspect its checks, reviews, and files."),
+                    None,
+                    k,
+                )
+                .grow(1.0)
+                .min_h(0.0),
             )
         };
     };
@@ -1796,13 +1877,13 @@ pub(crate) fn detail(s: &AppState, w: f32, h: f32, k: &Kit) -> El {
             .w_full()
             .px(pad)
             .pt(16.0)
-            .pb(10.0)
-            .gap(16.0)
+            .pb(0.0)
+            .gap(14.0)
             .children(s.pr_page_single_pane.get().then(|| back_button(k)))
             .child(header(s, view, &pr, w, k))
             .child(status_card(s, view, &pr, h * 0.4, k))
             .child(tabs(s, view, &pr, k)),
     )
-    .child(h_rule(k))
+    .child(h_hairline(k))
     .child(body)
 }

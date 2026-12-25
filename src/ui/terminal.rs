@@ -6,9 +6,7 @@ use std::hash::{Hash, Hasher};
 use rune::{
     Color, Cursor, El, LineCap, PointerEvent, Shape, Span, TextStyle, Tx, canvas_with, col, el, row, text,
 };
-use rune_kit::{
-    ButtonVariant, ControlSize, Divider, IconButton, IconButtonVariant, Kit, Placement,
-};
+use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement};
 
 use crate::app::{AppState, TERMINAL_DRAWER_H, TerminalHost, TerminalTab, TerminalTabState};
 use crate::terminal_vt::{
@@ -18,8 +16,8 @@ use crate::terminal_vt::{
 use crate::ui::custom::memo;
 use crate::ui::icon_tooltip;
 use crate::ui::theme::{
-    Button, ICON_PLUS, SCROLL_FADE, TabStop as _, close_icon_btn, is_dark, sentence_case,
-    small_button,
+    Button, ICON_PLUS, SCROLL_FADE, TabStop as _, close_icon_btn, h_hairline, is_dark,
+    meta_font, meta_medium_font, sentence_case, small_button,
 };
 
 const TERM_FONT_SIZE: f32 = 12.5;
@@ -323,6 +321,16 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
     let win_w = rune::memo::window_size().map_or(f32::INFINITY, |(w, _)| w);
     let show_title = !in_right_panel && win_w >= TITLE_W;
     let tabs = s.terminal_tabs();
+    let focused = s.terminal_focused;
+    // Harmonize r3's own dark VT default (`rgb(10, 10, 10)`) with the dark canvas, while keeping
+    // light mode's calibrated white surface (preserving ANSI green/yellow >= 4.5:1 contrast) and
+    // any OSC 11 program background override intact.
+    let dark_vt_default = Color::srgba_u8(10, 10, 10, 255);
+    let well_bg = if dark && color_bits(snap.default_bg) == color_bits(dark_vt_default) {
+        c.bg_base
+    } else {
+        snap.default_bg
+    };
 
     let mut header_h = DefaultHasher::new();
     (
@@ -330,6 +338,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         in_right_panel,
         can_terminal,
         ended,
+        focused,
         &s.terminal_status,
         show_title.then_some(&title_label),
         &tabs,
@@ -337,6 +346,13 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         scrolled_up,
         s.terminal_session_runs(),
         s.is_confirming_end_terminal(),
+    )
+        .hash(&mut header_h);
+    (
+        color_bits(c.bg_accent),
+        color_bits(c.layer_01),
+        color_bits(c.layer_02),
+        color_bits(c.border_strong),
     )
         .hash(&mut header_h);
     let header_ver = header_h.finish();
@@ -350,7 +366,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
             .gap(6.0)
             .center_y()
             .fill(c.layer_01)
-            .child(tab_strip(s, &tabs, k));
+            .child(tab_strip(s, &tabs, focused, k));
 
         if s.is_confirming_end_terminal() {
             return bar.child(end_session_question(s, k));
@@ -385,7 +401,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
 
         if ended {
             bar = bar.child(
-                small_button("terminal-restart", "Restart", ButtonVariant::Neutral)
+                small_button("terminal-restart", "Restart", ButtonVariant::Outline)
                     .disabled(!can_terminal)
                     .on_press(|s: &mut AppState| s.restart_terminal())
                     .build(k),
@@ -424,7 +440,6 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
     });
 
     let cursor_snap = snap.cursor;
-    let focused = s.terminal_focused;
     let inverts_glyph = focused
         && !scrolled_up
         && cursor_snap.is_some_and(|c| c.visible && c.style == TerminalCursorStyle::Block);
@@ -437,6 +452,9 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         scrolled_up,
         cell_w.to_bits(),
         cell_h.to_bits(),
+        color_bits(well_bg),
+        color_bits(c.text_muted),
+        color_bits(c.bg_accent),
         s.terminal_link().map(|link| &link.cells),
     )
         .hash(&mut canvas_h);
@@ -446,7 +464,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         // Cheap `Rc` clones of each row — zero per-row `Vec` copies on every frame.
         let rows_rc = snap.rows_data.clone();
         let cursor_color = snap.cursor_color;
-        let default_bg = snap.default_bg;
+        let default_bg = well_bg;
         let scrollbar = snap.scrollbar;
         let thumb_color = c.text_muted.alpha(0.35);
         let selection_color = c.bg_accent.alpha(0.32);
@@ -603,7 +621,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .fill(snap.default_bg)
+        .fill(well_bg)
         .cursor(if s.follows_terminal_link() { Cursor::Pointer } else { Cursor::Text })
         .focusable(true)
         .no_focus_ring()
@@ -645,7 +663,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         .child(metric_probe);
 
     let fg_bits = color_bits(snap.default_fg);
-    let bg_bits = color_bits(snap.default_bg);
+    let bg_bits = color_bits(well_bg);
     let cell_w_bits = cell_w.to_bits();
     let cell_h_bits = cell_h.to_bits();
     for (row_idx, row_data) in snap.rows_data.iter().enumerate() {
@@ -674,7 +692,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
                 cell_w,
                 cell_h,
                 snap.default_fg,
-                snap.default_bg,
+                well_bg,
                 row_inverts,
             )
         }));
@@ -718,14 +736,17 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
         );
     }
 
-    // Drawn over the edge, so that taking the keyboard never moves the text.
-    if focused {
-        surface = surface.child(
-            el().key("terminal-focus-ring")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .border(1.5, c.border_focus),
-        );
-    }
+    // Subtle top hairline separates the tab strip from the terminal viewport when focused,
+    // replacing a heavy full-perimeter focus ring while preserving focus telemetry and layout.
+    let header_divider = if focused {
+        el().key("terminal-focus-ring")
+            .w_full()
+            .h(1.0)
+            .shrink_by(0.0)
+            .fill(c.border_focus.alpha(0.30))
+    } else {
+        h_hairline(k)
+    };
 
     let mut root = col()
         .key(if in_right_panel {
@@ -734,7 +755,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
             "terminal-drawer"
         })
         .w_full()
-        .fill(snap.default_bg);
+        .fill(well_bg);
     if in_right_panel {
         root = root.grow(1.0).min_h(0.0);
     } else {
@@ -745,7 +766,7 @@ fn build_terminal_body(s: &AppState, k: &Kit, host: TerminalHost) -> El {
     }
 
     root.child(header)
-        .child(Divider::horizontal().build(k))
+        .child(header_divider)
         .child(surface)
         .child(el().h(0.0))
 }
@@ -774,11 +795,11 @@ fn resize_handle(win_h: f32, k: &Kit) -> El {
                 s.resize_terminal_drawer(drag.data - drag.dy, win_h);
             }
         })
-        .child(Divider::horizontal().build(k))
+        .child(h_hairline(k))
 }
 
 /// The open thread's terminals.
-fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
+fn tab_strip(s: &AppState, tabs: &[TerminalTab], focused: bool, k: &Kit) -> El {
     let c = &k.c;
     let can_terminal = s.can("terminal:operate");
     let mut strip = row()
@@ -787,6 +808,7 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        .h(34.0)
         .gap(2.0)
         .center_y()
         .scroll_x()
@@ -804,8 +826,8 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
         let close = can_terminal.then(|| {
             icon_tooltip(
                 close_icon_btn(20.0, format!("Close {}", tab.label), k)
-                    .hover_fill(c.layer_04)
-                    .opacity(if tab.on_screen { 1.0 } else { 0.7 })
+                    .hover_fill(c.layer_03)
+                    .opacity(if tab.on_screen { 0.85 } else { 0.55 })
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         s.ask_close_terminal(&id_close);
                         s.apply_pending_layout_effects(tx);
@@ -820,6 +842,12 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
                 Placement::Top,
             )
         });
+        let indicator = tab.on_screen.then(|| {
+            el().pin(Some(6.0), None, Some(6.0), Some(0.0))
+                .h(2.0)
+                .radius(1.0)
+                .fill(if focused { c.bg_accent } else { c.border_strong.alpha(0.55) })
+        });
         strip = strip.child(
             row()
                 .key(format!("terminal-tab/{}", tab.id))
@@ -827,16 +855,15 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
                 .label(format!("{}{state}", tab.label))
                 .a11y_selected(tab.on_screen)
                 .tab_stop(k)
-                .h(24.0)
+                .h(34.0)
                 .pl(8.0)
-                .pr(if can_terminal { 2.0 } else { 8.0 })
+                .pr(if can_terminal { 3.0 } else { 8.0 })
                 .gap(6.0)
-                .radius(6.0)
                 .center_y()
                 .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
-                .fill(if tab.on_screen { c.layer_03 } else { Color::TRANSPARENT })
-                .hover_fill(if tab.on_screen { c.layer_03 } else { c.layer_02 })
+                .fill(if tab.on_screen { c.layer_02.alpha(0.55) } else { Color::TRANSPARENT })
+                .hover_fill(if tab.on_screen { c.layer_02.alpha(0.75) } else { c.hover })
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.show_terminal(&id);
                     s.apply_pending_layout_effects(tx);
@@ -845,11 +872,12 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], k: &Kit) -> El {
                 .child(
                     text(tab.label.clone())
                         .max_w(150.0)
-                        .font(if tab.on_screen { k.ty.small_medium } else { k.ty.small })
-                        .color(if tab.on_screen { c.text_base } else { c.text_muted })
+                        .font(if tab.on_screen { meta_medium_font(k) } else { meta_font(k) })
+                        .color(if tab.on_screen { c.text_strong } else { c.text_muted })
                         .truncate(),
                 )
-                .children(close),
+                .children(close)
+                .children(indicator),
         );
     }
     strip.child(icon_tooltip(

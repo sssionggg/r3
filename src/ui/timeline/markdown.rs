@@ -28,7 +28,8 @@ use crate::protocol::{
 };
 use crate::ui::theme::{
     FastHasher, ICON_CHECK, ICON_COPY, ICON_FILE, ICON_IMAGE, ICON_PLAY, ICON_WRAP_TEXT,
-    SCROLL_FADE, icon_tile, icon_tooltip, is_dark,
+    SCROLL_FADE, h_hairline, icon_tile, icon_tooltip, is_dark, meta_font, meta_medium_font,
+    mono_small, mono_tiny,
 };
 
 
@@ -425,7 +426,7 @@ pub(super) fn render_markdown_code_block(
                 .child(icon(&ICON_FILE, 12.0).color(c.text_faint))
                 .child(
                     text(t.to_owned())
-                        .font(k.ty.small.mono())
+                        .font(mono_small(k))
                         .color(c.text_muted)
                         .truncate()
                         .shrink(),
@@ -433,16 +434,13 @@ pub(super) fn render_markdown_code_block(
         } else if is_shell {
             let shell_green = c.success.fg;
             row()
+                .h(18.0)
                 .px(5.0)
-                .py(1.5)
-                .radius(4.0)
-                .fill(shell_green.alpha(0.14))
-                .border(1.0, shell_green.alpha(0.24))
-                .child(
-                    text("$_")
-                        .font(k.ty.small.mono())
-                        .color(shell_green),
-                )
+                .radius(k.radius.xs)
+                .center()
+                .shrink_by(0.0)
+                .fill(shell_green.alpha(0.10))
+                .child(text("$_").font(mono_tiny(k)).color(shell_green.alpha(0.85)))
         } else {
             let label = if language.is_empty() {
                 "text"
@@ -450,7 +448,7 @@ pub(super) fn render_markdown_code_block(
                 language
             };
             text(label.to_owned())
-                .font(k.ty.small.mono())
+                .font(mono_small(k))
                 .color(c.text_faint)
         };
 
@@ -467,22 +465,10 @@ pub(super) fn render_markdown_code_block(
                 wrap_label,
                 &ICON_WRAP_TEXT,
                 13.0,
-                if wrapped { c.text_base } else { c.icon_muted },
+                if wrapped { c.text_strong } else { c.icon_muted },
                 k,
             )
-            .fill(if wrapped {
-                c.layer_02
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                if wrapped { 1.0 } else { 0.0 },
-                if wrapped {
-                    c.border_weak
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
+            .a11y_selected(wrapped)
             .on_press(move |s: &mut AppState| s.toggle_code_block_wrap(&wrap_key)),
             format!("cb-wrap/{block_key}"),
             wrap_label,
@@ -490,7 +476,7 @@ pub(super) fn render_markdown_code_block(
             Placement::Top,
         );
 
-        let mut actions = row().gap(3.0).center_y().child(wrap_btn);
+        let mut actions = row().gap(2.0).center_y().shrink_by(0.0).child(wrap_btn);
 
         if let Some((owner, cwd)) = target.filter(|_| can_run) {
             let owner = owner.to_owned();
@@ -532,10 +518,9 @@ pub(super) fn render_markdown_code_block(
 
         let header = row()
             .w_full()
+            .h(33.0)
             .pl(12.0)
-            .pr(7.0)
-            .pt(6.0)
-            .pb(3.0)
+            .pr(5.0)
             .gap(8.0)
             .center_y()
             .child(leading)
@@ -568,8 +553,7 @@ pub(super) fn render_markdown_code_block(
                 .w_full()
                 .min_w(0.0)
                 .px(12.0)
-                .pt(4.0)
-                .pb(10.0)
+                .py(10.0)
                 .child(code_text)
         } else {
             ScrollBar::scroll_bar_styled(
@@ -578,7 +562,7 @@ pub(super) fn render_markdown_code_block(
                     .w_full()
                     .min_w(0.0)
                     .px(12.0)
-                    .pt(4.0)
+                    .pt(10.0)
                     .pb(14.0)
                     .scroll_x()
                     .scroll_edge_fade(SCROLL_FADE)
@@ -590,12 +574,13 @@ pub(super) fn render_markdown_code_block(
         col()
             .w_full()
             .min_w(0.0)
-            .my(3.0)
-            .radius(10.0)
-            .clip_rounded(10.0)
+            .my(if s.persisted.compact_chat { 4.0 } else { 8.0 })
+            .radius(k.radius.lg)
+            .clip_rounded(k.radius.lg)
             .fill(c.layer_01)
             .border(1.0, c.border_weak)
             .child(header)
+            .child(h_hairline(k))
             .child(code_body)
     })
 }
@@ -1205,13 +1190,13 @@ pub(super) fn render_message_attachment_chip(s: &AppState, att: &ChatAttachmentS
         .child(
             text(att.name.clone())
                 .max_w(180.0)
-                .font(k.ty.small_medium)
+                .font(meta_medium_font(k))
                 .color(c.text_base)
                 .truncate(),
         )
         .child(
             text(format_byte_size(att.size_bytes))
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_faint),
         )
 }
@@ -1260,54 +1245,53 @@ pub(super) fn diff_preview(
     (lines, more)
 }
 
+/// The lines of a change in a frame of their own.
 pub(super) fn render_diff_lines(lines: Vec<(char, String)>, k: &Kit) -> El {
-    let c = &k.c;
-    let mut box_el = col()
+    col()
         .w_full()
         .py(6.0)
-        .fill(c.bg_deep)
+        .fill(k.c.bg_deep)
         .radius(k.radius.sm)
-        .border(1.0, c.border_weak);
+        .border(1.0, k.c.border_weak)
+        .children(diff_line_rows(lines, k))
+}
 
+/// The lines of a change, for a frame that is there already.
+pub(super) fn diff_line_rows(lines: Vec<(char, String)>, k: &Kit) -> Vec<El> {
+    let c = &k.c;
     let add_bg = c.success.bg.alpha(0.28);
     let del_bg = c.danger.bg.alpha(0.28);
+    let font = mono_small(k);
 
-    for (idx, (kind, content)) in lines.into_iter().enumerate() {
-        let (bg, gutter, fg) = match kind {
-            '+' => (Some(add_bg), "+", c.success.fg),
-            '-' => (Some(del_bg), "-", c.danger.fg),
-            '@' => (None, " ", c.info.fg),
-            _ => (None, " ", c.text_muted),
-        };
-        let mut line_row = row()
-            .key(format!("dl-{idx}"))
-            .w_full()
-            .px(10.0)
-            .py(1.5)
-            .gap(6.0);
-        if let Some(fill) = bg {
-            line_row = line_row.fill(fill);
-        }
-        line_row = line_row
-            .child(
-                text(gutter.to_owned())
-                    .w(12.0)
-                    .font(k.ty.small.mono())
-                    .color(fg),
-            )
-            .child(
-                text(content)
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(k.ty.small.mono())
-                    .color(fg)
-                    .wrap_anywhere(),
-            );
-        box_el = box_el.child(line_row);
-    }
-
-    box_el
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (kind, content))| {
+            let (bg, gutter, fg) = match kind {
+                '+' => (add_bg, "+", c.success.fg),
+                '-' => (del_bg, "-", c.danger.fg),
+                '@' => (Color::TRANSPARENT, " ", c.info.fg),
+                _ => (Color::TRANSPARENT, " ", c.text_muted),
+            };
+            row()
+                .key(format!("dl-{idx}"))
+                .w_full()
+                .px(12.0)
+                .py(0.5)
+                .gap(6.0)
+                .fill(bg)
+                .child(text(gutter.to_owned()).w(10.0).font(font).color(fg))
+                .child(
+                    text(content)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(font)
+                        .color(fg)
+                        .wrap_anywhere(),
+                )
+        })
+        .collect()
 }
 
 pub(super) fn has_markdown_formatting(text: &str) -> bool {

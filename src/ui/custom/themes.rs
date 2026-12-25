@@ -11,13 +11,15 @@ use crate::app::AppState;
 use crate::custom::theme::{OWN_NAME, Theme};
 use crate::ui::dialogs::settings::{settings_card, settings_row, settings_section};
 use crate::ui::theme::{
-    ICON_CHECK, ICON_PLUS, ICON_TRASH, TabStop as _, icon_tooltip, segmented, small_button,
-    small_prose, t3_kit,
+    ICON_CHECK, ICON_PLUS, ICON_TRASH, TabStop as _, icon_tooltip, meta_font, meta_medium_font,
+    segmented, small_button, small_prose, t3_kit,
 };
 
 const PER_ROW: usize = 3;
 const PICTURE_H: f32 = 64.0;
 const CARD_PAD: f32 = 8.0;
+/// The line with a theme's name, as tall as the button at its end.
+const LINE_H: f32 = 24.0;
 
 /// What a theme makes of r3, very small.
 fn picture_of(theme: &Theme, dark: bool) -> El {
@@ -69,9 +71,9 @@ fn picture(theme: &Theme, dark: Option<bool>, k: &Kit) -> El {
     row()
         .w_full()
         .h(PICTURE_H)
-        .radius(7.0)
+        .radius(k.radius.sm)
         .border(1.0, k.c.border_weak)
-        .clip_rounded(7.0)
+        .clip_rounded(k.radius.sm)
         .children(sides.into_iter().map(|dark| picture_of(theme, dark)))
 }
 
@@ -86,12 +88,13 @@ fn card(key: String, label: String, k: &Kit) -> El {
         .min_w(0.0)
         .padding(CARD_PAD)
         .gap(6.0)
-        .radius(10.0)
+        .radius(k.radius.lg)
         .cursor(Cursor::Pointer)
         .fill(c.layer_01)
         .hover_fill(c.layer_02)
         .border(1.0, c.border_weak)
         .tab_stop(k)
+        .hover_group()
 }
 
 fn theme_card(s: &AppState, name: Option<&str>, theme: &Theme, k: &Kit) -> El {
@@ -107,21 +110,28 @@ fn theme_card(s: &AppState, name: Option<&str>, theme: &Theme, k: &Kit) -> El {
     let key = name.map_or("settings-theme-own".to_owned(), |name| format!("settings-theme/{name}"));
     let picked = name.map(str::to_owned);
     let state = if selected { ", in use" } else { "" };
-    let mut line = row().w_full().h(22.0).gap(6.0).center_y().child(
-        text(shown.to_owned())
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .font(if selected { k.ty.small_medium } else { k.ty.small })
-            .color(if selected { c.text_strong } else { c.text_base })
-            .truncate(),
-    );
-    if selected {
-        line = line.child(icon(&ICON_CHECK, 12.0).color(c.icon_accent).shrink_by(0.0));
-    }
+    // The mark goes with the name, and what deletes the theme stays across from both.
+    let mut line = row()
+        .w_full()
+        .h(LINE_H)
+        .pl(2.0)
+        .gap(6.0)
+        .center_y()
+        .children(
+            selected.then(|| icon(&ICON_CHECK, 12.0).color(c.icon_accent).shrink_by(0.0)),
+        )
+        .child(
+            text(shown.to_owned())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(if selected { meta_medium_font(k) } else { meta_font(k) })
+                .color(if selected { c.text_strong } else { c.text_base })
+                .truncate(),
+        );
     if let Some(name) = name {
         let deleted = name.to_owned();
-        line = line.child(icon_tooltip(
+        let delete = icon_tooltip(
             IconButton::new(&ICON_TRASH)
                 .label(format!("Delete {name}"))
                 .control_size(ControlSize::Small)
@@ -132,7 +142,9 @@ fn theme_card(s: &AppState, name: Option<&str>, theme: &Theme, k: &Kit) -> El {
             "Delete this theme",
             None,
             Placement::Top,
-        ));
+        );
+        // Quiet until the pointer or the keyboard is on the card.
+        line = line.child(delete.shrink_by(0.0).group_opacity(0.45, 1.0));
     }
     let mut card = card(key, format!("{shown} theme{state}"), k)
         .on_press(move |s: &mut AppState| s.pick_theme(picked.as_deref()))
@@ -161,16 +173,16 @@ fn new_card(s: &AppState, k: &Kit) -> El {
                 .h(PICTURE_H)
                 .px(8.0)
                 .gap(7.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .center()
                 .fill(c.bg_deep)
                 .border(1.0, c.border_weak)
                 .child(icon(&ICON_PLUS, 16.0).color(c.icon_muted))
-                .child(text(about).font(k.ty.small).color(c.text_muted).truncate()),
+                .child(text(about).font(meta_font(k)).color(c.text_muted).truncate()),
         )
         .child(
-            row().w_full().h(22.0).gap(6.0).center_y().child(
-                text("New theme").font(k.ty.small_medium).color(c.text_base).shrink_by(0.0),
+            row().w_full().h(LINE_H).pl(2.0).gap(6.0).center_y().child(
+                text("New theme").font(meta_medium_font(k)).color(c.text_base).shrink_by(0.0),
             ),
         )
 }
@@ -184,7 +196,7 @@ fn note(key: &'static str, words: String, button: El, k: &Kit) -> El {
         .py(7.0)
         .gap(10.0)
         .center_y()
-        .radius(10.0)
+        .radius(k.radius.md)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
         .child(

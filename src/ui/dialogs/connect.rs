@@ -4,7 +4,8 @@
 use rune::{El, TextEdit, col, el, icon, row, text};
 use rune_kit::{
     ButtonVariant, Callout, CalloutVariant, ControlSize, CopyButton, CopyButtonState, Dialog,
-    Divider, IconButton, IconButtonVariant, Kit, Placement, TextInput,
+    IconButton, IconButtonVariant, Kit, Placement, SegmentedControl,
+    TextInput,
 };
 
 use crate::app::{
@@ -16,8 +17,8 @@ use crate::ssh::SshTunnelTarget;
 use crate::t3_connect::ClerkAuthStep;
 use crate::ui::theme::{
     Button, ICON_COPY, ICON_SERVER, ICON_SHIELD, ICON_TRASH, compact_host, flush_end, icon_tooltip,
-    loading_spinner, meta_text, refresh_text_button, segmented, small_button, small_prose,
-    status_dot, status_label,
+    h_rule, loading_spinner, meta_font, meta_text, mono_small, mono_tiny, refresh_text_button, segmented,
+    small_button, small_prose, status_dot, status_label,
 };
 
 use super::*;
@@ -38,6 +39,12 @@ fn info_card(k: &Kit) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
         .center_y()
+}
+
+/// A button as tall as the small ones it stands among.
+fn as_small(button: El, k: &Kit) -> El {
+    let sizes = k.metrics.button.unwrap_or_else(|| rune_kit::ButtonMetrics::kit(k));
+    button.h(sizes.small.height)
 }
 
 fn small_copy_button(
@@ -94,7 +101,7 @@ fn host_row(key: String, name: String, address: String, here: bool, trailing: Ve
     info_card(k)
         .key(key)
         .py(9.0)
-        .border(1.0, if here { c.success.fg.alpha(0.45) } else { c.border_weak })
+        .border(1.0, if here { c.success.fg.alpha(0.35) } else { c.border_weak })
         .child(icon(&ICON_SERVER, 14.0).color(if here { c.success.fg } else { c.icon_muted }))
         .child(
             col()
@@ -103,7 +110,7 @@ fn host_row(key: String, name: String, address: String, here: bool, trailing: Ve
                 .min_w(0.0)
                 .gap(1.0)
                 .child(text(name).font(k.ty.ui_medium).color(c.text_base).truncate())
-                .child(text(address).font(k.ty.small.mono()).color(c.text_muted).truncate()),
+                .child(text(address).font(mono_tiny(k)).color(c.text_muted).truncate()),
         )
         .children(trailing.into_iter().map(|e| e.shrink_by(0.0)))
         .children(here.then(|| status_label("Connected", c.success.fg, k)))
@@ -169,6 +176,15 @@ fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
     if !s.credential_visible {
         input = input.secure();
     }
+    // Inside the field it is about, up to its edge.
+    let reveal = small_button(
+        "auth-toggle-visibility",
+        if s.credential_visible { "Hide" } else { "Show" },
+        ButtonVariant::Ghost,
+    )
+    .on_press(|s: &mut AppState| s.credential_visible = !s.credential_visible)
+    .build(k);
+    input = input.trailing(flush_end(reveal, k));
     col()
         .w_full()
         .gap(6.0)
@@ -191,17 +207,6 @@ fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
                             if pairing { AuthMode::PairingCode } else { AuthMode::BearerToken };
                         tx.focus(key, false);
                     },
-                    k,
-                ))
-                .child(el().grow(1.0))
-                .child(flush_end(
-                    small_button(
-                        "auth-toggle-visibility",
-                        if s.credential_visible { "Hide" } else { "Show" },
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(|s: &mut AppState| s.credential_visible = !s.credential_visible)
-                    .build(k),
                     k,
                 )),
         )
@@ -240,7 +245,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                     )
                     .children((!acct.email.is_empty()).then(|| {
                         text("Signed in to T3 Connect")
-                            .font(k.ty.small)
+                            .font(meta_font(k))
                             .color(c.text_muted)
                             .truncate()
                     })),
@@ -250,14 +255,17 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
         }
         let cloud_refreshing = s.is_refresh_spinning(RefreshTarget::CloudEnvironments);
         acct_card = acct_card
-            .child(refresh_text_button(
-                "cloud-refresh-envs",
-                "Refresh",
-                "Refreshing…",
-                cloud_refreshing,
-                s.cloud_busy,
-                true,
-                |s: &mut AppState| s.cloud_refresh_environments(),
+            .child(as_small(
+                refresh_text_button(
+                    "cloud-refresh-envs",
+                    "Refresh",
+                    "Refreshing…",
+                    cloud_refreshing,
+                    s.cloud_busy,
+                    true,
+                    |s: &mut AppState| s.cloud_refresh_environments(),
+                    k,
+                ),
                 k,
             ))
             .child(
@@ -286,7 +294,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         .child(
                             text(approve_cmd.clone())
                                 .key("cloud-approval-cmd")
-                                .font(small_prose(k).mono())
+                                .font(mono_small(k))
                                 .color(c.text_base)
                                 .wrap()
                                 .selectable(true),
@@ -435,7 +443,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 };
                 has_quick_action = true;
                 quick_actions = quick_actions.child(
-                    small_button("cloud-start-local", "Start Local Server", variant)
+                    small_button("cloud-start-local", "Start local server", variant)
                         .disabled(is_connecting)
                         .on_press(|s: &mut AppState| s.start_local_server())
                         .build(k),
@@ -537,7 +545,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 empty_card = empty_card.child(quick_actions);
             }
             empty_card = empty_card
-                .child(Divider::horizontal().build(k))
+                .child(h_rule(k))
                 .child(direct_row);
             env_list = env_list.child(empty_card);
         } else {
@@ -755,7 +763,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 .child(field_label("T3 Connect password", k))
                 .child(
                     text(format!("Signing in as {email}"))
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(c.text_muted),
                 )
                 .child(
@@ -860,7 +868,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                                     "127.0.0.1:{} → remote 127.0.0.1:{}",
                                     tunnel.local_port, tunnel.remote_port
                                 ))
-                                .font(k.ty.small.mono())
+                                .font(mono_tiny(k))
                                 .color(c.text_muted)
                                 .truncate(),
                             ),
@@ -901,7 +909,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                             text(format!("127.0.0.1:{} → :{remote_port}", fwd.local_port))
                                 .grow(1.0)
                                 .shrink()
-                                .font(k.ty.small.mono())
+                                .font(mono_tiny(k))
                                 .color(c.text_base)
                                 .truncate(),
                         )
@@ -1085,7 +1093,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
             )
     };
     body = body
-        .child(Divider::horizontal().build(k))
+        .child(h_rule(k))
         .child(
             labeled_field(
                 "Host",
@@ -1127,23 +1135,24 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
 pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let is_connecting = s.is_connecting();
-    let mode_tabs = segmented(
-        "connect-mode-tabs",
-        &[
-            (
-                "connect-mode-cloud",
-                "T3 Connect",
-                ConnectModalTab::T3Connect,
-            ),
-            (
-                "connect-mode-direct",
-                "Direct or local",
-                ConnectModalTab::Direct,
-            ),
-            ("connect-mode-ssh", "SSH", ConnectModalTab::Ssh),
-        ],
-        s.connect_tab,
-        |s: &mut AppState, tab, tx| {
+    // Three equal thirds of the dialog, whatever their words take.
+    const TABS: [(&str, &str, ConnectModalTab); 3] = [
+        ("connect-mode-cloud", "T3 Connect", ConnectModalTab::T3Connect),
+        ("connect-mode-direct", "Direct or local", ConnectModalTab::Direct),
+        ("connect-mode-ssh", "SSH", ConnectModalTab::Ssh),
+    ];
+    let mut mode_tabs = SegmentedControl::new(
+        &TABS.map(|tab| tab.1),
+        TABS.iter().position(|tab| tab.2 == s.connect_tab),
+    )
+    .key("connect-mode-tabs")
+    .width(None);
+    for (i, tab) in TABS.iter().enumerate() {
+        mode_tabs = mode_tabs.segment_key(i, tab.0);
+    }
+    let mode_tabs = mode_tabs
+        .on_pick(|s: &mut AppState, i, tx| {
+            let tab = TABS[i].2;
             if tab == ConnectModalTab::Ssh
                 && s.discovered_ssh_hosts.is_empty()
                 && !s.suppress_auto_connect
@@ -1163,12 +1172,11 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 },
             };
             tx.focus(target, false);
-        },
-        k,
-    );
+        })
+        .build(k);
 
     // The dialog body clips at its top edge, which hides the control's top border.
-    let mut body = col().w_full().pt(1.0).gap(12.0).child(row().child(mode_tabs));
+    let mut body = col().w_full().pt(1.0).gap(12.0).child(mode_tabs);
 
     if let Some(err) = s.connect_error.as_ref() {
         body = body.child(
@@ -1209,7 +1217,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         body = body.child(build_ssh_tab(s, k, is_connecting));
     } else {
         let local_card = info_card(k)
-            .child(icon(&ICON_SERVER, 16.0).color(if s.local_server_running {
+            .child(icon(&ICON_SERVER, 14.0).color(if s.local_server_running {
                 c.success.fg
             } else {
                 c.info.fg
@@ -1243,12 +1251,10 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .on_press(|s: &mut AppState| s.stop_local_server())
                     .build(k)
             } else {
-                Button::new("Start local server")
-                    .variant(ButtonVariant::Neutral)
+                small_button("start-local-server", "Start local server", ButtonVariant::Neutral)
                     .disabled(is_connecting)
                     .on_press(|s: &mut AppState| s.start_local_server())
                     .build(k)
-                    .key("start-local-server")
             });
 
         body = body.child(local_card);
@@ -1359,7 +1365,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             });
 
         body = body
-            .child(Divider::horizontal().build(k))
+            .child(h_rule(k))
             .child(
                 labeled_field(
                     "Server URL or pairing link",
@@ -1398,7 +1404,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if s.connection.is_live() || matches!(s.connection, ConnectionState::Offline { .. }) {
         footer = footer.child(
             Button::new(if matches!(s.connection, ConnectionState::Offline { .. }) {
-                "Stop Reconnecting"
+                "Stop reconnecting"
             } else {
                 "Disconnect"
             })

@@ -4,7 +4,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use rune::{Color, Cursor, El, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Tx, col, el, icon, row, text};
 use rune_kit::shell::{RowStatus, SidebarRow, SidebarSection};
 use rune_kit::{Kit, Placement};
 
@@ -12,8 +12,8 @@ use crate::app::{AppState, OtherServer, Reach, SidebarThreadDrag, ThreadElsewher
 use crate::protocol::{ThreadShell, format_relative_time_at, single_line_title};
 use crate::ui::custom::memo;
 use crate::ui::theme::{
-    ICON_CHECK, ICON_MONITOR, ICON_PIN_FILLED, ICON_UNDO, TabStop as _, icon_tile, icon_tooltip,
-    is_dark, pin_accent_color, pr_look, provider_badge_mark, sidebar_row_fill,
+    ICON_CHECK, ICON_MONITOR, ICON_UNDO, TabStop as _, icon_tile, icon_tooltip,
+    is_dark, pr_look, provider_badge_mark, sidebar_row_fill,
 };
 
 use super::*;
@@ -105,18 +105,13 @@ fn wired(el: El, it: &ThreadElsewhere<'_>, k: &Kit) -> El {
         })
 }
 
-fn dim(row: El, server: &OtherServer) -> El {
-    // What is listed is from before the connection dropped.
-    if server.reach == Reach::Live { row } else { row.opacity(0.6) }
-}
-
 /// What needs the user, what runs, or when it was last active.
-fn status(s: &AppState, it: &ThreadElsewhere<'_>, now_secs: i64, k: &Kit) -> El {
-    let quiet = |said: String| text(said).font(k.ty.small).color(k.c.text_faint);
+fn status(s: &AppState, it: &ThreadElsewhere<'_>, style: StatusStyle, now_secs: i64, k: &Kit) -> El {
+    let quiet = |said: String| num(said, k.ty.small, k.c.text_faint);
     if s.is_opening_thread(&it.server.id, &it.thread.id) {
         return quiet("Opening…".to_owned());
     }
-    status_badge_core(it.thread, it.ask, it.unseen, false, now_secs, k).unwrap_or_else(|| {
+    status_badge_core(it.thread, it.ask, it.unseen, style, now_secs, k).unwrap_or_else(|| {
         let at = if it.thread.is_settled() {
             it.thread.settled_sort_timestamp()
         } else {
@@ -147,32 +142,29 @@ fn settle_button(it: &ThreadElsewhere<'_>, k: &Kit) -> El {
     )
 }
 
-/// A row for lists of cards: the title over the project and the server.
+/// A remote card leads with the server name. Its monogram still identifies the
+/// project when there isn't enough room to spell out both names.
 pub(super) fn elsewhere_card(
     s: &AppState,
     it: &ThreadElsewhere<'_>,
-    now_secs: i64,
+    layout: CardLayout,
     k: &Kit,
 ) -> El {
+    let CardLayout { width, now_secs } = layout;
     let key = elsewhere_key(&it.server.id, &it.thread.id);
-    memo(key, version(s, it, now_secs, k), || {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    version(s, it, now_secs, k).hash(&mut h);
+    width.to_bits().hash(&mut h);
+    memo(key, h.finish(), || {
         let c = &k.c;
         let thread = it.thread;
         let project = it.server.project_title(&thread.project_id);
+        let live = it.server.reach == Reach::Live;
         let hovered = is_hovered(s, thread);
-        let lit = hovered
-            || s.is_opening_thread(&it.server.id, &thread.id)
-            || s.sidebar_thread_menu.as_deref() == Some(thread.id.as_str());
-        let pin = thread.is_pinned().then(|| {
-            let color = pin_accent_color(k);
-            row()
-                .size(16.0, 16.0)
-                .radius(4.0)
-                .center()
-                .fill(color.alpha(0.14))
-                .child(icon(&ICON_PIN_FILLED, 10.5).color(color))
-        });
-        let stands_out = it.ask.is_some() || thread.is_busy() || thread.needs_attention();
+        let opening = s.is_opening_thread(&it.server.id, &thread.id);
+        let lit = hovered || opening || s.sidebar_thread_menu.as_deref() == Some(thread.id.as_str());
+        let active = has_status_label(thread, it.ask);
+        let stands_out = opening || it.unseen || active;
         let top = row()
             .key("card-top")
             .w_full()
@@ -180,66 +172,80 @@ pub(super) fn elsewhere_card(
             .gap(7.0)
             .center_y()
             .child(project_monogram_badge(project, 16.0, k).key("card-project-icon"))
-            .children(pin)
             .child(
                 text(single_line_title(&thread.title))
                     .key("card-title")
                     .grow(1.0)
                     .shrink()
                     .font(if stands_out { k.ty.ui_medium } else { k.ty.ui })
-                    .color(c.text_base.alpha(0.92))
+                    .color(if live { c.text_base.alpha(0.92) } else { c.text_muted })
                     .truncate(),
             );
-        let faint = |said: String| {
-            text(said).font(k.ty.small).color(c.text_faint).truncate().shrink()
-        };
         let badge = thread.pr_badge().map(|badge| {
             let look = pr_look(Some(&badge.state), false, k);
             row()
                 .gap(3.0)
                 .center_y()
                 .child(icon(look.icon, 11.5).color(look.color))
-                .child(text(badge.text).font(k.ty.small).color(c.text_muted))
+                .child(num(badge.text, k.ty.small, c.text_muted))
         });
         let provider = thread.model_selection.provider_label();
-        let mark = (!provider.is_empty() && provider != "default")
-            .then(|| provider_badge_mark(provider, 12.0, is_dark(k), k).key("card-provider-badge"));
-        let end = if hovered && it.server.can_organize() { Some(settle_button(it, k)) } else { mark };
-        // What is wrong with the server matters more than the project, and there isn't room for both.
-        let named = (it.server.reach == Reach::Live)
-            .then(|| faint(project.to_owned()).key("card-project"));
+        let can_settle = it.server.can_organize();
+        let end = if hovered && can_settle {
+            Some(settle_button(it, k))
+        } else if !provider.is_empty() && provider != "default" {
+            Some(provider_badge_mark(provider, 12.0, is_dark(k), k).key("card-provider-badge"))
+        } else {
+            None
+        };
+        let style = if width < 300.0 || badge.is_some() {
+            StatusStyle::Timer
+        } else {
+            StatusStyle::Full
+        };
+        // With just a timestamp there's room for both names even at the default width.
+        let show_project = live && badge.is_none() && width >= if stands_out { 380.0 } else { 264.0 };
+        let place = place_name(it.server);
+        let mut server = text(place.clone())
+            .key("card-env-label")
+            .font(meta_font(k))
+            .color(if live { c.text_muted } else { c.text_faint })
+            .truncate()
+            .help_when_truncated(place);
+        if show_project {
+            server = server.max_w((width - 188.0).min(128.0)).shrink_by(0.0);
+        }
         let bottom = row()
             .key("card-bottom")
             .w_full()
             .h(20.0)
-            .pl(23.0)
-            .gap(6.0)
+            .pl(if width < 250.0 { 0.0 } else { 23.0 })
+            .gap(4.0)
             .center_y()
-            .children(named)
             .child(icon(&ICON_MONITOR, 11.0).color(c.text_faint).key("card-env-icon"))
-            .child(faint(place_name(it.server)).key("card-env-label"))
+            .child(server)
+            .children(show_project.then(|| text("·").font(meta_font(k)).color(c.text_faint)))
+            .children(show_project.then(|| {
+                text(project.to_owned())
+                    .key("card-project")
+                    .font(meta_font(k))
+                    .color(c.text_faint)
+                    .truncate()
+            }))
             .child(el().key("card-bottom-spacer").grow(1.0))
-            .child(status(s, it, now_secs, k).shrink_by(0.0))
+            .child(status(s, it, style, now_secs, k).shrink_by(0.0))
             .children(badge)
-            .children(end);
-        let mut card = wired(col(), it, k)
+            .children((can_settle || end.is_some()).then(|| {
+                row().w(22.0).center().shrink_by(0.0).children(end)
+            }));
+        wired(col(), it, k)
             .px(9.0)
             .py(5.0)
-            .gap(1.5)
-            .radius(9.0)
-            .fill(if lit {
-                sidebar_row_fill(k, false, true)
-            } else if it.unseen {
-                c.success.fg.alpha(0.07)
-            } else {
-                Color::TRANSPARENT
-            })
+            .gap(2.0)
+            .radius(k.radius.md)
+            .fill(sidebar_row_fill(k, false, lit))
             .child(top)
-            .child(bottom);
-        if it.unseen {
-            card = card.border(1.0, c.success.fg.alpha(0.24));
-        }
-        dim(card, it.server)
+            .child(bottom)
     })
 }
 
@@ -249,7 +255,7 @@ pub(super) fn elsewhere_entry(
     s: &AppState,
     server_id: &str,
     thread_id: &str,
-    now_secs: i64,
+    layout: CardLayout,
     k: &Kit,
 ) -> El {
     let Some(it) = s.thread_elsewhere(server_id, thread_id) else {
@@ -258,7 +264,7 @@ pub(super) fn elsewhere_entry(
     col()
         .w_full()
         .py(1.0)
-        .child(elsewhere_card(s, &it, now_secs, k))
+        .child(elsewhere_card(s, &it, layout, k))
         .accepts_payload(|s: &AppState, p| {
             s.can("orchestration:operate") && p.is::<SidebarThreadDrag>()
         })
@@ -284,9 +290,9 @@ pub(super) fn elsewhere_slim_row(
         let end = if hovered && it.server.can_organize() && !it.thread.is_snoozed() {
             settle_button(it, k)
         } else {
-            status(s, it, now_secs, k)
+            status(s, it, StatusStyle::Timer, now_secs, k)
         };
-        let slim = wired(row(), it, k)
+        wired(row(), it, k)
             .h(30.0)
             .shrink_by(0.0)
             .px(8.0)
@@ -300,7 +306,11 @@ pub(super) fn elsewhere_slim_row(
                     .key("card-title")
                     .grow(1.0)
                     .shrink()
-                    .font(k.ty.small)
+                    .font(if it.unseen || has_status_label(it.thread, it.ask) {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
                     .color(c.text_muted)
                     .truncate(),
             )
@@ -313,8 +323,7 @@ pub(super) fn elsewhere_slim_row(
                     .max_w(90.0)
                     .truncate(),
             )
-            .child(end.shrink_by(0.0));
-        dim(slim, it.server)
+            .child(row().min_w(22.0).justify_end().shrink_by(0.0).child(end))
     })
 }
 
@@ -335,7 +344,8 @@ pub(super) fn elsewhere_search_row(
         let project = it.server.project_title(&thread.project_id);
         let settled = thread.is_settled();
         let age = format_relative_time_at(thread.display_activity_timestamp(), now_secs);
-        let strong = highlighted || !settled;
+        let strong = highlighted || (!settled && it.server.reach == Reach::Live);
+        let emphasized = highlighted || it.unseen || has_status_label(thread, it.ask);
         let top = row()
             .w_full()
             .gap(6.0)
@@ -344,11 +354,11 @@ pub(super) fn elsewhere_search_row(
                 text(single_line_title(&thread.title))
                     .grow(1.0)
                     .shrink()
-                    .font(if settled { k.ty.ui } else { k.ty.ui_medium })
+                    .font(if emphasized { k.ty.ui_medium } else { k.ty.ui })
                     .color(if strong { c.text_strong } else { c.text_muted })
                     .truncate(),
             )
-            .child(text(age).font(k.ty.small).color(c.text_faint));
+            .child(num(age, k.ty.small, c.text_faint));
         let mut where_it_is = format!("{project} · {}", place_name(it.server));
         if settled {
             where_it_is.push_str(" · Settled");
@@ -356,7 +366,7 @@ pub(super) fn elsewhere_search_row(
         let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(top).child(
             text(where_it_is).w_full().font(k.ty.small).color(c.text_muted).truncate(),
         );
-        let found = wired(row(), it, k)
+        wired(row(), it, k)
             .a11y_selected(highlighted)
             .px(8.0)
             .py(7.0)
@@ -365,8 +375,7 @@ pub(super) fn elsewhere_search_row(
             .center_y()
             .fill(sidebar_row_fill(k, highlighted, is_hovered(s, thread)))
             .child(project_monogram_inner(project, 18.0, settled, k))
-            .child(words);
-        dim(found, it.server)
+            .child(words)
     })
 }
 
@@ -406,6 +415,11 @@ fn elsewhere_classic_row(it: &ThreadElsewhere<'_>, selected: bool, k: &Kit) -> E
     let mut r = SidebarRow::new(single_line_title(&thread.title))
         .height(40.0)
         .subtitle(subtitle)
+        .title_style(if selected || it.unseen || has_status_label(thread, it.ask) {
+            k.ty.ui_medium.lh(16.0)
+        } else {
+            k.ty.ui_compact
+        })
         .selected(selected)
         .on_select(move |s: &mut AppState, tx: &mut Tx| {
             s.open_thread_elsewhere(&server, &id);
@@ -416,11 +430,9 @@ fn elsewhere_classic_row(it: &ThreadElsewhere<'_>, selected: bool, k: &Kit) -> E
     } else if thread.is_busy() {
         r = r.status(RowStatus::Busy);
     }
-    let built = r
-        .build(k)
+    r.build(k)
         .key(format!("thread/{}", thread.id))
         .on_secondary_press(move |s: &mut AppState, at, tx| {
             crate::ui::native_menus::open_elsewhere_menu(s, &menu_server, &menu_thread, at, tx);
-        });
-    dim(built, it.server)
+        })
 }

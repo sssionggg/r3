@@ -8,10 +8,11 @@ use std::ops::Range;
 use rune::{Cursor, El, Tx, col, el, row, text};
 use rune_kit::{AnsiLog, AnsiLogView, ButtonVariant, ControlSize, Kit};
 
+use super::items::{disclosure_bar, disclosure_note, disclosure_well};
 use super::markdown::FindTerm;
 use crate::app::{AppState, DetailStatus};
 use crate::protocol::{CommandLog, TimelineItem};
-use crate::ui::theme::{Button, group_digits};
+use crate::ui::theme::{Button, group_digits, h_hairline, meta_font, mono_small, num};
 
 /// Lines kept from the start and from the end.
 const KEPT: (usize, usize) = (8, 8);
@@ -85,76 +86,86 @@ pub(super) fn command_output(s: &AppState, item: &TimelineItem, k: &Kit) -> El {
         None if output_from.is_some() => &DetailStatus::Loading,
         None => &DetailStatus::Loaded,
     };
-    let note = |words: &str| text(words.to_owned()).font(k.ty.small).color(k.c.text_faint).wrap();
-
-    let mut body = col().key(format!("cmd-printed/{id}")).w_full().gap(4.0);
-    if let Some(output) = s.command_output_of(item) {
-        if detail.is_some_and(|detail| detail.truncated) {
-            body = body.child(note("Earlier output isn’t shown."));
-        }
+    let mut body = col().key(format!("cmd-printed/{id}")).w_full();
+    let has_output = if let Some(output) = s.command_output_of(item) {
         let failed = exit_code.is_some_and(|code| code != 0);
         body = body.child(printed(s, id, output, failed, k));
+        true
     } else {
-        match status {
-            DetailStatus::Failed(_) => {}
-            DetailStatus::Unasked | DetailStatus::Loading => {
-                body = body.child(note("Loading output…"));
-            }
-            DetailStatus::Live | DetailStatus::Loaded => {
-                body = body.child(note(if *running { "No output yet." } else { "No output." }));
-            }
-        }
-    }
+        let words = match status {
+            DetailStatus::Failed(_) => None,
+            DetailStatus::Unasked | DetailStatus::Loading => Some("Loading output…"),
+            DetailStatus::Live | DetailStatus::Loaded if *running => Some("No output yet."),
+            DetailStatus::Live | DetailStatus::Loaded => Some("No output."),
+        };
+        body = body.children(words.map(|words| disclosure_note(words, k)));
+        false
+    };
     if let DetailStatus::Failed(error) = status {
-        body = body.child(detail_failed("Couldn’t load the output.", error, id, k));
+        body = body
+            .children(has_output.then(|| h_hairline(k)))
+            .child(detail_failed("Couldn’t load the output.", error, id, k));
     }
-    match detail.map(|detail| &detail.log) {
-        None | Some(CommandLog::Whole) => {}
-        Some(CommandLog::Lost) => {
-            body = body.child(note("The agent saw only part of this output."));
-        }
-        Some(CommandLog::SavedAt(path)) => {
-            let copy_key = format!("cmd-log:{id}");
-            let copied = s.copied_code_block.as_deref() == Some(copy_key.as_str());
-            let path = path.clone();
-            body = body.child(
-                row()
-                    .w_full()
-                    .gap(4.0)
-                    .center_y()
-                    .child(note("The agent saw only part of this output.").shrink().min_w(0.0))
-                    .child(el().grow(1.0))
-                    .child(
-                        Button::new(if copied { "Copied" } else { "Copy log path" })
-                            .control_size(ControlSize::Small)
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                tx.copy(path.clone());
-                                s.mark_code_block_copied(copy_key.clone());
-                            })
-                            .build(k)
-                            .key(format!("cmd-log-copy/{id}")),
-                    ),
-            );
-        }
+    body.children(what_is_missing(s, id, has_output, k))
+}
+
+/// The bar that says what of the output isn't here, and where the rest is.
+fn what_is_missing(s: &AppState, id: &str, has_output: bool, k: &Kit) -> Option<El> {
+    let detail = s.item_details.get(id)?;
+    let cut = has_output && detail.truncated;
+    let log_path = match &detail.log {
+        CommandLog::Whole if cut => None,
+        CommandLog::Whole => return None,
+        CommandLog::Lost => None,
+        CommandLog::SavedAt(path) => Some(path.clone()),
+    };
+    let mut words = Vec::new();
+    if cut {
+        words.push("Earlier output isn’t shown.");
     }
-    body
+    if !matches!(detail.log, CommandLog::Whole) {
+        words.push("The agent saw only part of this output.");
+    }
+    let mut bar = disclosure_bar(30.0).child(
+        text(words.join(" "))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .py(6.0)
+            .font(meta_font(k))
+            .color(k.c.text_faint)
+            .wrap(),
+    );
+    if let Some(path) = log_path {
+        let copy_key = format!("cmd-log:{id}");
+        let copied = s.copied_code_block.as_deref() == Some(copy_key.as_str());
+        bar = bar.child(
+            Button::new(if copied { "Copied" } else { "Copy log path" })
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.copy(path.clone());
+                    s.mark_code_block_copied(copy_key.clone());
+                })
+                .build(k)
+                .key(format!("cmd-log-copy/{id}")),
+        );
+    }
+    Some(col().w_full().child(h_hairline(k)).child(bar))
 }
 
 /// Says that the detail of a row didn't load, and offers to try again.
 pub(super) fn detail_failed(what: &str, error: &str, id: &str, k: &Kit) -> El {
     let retry_id = id.to_owned();
-    row()
+    disclosure_bar(34.0)
         .key(format!("detail-failed/{id}"))
-        .w_full()
-        .gap(8.0)
-        .center_y()
         .child(
             text(format!("{what} {error}"))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .font(k.ty.small)
+                .py(6.0)
+                .font(meta_font(k))
                 .color(k.c.danger.fg)
                 .wrap(),
         )
@@ -184,18 +195,21 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
     let copied = s.copied_code_block.as_deref() == Some(copy_key.as_str());
     let full = raw_output.to_owned();
     let toggle_id = id.to_owned();
-    let bar = row()
+    let bar = disclosure_bar(32.0)
         .key(format!("cmd-output-bar/{id}"))
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .child(text(count(total)).font(k.ty.small).color(c.text_faint).shrink_by(0.0))
+        .gap(2.0)
+        .child(num(count(total), meta_font(k), c.text_faint))
         .child(el().grow(1.0))
         .children(cut.then(|| {
             Button::new(if all { "Show less".to_owned() } else { format!("Show all {}", count(total)) })
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut AppState| s.toggle_command_output(&toggle_id))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    // At the end of a chat, which follows its end, the button would be gone from
+                    // under the pointer.
+                    tx.keep_on_screen(format!("cmd-output-bar/{toggle_id}"));
+                    s.toggle_command_output(&toggle_id);
+                })
                 .build(k)
                 .key(format!("cmd-output-toggle/{id}"))
         }))
@@ -211,7 +225,7 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
                 .key(format!("cmd-output-copy/{id}")),
         );
 
-    let mut body = col().key(format!("cmd-output/{id}")).w_full().gap(4.0).child(bar);
+    let mut body = disclosure_well(k);
     // Stepping between matches scrolls to the first one, so only that one is keyed.
     let mut unkeyed = find.is_some_and(|find| find.current);
     let shown = if all { vec![Part::Lines(0..total)] } else { parts(total, failed, found) };
@@ -229,7 +243,9 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
                 AnsiLogView::new(&log)
                     .plain()
                     .internal_scroll(false)
-                    .style(k.ty.small.mono())
+                    .style(mono_small(k))
+                    .pad_x(12.0)
+                    .pad_y(0.0)
                     .wrap(true)
                     .text_highlights(marks)
                     .build(k)
@@ -237,30 +253,37 @@ fn printed(s: &AppState, id: &str, raw_output: &str, failed: bool, k: &Kit) -> E
             }
             Part::Hidden(range) => {
                 let toggle_id = id.to_owned();
+                // The lines come in below these.
+                let above = format!("cmd-output-bar/{id}");
                 row()
                     .key(format!("cmd-output-hidden/{id}/{}", range.start))
                     .role("button")
                     .label(format!("Show {} that are hidden", count(range.len())))
                     .w_full()
-                    .h(22.0)
-                    .px(6.0)
+                    .h(24.0)
+                    .my(4.0)
+                    .px(12.0)
                     .gap(8.0)
-                    .radius(5.0)
                     .center_y()
                     .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_02)
-                    .on_press(move |s: &mut AppState| s.toggle_command_output(&toggle_id))
+                    .hover_fill(c.hover)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        tx.keep_on_screen(above.clone());
+                        s.toggle_command_output(&toggle_id);
+                    })
                     .child(
-                        text(format!("{} hidden", count(range.len())))
-                            .font(k.ty.small)
-                            .color(c.text_muted)
-                            .shrink_by(0.0),
+                        num(format!("{} hidden", count(range.len())), meta_font(k), c.text_muted),
                     )
                     .child(el().grow(1.0).h(1.0).fill(c.border_weak))
             }
         });
     }
-    body
+    col()
+        .key(format!("cmd-output/{id}"))
+        .w_full()
+        .child(bar)
+        .child(h_hairline(k))
+        .child(body)
 }
 
 #[cfg(test)]

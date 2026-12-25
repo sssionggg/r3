@@ -22,9 +22,9 @@ use crate::protocol::{
 use crate::ui::custom::memo;
 use crate::ui::theme::{
     ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_CHECK_CIRCLE_FILLED, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED, ICON_COMPOSE, ICON_LAYERS, ICON_MONITOR,
+    ICON_CHEVRON_RIGHT, ICON_CIRCLE_DOT_DASHED, ICON_COMPOSE, ICON_LAYERS,
     ICON_MORE_HORIZONTAL, ICON_PIN_FILLED, ICON_PR, ICON_UNDO, TabStop as _,
-    h_rule, icon_tile, icon_tooltip, is_dark, pin_accent_color, provider_badge_mark, status_dot,
+    h_rule, icon_tile, icon_tooltip, is_dark, pin_accent_color, provider_badge_mark, sidebar_row_fill, status_dot,
 };
 
 
@@ -66,44 +66,27 @@ fn tree_branch_row(
         .child(content.child(child))
 }
 
-fn done_pill(compact: bool, k: &Kit) -> El {
-    let green = k.c.success.fg;
-    let (h, px, gap, icon_sz) = if compact {
-        (17.0, 5.5, 3.5, 11.0)
-    } else {
-        (18.0, 6.0, 4.0, 11.5)
-    };
+fn done_status(k: &Kit) -> El {
     row()
         .label("Done")
-        .h(h)
-        .px(px)
-        .gap(gap)
-        .radius(999.0)
+        .gap(4.0)
         .center_y()
         .shrink_by(0.0)
-        .fill(green.alpha(0.14))
-        .border(1.0, green.alpha(0.32))
-        .child(icon(&ICON_CHECK_CIRCLE_FILLED, icon_sz).color(green))
-        .child(text("Done").font(k.ty.small_medium).color(green))
+        .child(icon(&ICON_CHECK_CIRCLE_FILLED, 12.0).color(k.c.success.fg))
+        .child(text("Done").font(k.ty.small).color(k.c.text_faint))
 }
 
 fn drag_preview_card(leading: El, title: String, trailing: Option<El>, k: &Kit) -> El {
     let c = &k.c;
-    row()
+    let card = row()
         .max_w(236.0)
         .px(10.0)
         .py(6.0)
         .gap(7.0)
-        .radius(9.0)
+        .radius(k.radius.md)
         .center_y()
         .fill(c.surface_float)
         .border(1.0, c.border_focus.alpha(0.8))
-        .drop_shadow(
-            0.0,
-            8.0,
-            20.0,
-            Color::BLACK.alpha(if is_dark(k) { 0.5 } else { 0.16 }),
-        )
         .child(leading)
         .child(
             text(title)
@@ -114,7 +97,8 @@ fn drag_preview_card(leading: El, title: String, trailing: Option<El>, k: &Kit) 
                 .color(c.text_base)
                 .truncate(),
         )
-        .children(trailing)
+        .children(trailing);
+    crate::ui::theme::elevate_floating(card, k)
 }
 
 enum RenameTarget<'a> {
@@ -194,7 +178,6 @@ pub(super) fn hover_action_slot(
     thread: &ThreadShell,
     child_ask: Option<&ThreadShell>,
     hovered: bool,
-    show_settle_label: bool,
     now_secs: i64,
     k: &Kit,
 ) -> El {
@@ -235,25 +218,9 @@ pub(super) fn hover_action_slot(
         let tid_snooze = thread.id.clone();
         let tid_settle = thread.id.clone();
         let settle_btn = s.can_settle_thread(thread).then(|| {
-            let btn = if show_settle_label {
-                row()
-                    .role("button")
-                    .label("Settle thread")
-                    .h(20.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .radius(5.0)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_02)
-                    .fill(Color::TRANSPARENT)
-                    .child(icon(&ICON_CHECK, 12.0).color(c.text_muted))
-                    .child(text("Settle").font(k.ty.small).color(c.text_muted))
-            } else {
-                action_tile("Settle thread", &ICON_CHECK, 12.0, c.text_muted)
-                    .fill(c.layer_02)
-                    .hover_fill(c.layer_03)
-            };
+            let btn = action_tile("Settle thread", &ICON_CHECK, 12.0, c.text_muted)
+                .fill(c.layer_02)
+                .hover_fill(c.layer_03);
             icon_tooltip(
                 btn.on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.set_thread_settled(&tid_settle, true);
@@ -314,7 +281,7 @@ pub(super) fn hover_action_slot(
             );
     }
 
-    thread_status_or_time(s, thread, child_ask, now_secs, k)
+    thread_status_or_time(s, thread, child_ask, StatusStyle::Full, now_secs, k)
 }
 
 pub(crate) fn format_elapsed_since(start_secs: Option<i64>, now_secs: i64) -> Option<String> {
@@ -357,15 +324,23 @@ pub(super) fn has_status_label(thread: &ThreadShell, child_ask: Option<&ThreadSh
     child_ask.is_some() || thread.needs_attention() || thread.is_waiting() || thread.is_busy()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StatusStyle {
+    Full,
+    Timer,
+    SideChat,
+}
+
 pub(super) fn status_badge_core(
     thread: &ThreadShell,
     child_ask: Option<&ThreadShell>,
     unseen_done: bool,
-    compact: bool,
+    style: StatusStyle,
     now_secs: i64,
     k: &Kit,
 ) -> Option<El> {
     let c = &k.c;
+    let compact = style == StatusStyle::SideChat;
     if let Some((label, color)) = crate::ui::theme::thread_attention_with(thread, child_ask, k) {
         return Some(
             row()
@@ -386,12 +361,7 @@ pub(super) fn status_badge_core(
             .child(
                 icon(&ICON_CIRCLE_DOT_DASHED, if compact { 12.0 } else { 12.5 }).color(c.text_muted),
             )
-            .child(
-                text(label)
-                    .font(k.ty.small_medium)
-                    .font_features([(*b"tnum", 1)])
-                    .color(c.text_muted),
-            );
+            .child(num(label, k.ty.small_medium, c.text_muted));
         return Some(if compact {
             r
         } else {
@@ -408,6 +378,7 @@ pub(super) fn status_badge_core(
             "Working"
         };
         let label = match format_elapsed_since(thread.working_started_secs(), now_secs) {
+            Some(dur) if style == StatusStyle::Timer && base == "Working" => dur,
             Some(dur) => format!("{base} {dur}"),
             None => base.to_owned(),
         };
@@ -415,12 +386,8 @@ pub(super) fn status_badge_core(
             .gap(4.0)
             .center_y()
             .child(status_dot(c.text_accent))
-            .child(
-                text(label)
-                    .font(k.ty.small_medium)
-                    .font_features([(*b"tnum", 1)])
-                    .color(c.text_accent),
-            );
+            .label(base)
+            .child(num(label, k.ty.small_medium, c.text_accent));
         return Some(if compact {
             r
         } else {
@@ -428,7 +395,7 @@ pub(super) fn status_badge_core(
         });
     }
     if unseen_done {
-        let pill = done_pill(compact, k);
+        let pill = done_status(k);
         return Some(if compact {
             pill
         } else {
@@ -444,6 +411,7 @@ pub(super) fn thread_status_or_time(
     s: &AppState,
     thread: &ThreadShell,
     child_ask: Option<&ThreadShell>,
+    style: StatusStyle,
     now_secs: i64,
     k: &Kit,
 ) -> El {
@@ -451,7 +419,7 @@ pub(super) fn thread_status_or_time(
         thread,
         child_ask,
         s.has_unseen_completion(thread),
-        false,
+        style,
         now_secs,
         k,
     ) {
@@ -462,9 +430,7 @@ pub(super) fn thread_status_or_time(
     } else {
         thread.display_activity_timestamp()
     };
-    text(format_relative_time_at(ts_src, now_secs))
-        .font(k.ty.small)
-        .color(k.c.text_faint)
+    num(format_relative_time_at(ts_src, now_secs), k.ty.small, k.c.text_faint)
 }
 
 #[inline]
@@ -528,42 +494,68 @@ pub(super) fn side_chat_status_badge(
     now_secs: i64,
     k: &Kit,
 ) -> El {
-    status_badge_core(side, None, unseen_done, true, now_secs, k).unwrap_or_else(|| {
-        text(format_relative_time_at(&side.updated_at, now_secs))
-            .font(k.ty.small)
-            .color(k.c.text_faint)
+    status_badge_core(side, None, unseen_done, StatusStyle::SideChat, now_secs, k).unwrap_or_else(|| {
+        num(format_relative_time_at(&side.updated_at, now_secs), k.ty.small, k.c.text_faint)
     })
 }
 
-/// Two lines keep the full title width stable when hover actions replace secondary details.
-pub(super) fn lab_thread_card(
-    s: &AppState,
+/// Width on screen and the clock tick shared by the virtual list and the Working shelf.
+#[derive(Clone, Copy)]
+pub(super) struct CardLayout {
+    pub width: f32,
+    pub now_secs: i64,
+}
+
+const CARD_INSET: f32 = 9.0;
+const MONOGRAM: f32 = 16.0;
+
+/// The Pinned heading identifies the section. On hover the monogram doubles as
+/// the unpin button, leaving the title in the same place as on any other row.
+fn card_monogram(
     thread: &ThreadShell,
-    show_project_name: bool,
-    index: &SidebarIndex,
-    now_secs: i64,
+    project: &str,
+    can_operate: bool,
+    hovered: bool,
     k: &Kit,
 ) -> El {
-    lab_thread_card_inner(s, thread, show_project_name, true, index, now_secs, k)
+    let badge = project_monogram_badge(project, MONOGRAM, k).key("card-project-icon");
+    if !thread.is_pinned() || !can_operate {
+        return badge;
+    }
+    let id = thread.id.clone();
+    let button = row()
+        .role("button")
+        .label("Unpin thread")
+        .tab_stop(k)
+        .cursor(Cursor::Pointer)
+        .size(MONOGRAM, MONOGRAM)
+        .radius(k.radius.xs)
+        .center()
+        .hover_fill(k.c.layer_03)
+        .on_press(move |s: &mut AppState| s.toggle_pin_thread_by_id(&id));
+    icon_tooltip(
+        if hovered {
+            button.child(icon(&ICON_PIN_FILLED, 12.0).color(k.c.icon_muted))
+        } else {
+            button.child(badge)
+        },
+        format!("pin-badge/{}", thread.id),
+        "Unpin thread",
+        None,
+        Placement::Bottom,
+    )
 }
 
-/// Whether the open server's own cards say which server they are on.
-fn names_open_server(s: &AppState) -> bool {
-    let label = s.environment.label.trim();
-    (s.persisted.saved_environments.len() > 1 || !s.other_servers.list().is_empty())
-        && !label.is_empty()
-        && label != "Not connected"
-}
-
-pub(super) fn lab_thread_card_inner(
+pub(super) fn lab_thread_card(
     s: &AppState,
     thread: &ThreadShell,
     show_project_name: bool,
     show_nested_side_chats: bool,
     index: &SidebarIndex,
-    now_secs: i64,
+    layout: CardLayout,
     k: &Kit,
 ) -> El {
+    let CardLayout { width, now_secs } = layout;
     let dark = is_dark(k);
     let selected = s.selected_thread.as_deref() == Some(thread.id.as_str());
     let hovered = s.sidebar_hovered_thread.as_deref() == Some(thread.id.as_str());
@@ -577,7 +569,6 @@ pub(super) fn lab_thread_card_inner(
     let unseen_done = s.has_unseen_completion(thread);
     let is_being_dragged = s.is_thread_being_dragged(thread);
     let project_title = index.project_title(&thread.project_id).unwrap_or("No project");
-    let env_label = s.environment.label.trim();
     let child_ask = index.child_ask(s, &thread.id);
     let side_chats = if show_nested_side_chats {
         index.side_chats(s, &thread.id)
@@ -605,9 +596,7 @@ pub(super) fn lab_thread_card_inner(
     is_being_dragged.hash(&mut hasher);
     show_project_name.hash(&mut hasher);
     project_title.hash(&mut hasher);
-    let show_env = names_open_server(s);
-    show_env.hash(&mut hasher);
-    env_label.hash(&mut hasher);
+    width.to_bits().hash(&mut hasher);
     let time_bucket = if thread.is_working_or_waiting()
         || side_chats.iter().copied().any(ThreadShell::is_working_or_waiting)
     {
@@ -642,11 +631,7 @@ pub(super) fn lab_thread_card_inner(
                 .key("card-title")
                 .grow(1.0)
                 .shrink()
-                .font(if selected
-                    || child_ask.is_some()
-                    || thread.is_busy()
-                    || thread.needs_attention()
-                {
+                .font(if selected || unseen_done || has_status_label(thread, child_ask) {
                     k.ty.ui_medium
                 } else {
                     k.ty.ui
@@ -661,63 +646,22 @@ pub(super) fn lab_thread_card_inner(
 
         let mut top_line = row().w_full().h(20.0).gap(7.0).center_y();
         if show_project_name {
-            top_line = top_line.child(
-                project_monogram_badge(project_title, 16.0, k).key("card-project-icon"),
-            );
-        }
-        if thread.is_pinned() {
-            let pin_color = pin_accent_color(k);
-            let mut pin_badge = row()
-                .size(16.0, 16.0)
-                .radius(4.0)
-                .center()
-                .fill(pin_color.alpha(0.14))
-                .child(icon(&ICON_PIN_FILLED, 10.5).color(pin_color));
-            if can_operate {
-                let id_unpin = thread.id.clone();
-                pin_badge = pin_badge
-                    .role("button")
-                    .label("Unpin thread")
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(pin_color.alpha(0.24))
-                    .on_press(move |s: &mut AppState| s.toggle_pin_thread_by_id(&id_unpin));
-            }
-            top_line = top_line.child(icon_tooltip(
-                pin_badge,
-                format!("pin-badge/{}", thread.id),
-                if can_operate {
-                    "Pinned — click to unpin"
-                } else {
-                    "Pinned"
-                },
-                None,
-                Placement::Bottom,
-            ));
+            top_line = top_line.child(card_monogram(thread, project_title, can_operate, hovered, k));
         }
         top_line = top_line.child(title_el);
         let show_actions = s.can_organize_threads() && (hovered || snooze_open);
-
-        let card_fill = if selected || hovered || snooze_open || menu_open {
-            crate::ui::theme::sidebar_row_fill(k, selected, hovered || snooze_open || menu_open)
-        } else if unseen_done {
-            c.success.fg.alpha(0.07)
-        } else {
-            Color::TRANSPARENT
-        };
+        let card_fill = sidebar_row_fill(k, selected, hovered || snooze_open || menu_open);
         let mut card = col()
             .role("button")
             .label(thread.title.clone())
             .tab_stop(k)
             .w_full()
-            .px(9.0)
+            .px(CARD_INSET)
             .py(5.0)
-            .gap(1.5)
-            .radius(9.0)
+            .gap(2.0)
+            .radius(k.radius.md)
             .cursor(Cursor::Pointer)
             .fill(card_fill);
-        if unseen_done && !selected {
-            card = card.border(1.0, c.success.fg.alpha(0.24));
-        }
         if is_being_dragged {
             card = card.opacity(0.45);
         }
@@ -807,19 +751,19 @@ pub(super) fn lab_thread_card_inner(
             })
             .flatten();
         {
+            let active = has_status_label(thread, child_ask);
+            let narrow = width < 250.0;
+            let extras = pr_badge.is_some() || has_side_chats;
+            let crowded = active && ((narrow && extras)
+                || (has_side_chats && pr_badge.is_some() && width < 330.0));
             let mut bottom = row()
                 .key("card-bottom")
                 .w_full()
                 .h(20.0)
-                .pl(if show_project_name { 23.0 } else { 0.0 })
-                .gap(6.0)
+                .pl(if show_project_name && !narrow { MONOGRAM + 7.0 } else { 0.0 })
+                .gap(if narrow { 3.0 } else { 6.0 })
                 .center_y();
-            // A status, a side chat count and a PR leave the project name about one letter; the
-            // monogram on line 1 already names the project.
-            // The faint ink drops under 4.5:1 on the selected row's blue.
             let meta_ink = if selected { c.text_muted } else { c.text_faint };
-            let crowded = has_status_label(thread, child_ask)
-                && ((has_side_chats && pr_badge.is_some()) || show_actions);
             if !crowded && (show_project_name || group_context.is_some()) {
                 let meta_label = match (show_project_name, group_context) {
                     (true, Some(grp)) => format!("{project_title} · {grp}"),
@@ -830,34 +774,23 @@ pub(super) fn lab_thread_card_inner(
                 bottom = bottom.child(
                     text(meta_label)
                         .key("card-project")
-                        .font(k.ty.small)
+                        .font(meta_font(k))
                         .color(meta_ink)
                         .truncate()
                         .shrink(),
                 );
             }
-            if show_env {
-                bottom = bottom
-                    .child(icon(&ICON_MONITOR, 11.0).color(meta_ink).key("card-env-icon"))
-                    .child(
-                        text(env_label.to_owned())
-                            .key("card-env-label")
-                            .font(k.ty.small)
-                            .color(meta_ink)
-                            .truncate()
-                            .shrink(),
-                    );
-            }
             bottom = bottom.child(el().key("card-bottom-spacer").grow(1.0));
-            if show_actions && has_status_label(thread, child_ask) {
+            if active {
+                // Longer runs add a second time unit alongside the PR or side chat.
+                let long_run = thread.working_started_secs().is_some_and(|start| now_secs - start >= 3600);
+                let style = if narrow || (width < 310.0 && extras && long_run) {
+                    StatusStyle::Timer
+                } else {
+                    StatusStyle::Full
+                };
                 bottom = bottom.child(
-                    thread_status_or_time(s, thread, child_ask, now_secs, k).shrink_by(0.0),
-                );
-            } else if !show_actions {
-                bottom = bottom
-                    .child(
-                    hover_action_slot(s, thread, child_ask, false, false, now_secs, k)
-                        .shrink_by(0.0),
+                    thread_status_or_time(s, thread, child_ask, style, now_secs, k).shrink_by(0.0),
                 );
             }
             if has_side_chats {
@@ -906,11 +839,7 @@ pub(super) fn lab_thread_card_inner(
                             s.toggle_parent_side_chats_collapsed(&pid_toggle);
                         })
                         .child(icon(&ICON_COMPOSE, 10.0).color(pill_color))
-                        .child(
-                            text(sc_count.to_string())
-                                .font(k.ty.small.mono())
-                                .color(pill_color),
-                        ),
+                        .child(num(sc_count.to_string(), k.ty.small, pill_color)),
                     format!("thread-sc-toggle/{}", thread.id),
                     tip_label,
                     None,
@@ -920,16 +849,26 @@ pub(super) fn lab_thread_card_inner(
             if let Some(badge) = pr_badge.as_ref() {
                 bottom = bottom.child(pr_badge_el(&thread.id, badge, k));
             }
-            if show_actions {
-                let show_label = !has_status_label(thread, child_ask) && !has_side_chats && pr_badge.is_none();
-                bottom = bottom.child(
-                    hover_action_slot(s, thread, child_ask, true, show_label, now_secs, k),
-                );
-            } else if show_provider {
-                bottom = bottom.child(
+            // Idle timestamps and the provider mark share the space of the hover
+            // buttons. Live status, project and PR stay put as the pointer moves.
+            let action_w = if s.can_snooze_thread(thread) {
+                47.0 // Two 22pt buttons and their gap.
+            } else if s.can_settle_thread(thread) {
+                22.0
+            } else {
+                0.0
+            };
+            let slot_w = if unseen_done && show_provider { 60.0 } else { action_w };
+            let mut end = row().min_w(slot_w).gap(6.0).center_y().justify_end().shrink_by(0.0);
+            if show_actions || !active {
+                end = end.child(hover_action_slot(s, thread, child_ask, show_actions, now_secs, k));
+            }
+            if !show_actions && show_provider {
+                end = end.child(
                     provider_badge_mark(provider_id, 12.0, dark, k).key("card-provider-badge"),
                 );
             }
+            bottom = bottom.child(end);
             card = card.child(bottom);
         }
 
@@ -944,15 +883,6 @@ pub(super) fn lab_thread_card_inner(
             return wrap;
         }
 
-        let line_color = if selected
-            || visible_side_chats
-                .iter()
-                .any(|sc| active_sc_id == Some(sc.id.as_str()))
-        {
-            c.border_strong
-        } else {
-            c.border_weak
-        };
         let mut nested = col().grow(1.0).shrink().min_w(0.0).gap(0.0);
         let has_more_sc = hidden_sc_count > 0;
         let sc_total = visible_side_chats.len() + usize::from(has_more_sc);
@@ -986,8 +916,6 @@ pub(super) fn lab_thread_card_inner(
                             .hover_fill(c.layer_02)
                             .fill(if sc_active {
                                 c.layer_02
-                            } else if sc_done {
-                                c.success.fg.alpha(0.07)
                             } else {
                                 Color::TRANSPARENT
                             })
@@ -1027,8 +955,6 @@ pub(super) fn lab_thread_card_inner(
                                 c.text_base
                             } else if sc.is_busy() {
                                 c.text_accent
-                            } else if sc_done {
-                                c.success.fg
                             } else {
                                 c.icon_muted
                             }))
@@ -1037,7 +963,7 @@ pub(super) fn lab_thread_card_inner(
                                     .grow(1.0)
                                     .shrink()
                                     .min_w(0.0)
-                                    .font(if sc_active || sc.is_busy() || sc_done {
+                                    .font(if sc_active || sc_done || has_status_label(sc, None) {
                                         k.ty.small_medium
                                     } else {
                                         k.ty.small
@@ -1050,7 +976,7 @@ pub(super) fn lab_thread_card_inner(
                                     .truncate(),
                             )
                             .child(side_chat_status_badge(sc, sc_done, now_secs, k)),
-                line_color,
+                c.border_weak,
                 7.0,
                 None,
                 sc_is_last,
@@ -1079,7 +1005,7 @@ pub(super) fn lab_thread_card_inner(
                             .font(k.ty.small)
                             .color(c.text_faint),
                     ),
-                line_color,
+                c.border_weak,
                 7.0,
                 None,
                 true,
@@ -1090,7 +1016,7 @@ pub(super) fn lab_thread_card_inner(
             row()
                 .key("card-side-chats-tree")
                 .w_full()
-                .pl(14.0)
+                .pl(CARD_INSET + (MONOGRAM - 1.0) / 2.0)
                 .pr(2.0)
                 .pb(2.0)
                 .child(nested),
@@ -1198,7 +1124,7 @@ pub(super) fn lab_slim_row(
                 .key("card-title")
                 .grow(1.0)
                 .shrink()
-                .font(if selected {
+                .font(if selected || unseen_done || has_status_label(thread, child_ask) {
                     k.ty.ui_medium
                 } else if in_group {
                     k.ty.ui
@@ -1224,10 +1150,10 @@ pub(super) fn lab_slim_row(
             let show_group_child_status = in_group
                 && (has_status_label(thread, child_ask) || unseen_done);
             if !in_group || show_group_child_status {
-                r = r.child(hover_action_slot(s, thread, child_ask, false, false, now_secs, k));
+                r = r.child(hover_action_slot(s, thread, child_ask, false, now_secs, k));
             }
         } else {
-            r = r.child(hover_action_slot(s, thread, child_ask, true, false, now_secs, k));
+            r = r.child(hover_action_slot(s, thread, child_ask, true, now_secs, k));
         }
         r
     };
@@ -1235,7 +1161,7 @@ pub(super) fn lab_slim_row(
     memo(format!("thread/{}", thread.id), version, || build_row(false))
 }
 
-pub(super) const SHELF_HEADER_H: f32 = 28.0;
+pub(super) const SHELF_HEADER_H: f32 = CONTROL_H_MD;
 
 /// Collapsible shelf header matching `SidebarListMarkers` (`Snoozed`, `Settled`, `Archived`).
 pub(super) fn lab_shelf_header(
@@ -1273,10 +1199,10 @@ pub(super) fn lab_shelf_header(
             )
             .color(c.text_faint),
         )
-        .child(text(label).font(k.ty.small_medium).color(c.text_muted));
+        .child(text(label).font(meta_medium_font(k)).color(c.text_muted));
 
     if let Some(n) = count {
-        r = r.child(text(n.to_string()).font(k.ty.small).color(c.text_faint));
+        r = r.child(num(n.to_string(), meta_font(k), c.text_faint));
     }
     r
 }
@@ -1732,7 +1658,6 @@ pub(super) fn render_lab_group_header(
 
     let gid_ctx = group_id.clone();
     let ak_ctx = more_anchor_key.clone();
-    let any_pinned = members.iter().any(|m| m.is_pinned());
     let mut hdr_btn = row()
         .key(format!("group/{collapse_id}"))
         .role("button")
@@ -1779,9 +1704,6 @@ pub(super) fn render_lab_group_header(
             )
             .color(c.text_faint),
         );
-    if any_pinned {
-        hdr_btn = hdr_btn.child(icon(&ICON_PIN_FILLED, 10.5).color(pin_accent_color(k)));
-    }
     hdr_btn = hdr_btn.child(title_el);
 
     if pr_count > 0 {
@@ -1887,7 +1809,7 @@ pub(super) fn render_lab_group_header(
         } else if collapsed && any_busy {
             status_dot(c.text_accent)
         } else if collapsed && any_done {
-            done_pill(true, k)
+            done_status(k)
         } else {
             text(members.len().to_string())
                 .font(k.ty.small.mono())
@@ -2014,7 +1936,7 @@ pub(super) fn render_lab_group_member(
     is_last: bool,
     any_selected: bool,
     index: &SidebarIndex,
-    now_secs: i64,
+    layout: CardLayout,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -2074,7 +1996,7 @@ pub(super) fn render_lab_group_member(
             Color::TRANSPARENT
         })
         .child(tree_branch_row(
-            lab_thread_card_inner(s, member, true, true, index, now_secs, k),
+            lab_thread_card(s, member, true, true, index, layout, k),
             line_color,
             8.0,
             Some(16.0),
@@ -2164,9 +2086,12 @@ pub(super) fn boring_thread_row(
     let id_dbl = thread.id.clone();
     let title_dbl = thread.title.clone();
 
+    let child_ask = index.child_ask(s, &thread.id);
+    let emphasized = selected || s.has_unseen_completion(thread) || has_status_label(thread, child_ask);
     let mut r = SidebarRow::new(crate::protocol::single_line_title(&thread.title))
         .height(40.0)
         .subtitle(subtitle)
+        .title_style(if emphasized { k.ty.ui_medium.lh(16.0) } else { k.ty.ui_compact })
         .selected(selected)
         .on_select(move |s: &mut AppState, tx: &mut Tx| {
             if s.search.text.trim().is_empty() {
@@ -2183,7 +2108,7 @@ pub(super) fn boring_thread_row(
         });
     }
 
-    if thread.needs_attention() || index.child_ask(s, &thread.id).is_some() {
+    if thread.needs_attention() || child_ask.is_some() {
         r = r.status(RowStatus::Attention);
     } else if thread.is_busy() {
         r = r.status(RowStatus::Busy);
@@ -2269,7 +2194,7 @@ pub(super) fn lab_entry_row(
     s: &AppState,
     entry: &LabVirtualEntry,
     index: &SidebarIndex,
-    now_secs: i64,
+    layout: CardLayout,
     k: &Kit,
 ) -> El {
     match entry {
@@ -2292,16 +2217,8 @@ pub(super) fn lab_entry_row(
                     Color::TRANSPARENT
                 })
                 .child(icon(&ICON_PIN_FILLED, 10.5).color(pin_accent_color(k)))
-                .child(
-                    text("Pinned")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    text(count.to_string())
-                        .font(k.ty.small.mono())
-                        .color(k.c.text_faint),
-                );
+                .child(text("Pinned").font(meta_medium_font(k)).color(k.c.text_muted))
+                .child(num(count.to_string(), meta_font(k), k.c.text_faint));
             if hovered {
                 hdr = hdr.child(drop_indicator_overlay(false, false, k));
             }
@@ -2369,8 +2286,9 @@ pub(super) fn lab_entry_row(
                     s,
                     thr,
                     *show_project,
+                    true,
                     index,
-                    now_secs,
+                    layout,
                     k,
                 ))
                 .accepts_payload(|s: &AppState, p| {
@@ -2414,7 +2332,7 @@ pub(super) fn lab_entry_row(
             wrap
         }
         LabVirtualEntry::Elsewhere { server_id, thread_id } => {
-            elsewhere_entry(s, server_id, thread_id, now_secs, k)
+            elsewhere_entry(s, server_id, thread_id, layout, k)
         }
         LabVirtualEntry::Divider => {
             let pin_end = s.sidebar_drag_target.as_ref()
@@ -2539,7 +2457,7 @@ pub(super) fn lab_entry_row(
                 *is_last,
                 *any_selected,
                 index,
-                now_secs,
+                layout,
                 k,
             )
         }

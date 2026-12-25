@@ -539,7 +539,7 @@ fn the_pull_request_and_the_git_menu_are_two_rows() {
         .unwrap();
     });
     settle(&mut rt);
-    assert!(says(&rt, "PR #42 · open") && says(&rt, "Commit & push"));
+    assert!(says(&rt, "PR #42") && says(&rt, "Open") && says(&rt, "Commit & push"));
     click(&mut rt, "card-git-toggle");
     let git_menu = rt.popup_menu().expect("git native popup");
     assert!(

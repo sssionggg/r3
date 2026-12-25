@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use rune::{Color, Cursor, El, Icon, ScrollSpec, Span, Tx, col, el, icon, row, text};
+use rune::{
+    Color, Cursor, El, Icon, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text,
+};
 use rune_kit::{Kit, TextInput, shell::INSPECTOR};
 
 use crate::app::{
@@ -138,7 +140,7 @@ fn result_content(
         .children(subtitle.map(|sub| {
             text(sub)
                 .w_full()
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(k.c.text_muted)
                 .truncate()
         }))
@@ -157,10 +159,24 @@ fn picker_row(key: String, title: String, selected: bool, k: &Kit) -> El {
             .py(6.0)
             .gap(10.0)
             .center_y()
-            .radius(8.0),
+            .radius(k.radius.md),
         selected,
         k,
     )
+}
+
+/// How far the results fade at the edges of the list. Shorter than elsewhere: the list is short,
+/// and what is at its edge is often what is looked for.
+const RESULTS_FADE: f32 = 12.0;
+
+/// The keys that run a result, quieter on the picked one, whose tint they would box in.
+fn result_keys(keys: impl Into<String>, active: bool, k: &Kit) -> El {
+    let cap = key_cap(keys, k);
+    if active {
+        cap.fill(k.c.bg_accent.alpha(0.12)).border(1.0, Color::TRANSPARENT)
+    } else {
+        cap
+    }
 }
 
 fn section_heading(label: &'static str, first: bool, k: &Kit) -> El {
@@ -169,8 +185,8 @@ fn section_heading(label: &'static str, first: bool, k: &Kit) -> El {
         .px(10.0)
         .pt(if first { 2.0 } else { 10.0 })
         .pb(4.0)
-        .font(k.ty.small_medium)
-        .color(k.c.text_muted)
+        .font(meta_medium_font(k))
+        .color(k.c.text_faint)
 }
 
 fn result_list(area: &'static str, scroll: &'static str, list: El, k: &Kit) -> El {
@@ -182,7 +198,7 @@ fn result_list(area: &'static str, scroll: &'static str, list: El, k: &Kit) -> E
             .w_full()
             .max_h(380.0)
             .scroll(ScrollSpec::default())
-            .scroll_edge_fade(SCROLL_FADE)
+            .scroll_edge_fade(RESULTS_FADE)
             .child(list),
     )
     .w_full()
@@ -195,11 +211,11 @@ fn picker_footer(k: &Kit) -> El {
             .gap(5.0)
             .center_y()
             .child(key_cap(key, k))
-            .child(text(label).font(k.ty.small).color(k.c.text_muted))
+            .child(text(label).font(meta_font(k)).color(k.c.text_muted))
     };
     row()
         .w_full()
-        .h(42.0)
+        .h(CONTROL_H_LG)
         .px(14.0)
         .gap(14.0)
         .center_y()
@@ -235,6 +251,7 @@ fn picker_header(s: &AppState, k: &Kit) -> El {
     };
     let field = TextInput::new(query)
         .plain()
+        .text_style(TextStyle { size: k.text_size(15.0), line_height: k.text_size(20.0), ..k.ty.ui })
         .width(None)
         .placeholder(hint)
         .on_edit(move |s: &mut AppState| {
@@ -325,12 +342,12 @@ fn scope_bar(s: &AppState, k: &Kit) -> El {
                 .role("button")
                 .label(scope.label())
                 .a11y_selected(selected)
-                .h(28.0)
+                .h(CONTROL_H_TOOLBAR)
                 .px(10.0)
-                .radius(7.0)
+                .radius(k.radius.md)
                 .center()
                 .fill(if selected {
-                    selection_fill(k)
+                    neutral_selection_fill(k)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -338,7 +355,7 @@ fn scope_bar(s: &AppState, k: &Kit) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| s.set_palette_scope(scope, tx))
                 .child(text(scope.label()).font(k.ty.ui_medium).color(if selected {
-                    c.text_accent
+                    c.text_strong
                 } else {
                     c.text_muted
                 })),
@@ -460,7 +477,7 @@ pub(super) fn mount_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
             .child(mark)
             .child(content);
         if let Some(sc) = item.shortcut {
-            entry = entry.child(key_cap(sc, k));
+            entry = entry.child(result_keys(sc, active, k));
         } else if current {
             entry = entry.child(meta_text("Current", k));
         }
@@ -475,9 +492,7 @@ pub(super) fn mount_command_palette(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
     let mut footer = picker_footer(k);
     if count > 0 {
         footer = footer.child(
-            text(format!("{} / {count}", cursor + 1))
-                .font(k.ty.small)
-                .color(c.text_muted),
+            num(format!("{} / {count}", cursor + 1), meta_font(k), c.text_muted),
         );
     }
     mount_palette_overlay("command-palette", header, results, footer, k, layer);
@@ -554,7 +569,7 @@ pub(super) fn mount_new_thread(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 }
             }
             if let Some(sc) = shortcut {
-                entry = entry.child(key_cap(sc, k));
+                entry = entry.child(result_keys(sc, active, k));
             }
             let pid = project.map(|p| p.id.clone());
             list = list.child(entry.on_press(move |s: &mut AppState, tx: &mut Tx| {
@@ -572,7 +587,7 @@ pub(super) fn mount_new_thread(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             text(s.draft_hero_environment_label())
                 .max_w(150.0)
                 .truncate()
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_muted),
         );
     if can_operate {
@@ -582,10 +597,10 @@ pub(super) fn mount_new_thread(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .role("button")
                 .label("Use a new worktree for project threads")
                 .a11y_selected(worktree)
-                .h(27.0)
-                .px(9.0)
+                .h(CONTROL_H_SM)
+                .px(8.0)
                 .gap(6.0)
-                .radius(7.0)
+                .radius(k.radius.sm)
                 .center_y()
                 .fill(if worktree {
                     selection_fill(k)
@@ -610,7 +625,7 @@ pub(super) fn mount_new_thread(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     icon(if worktree { &ICON_BRANCH } else { &ICON_FOLDER }, 13.0)
                         .color(c.icon_muted),
                 )
-                .child(text(workspace).font(k.ty.small_medium).color(c.text_base)),
+                .child(text(workspace).font(meta_medium_font(k)).color(c.text_base)),
         );
     }
     let results = result_list("new-thread-area", "new-thread-scroll", list, k);

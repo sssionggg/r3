@@ -22,9 +22,10 @@ use crate::ui::prs_issues_view::{
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
     ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, ICON_PR_MERGED, ICON_SPARK,
-    SCROLL_FADE, TabStop as _, check_box, count_label, diff_stat, group_digits, group_label,
-    h_rule, icon_tooltip, loading_spinner, pr_look, refresh_icon_button, sentence_case,
-    small_button, status_dot, status_label,
+    SCROLL_FADE, TabStop as _, centered_status, check_box, count_label, diff_stat, faint_meta,
+    group_digits, group_label, h_hairline, icon_tooltip, loading_spinner, meta_font,
+    meta_medium_font, mono_tiny, num, pr_look, refresh_icon_button, sentence_case, small_button,
+    status_dot, status_label,
 };
 
 fn render_thread_pr_switcher(
@@ -796,8 +797,8 @@ pub(crate) fn stack_position_badge(pos: usize, total: usize, k: &Kit) -> El {
         .shrink_by(0.0)
 }
 
-/// Pill tab button with optional muted count badge, shared by the PR detail drawer (`compact = true`),
-/// PR page tabs, and Pull Requests / Issues switcher (`compact = false`).
+/// Crisp bottom-underlined tab button with optional tabular count badge, shared by the PR detail
+/// drawer (`compact = true`), PR page tabs, and Pull Requests / Issues switcher (`compact = false`).
 pub(crate) fn pr_tab_button(
     key: &'static str,
     label: &'static str,
@@ -808,42 +809,46 @@ pub(crate) fn pr_tab_button(
 ) -> El {
     let c = &k.c;
     let a11y_label = count.map_or_else(|| label.to_owned(), |n| format!("{label}, {n}"));
-    let mut tab = row()
+    col()
         .key(key)
         .role("tab")
         .label(a11y_label)
         .a11y_selected(active)
         .tab_stop(k)
-        .px(10.0)
-        .gap(if compact { 5.0 } else { 6.0 })
-        .radius(if compact { 6.0 } else { 7.0 })
-        .center_y()
         .cursor(Cursor::Pointer)
-        .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
-        .hover_fill(c.layer_02)
+        .shrink_by(0.0)
         .child(
-            text(label)
-                .font(match (compact, active) {
-                    (true, true) => k.ty.small_medium,
-                    (true, false) => k.ty.small,
-                    (false, true) => k.ty.ui_medium,
-                    (false, false) => k.ty.ui,
-                })
-                .color(if active {
-                    if compact { c.text_base } else { c.text_strong }
-                } else {
-                    c.text_muted
-                }),
+            row()
+                .h(if compact { 30.0 } else { 32.0 })
+                .px(if compact { 8.0 } else { 10.0 })
+                .gap(if compact { 5.0 } else { 6.0 })
+                .radius(k.radius.sm)
+                .center_y()
+                .hover_fill(c.hover)
+                .child(
+                    text(label)
+                        .font(match (compact, active) {
+                            (true, true) => meta_medium_font(k),
+                            (true, false) => meta_font(k),
+                            (false, true) => k.ty.ui_medium,
+                            (false, false) => k.ty.ui,
+                        })
+                        .color(if active { c.text_strong } else { c.text_muted }),
+                )
+                .children(count.map(|n| {
+                    num(
+                        group_digits(n as u64),
+                        meta_font(k),
+                        if active { c.text_muted } else { c.text_faint },
+                    )
+                })),
         )
-        .children(count.map(|n| {
-            text(group_digits(n as u64)).font(k.ty.small).color(c.text_faint)
-        }));
-    if compact {
-        tab = tab.py(5.0);
-    } else {
-        tab = tab.h(28.0);
-    }
-    tab
+        .child(
+            el().w_full()
+                .h(2.0)
+                .radius(1.0)
+                .fill(if active { c.bg_accent } else { Color::TRANSPARENT }),
+        )
 }
 
 pub(crate) fn file_status_color(status: FileStatus, k: &Kit) -> Color {
@@ -1135,36 +1140,43 @@ pub(crate) fn render_overview(
         body = body.child(
             col()
                 .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(6.0)
-                .radius(10.0)
+                .radius(k.radius.md)
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
+                .clip_rounded(k.radius.md)
                 .child(
-                    text("Description")
-                        .font(k.ty.small_medium)
-                        .color(c.text_faint),
+                    row()
+                        .w_full()
+                        .px(14.0)
+                        .py(8.0)
+                        .fill(c.layer_02.alpha(0.32))
+                        .child(
+                            text("Description")
+                                .font(meta_medium_font(k))
+                                .color(c.text_muted),
+                        ),
                 )
-                .child(if desc.is_empty() {
-                    text("No description provided.")
-                        .font(k.ty.ui)
-                        .color(c.text_faint)
-                } else {
-                    pr_markdown(desc, text_w, k)
-                }),
+                .child(h_hairline(k))
+                .child(
+                    col().w_full().px(14.0).py(12.0).child(if desc.is_empty() {
+                        text("No description provided.")
+                            .font(k.ty.ui)
+                            .color(c.text_faint)
+                    } else {
+                        pr_markdown(desc, text_w, k)
+                    }),
+                ),
         );
     } else if view.loading {
         body = body.child(
-            row()
-                .gap(7.0)
-                .center_y()
-                .child(loading_spinner(13.5, c.text_muted))
-                .child(
-                    text(format!("Loading pull request details from {}…", host_name(view)))
-                        .font(k.ty.ui)
-                        .color(c.text_muted),
-                ),
+            centered_status(
+                Some(loading_spinner(14.0, c.text_muted)),
+                format!("Loading pull request details from {}…", host_name(view)),
+                None,
+                None,
+                k,
+            )
+            .py(36.0),
         );
     } else if let Some(err) = view.error.as_deref() {
         body = body.child(load_error(
@@ -1190,7 +1202,7 @@ pub(crate) fn render_overview(
     }
     let comments = conversation(view);
     if !comments.is_empty() {
-        let mut section = col().w_full().gap(8.0).child(
+        let mut section = col().w_full().gap(10.0).child(
             group_label("Reviews and comments", Some(comments.len()), k),
         );
         let hidden = comments.len().saturating_sub(view.comments_shown);
@@ -1201,9 +1213,12 @@ pub(crate) fn render_overview(
                 .map_or_else(|| "Someone".to_owned(), |a| a.login.clone());
             let mut hdr = row()
                 .w_full()
-                .gap(6.0)
+                .px(12.0)
+                .py(7.0)
+                .gap(7.0)
                 .center_y()
-                .child(text(author).font(k.ty.small_medium).color(c.text_base));
+                .fill(c.layer_02.alpha(0.32))
+                .child(text(author).font(meta_medium_font(k)).color(c.text_strong));
             if let Some(rs) = comment.review_state.as_deref().filter(|s| !s.is_empty()) {
                 let state = folded(Some(rs));
                 let (label, color) = match state.as_str() {
@@ -1212,36 +1227,34 @@ pub(crate) fn render_overview(
                     "dismissed" => ("Dismissed", c.text_muted),
                     _ => ("Reviewed", c.text_muted),
                 };
-                hdr = hdr.child(text(label).font(k.ty.small_medium).color(color));
+                hdr = hdr.child(text(label).font(meta_medium_font(k)).color(color));
             }
             if let Some(path) = comment.path.as_deref().filter(|p| !p.is_empty()) {
                 hdr = hdr.child(
                     text(path.to_owned())
-                        .font(k.ty.small.mono())
+                        .font(mono_tiny(k))
                         .color(c.text_faint)
                         .truncate()
                         .shrink(),
                 );
             }
-            hdr = hdr.child(el().grow(1.0)).child(
-                text(format_relative_time(&comment.created_at))
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            );
+            hdr = hdr
+                .child(el().grow(1.0))
+                .child(faint_meta(format_relative_time(&comment.created_at), k));
 
             let mut card = col()
                 .key(format!("pr-comment/{idx}"))
                 .w_full()
-                .px(12.0)
-                .py(9.0)
-                .gap(6.0)
-                .radius(9.0)
+                .radius(k.radius.md)
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
+                .clip_rounded(k.radius.md)
                 .child(hdr);
             let txt = comment.body.trim();
             if !txt.is_empty() {
-                card = card.child(pr_markdown(txt, text_w, k));
+                card = card
+                    .child(h_hairline(k))
+                    .child(col().w_full().px(12.0).py(10.0).child(pr_markdown(txt, text_w, k)));
             }
             section = section.child(card);
         }
@@ -1352,33 +1365,42 @@ pub(crate) fn review_thread_card(
     let mut card = col()
         .key(format!("pr-thread/{}", thread.id))
         .w_full()
-        .px(12.0)
-        .py(9.0)
-        .gap(9.0)
-        .radius(9.0)
+        .radius(k.radius.md)
         .fill(c.layer_01)
-        .border(1.0, c.border_base);
+        .border(1.0, c.border_weak)
+        .clip_rounded(k.radius.md);
     if with_place {
         let place = match thread.line {
             Some(line) => format!("{}:{line}", thread.path),
             None => thread.path.clone(),
         };
-        let mut head = row().w_full().gap(6.0).center_y().child(
-            text(place)
-                .shrink()
-                .min_w(0.0)
-                .font(k.ty.small.mono())
-                .color(c.text_muted)
-                .truncate(),
-        );
+        let mut head = row()
+            .w_full()
+            .px(12.0)
+            .py(7.0)
+            .gap(6.0)
+            .center_y()
+            .fill(c.layer_02.alpha(0.32))
+            .child(
+                text(place)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(mono_tiny(k))
+                    .color(c.text_muted)
+                    .truncate(),
+            );
         if thread.is_resolved {
-            head = head.child(text("Resolved").font(k.ty.small_medium).color(c.success.fg));
+            head = head.child(text("Resolved").font(meta_medium_font(k)).color(c.success.fg));
         } else if thread.is_outdated {
-            head = head.child(text("Outdated").font(k.ty.small_medium).color(c.text_muted));
+            head = head.child(text("Outdated").font(meta_medium_font(k)).color(c.text_muted));
         }
-        card = card.child(head);
+        card = card.child(head).child(h_hairline(k));
     }
+    let mut inner = col().w_full().px(12.0).py(9.0).gap(9.0);
     for (i, comment) in thread.comments.iter().enumerate() {
+        if i > 0 {
+            inner = inner.child(h_hairline(k));
+        }
         let login = comment.author.as_ref().map_or("Someone", |a| a.login.as_str());
         let mut who = row()
             .w_full()
@@ -1387,11 +1409,7 @@ pub(crate) fn review_thread_card(
             .center_y()
             .child(text(login.to_owned()).font(k.ty.ui_medium).color(c.text_strong));
         if !comment.created_at.is_empty() {
-            who = who.child(
-                text(format_relative_time(&comment.created_at))
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            );
+            who = who.child(faint_meta(format_relative_time(&comment.created_at), k));
         }
         if i == 0 {
             who = who.child(el().grow(1.0));
@@ -1433,10 +1451,10 @@ pub(crate) fn review_thread_card(
                 );
             }
         }
-        card = card.child(
+        inner = inner.child(
             col()
                 .w_full()
-                .gap(3.0)
+                .gap(4.0)
                 .child(who)
                 .child(pr_markdown(comment.body.trim(), text_w, k)),
         );
@@ -1451,7 +1469,7 @@ pub(crate) fn review_thread_card(
             .first()
             .and_then(|c| c.url.clone())
             .unwrap_or_else(|| view.url.clone());
-        card = card.child(
+        inner = inner.child(
             text(format!("{} ↗", count_label(hidden, "more reply", "more replies")))
                 .key(format!("pr-thread-more/{}", thread.id))
                 .role("button")
@@ -1459,13 +1477,13 @@ pub(crate) fn review_thread_card(
                 .label("Read the rest in your browser")
                 .cursor(Cursor::Pointer)
                 .on_press(move |_: &mut AppState| open_external_url(&url))
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_muted),
         );
     }
     if replying {
         let sending = busy == Some(format!("reply:{}", thread.id).as_str());
-        card = card.child(
+        inner = inner.child(
             col()
                 .w_full()
                 .gap(6.0)
@@ -1474,7 +1492,7 @@ pub(crate) fn review_thread_card(
                         .w_full()
                         .px(10.0)
                         .py(7.0)
-                        .radius(8.0)
+                        .radius(k.radius.md)
                         .fill(c.bg_base)
                         .border(
                             1.0,
@@ -1507,7 +1525,7 @@ pub(crate) fn review_thread_card(
                             text("⌘↩ to reply")
                                 .key("pr-reply-hint")
                                 .grow(1.0)
-                                .font(k.ty.small)
+                                .font(meta_font(k))
                                 .color(c.text_faint),
                         )
                         .child(
@@ -1529,7 +1547,7 @@ pub(crate) fn review_thread_card(
                 ),
         );
     }
-    card
+    card.child(inner)
 }
 
 /// Says that part of the pull request couldn't load, with a button to try again.
@@ -1568,16 +1586,14 @@ pub(crate) fn load_error(
 }
 
 pub(crate) fn not_loaded(message: &'static str, loading: bool, k: &Kit) -> El {
-    let label = text(message).font(k.ty.ui).color(k.c.text_muted).wrap();
-    if loading {
-        row()
-            .gap(7.0)
-            .center_y()
-            .child(loading_spinner(13.5, k.c.text_muted))
-            .child(label)
-    } else {
-        label
-    }
+    centered_status(
+        loading.then(|| loading_spinner(14.0, k.c.text_muted)),
+        message,
+        None,
+        None,
+        k,
+    )
+    .py(36.0)
 }
 
 pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
@@ -1603,9 +1619,8 @@ pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
         );
     };
     if detail.checks.is_empty() {
-        return text("No checks reported for this pull request.")
-            .font(k.ty.ui)
-            .color(c.text_faint);
+        return centered_status(None, "No checks reported for this pull request.", None, None, k)
+            .py(36.0);
     }
     let mut list = col().w_full().gap(6.0);
     for (idx, chk) in detail.checks.iter().enumerate() {
@@ -1858,7 +1873,7 @@ pub(crate) fn render_commits(s: &AppState, view: &OpenPullRequestView, k: &Kit) 
         );
     };
     if act.commits.is_empty() {
-        return text("No commits listed.").font(k.ty.ui).color(c.text_faint);
+        return centered_status(None, "No commits listed.", None, None, k).py(36.0);
     }
     let mut list = col().w_full().gap(6.0);
     for (idx, cm) in act.commits.iter().enumerate() {
@@ -1959,9 +1974,16 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         .as_deref()
         .and_then(|tid| s.thread_by_id(tid));
 
-    // A thread with several PRs renders a dedicated full-width PR switcher strip below the top bar.
+    // A thread with several distinct PRs renders a dedicated full-width PR switcher strip below
+    // the top bar; deduplicate first so a single PR never gets a redundant switcher.
     let switch_prs: Vec<ResolvedThreadPr> = owner_thread
-        .map(ThreadShell::active_pull_requests)
+        .map(|thr| {
+            let mut seen = std::collections::HashSet::new();
+            thr.active_pull_requests()
+                .into_iter()
+                .filter(|pr| seen.insert(pr.key().to_ascii_lowercase()))
+                .collect::<Vec<_>>()
+        })
         .filter(|prs| prs.len() > 1)
         .unwrap_or_default();
 
@@ -2030,7 +2052,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     let is_open = state.eq_ignore_ascii_case("open");
     let shows_actions = is_open && (view.detail.is_some() || !view.loading);
     let gate = PrGate::of(s, view);
-    let mut header_meta = row().w_full().gap(8.0).center_y().flex_wrap();
+    let mut header_meta = row().w_full().gap(6.0).center_y().flex_wrap();
     header_meta = header_meta.child(status_label(look.label, look.color, k));
     if is_open && gate.conflicting {
         header_meta = header_meta.child(
@@ -2072,23 +2094,24 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         if let Some(author) = detail.author.as_ref() {
             header_meta = header_meta.child(
                 text(format!("@{}", author.login))
-                    .font(k.ty.small)
+                    .font(meta_font(k))
                     .color(c.text_muted),
             );
         }
         if !detail.head_branch.is_empty() {
             header_meta = header_meta.child(
                 row()
+                    .h(20.0)
                     .px(6.0)
-                    .py(2.0)
                     .gap(4.0)
-                    .radius(5.0)
-                    .fill(c.layer_02)
+                    .radius(k.radius.xs)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_muted)
                     .center_y()
                     .child(icon(&ICON_BRANCH, 10.5).color(c.icon_muted))
                     .child(
                         text(format!("{} → {}", detail.head_branch, detail.base_branch))
-                            .font(k.ty.small.mono())
+                            .font(mono_tiny(k))
                             .color(c.text_muted)
                             .truncate(),
                     ),
@@ -2133,8 +2156,9 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     let tabs_row = row()
         .w_full()
         .px(DRAWER_INSET)
-        .py(6.0)
-        .gap(2.0)
+        .pt(2.0)
+        .pb(0.0)
+        .gap(4.0)
         .center_y()
         .role("tablist")
         .scroll_x()
@@ -2799,11 +2823,11 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 .w_full()
                 .px(DRAWER_INSET)
                 .pb(10.0)
-                .gap(8.0)
+                .gap(7.0)
                 .child(
                     text(title.to_owned())
                         .font(k.ty.body_medium)
-                        .color(c.text_base)
+                        .color(c.text_strong)
                         .wrap(),
                 )
                 .child(header_meta)
@@ -2811,9 +2835,9 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         );
 
     drawer = drawer
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(tabs_row)
-        .child(h_rule(k))
+        .child(h_hairline(k))
         .child(
             col()
                 .key("pr-detail-scroll")

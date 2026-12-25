@@ -7,7 +7,7 @@ use rune_kit::{Kit, PaletteFocus, PaletteSeed, Radius, over};
 
 use crate::custom::color::{Paint, contrast, readable, set_role};
 use crate::custom::theme::{Appearance, Theme};
-use crate::ui::theme::segmented_look;
+use crate::ui::theme::{apply_t3_elevation, segmented_look};
 
 /// Whether r3 is dark under `theme`, when it is to be `dark` if that can be either.
 pub fn is_dark(theme: &Theme, dark: bool) -> bool {
@@ -46,6 +46,7 @@ pub fn with_theme(mut k: Kit, theme: &Theme, dark: bool) -> Kit {
     }
     keep_readable(&mut k);
 
+    apply_t3_elevation(&mut k);
     k.metrics.segmented_look = Some(segmented_look(&k));
     if let Some(radius) = theme.radius {
         let scale = radius / k.radius.md.max(1.0);
@@ -147,8 +148,8 @@ fn ladder(k: &mut Kit, canvas: Option<Color>, text: Option<Color>, dark: bool) {
         c.border_weak = step(0.145);
         c.border_base = step(0.22);
         c.border_strong = step(0.34);
-        c.text_muted = step(0.68);
-        c.text_faint = step(0.55);
+        c.text_muted = step(0.74);
+        c.text_faint = step(0.57);
     } else {
         c.bg_base = step(0.045);
         c.layer_01 = blend(canvas, Color::WHITE, 0.75);
@@ -156,15 +157,15 @@ fn ladder(k: &mut Kit, canvas: Option<Color>, text: Option<Color>, dark: bool) {
         c.layer_03 = step(0.13);
         c.layer_04 = step(0.19);
         c.bg_button_neutral = c.layer_01;
-        c.border_muted = step(0.11);
-        c.border_weak = step(0.17);
-        c.border_base = step(0.27);
-        c.border_strong = step(0.42);
-        c.text_muted = step(0.78);
-        c.text_faint = step(0.64);
+        c.border_muted = step(0.09);
+        c.border_weak = step(0.14);
+        c.border_base = step(0.22);
+        c.border_strong = step(0.38);
+        c.text_muted = step(0.81);
+        c.text_faint = step(0.65);
     }
     c.surface_raised = c.layer_01;
-    c.surface_float = c.layer_01;
+    c.surface_float = if dark { step(0.075) } else { c.layer_01 };
     c.surface_weak = c.layer_02;
     c.text_base = text;
     c.text_strong = blend(text, if dark { Color::WHITE } else { Color::BLACK }, 0.6);

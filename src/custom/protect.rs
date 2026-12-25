@@ -28,6 +28,7 @@ const PROTECTED: &[(&str, &str)] = &[
     ("review-command", ASKS),
     ("approvals-inbox*", ASKS),
     ("child-approval/*", ASKS),
+    ("subagent-asks/*", ASKS),
     ("child-thread-approvals-banner", ASKS),
     ("composer-user-input-panel", ASKS),
     ("composer-ui-submit", ASKS),

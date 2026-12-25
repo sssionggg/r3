@@ -223,13 +223,20 @@ impl AppState {
             || self.image_lightbox.is_some()
     }
 
-    pub fn is_chat_composer_on_screen(&self) -> bool {
+    /// Whether the chat page lays out its composer, also behind an open dialog. What the page draws
+    /// goes by this, so that opening a dialog changes nothing behind it.
+    pub fn is_chat_composer_mounted(&self) -> bool {
         self.active_tab == WorkspaceTab::Chat
             && !self.is_right_panel_maximized()
-            && self.active_modal == ActiveModal::None
             && self.renaming_thread.is_none()
             && self.selected_thread.is_some()
             && self.can("orchestration:operate")
+    }
+
+    /// Whether the chat composer can take the keyboard and what is pasted, which it can't behind a
+    /// dialog.
+    pub fn is_chat_composer_on_screen(&self) -> bool {
+        self.active_modal == ActiveModal::None && self.is_chat_composer_mounted()
     }
 
     pub fn request_focus_composer(&mut self) {

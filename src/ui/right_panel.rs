@@ -10,10 +10,11 @@ use crate::protocol::{
 };
 use crate::ui::theme::{
     ICON_ARROW_UP_RIGHT, ICON_CHEVRON_DOWN, ICON_CLOSE, ICON_COMPOSE, ICON_DIFF,
-    ICON_DOCK_CARD, ICON_FILE, ICON_GLOBE, ICON_LINK, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS, ICON_PR,
-    ICON_SPARK, ICON_STOP, ICON_TERMINAL, ICON_TRASH, SCROLL_FADE, centered_status, close_icon_btn,
-    group_label, h_rule, icon_tile, icon_tooltip, is_dark, key_cap, loading_spinner, pr_look,
-    pr_state_rank, pressable, provider_badge_mark, scroll_pane, small_button, status_dot,
+    ICON_DOCK_CARD, ICON_FILE, ICON_GLOBE, ICON_LINK, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_PLUS,
+    ICON_PR, ICON_SPARK, ICON_STOP, ICON_TERMINAL, ICON_TRASH, SCROLL_FADE, centered_status,
+    close_icon_btn, group_label, h_rule, icon_tile, icon_tooltip, is_dark, key_cap,
+    loading_spinner, meta_medium_font, pr_look, pr_state_rank, pressable, provider_badge_mark,
+    scroll_pane, small_button, status_dot, v_hairline,
 };
 use crate::ui::{browser, composer, diff_view, files_view, inspector, pr_detail_view, terminal, timeline};
 
@@ -208,7 +209,7 @@ fn embedded_thread_stage(
     s: &AppState,
     thread_id: &str,
     shell: Option<&ThreadShell>,
-    subheader: El,
+    subheader: Option<El>,
     has_selection_anchor: bool,
     spec: EmbeddedThreadSpec,
     k: &Kit,
@@ -358,45 +359,42 @@ fn embedded_thread_stage(
         .key(spec.root_key)
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
-        .child(subheader)
-        .child(h_rule(k))
-        .child(stage);
+        .min_h(0.0);
+    if let Some(bar) = subheader {
+        root = root.child(bar).child(h_rule(k));
+    }
+    root = root.child(stage);
     if spec.footer_divider {
         root = root.child(h_rule(k));
     }
     root.child(footer)
 }
 
-/// Mirrors Electron `SideThreadPane` + embedded `<ChatView embedded={parentPanel} />`:
-/// 36px header (`Add to chat`, Delete), clean embedded timeline with scroll-to-bottom,
-/// and the shared composer card + 3-pane model picker.
-fn render_side_chat_surface(
-    s: &AppState,
-    thread_id: &str,
-    title: &str,
-    has_selection_anchor: bool,
-    k: &Kit,
-) -> El {
-    let c = &k.c;
-    let can_operate = s.can("orchestration:operate");
-    let side_shell = s.all_threads_iter().find(|t| t.id == thread_id);
-    let live_title = side_shell
+fn side_chat_live_title<'a>(s: &'a AppState, thread_id: &str, fallback: &'a str) -> &'a str {
+    s.all_threads_iter()
+        .find(|t| t.id == thread_id)
         .map(|t| t.title.as_str())
         .filter(|t| !t.trim().is_empty())
-        .unwrap_or(if title.is_empty() { "Side chat" } else { title });
-    let can_add_to_chat = s.side_chat_has_user_message(thread_id);
+        .unwrap_or(if fallback.is_empty() { "Side chat" } else { fallback })
+}
 
-    // Electron `SideThreadPane.tsx:350-389` header: Add to chat + Delete.
+/// Trailing Side Chat actions (`Add to chat` + Delete), shared between the inline `rp-tabbar` slot
+/// and the fallback secondary strip when narrow or when the tab truncated the title.
+fn side_chat_actions(s: &AppState, thread_id: &str, k: &Kit) -> (El, El) {
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let can_add_to_chat = s.side_chat_has_user_message(thread_id);
     let tid_add = thread_id.to_owned();
     let tid_del = thread_id.to_owned();
+
     let mut add_btn = row()
         .role("button")
         .label("Add to chat")
         .h(24.0)
         .px(8.0)
-        .radius(6.0)
+        .radius(k.radius.sm)
         .center_y()
+        .shrink_by(0.0)
         .cursor(if can_add_to_chat {
             Cursor::Pointer
         } else {
@@ -406,12 +404,13 @@ fn render_side_chat_surface(
         .fill(Color::TRANSPARENT)
         .child(
             text("Add to chat")
-                .font(k.ty.small_medium)
+                .font(meta_medium_font(k))
                 .color(if can_add_to_chat {
                     c.text_muted
                 } else {
                     c.text_faint.alpha(0.45)
-                }),
+                })
+                .nowrap(),
         );
     if can_add_to_chat {
         add_btn = add_btn
@@ -445,31 +444,74 @@ fn render_side_chat_surface(
         None,
         Placement::Bottom,
     );
+    (add_btn, delete_btn)
+}
 
-    let mut subheader = row()
-        .key(format!("side-chat-header/{thread_id}"))
-        .w_full()
-        .h(36.0)
-        .pl(12.0)
-        .pr(6.0)
-        .gap(4.0)
-        .center_y();
-    // The tab above already names the chat, shows it working and closes it. Only a title the tab
-    // had to cut is worth repeating.
-    subheader = if live_title.chars().count() > TAB_TITLE_MAX {
-        subheader.child(
-            text(live_title.to_owned())
-                .key(format!("side-chat-title/{thread_id}"))
-                .grow(1.0)
-                .shrink()
-                .font(k.ty.small_medium)
-                .color(c.text_base)
-                .truncate(),
-        )
+/// Whether Side Chat's actions (`Add to chat` + Delete) can fold directly into the trailing edge
+/// of `rp-tabbar` so the mostly-empty second header bar disappears and reclaims ~36px of height.
+fn fold_side_chat_into_tabbar(
+    s: &AppState,
+    thread_id: &str,
+    title: &str,
+    tab_count: usize,
+) -> bool {
+    let live_title = side_chat_live_title(s, thread_id, title);
+    if live_title.chars().count() > TAB_TITLE_MAX {
+        return false;
+    }
+    let panel_w = s.right_panel_w.get();
+    let effective_w = if panel_w.is_finite() && panel_w > 0.0 {
+        panel_w
     } else {
-        subheader.child(el().grow(1.0))
+        s.inspector.width()
     };
-    subheader = subheader.child(add_btn).child(delete_btn);
+    // Need enough room for open tabs + inline actions (~120px) + maximize/close (~56px).
+    let needed = (tab_count.min(4) as f32) * 96.0 + 210.0;
+    effective_w >= needed.max(340.0)
+}
+
+/// Mirrors Electron `SideThreadPane` + embedded `<ChatView embedded={parentPanel} />`:
+/// clean embedded timeline with scroll-to-bottom and shared composer; header actions fold into
+/// `rp-tabbar` whenever room permits and only drop to a compact secondary strip when narrow or
+/// when the tab truncated a long title.
+fn render_side_chat_surface(
+    s: &AppState,
+    thread_id: &str,
+    title: &str,
+    folded_in_tabbar: bool,
+    has_selection_anchor: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let side_shell = s.all_threads_iter().find(|t| t.id == thread_id);
+    let live_title = side_chat_live_title(s, thread_id, title);
+
+    let subheader = (!folded_in_tabbar).then(|| {
+        let (add_btn, delete_btn) = side_chat_actions(s, thread_id, k);
+        let mut bar = row()
+            .key(format!("side-chat-header/{thread_id}"))
+            .w_full()
+            .h(32.0)
+            .pl(12.0)
+            .pr(6.0)
+            .gap(4.0)
+            .center_y();
+        // Only a title the tab had to cut is worth repeating.
+        bar = if live_title.chars().count() > TAB_TITLE_MAX {
+            bar.child(
+                text(live_title.to_owned())
+                    .key(format!("side-chat-title/{thread_id}"))
+                    .grow(1.0)
+                    .shrink()
+                    .font(meta_medium_font(k))
+                    .color(c.text_base)
+                    .truncate(),
+            )
+        } else {
+            bar.child(el().grow(1.0))
+        };
+        bar.child(add_btn).child(delete_btn)
+    });
 
     let empty_fallback = centered_status(
         None,
@@ -743,7 +785,7 @@ fn render_subagent_surface(
         s,
         thread_id,
         sub_shell,
-        subheader,
+        Some(subheader),
         has_selection_anchor,
         EmbeddedThreadSpec {
             root_key: format!("rp-subagent/{thread_id}"),
@@ -992,6 +1034,27 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
         Placement::Bottom,
     ));
 
+    let active_surface = s.active_right_panel_surface();
+    let inline_side_chat = match active_surface.map(|surf| &surf.kind) {
+        Some(RightPanelSurfaceKind::SideChat { thread_id, title })
+            if fold_side_chat_into_tabbar(s, thread_id, title, surfaces.len()) =>
+        {
+            let (add_btn, delete_btn) = side_chat_actions(s, thread_id, k);
+            Some(
+                row()
+                    .key(format!("side-chat-header/{thread_id}"))
+                    .gap(2.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(add_btn)
+                    .child(delete_btn)
+                    .child(v_hairline(k).h(14.0).mx(2.0).shrink_by(0.0)),
+            )
+        }
+        _ => None,
+    };
+    let folded_side_chat = inline_side_chat.is_some();
+
     let tab_bar = row()
         .key("rp-tabbar")
         .w_full()
@@ -1001,6 +1064,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
         .center_y()
         .fill(c.bg_deep)
         .child(tabs_strip)
+        .children(inline_side_chat)
         .child(icon_tooltip(
             IconButton::new(if maximized {
                 &ICON_MINIMIZE
@@ -1044,7 +1108,6 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
             Placement::Bottom,
         ));
 
-    let active_surface = s.active_right_panel_surface();
     let surface_body = match active_surface.map(|surf| &surf.kind) {
         None => render_empty_launcher(s, k),
         Some(RightPanelSurfaceKind::Diff) => diff_view::diff_workspace(s, k),
@@ -1055,7 +1118,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
             render_linked_pull_requests_surface(s, k)
         }
         Some(RightPanelSurfaceKind::SideChat { thread_id, title }) => {
-            render_side_chat_surface(s, thread_id, title, has_selection_anchor, k)
+            render_side_chat_surface(s, thread_id, title, folded_side_chat, has_selection_anchor, k)
         }
         Some(RightPanelSurfaceKind::Subagent {
             thread_id,

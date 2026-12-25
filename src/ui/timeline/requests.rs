@@ -57,7 +57,7 @@ pub(super) fn request_card(
     let handled_by_composer = matches!(item, TimelineItem::UserInputRequest { .. })
         && pending
         && feed.main
-        && s.is_chat_composer_on_screen()
+        && s.is_chat_composer_mounted()
         && s.active_pending_user_input()
             .is_some_and(|(active_key, _, _, _)| active_key == key);
     let (enabled, state) = request_state(s, &key, status);

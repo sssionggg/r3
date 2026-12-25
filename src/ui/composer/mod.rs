@@ -11,7 +11,7 @@ use popovers::*;
 
 use rune::color::hex;
 use rune::{
-    Color, Cursor, El, FileDialogOptions, IntoPressHandler, Key, RichStyle,
+    Color, Cursor, El, FileDialogOptions, IntoPressHandler, Key, RichStyle, Shadow,
     SurfaceFit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
@@ -30,9 +30,10 @@ use crate::ui::line_notes::note_chip;
 use crate::ui::theme::{
     Button, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_COMPOSE, ICON_FILE,
     ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_SEND,
-    ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP, ICON_ZAP, SCROLL_FADE,
-    TabStop as _, close_icon_btn, group_label, h_rule, icon_tile, icon_tooltip, is_dark,
-    loading_spinner, provider_badge_mark, selection_fill, voice_listening_pill,
+    CONTROL_H_TOOLBAR, ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP, ICON_ZAP,
+    SCROLL_FADE, TabStop as _, close_icon_btn, elevate_raised, group_label, h_rule, icon_tile, icon_tooltip,
+    is_dark, loading_spinner, meta_font, meta_medium_font, provider_badge_mark, selection_fill,
+    voice_listening_pill,
 };
 
 /// Attaches the main composer's file/image drag-hover and drop-to-attach handlers to `el`.
@@ -51,26 +52,78 @@ pub(crate) fn attach_composer_file_drop(el: El) -> El {
     })
 }
 
+/// The round buttons at the end of a composer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoundAction {
+    /// Bright, for when there is something to send.
+    Send,
+    /// The same button with nothing to send.
+    Idle,
+    /// Quiet, since an agent at work is nothing to be alarmed about. It turns red
+    /// under the pointer, where it matters what a press would do.
+    Stop,
+}
+
+impl RoundAction {
+    fn of(can_send: bool, stops: bool) -> Self {
+        match (stops, can_send) {
+            (true, _) => Self::Stop,
+            (false, true) => Self::Send,
+            (false, false) => Self::Idle,
+        }
+    }
+}
+
+/// The size of a composer's round buttons.
+const ROUND_ACTION: f32 = 30.0;
+/// The room a tool takes in a composer's bar, with the gap after it.
+const ICON_TOOL: f32 = 32.0;
+const PLAN_ROOM: f32 = 64.0;
+const PERMISSION_ROOM: f32 = 102.0;
+
 fn round_action_icon_btn<M>(
     key: impl Into<String>,
+    action: RoundAction,
     glyph: &'static rune::Icon,
-    variant: IconButtonVariant,
     tooltip: (&'static str, Option<&'static str>),
     disabled: bool,
     on_press: impl IntoPressHandler<M>,
     k: &Kit,
 ) -> El {
+    let c = &k.c;
     let (label, shortcut) = tooltip;
-    icon_tooltip(
-        IconButton::new(glyph)
-            .variant(variant)
+    let button = match action {
+        RoundAction::Stop => row()
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, c.border_focus)
+            .press_on_return()
+            .hover_group()
+            .size(ROUND_ACTION, ROUND_ACTION)
+            .shrink_by(0.0)
+            .center()
+            .fill(c.layer_02)
+            .border(1.0, c.border_weak)
+            .hover_fill(c.layer_03)
+            .cursor(Cursor::Pointer)
+            .on_press(on_press)
+            .child(icon(glyph, 16.0).color(c.text_strong).group_color(c.danger.fg)),
+        RoundAction::Send | RoundAction::Idle => IconButton::new(glyph)
+            .variant(if action == RoundAction::Send {
+                IconButtonVariant::Submit
+            } else {
+                IconButtonVariant::Neutral
+            })
             .control_size(ControlSize::Large)
-            .side(30.0)
+            .side(ROUND_ACTION)
             .label(label)
             .disabled(disabled)
             .on_press(on_press)
-            .build(k)
-            .radius(15.0),
+            .build(k),
+    };
+    icon_tooltip(
+        button.radius(ROUND_ACTION * 0.5),
         key,
         label,
         shortcut,
@@ -240,16 +293,79 @@ fn with_disabled_hint(input: El, hint: Option<&'static str>, k: &Kit) -> El {
     )
 }
 
-/// The round button's look: bright only when there is something to send.
-fn send_variant(can_send: bool, stops: bool) -> IconButtonVariant {
-    if stops {
-        IconButtonVariant::Danger
-    } else if can_send {
-        IconButtonVariant::Submit
-    } else {
-        IconButtonVariant::Neutral
+/// Whether the main chat and a chat in the right panel can both be typed into, so that which one
+/// has the keyboard has to be plain to see.
+fn has_two_composers(s: &AppState) -> bool {
+    s.is_chat_composer_mounted()
+        && s
+            .active_right_panel_thread_id()
+            .is_some_and(|id| s.is_editable_side_chat_thread(id))
+}
+
+/// How a composer's card says that it has the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rim {
+    Rest,
+    /// The only place to type: a soft glow is enough.
+    Focused,
+    /// One of two places to type: a line that can't be missed.
+    Chosen,
+}
+
+impl Rim {
+    fn of(focused: bool, two: bool) -> Self {
+        match (focused, two) {
+            (false, _) => Self::Rest,
+            (true, false) => Self::Focused,
+            (true, true) => Self::Chosen,
+        }
     }
 }
+
+/// The card that is typed into, in the main chat, a side chat or a window of its own.
+fn typing_card(key: impl Into<String>, rim: Rim, k: &Kit) -> El {
+    let c = &k.c;
+    let card = col()
+        .key(key.into())
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(k.radius.xl)
+        .fill(c.layer_01)
+        .border(
+            1.0,
+            match rim {
+                Rim::Rest => c.border_base,
+                Rim::Focused => c.border_strong,
+                Rim::Chosen => c.border_focus,
+            },
+        );
+    let card = elevate_raised(card, k);
+    if rim == Rim::Rest {
+        return card;
+    }
+    card.box_shadow(Shadow {
+        spread: 3.0,
+        color: c.border_focus.alpha(if is_dark(k) { 0.16 } else { 0.18 }),
+        ..Shadow::default()
+    })
+}
+
+/// How wide the model button has to be for its name to be recognized: all of a short name, and
+/// a good part of a long one. The effort beside it isn't counted, since it can go.
+fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32 {
+    const READABLE: f32 = 140.0;
+    // Padding, the provider's mark, the chevron, and the gaps between them.
+    const REST: f32 = 16.0 + 16.0 + 12.0 + 2.0 * 6.0;
+    let Some(thread) = thread else {
+        return READABLE;
+    };
+    let name = s.model_name(&thread.model_selection);
+    let scale = k.ty.ui.size / 13.0;
+    REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
+}
+
 pub(super) fn composer_rich_style(k: &Kit) -> RichStyle {
     let c = &k.c;
     let dark = is_dark(k);
@@ -604,12 +720,12 @@ fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El 
         .label(spoken)
         .focusable(true)
         .focus_ring(2.0, 1.0, c.border_focus)
-        .h(30.0)
+        .h(CONTROL_H_TOOLBAR)
         .px(8.0)
         .gap(6.0)
         .min_w(0.0)
         .shrink()
-        .radius(8.0)
+        .radius(k.radius.md)
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_fill(c.layer_02)
@@ -639,7 +755,7 @@ fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El 
             text(eff)
                 .max_w(82.0)
                 .truncate()
-                .font(k.ty.small)
+                .font(meta_font(k))
                 .color(c.text_muted),
         );
     }
@@ -684,10 +800,10 @@ fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
             .a11y_selected(plan_mode)
             .focusable(true)
             .focus_ring(2.0, 1.0, c.border_focus)
-            .h(28.0)
+            .h(CONTROL_H_TOOLBAR)
             .px(8.0)
             .gap(5.0)
-            .radius(7.0)
+            .radius(k.radius.md)
             .center_y()
             .cursor(Cursor::Pointer)
             .fill(if plan_mode {
@@ -706,7 +822,7 @@ fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
                 }
             })
             .child(icon(&ICON_LIST_TODO, 14.0).color(ink))
-            .child(text("Plan").font(k.ty.small_medium).color(ink)),
+            .child(text("Plan").font(meta_medium_font(k)).color(ink)),
         key,
         plan_help,
         Some("⇧⌘A"),
@@ -714,8 +830,13 @@ fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
     )
 }
 
-fn permission_button(side: Option<&str>, runtime_mode: &str, k: &Kit) -> El {
+fn permission_button(s: &AppState, side: Option<&str>, runtime_mode: &str, k: &Kit) -> El {
     let c = &k.c;
+    let open = s.model_picker_permissions_open
+        && match side {
+            Some(id) => s.side_chat_model_picker_thread.as_deref() == Some(id),
+            None => s.model_picker_open,
+        };
     let target = side.map(str::to_owned);
     let key = side.map_or_else(
         || "composer-runtime-mode".to_owned(),
@@ -728,14 +849,14 @@ fn permission_button(side: Option<&str>, runtime_mode: &str, k: &Kit) -> El {
         .label(format!("Permissions: {mode_label}"))
         .focusable(true)
         .focus_ring(2.0, 1.0, c.border_focus)
-        .h(28.0)
+        .h(CONTROL_H_TOOLBAR)
         .px(8.0)
-        .gap(4.0)
-        .radius(7.0)
+        .gap(5.0)
+        .radius(k.radius.md)
         .center_y()
         .cursor(Cursor::Pointer)
-        .fill(c.layer_02)
-        .hover_fill(c.layer_03)
+        .fill(if open { c.layer_02 } else { Color::TRANSPARENT })
+        .hover_fill(c.layer_02)
         .on_press(move |s: &mut AppState| {
             if let Some(id) = target.as_deref() {
                 if s.side_chat_model_picker_thread.as_deref() != Some(id) {
@@ -753,7 +874,11 @@ fn permission_button(side: Option<&str>, runtime_mode: &str, k: &Kit) -> El {
                 c.warning.fg
             }),
         )
-        .child(text(mode_label).font(k.ty.small_medium).color(c.text_base))
+        .child(text(mode_label).font(meta_medium_font(k)).color(if open {
+            c.text_base
+        } else {
+            c.text_muted
+        }))
 }
 
 pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
@@ -976,8 +1101,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     };
     let send_btn = round_action_icon_btn(
         "composer-send",
+        RoundAction::of(can_send, stop_only),
         send_icon,
-        send_variant(can_send, stop_only),
         (
             send_label,
             if stop_only {
@@ -1027,27 +1152,27 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         Placement::Top,
     );
 
-    let dark = is_dark(k);
     let runtime_mode = active
         .map(|t| t.runtime_mode.as_str())
         .unwrap_or("full-access");
     let show_permissions = active.is_some() && !s.is_active_thread_draft_hero();
     let show_run_controls = is_busy && !stop_only && !editing;
     let has_text = !s.composer.text.trim().is_empty();
-    // Keep the model name and primary action readable when contextual tools appear.
-    let min_inline_width = 320.0
-        + if has_text { 32.0 } else { 0.0 }
-        + if show_run_controls { 106.0 } else { 0.0 }
-        + if show_permissions { 100.0 } else { 0.0 }
-        + if !s.composer_stashes.is_empty() {
-            86.0
-        } else {
-            0.0
-        }
-        + if s.speech_listening { 90.0 } else { 0.0 };
+    // What the bar holds beside the model, so that its name is never cut to a fragment: with less
+    // room than this the tools get a row of their own.
+    let scale = k.ty.ui.size / 13.0;
+    let min_inline_width = 28.0 + 2.0 * ICON_TOOL + 2.0 + PLAN_ROOM * scale
+        + if has_text { ICON_TOOL } else { 0.0 }
+        + if show_permissions { PERMISSION_ROOM * scale } else { 0.0 }
+        + if s.composer_stashes.is_empty() { 0.0 } else { 86.0 * scale }
+        + if s.speech_listening { 90.0 } else { 0.0 }
+        + model_button_room(s, active, k)
+        + if show_run_controls { ROUND_ACTION + 6.0 } else { 0.0 }
+        + if show_run_controls && can_send { 70.0 * scale } else { 0.0 }
+        + ROUND_ACTION
+        + 6.0;
     let split_tools = width < min_inline_width;
-    // In a narrow docked chat, keep an idle composer level with Side Chat.
-    // Reserve the model name first and keep the effort available in its tooltip.
+    // The effort goes before the bar takes a second row; the tooltip still says it.
     let compact_model = !split_tools && width < min_inline_width + 50.0;
     let model_trigger = model_button(s, None, compact_model, k);
 
@@ -1102,10 +1227,10 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 .key("composer-stash-menu-btn")
                 .role("button")
                 .label(format!("Stashed drafts ({stash_count})"))
-                .h(26.0)
+                .h(CONTROL_H_TOOLBAR)
                 .px(8.0)
                 .gap(5.0)
-                .radius(7.0)
+                .radius(k.radius.md)
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
@@ -1114,16 +1239,15 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 } else {
                     Color::TRANSPARENT
                 })
-                .border(1.0, c.border_weak)
                 .on_press(|s: &mut AppState| s.toggle_composer_stash_menu())
-                .child(icon(&ICON_STASHED, 12.0).color(c.text_muted))
+                .child(icon(&ICON_STASHED, 13.0).color(c.icon_muted))
                 .child(
                     text(if width < 550.0 {
                         stash_count.to_string()
                     } else {
                         format!("Stash {stash_count}")
                     })
-                    .font(k.ty.small_medium)
+                    .font(meta_medium_font(k))
                     .color(c.text_muted),
                 ),
         );
@@ -1133,7 +1257,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         tools = tools.child(plan_button(None, plan_mode, k));
     }
     if show_permissions {
-        tools = tools.child(permission_button(None, runtime_mode, k));
+        tools = tools.child(permission_button(s, None, runtime_mode, k));
     }
 
     let mut actions = row().key("composer-actions").gap(6.0).center_y();
@@ -1158,7 +1282,9 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                             tx.focus("composer-input", false);
                         }
                     })
-                    .build(k),
+                    .build(k)
+                    .h(CONTROL_H_TOOLBAR)
+                    .radius(k.radius.md),
                 "composer-queue-btn",
                 "Send after the current run",
                 Some("⇧⌘↩"),
@@ -1167,8 +1293,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         }
         actions = actions.child(round_action_icon_btn(
             "composer-stop",
+            RoundAction::Stop,
             &ICON_STOP,
-            IconButtonVariant::Danger,
             ("Stop generation", s.can_esc_stop().then_some("Esc ×2")),
             false,
             |s: &mut AppState| s.stop_active_thread(),
@@ -1233,42 +1359,16 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         shell = shell.child(crate::ui::custom::card::linked_banner(tid, k));
     }
 
-    // Iconic T3 Code floating `rounded-2xl` (16px) composer card on `#111113` / `#ffffff`.
-    let mut card = attach_composer_file_drop(
-        col()
-            .key("composer-card")
-            .w_full()
-            .px(14.0)
-            .py(11.0)
-            .gap(8.0)
-            .radius(16.0)
-            .fill(if s.composer_drop_hover {
-                c.layer_02
-            } else {
-                c.layer_01
-            })
-            .border(
-                if s.composer_drop_hover { 1.5 } else { 1.0 },
-                if s.composer_drop_hover {
-                    c.bg_accent
-                } else if s.composer.focused
-                    && s.is_chat_composer_on_screen()
-                    && (!pending_ui_expanded || !s.composer.text.is_empty())
-                {
-                    c.border_focus.alpha(if dark { 0.7 } else { 0.55 })
-                } else if pending_ui_expanded {
-                    c.border_weak
-                } else {
-                    c.border_base
-                },
-            )
-            .drop_shadow(
-                0.0,
-                3.0,
-                12.0,
-                Color::BLACK.alpha(if dark { 0.13 } else { 0.05 }),
-            ),
-    );
+    let has_keyboard = s.composer.focused
+        && s.is_chat_composer_on_screen()
+        && (!pending_ui_expanded || !s.composer.text.is_empty());
+    let mut card = typing_card("composer-card", Rim::of(has_keyboard, has_two_composers(s)), k);
+    if s.composer_drop_hover {
+        card = card.fill(c.layer_02).border(1.5, c.bg_accent);
+    } else if pending_ui_expanded && !has_keyboard {
+        card = card.border(1.0, c.border_weak);
+    }
+    let mut card = attach_composer_file_drop(card);
 
     if s.composer_drop_hover {
         card = card.child(
@@ -1774,26 +1874,6 @@ fn reply_input(edit: &rune::TextEdit, plan_mode: bool, k: &Kit) -> TextArea {
         .decorations(sc_spans)
 }
 
-fn reply_card(key: String, focused: bool, k: &Kit) -> El {
-    let c = &k.c;
-    col()
-        .key(key)
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(8.0)
-        .radius(16.0)
-        .fill(c.layer_01)
-        .border(
-            1.0,
-            if focused {
-                c.border_focus.alpha(0.65)
-            } else {
-                c.border_base
-            },
-        )
-}
-
 pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &Kit) -> El {
     let shell = col()
         .key(format!("popout-composer/{thread_id}"))
@@ -1861,9 +1941,9 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
         .py(4.0)
         .key(format!("popout-input/{thread_id}"));
     let files = s.popout_attachments(thread_id);
-    let mut card = reply_card(
+    let mut card = typing_card(
         format!("popout-composer-card/{thread_id}"),
-        draft.focused,
+        Rim::of(draft.focused, false),
         k,
     );
     if !files.is_empty() {
@@ -1902,7 +1982,7 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
             Button::new("Stop thread")
                 .icon(&ICON_STOP)
                 .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Danger)
+                .variant(ButtonVariant::Outline)
                 .on_press(move |s: &mut AppState| s.stop_thread_by_id(&stop))
                 .build(k)
                 .key(format!("popout-stop/{thread_id}"))
@@ -1927,7 +2007,8 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let shell = col()
         .key(format!("side-chat-composer-shell/{thread_id}"))
         .w_full()
-        .px(14.0)
+        // As far in as the messages above it.
+        .px(16.0)
         .pb(14.0)
         .pt(6.0);
     if !s.can("orchestration:operate") {
@@ -2028,12 +2109,12 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let send_shortcut = if is_busy && !can_send { None } else { Some("↩") };
     let send_btn = round_action_icon_btn(
         format!("side-chat-send/{thread_id}"),
+        RoundAction::of(can_send, is_busy && !can_send),
         if is_busy && !can_send {
             &ICON_STOP
         } else {
             &ICON_SEND
         },
-        send_variant(can_send, is_busy && !can_send),
         (send_action_label, send_shortcut),
         !can_send && !is_busy,
         move |s: &mut AppState, tx: &mut Tx| {
@@ -2059,8 +2140,12 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let runtime_mode = side_thr.map_or("full-access", |thread| thread.runtime_mode.as_str());
     let measured = s.right_panel_w.get();
     let width = if measured > 0.0 { measured } else { s.inspector.width() };
-    let min_inline = 410.0 + (k.ty.ui.size - 13.0).max(0.0) * 14.0
-        + if is_busy && can_send { 36.0 } else { 0.0 };
+    let scale = k.ty.ui.size / 13.0;
+    let min_inline = 32.0 + 28.0 + (PLAN_ROOM + PERMISSION_ROOM) * scale
+        + model_button_room(s, side_thr, k)
+        + if is_busy && can_send { ROUND_ACTION + 6.0 } else { 0.0 }
+        + ROUND_ACTION
+        + 8.0;
     let split_tools = width < min_inline;
     let tools = row()
         .key(format!("side-chat-tools/{thread_id}"))
@@ -2068,7 +2153,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
         .center_y()
         .flex_wrap()
         .child(plan_button(Some(thread_id), plan_mode, k))
-        .child(permission_button(Some(thread_id), runtime_mode, k));
+        .child(permission_button(s, Some(thread_id), runtime_mode, k));
     let model = model_button(s, Some(thread_id), width < min_inline + 60.0, k);
     let actions = row()
         .key(format!("side-chat-actions/{thread_id}"))
@@ -2084,17 +2169,20 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     if is_busy && can_send {
         actions = actions.child(round_action_icon_btn(
             format!("side-chat-stop/{thread_id}"),
+            RoundAction::Stop,
             &ICON_STOP,
-            IconButtonVariant::Danger,
             ("Stop side chat", None),
             false,
             move |s: &mut AppState| s.interrupt_side_chat(&tid_stop_btn),
             k,
         ));
     }
-    let mut card = reply_card(
+    let mut card = typing_card(
         format!("side-chat-composer-card/{thread_id}"),
-        edit_ref.focused && s.active_modal == crate::app::ActiveModal::None,
+        Rim::of(
+            edit_ref.focused && s.active_modal == crate::app::ActiveModal::None,
+            has_two_composers(s),
+        ),
         k,
     );
     if !side_citations.is_empty() {

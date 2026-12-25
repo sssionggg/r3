@@ -33,8 +33,8 @@ use rune_kit::{
 
 use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
 use crate::ui::theme::{
-    ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_DOCK_CARD, ICON_IMAGE, ICON_PANEL_BOTTOM,
-    ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, loading_spinner, status_dot,
+    CONTROL_H_TOOLBAR, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_DOCK_CARD, ICON_IMAGE,
+    ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, loading_spinner, status_dot,
 };
 
 /// Below this the toolbar's buttons lose their names.
@@ -45,7 +45,7 @@ const TOOLBAR_SCRIPT_W: f32 = 960.0;
 /// The width the breadcrumb gives a project's name, or `None` when the title needs the room.
 fn breadcrumb_project_w(toolbar_w: f32, script_w: f32, has_parent: bool) -> Option<f32> {
     // The buttons on both sides, with the names some of them show.
-    let buttons = if toolbar_w >= TOOLBAR_LABELS_W { 430.0 } else { 300.0 };
+    let buttons = if toolbar_w >= TOOLBAR_LABELS_W { 470.0 } else { 340.0 };
     let room = toolbar_w - buttons - script_w;
     let needed = if has_parent { 330.0 } else { 220.0 };
     (room >= needed).then(|| (room * 0.35).clamp(80.0, 220.0))
@@ -62,23 +62,19 @@ fn toolbar_icon_btn<M>(
     on_press: impl IntoPressHandler<M>,
     k: &Kit,
 ) -> El {
-    icon_tooltip(
-        IconButton::new(glyph)
-            .label(label)
-            .control_size(ControlSize::Small)
-            .variant(if active {
-                IconButtonVariant::Neutral
-            } else {
-                IconButtonVariant::GhostMuted
-            })
-            .disabled(disabled)
-            .on_press(on_press)
-            .build(k),
-        key,
-        label,
-        Some(shortcut),
-        Placement::Bottom,
-    )
+    let mut button = IconButton::new(glyph)
+        .label(label)
+        .control_size(ControlSize::Regular)
+        .side(CONTROL_H_TOOLBAR)
+        .variant(if active { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted })
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+        .radius(k.radius.sm);
+    if active {
+        button = button.fill(theme::neutral_selection_fill(k));
+    }
+    icon_tooltip(button, key, label, Some(shortcut), Placement::Bottom)
 }
 
 /// Runs one of the project's scripts, and offers the others.
@@ -88,7 +84,12 @@ fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
     let enabled = s.can_open_terminal();
     let ink = if enabled { c.icon_muted } else { c.text_faint.alpha(0.45) };
     let part = |label: String| {
-        let part = row().role("button").label(label).h(26.0).center_y();
+        let part = row()
+            .role("button")
+            .label(label)
+            .h(CONTROL_H_TOOLBAR)
+            .radius(k.radius.sm)
+            .center_y();
         if enabled {
             part.tab_stop(k).cursor(Cursor::Pointer).hover_fill(c.layer_02)
         } else {
@@ -105,7 +106,6 @@ fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
     let mut run = part(format!("Run {}", script.name))
         .px(6.0)
         .gap(5.0)
-        .radius(6.0)
         .child(icon(&theme::ICON_PLAY, 12.0).color(ink))
         .children(name);
     if enabled {
@@ -141,7 +141,6 @@ fn script_button(s: &AppState, width: f32, k: &Kit) -> Option<El> {
     let more = (s.project_scripts().len() > 1).then(|| {
         let mut more = part("Project scripts".to_owned())
             .px(3.0)
-            .radius(6.0)
             .child(icon(&theme::ICON_CHEVRON_DOWN, 11.0).color(ink));
         if enabled {
             more = more.on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -252,9 +251,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
             label = label.truncate();
         }
         leading_group = leading_group.child(label);
-        if s.active_tab == WorkspaceTab::Usage && s.can("orchestration:read") {
-            leading_group = leading_group.child(usage_view::recaps::buttons(true, "usage", k));
-        }
     } else {
         if let Some(proj) = project_name {
             leading_group = leading_group.child(
@@ -375,21 +371,22 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         .role("button")
         .tab_stop(k)
         .label("Open command palette")
-        .h(28.0)
+        .h(CONTROL_H_TOOLBAR)
+        .mr(if s.on_threads_page() && !s.needs_connection() { 6.0 } else { 0.0 })
         .px(8.0)
         .gap(6.0)
-        .radius(7.0)
+        .radius(k.radius.sm)
         .center_y()
         .cursor(Cursor::Pointer)
-        .fill(c.layer_01)
+        .fill(if theme::is_dark(k) { c.layer_01.alpha(0.75) } else { c.layer_01 })
         .border(1.0, c.border_weak)
         .hover_fill(c.layer_02)
         .on_press(|s: &mut AppState| s.open_modal(ActiveModal::CommandPalette))
         .child(icon(&ICON_SEARCH, 14.0).color(c.icon_muted))
-        .children(
-            (width >= TOOLBAR_LABELS_W).then(|| text("Commands").font(k.ty.small_medium).color(c.text_base)),
-        )
-        .child(text("⌘K").font(k.ty.small).color(c.text_muted));
+        .children((width >= TOOLBAR_LABELS_W).then(|| {
+            text("Commands").font(theme::meta_font(k)).color(c.text_muted)
+        }))
+        .child(text("⌘K").font(k.ty.small).color(c.text_faint));
     let workspace_actions = has_card.then(|| {
         let action = |tab, glyph: &'static rune::Icon, label: &'static str, key, shortcut| {
             let selected = right_panel_open
@@ -399,15 +396,15 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 .role("button")
                 .tab_stop(k)
                 .label(label)
-                .h(26.0)
+                .h(CONTROL_H_TOOLBAR)
                 .px(6.0)
                 .gap(4.0)
-                .radius(6.0)
+                .radius(k.radius.sm)
                 .center_y()
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
                 .fill(if selected {
-                    c.layer_02
+                    theme::neutral_selection_fill(k)
                 } else {
                     Color::TRANSPARENT
                 })
@@ -442,12 +439,12 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 "toolbar-files",
                 "⌘6",
             ))
-            .child(theme::v_rule(k).key("toolbar-actions-div").h(14.0))
+            .children(script_button(s, width, k))
+            .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
     });
     let trailing_group = row()
         .shrink_by(0.0)
-        .children(workspace_actions)
-        .gap(3.0)
+        .gap(2.0)
         .center_y()
         .child(icon_tooltip(
             palette_trigger,
@@ -464,7 +461,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     }
     let trailing_group = if s.on_threads_page() {
         trailing_group
-            .children(has_card.then(|| script_button(s, width, k)).flatten())
+            .children(workspace_actions)
             .children(card_toggle)
             .child(toolbar_icon_btn(
                 "terminal-toggle",
@@ -745,7 +742,7 @@ fn mount_image_lightbox(
         [x.clamp(-bounds[0], bounds[0]), y.clamp(-bounds[1], bounds[1])]
     };
     let pan = clamp(lb.pan);
-    let mut img_frame = col()
+    let frame = col()
         .key("image-lightbox-frame")
         .absolute(center[0] + pan[0], center[1] + pan[1])
         .size(disp_w, disp_h)
@@ -753,7 +750,6 @@ fn mount_image_lightbox(
         .fill(c.bg_deep)
         .border(1.0, Color::WHITE.alpha(0.14))
         .clip_rounded(10.0)
-        .drop_shadow(0.0, 18.0, 48.0, Color::BLACK.alpha(0.65))
         .on_press(|_: &mut AppState| {})
         .child(
             el().key("image-lightbox-pixels")
@@ -761,6 +757,7 @@ fn mount_image_lightbox(
                 .pixels_fit(lb.image.pixels(), SurfaceFit::Fit),
         );
 
+    let mut img_frame = theme::elevate_overlay(frame, k);
     if lb.zoom > 1.0 {
         img_frame = img_frame
             .cursor(Cursor::Grab)
@@ -822,7 +819,6 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
         .radius(12.0)
         .fill(Color::BLACK)
         .border(1.0, k.c.border_strong.alpha(0.6))
-        .drop_shadow(0.0, 10.0, 32.0, Color::BLACK.alpha(0.5))
         .child(
             text(label)
                 .font(k.ty.body_medium)
@@ -847,36 +843,32 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .inert()
-        .child(pill)
+        .child(theme::elevate_floating(pill, k))
 }
 
 pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &mut Vec<El>) {
     let c = &k.c;
     let max_toast_w = (win_w - 32.0).clamp(0.0, 420.0);
-    let shadow_alpha = if theme::is_dark(k) { 0.5 } else { 0.18 };
-    let floating_toast =
-        |key: &'static str, border: Color, gap: f32, leading: El, message: String, wrap: bool| {
-            let msg = text(message)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .font(k.ty.small_medium)
-                .color(c.text_base);
-            row()
-                .key(key)
-                .on_press(|_: &mut AppState| {})
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .gap(gap)
-                .radius(10.0)
-                .center_y()
-                .fill(c.layer_01)
-                .border(1.0, border)
-                .drop_shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(shadow_alpha))
-                .child(leading)
-                .child(if wrap { msg.wrap() } else { msg.truncate() })
-        };
+    let floating_toast = |key: &'static str, border: Color| {
+        let toast = row()
+            .key(key)
+            .on_press(|_: &mut AppState| {})
+            .px(12.0)
+            .py(9.0)
+            .gap(9.0)
+            .radius(k.radius.md)
+            .center_y()
+            .fill(c.layer_01)
+            .border(1.0, border);
+        theme::elevate_floating(toast, k)
+    };
+    let message = |message: String| {
+        text(message)
+            .shrink()
+            .min_w(0.0)
+            .font(theme::meta_medium_font(k))
+            .color(c.text_base)
+    };
     let mut toasts: Vec<El> = Vec::new();
 
     if s.connection.is_offline_or_reconnecting() {
@@ -894,47 +886,34 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
             format!("Reconnecting to {host_name}…")
         };
         toasts.push(
-            floating_toast(
-                "banner-offline",
-                c.warning.border.alpha(0.75),
-                8.0,
-                loading_spinner(13.0, c.warning.fg),
-                offline_msg,
-                false,
-            )
-            .child(
-                Button::new("Reconnect")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut AppState| s.reconnect_now())
-                    .build(k)
-                    .key("banner-offline-retry"),
-            )
-            .child(
-                Button::new("Switch")
-                    .control_size(ControlSize::Small)
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
-                    .build(k)
-                    .key("banner-offline-connect"),
-            ),
+            floating_toast("banner-offline", c.warning.border.alpha(0.75))
+                .w_full()
+                .gap(8.0)
+                .child(loading_spinner(13.0, c.warning.fg))
+                .child(message(offline_msg).grow(1.0).truncate())
+                .child(
+                    Button::new("Reconnect")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| s.reconnect_now())
+                        .build(k)
+                        .key("banner-offline-retry"),
+                )
+                .child(
+                    Button::new("Switch")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
+                        .build(k)
+                        .key("banner-offline-connect"),
+                ),
         );
     }
 
     if let Some(err) = s.error_banner.as_ref() {
         toasts.push(
-            row()
-                .key("banner-error")
-                .on_press(|_: &mut AppState| {})
+            floating_toast("banner-error", c.danger.border.alpha(0.8))
                 .w_full()
-                .px(12.0)
-                .py(9.0)
-                .gap(9.0)
-                .radius(10.0)
-                .center_y()
-                .fill(c.layer_01)
-                .border(1.0, c.danger.border.alpha(0.8))
-                .drop_shadow(0.0, 8.0, 24.0, Color::BLACK.alpha(shadow_alpha))
                 .child(status_dot(c.danger.fg).shrink_by(0.0))
                 .child(
                     col()
@@ -970,14 +949,10 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
         );
     }
     if let Some(notice) = s.notice_banner.as_ref() {
-        let mut toast = floating_toast(
-            "banner-notice",
-            c.border_strong.alpha(0.75),
-            9.0,
-            status_dot(c.info.fg).shrink_by(0.0),
-            notice.clone(),
-            true,
-        );
+        let mut toast = floating_toast("banner-notice", c.border_weak)
+            .max_w(max_toast_w.min(360.0))
+            .child(status_dot(c.info.fg).shrink_by(0.0))
+            .child(message(notice.clone()).wrap());
         if let Some(undo_id) = s.notice_banner_undo_id
             && s.notice_banner_undo_for.as_deref() == Some(notice.as_str())
             && s.can_undo_sidebar_entry(undo_id)
@@ -1057,8 +1032,13 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
         } else {
             0.0
         };
-        let top =
-            below_panel_top.map_or(toolbar, |more| toolbar * 2.0 + more) + 10.0 + find_offset;
+        // Leave the sticky prompt and its fade clear when a sticky prompt is visible.
+        let has_sticky = s.selected_thread.is_some()
+            && s.visible_user_prompts.iter().any(|k| k.starts_with("passed/"));
+        let prompt = if has_sticky { 42.0 } else { 0.0 };
+        let top = below_panel_top.map_or(toolbar + prompt, |more| toolbar * 2.0 + more)
+            + 10.0
+            + find_offset;
         stack = stack.pin(None, Some(top), Some(16.0), None);
     }
     for toast in toasts {
@@ -1113,7 +1093,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let [rail_left, rail_right] = rail::sides(s);
     let show_rail_div = rail_left > 0.0 && s.is_thread_list_visible();
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
-    let list_w = if s.is_thread_list_visible() { s.sidebar.width() } else { 0.0 };
+    // Fit a copy so the saved width returns when the window grows. Above 1000pt,
+    // give the list the extra room while keeping 700pt for the rail and workspace.
+    let mut sidebar = s.sidebar;
+    let limit = (win_w * 0.30).max(220.0).max(win_w - 700.0);
+    sidebar.set_width(sidebar.width().min(limit));
+    let list_w = if s.is_thread_list_visible() { sidebar.width() } else { 0.0 };
     // What the user's own layout puts around the page, which has a margin of its own.
     let margin = if list_w > 0.0 { 8.0 } else { 16.0 };
     let taken = custom::place::taken(
@@ -1207,9 +1192,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if on_threads && !s.needs_connection() {
         split = split
             .sidebar(
-                &s.sidebar,
-                |s: &mut AppState| &mut s.sidebar,
-                sidebar::sidebar(s, page_h, &k),
+                &sidebar,
+                move |s: &mut AppState| {
+                    // Start the resize gesture at the visible edge.
+                    if s.sidebar.width() > limit {
+                        s.sidebar.set_width(limit);
+                    }
+                    &mut s.sidebar
+                },
+                sidebar::sidebar(s, sidebar.width(), page_h, &k),
             )
             .sidebar_toggle(
                 SidebarToggle::new()
@@ -1253,6 +1244,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
+    let mut shell = split.build(&k);
+    // Rune shares the grip's mutable pane accessor with the titlebar toggle.
+    // Opening and closing the list should always preserve the preferred width.
+    if let Some(toggle) = shell.children.iter_mut().find(|e| e.key_ref() == Some("sidebar-toggle")) {
+        toggle.set_on_press(AppState::toggle_thread_list);
+    }
     let toolbar_h = rune_kit::shell::toolbar_height(&k);
     let app_rail = || rail::rail(s, toolbar_h, &k);
     // Subtle 1px hairline between the left icon rail and the sidebar, starting below the macOS
@@ -1278,7 +1275,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
-                .child(split.build(&k)),
+                .child(shell),
         )
         .children(custom::place::dock(s, custom::place::DOCK_RIGHT, &taken, 0.0, &k))
         .children((rail_right > 0.0).then(app_rail));
@@ -1313,7 +1310,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             s.apply_pending_layout_effects(tx);
                         })
                 }))
-                .child(
+                .child(theme::elevate_overlay(
                     col()
                         .key("right-panel-overlay-sheet")
                         .w(if covers_stage { stage_w } else { sheet_w })
@@ -1323,14 +1320,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .clip_rounded(k.radius.lg)
                         .fill(c.bg_deep)
                         .border(1.0, c.border_muted)
-                        .drop_shadow(
-                            -10.0,
-                            0.0,
-                            28.0,
-                            rune::Color::BLACK.alpha(if kit_dark { 0.55 } else { 0.22 }),
-                        )
                         .child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k)),
-                ),
+                    &k,
+                )),
         );
     }
     if let Some(ed) = s.citation_editor.as_ref()
@@ -1457,6 +1449,75 @@ fn shell_escape_path(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    fn scene_at_minimum_size(name: &str) -> Runtime<AppState> {
+        let mut state = AppState::new(false);
+        let (_, setup) = crate::SCENES.iter().find(|(scene, _)| *scene == name).unwrap();
+        setup(&mut state);
+        let mut rt = Runtime::new(state, view, (940.0, 620.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} is visible"))
+            .rect
+    }
+
+    #[test]
+    fn sidebar_fits_the_window_without_changing_the_saved_width() {
+        let mut rt = scene_at_minimum_size("draft-narrow");
+        assert_eq!(rect(&rt, "sidebar-pane")[2], 282.0);
+        assert_eq!(rt.state.sidebar.width(), 420.0);
+        rt.set_viewport((1360.0, 860.0), 1.0);
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rect(&rt, "sidebar-pane")[2], 420.0);
+    }
+
+    #[test]
+    fn a_narrow_sidebar_keeps_its_width_until_dragged_from_the_visible_edge() {
+        let mut rt = scene_at_minimum_size("draft-narrow");
+        for open in [false, true] {
+            let [x, y, w, h] = rect(&rt, "sidebar-toggle");
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.sidebar.is_open(), open);
+            assert_eq!(rt.state.sidebar.width(), 420.0);
+        }
+        let [x, y, w, h] = rect(&rt, "sidebar-grip");
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        rt.pointer_down(x, y);
+        for dx in [10.0, 20.0, 40.0] {
+            rt.pointer_move(x - dx, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x - 40.0, y);
+        assert_eq!(rt.state.sidebar.width(), 242.0);
+    }
+
+    #[test]
+    fn a_short_notice_fits_its_message_below_the_sticky_prompt() {
+        let mut rt = scene_at_minimum_size("composer-dense");
+        // Advance frames so intersection observers report the offscreen prompt.
+        for i in 1..=4 {
+            rt.frame(i as f64 / 60.0);
+        }
+        rt.settle_all();
+        rt.frame(5.0 / 60.0);
+        let [_, prompt_y, _, prompt_h] = rect(&rt, "timeline-sticky-prompt");
+        let [x, y, w, _] = rect(&rt, "banner-notice");
+        assert!(y >= prompt_y + prompt_h);
+        assert!(w < 220.0 && (x + w - 924.0).abs() <= 1.0);
+    }
 
     #[test]
     fn an_opened_image_fits_the_window_whole() {

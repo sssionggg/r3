@@ -14,9 +14,10 @@ use crate::app::{
 use crate::protocol::{ScheduledTaskSummary, WorkflowQuestion, format_next_run_in};
 use crate::ui::custom::kit::solid;
 use crate::ui::theme::{
-    Button, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_TRASH, TabStop as _, count_label,
-    field_kit, icon_tooltip, meta_text, refresh_icon_button, scroll_pane, sentence_case,
-    small_button, status_label, status_text, switch_kit,
+    Button, CONTROL_H_MD, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_TRASH, TabStop as _,
+    count_label, elevate_raised, field_kit, h_hairline, icon_tooltip, meta_font, meta_text, num,
+    refresh_icon_button, scroll_pane, sentence_case, small_button, status_label, status_text,
+    switch_kit,
 };
 
 const DAYS: [(&str, &str); 7] = [
@@ -53,13 +54,13 @@ fn new_task_picker_trigger(spec: TaskPickerTrigger, k: &Kit) -> El {
         .label(spec.aria_label)
         .disabled(spec.disabled)
         .w(200.0)
-        .h(30.0)
+        .h(CONTROL_H_MD)
         .px(10.0)
         .gap(8.0)
         .radius(k.radius.sm)
         .center_y()
         .fill(if spec.open { c.layer_02 } else { c.bg_base })
-        .border(1.0, if spec.open { c.border_strong } else { c.border_base })
+        .border(1.0, if spec.open { c.border_strong } else { c.border_weak })
         .child(
             text(display)
                 .grow(1.0)
@@ -416,8 +417,8 @@ fn access_field(s: &AppState, k: &Kit) -> El {
                 .py(8.0)
                 .items_start()
                 .radius(k.radius.sm)
-                .fill(c.warning.fg.alpha(0.09))
-                .border(1.0, c.warning.fg.alpha(0.5))
+                .fill(c.warning.fg.alpha(0.06))
+                .border(1.0, c.warning.fg.alpha(0.35))
                 .child(
                     row()
                         .h(k.ty.small.line_height)
@@ -466,8 +467,8 @@ fn access_field(s: &AppState, k: &Kit) -> El {
             .py(8.0)
             .items_start()
             .radius(k.radius.sm)
-            .fill(c.warning.fg.alpha(0.09))
-            .border(1.0, c.warning.fg.alpha(0.5))
+            .fill(c.warning.fg.alpha(0.06))
+            .border(1.0, c.warning.fg.alpha(0.35))
             .child(
                 row()
                     .h(k.ty.small.line_height)
@@ -522,23 +523,33 @@ fn access_field(s: &AppState, k: &Kit) -> El {
 
 /// The form for a new task, or for one that is being changed. It keeps what was written when it
 /// closes, and nothing in it can change while the server takes it.
-fn task_form(s: &AppState, k: &Kit) -> El {
+fn task_form(s: &AppState, in_card: bool, k: &Kit) -> El {
     let c = &k.c;
     let fk = field_kit(k);
     let form = &s.new_task;
     let locked = form.saving;
     let is_edit = form.editing.is_some();
 
-    let el = col()
+    let mut form_el = col()
         .key("sched-new-form")
         .w_full()
-        .px(14.0)
-        .pt(12.0)
-        .pb(14.0)
-        .gap(12.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0);
+    if in_card {
+        form_el = form_el.fill(c.layer_02.alpha(0.35));
+    } else {
+        form_el = elevate_raised(
+            form_el
+                .radius(k.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base),
+            k,
+        );
+    }
+
+    let el = form_el
         .child(
             row()
                 .w_full()
@@ -548,7 +559,7 @@ fn task_form(s: &AppState, k: &Kit) -> El {
                 .child(
                     text(if is_edit { "Edit scheduled task" } else { "New scheduled task" })
                         .font(k.ty.ui_medium)
-                        .color(c.text_base),
+                        .color(c.text_strong),
                 )
                 .children(
                     (form.is_changed() && !locked).then(|| meta_text("Changes not saved", k)),
@@ -671,8 +682,32 @@ fn show_task_form(s: &mut AppState, tx: &mut Tx) {
     tx.scroll_into_view("sched-new-form");
 }
 
-/// A task on the list.
-fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
+/// Inset divider separating rows inside a shared grouped card.
+fn inset_divider(k: &Kit) -> El {
+    row().w_full().px(16.0).child(h_hairline(k))
+}
+
+/// Shared grouped list card separating rows with inset hairline dividers.
+fn grouped_list_card(items: Vec<El>, k: &Kit) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .w_full()
+        .radius(k.radius.lg)
+        .clip_rounded(k.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak);
+    let total = items.len();
+    for (i, item) in items.into_iter().enumerate() {
+        card = card.child(item);
+        if i + 1 < total {
+            card = card.child(inset_divider(k));
+        }
+    }
+    card
+}
+
+/// A task row inside the shared scheduled-tasks card.
+fn task_row(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
     let tid_toggle = task.id.clone();
@@ -685,33 +720,30 @@ fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
     let is_in_form = s.new_task.editing.as_deref().is_some_and(|t| t.id == task.id);
     let saving = s.new_task.saving && is_in_form;
 
-    let mut card = col()
+    let mut item = col()
         .key(format!("sched-{}", task.id))
         .w_full()
-        .px(14.0)
+        .px(16.0)
         .py(12.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak)
+        .gap(5.0)
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .center_y()
                 .child(
                     text(task.title.clone())
                         .grow(1.0)
                         .shrink()
                         .font(k.ty.ui_medium)
-                        .color(c.text_base)
+                        .color(if task.enabled { c.text_strong } else { c.text_muted })
                         .truncate(),
                 )
                 .children((!task.enabled).then(|| status_label("Paused", c.text_muted, k)))
                 .child(
                     Button::new(if starting { "Starting…" } else { "Run now" })
                         .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Neutral)
+                        .variant(ButtonVariant::Ghost)
                         .disabled(!can_operate || starting)
                         .on_press(move |s: &mut AppState| s.run_scheduled_task_now(tid_run.clone()))
                         .build(k)
@@ -720,7 +752,7 @@ fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
                 .child(
                     Button::new(if saving { "Saving…" } else { "Edit" })
                         .control_size(ControlSize::Small)
-                        .variant(ButtonVariant::Neutral)
+                        .variant(ButtonVariant::Ghost)
                         .disabled(!can_operate || (s.new_task.saving && !is_in_form))
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.edit_scheduled_task(&tid_edit);
@@ -758,8 +790,8 @@ fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
         )
         .child(
             text(task.prompt.clone())
-                .font(k.ty.small)
-                .color(c.text_muted)
+                .font(k.ty.ui)
+                .color(if task.enabled { c.text_base } else { c.text_muted })
                 .max_lines(3)
                 .help_when_truncated(task.prompt.clone()),
         )
@@ -781,9 +813,10 @@ fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
             );
             row()
                 .w_full()
+                .pt(1.0)
                 .gap(8.0)
                 .center_y()
-                .child(meta_text(about.join(" · "), k).shrink().truncate())
+                .child(num(about.join(" · "), meta_font(k), c.text_faint).shrink().truncate())
                 .children(
                     (task.last_run_status.as_deref() == Some("failed"))
                         .then(|| status_text("Last run failed", c.danger.fg, k)),
@@ -791,11 +824,11 @@ fn task_card(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
         });
 
     if let Some(blocked) = task.blocked_by_policy.as_deref() {
-        card = card.child(
+        item = item.child(
             status_text(format!("Blocked by policy: {blocked}"), c.danger.fg, k).shrink().wrap(),
         );
     }
-    card
+    item
 }
 
 /// A workflow's question: what it asks, what it links to, and its choices. A choice that needs a
@@ -812,61 +845,51 @@ fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
         .and_then(|choice| ask.choices.iter().find(|c| c.value == choice && c.require_reason));
     let locked = !s.can("orchestration:operate") || sending.is_some();
 
-    let mut card = col()
-        .w_full()
-        .px(14.0)
-        .py(12.0)
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.warning.fg.alpha(0.07))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_start()
-                .child(
-                    row()
-                        .h(k.ty.ui_medium.line_height)
-                        .shrink_by(0.0)
-                        .center_y()
-                        .child(icon(&ICON_ALERT, 15.0).color(c.warning.fg)),
-                )
-                .child(
-                    text(ask.title)
-                        .grow(1.0)
-                        .shrink()
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base)
-                        .wrap(),
-                )
-                .children(
-                    s.workflows
-                        .runs
-                        .iter()
-                        .find(|r| r.run_id == q.run_id)
-                        .map(|r| {
-                            row()
-                                .h(k.ty.ui_medium.line_height)
-                                .shrink_by(0.0)
-                                .center_y()
-                                .child(meta_text(r.workflow.clone(), k))
-                        }),
-                ),
-        );
+    let mut body_col = col().grow(1.0).shrink().min_w(0.0).gap(10.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(
+                text(ask.title)
+                    .grow(1.0)
+                    .shrink()
+                    .font(k.ty.body_medium)
+                    .color(c.text_strong)
+                    .wrap(),
+            )
+            .children(
+                s.workflows
+                    .runs
+                    .iter()
+                    .find(|r| r.run_id == q.run_id)
+                    .map(|r| {
+                        row()
+                            .h(k.ty.body_medium.line_height)
+                            .shrink_by(0.0)
+                            .center_y()
+                            .child(
+                                text(r.workflow.clone())
+                                    .font(meta_font(k))
+                                    .color(c.text_faint),
+                            )
+                    }),
+            ),
+    );
     if let Some(body) = &ask.body {
         let trimmed = body.trim();
-        card = card.child(crate::ui::timeline::build_scroll_wide_markdown(
+        body_col = body_col.child(crate::ui::timeline::build_scroll_wide_markdown(
             Markdown::new(trimmed)
                 .selectable(true)
                 .on_link_tx(AppState::handle_markdown_link_tx)
                 .on_link_hover(AppState::handle_markdown_link_hover),
             trimmed,
-            880.0,
+            840.0,
             k,
         ));
     }
     if !ask.links.is_empty() {
-        card = card.child(row().w_full().gap(12.0).flex_wrap().children(
+        body_col = body_col.child(row().w_full().gap(12.0).flex_wrap().children(
             ask.links.into_iter().enumerate().map(|(i, (label, url))| {
                 text(format!("{label} ↗"))
                     .key(format!("wf-link/{}/{}/{i}", q.run_id, q.name))
@@ -892,7 +915,7 @@ fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
         };
         let submit = send.clone();
         let (edited, cancelled) = (id.clone(), id.clone());
-        card = card
+        body_col = body_col
             .child(
                 text(format!("Reason for “{value}”"))
                     .font(k.ty.small_medium)
@@ -953,17 +976,17 @@ fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
             })
             .collect();
         if !explained.is_empty() {
-            card = card.child(col().w_full().gap(2.0).children(explained));
+            body_col = body_col.child(col().w_full().gap(2.0).children(explained));
         }
         if ask.choices.is_empty() {
-            card = card.child(
+            body_col = body_col.child(
                 text("This question has no choices r3 can show. Answer it in T3 Code.")
                     .font(k.ty.small)
                     .color(c.text_muted)
                     .wrap(),
             );
         } else {
-            card = card.child(row().w_full().gap(6.0).flex_wrap().children(
+            body_col = body_col.child(row().w_full().gap(6.0).flex_wrap().children(
                 ask.choices.into_iter().enumerate().map(|(i, choice)| {
                     let (run_id, name) = id.clone();
                     let label = if sending == Some(choice.value.as_str()) {
@@ -988,17 +1011,36 @@ fn question_card(s: &AppState, q: &WorkflowQuestion, k: &Kit) -> El {
             ));
         }
     }
-    let card = card.children(reply.and_then(|r| r.error.clone()).map(|error| {
+    let body_col = body_col.children(reply.and_then(|r| r.error.clone()).map(|error| {
         text(error).font(k.ty.small).color(c.danger.fg).wrap()
     }));
-    // The tint lies on a card like the others here, so it reads as one that stands out.
-    col()
-        .key(format!("wf-q-{}-{}", q.run_id, q.name))
+    // Keep the alert card clearly elevated and separate from the grouped lists below.
+    let inner = row()
         .w_full()
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.warning.fg.alpha(0.6))
-        .child(card)
+        .px(16.0)
+        .py(14.0)
+        .gap(12.0)
+        .items_start()
+        .radius(k.radius.lg)
+        .fill(c.warning.fg.alpha(0.06))
+        .child(
+            row()
+                .h(k.ty.body_medium.line_height)
+                .shrink_by(0.0)
+                .center_y()
+                .child(icon(&ICON_ALERT, 16.0).color(c.warning.fg)),
+        )
+        .child(body_col);
+    elevate_raised(
+        col()
+            .key(format!("wf-q-{}-{}", q.run_id, q.name))
+            .w_full()
+            .radius(k.radius.lg)
+            .fill(c.layer_01)
+            .border(1.0, c.warning.fg.alpha(0.35))
+            .child(inner),
+        k,
+    )
 }
 
 /// What an empty list of what the server sends says, by whether it has arrived.
@@ -1029,9 +1071,9 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
 
     // 1. Open Workflow Questions
     if !s.workflows.questions.is_empty() {
-        let mut q_col = col().w_full().gap(8.0);
+        let mut q_col = col().w_full().gap(10.0);
         q_col = q_col.child(
-            text("Waiting for your answer").font(k.ty.ui_medium).color(c.text_base),
+            text("Waiting for your answer").font(k.ty.ui_medium).color(c.text_strong),
         );
         for q in &s.workflows.questions {
             q_col = q_col.child(question_card(s, q, k));
@@ -1040,17 +1082,21 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     }
 
     // 2. Workflow Runs
-    let mut wf_col = col().w_full().gap(8.0).child(
+    let mut wf_col = col().w_full().gap(10.0).child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                text("Workflow runs").font(k.ty.ui_medium).color(c.text_base),
+                text("Workflow runs").font(k.ty.ui_medium).color(c.text_strong),
             )
             .child(el().grow(1.0))
             .children((s.workflows_feed == FeedState::Ready).then(|| {
-                meta_text(count_label(s.workflows.workflows.len(), "workflow", "workflows"), k)
+                num(
+                    count_label(s.workflows.workflows.len(), "workflow", "workflows"),
+                    meta_font(k),
+                    c.text_faint,
+                )
             }))
             .child(refresh),
     );
@@ -1065,77 +1111,82 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
             k,
         ));
     }
-    for run in &s.workflows.runs {
-        let status_color = match run.status.as_str() {
-            "completed" => c.success.fg,
-            "running" => c.text_accent,
-            "waiting" | "paused" => c.warning.fg,
-            "failed" => c.danger.fg,
-            _ => c.text_muted,
-        };
-        let run_id_res = run.run_id.clone();
-        let run_id_can = run.run_id.clone();
-        let can_resume = matches!(run.status.as_str(), "paused" | "waiting");
-        let can_cancel = matches!(run.status.as_str(), "running" | "waiting" | "paused");
+    if !s.workflows.runs.is_empty() {
+        let wf_rows: Vec<El> = s
+            .workflows
+            .runs
+            .iter()
+            .map(|run| {
+                let status_color = match run.status.as_str() {
+                    "completed" => c.success.fg,
+                    "running" => c.text_accent,
+                    "waiting" | "paused" => c.warning.fg,
+                    "failed" => c.danger.fg,
+                    _ => c.text_muted,
+                };
+                let run_id_res = run.run_id.clone();
+                let run_id_can = run.run_id.clone();
+                let can_resume = matches!(run.status.as_str(), "paused" | "waiting");
+                let can_cancel = matches!(run.status.as_str(), "running" | "waiting" | "paused");
 
-        let mut top = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(if run.title.is_empty() {
-                    run.workflow.clone()
-                } else {
-                    run.title.clone()
-                })
-                .grow(1.0)
-                .shrink()
-                .font(k.ty.ui_medium)
-                .color(c.text_base)
-                .truncate(),
-            )
-            .children(
-                (!run.title.is_empty()).then(|| meta_text(run.workflow.clone(), k)),
-            )
-            .child(status_label(sentence_case(&run.status), status_color, k));
+                let mut top = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(if run.title.is_empty() {
+                            run.workflow.clone()
+                        } else {
+                            run.title.clone()
+                        })
+                        .grow(1.0)
+                        .shrink()
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                    )
+                    .children((!run.title.is_empty()).then(|| {
+                        text(run.workflow.clone()).font(meta_font(k)).color(c.text_faint)
+                    }))
+                    .child(status_label(sentence_case(&run.status), status_color, k));
 
-        if can_resume {
-            top = top.child(
-                small_button("", "Resume", ButtonVariant::Neutral)
-                    .disabled(!can_operate)
-                    .on_press(move |s: &mut AppState| s.resume_workflow(run_id_res.clone()))
-                    .build(k),
-            );
-        }
-        if can_cancel {
-            top = top.child(
-                small_button("", "Cancel", ButtonVariant::Outline)
-                    .disabled(!can_operate)
-                    .on_press(move |s: &mut AppState| s.cancel_workflow(run_id_can.clone()))
-                    .build(k),
-            );
-        }
+                if can_resume {
+                    top = top.child(
+                        small_button("", "Resume", ButtonVariant::Ghost)
+                            .disabled(!can_operate)
+                            .on_press(move |s: &mut AppState| s.resume_workflow(run_id_res.clone()))
+                            .build(k),
+                    );
+                }
+                if can_cancel {
+                    top = top.child(
+                        small_button("", "Cancel", ButtonVariant::Ghost)
+                            .disabled(!can_operate)
+                            .on_press(move |s: &mut AppState| s.cancel_workflow(run_id_can.clone()))
+                            .build(k),
+                    );
+                }
 
-        let mut card = col()
-            .key(format!("wf-run-{}", run.run_id))
-            .w_full()
-            .px(14.0)
-            .py(10.0)
-            .gap(4.0)
-            .radius(k.radius.md)
-            .fill(c.layer_01)
-            .border(1.0, c.border_weak)
-            .child(top);
+                let mut item = col()
+                    .key(format!("wf-run-{}", run.run_id))
+                    .w_full()
+                    .px(16.0)
+                    .py(11.0)
+                    .gap(4.0)
+                    .child(top);
 
-        if let Some(detail) = run.detail.as_deref().filter(|d| !d.is_empty()) {
-            card = card.child(
-                text(detail.to_owned())
-                    .font(k.ty.small)
-                    .color(c.text_muted)
-                    .wrap(),
-            );
-        }
-        wf_col = wf_col.child(card);
+                if let Some(detail) = run.detail.as_deref().filter(|d| !d.is_empty()) {
+                    item = item.child(
+                        text(detail.to_owned())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
+                    );
+                }
+                item
+            })
+            .collect();
+        wf_col = wf_col.child(grouped_list_card(wf_rows, k));
     }
     content = content.child(wf_col);
 
@@ -1143,18 +1194,18 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     let form_open = s.new_task_form_open;
     let edited = s.new_task.editing.as_deref().map(|task| task.id.as_str());
     let creating = s.new_task.saving && edited.is_none();
-    let mut sched_col = col().w_full().gap(8.0).child(
+    let mut sched_col = col().w_full().gap(10.0).child(
         row()
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(text("Scheduled tasks").font(k.ty.ui_medium).color(c.text_base))
+            .child(text("Scheduled tasks").font(k.ty.ui_medium).color(c.text_strong))
             .child(el().grow(1.0))
             .children((!form_open || edited.is_some()).then(|| {
                 small_button(
                     "sched-new-btn",
                     if creating { "Creating task…" } else { "New task" },
-                    ButtonVariant::Neutral,
+                    ButtonVariant::Outline,
                 )
                 .icon(&ICON_PLUS)
                 .disabled(!can_operate || (s.new_task.saving && !creating))
@@ -1170,7 +1221,7 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
         edited.is_some_and(|id| form_open && s.scheduled_tasks.iter().any(|t| t.id == id));
     let failed = matches!(s.scheduled_tasks_feed, FeedState::Failed(_));
     if form_open && !in_place {
-        sched_col = sched_col.child(task_form(s, k));
+        sched_col = sched_col.child(task_form(s, false, k));
     } else if s.scheduled_tasks.is_empty() || failed {
         sched_col = sched_col.child(feed_note(
             s,
@@ -1181,12 +1232,19 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
             k,
         ));
     }
-    for task in &s.scheduled_tasks {
-        sched_col = sched_col.child(if in_place && edited == Some(task.id.as_str()) {
-            task_form(s, k)
-        } else {
-            task_card(s, task, k)
-        });
+    if !s.scheduled_tasks.is_empty() {
+        let task_rows: Vec<El> = s
+            .scheduled_tasks
+            .iter()
+            .map(|task| {
+                if in_place && edited == Some(task.id.as_str()) {
+                    task_form(s, true, k)
+                } else {
+                    task_row(s, task, k)
+                }
+            })
+            .collect();
+        sched_col = sched_col.child(grouped_list_card(task_rows, k));
     }
 
     content = content.child(sched_col);
