@@ -577,3 +577,62 @@ fn closed_popout_failed_delivery_returns_to_main_and_delete_clears_popout_drafts
     s2.delete_thread_by_id(OTHER);
     assert!(s2.unsaved_work_items(true).is_empty());
 }
+
+#[test]
+fn composer_markdown_typing_html_code_paste_unfocused_paste_and_selection_wrap_end_to_end() {
+    let mut state = AppState::new_with_fixtures();
+    state.select_thread(MAIN.into());
+    let mut rt = workspace(state);
+    click(&mut rt, "composer-input");
+
+    let type_str = |rt: &mut Runtime<AppState>, text: &str| {
+        for ch in text.chars() {
+            rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        }
+        settle(rt);
+    };
+
+    // 1. Exact user scenario: type `` ` ``, paste rich HTML `<code>...</code>` (as copied from
+    //    docs or an r3 message), type `` `? `` and continue typing.
+    type_str(&mut rt, "can we build a service that replicate `");
+    rt.paste_content(
+        ClipboardContent::new("getRecentPrioritizationFees")
+            .with_html("<p><code>getRecentPrioritizationFees</code></p>"),
+    );
+    settle(&mut rt);
+    type_str(&mut rt, "`? that will save 500-950 RPS?");
+    assert_eq!(
+        to_markdown(&rt.state.composer),
+        "can we build a service that replicate `getRecentPrioritizationFees`? that will save 500-950 RPS?"
+    );
+
+    // 2. Selection wrapping with `` ` `` consumes the key and must NOT leave a stale trigger.
+    rt.update(|s, _| {
+        s.composer = new_rich_edit("hello world");
+        s.composer.focused = true;
+        s.composer.set_selection(6, 11);
+    });
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("`".to_owned())));
+    settle(&mut rt);
+    assert_eq!(to_markdown(&rt.state.composer), "hello `world`");
+    assert_eq!(rt.state.composer_md_trigger, None);
+
+    // 3. Unfocused root paste of semantic HTML `<code>` preserves formatting and disarms the mark.
+    rt.update(|s, tx| {
+        s.composer = new_rich_edit("");
+        s.composer.focused = false;
+        tx.blur();
+    });
+    settle(&mut rt);
+    rt.paste_content(
+        ClipboardContent::new("getRecentPrioritizationFees")
+            .with_html("<code>getRecentPrioritizationFees</code>"),
+    );
+    settle(&mut rt);
+    type_str(&mut rt, "?");
+    assert_eq!(
+        to_markdown(&rt.state.composer),
+        "`getRecentPrioritizationFees`?"
+    );
+}
