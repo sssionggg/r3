@@ -841,6 +841,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Tracks threads whose requested worktree is still provisioning after `launchThread` returns,
     /// storing the requested base ref until `worktree_path` arrives or setup completes.
     pub(crate) pending_worktree_base: HashMap<String, String>,
+    /// Tracks explicit user-triggered title regeneration requests (`thread_id -> command_id`) so
+    /// completion outcomes (`failed` / `unchanged`) surface a banner when the server reports them.
+    pub(crate) pending_title_regenerations: HashMap<String, String>,
     /// Cached default branch per project ID (populated from `VcsRefsLoaded` / `VcsStatusLoaded`),
     /// preventing worktree launches before `vcs_refs` finishes from falling back to `"HEAD"`.
     pub(crate) project_default_branches: HashMap<String, String>,

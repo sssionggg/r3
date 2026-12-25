@@ -261,24 +261,30 @@ pub(super) fn render_search_result_row(
         let tid_hover = thread.id.clone();
         let age = format_relative_time_at(thread.display_activity_timestamp(), now_secs);
 
+        let regenerating = thread.is_regenerating_title();
+        let mut title_el = text(crate::protocol::single_line_title(&thread.title))
+            .grow(1.0)
+            .shrink()
+            .font(if settled { k.ty.ui } else { k.ty.ui_medium })
+            .color(if regenerating {
+                c.text_muted
+            } else if selected {
+                c.text_strong
+            } else if settled {
+                c.text_muted
+            } else {
+                c.text_strong.alpha(0.95)
+            })
+            .truncate();
+        if regenerating {
+            title_el = title_el.shader(crate::ui::timeline::thinking_shimmer_shader(c.text_strong));
+        }
+
         let mut line_one = row()
             .w_full()
             .gap(6.0)
             .center_y()
-            .child(
-                text(crate::protocol::single_line_title(&thread.title))
-                    .grow(1.0)
-                    .shrink()
-                    .font(if settled { k.ty.ui } else { k.ty.ui_medium })
-                    .color(if selected {
-                        c.text_strong
-                    } else if settled {
-                        c.text_muted
-                    } else {
-                        c.text_strong.alpha(0.95)
-                    })
-                    .truncate(),
-            );
+            .child(title_el);
 
         if let Some(badge) = thread.pr_badge() {
             let look = pr_look(Some(&badge.state), false, k);

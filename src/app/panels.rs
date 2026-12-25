@@ -1230,7 +1230,9 @@ impl AppState {
             .find(|t| t.id == side_thread_id)
             .cloned();
         let is_first_user_msg = !self.side_chat_has_user_message(side_thread_id);
-        let title_seed = is_first_user_msg.then(|| plain_seed.chars().take(100).collect::<String>());
+        let title_seed = is_first_user_msg
+            .then(|| crate::protocol::truncate_title_seed(&plain_seed, 100))
+            .filter(|s| !s.is_empty());
         let model_selection = side_shell
             .as_ref()
             .or_else(|| self.active_thread())
@@ -1288,8 +1290,10 @@ impl AppState {
             });
             if let Some(thr) = self.threads.iter_mut().find(|t| t.id == side_thread_id) {
                 if is_first_user_msg && thr.title == "Side chat" {
-                    let seed: String = text.chars().take(48).collect();
-                    thr.title = seed;
+                    let seed = crate::protocol::truncate_title_seed(&text, 48);
+                    if !seed.is_empty() {
+                        thr.title = seed;
+                    }
                 }
                 thr.item_count += 2;
             }

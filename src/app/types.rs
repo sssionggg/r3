@@ -1502,6 +1502,7 @@ pub enum PaletteAction {
     },
     TogglePinThread,
     PopOutActiveThread,
+    RegenerateThreadTitle,
     ForkThread,
     ShareGuestLink,
     StopActiveThread,

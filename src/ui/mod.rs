@@ -254,6 +254,8 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         let attention = theme::thread_attention_with(thr, child, k);
         (attention, thr.is_busy())
     });
+    let regenerating_title =
+        active.is_some_and(crate::protocol::ThreadShell::is_regenerating_title);
 
     let leading_ver = {
         let mut lh = theme::FastHasher::new();
@@ -272,6 +274,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 0u8.hash(&mut lh);
             }
             title.hash(&mut lh);
+            regenerating_title.hash(&mut lh);
             match active_status {
                 Some((Some((lbl, col)), busy)) => {
                     (
@@ -406,15 +409,21 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                             .color(c.text_faint),
                     );
             }
-            leading_group = leading_group.child(
-                text(title)
-                    .key("toolbar-thread-title")
-                    .min_w(0.0)
-                    .shrink()
-                    .font(k.ty.ui_medium)
-                    .color(c.text_base)
-                    .truncate(),
-            );
+            let mut title_el = text(title)
+                .key("toolbar-thread-title")
+                .min_w(0.0)
+                .shrink()
+                .font(k.ty.ui_medium)
+                .color(if regenerating_title {
+                    c.text_muted
+                } else {
+                    c.text_base
+                })
+                .truncate();
+            if regenerating_title {
+                title_el = title_el.shader(timeline::thinking_shimmer_shader(c.text_strong));
+            }
+            leading_group = leading_group.child(title_el);
             if let Some((attention, busy)) = active_status {
                 if let Some((label, color)) = attention {
                     leading_group = leading_group.child(

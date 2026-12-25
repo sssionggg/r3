@@ -42,11 +42,12 @@ pub(super) fn derive_title_seed(
     attachments: &[ChatAttachmentSummary],
     max_chars: usize,
 ) -> Option<String> {
-    let clean =
-        crate::protocol::single_line_title(&crate::protocol::clean_user_message_text(shown_text));
-    let clean = clean.trim();
+    let clean = crate::protocol::truncate_title_seed(
+        &crate::protocol::clean_user_message_text(shown_text),
+        max_chars,
+    );
     if !clean.is_empty() {
-        return Some(clean.chars().take(max_chars).collect());
+        return Some(clean);
     }
     let image_count = attachments.iter().filter(|a| a.is_image()).count();
     if image_count == 1 {
@@ -59,7 +60,10 @@ pub(super) fn derive_title_seed(
         let name = crate::protocol::single_line_title(first.name.trim());
         let name = name.trim();
         if !name.is_empty() {
-            return Some(format!("File: {name}").chars().take(max_chars).collect());
+            return Some(crate::protocol::truncate_title_seed(
+                &format!("File: {name}"),
+                max_chars,
+            ));
         }
     }
     None
@@ -780,31 +784,22 @@ impl AppState {
             .map(|t| t.runtime_mode.clone())
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "full-access".to_owned());
-        let group_name: String = prompt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(56)
-            .collect();
+        let group_name = derive_title_seed(&prompt, &attachments, 56)
+            .unwrap_or_else(|| "Model comparison".to_owned());
         let group = crate::protocol::ThreadGroup {
             id: format!("grp-{}", Uuid::new_v4()),
-            name: if group_name.is_empty() {
-                "Model comparison".to_owned()
-            } else {
-                group_name
-            },
+            name: group_name,
         };
         self.record_prompt_history(&prompt);
         let (prompt, sent) = self.message_for_agents(prompt);
+        let title_seed = derive_title_seed(&prompt, &attachments, 60)
+            .unwrap_or_else(|| "New thread".to_owned());
         let context_threads = std::mem::take(&mut self.composer_context_threads);
         self.clear_sent_composer();
         self.model_picker_open = false;
         let total = models.len();
         let mut first_id: Option<String> = None;
         for (idx, ms) in models.into_iter().enumerate() {
-            let model_tag = ms.display_label();
-            let title = format!("{model_tag} · {}", group.name);
             let id = self.new_local_thread_id();
             let msg_id = Uuid::new_v4().to_string();
             let worktree_base_ref = Some(self.resolve_worktree_base_ref(&project.id, None, None));
@@ -814,8 +809,8 @@ impl AppState {
             self.spawn_optimistic_thread(super::threads::OptimisticThreadSpec {
                 id,
                 project_id: project.id.clone(),
-                title,
-                generate_title: false,
+                title: title_seed.clone(),
+                generate_title: true,
                 model_selection: ms,
                 runtime_mode: runtime_mode.clone(),
                 use_worktree: true,
@@ -2266,7 +2261,7 @@ impl AppState {
             let mut side = thr.clone();
             side.id = new_id.clone();
             side.title = match trimmed_prompt.as_deref() {
-                Some(p) => crate::protocol::single_line_title(p).chars().take(48).collect(),
+                Some(p) => crate::protocol::truncate_title_seed(p, 48),
                 None => title.clone(),
             };
             side.pinned_at = None;
@@ -2602,46 +2597,57 @@ impl AppState {
         let message_id = Uuid::new_v4().to_string();
         let (text, sent) = self.message_for_agent(thread_id, &message_id, words, false);
         if self.connection.is_live() {
+            let waiting = self.take_waiting_launch(thread_id, self.new_thread_worktree, None);
+            let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
+            let title_seed = derive_title_seed(&text, &attachments, 60);
             if !is_busy {
                 if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    thr.status = "starting".to_owned();
+                    if is_draft
+                        && !has_explicit_thread_title(&thr.title)
+                        && let Some(ref seed) = title_seed
+                    {
+                        thr.title = seed.clone();
+                    }
+                    thr.set_optimistic_runtime_status("starting");
                     thr.updated_at = now_iso8601_utc();
                 }
                 self.optimistic_running_threads.insert(thread_id.to_owned(), Instant::now());
             }
             let mut draft = MessageDraft::text_only(composer, sent);
             draft.attachments = attachments.clone();
-            let title_seed = derive_title_seed(&text, &attachments, 60);
-            if self.forked_worktree_pending.remove(thread_id)
-                && let Some(thread) = shell
-            {
-                let launch = WaitingLaunch {
-                    was_draft: false,
-                    use_worktree: true,
-                    base_ref: self.draft_thread_base_ref.remove(thread_id),
-                    link_pr: self.draft_thread_pr_links.remove(thread_id),
-                };
-                self.launch_waiting_thread(
-                    thread,
-                    launch,
-                    message_id.clone(),
-                    draft,
-                    title_seed,
-                    model_selection.map(|m| *m),
-                );
-            } else {
-                self.send_live(ClientCommand::SendMessage {
-                    thread_id: thread_id.to_owned(),
-                    message_id: message_id.clone(),
-                    draft: Box::new(draft),
-                    model_selection,
-                    title_seed,
-                    dispatch_mode: None,
-                    target_run_id: None,
-                });
+            if self.bridge.is_some() {
+                if let Some((launch, thread)) = waiting.zip(shell) {
+                    self.launch_waiting_thread(
+                        thread,
+                        launch,
+                        message_id.clone(),
+                        draft,
+                        title_seed,
+                        model_selection.map(|m| *m),
+                    );
+                } else {
+                    self.send_live(ClientCommand::SendMessage {
+                        thread_id: thread_id.to_owned(),
+                        message_id: message_id.clone(),
+                        draft: Box::new(draft),
+                        model_selection,
+                        title_seed,
+                        dispatch_mode: None,
+                        target_run_id: None,
+                    });
+                }
             }
             if is_busy {
                 return;
+            }
+        } else {
+            let was_draft = self.clear_draft_thread_meta(thread_id);
+            if was_draft
+                && let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id)
+                && !has_explicit_thread_title(&thr.title)
+                && let Some(seed) = derive_title_seed(&text, &attachments, 60)
+            {
+                thr.title = seed;
             }
         }
         self.timelines.entry(thread_id.to_owned()).or_default().push(Self::local_user_message(

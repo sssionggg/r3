@@ -737,3 +737,233 @@ fn forked_threads_send_title_seeds_for_server_generation() {
         .collect();
     assert_eq!(seeds, vec![Some("Explore caching options".to_owned())]);
 }
+
+#[test]
+fn long_prompt_seed_truncates_on_word_boundary_without_trailing_space() {
+    let (mut state, sent) = live();
+    state.start_new_draft_thread();
+    let draft_id = state.selected_thread.clone().expect("draft selected");
+
+    write(
+        &mut state,
+        "how to speed up CI? it is so slow? or, it is just spending time waiting?",
+    );
+    assert!(state.submit_composer());
+
+    let expected = "how to speed up CI? it is so slow? or, it is just spending…";
+    assert_eq!(state.thread_by_id(&draft_id).unwrap().title, expected);
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(launches[0].generate_title);
+    assert_eq!(launches[0].title, expected);
+    assert!(!launches[0].title.ends_with(char::is_whitespace));
+}
+
+#[test]
+fn multi_model_fanout_requests_server_title_generation() {
+    let (mut state, sent) = live();
+    state.toggle_fanout_model(ModelSelection::new("claude-code", "claude-sonnet-4-6"));
+    state.toggle_fanout_model(ModelSelection::new("codex", "gpt-5.4"));
+    write(
+        &mut state,
+        "how to speed up CI? it is so slow? or, it is just spending time waiting?",
+    );
+    assert!(state.submit_composer());
+
+    let expected = "how to speed up CI? it is so slow? or, it is just spending…";
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 2);
+    for launch in launches {
+        assert!(launch.generate_title, "fanout threads must request server title generation");
+        assert_eq!(launch.title, expected);
+    }
+}
+
+#[test]
+fn popout_send_on_local_draft_launches_thread_with_title_generation() {
+    let (mut state, sent) = live();
+    state.start_new_draft_thread();
+    let draft_id = state.selected_thread.clone().expect("draft selected");
+    forget(&sent);
+
+    *state.popout_composer_mut(&draft_id) =
+        crate::composer_md::new_rich_edit("Launch this draft from a popout window");
+    state.send_popout_message(&draft_id);
+
+    assert!(!state.draft_threads.contains(&draft_id));
+    assert_eq!(
+        state.thread_by_id(&draft_id).unwrap().title,
+        "Launch this draft from a popout window"
+    );
+    let launches = take_launches(&sent);
+    assert_eq!(launches.len(), 1);
+    assert!(!launches[0].reuse_existing_thread);
+    assert!(launches[0].generate_title);
+    assert_eq!(launches[0].title, "Launch this draft from a popout window");
+    assert_eq!(launches[0].thread_id.as_deref(), Some(draft_id.as_str()));
+}
+
+#[test]
+fn regenerate_thread_title_tracks_progress_outcomes_and_memo_updates() {
+    let (mut state, sent) = live();
+    state.select_thread(A.to_owned());
+
+    // Draft threads cannot regenerate titles.
+    state.start_new_draft_thread();
+    let draft_id = state.selected_thread.clone().expect("draft");
+    forget(&sent);
+    assert!(!state.can_regenerate_thread_title(state.thread_by_id(&draft_id).unwrap()));
+    state.regenerate_thread_title(&draft_id);
+    assert!(sent.try_iter().next().is_none());
+
+    // Switch back to live thread A and trigger regeneration.
+    state.select_thread(A.to_owned());
+    forget(&sent);
+    assert!(
+        state
+            .palette_items()
+            .iter()
+            .any(|item| matches!(item.action, PaletteAction::RegenerateThreadTitle))
+    );
+    state.regenerate_thread_title(A);
+
+    let req_1 = sent
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            ClientCommand::RegenerateThreadTitle {
+                command_id,
+                thread_id,
+            } => Some((command_id, thread_id)),
+            _ => None,
+        })
+        .expect("RegenerateThreadTitle dispatched");
+    assert_eq!(req_1.1, A);
+    assert!(state.thread_by_id(A).unwrap().is_regenerating_title());
+    assert!(!state.can_regenerate_thread_title(state.thread_by_id(A).unwrap()));
+    assert!(
+        !state
+            .palette_items()
+            .iter()
+            .any(|item| matches!(item.action, PaletteAction::RegenerateThreadTitle))
+    );
+
+    // Duplicate call while regenerating is a no-op.
+    state.regenerate_thread_title(A);
+    assert!(sent.try_iter().next().is_none());
+
+    // Server finishes with a renamed title.
+    state.apply_event(ClientEvent::ThreadPatched {
+        thread_id: A.to_owned(),
+        patch: serde_json::json!({
+            "title": "Speed up macOS CI",
+            "titleRegeneration": null,
+            "lastTitleRegeneration": {
+                "requestId": req_1.0,
+                "status": "renamed",
+                "completedAt": "2026-12-25T06:30:00Z"
+            }
+        }),
+    });
+    assert_eq!(state.thread_by_id(A).unwrap().title, "Speed up macOS CI");
+    assert!(!state.thread_by_id(A).unwrap().is_regenerating_title());
+    assert!(state.error_banner.is_none());
+
+    // Second regeneration returning `unchanged` shows an informational notice.
+    state.regenerate_thread_title(A);
+    let req_2 = sent
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            ClientCommand::RegenerateThreadTitle { command_id, .. } => Some(command_id),
+            _ => None,
+        })
+        .expect("second RegenerateThreadTitle");
+    state.apply_event(ClientEvent::ThreadPatched {
+        thread_id: A.to_owned(),
+        patch: serde_json::json!({
+            "titleRegeneration": null,
+            "lastTitleRegeneration": {
+                "requestId": req_2,
+                "status": "unchanged",
+                "completedAt": "2026-12-25T06:31:00Z"
+            }
+        }),
+    });
+    assert!(
+        state
+            .notice_banner
+            .as_deref()
+            .is_some_and(|n| n.contains("Title kept"))
+    );
+
+    // Third regeneration returning `failed` surfaces the server error message.
+    state.regenerate_thread_title(A);
+    let req_3 = sent
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            ClientCommand::RegenerateThreadTitle { command_id, .. } => Some(command_id),
+            _ => None,
+        })
+        .expect("third RegenerateThreadTitle");
+    state.apply_event(ClientEvent::ThreadPatched {
+        thread_id: A.to_owned(),
+        patch: serde_json::json!({
+            "titleRegeneration": null,
+            "lastTitleRegeneration": {
+                "requestId": req_3,
+                "status": "failed",
+                "message": "Title generator timed out",
+                "completedAt": "2026-12-25T06:32:00Z"
+            }
+        }),
+    });
+    assert_eq!(state.error_banner.as_deref(), Some("Title generator timed out"));
+
+    // Transport/RPC rejection clears optimistic regenerating state.
+    state.regenerate_thread_title(A);
+    let req_4 = sent
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            ClientCommand::RegenerateThreadTitle { command_id, .. } => Some(command_id),
+            _ => None,
+        })
+        .expect("fourth RegenerateThreadTitle");
+    assert!(state.thread_by_id(A).unwrap().is_regenerating_title());
+    state.apply_event(ClientEvent::ThreadTitleRegenerationFailed {
+        thread_id: A.to_owned(),
+        command_id: req_4,
+        error: "Server rejected command".to_owned(),
+    });
+    assert!(!state.thread_by_id(A).unwrap().is_regenerating_title());
+    assert_eq!(state.error_banner.as_deref(), Some("Server rejected command"));
+
+    // Verify rendering transitions cleanly under RUNE_VERIFY_MEMO=1 (sidebar + toolbar + inspector).
+    let mut rt = runtime(state);
+    rt.update(|s, _| {
+        s.open_right_panel_details();
+    });
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadPatched {
+            thread_id: A.to_owned(),
+            patch: serde_json::json!({
+                "titleRegeneration": {
+                    "requestId": "req-live",
+                    "startedAt": "2026-12-25T06:33:00Z"
+                }
+            }),
+        });
+    });
+    settle(&mut rt);
+    assert!(rt.state.thread_by_id(A).unwrap().is_regenerating_title());
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadPatched {
+            thread_id: A.to_owned(),
+            patch: serde_json::json!({
+                "title": "CI caching and build speed",
+                "titleRegeneration": null
+            }),
+        });
+    });
+    settle(&mut rt);
+    assert!(!rt.state.thread_by_id(A).unwrap().is_regenerating_title());
+}

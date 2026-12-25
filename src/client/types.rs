@@ -423,6 +423,10 @@ pub enum ClientCommand {
         thread_id: String,
         title: String,
     },
+    RegenerateThreadTitle {
+        command_id: String,
+        thread_id: String,
+    },
     SetThreadPinned {
         thread_id: String,
         pinned: bool,
@@ -995,6 +999,15 @@ pub enum ClientEvent {
     ThreadLaunchFailed {
         thread_id: Option<String>,
         error: String,
+    },
+    ThreadTitleRegenerationFailed {
+        thread_id: String,
+        command_id: String,
+        error: String,
+    },
+    ThreadTitleRegenerationOutcome {
+        thread_id: String,
+        outcome: Box<crate::protocol::LastThreadTitleRegeneration>,
     },
     MessageDispatchFailed {
         thread_id: String,

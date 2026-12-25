@@ -212,6 +212,10 @@ pub(super) enum PendingRpc {
     GetTurnItem { item_id: String },
     ForceStop { thread_id: String },
     ThreadChange { command_id: String },
+    RegenerateThreadTitle {
+        thread_id: String,
+        command_id: String,
+    },
     GetThreadDiff { thread_id: String },
     ScopedDiff { thread_id: String, scope: DiffScope },
     BranchCommits { cwd: String },
@@ -1167,6 +1171,7 @@ impl Session {
                 PendingRpc::RuntimeResponse(_)
                     | PendingRpc::RefreshProviderWorkspaceSnapshot { .. }
                     | PendingRpc::ThreadChange { .. }
+                    | PendingRpc::RegenerateThreadTitle { .. }
             )
         });
         let shift = self.reconnect_attempts.min(4);

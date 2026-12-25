@@ -75,6 +75,14 @@ impl<'a> PaletteCmdBuilder<'a> {
             | SnoozeThreadCustom
             | MoveThread { .. }
             | ForkThread => self.writable && self.in_chat && !self.draft,
+            RegenerateThreadTitle => {
+                self.in_chat
+                    && !self.draft
+                    && self
+                        .app
+                        .active_thread()
+                        .is_some_and(|t| self.app.can_regenerate_thread_title(t))
+            }
             ToggleUnreadThread => {
                 self.in_chat
                     && !self.draft
@@ -460,6 +468,7 @@ impl AppState {
             b.push_group("Current thread", &[
                 cmd("cmd-pin", pin_title, "Keep this thread pinned at the top of the sidebar", Some("⇧⌘P"), TogglePinThread),
                 cmd("cmd-popout-thread", "Pop out thread in new window", "Open this conversation in a live-synced secondary window", None, PopOutActiveThread),
+                cmd("cmd-regenerate-title", "Regenerate thread title", "Ask the server to generate a fresh title for this thread", None, RegenerateThreadTitle),
                 cmd("cmd-fork", "Fork thread", "Branch a new conversation from this thread", None, ForkThread),
                 cmd("cmd-linked-prs", "Show linked pull requests", "Open linked PRs in the right panel", None, OpenRightPanelLinkedPrs),
                 cmd("cmd-guest-share", "Share with guest…", "Create a 24-hour guest link (watch and propose messages)", None, ShareGuestLink),
@@ -1067,6 +1076,7 @@ impl AppState {
             PaletteAction::PopOutActiveThread => {
                 self.pending_popout_thread = self.selected_thread.clone();
             }
+            PaletteAction::RegenerateThreadTitle => self.regenerate_active_thread_title(),
             PaletteAction::ForkThread => self.fork_active_thread(),
             PaletteAction::ShareGuestLink => self.ask_guest_share_for_active_thread(),
             PaletteAction::StopActiveThread => self.stop_active_thread(),

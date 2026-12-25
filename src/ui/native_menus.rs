@@ -194,8 +194,21 @@ pub fn open_thread_context_menu(
     );
 
     if !is_draft && !is_archived {
+        let is_regenerating_title = thread.is_regenerating_title();
         let can_fork = can_operate && !is_busy;
         menu = menu
+            .item(
+                PopupItem::new(
+                    "regenerate-title",
+                    if is_regenerating_title {
+                        "Regenerating title…"
+                    } else {
+                        "Regenerate title"
+                    },
+                )
+                .symbol("sparkles")
+                .enabled(can_operate && !is_regenerating_title),
+            )
             .item(
                 PopupItem::new("fork", "Fork thread")
                     .symbol("arrow.triangle.branch")
@@ -300,6 +313,7 @@ pub fn open_thread_context_menu(
                 }
             }
             "rename" => s.start_rename_thread(tid, title),
+            "regenerate-title" => s.regenerate_thread_title(&tid),
             "fork" => {
                 s.fork_thread_by_id(&tid);
                 s.apply_pending_layout_effects(tx);
@@ -961,7 +975,23 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                 }
                 menu = menu
                     .separator()
-                    .item(PopupItem::new("rename", "Rename thread…").symbol("pencil"))
+                    .item(PopupItem::new("rename", "Rename thread…").symbol("pencil"));
+                if !archived {
+                    let is_regenerating_title = thr.is_regenerating_title();
+                    menu = menu.item(
+                        PopupItem::new(
+                            "regenerate-title",
+                            if is_regenerating_title {
+                                "Regenerating title…"
+                            } else {
+                                "Regenerate title"
+                            },
+                        )
+                        .symbol("sparkles")
+                        .enabled(!is_regenerating_title),
+                    );
+                }
+                menu = menu
                     .item(
                         PopupItem::new("fork", "Fork thread")
                             .symbol("arrow.triangle.branch")
@@ -1003,6 +1033,7 @@ pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mu
                             }
                         }
                         "rename" => s.start_rename_thread(tid_rename, title_rename),
+                        "regenerate-title" => s.regenerate_thread_title(&thr.id),
                         "fork" => {
                             s.fork_active_thread();
                             s.apply_pending_layout_effects(tx);
