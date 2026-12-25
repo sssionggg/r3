@@ -292,10 +292,13 @@ fn address(s: &AppState, shown: Option<&BrowserTab>, k: &Kit) -> El {
     let field = &s.browser.address;
     // While nobody types in it, only the part that says where the page is.
     let short = shown.filter(|_| !field.focused).map(|tab| TextEdit::new(short_address(&tab.url)));
-    let mut addr_k = k.clone();
-    let dark = is_dark(k);
-    addr_k.c.bg_base = k.c.layer_02.alpha(if dark { 0.65 } else { 0.70 });
-    addr_k.c.border_base = k.c.border_weak;
+    let addr_k = crate::ui::custom::derived_kit_rc(k, crate::ui::custom::KIT_SLOT_BROWSER_ADDR, |k| {
+        let mut addr_k = k.clone();
+        let dark = is_dark(k);
+        addr_k.c.bg_base = k.c.layer_02.alpha(if dark { 0.65 } else { 0.70 });
+        addr_k.c.border_base = k.c.border_weak;
+        addr_k
+    });
     let input = TextInput::new(short.as_ref().unwrap_or(field))
         .label("Address")
         .width(None)

@@ -43,7 +43,8 @@ pub(crate) const KIT_SLOT_DIFF: usize = 4;
 pub(crate) const KIT_SLOT_SWITCH: usize = 5;
 pub(crate) const KIT_SLOT_FIELD: usize = 6;
 pub(crate) const KIT_SLOT_META_BTN: usize = 7;
-const DERIVED_KIT_SLOTS: usize = 8;
+pub(crate) const KIT_SLOT_BROWSER_ADDR: usize = 8;
+const DERIVED_KIT_SLOTS: usize = 9;
 
 /// The document, ready to be applied.
 pub struct Look {
@@ -698,6 +699,32 @@ fn surroundings(id: &str) -> &'static [&'static str] {
             "workspace-main",
             "chat-main-column",
             "timeline-content",
+        ],
+        "thread-workspace-card" => &[
+            "rail-content",
+            "split",
+            "workspace-main",
+            "chat-workspace",
+            "chat-main-column",
+            "timeline-stage",
+            "thread-workspace-card-popover",
+        ],
+        "composer-action-bar" => &[
+            "rail-content",
+            "split",
+            "workspace-main",
+            "chat-workspace",
+            "chat-main-column",
+            "composer-shell",
+            "composer-card",
+        ],
+        "rp-tab-strip" => &[
+            "rail-content",
+            "split",
+            "right-panel-frame",
+            "right-panel-card",
+            "right-panel-root",
+            "rp-tabbar",
         ],
         "usage-hero-left" | "usage-totals" | "usage-shares" | "usage-breakdown-table" => &[
             "rail-content",

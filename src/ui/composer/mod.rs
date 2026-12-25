@@ -699,7 +699,7 @@ fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El 
             current_bool_value(d, active)
         } else if d.id == "serviceTier" && d.kind == "select" {
             let (cur_id, _) = current_select_choice(d, active);
-            cur_id.to_ascii_lowercase().contains("fast")
+            crate::app::contains_ignore_ascii_case(cur_id, "fast")
         } else {
             false
         }
@@ -1082,238 +1082,276 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
 
     let editing = s.editing_queued_run.is_some();
     // An incomplete draft (e.g. uploading or editing) must never turn Send into Stop.
+    let has_text = !s.composer.text.trim().is_empty();
     let stop_only = is_busy
         && !editing
         && !can_send
+        && !has_text
         && s.composer_attachments.is_empty()
         && s.composer_context_threads.is_empty()
         && s.composer_citations.is_empty()
-        && s.composer_line_notes.is_empty()
-        && s.composer.text.trim().is_empty();
-    let (send_icon, send_label) = if stop_only {
-        (&ICON_STOP, "Stop generation")
-    } else if s.has_uploading_attachments() {
-        (&ICON_SEND, "Waiting for attachments to upload")
-    } else if editing {
-        (&ICON_CHECK, "Save queued message")
-    } else if is_busy {
-        (&ICON_SEND, "Send now to steer the current run")
-    } else {
-        (&ICON_SEND, "Send message")
-    };
-    let send_btn = round_action_icon_btn(
-        "composer-send",
-        RoundAction::of(can_send, stop_only),
-        send_icon,
-        (
-            send_label,
-            if stop_only {
-                s.can_esc_stop().then_some("Esc ×2")
-            } else {
-                can_send.then_some("↩")
-            },
-        ),
-        !can_send && !stop_only,
-        move |s: &mut AppState, tx: &mut Tx| {
-            if stop_only {
-                s.stop_active_thread();
-            } else if s.submit_composer() {
-                tx.scroll_to_bottom(s.active_timeline_scroll_key());
-                tx.focus("composer-input", false);
-            }
-        },
-        k,
-    );
-
-    let attach_btn = icon_tooltip(
-        IconButton::new(&ICON_PAPERCLIP)
-            .variant(IconButtonVariant::GhostMuted)
-            .control_size(ControlSize::Large)
-            .label("Attach files or images")
-            .on_press(|_: &mut AppState, tx: &mut Tx| {
-                let options = FileDialogOptions {
-                    title: "Attach images or files".into(),
-                    ..Default::default()
-                };
-                tx.open_files(options, |s: &mut AppState, result, tx| match result {
-                    Ok(Some(paths)) if !paths.is_empty() => {
-                        s.attach_files_from_paths(&paths);
-                        s.composer.focused = true;
-                        tx.focus("composer-input", false);
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        s.error_banner = Some(format!("Could not open file picker: {err}"));
-                    }
-                });
-            })
-            .build(k),
-        "composer-attach",
-        "Attach files or images",
-        None,
-        Placement::Top,
-    );
-
+        && s.composer_line_notes.is_empty();
+    let has_uploading = s.has_uploading_attachments();
+    let can_esc_stop = s.can_esc_stop();
     let runtime_mode = active
         .map(|t| t.runtime_mode.as_str())
         .unwrap_or("full-access");
     let show_permissions = active.is_some() && !s.is_active_thread_draft_hero();
     let show_run_controls = is_busy && !stop_only && !editing;
-    let has_text = !s.composer.text.trim().is_empty();
-    // What the bar holds beside the model, so that its name is never cut to a fragment: with less
-    // room than this the tools get a row of their own.
-    let scale = k.ty.ui.size / 13.0;
-    let min_inline_width = 28.0 + 2.0 * ICON_TOOL + 2.0 + PLAN_ROOM * scale
-        + if has_text { ICON_TOOL } else { 0.0 }
-        + if show_permissions { PERMISSION_ROOM * scale } else { 0.0 }
-        + if s.composer_stashes.is_empty() { 0.0 } else { 86.0 * scale }
-        + if s.speech_listening { 90.0 } else { 0.0 }
-        + model_button_room(s, active, k)
-        + if show_run_controls { ROUND_ACTION + 6.0 } else { 0.0 }
-        + if show_run_controls && can_send { 70.0 * scale } else { 0.0 }
-        + ROUND_ACTION
-        + 6.0;
-    let split_tools = width < min_inline_width;
-    // The effort goes before the bar takes a second row; the tooltip still says it.
-    let compact_model = !split_tools && width < min_inline_width + 50.0;
-    let model_trigger = model_button(s, None, compact_model, k);
 
-    let mut tools = row()
-        .key("composer-tools")
-        .gap(4.0)
-        .center_y()
-        .child(attach_btn);
+    let action_bar_ver = {
+        use std::hash::{Hash, Hasher};
+        let mut vh = crate::ui::theme::FastHasher::new();
+        is_dark(k).hash(&mut vh);
+        k.ty.ui.size.to_bits().hash(&mut vh);
+        width.to_bits().hash(&mut vh);
+        s.selected_thread.as_deref().hash(&mut vh);
+        s.threads.rev().hash(&mut vh);
+        s.archived_threads.rev().hash(&mut vh);
+        s.providers.rev().hash(&mut vh);
+        s.model_capability_profiles.rev().hash(&mut vh);
+        editing.hash(&mut vh);
+        is_busy.hash(&mut vh);
+        can_send.hash(&mut vh);
+        stop_only.hash(&mut vh);
+        has_uploading.hash(&mut vh);
+        can_esc_stop.hash(&mut vh);
+        plan_mode.hash(&mut vh);
+        runtime_mode.hash(&mut vh);
+        show_permissions.hash(&mut vh);
+        show_run_controls.hash(&mut vh);
+        has_text.hash(&mut vh);
+        s.speech_listening.hash(&mut vh);
+        if s.speech_listening {
+            s.speech_level.to_bits().hash(&mut vh);
+        }
+        s.composer_stashes.len().hash(&mut vh);
+        s.composer_stash_menu_open.hash(&mut vh);
+        s.model_picker_open.hash(&mut vh);
+        s.model_picker_permissions_open.hash(&mut vh);
+        vh.finish()
+    };
 
-    if cfg!(target_os = "macos") && s.speech_listening {
-        tools = tools.child(voice_listening_pill(
-            "composer-mic-btn",
-            s.speech_level,
-            width >= 550.0,
-            k,
-        ));
-    } else if cfg!(target_os = "macos") {
-        tools = tools.child(icon_tooltip(
-            IconButton::new(&ICON_MIC)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .label("Dictate with macOS Speech")
-                .on_press(|s: &mut AppState| s.toggle_speech_dictation())
-                .build(k),
-            "composer-mic-btn",
-            "Voice dictation (macOS Speech)",
-            None,
-            Placement::Top,
-        ));
-    }
-
-    if has_text {
-        tools = tools.child(icon_tooltip(
-            IconButton::new(&ICON_STASH)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Large)
-                .label("Stash draft (⌘⌥S)")
-                .on_press(|s: &mut AppState| {
-                    s.stash_current_composer_draft();
-                })
-                .build(k),
-            "composer-stash-btn",
-            "Stash draft",
-            Some("⌘⌥S"),
-            Placement::Top,
-        ));
-    }
-    if !s.composer_stashes.is_empty() {
-        let stash_count = s.composer_stashes.len();
-        tools = tools.child(
-            row()
-                .key("composer-stash-menu-btn")
-                .role("button")
-                .label(format!("Stashed drafts ({stash_count})"))
-                .h(CONTROL_H_TOOLBAR)
-                .px(8.0)
-                .gap(5.0)
-                .radius(k.radius.md)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
-                .fill(if s.composer_stash_menu_open {
-                    c.layer_02
+    let action_row = crate::ui::custom::memo("composer-action-bar", action_bar_ver, || {
+        let (send_icon, send_label) = if stop_only {
+            (&ICON_STOP, "Stop generation")
+        } else if has_uploading {
+            (&ICON_SEND, "Waiting for attachments to upload")
+        } else if editing {
+            (&ICON_CHECK, "Save queued message")
+        } else if is_busy {
+            (&ICON_SEND, "Send now to steer the current run")
+        } else {
+            (&ICON_SEND, "Send message")
+        };
+        let send_btn = round_action_icon_btn(
+            "composer-send",
+            RoundAction::of(can_send, stop_only),
+            send_icon,
+            (
+                send_label,
+                if stop_only {
+                    can_esc_stop.then_some("Esc ×2")
                 } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(|s: &mut AppState| s.toggle_composer_stash_menu())
-                .child(icon(&ICON_STASHED, 13.0).color(c.icon_muted))
-                .child(
-                    text(if width < 550.0 {
-                        stash_count.to_string()
-                    } else {
-                        format!("Stash {stash_count}")
-                    })
-                    .font(meta_medium_font(k))
-                    .color(c.text_muted),
-                ),
+                    can_send.then_some("↩")
+                },
+            ),
+            !can_send && !stop_only,
+            move |s: &mut AppState, tx: &mut Tx| {
+                if stop_only {
+                    s.stop_active_thread();
+                } else if s.submit_composer() {
+                    tx.scroll_to_bottom(s.active_timeline_scroll_key());
+                    tx.focus("composer-input", false);
+                }
+            },
+            k,
         );
-    }
 
-    if active.is_some() {
-        tools = tools.child(plan_button(None, plan_mode, k));
-    }
-    if show_permissions {
-        tools = tools.child(permission_button(s, None, runtime_mode, k));
-    }
-
-    let mut actions = row().key("composer-actions").gap(6.0).center_y();
-    if split_tools {
-        actions = actions.w_full().child(model_trigger).child(el().grow(1.0));
-    } else {
-        actions = actions
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
-            .child(el().grow(1.0))
-            .child(model_trigger);
-    }
-    if show_run_controls {
-        if can_send {
-            actions = actions.child(icon_tooltip(
-                Button::new("Queue")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| {
-                        if s.queue_composer_message() {
+        let attach_btn = icon_tooltip(
+            IconButton::new(&ICON_PAPERCLIP)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Attach files or images")
+                .on_press(|_: &mut AppState, tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "Attach images or files".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(options, |s: &mut AppState, result, tx| match result {
+                        Ok(Some(paths)) if !paths.is_empty() => {
+                            s.attach_files_from_paths(&paths);
+                            s.composer.focused = true;
                             tx.focus("composer-input", false);
                         }
-                    })
-                    .build(k)
-                    .h(CONTROL_H_TOOLBAR)
-                    .radius(k.radius.md),
-                "composer-queue-btn",
-                "Send after the current run",
-                Some("⇧⌘↩"),
+                        Ok(_) => {}
+                        Err(err) => {
+                            s.error_banner = Some(format!("Could not open file picker: {err}"));
+                        }
+                    });
+                })
+                .build(k),
+            "composer-attach",
+            "Attach files or images",
+            None,
+            Placement::Top,
+        );
+
+        // What the bar holds beside the model, so that its name is never cut to a fragment: with
+        // less room than this the tools get a row of their own.
+        let scale = k.ty.ui.size / 13.0;
+        let min_inline_width = 28.0 + 2.0 * ICON_TOOL + 2.0 + PLAN_ROOM * scale
+            + if has_text { ICON_TOOL } else { 0.0 }
+            + if show_permissions { PERMISSION_ROOM * scale } else { 0.0 }
+            + if s.composer_stashes.is_empty() { 0.0 } else { 86.0 * scale }
+            + if s.speech_listening { 90.0 } else { 0.0 }
+            + model_button_room(s, active, k)
+            + if show_run_controls { ROUND_ACTION + 6.0 } else { 0.0 }
+            + if show_run_controls && can_send { 70.0 * scale } else { 0.0 }
+            + ROUND_ACTION
+            + 6.0;
+        let split_tools = width < min_inline_width;
+        // The effort goes before the bar takes a second row; the tooltip still says it.
+        let compact_model = !split_tools && width < min_inline_width + 50.0;
+        let model_trigger = model_button(s, None, compact_model, k);
+
+        let mut tools = row()
+            .key("composer-tools")
+            .gap(4.0)
+            .center_y()
+            .child(attach_btn);
+
+        if cfg!(target_os = "macos") && s.speech_listening {
+            tools = tools.child(voice_listening_pill(
+                "composer-mic-btn",
+                s.speech_level,
+                width >= 550.0,
+                k,
+            ));
+        } else if cfg!(target_os = "macos") {
+            tools = tools.child(icon_tooltip(
+                IconButton::new(&ICON_MIC)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Large)
+                    .label("Dictate with macOS Speech")
+                    .on_press(|s: &mut AppState| s.toggle_speech_dictation())
+                    .build(k),
+                "composer-mic-btn",
+                "Voice dictation (macOS Speech)",
+                None,
                 Placement::Top,
             ));
         }
-        actions = actions.child(round_action_icon_btn(
-            "composer-stop",
-            RoundAction::Stop,
-            &ICON_STOP,
-            ("Stop generation", s.can_esc_stop().then_some("Esc ×2")),
-            false,
-            |s: &mut AppState| s.stop_active_thread(),
-            k,
-        ));
-    }
-    actions = actions.child(send_btn);
-    let action_row = if split_tools {
-        col().w_full().gap(6.0).child(tools).child(actions)
-    } else {
-        row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(tools)
-            .child(actions)
-    };
+
+        if has_text {
+            tools = tools.child(icon_tooltip(
+                IconButton::new(&ICON_STASH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Large)
+                    .label("Stash draft (⌘⌥S)")
+                    .on_press(|s: &mut AppState| {
+                        s.stash_current_composer_draft();
+                    })
+                    .build(k),
+                "composer-stash-btn",
+                "Stash draft",
+                Some("⌘⌥S"),
+                Placement::Top,
+            ));
+        }
+        if !s.composer_stashes.is_empty() {
+            let stash_count = s.composer_stashes.len();
+            tools = tools.child(
+                row()
+                    .key("composer-stash-menu-btn")
+                    .role("button")
+                    .label(format!("Stashed drafts ({stash_count})"))
+                    .h(CONTROL_H_TOOLBAR)
+                    .px(8.0)
+                    .gap(5.0)
+                    .radius(k.radius.md)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .fill(if s.composer_stash_menu_open {
+                        c.layer_02
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(|s: &mut AppState| s.toggle_composer_stash_menu())
+                    .child(icon(&ICON_STASHED, 13.0).color(c.icon_muted))
+                    .child(
+                        text(if width < 550.0 {
+                            stash_count.to_string()
+                        } else {
+                            format!("Stash {stash_count}")
+                        })
+                        .font(meta_medium_font(k))
+                        .color(c.text_muted),
+                    ),
+            );
+        }
+
+        if active.is_some() {
+            tools = tools.child(plan_button(None, plan_mode, k));
+        }
+        if show_permissions {
+            tools = tools.child(permission_button(s, None, runtime_mode, k));
+        }
+
+        let mut actions = row().key("composer-actions").gap(6.0).center_y();
+        if split_tools {
+            actions = actions.w_full().child(model_trigger).child(el().grow(1.0));
+        } else {
+            actions = actions
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(el().grow(1.0))
+                .child(model_trigger);
+        }
+        if show_run_controls {
+            if can_send {
+                actions = actions.child(icon_tooltip(
+                    Button::new("Queue")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            if s.queue_composer_message() {
+                                tx.focus("composer-input", false);
+                            }
+                        })
+                        .build(k)
+                        .h(CONTROL_H_TOOLBAR)
+                        .radius(k.radius.md),
+                    "composer-queue-btn",
+                    "Send after the current run",
+                    Some("⇧⌘↩"),
+                    Placement::Top,
+                ));
+            }
+            actions = actions.child(round_action_icon_btn(
+                "composer-stop",
+                RoundAction::Stop,
+                &ICON_STOP,
+                ("Stop generation", can_esc_stop.then_some("Esc ×2")),
+                false,
+                |s: &mut AppState| s.stop_active_thread(),
+                k,
+            ));
+        }
+        actions = actions.child(send_btn);
+        if split_tools {
+            col().w_full().gap(6.0).child(tools).child(actions)
+        } else {
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(tools)
+                .child(actions)
+        }
+    });
 
     if s.esc_stop_armed() {
         shell = shell.child(

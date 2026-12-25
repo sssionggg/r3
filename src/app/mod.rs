@@ -236,6 +236,10 @@ pub(crate) struct EntityIndexCache {
     pub waiting_on_user_count: usize,
     pub prs_cache_key: Option<(u64, u64)>,
     pub prs_waiting_count: usize,
+    pub pr_idx_rev: u64,
+    pub pr_by_num: HashMap<u64, Vec<usize>>,
+    pub side_chats_rev: u64,
+    pub side_chats_by_parent: HashMap<String, Vec<usize>>,
 }
 
 define_app_state! {
@@ -254,9 +258,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub auth_session: AuthSessionState,
     pub auth_access: AuthAccessSnapshot,
     pub peer_links: Vec<PeerLinkSummary>,
-    pub providers: Vec<ServerProvider>,
+    pub providers: crate::tracked::TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
-    pub model_capability_profiles: HashMap<String, Vec<ProviderOptionDescriptor>>,
+    pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub projects: crate::tracked::TrackedVec<ProjectShell>,
     pub threads: crate::tracked::TrackedVec<ThreadShell>,
     pub archived_threads: crate::tracked::TrackedVec<ThreadShell>,
@@ -271,6 +275,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     diff_thread: Option<String>,
     /// True when diff inputs changed while the Diff panel was hidden and `diff_state` still needs rebuilding.
     pub(super) diff_dirty: bool,
+    pub(crate) diff_dirty_counts: RefCell<Option<(usize, usize)>>,
     pub diff_scope: DiffScope,
     pub diff_commits: DiffCommits,
     pub files_find: panels::InlineFind<usize>,
@@ -1298,7 +1303,7 @@ impl AppState {
         self.auth_session = demo.auth_session;
         self.auth_access = demo.auth_access;
         self.peer_links = demo.peer_links;
-        self.providers = demo.providers;
+        self.providers = demo.providers.into();
         self.projects = demo.projects.into();
         self.scratch_workspace_root = Some("~/scratch".to_owned());
         self.threads = demo.threads.into();
@@ -2928,6 +2933,39 @@ impl AppState {
             cache.project_idx.get(project_id).copied()
         }?;
         self.projects.get(idx)
+    }
+
+    pub fn pr_entry_for(
+        &self,
+        repository: &str,
+        project_id: &str,
+        number: u64,
+    ) -> Option<&PullRequestEntry> {
+        let idx = {
+            let mut cache = self.entity_cache.borrow_mut();
+            let pr_rev = self.pull_requests.rev();
+            if cache.pr_idx_rev != pr_rev {
+                cache.pr_idx_rev = pr_rev;
+                cache.pr_by_num.clear();
+                for (i, e) in self.pull_requests.iter().enumerate() {
+                    cache.pr_by_num.entry(e.number).or_default().push(i);
+                }
+            }
+            let candidates = cache.pr_by_num.get(&number)?;
+            candidates.iter().copied().find(|&i| {
+                let Some(e) = self.pull_requests.get(i) else {
+                    return false;
+                };
+                if !repository.is_empty() && !e.repository.is_empty() {
+                    e.repository.eq_ignore_ascii_case(repository)
+                } else if !project_id.is_empty() && !e.project_id.is_empty() {
+                    e.project_id == project_id
+                } else {
+                    repository.is_empty() && e.repository.is_empty()
+                }
+            })
+        }?;
+        self.pull_requests.get(idx)
     }
 
     /// Whether `thread_id` is currently waiting for a freshly requested Git worktree to be created.

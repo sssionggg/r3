@@ -2,6 +2,8 @@
 
 
 
+use std::hash::{Hash, Hasher};
+
 use rune::{
     Color, Cursor, El, ScrollSpec, Tx, col, el, icon, row, text,
 };
@@ -14,12 +16,12 @@ use crate::protocol::{
     ResolvedThreadPr, ThreadShell, editor_display_label, middle_truncate,
 };
 use crate::ui::inspector::BranchPicker;
-use crate::ui::prs_issues_view::folded;
+use crate::ui::prs_issues_view::eq_folded;
 use crate::ui::theme::{
-    ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
-    ICON_CODE_EDITOR, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR, ICON_PR,
-    CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat,
-    elevate_floating, group_label, h_hairline, icon_tile, icon_tooltip, loading_spinner,
+    FastHasher, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
+    ICON_CHEVRON_UP, ICON_CODE_EDITOR, ICON_COMPOSE, ICON_DIFF, ICON_FOLDER_GIT, ICON_MONITOR,
+    ICON_PR, CONTROL_H_LG, ICON_PR_MERGED, ICON_WRENCH, SCROLL_FADE, TabStop as _, diff_stat,
+    elevate_floating, group_label, h_hairline, icon_tile, icon_tooltip, is_dark, loading_spinner,
     merged_color, meta_font, meta_medium_font, num, pr_look, pr_state_rank,
 };
 
@@ -45,23 +47,17 @@ pub(crate) fn pr_health_visual(
     k: &Kit,
 ) -> (&'static rune::Icon, Color, &'static str) {
     let c = &k.c;
-    let key = format!("{}#{}", pr.repository, pr.number);
-    let detail = s
-        .active_pr_view
-        .as_ref()
-        .filter(|v| v.key.eq_ignore_ascii_case(&key))
-        .or_else(|| s.cached_pr_views.get(&key))
-        .and_then(|v| v.detail.as_ref());
-    let entry = s.pull_requests.iter().find(|e| {
-        e.number == pr.number
-            && if !pr.repository.is_empty() && !e.repository.is_empty() {
-                e.repository.eq_ignore_ascii_case(&pr.repository)
-            } else if !pr.project_id.is_empty() && !e.project_id.is_empty() {
-                e.project_id == pr.project_id
-            } else {
-                pr.repository.is_empty() && e.repository.is_empty()
-            }
-    });
+    let detail = if s.active_pr_view.is_some() || !s.cached_pr_views.is_empty() {
+        let key = format!("{}#{}", pr.repository, pr.number);
+        s.active_pr_view
+            .as_ref()
+            .filter(|v| v.key.eq_ignore_ascii_case(&key))
+            .or_else(|| s.cached_pr_views.get(&key))
+            .and_then(|v| v.detail.as_ref())
+    } else {
+        None
+    };
+    let entry = s.pr_entry_for(&pr.repository, &pr.project_id, pr.number);
     let link_snap = thread
         .into_iter()
         .flat_map(|t| t.pull_requests.iter())
@@ -91,17 +87,15 @@ pub(crate) fn pr_health_visual(
         _ => {}
     }
 
-    let mergeability = folded(
-        detail
-            .map(|d| d.mergeability.as_str())
-            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-            .or_else(|| {
-                entry
-                    .map(|e| e.mergeability.as_str())
-                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-            })
-            .or_else(|| link_snap.and_then(|sn| sn.mergeability.as_deref())),
-    );
+    let mergeability = detail
+        .map(|d| d.mergeability.as_str())
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+        .or_else(|| {
+            entry
+                .map(|e| e.mergeability.as_str())
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+        })
+        .or_else(|| link_snap.and_then(|sn| sn.mergeability.as_deref()));
     let detail_checks = detail.and_then(|d| {
         if d.checks.is_empty() {
             None
@@ -121,51 +115,47 @@ pub(crate) fn pr_health_visual(
             Some("passing")
         }
     });
-    let checks = folded(
-        detail_checks
-            .or_else(|| entry.and_then(|e| e.checks_state.as_deref()))
-            .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
-            .or(pr.checks_state.as_deref()),
-    );
-    let review = folded(
-        detail
-            .and_then(|d| d.review_decision.as_deref())
-            .or_else(|| entry.and_then(|e| e.review_decision.as_deref()))
-            .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
-            .or(pr.review_decision.as_deref()),
-    );
+    let checks = detail_checks
+        .or_else(|| entry.and_then(|e| e.checks_state.as_deref()))
+        .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
+        .or(pr.checks_state.as_deref());
+    let review = detail
+        .and_then(|d| d.review_decision.as_deref())
+        .or_else(|| entry.and_then(|e| e.review_decision.as_deref()))
+        .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
+        .or(pr.review_decision.as_deref());
 
     let merge_queue = detail
         .and_then(|d| d.merge_queue.as_ref())
         .or_else(|| entry.and_then(|e| e.merge_queue.as_ref()));
-    if mergeability == "conflicting" {
+    if eq_folded(mergeability, "conflicting") {
         return (&ICON_ALERT_TRIANGLE, c.danger.fg, "Conflicts");
     }
     if merge_queue.is_some_and(|mq| mq.is_unmergeable()) {
         return (&ICON_ALERT_TRIANGLE, c.danger.fg, "Merge queue blocked");
     }
-    if review == "changes-requested" {
+    if eq_folded(review, "changes-requested") {
         return (&ICON_PR, c.danger.fg, "Changes requested");
     }
-    if matches!(checks.as_str(), "failing" | "failure" | "error") {
+    if eq_folded(checks, "failing") || eq_folded(checks, "failure") || eq_folded(checks, "error") {
         return (&ICON_PR, c.danger.fg, "Checks failing");
     }
     if merge_queue.is_some() {
         return (&ICON_PR_MERGED, c.info.fg, "Queued to merge");
     }
-    if mergeability == "behind" {
+    if eq_folded(mergeability, "behind") {
         return (&ICON_PR, c.warning.fg, "Behind base");
     }
-    if checks == "pending" {
+    if eq_folded(checks, "pending") {
         return (&ICON_PR, c.warning.fg, "Checks pending");
     }
-    if review == "review-required" {
+    if eq_folded(review, "review-required") {
         return (&ICON_PR, c.warning.fg, "Review needed");
     }
-    if mergeability == "blocked" {
+    if eq_folded(mergeability, "blocked") {
         return (&ICON_PR, c.warning.fg, "Blocked");
     }
-    if review == "approved" {
+    if eq_folded(review, "approved") {
         return (&ICON_PR, c.success.fg, "Ready to merge");
     }
     (&ICON_PR, c.success.fg, "Open")
@@ -305,6 +295,103 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         return None;
     }
     let thr = s.active_thread()?;
+    let preparing_wt = s.is_active_thread_preparing_worktree();
+    let branch_open = !preparing_wt && s.thread_card_menu == Some(ThreadCardMenu::Branch);
+    if branch_open {
+        return Some(build_thread_workspace_card(s, thr, preparing_wt, true, true, k));
+    }
+    let primary_editor = s.primary_editor_id();
+    let wt_setup_failed = preparing_wt
+        && s.active_worktree_setup()
+            .is_some_and(|snap| snap.phase == "failed");
+    let branch_label_owned = if preparing_wt {
+        Some(s.preparing_worktree_branch_label())
+    } else {
+        None
+    };
+    let branch_raw = branch_label_owned.as_deref().unwrap_or_else(|| {
+        s.vcs_status
+            .as_ref()
+            .and_then(|status| status.ref_name.as_deref())
+            .or(thr.branch.as_deref())
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or("No branch")
+    });
+    let (changes_base_label, ins, del) = s.resolved_vcs_changes();
+    let linked_prs = thr.active_pull_requests();
+    let branch_pr = s.vcs_pull_request();
+    let mut vh = FastHasher::new();
+    is_dark(k).hash(&mut vh);
+    thr.id.hash(&mut vh);
+    s.threads.rev().hash(&mut vh);
+    s.archived_threads.rev().hash(&mut vh);
+    s.pull_requests.rev().hash(&mut vh);
+    s.environment.label.hash(&mut vh);
+    primary_editor.hash(&mut vh);
+    preparing_wt.hash(&mut vh);
+    wt_setup_failed.hash(&mut vh);
+    branch_raw.hash(&mut vh);
+    changes_base_label.hash(&mut vh);
+    ins.hash(&mut vh);
+    del.hash(&mut vh);
+    std::mem::discriminant(&s.thread_card_menu).hash(&mut vh);
+    if let Some(m) = s.thread_card_menu {
+        std::mem::discriminant(&m).hash(&mut vh);
+    }
+    if let Some(pr) = branch_pr.as_ref() {
+        (1u8, pr.number, pr.repository.as_str(), pr.state.as_deref(), pr.is_draft).hash(&mut vh);
+        let (ic, col, lbl) = pr_health_visual(s, Some(thr), pr, k);
+        (ic.name, col.r.to_bits(), col.g.to_bits(), col.b.to_bits(), col.a.to_bits(), lbl)
+            .hash(&mut vh);
+    } else {
+        0u8.hash(&mut vh);
+    }
+    s.vcs_status
+        .as_ref()
+        .and_then(|st| st.pr.as_ref())
+        .map(|p| p.state.as_str())
+        .hash(&mut vh);
+    linked_prs.len().hash(&mut vh);
+    for pr in &linked_prs {
+        let (ic, col, lbl) = pr_health_visual(s, Some(thr), pr, k);
+        (
+            pr.number,
+            pr.repository.as_str(),
+            ic.name,
+            col.r.to_bits(),
+            col.g.to_bits(),
+            col.b.to_bits(),
+            col.a.to_bits(),
+            lbl,
+        )
+            .hash(&mut vh);
+    }
+    let mut exp_xor = 0u64;
+    for g in &s.thread_card_expanded_pr_groups {
+        let mut gh = FastHasher::new();
+        g.hash(&mut gh);
+        exp_xor ^= gh.finish();
+    }
+    (s.thread_card_expanded_pr_groups.len(), exp_xor).hash(&mut vh);
+    let side_chats = s.thread_side_chats(&thr.id);
+    side_chats.len().hash(&mut vh);
+    for sc in &side_chats {
+        (sc.id.as_str(), sc.title.as_str(), sc.is_busy()).hash(&mut vh);
+    }
+    let card_ver = vh.finish();
+    Some(crate::ui::custom::memo("thread-workspace-card", card_ver, || {
+        build_thread_workspace_card(s, thr, preparing_wt, false, false, k)
+    }))
+}
+
+fn build_thread_workspace_card(
+    s: &AppState,
+    thr: &ThreadShell,
+    preparing_wt: bool,
+    branch_open: bool,
+    set_root_key: bool,
+    k: &Kit,
+) -> El {
     let c = &k.c;
 
     let env_label = if s.environment.label.trim().is_empty() {
@@ -315,7 +402,6 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     let primary_editor = s.primary_editor_id();
     let editor_label = editor_display_label(&primary_editor).to_owned();
 
-    let preparing_wt = s.is_active_thread_preparing_worktree();
     let wt_setup_failed = preparing_wt
         && s.active_worktree_setup()
             .is_some_and(|snap| snap.phase == "failed");
@@ -449,7 +535,6 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     let mut git_section = col().w_full().px(8.0).py(8.0).gap(2.0);
 
     // Row 4: Branch switcher (or live worktree creation status while provisioning)
-    let branch_open = !preparing_wt && s.thread_card_menu == Some(ThreadCardMenu::Branch);
     git_section = git_section.child(if preparing_wt {
         row()
             .key("card-branch-toggle")
@@ -643,7 +728,6 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     );
 
     let mut card_col = col()
-        .key("thread-workspace-card")
         .w_full()
         // In a short window the lists give up height before the card runs off the page.
         .shrink()
@@ -655,6 +739,9 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         .child(top_section)
         .child(h_hairline(k))
         .child(git_section);
+    if set_root_key {
+        card_col = card_col.key("thread-workspace-card");
+    }
 
     if !linked_prs.is_empty() {
         // Group linked PRs cleanly by state (Open -> Draft -> Merged -> Closed, newest #number first)
@@ -923,7 +1010,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         );
     }
 
-    Some(elevate_floating(card_col, k))
+    elevate_floating(card_col, k)
 }
 
 #[cfg(test)]

@@ -1368,16 +1368,37 @@ impl AppState {
     }
 
     pub fn thread_side_chats(&self, parent_thread_id: &str) -> Vec<&ThreadShell> {
-        let mut list: Vec<&ThreadShell> = self
-            .threads
-            .iter()
-            .filter(|t| {
-                t.deleted_at.is_none()
-                    && t.is_side_chat()
-                    && t.parent_thread_id() == Some(parent_thread_id)
-            })
+        let indices: Vec<usize> = {
+            let mut cache = self.entity_cache.borrow_mut();
+            let t_rev = self.threads.rev();
+            if cache.side_chats_rev != t_rev {
+                cache.side_chats_rev = t_rev;
+                cache.side_chats_by_parent.clear();
+                for (i, t) in self.threads.iter().enumerate() {
+                    if t.deleted_at.is_none()
+                        && t.is_side_chat()
+                        && let Some(parent) = t.parent_thread_id()
+                    {
+                        cache
+                            .side_chats_by_parent
+                            .entry(parent.to_owned())
+                            .or_default()
+                            .push(i);
+                    }
+                }
+            }
+            match cache.side_chats_by_parent.get(parent_thread_id) {
+                Some(v) => v.clone(),
+                None => return Vec::new(),
+            }
+        };
+        let mut list: Vec<&ThreadShell> = indices
+            .into_iter()
+            .filter_map(|i| self.threads.get(i))
             .collect();
-        self.rank_side_chats(&mut list);
+        if list.len() > 1 {
+            self.rank_side_chats(&mut list);
+        }
         list
     }
 
@@ -4360,14 +4381,19 @@ impl AppState {
         }
         let (mut diff_ins, mut diff_del) = (0usize, 0usize);
         if self.diff_dirty {
-            if let Some(raw_patch) = self.active_diff_patch() {
-                for line in patch_lines(raw_patch).lines() {
-                    if line.starts_with('+') && !line.starts_with("+++") {
-                        diff_ins += 1;
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        diff_del += 1;
+            if let Some(cached) = *self.diff_dirty_counts.borrow() {
+                (diff_ins, diff_del) = cached;
+            } else {
+                if let Some(raw_patch) = self.active_diff_patch() {
+                    for line in patch_lines(raw_patch).lines() {
+                        if line.starts_with('+') && !line.starts_with("+++") {
+                            diff_ins += 1;
+                        } else if line.starts_with('-') && !line.starts_with("---") {
+                            diff_del += 1;
+                        }
                     }
                 }
+                *self.diff_dirty_counts.borrow_mut() = Some((diff_ins, diff_del));
             }
         } else {
             for f in self.diff_state.files() {
@@ -5191,6 +5217,7 @@ impl AppState {
     /// Defers full diff parsing while the Diff panel is hidden so thread switches and timeline
     /// events don't parse unified diffs nobody is looking at.
     pub(super) fn mark_diff_dirty(&mut self) {
+        *self.diff_dirty_counts.borrow_mut() = None;
         if self.is_diff_visible() {
             self.rebuild_diff_state();
             return;
@@ -5208,6 +5235,7 @@ impl AppState {
 
     pub fn rebuild_diff_state(&mut self) {
         self.diff_dirty = false;
+        *self.diff_dirty_counts.borrow_mut() = None;
         let same_thread = self.diff_thread == self.selected_thread;
         if !same_thread || self.selected_thread.is_none() {
             self.reset_panel_searches();

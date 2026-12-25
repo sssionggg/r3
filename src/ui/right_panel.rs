@@ -50,7 +50,7 @@ fn surface_tab_meta(
             (&ICON_LINK, c.icon_muted, "Linked PRs".to_owned(), false)
         }
         RightPanelSurfaceKind::SideChat { thread_id, title } => {
-            let shell = s.all_threads_iter().find(|t| t.id == *thread_id);
+            let shell = s.thread_by_id(thread_id);
             let live_title = shell
                 .map(|t| t.title.as_str())
                 .filter(|t| !t.trim().is_empty())
@@ -62,7 +62,7 @@ fn surface_tab_meta(
         RightPanelSurfaceKind::Subagent {
             thread_id, title, ..
         } => {
-            let shell = s.all_threads_iter().find(|t| t.id == *thread_id);
+            let shell = s.thread_by_id(thread_id);
             let live_rec = s.subagent_record_for_child(thread_id);
             let raw_title = shell
                 .map(|t| t.title.as_str())
@@ -937,102 +937,152 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
     let active_id = panel.and_then(|p| p.active_surface_id.as_deref());
     let maximized = s.is_right_panel_maximized();
 
-    let mut tabs_strip = row()
-        .key("rp-tab-strip")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(2.0)
-        .center_y()
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .scroll_edge_fade(SCROLL_FADE)
-        .scroll_margin(SCROLL_FADE);
+    let tab_ver = {
+        use std::hash::{Hash, Hasher};
+        let mut vh = crate::ui::theme::FastHasher::new();
+        is_dark(k).hash(&mut vh);
+        k.ty.small.size.to_bits().hash(&mut vh);
+        s.right_panel_add_menu_open.hash(&mut vh);
+        active_id.hash(&mut vh);
+        surfaces.len().hash(&mut vh);
+        for surf in surfaces {
+            surf.id.hash(&mut vh);
+            match &surf.kind {
+                RightPanelSurfaceKind::Diff => 0u8.hash(&mut vh),
+                RightPanelSurfaceKind::Files => 1u8.hash(&mut vh),
+                RightPanelSurfaceKind::PullRequest(pr) => {
+                    (2u8, pr.number, pr.state.as_deref(), pr.is_draft).hash(&mut vh);
+                }
+                RightPanelSurfaceKind::LinkedPullRequests => 3u8.hash(&mut vh),
+                RightPanelSurfaceKind::SideChat { thread_id, title } => {
+                    let shell = s.thread_by_id(thread_id);
+                    (
+                        4u8,
+                        thread_id.as_str(),
+                        title.as_str(),
+                        shell.map(|t| t.title.as_str()),
+                        shell.is_some_and(ThreadShell::is_busy),
+                    )
+                        .hash(&mut vh);
+                }
+                RightPanelSurfaceKind::Subagent { thread_id, title, .. } => {
+                    let shell = s.thread_by_id(thread_id);
+                    let live_rec = s.subagent_record_for_child(thread_id);
+                    (
+                        5u8,
+                        thread_id.as_str(),
+                        title.as_str(),
+                        shell.map(|t| t.title.as_str()),
+                        live_rec.and_then(|r| r.title.as_deref()),
+                        s.is_thread_effectively_busy(thread_id),
+                    )
+                        .hash(&mut vh);
+                }
+                RightPanelSurfaceKind::Terminal => 6u8.hash(&mut vh),
+                RightPanelSurfaceKind::Browser => 7u8.hash(&mut vh),
+                RightPanelSurfaceKind::Details => 8u8.hash(&mut vh),
+            }
+        }
+        vh.finish()
+    };
 
-    for surf in surfaces {
-        let is_active = active_id == Some(surf.id.as_str());
-        let (ic, ic_color, title, is_busy) = surface_tab_meta(s, surf, k);
-        let id_act = surf.id.clone();
-        let id_close = surf.id.clone();
+    let tabs_strip = crate::ui::custom::memo("rp-tab-strip", tab_ver, || {
+        let mut tabs_strip = row()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .center_y()
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE)
+            .scroll_margin(SCROLL_FADE);
 
-        let close_tab_btn = icon_tooltip(
-            close_icon_btn(20.0, "Close tab", k)
-                .hover_fill(c.layer_04)
-                .opacity(if is_active { 1.0 } else { 0.7 })
+        for surf in surfaces {
+            let is_active = active_id == Some(surf.id.as_str());
+            let (ic, ic_color, title, is_busy) = surface_tab_meta(s, surf, k);
+            let id_act = surf.id.clone();
+            let id_close = surf.id.clone();
+
+            let close_tab_btn = icon_tooltip(
+                close_icon_btn(20.0, "Close tab", k)
+                    .hover_fill(c.layer_04)
+                    .opacity(if is_active { 1.0 } else { 0.7 })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.right_panel_close_surface(&id_close);
+                        s.apply_pending_layout_effects(tx);
+                    }),
+                format!("rp-tab-close/{}", surf.id),
+                "Close tab",
+                None,
+                Placement::Bottom,
+            );
+
+            let mut tab_btn = row()
+                .key(format!("rp-tab/{}", surf.id))
+                .role("button")
+                .label(format!("Switch to {title}"))
+                .h(24.0)
+                .pl(7.0)
+                .pr(2.0)
+                .gap(4.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .fill(if is_active {
+                    c.layer_02
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(c.layer_02)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.right_panel_close_surface(&id_close);
+                    s.right_panel_activate_surface(&id_act);
                     s.apply_pending_layout_effects(tx);
-                }),
-            format!("rp-tab-close/{}", surf.id),
-            "Close tab",
+                })
+                .child(icon(ic, 12.0).color(if is_active {
+                    ic_color
+                } else {
+                    ic_color.alpha(0.7)
+                }))
+                .child(
+                    text(title)
+                        .font(if is_active {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if is_active {
+                            c.text_base
+                        } else {
+                            c.text_muted
+                        }),
+                );
+            if is_busy {
+                tab_btn = tab_btn.child(status_dot(c.text_accent));
+            }
+            tab_btn = tab_btn.child(close_tab_btn);
+            tabs_strip = tabs_strip.child(tab_btn);
+        }
+
+        tabs_strip.child(icon_tooltip(
+            IconButton::new(&ICON_PLUS)
+                .label("Open something else")
+                .control_size(ControlSize::Small)
+                .variant(if s.right_panel_add_menu_open {
+                    IconButtonVariant::Contrast
+                } else {
+                    IconButtonVariant::GhostMuted
+                })
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    crate::ui::native_menus::open_right_panel_add_menu(s, tx);
+                })
+                .build(k),
+            "rp-add-toggle",
+            "Open something else",
             None,
             Placement::Bottom,
-        );
-
-        let mut tab_btn = row()
-            .key(format!("rp-tab/{}", surf.id))
-            .role("button")
-            .label(format!("Switch to {title}"))
-            .h(24.0)
-            .pl(7.0)
-            .pr(2.0)
-            .gap(4.0)
-            .radius(6.0)
-            .center_y()
-            .cursor(Cursor::Pointer)
-            .fill(if is_active {
-                c.layer_02
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover_fill(c.layer_02)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                s.right_panel_activate_surface(&id_act);
-                s.apply_pending_layout_effects(tx);
-            })
-            .child(icon(ic, 12.0).color(if is_active {
-                ic_color
-            } else {
-                ic_color.alpha(0.7)
-            }))
-            .child(
-                text(title)
-                    .font(if is_active {
-                        k.ty.small_medium
-                    } else {
-                        k.ty.small
-                    })
-                    .color(if is_active {
-                        c.text_base
-                    } else {
-                        c.text_muted
-                    }),
-            );
-        if is_busy {
-            tab_btn = tab_btn.child(status_dot(c.text_accent));
-        }
-        tab_btn = tab_btn.child(close_tab_btn);
-        tabs_strip = tabs_strip.child(tab_btn);
-    }
-
-    tabs_strip = tabs_strip.child(icon_tooltip(
-        IconButton::new(&ICON_PLUS)
-            .label("Open something else")
-            .control_size(ControlSize::Small)
-            .variant(if s.right_panel_add_menu_open {
-                IconButtonVariant::Contrast
-            } else {
-                IconButtonVariant::GhostMuted
-            })
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                crate::ui::native_menus::open_right_panel_add_menu(s, tx);
-            })
-            .build(k),
-        "rp-add-toggle",
-        "Open something else",
-        None,
-        Placement::Bottom,
-    ));
+        ))
+    });
 
     let active_surface = s.active_right_panel_surface();
     let inline_side_chat = match active_surface.map(|surf| &surf.kind) {

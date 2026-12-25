@@ -1536,8 +1536,19 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     }
     let c = &k.c;
     let dark = is_dark(k);
-    let items = s.active_timeline();
-    let user_positions = turn_starts(items);
+    let items_tracked = s.selected_thread.as_deref().and_then(|id| s.timelines.get(id));
+    let items: &[TimelineItem] = items_tracked.map_or(&[], |v| v.as_slice());
+    let items_struct_rev = items_tracked.map(|v| {
+        if v.last()
+            .is_some_and(|it| !matches!(it, TimelineItem::UserMessage { .. }))
+        {
+            (v.slice_rev(v.len().saturating_sub(1)), v.len())
+        } else {
+            (v.rev(), v.len())
+        }
+    });
+    let thread_id_for_turns = s.selected_thread.as_deref().unwrap_or_default();
+    let user_positions = cached_turn_starts(thread_id_for_turns, items, items_struct_rev);
     let chat_k = chat_kit(s, k);
     let feed_w = (stage_w - gutter - lane)
         .min(crate::ui::custom::chat_column_w())
@@ -1547,7 +1558,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     // history never changes containers or loses the viewport's anchor.
     let feed = if !items.is_empty() {
         let turns_list = virtual_turns(
-            s, items, &user_positions, None, s.active_timeline_scroll_key(), feed_w, Rc::clone(&chat_k),
+            s, items, items_struct_rev, &user_positions, None, s.active_timeline_scroll_key(), feed_w, Rc::clone(&chat_k),
         );
         let mut wrap = col()
             .key("timeline-content")
@@ -2026,6 +2037,97 @@ fn turn_starts(items: &[TimelineItem]) -> Vec<usize> {
         .collect()
 }
 
+fn cached_turn_starts(
+    thread_id: &str,
+    items: &[TimelineItem],
+    items_struct_rev: Option<(u64, usize)>,
+) -> Rc<Vec<usize>> {
+    let Some((rev, len)) = items_struct_rev else {
+        return Rc::new(turn_starts(items));
+    };
+    type Entry = ((u64, u64, usize), Rc<Vec<usize>>);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = (fnv1a_str(thread_id), rev, len);
+    CACHE.with_borrow_mut(|entries| {
+        if let Some((_, cached)) = entries.iter().find(|(k, _)| *k == key) {
+            return Rc::clone(cached);
+        }
+        let built = Rc::new(turn_starts(items));
+        if entries.len() >= 8 {
+            entries.remove(0);
+        }
+        entries.push((key, Rc::clone(&built)));
+        built
+    })
+}
+
+fn cached_virtual_turn_rows(
+    thread_id: &str,
+    items: &[TimelineItem],
+    items_struct_rev: Option<(u64, usize)>,
+    user_positions: &[usize],
+    show_load_earlier: bool,
+    compact_chat: bool,
+) -> (Rc<Vec<TimelineVirtualRow>>, u64) {
+    let build = || {
+        let mut vrows: Vec<TimelineVirtualRow> = Vec::with_capacity(user_positions.len() + 2);
+        if show_load_earlier {
+            vrows.push(TimelineVirtualRow::LoadEarlier);
+        }
+        let orphan_end = user_positions.first().copied().unwrap_or(items.len());
+        if orphan_end > 0 {
+            vrows.push(TimelineVirtualRow::OrphanLead(orphan_end));
+        }
+        for (pos_idx, &turn_start) in user_positions.iter().enumerate() {
+            let turn_end = user_positions
+                .get(pos_idx + 1)
+                .copied()
+                .unwrap_or(items.len());
+            vrows.push(TimelineVirtualRow::Turn {
+                start: turn_start,
+                end: turn_end,
+                id: items[turn_start].id().to_owned(),
+                is_last: pos_idx + 1 == user_positions.len(),
+            });
+        }
+        let mut key_ver_h = crate::ui::theme::FastHasher::new();
+        compact_chat.hash(&mut key_ver_h);
+        thread_id.hash(&mut key_ver_h);
+        for vr in &vrows {
+            match vr {
+                TimelineVirtualRow::LoadEarlier => 0u8.hash(&mut key_ver_h),
+                TimelineVirtualRow::OrphanLead(_) => 1u8.hash(&mut key_ver_h),
+                TimelineVirtualRow::Turn { id, .. } => {
+                    2u8.hash(&mut key_ver_h);
+                    id.hash(&mut key_ver_h);
+                }
+            }
+        }
+        (Rc::new(vrows), key_ver_h.finish())
+    };
+    let Some((rev, len)) = items_struct_rev else {
+        return build();
+    };
+    type Entry = ((u64, u64, usize, bool, bool), Rc<Vec<TimelineVirtualRow>>, u64);
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let key = (fnv1a_str(thread_id), rev, len, show_load_earlier, compact_chat);
+    CACHE.with_borrow_mut(|entries| {
+        if let Some((_, rows, ver)) = entries.iter().find(|(k, _, _)| *k == key) {
+            return (Rc::clone(rows), *ver);
+        }
+        let (rows, ver) = build();
+        if entries.len() >= 8 {
+            entries.remove(0);
+        }
+        entries.push((key, Rc::clone(&rows), ver));
+        (rows, ver)
+    })
+}
+
 pub(super) fn popout_turns(
     s: &AppState,
     thread_id: &str,
@@ -2034,10 +2136,21 @@ pub(super) fn popout_turns(
     feed_w: f32,
     k: &Kit,
 ) -> El {
+    let items_struct_rev = s.timelines.get(thread_id).map(|v| {
+        if v.last()
+            .is_some_and(|it| !matches!(it, TimelineItem::UserMessage { .. }))
+        {
+            (v.slice_rev(v.len().saturating_sub(1)), v.len())
+        } else {
+            (v.rev(), v.len())
+        }
+    });
+    let positions = cached_turn_starts(thread_id, items, items_struct_rev);
     virtual_turns(
         s,
         items,
-        &turn_starts(items),
+        items_struct_rev,
+        &positions,
         Some(thread_id),
         scroll_key.to_owned(),
         feed_w,
@@ -2047,9 +2160,11 @@ pub(super) fn popout_turns(
 
 /// Each window reads its own live slice when Rune materializes a row. Only the main
 /// timeline owns history pagination, the sticky prompt and minimap visibility.
+#[allow(clippy::too_many_arguments)]
 fn virtual_turns(
     s: &AppState,
     items: &[TimelineItem],
+    items_struct_rev: Option<(u64, usize)>,
     user_positions: &[usize],
     popout: Option<&str>,
     scroll_root_key: String,
@@ -2063,41 +2178,14 @@ fn virtual_turns(
     let show_load_earlier = popout.is_none()
         && s.active_thread_history()
             .is_some_and(|h| (h.has_more || h.loading || h.error.is_some()) && !items.is_empty());
-    let mut vrows: Vec<TimelineVirtualRow> = Vec::with_capacity(user_positions.len() + 2);
-    if show_load_earlier {
-        vrows.push(TimelineVirtualRow::LoadEarlier);
-    }
-    let orphan_end = user_positions.first().copied().unwrap_or(items.len());
-    if orphan_end > 0 {
-        vrows.push(TimelineVirtualRow::OrphanLead(orphan_end));
-    }
-    for (pos_idx, &turn_start) in user_positions.iter().enumerate() {
-        let turn_end = user_positions
-            .get(pos_idx + 1)
-            .copied()
-            .unwrap_or(items.len());
-        vrows.push(TimelineVirtualRow::Turn {
-            start: turn_start,
-            end: turn_end,
-            id: items[turn_start].id().to_owned(),
-            is_last: pos_idx + 1 == user_positions.len(),
-        });
-    }
-
-    let mut key_ver_h = crate::ui::theme::FastHasher::new();
-    s.persisted.compact_chat.hash(&mut key_ver_h);
-    thread_id.hash(&mut key_ver_h);
-    for vr in &vrows {
-        match vr {
-            TimelineVirtualRow::LoadEarlier => 0u8.hash(&mut key_ver_h),
-            TimelineVirtualRow::OrphanLead(_) => 1u8.hash(&mut key_ver_h),
-            TimelineVirtualRow::Turn { id, .. } => {
-                2u8.hash(&mut key_ver_h);
-                id.hash(&mut key_ver_h);
-            }
-        }
-    }
-    let key_ver = key_ver_h.finish();
+    let (rows_rc, key_ver) = cached_virtual_turn_rows(
+        thread_id,
+        items,
+        items_struct_rev,
+        user_positions,
+        show_load_earlier,
+        s.persisted.compact_chat,
+    );
     let mut global_ih = crate::ui::theme::FastHasher::new();
     hash_timeline_global_interactive_state(s, &mut global_ih);
     let global_interactive = global_ih.finish();
@@ -2106,8 +2194,7 @@ fn virtual_turns(
     } else {
         s.active_timeline_row_height_hint
     };
-    let row_count = vrows.len();
-    let rows_rc = Rc::new(vrows);
+    let row_count = rows_rc.len();
     let rows_key = Rc::clone(&rows_rc);
     let rows_build = Rc::clone(&rows_rc);
     let rows_vis = Rc::clone(&rows_rc);

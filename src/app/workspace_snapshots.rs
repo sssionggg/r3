@@ -553,7 +553,7 @@ mod tests {
         }]
         .into();
         s.selected_thread = Some("thr-1".to_owned());
-        s.providers = vec![antigravity_provider(None)];
+        s.providers = vec![antigravity_provider(None)].into();
         s
     }
 
