@@ -174,11 +174,13 @@ impl AppState {
         if !self.connection.is_live() {
             return;
         }
-        self.loading_threads.insert(thread_id.to_owned());
         if is_side_chat {
-            self.send_live(ClientCommand::SubscribeSideThread(thread_id.to_owned()));
-        } else if self.send_live(ClientCommand::ReloadThread(thread_id.to_owned())) {
-            self.thread_sequences.remove(thread_id);
+            self.subscribe_side_thread(thread_id, true);
+        } else {
+            self.loading_threads.insert(thread_id.to_owned());
+            if self.send_live(ClientCommand::ReloadThread(thread_id.to_owned())) {
+                self.thread_sequences.remove(thread_id);
+            }
         }
     }
 
@@ -3302,6 +3304,11 @@ impl AppState {
             self.threads.retain(|t| t.id != tid);
             self.archived_threads.retain(|t| t.id != tid);
             self.timelines.remove(&tid);
+            self.timeline_lru.retain(|id| id != &tid);
+            self.timeline_run_ids.remove(&tid);
+            self.thread_history.remove(&tid);
+            self.thread_subagents.remove(&tid);
+            self.thread_sequences.remove(&tid);
             if self.selected_thread.as_deref() == Some(tid.as_str()) {
                 self.composer_citations.clear();
                 self.leave_removed_thread();

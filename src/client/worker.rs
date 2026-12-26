@@ -447,18 +447,22 @@ pub(super) fn worker_loop(
                         if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
                             && s.ws.is_some()
                             && s.thread_sub_id.is_none()
+                            && s.subscribe_thread(&thread_id, Some(seq)).is_err()
                         {
-                            let _ = s.subscribe_thread(&thread_id, Some(seq));
+                            s.ws = None;
+                            s.schedule_reconnect();
                         }
                     }
                     Err(err) => {
                         sink.emit(ClientEvent::ThreadPrefetchFailed(thread_id.clone()));
-                        if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str()) {
-                            if s.ws.is_some() {
+                        if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
+                            && s.thread_sub_id.is_none()
+                        {
+                            if s.ws.is_some() && s.subscribe_thread(&thread_id, None).is_ok() {
                                 // Mirror Electron `boundedThreadSnapshotHttp.ts`: any HTTP error
                                 // leaves the initial snapshot to the live WebSocket subscription.
-                                let _ = s.subscribe_thread(&thread_id, None);
                             } else {
+                                s.ws = None;
                                 if s.reconnect_at.is_none() {
                                     s.reconnect_at = Some(Instant::now());
                                 }
@@ -1013,14 +1017,14 @@ pub(super) fn worker_loop(
                     if let Some(s) = session.as_ref()
                         && !thread_ids.is_empty()
                     {
-                        let to_fetch: Vec<String> = thread_ids
-                            .into_iter()
-                            .filter(|tid| {
-                                !s.thread_sequences.contains_key(tid)
-                                    && in_flight_thread_http.insert(tid.clone())
-                            })
-                            .take(8)
-                            .collect();
+                        let mut to_fetch = Vec::new();
+                        for tid in thread_ids {
+                            if to_fetch.len() < 8 && in_flight_thread_http.insert(tid.clone()) {
+                                to_fetch.push(tid);
+                            } else if !in_flight_thread_http.contains(&tid) {
+                                sink.emit(ClientEvent::ThreadPrefetchFailed(tid));
+                            }
+                        }
                         if !to_fetch.is_empty() {
                             let agent = s.agent.clone();
                             let base_url = s.base_url.clone();
@@ -1047,12 +1051,17 @@ pub(super) fn worker_loop(
                                 }
                             });
                         }
+                    } else {
+                        for tid in thread_ids {
+                            sink.emit(ClientEvent::ThreadPrefetchFailed(tid));
+                        }
                     }
                 }
                 ClientCommand::PrefetchThreadSnapshot(thread_id) => {
                     const MAX_IN_FLIGHT_HOVER_PREFETCHES: usize = 4;
-                    if let Some(s) = session.as_ref()
-                        && !s.thread_sequences.contains_key(&thread_id)
+                    if in_flight_thread_http.contains(&thread_id) {
+                        // Already fetching this thread; let that completion notify the UI.
+                    } else if let Some(s) = session.as_ref()
                         && in_flight_thread_http.len() < MAX_IN_FLIGHT_HOVER_PREFETCHES
                     {
                         spawn_bounded_thread_http_fetch(
@@ -1182,14 +1191,9 @@ pub(super) fn worker_loop(
                     if let Some(s) = session.as_mut() {
                         s.subscribed_thread_id = Some(thread_id.clone());
                         if let Some(seq) = after_sequence {
-                            s.thread_sequences
-                                .entry(thread_id.clone())
-                                .and_modify(|cur| *cur = (*cur).max(seq))
-                                .or_insert(seq);
-                        }
-                        let effective_after = after_sequence
-                            .or_else(|| s.thread_sequences.get(&thread_id).copied());
-                        if let Some(seq) = effective_after {
+                            // Resume incrementally only when `AppState` explicitly holds a
+                            // hydrated timeline up to `seq`.
+                            s.thread_sequences.insert(thread_id.clone(), seq);
                             if s.ws.is_none() || s.subscribe_thread(&thread_id, Some(seq)).is_err()
                             {
                                 load_and_subscribe_thread_inner(
@@ -1206,10 +1210,11 @@ pub(super) fn worker_loop(
                                 );
                             }
                         } else {
-                            // Cold open: prefer non-blocking gzip-compressed HTTP `/bounded`
-                            // (10–25x smaller over T3 Connect relay than uncompressed WS JSON),
-                            // deduplicating against any in-flight hover/pointer-down prefetch,
-                            // then attach WS with `afterSequence` (falling back to WS on error).
+                            // Cold open or post-eviction reload: `AppState` holds no local
+                            // timeline for this thread, so forget any stale worker sequence and
+                            // fetch a fresh gzip-compressed HTTP `/bounded` snapshot (deduplicating
+                            // against any in-flight prefetch), then attach WS with `afterSequence`.
+                            s.thread_sequences.remove(&thread_id);
                             if let Some(old_id) = s.thread_sub_id.take() {
                                 s.interrupt_stream(old_id);
                             }
@@ -1819,12 +1824,15 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
-                ClientCommand::SubscribeSideThread(thread_id) => {
+                ClientCommand::SubscribeSideThread {
+                    thread_id,
+                    after_sequence,
+                } => {
                     if let Some(s) = session.as_mut() {
                         load_and_subscribe_thread_inner(
                             s,
                             &thread_id,
-                            None,
+                            after_sequence,
                             Some((
                                 &relay_agent,
                                 &mut latest_cloud_client_token,
@@ -3898,20 +3906,17 @@ fn load_and_subscribe_thread_inner(
 ) {
     // Always record the target thread before fetching so WS fallback and auto-reconnect
     // immediately restore this thread even if the initial snapshot hits a transient blip.
-    let effective_after = if is_side_chat {
+    if is_side_chat {
         session.desired_side_threads.insert(thread_id.to_owned());
-        after_sequence.or_else(|| session.thread_sequences.get(thread_id).copied())
     } else {
         session.subscribed_thread_id = Some(thread_id.to_owned());
-        if let Some(seq) = after_sequence {
-            session
-                .thread_sequences
-                .entry(thread_id.to_owned())
-                .and_modify(|s| *s = (*s).max(seq))
-                .or_insert(seq);
-        }
-        after_sequence
-    };
+    }
+    if let Some(seq) = after_sequence {
+        session.thread_sequences.insert(thread_id.to_owned(), seq);
+    } else {
+        session.thread_sequences.remove(thread_id);
+    }
+    let effective_after = after_sequence;
 
     // Fast path: when the persistent WebSocket is live, subscribe directly without blocking
     // `worker_loop` on a separate HTTP GET. `orchestration.subscribeThread` streams the same
@@ -3932,6 +3937,10 @@ fn load_and_subscribe_thread_inner(
         Ok(detail) => {
             let seq = detail.snapshot_sequence;
             session.thread_sequences.insert(thread_id.to_owned(), seq);
+            sink.emit(ClientEvent::ThreadSequenceUpdated {
+                thread_id: thread_id.to_owned(),
+                sequence: seq,
+            });
             emit_thread_projection(
                 &session.environment_id,
                 thread_id,

@@ -1294,10 +1294,7 @@ impl AppState {
                 ClientCommand::SelectThread(thread_id)
             });
             if let Some(stid) = self.active_right_panel_thread_id().map(str::to_owned) {
-                if !self.timelines.contains_key(&stid) {
-                    self.loading_threads.insert(stid.clone());
-                }
-                self.send_live(ClientCommand::SubscribeSideThread(stid));
+                self.subscribe_side_thread(&stid, false);
             }
         }
         self.sync_active_workspace();
