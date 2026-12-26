@@ -1671,8 +1671,12 @@ pub(super) fn render_lab_group_header(
             .truncate()
     };
 
+    // Left chevron hit zone inside `hdr_btn` (`pl(6) + chevron(11) + half of gap(7)`).
+    const GROUP_CHEVRON_HIT_X: f32 = 20.0;
+
     let gid_ctx = group_id.clone();
     let ak_ctx = more_anchor_key.clone();
+    let has_group_id = !group_id.is_empty();
     let mut hdr_btn = row()
         .key(format!("group/{collapse_id}"))
         .role("button")
@@ -1692,12 +1696,18 @@ pub(super) fn render_lab_group_header(
         .center_y()
         .cursor(Cursor::Pointer)
         .hover_fill(c.layer_02)
-        .on_press(move |s: &mut AppState| {
-            if s.renaming_group.is_none() {
-                s.toggle_group_collapsed(&toggle_id);
-            }
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            let on_title = tx
+                .press_point()
+                .is_some_and(|p| p.x > GROUP_CHEVRON_HIT_X);
+            let defer = has_group_id
+                && s.can("orchestration:operate")
+                && tx.press_clicks() > 0
+                && on_title;
+            s.press_group_header(&toggle_id, defer, tx);
         })
         .on_secondary_press(move |s: &mut AppState, p, tx| {
+            s.cancel_pending_group_toggle(tx);
             if !gid_ctx.is_empty() {
                 crate::ui::native_menus::open_group_menu(
                     s,
@@ -1736,6 +1746,7 @@ pub(super) fn render_lab_group_header(
     }
 
     if can_operate && !renaming && !group_id.is_empty() {
+        let cid_dbl = collapse_id.to_owned();
         let member_count = members.len();
         let drag_title = display_title.clone();
         let drag_payload_data = SidebarThreadDrag {
@@ -1748,6 +1759,12 @@ pub(super) fn render_lab_group_header(
             project_title: String::new(),
         };
         hdr_btn = hdr_btn
+            .on_double_press(move |s: &mut AppState, tx: &mut Tx| {
+                if tx.press_point().is_none_or(|p| p.x > GROUP_CHEVRON_HIT_X) {
+                    s.cancel_pending_group_toggle(tx);
+                    s.start_rename_group(&cid_dbl);
+                }
+            })
             .on_drag_payload(move |s: &AppState| {
                 (s.can("orchestration:operate") && s.renaming_group.is_none())
                     .then(|| DragPayload::new(drag_payload_data.clone()))
@@ -1766,7 +1783,8 @@ pub(super) fn render_lab_group_header(
                     &preview_k,
                 )
             })
-            .on_payload_drag_start(|s: &mut AppState, payload, _| {
+            .on_payload_drag_start(|s: &mut AppState, payload, tx| {
+                s.cancel_pending_group_toggle(tx);
                 if let Some(d) = payload.downcast_ref::<SidebarThreadDrag>() {
                     s.start_sidebar_thread_drag(d.clone());
                 }

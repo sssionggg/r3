@@ -308,6 +308,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub scoped_project_id: Option<String>,
     pub project_scope_menu_open: bool,
     pub collapsed_groups: HashSet<String>,
+    /// Deferred single-click group collapse `(collapse_id, due_clock_secs)`, cancelled when a
+    /// second click completes a double-click to rename.
+    pub(crate) pending_group_toggle: Option<(String, f64)>,
     pub snoozed_shelf_open: bool,
     pub settled_shelf_open: bool,
     pub settled_visible_limit: usize = 25,

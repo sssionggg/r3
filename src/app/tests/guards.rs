@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 pub(super) use super::harness::{
     click, command, commands, live, press, runtime, settle, sized, write,
 };
-use super::harness::{connected_state, forget, pick_popup, right_click, shows_text};
+use super::harness::{connected_state, forget, pick_popup, rect_of, right_click, shows_text, test_thread};
 use super::*;
 use crate::client::{ClientCommand, RuntimeKey, ServerBridge};
 use crate::protocol::{ThreadChange, ThreadGroup};
@@ -572,6 +572,205 @@ fn a_group_without_a_header_is_not_renamed_out_of_sight() {
     settled.toggle_settle_group("grp");
     settled.start_rename_group("grp");
     assert!(settled.renaming_group.is_none() && !settled.rename_group_input.focused);
+}
+
+#[test]
+fn double_clicking_a_group_title_renames_it_without_changing_collapse_state() {
+    let (mut state, sent) = live();
+    split_group(&mut state);
+    let mut rt = runtime(state);
+    forget(&sent);
+
+    let click_at = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    };
+
+    // 1. Fast double-click on an expanded group title: never collapses mid-click, opens inline
+    //    rename focused, commits to all members, and keeps the group expanded.
+    let (gx, gy) = rt.find("group/active:grp").expect("active group header");
+    click_at(&mut rt, gx, gy);
+    rt.step_headless(0.10);
+    assert!(
+        !rt.state.collapsed_groups.contains("active:grp"),
+        "title click 1 should wait before collapsing so double-click has no flicker or scroll jump"
+    );
+    click_at(&mut rt, gx, gy);
+    settle(&mut rt);
+    assert_eq!(rt.state.renaming_group.as_deref(), Some("active:grp"));
+    assert!(rt.find(&group_rename_key("active:grp")).is_some());
+    assert!(!rt.state.collapsed_groups.contains("active:grp"));
+    assert!(rt.state.pending_group_toggle.is_none());
+
+    type_text(&mut rt, "Double Clicked");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(!rt.state.collapsed_groups.contains("active:grp"));
+    let names: Vec<_> = rt
+        .state
+        .threads
+        .iter()
+        .filter_map(|t| t.group.as_ref().filter(|g| g.id == "grp").map(|g| g.name.clone()))
+        .collect();
+    assert_eq!(names, ["Double Clicked", "Double Clicked"]);
+    let group_cmds: Vec<_> = sent_to_server(&sent)
+        .into_iter()
+        .filter(|c| matches!(c, ClientCommand::SetThreadGroup { group: Some(g), .. } if g.id == "grp" && g.name == "Double Clicked"))
+        .collect();
+    assert_eq!(group_cmds.len(), 2, "every group member should receive SetThreadGroup");
+
+    // 2. Single-clicking the chevron collapses immediately (0ms), and double-clicking the title
+    //    of a collapsed group renames it while keeping it collapsed.
+    let rect = rect_of(&rt, "group/active:grp").expect("active group rect");
+    let chevron = (rect.0 + 10.0, rect.1 + rect.3 * 0.5);
+    click_at(&mut rt, chevron.0, chevron.1);
+    rt.step_headless(1.0 / 60.0);
+    assert!(
+        rt.state.collapsed_groups.contains("active:grp"),
+        "clicking the chevron must collapse immediately"
+    );
+
+    let (cx, cy) = rt.find("group/active:grp").expect("collapsed group header");
+    click_at(&mut rt, cx, cy);
+    rt.step_headless(0.10);
+    assert!(rt.state.collapsed_groups.contains("active:grp"));
+    click_at(&mut rt, cx, cy);
+    settle(&mut rt);
+    assert_eq!(rt.state.renaming_group.as_deref(), Some("active:grp"));
+    assert!(rt.state.collapsed_groups.contains("active:grp"));
+    type_text(&mut rt, "Still Folded");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(rt.state.collapsed_groups.contains("active:grp"));
+    assert!(rt.state.existing_thread_groups().iter().any(|g| g.name == "Still Folded"));
+
+    // 3. Slow double-click (past the 220ms defer window, still within the 500ms double-click
+    //    interval) restores the prior collapse state and still opens rename.
+    let (px, py) = rt.find("group/pinned:grp").expect("pinned group header");
+    click_at(&mut rt, px, py);
+    rt.step_headless(1.0 / 60.0);
+    assert!(
+        !rt.state.collapsed_groups.contains("pinned:grp"),
+        "title click 1 should defer collapse while waiting for a possible second click"
+    );
+    rt.step_headless(0.25);
+    assert!(
+        rt.state.collapsed_groups.contains("pinned:grp"),
+        "deferred single-click should collapse once the disambiguation window elapses"
+    );
+    click_at(&mut rt, px, py);
+    settle(&mut rt);
+    assert_eq!(rt.state.renaming_group.as_deref(), Some("pinned:grp"));
+    assert!(
+        !rt.state.collapsed_groups.contains("pinned:grp"),
+        "second click of a slow double-click should restore prior expanded state"
+    );
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(!rt.state.collapsed_groups.contains("pinned:grp"));
+
+    // 4. Double-clicking the chevron toggles twice without starting rename.
+    let pin_rect = rect_of(&rt, "group/pinned:grp").expect("pinned group rect");
+    let pin_chev = (pin_rect.0 + 10.0, pin_rect.1 + pin_rect.3 * 0.5);
+    click_at(&mut rt, pin_chev.0, pin_chev.1);
+    rt.step_headless(0.05);
+    assert!(rt.state.collapsed_groups.contains("pinned:grp"));
+    click_at(&mut rt, pin_chev.0, pin_chev.1);
+    settle(&mut rt);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(!rt.state.collapsed_groups.contains("pinned:grp"));
+}
+
+#[test]
+fn double_clicking_a_group_title_is_blocked_when_read_only() {
+    let (mut state, _sent) = live();
+    split_group(&mut state);
+    state.auth_session.authenticated = true;
+    state.auth_session.permissions = Some(vec![]);
+    state.auth_session.scopes = Some(vec![]);
+    assert!(!state.can("orchestration:operate"));
+    let mut rt = runtime(state);
+
+    let (gx, gy) = rt.find("group/active:grp").expect("active group header");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.step_headless(1.0 / 60.0);
+    assert!(
+        rt.state.collapsed_groups.contains("active:grp"),
+        "read-only single-click toggles immediately without deferral"
+    );
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    settle(&mut rt);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(!rt.state.collapsed_groups.contains("active:grp"));
+}
+
+#[test]
+fn double_clicking_an_expanded_group_at_bottom_of_scrolled_sidebar_renames_it() {
+    let mut state = AppState::new_with_fixtures();
+    let project_id = state.projects[0].id.clone();
+    state.threads.clear();
+    for i in 0..24 {
+        state.threads.push(ThreadShell {
+            updated_at: format!("2026-12-26T12:{:02}:00Z", 59 - i),
+            ..test_thread(&format!("thr-pad-{i:02}"), &project_id, &format!("Pad thread {i}"))
+        });
+    }
+    let bottom_group = ThreadGroup {
+        id: "grp-bottom".to_owned(),
+        name: "Bottom Group".to_owned(),
+    };
+    for i in 0..3 {
+        state.threads.push(ThreadShell {
+            updated_at: format!("2026-12-26T11:{:02}:00Z", 30 - i),
+            group: Some(Box::new(bottom_group.clone())),
+            ..test_thread(&format!("thr-bot-{i}"), &project_id, &format!("Bottom member {i}"))
+        });
+    }
+    state.select_thread("thr-pad-00".to_owned());
+
+    let mut rt = sized(state, 1280.0, 620.0);
+    let (cx, cy) = rt.find("lab-sidebar-body").expect("sidebar scroll viewport");
+    for _ in 0..30 {
+        rt.wheel(cx, cy, -180.0);
+        rt.step_headless(1.0 / 60.0);
+    }
+    settle(&mut rt);
+
+    let (gx, gy) = rt
+        .find("group/active:grp-bottom")
+        .expect("bottom group header visible after scrolling to bottom");
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(0.08);
+    // Header stays at the same vertical position under the cursor instead of clamping downward.
+    let (_, after_y) = rt
+        .find("group/active:grp-bottom")
+        .expect("bottom group header still mounted");
+    assert_eq!(
+        after_y, gy,
+        "bottom group header must not shift vertically before the second click"
+    );
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    settle(&mut rt);
+
+    assert_eq!(rt.state.renaming_group.as_deref(), Some("active:grp-bottom"));
+    assert!(!rt.state.collapsed_groups.contains("active:grp-bottom"));
+    type_text(&mut rt, "Renamed At Bottom");
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.renaming_group.is_none());
+    assert!(
+        rt.state
+            .existing_thread_groups()
+            .iter()
+            .any(|g| g.id == "grp-bottom" && g.name == "Renamed At Bottom")
+    );
 }
 
 // Dialogs and shortcuts
