@@ -1129,6 +1129,7 @@ impl AppState {
         }
         self.thread_completed_unseen.contains(&thread.id)
             || (self.selected_thread.as_deref() != Some(thread.id.as_str())
+                && !self.is_side_chat_actively_visible(&thread.id)
                 && self.completed_after_last_visit(thread))
     }
 
@@ -1150,14 +1151,12 @@ impl AppState {
     }
 
     pub fn is_side_chat_done_unseen(&self, side: &ThreadShell) -> bool {
-        if side.is_busy()
-            || side.needs_attention()
-            || side.is_archived()
-            || self.is_side_chat_actively_visible(&side.id)
-        {
+        if side.is_working_or_waiting() || side.needs_attention() || side.is_archived() {
             return false;
         }
-        self.thread_completed_unseen.contains(&side.id) || self.completed_after_last_visit(side)
+        self.thread_completed_unseen.contains(&side.id)
+            || (!self.is_side_chat_actively_visible(&side.id)
+                && self.completed_after_last_visit(side))
     }
 
     pub fn should_prefetch_thread(&self, thread_id: &str) -> bool {

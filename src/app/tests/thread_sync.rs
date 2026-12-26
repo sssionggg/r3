@@ -484,3 +484,162 @@ fn mark_unread_shortcut_toggles_read_state_and_respects_guards() {
     pop.frame(harness::TICK);
     assert!(!pop.state.is_thread_unread(row(&pop.state, A)));
 }
+
+#[test]
+fn side_chat_can_be_marked_unread_via_context_menus_and_shortcut() {
+    const SIDE: &str = "thr-side-chat-unread";
+    let (mut state, sent) = state();
+    let mut side = row(&state, A).clone();
+    side.id = SIDE.to_owned();
+    side.title = "Split PR 3796".to_owned();
+    side.status = "completed".to_owned();
+    side.latest_run_id = Some("run-side-1".into());
+    side.latest_run_completed_at = Some(DONE_AT.into());
+    side.last_visited_at = Some("2026-12-24T00:00:00Z".into());
+    side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        parent_thread_id: Some(A.to_owned()),
+        root_thread_id: Some(A.to_owned()),
+        side_chat: Some(true),
+        ..Default::default()
+    }));
+    state.threads.push(side);
+    state.collapsed_side_chat_parents.remove(A);
+
+    let mut rt = harness::runtime(state);
+    harness::settle(&mut rt);
+    forget(&sent);
+
+    let side_row_key = format!("sidebar-side-chat/{SIDE}");
+    assert!(rt.find(&side_row_key).is_some(), "nested side chat row should render");
+    assert!(!rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)));
+
+    // 1. Right-clicking the sidebar side chat row opens its menu and marks it unread.
+    harness::right_click(&mut rt, &side_row_key);
+    let menu = rt.popup_menu().expect("sidebar side chat context menu");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread menu entry on side chat");
+    assert_eq!(mark_item.title, "Mark unread");
+    harness::pick_popup(&mut rt, "mark-unread");
+
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, ThreadChange::MarkUnread);
+    assert!(rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)));
+    assert!(rt.state.is_thread_unread(row(&rt.state, SIDE)));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked side chat unread"));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+    harness::settle(&mut rt);
+
+    // 2. Right-clicking again toggles it back to read.
+    harness::right_click(&mut rt, &side_row_key);
+    let menu = rt.popup_menu().expect("sidebar side chat context menu while unread");
+    let mark_item = menu
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            rune::PopupEntry::Item(it) if it.id() == "mark-unread" => Some(it),
+            _ => None,
+        })
+        .expect("mark-unread menu entry while unread");
+    assert_eq!(mark_item.title, "Mark read");
+    harness::pick_popup(&mut rt, "mark-unread");
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(changes[0].1, ThreadChange::Visit { opened: false, .. }));
+    assert!(!rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Marked side chat read"));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+    harness::settle(&mut rt);
+
+    // 3. Open the side chat in the right panel: right-clicking its tab marks it unread AND
+    //    the unread indicator stays visible even while the side chat is actively open.
+    rt.update(|s, tx| {
+        s.open_side_chat_from_sidebar(SIDE);
+        s.apply_pending_layout_effects(tx);
+    });
+    harness::settle(&mut rt);
+    assert!(rt.state.is_side_chat_actively_visible(SIDE));
+    forget(&sent);
+
+    let tab_key = format!("rp-tab/side-chat:{SIDE}");
+    assert!(rt.find(&tab_key).is_some(), "right-panel side chat tab should render");
+    harness::right_click(&mut rt, &tab_key);
+    harness::pick_popup(&mut rt, "mark-unread");
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, ThreadChange::MarkUnread);
+    assert!(
+        rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)),
+        "explicitly marked unread side chat must stay unread while open in the right panel"
+    );
+    assert!(rt.state.is_thread_unread(row(&rt.state, SIDE)));
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+    harness::settle(&mut rt);
+
+    // 4. Focusing the side chat composer makes ⇧⌘U and Command Palette target the side chat.
+    let shortcut = harness::key_ev(rune::Key::Command('u'), true, true, false);
+    rt.update(|s, _| {
+        s.side_chat_composers.entry(SIDE.to_owned()).or_default().focused = true;
+    });
+    harness::settle(&mut rt);
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("palette command while side chat composer focused");
+    assert_eq!(item.title, "Mark side chat read");
+    assert_eq!(item.shortcut, Some("⇧⌘U"));
+
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert!(matches!(changes[0].1, ThreadChange::Visit { opened: false, .. }));
+    assert!(!rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+
+    // Maximizing the right panel on the side chat also routes ⇧⌘U and palette to the side chat.
+    rt.update(|s, _| {
+        s.side_chat_composers.entry(SIDE.to_owned()).or_default().focused = false;
+        s.toggle_right_panel_maximized();
+    });
+    harness::settle(&mut rt);
+    assert!(rt.state.is_right_panel_maximized());
+    let item = rt
+        .state
+        .palette_items()
+        .into_iter()
+        .find(|it| it.id == "cmd-mark-unread")
+        .expect("palette command while side chat maximized");
+    assert_eq!(item.title, "Mark side chat unread");
+    rt.key(shortcut.clone());
+    harness::settle(&mut rt);
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, ThreadChange::MarkUnread);
+    assert!(rt.state.is_side_chat_done_unseen(row(&rt.state, SIDE)));
+    assert!(!rt.state.is_thread_unread(row(&rt.state, A)));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+
+    // Restoring split view and focusing the main composer routes ⇧⌘U back to parent thread A.
+    rt.update(|s, tx| {
+        s.toggle_right_panel_maximized();
+        tx.focus("composer-input", false);
+    });
+    harness::settle(&mut rt);
+    rt.key(shortcut);
+    harness::settle(&mut rt);
+    let changes = told(&sent);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1, ThreadChange::MarkUnread);
+    assert!(rt.state.is_thread_unread(row(&rt.state, A)));
+    finish(&mut rt.state, &changes[0].0, Ok(()));
+}
