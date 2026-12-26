@@ -499,3 +499,135 @@ fn per_turn_memo_hash_isolates_unrelated_turns() {
         "state changes on turn B must invalidate turn B's memo"
     );
 }
+
+#[test]
+fn timeline_and_cache_eviction_drop_thread_sequences_and_idle_cache_never_skips_open_sequences() {
+    use crate::protocol::CachedThreadPage;
+
+    let mut state = AppState::new_with_fixtures();
+    state.connection = ConnectionState::Connected {
+        base_url: "http://127.0.0.1:3773".to_owned(),
+        ws_live: true,
+    };
+    state.environment.environment_id = "env-mem-seq".to_owned();
+    state.timelines.clear();
+    state.timeline_lru.clear();
+    state.thread_history.clear();
+    state.thread_sequences.clear();
+    state.cached_thread_pages.clear();
+    state.cached_thread_page_order.clear();
+    state.threads.clear();
+
+    // 1. Evicting beyond the 24-thread LRU cap drops `thread_sequences` for evicted threads.
+    for i in 0..27usize {
+        let tid = format!("thr-seq-{i}");
+        state.threads.push(test_thread(&tid, "proj-1", &format!("Thread {i}")));
+        state
+            .timelines
+            .insert(tid.clone(), vec![user_msg(&format!("u-{i}"), "hello")]);
+        state.thread_sequences.insert(tid.clone(), 100 + i as u64);
+        state.touch_timeline_lru(&tid);
+    }
+    state.selected_thread = Some("thr-seq-0".to_owned());
+    state.prune_timelines();
+    assert!(
+        !state.timelines.contains_key("thr-seq-1"),
+        "oldest unpinned thread must be evicted"
+    );
+    assert!(
+        !state.thread_sequences.contains_key("thr-seq-1"),
+        "evicted thread must not retain a stale thread_sequences cursor"
+    );
+    assert_eq!(state.thread_sequences.get("thr-seq-0"), Some(&100));
+
+    // 2. An off-screen IdleThreadSnapshotCached for a thread STILL hydrated in `timelines` must
+    //    not advance `thread_sequences` when `page` is not applied into `timelines`.
+    let newer_offscreen = Arc::new(CachedThreadPage {
+        snapshot_sequence: 999,
+        items: vec![
+            user_msg("u-26", "hello"),
+            assistant_msg("a-26-new", "new reply while off-screen"),
+        ],
+        ..CachedThreadPage::default()
+    });
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-mem-seq".to_owned(),
+        thread_id: "thr-seq-26".to_owned(),
+        page: newer_offscreen,
+    });
+    assert_eq!(
+        state.thread_sequences.get("thr-seq-26"),
+        Some(&126),
+        "dropped off-screen cached page must not advance thread_sequences past hydrated timeline"
+    );
+
+    // 3. Memory warning drops unpinned timelines, cached pages, and their thread_sequences while
+    //    preserving the pinned active thread's sequence.
+    state.store_cached_thread_page(
+        "thr-cached-only".to_owned(),
+        Arc::new(CachedThreadPage {
+            snapshot_sequence: 55,
+            items: vec![user_msg("u-c", "cached")],
+            ..CachedThreadPage::default()
+        }),
+    );
+    state.thread_sequences.insert("thr-cached-only".to_owned(), 55);
+    let mut tx = rune::Tx::default();
+    let _ = state.handle_memory_warning(&mut tx);
+    assert!(state.timelines.contains_key("thr-seq-0"));
+    assert_eq!(state.thread_sequences.get("thr-seq-0"), Some(&100));
+    assert!(!state.thread_sequences.contains_key("thr-seq-26"));
+    assert!(!state.thread_sequences.contains_key("thr-cached-only"));
+
+    // 4. Newer IdleThreadSnapshotCached landing on an open thread with loaded earlier history
+    //    preserves both the earlier pages and any pending optimistic `local-*` user message.
+    state.timelines.insert(
+        "thr-seq-0".to_owned(),
+        vec![
+            user_msg("u-earlier", "Earlier turn"),
+            user_msg("u-0", "hello"),
+            user_msg("local-opt-1", "Optimistic follow-up"),
+        ],
+    );
+    state.thread_history.insert(
+        "thr-seq-0".to_owned(),
+        ThreadHistoryState {
+            has_more: true,
+            cursor: Some("cur-oldest".to_owned()),
+            loading: false,
+            error: None,
+            loaded_earlier_pages: 1,
+        },
+    );
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-mem-seq".to_owned(),
+        thread_id: "thr-seq-0".to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 105,
+            items: vec![
+                user_msg("u-0", "hello"),
+                assistant_msg("a-0", "Fresh reply"),
+            ],
+            history_cursor: Some("cur-bounded".to_owned()),
+            has_more_history: true,
+            ..CachedThreadPage::default()
+        }),
+    });
+    assert_eq!(state.thread_sequences.get("thr-seq-0"), Some(&105));
+    let ids: Vec<&str> = state
+        .timelines
+        .get("thr-seq-0")
+        .unwrap()
+        .iter()
+        .map(TimelineItem::id)
+        .collect();
+    assert_eq!(ids, vec!["u-earlier", "u-0", "a-0", "local-opt-1"]);
+    assert_eq!(
+        state
+            .thread_history
+            .get("thr-seq-0")
+            .and_then(|h| h.cursor.as_deref()),
+        Some("cur-oldest"),
+        "merged snapshot must preserve oldest pagination cursor"
+    );
+}

@@ -864,6 +864,17 @@ pub(super) fn handle_rpc_success(
                 let after_seq = parsed_projection
                     .then(|| val.get("sequence").and_then(Value::as_u64))
                     .flatten();
+                if let Some(seq) = after_seq {
+                    session
+                        .thread_sequences
+                        .entry(tid.clone())
+                        .and_modify(|s| *s = (*s).max(seq))
+                        .or_insert(seq);
+                    sink.emit(ClientEvent::ThreadSequenceUpdated {
+                        thread_id: tid.clone(),
+                        sequence: seq,
+                    });
+                }
                 sink.emit(ClientEvent::ThreadLaunched(tid.clone()));
                 if session.ws.is_some() {
                     let _ = session.subscribe_thread(&tid, after_seq);
@@ -1972,6 +1983,10 @@ pub(super) fn spawn_thread_snapshot_refresh(
     let sink = sink.clone();
     thread::spawn(move || {
         if let Ok(detail) = fetch_thread(&agent, &base_url, &auth, &tid) {
+            sink.emit(ClientEvent::ThreadSequenceUpdated {
+                thread_id: tid.clone(),
+                sequence: detail.snapshot_sequence,
+            });
             emit_thread_projection(
                 &environment,
                 &tid,
@@ -2007,8 +2022,8 @@ pub(super) fn handle_thread_stream_item(
         });
     }
     match kind.as_str() {
-        "snapshot" => {
-            if let Ok(mut snap) = serde_json::from_value::<ThreadDetailSnapshot>(val) {
+        "snapshot" => match serde_json::from_value::<ThreadDetailSnapshot>(val) {
+            Ok(mut snap) => {
                 snap.projection.restore_deduped_bodies();
                 if !thread_id.is_empty() {
                     session
@@ -2030,7 +2045,12 @@ pub(super) fn handle_thread_stream_item(
                     sink,
                 );
             }
-        }
+            Err(err) => {
+                sink.emit(ClientEvent::Error(format!(
+                    "Invalid thread snapshot: {err}"
+                )));
+            }
+        },
         "event" => {
             let Some(ev) = val.get("event") else {
                 return;

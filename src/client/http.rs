@@ -1410,6 +1410,10 @@ pub(super) fn commit_connected_session(
     if let Some((tid, detail)) = preloaded_initial_thread {
         let seq = detail.snapshot_sequence;
         next_session.thread_sequences.insert(tid.clone(), seq);
+        sink.emit(ClientEvent::ThreadSequenceUpdated {
+            thread_id: tid.clone(),
+            sequence: seq,
+        });
         emit_thread_projection(
             &next_session.environment_id,
             &tid,

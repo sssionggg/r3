@@ -1509,6 +1509,104 @@ impl AppState {
         *self.scroll_restore_guard.borrow_mut() = Some(thread_id.to_owned());
     }
 
+    /// Applies an authoritative bounded timeline snapshot into live `AppState` while preserving
+    /// any pending optimistic `local-*` user messages and any previously loaded earlier history
+    /// pages. Returns `true` when the resulting timeline is non-empty.
+    pub(super) fn apply_timeline_snapshot(
+        &mut self,
+        thread_id: &str,
+        mut items: Vec<TimelineItem>,
+        run_ids: HashMap<String, String>,
+        history_cursor: Option<String>,
+        has_more_history: bool,
+    ) -> bool {
+        // Preserve any optimistic `local-{msg_id}` user message not yet echoed in this
+        // snapshot so a concurrent load never erases a prompt the user just sent.
+        if let Some(existing) = self.timelines.get(thread_id) {
+            let pending_locals: Vec<TimelineItem> = existing
+                .iter()
+                .filter(|it| it.id().starts_with("local-"))
+                .filter(|local_it| match local_it {
+                    TimelineItem::UserMessage {
+                        message_id, text, ..
+                    } => !items.iter().any(|inc| {
+                        matches!(
+                            inc,
+                            TimelineItem::UserMessage {
+                                message_id: inc_mid,
+                                text: inc_text,
+                                ..
+                            } if (!message_id.is_empty() && inc_mid == message_id)
+                                || inc_text == text
+                        )
+                    }),
+                    _ => false,
+                })
+                .cloned()
+                .collect();
+            items.extend(pending_locals);
+        }
+        let prev_history = self.thread_history.get(thread_id).cloned();
+        let preserve_earlier = prev_history
+            .as_ref()
+            .is_some_and(|h| h.loaded_earlier_pages > 0)
+            && has_more_history;
+
+        let merged_prefix: Option<Vec<TimelineItem>> = if preserve_earlier
+            && let Some(existing) = self.timelines.get(thread_id)
+            && !existing.is_empty()
+        {
+            let incoming_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
+            items
+                .iter()
+                .find_map(|inc| existing.iter().position(|it| it.id() == inc.id()))
+                .map(|pos| {
+                    existing[..pos]
+                        .iter()
+                        .filter(|it| !incoming_ids.contains(it.id()))
+                        .cloned()
+                        .collect()
+                })
+        } else {
+            None
+        };
+        if let Some(mut merged) = merged_prefix {
+            merged.extend(items);
+            self.timelines.insert(thread_id.to_owned(), merged);
+            self.timeline_run_ids
+                .entry(thread_id.to_owned())
+                .or_default()
+                .extend(run_ids);
+            if let Some(mut kept) = prev_history {
+                kept.loading = false;
+                self.thread_history.insert(thread_id.to_owned(), kept);
+            }
+        } else {
+            self.timelines.insert(thread_id.to_owned(), items);
+            self.timeline_run_ids.insert(thread_id.to_owned(), run_ids);
+            self.thread_history.insert(
+                thread_id.to_owned(),
+                ThreadHistoryState {
+                    has_more: has_more_history && history_cursor.is_some(),
+                    cursor: history_cursor,
+                    loading: false,
+                    ..ThreadHistoryState::default()
+                },
+            );
+        }
+        self.touch_timeline_lru(thread_id);
+        self.prune_timelines();
+        self.prune_answer_drafts(thread_id);
+        if let Some(subs) = self.thread_subagents.get(thread_id).cloned()
+            && let Some(tl) = self.timelines.get_mut(thread_id)
+        {
+            crate::protocol::reconcile_subagent_items(tl, &subs);
+        }
+        self.timelines
+            .get(thread_id)
+            .is_some_and(|tl| !tl.is_empty())
+    }
+
     /// Moves pre-extracted timeline items, run IDs, history pagination, queued runs, active run,
     /// run stops, and steered message IDs from a compact `CachedThreadPage` into live thread state.
     /// Returns `true` when the hydrated timeline is non-empty.
@@ -1532,18 +1630,12 @@ impl AppState {
             ..
         } = page;
         self.upsert_projection_meta(thread_id, shell_hint.map(|s| *s), subagents);
-        let has_items = !items.is_empty();
-        self.timelines.insert(thread_id.to_owned(), items);
-        self.touch_timeline_lru(thread_id);
-        self.timeline_run_ids.insert(thread_id.to_owned(), run_ids);
-        self.thread_history.insert(
-            thread_id.to_owned(),
-            ThreadHistoryState {
-                has_more: has_more_history && history_cursor.is_some(),
-                cursor: history_cursor,
-                loading: false,
-                ..ThreadHistoryState::default()
-            },
+        let has_items = self.apply_timeline_snapshot(
+            thread_id,
+            items,
+            run_ids,
+            history_cursor,
+            has_more_history,
         );
         if queued_runs.is_empty() {
             self.queued_runs.remove(thread_id);
@@ -1559,8 +1651,40 @@ impl AppState {
         for id in steered_message_ids {
             self.steered_message_ids.insert(id);
         }
-        self.prune_timelines();
         has_items
+    }
+
+    /// Subscribes a side chat, subagent, or popout thread using an incremental `afterSequence`
+    /// cursor only when `AppState` holds a hydrated timeline (and never when `force_snapshot`
+    /// requests a full reload).
+    pub(super) fn subscribe_side_thread(&mut self, thread_id: &str, force_snapshot: bool) -> bool {
+        if !self.connection.is_live() || self.draft_threads.contains(thread_id) {
+            return false;
+        }
+        let after_sequence = if force_snapshot {
+            self.thread_sequences.remove(thread_id);
+            None
+        } else {
+            self.try_hydrate_thread_from_cache(thread_id).or_else(|| {
+                self.timelines
+                    .contains_key(thread_id)
+                    .then(|| self.thread_sequences.get(thread_id).copied())
+                    .flatten()
+            })
+        };
+        if self.timelines.contains_key(thread_id) {
+            self.touch_timeline_lru(thread_id);
+            self.prune_timelines();
+        }
+        let needs_loading = force_snapshot || !self.timelines.contains_key(thread_id);
+        let sent = self.send_live(ClientCommand::SubscribeSideThread {
+            thread_id: thread_id.to_owned(),
+            after_sequence,
+        });
+        if sent && needs_loading {
+            self.loading_threads.insert(thread_id.to_owned());
+        }
+        sent
     }
 
     pub(super) fn touch_timeline_lru(&mut self, thread_id: &str) {
@@ -1615,6 +1739,9 @@ impl AppState {
                 self.timeline_run_ids.remove(&evict);
                 self.thread_history.remove(&evict);
                 self.thread_subagents.remove(&evict);
+                if !self.cached_thread_pages.contains_key(&evict) {
+                    self.thread_sequences.remove(&evict);
+                }
             }
         }
     }
@@ -1686,6 +1813,9 @@ impl AppState {
                 break;
             };
             self.cached_thread_pages.remove(&oldest);
+            if !self.timelines.contains_key(&oldest) {
+                self.thread_sequences.remove(&oldest);
+            }
         }
     }
 
@@ -2140,6 +2270,8 @@ impl AppState {
         self.item_details.prune_closed(0, 0);
         self.cached_thread_pages.clear();
         self.cached_thread_page_order.clear();
+        self.thread_sequences
+            .retain(|tid, _| self.timelines.contains_key(tid));
 
         // Drop unbacked off-screen HTML artifacts and non-essential preview/metadata caches.
         self.prune_html_views(None, 0, 0);
@@ -2803,10 +2935,6 @@ impl AppState {
             self.popout_threads.remove(tid);
         }
 
-        if !self.timelines.contains_key(tid) {
-            let _ = self.try_hydrate_thread_from_cache(tid);
-        }
-        self.send_live(ClientCommand::SubscribeSideThread(tid.to_owned()));
         let title = self
             .all_threads_iter()
             .find(|t| t.id == tid)
@@ -2831,6 +2959,7 @@ impl AppState {
 
         let handle = tx.open_shared_window(spec);
         self.popout_threads.insert(tid.to_owned(), handle);
+        self.subscribe_side_thread(tid, false);
         self.mark_thread_opened(tid);
         self.sync_dock_badge();
     }
@@ -2923,7 +3052,9 @@ impl AppState {
         }
         let to_fetch: Vec<String> = idle
             .into_iter()
-            .filter(|tid| !self.in_flight_idle_prefetches.contains(tid))
+            .filter(|tid| {
+                !self.timelines.contains_key(tid) && !self.in_flight_idle_prefetches.contains(tid)
+            })
             .collect();
         if to_fetch.is_empty() {
             return;

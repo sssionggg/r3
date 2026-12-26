@@ -394,7 +394,10 @@ impl AppState {
             }
             if let Some(stid) = side_missing {
                 self.loading_threads.insert(stid.clone());
-                bridge.send(ClientCommand::SubscribeSideThread(stid));
+                bridge.send(ClientCommand::SubscribeSideThread {
+                    thread_id: stid,
+                    after_sequence: None,
+                });
             }
         }
     }
@@ -1374,10 +1377,7 @@ impl AppState {
                     return;
                 }
                 let seq = page.snapshot_sequence;
-                self.thread_sequences
-                    .entry(thread_id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(seq))
-                    .or_insert(seq);
+                let prev_seq = self.thread_sequences.get(&thread_id).copied();
                 let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
                 let is_open = is_selected || self.is_conversation_open(&thread_id);
                 let should_store = self
@@ -1385,17 +1385,22 @@ impl AppState {
                     .get(&thread_id)
                     .is_none_or(|cur| seq >= cur.snapshot_sequence);
                 if should_store {
-                    self.loading_threads.remove(&thread_id);
+                    let was_loading = self.loading_threads.remove(&thread_id);
                     if is_open {
                         let is_empty_timeline = self
                             .timelines
                             .get(&thread_id)
                             .is_none_or(|v| v.is_empty());
-                        if is_empty_timeline {
+                        let is_newer = prev_seq.is_none_or(|cur| seq > cur);
+                        if is_empty_timeline || was_loading || is_newer {
                             self.remove_cached_thread_page(&thread_id);
                             let has_items = self.hydrate_cached_page(&thread_id, page);
+                            self.thread_sequences
+                                .entry(thread_id.clone())
+                                .and_modify(|cur| *cur = (*cur).max(seq))
+                                .or_insert(seq);
                             if is_selected {
-                                if has_items {
+                                if is_empty_timeline && has_items {
                                     self.restore_thread_scroll(&thread_id);
                                 }
                                 self.mark_diff_dirty();
@@ -1415,7 +1420,11 @@ impl AppState {
                             page.subagents.clone(),
                         );
                         if !self.timelines.contains_key(&thread_id) {
-                            self.store_cached_thread_page(thread_id, page);
+                            self.store_cached_thread_page(thread_id.clone(), page);
+                            self.thread_sequences
+                                .entry(thread_id)
+                                .and_modify(|cur| *cur = (*cur).max(seq))
+                                .or_insert(seq);
                         }
                     }
                 }
@@ -2105,100 +2114,25 @@ impl AppState {
             }
             ClientEvent::ThreadTimelineLoaded {
                 thread_id,
-                mut items,
+                items,
                 run_ids,
                 history_cursor,
                 has_more_history,
             } => {
                 self.loading_threads.remove(&thread_id);
-                // Preserve any optimistic `local-{msg_id}` user message not yet echoed in this
-                // snapshot so a concurrent load never erases a prompt the user just sent.
-                if let Some(existing) = self.timelines.get(&thread_id) {
-                    let pending_locals: Vec<TimelineItem> = existing
-                        .iter()
-                        .filter(|it| it.id().starts_with("local-"))
-                        .filter(|local_it| match local_it {
-                            TimelineItem::UserMessage {
-                                message_id, text, ..
-                            } => !items.iter().any(|inc| {
-                                matches!(
-                                    inc,
-                                    TimelineItem::UserMessage {
-                                        message_id: inc_mid,
-                                        text: inc_text,
-                                        ..
-                                    } if (!message_id.is_empty() && inc_mid == message_id)
-                                        || inc_text == text
-                                )
-                            }),
-                            _ => false,
-                        })
-                        .cloned()
-                        .collect();
-                    items.extend(pending_locals);
-                }
                 let was_empty = self
                     .timelines
                     .get(&thread_id)
                     .is_none_or(|v| v.is_empty());
-                let prev_history = self.thread_history.get(&thread_id).cloned();
-                let preserve_earlier = prev_history
-                    .as_ref()
-                    .is_some_and(|h| h.loaded_earlier_pages > 0)
-                    && has_more_history;
-
-                let merged_prefix: Option<Vec<TimelineItem>> = if preserve_earlier
-                    && let Some(existing) = self.timelines.get(&thread_id)
-                    && !existing.is_empty()
-                {
-                    let incoming_ids: HashSet<&str> = items.iter().map(TimelineItem::id).collect();
-                    items
-                        .iter()
-                        .find_map(|inc| existing.iter().position(|it| it.id() == inc.id()))
-                        .map(|pos| {
-                            existing[..pos]
-                                .iter()
-                                .filter(|it| !incoming_ids.contains(it.id()))
-                                .cloned()
-                                .collect()
-                        })
-                } else {
-                    None
-                };
-                if let Some(mut merged) = merged_prefix {
-                    merged.extend(items);
-                    self.timelines.insert(thread_id.clone(), merged);
-                    self.timeline_run_ids
-                        .entry(thread_id.clone())
-                        .or_default()
-                        .extend(run_ids);
-                    if let Some(mut kept) = prev_history {
-                        kept.loading = false;
-                        self.thread_history.insert(thread_id.clone(), kept);
-                    }
-                } else {
-                    self.timelines.insert(thread_id.clone(), items);
-                    self.timeline_run_ids.insert(thread_id.clone(), run_ids);
-                    self.thread_history.insert(
-                        thread_id.clone(),
-                        ThreadHistoryState {
-                            has_more: has_more_history && history_cursor.is_some(),
-                            cursor: history_cursor,
-                            loading: false,
-                            ..ThreadHistoryState::default()
-                        },
-                    );
-                }
-                self.touch_timeline_lru(&thread_id);
-                self.prune_timelines();
-                self.prune_answer_drafts(&thread_id);
-                if let Some(subs) = self.thread_subagents.get(&thread_id).cloned()
-                    && let Some(tl) = self.timelines.get_mut(&thread_id)
-                {
-                    crate::protocol::reconcile_subagent_items(tl, &subs);
-                }
+                let has_items = self.apply_timeline_snapshot(
+                    &thread_id,
+                    items,
+                    run_ids,
+                    history_cursor,
+                    has_more_history,
+                );
                 if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
-                    if was_empty && !self.active_timeline().is_empty() {
+                    if was_empty && has_items {
                         self.restore_thread_scroll(&thread_id);
                     }
                     self.mark_diff_dirty();

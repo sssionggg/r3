@@ -706,10 +706,8 @@ impl AppState {
                 | RightPanelSurfaceKind::Subagent { thread_id, .. },
             ) => {
                 self.mark_thread_visited(&thread_id);
-                if !self.timelines.contains_key(&thread_id)
-                    && self.send_live(ClientCommand::SubscribeSideThread(thread_id.clone()))
-                {
-                    self.loading_threads.insert(thread_id);
+                if !self.timelines.contains_key(&thread_id) {
+                    self.subscribe_side_thread(&thread_id, false);
                 }
             }
             Some(RightPanelSurfaceKind::Terminal) => self.focus_terminal(),
@@ -740,10 +738,8 @@ impl AppState {
             RightPanelSurfaceKind::PullRequest(pr) => {
                 self.ensure_pr_view_loaded(self.selected_thread.clone(), pr.as_ref().clone());
             }
-            RightPanelSurfaceKind::SideChat { thread_id, .. }
-            | RightPanelSurfaceKind::Subagent { thread_id, .. } => {
-                self.send_live(ClientCommand::SubscribeSideThread(thread_id.clone()));
-            }
+            RightPanelSurfaceKind::SideChat { .. }
+            | RightPanelSurfaceKind::Subagent { .. } => {}
             RightPanelSurfaceKind::Terminal => {
                 self.open_right_panel_terminal();
                 return true;
@@ -759,6 +755,10 @@ impl AppState {
         match kind {
             RightPanelSurfaceKind::Diff => self.refresh_active_diff(),
             RightPanelSurfaceKind::Files => self.show_workspace_files(),
+            RightPanelSurfaceKind::SideChat { thread_id, .. }
+            | RightPanelSurfaceKind::Subagent { thread_id, .. } => {
+                self.subscribe_side_thread(&thread_id, false);
+            }
             _ => {}
         }
         true
@@ -1135,13 +1135,7 @@ impl AppState {
         if is_current_scope {
             self.mark_thread_visited(&child_thread_id);
         }
-        let _ = self.try_hydrate_thread_from_cache(&child_thread_id);
-        if self.connection.is_live() {
-            if !self.timelines.contains_key(&child_thread_id) {
-                self.loading_threads.insert(child_thread_id.clone());
-            }
-            self.send_live(ClientCommand::SubscribeSideThread(child_thread_id));
-        }
+        self.subscribe_side_thread(&child_thread_id, false);
     }
 
     pub fn active_right_panel_thread_id(&self) -> Option<&str> {
@@ -1350,6 +1344,11 @@ impl AppState {
         self.forget_side_chat(side_thread_id);
         self.threads.retain(|t| t.id != side_thread_id);
         self.timelines.remove(side_thread_id);
+        self.timeline_lru.retain(|id| id != side_thread_id);
+        self.timeline_run_ids.remove(side_thread_id);
+        self.thread_history.remove(side_thread_id);
+        self.thread_subagents.remove(side_thread_id);
+        self.thread_sequences.remove(side_thread_id);
         if self.send_live(ClientCommand::UnsubscribeSideThread(
             side_thread_id.to_owned(),
         )) {
@@ -1464,12 +1463,7 @@ impl AppState {
         }
         self.mark_thread_visited(side_thread_id);
         self.open_right_panel_side_chat(&parent_id, side_thread_id.to_owned(), title, true);
-        if self.send_live(ClientCommand::SubscribeSideThread(
-            side_thread_id.to_owned(),
-        )) && !self.timelines.contains_key(side_thread_id)
-        {
-            self.loading_threads.insert(side_thread_id.to_owned());
-        }
+        self.subscribe_side_thread(side_thread_id, false);
     }
 
     pub fn reopen_existing_side_chat(&mut self, side_thread_id: &str) {

@@ -1891,3 +1891,454 @@ fn size_of_hot_protocol_and_client_types() {
         size_of::<FileSave>()
     );
 }
+
+#[test]
+fn evicted_thread_and_side_thread_reload_fetch_full_snapshot_without_stale_after_sequence() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let turn2_added = Arc::new(AtomicBool::new(false));
+    let turn2_ws = Arc::clone(&turn2_added);
+    let turn2_http = Arc::clone(&turn2_added);
+    let bounded_hits_a = Arc::new(AtomicUsize::new(0));
+    let bounded_hits_a_http = Arc::clone(&bounded_hits_a);
+    let bounded_hits_b = Arc::new(AtomicUsize::new(0));
+    let bounded_hits_b_http = Arc::clone(&bounded_hits_b);
+    let stale_after_seq_seen = Arc::new(Mutex::new(Vec::<(String, Option<u64>)>::new()));
+    let stale_after_seq_ws = Arc::clone(&stale_after_seq_seen);
+
+    let (port, _handle) = spawn_mock_server(
+        32,
+        move |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(env) = ws.next_json() {
+                if env["_tag"].as_str() != Some("Request") {
+                    continue;
+                }
+                let id = env["id"].as_str().unwrap_or("").to_owned();
+                let tag = env["tag"].as_str().unwrap_or("");
+                match tag {
+                    "orchestration.subscribeShell" => {
+                        ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                    }
+                    "orchestration.subscribeThread" => {
+                        let tid = env["payload"]["threadId"].as_str().unwrap_or("").to_owned();
+                        let after = env["payload"]["afterSequence"].as_u64();
+                        stale_after_seq_ws.lock().unwrap().push((tid.clone(), after));
+                        match tid.as_str() {
+                            "thr-a" => {
+                                if after == Some(10) && turn2_ws.load(Ordering::SeqCst) {
+                                    // Mirror t3code `decideThreadResume` replay mode: only the new
+                                    // turn's events arrive with NO snapshot and NO historyCursor.
+                                    ws.chunk(
+                                        &id,
+                                        json!([{
+                                            "kind": "event",
+                                            "sequence": 11,
+                                            "event": {
+                                                "type": "turn-item.updated",
+                                                "payload": {
+                                                    "id": "u-a-2",
+                                                    "type": "user_message",
+                                                    "status": "completed",
+                                                    "messageId": "m-a-2",
+                                                    "text": "Follow-up question",
+                                                    "updatedAt": "2026-12-26T05:39:39Z"
+                                                }
+                                            }
+                                        }]),
+                                    );
+                                } else if after.is_none() {
+                                    ws.chunk(
+                                        &id,
+                                        json!([{
+                                            "kind": "snapshot",
+                                            "snapshotSequence": 11,
+                                            "historyCursor": "cur-a-prev",
+                                            "hasMoreHistory": true,
+                                            "projection": {
+                                                "messages": [],
+                                                "visibleTurnItems": [
+                                                    {
+                                                        "sourceItemId": "u-a-1",
+                                                        "item": {
+                                                            "id": "u-a-1",
+                                                            "type": "user_message",
+                                                            "status": "completed",
+                                                            "messageId": "m-a-1",
+                                                            "text": "Earlier turn in A",
+                                                            "updatedAt": "2026-12-25T08:00:00Z"
+                                                        }
+                                                    },
+                                                    {
+                                                        "sourceItemId": "u-a-2",
+                                                        "item": {
+                                                            "id": "u-a-2",
+                                                            "type": "user_message",
+                                                            "status": "completed",
+                                                            "messageId": "m-a-2",
+                                                            "text": "Follow-up question",
+                                                            "updatedAt": "2026-12-26T05:39:39Z"
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }]),
+                                    );
+                                } else {
+                                    ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                                }
+                            }
+                            "thr-b" => {
+                                // When `afterSequence == Some(20)` matches high-water, 0 events and
+                                // NO snapshot are emitted (reproducing infinite "Loading conversation...").
+                                if after.is_none() {
+                                    ws.chunk(
+                                        &id,
+                                        json!([{
+                                            "kind": "snapshot",
+                                            "snapshotSequence": 20,
+                                            "historyCursor": null,
+                                            "hasMoreHistory": false,
+                                            "projection": {
+                                                "messages": [],
+                                                "visibleTurnItems": [{
+                                                    "sourceItemId": "u-b-1",
+                                                    "item": {
+                                                        "id": "u-b-1",
+                                                        "type": "user_message",
+                                                        "status": "completed",
+                                                        "messageId": "m-b-1",
+                                                        "text": "Thread B prompt",
+                                                        "updatedAt": "2026-12-25T06:45:00Z"
+                                                    }
+                                                }]
+                                            }
+                                        }]),
+                                    );
+                                } else {
+                                    ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                                }
+                            }
+                            "thr-side" => {
+                                if after.is_none() {
+                                    ws.chunk(
+                                        &id,
+                                        json!([{
+                                            "kind": "snapshot",
+                                            "snapshotSequence": 30,
+                                            "historyCursor": null,
+                                            "hasMoreHistory": false,
+                                            "projection": {
+                                                "messages": [],
+                                                "visibleTurnItems": [{
+                                                    "sourceItemId": "u-s-1",
+                                                    "item": {
+                                                        "id": "u-s-1",
+                                                        "type": "user_message",
+                                                        "status": "completed",
+                                                        "messageId": "m-s-1",
+                                                        "text": "Side chat prompt",
+                                                        "updatedAt": "2026-12-25T07:00:00Z"
+                                                    }
+                                                }]
+                                            }
+                                        }]),
+                                    );
+                                } else {
+                                    ws.chunk(&id, json!([{ "kind": "synchronized" }]));
+                                }
+                            }
+                            _ => ws.chunk(&id, json!([{ "kind": "synchronized" }])),
+                        }
+                    }
+                    _ => ws.exit_ok(&id, json!({})),
+                }
+            }
+        },
+        move |_, req, stream| match req.path.as_str() {
+            "/.well-known/t3/environment" => respond_ok(
+                stream,
+                &mock_environment_json("env-evict", "Mock Evict", "0.1.16", None),
+            ),
+            "/oauth/token" => respond_ok(
+                stream,
+                &mock_oauth_token_json(
+                    "tok-evict",
+                    "Bearer",
+                    3600,
+                    "orchestration:read orchestration:operate",
+                ),
+            ),
+            "/api/auth/session" => respond_ok(
+                stream,
+                &json!({
+                    "authenticated": true,
+                    "sessionId": "sess-evict",
+                    "sessionMethod": "bearer-token",
+                    "scopes": ["orchestration:read", "orchestration:operate"],
+                    "permissions": ["orchestration:read", "orchestration:operate"],
+                    "expiresAt": "2026-12-29T00:00:00Z"
+                }),
+            ),
+            "/api/auth/websocket-ticket/rpc" => respond_ok(
+                stream,
+                &json!({ "ticket": "ws-ticket-evict", "expiresAt": "2026-12-29T00:00:00Z" }),
+            ),
+            path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 30,
+                    "projects": [mock_project_json("p-1", "r3", "/tmp/r3", "2026-12-25T00:00:00Z")],
+                    "threads": [
+                        mock_thread_json("thr-a", "p-1", "Thread A", "2026-12-24T00:00:00Z", "2026-12-25T08:00:00Z", json!({})),
+                        mock_thread_json("thr-b", "p-1", "Thread B", "2026-12-24T00:00:00Z", "2026-12-25T06:45:00Z", json!({})),
+                        mock_thread_json("thr-side", "p-1", "Side chat", "2026-12-24T00:00:00Z", "2026-12-25T07:00:00Z", json!({
+                            "lineage": {
+                                "parentThreadId": "thr-a",
+                                "relationshipToParent": "side_chat",
+                                "rootThreadId": "thr-a"
+                            }
+                        }))
+                    ],
+                    "archivedThreads": []
+                }),
+            ),
+            path if path.starts_with("/api/orchestration/threads/thr-a/bounded") => {
+                bounded_hits_a_http.fetch_add(1, Ordering::SeqCst);
+                let has_turn2 = turn2_http.load(Ordering::SeqCst);
+                let mut items = vec![json!({
+                    "sourceItemId": "u-a-1",
+                    "item": {
+                        "id": "u-a-1",
+                        "type": "user_message",
+                        "status": "completed",
+                        "messageId": "m-a-1",
+                        "text": "Earlier turn in A",
+                        "updatedAt": "2026-12-25T08:00:00Z"
+                    }
+                })];
+                if has_turn2 {
+                    items.push(json!({
+                        "sourceItemId": "u-a-2",
+                        "item": {
+                            "id": "u-a-2",
+                            "type": "user_message",
+                            "status": "completed",
+                            "messageId": "m-a-2",
+                            "text": "Follow-up question",
+                            "updatedAt": "2026-12-26T05:39:39Z"
+                        }
+                    }));
+                }
+                respond_ok(
+                    stream,
+                    &json!({
+                        "snapshotSequence": if has_turn2 { 11 } else { 10 },
+                        "historyCursor": "cur-a-prev",
+                        "hasMoreHistory": true,
+                        "projection": {
+                            "messages": [],
+                            "visibleTurnItems": items
+                        }
+                    }),
+                );
+            }
+            path if path.starts_with("/api/orchestration/threads/thr-b/bounded") => {
+                bounded_hits_b_http.fetch_add(1, Ordering::SeqCst);
+                respond_ok(
+                    stream,
+                    &json!({
+                        "snapshotSequence": 20,
+                        "historyCursor": null,
+                        "hasMoreHistory": false,
+                        "projection": {
+                            "messages": [],
+                            "visibleTurnItems": [{
+                                "sourceItemId": "u-b-1",
+                                "item": {
+                                    "id": "u-b-1",
+                                    "type": "user_message",
+                                    "status": "completed",
+                                    "messageId": "m-b-1",
+                                    "text": "Thread B prompt",
+                                    "updatedAt": "2026-12-25T06:45:00Z"
+                                }
+                            }]
+                        }
+                    }),
+                );
+            }
+            path => respond_json(stream, "404 Not Found", &json!({ "error": path })),
+        },
+    );
+
+    let bridge = connect_bridge(ConnectConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        credential: "PAIR-EVICT".to_owned(),
+        auth_mode: AuthMode::PairingCode,
+        expected_environment_id: Some("env-evict".to_owned()),
+        require_https: false,
+    });
+
+    let mut app = crate::app::AppState::new(false);
+    // 1. Wait for initial connect + thr-a initial load (records worker sequence 10 for thr-a).
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.connection.is_live()
+            && app.timelines.get("thr-a").is_some_and(|tl| !tl.is_empty())
+            && app.thread_sequences.get("thr-a") == Some(&10);
+        ok
+    });
+    assert!(ok, "initial thread thr-a should hydrate");
+
+    // 2. Open thr-b so worker records sequence 20 for thr-b too.
+    app.selected_thread = Some("thr-b".to_owned());
+    app.loading_threads.insert("thr-b".to_owned());
+    bridge.send(ClientCommand::SelectThread("thr-b".to_owned()));
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.timelines.get("thr-b").is_some_and(|tl| !tl.is_empty())
+            && !app.loading_threads.contains("thr-b");
+        ok
+    });
+    assert!(ok, "thr-b should hydrate on cold open");
+
+    // 3. Open side thread thr-side so worker records sequence 30 for thr-side.
+    app.loading_threads.insert("thr-side".to_owned());
+    bridge.send(ClientCommand::SubscribeSideThread {
+        thread_id: "thr-side".to_owned(),
+        after_sequence: None,
+    });
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.timelines.get("thr-side").is_some_and(|tl| !tl.is_empty())
+            && !app.loading_threads.contains("thr-side");
+        ok
+    });
+    assert!(ok, "thr-side should hydrate initially");
+    bridge.send(ClientCommand::UnsubscribeSideThread("thr-side".to_owned()));
+
+    // 4. Simulate AppState evicting thr-a (memory warning / LRU prune) while worker still holds
+    //    `s.thread_sequences["thr-a"] = 10`, and add a new turn (seq 11) on the server.
+    let mut tx = rune::Tx::default();
+    let _ = app.handle_memory_warning(&mut tx);
+    assert!(!app.timelines.contains_key("thr-a"));
+    assert!(!app.timelines.contains_key("thr-side"));
+    assert!(!app.thread_history.contains_key("thr-a"));
+    turn2_added.store(true, Ordering::SeqCst);
+
+    // Re-selecting evicted thr-a sends `SelectThread("thr-a")` (no cursor) and MUST fetch a full
+    // bounded snapshot (both earlier turn + follow-up + historyCursor), NOT replay only turn 2.
+    let hits_before_a = bounded_hits_a.load(Ordering::SeqCst);
+    app.selected_thread = Some("thr-a".to_owned());
+    app.loading_threads.insert("thr-a".to_owned());
+    bridge.send(ClientCommand::SelectThread("thr-a".to_owned()));
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.timelines.get("thr-a").is_some_and(|tl| tl.len() == 2)
+            && !app.loading_threads.contains("thr-a")
+            && app.thread_history.get("thr-a").is_some_and(|h| {
+                h.has_more && h.cursor.as_deref() == Some("cur-a-prev")
+            });
+        ok
+    });
+    assert!(
+        ok,
+        "re-selecting evicted thr-a must restore earlier messages and historyCursor; got timeline={:?}, history={:?}, loading={:?}",
+        app.timelines.get("thr-a"),
+        app.thread_history.get("thr-a"),
+        app.loading_threads,
+    );
+    assert!(
+        bounded_hits_a.load(Ordering::SeqCst) > hits_before_a,
+        "evicted thr-a must fetch fresh /bounded snapshot"
+    );
+
+    // 5. Evict thr-b (which has 0 new events since seq 20) and re-select it. Must NOT stay stuck
+    //    on "Loading conversation..." from a 0-event incremental replay.
+    let _ = app.handle_memory_warning(&mut tx);
+    assert!(!app.timelines.contains_key("thr-b"));
+    let hits_before_b = bounded_hits_b.load(Ordering::SeqCst);
+    app.selected_thread = Some("thr-b".to_owned());
+    app.loading_threads.insert("thr-b".to_owned());
+    bridge.send(ClientCommand::SelectThread("thr-b".to_owned()));
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.timelines.get("thr-b").is_some_and(|tl| tl.len() == 1)
+            && !app.loading_threads.contains("thr-b");
+        ok
+    });
+    assert!(
+        ok,
+        "re-selecting evicted thr-b with 0 new events must load instead of spinning forever"
+    );
+    assert!(bounded_hits_b.load(Ordering::SeqCst) > hits_before_b);
+
+    // 6. Re-subscribing evicted side thread thr-side with `after_sequence: None` must request a
+    //    full snapshot (not reuse stale worker sequence 30).
+    app.loading_threads.insert("thr-side".to_owned());
+    bridge.send(ClientCommand::SubscribeSideThread {
+        thread_id: "thr-side".to_owned(),
+        after_sequence: None,
+    });
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.timelines.get("thr-side").is_some_and(|tl| tl.len() == 1)
+            && !app.loading_threads.contains("thr-side");
+        ok
+    });
+    assert!(ok, "reopening evicted side thread must hydrate cleanly");
+
+    // 7. Hover-prefetching an evicted thread (thr-a after another memory warning) must fetch
+    //    instead of failing because worker previously saw thr-a's sequence.
+    let _ = app.handle_memory_warning(&mut tx);
+    assert!(!app.timelines.contains_key("thr-a"));
+    assert!(!app.cached_thread_pages.contains_key("thr-a"));
+    let hits_before_prefetch = bounded_hits_a.load(Ordering::SeqCst);
+    app.in_flight_idle_prefetches.insert("thr-a".to_owned());
+    bridge.send(ClientCommand::PrefetchThreadSnapshot("thr-a".to_owned()));
+    let mut ok = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        ok = app.cached_thread_pages.contains_key("thr-a")
+            && !app.in_flight_idle_prefetches.contains("thr-a");
+        ok
+    });
+    assert!(ok, "hover prefetch after eviction must succeed and repopulate cached_thread_pages");
+    assert!(bounded_hits_a.load(Ordering::SeqCst) > hits_before_prefetch);
+
+    let side_afters: Vec<Option<u64>> = stale_after_seq_seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(tid, _)| tid == "thr-side")
+        .map(|(_, after)| *after)
+        .collect();
+    assert_eq!(
+        side_afters,
+        vec![None, None],
+        "both initial and post-eviction side thread subscribes must request full snapshots"
+    );
+
+    drop(bridge);
+}

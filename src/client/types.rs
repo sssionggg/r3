@@ -471,7 +471,10 @@ pub enum ClientCommand {
         model_selection: Option<Box<ModelSelection>>,
         runtime_mode: Option<String>,
     },
-    SubscribeSideThread(String),
+    SubscribeSideThread {
+        thread_id: String,
+        after_sequence: Option<u64>,
+    },
     UnsubscribeSideThread(String),
     RespondRuntime {
         key: RuntimeKey,
