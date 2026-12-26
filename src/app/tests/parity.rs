@@ -46,6 +46,7 @@ fn user(i: usize) -> TimelineItem {
         text: format!("Question {i}"),
         attachments: vec![],
         timestamp: "now".into(),
+        automation: None,
     }
 }
 

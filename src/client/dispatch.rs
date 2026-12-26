@@ -2225,6 +2225,11 @@ pub(super) fn handle_thread_stream_item(
                         .get("text")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let scheduled_task_id = payload
+                        .get("scheduledTaskId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
                     if role == "user"
                         && !message_id.is_empty()
                         && let Some(text) = text
@@ -2233,6 +2238,7 @@ pub(super) fn handle_thread_stream_item(
                             thread_id: thread_id.to_owned(),
                             message_id,
                             text: crate::custom::fences::strip_context(&text).to_owned(),
+                            scheduled_task_id,
                         });
                     }
                 }

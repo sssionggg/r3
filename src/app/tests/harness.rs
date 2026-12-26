@@ -385,6 +385,7 @@ pub(super) fn user_msg(id: &str, text: &str) -> TimelineItem {
         text: text.to_owned(),
         attachments: Vec::new(),
         timestamp: "now".to_owned(),
+        automation: None,
     }
 }
 

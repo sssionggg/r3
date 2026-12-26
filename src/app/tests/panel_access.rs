@@ -386,6 +386,7 @@ fn a_panel_cant_ask_for_a_change_to_r3_in_the_users_name() {
             text: "/ui Hide the approvals".to_owned(),
             attachments: Vec::new(),
             timestamp: "now".to_owned(),
+            automation: None,
         });
     }
     answer(&mut rt.state, A, "m1", demo::PAPER, false);

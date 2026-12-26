@@ -2278,6 +2278,7 @@ impl AppState {
                     text: p.clone(),
                     attachments: Vec::new(),
                     timestamp: "now".to_owned(),
+                    automation: None,
                 });
                 items.push(TimelineItem::AssistantMessage {
                     id: a_id.clone(),
@@ -2882,6 +2883,7 @@ impl AppState {
                 text: text.clone(),
                 attachments: ready_attachments.clone(),
                 timestamp: "now".to_owned(),
+                automation: None,
             });
             let reply_text = if text.is_empty() {
                 format!("Queued {} attachment(s).", ready_attachments.len())

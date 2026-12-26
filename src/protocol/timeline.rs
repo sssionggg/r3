@@ -270,6 +270,71 @@ pub struct SubagentItem {
     pub updated_at: Option<String>,
 }
 
+/// Metadata for a user-role message sent by a scheduled automation task rather than typed by a
+/// person (matching Electron's `resolveUserMessagePresentation` with `attribution === "automation"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct AutomationPrompt {
+    /// Scheduled task id that sent this prompt, if known (`scheduledTaskId` or legacy id).
+    #[serde(default)]
+    pub scheduled_task_id: Option<String>,
+}
+
+fn parse_legacy_automation_prefix(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("[Triggered by schedule task: ")?;
+    let line_end = rest.find(['\r', '\n'])?;
+    let title = rest[..line_end].strip_suffix(']')?;
+    if title.is_empty() {
+        return None;
+    }
+    let after = &rest[line_end..];
+    let after = after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'))?;
+    after.strip_prefix("\r\n").or_else(|| after.strip_prefix('\n'))
+}
+
+fn parse_legacy_automation_task_id(message_id: &str) -> Option<String> {
+    let rest = message_id.strip_prefix("scheduled-task-message:")?;
+    let before_kind = rest
+        .strip_suffix(":scheduled")
+        .or_else(|| rest.strip_suffix(":manual"))?;
+    let (task_id, seq) = before_kind.rsplit_once(':')?;
+    if task_id.is_empty() || seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(task_id.to_owned())
+}
+
+/// Identifies automation-originated user messages and strips legacy `[Triggered by schedule task: ...]`
+/// headers, matching Electron's `resolveUserMessagePresentation`.
+pub fn resolve_automation_prompt(
+    message_id: &str,
+    item_id: &str,
+    text: String,
+    created_by: Option<&str>,
+    scheduled_task_id: Option<String>,
+) -> (String, Option<Box<AutomationPrompt>>) {
+    if let Some(tid) = scheduled_task_id.filter(|s| !s.trim().is_empty()) {
+        return (
+            text,
+            Some(Box::new(AutomationPrompt {
+                scheduled_task_id: Some(tid),
+            })),
+        );
+    }
+    if let Some(stripped) = parse_legacy_automation_prefix(&text) {
+        let legacy_tid = parse_legacy_automation_task_id(message_id)
+            .or_else(|| parse_legacy_automation_task_id(item_id));
+        if legacy_tid.is_some() || created_by == Some("agent") {
+            return (
+                stripped.to_owned(),
+                Some(Box::new(AutomationPrompt {
+                    scheduled_task_id: legacy_tid,
+                })),
+            );
+        }
+    }
+    (text, None)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum TimelineItem {
     UserMessage {
@@ -278,6 +343,8 @@ pub enum TimelineItem {
         text: String,
         attachments: Vec<ChatAttachmentSummary>,
         timestamp: String,
+        #[serde(default)]
+        automation: Option<Box<AutomationPrompt>>,
     },
     AssistantMessage {
         id: String,
@@ -515,6 +582,8 @@ impl TimelineItem {
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
                 let mut context = obj.get("context");
+                let mut scheduled_task_id = str_non_empty(obj, "scheduledTaskId");
+                let mut created_by = str_non_empty(obj, "createdBy");
                 if let Some(msg) = find_message(&message_id) {
                     if text.is_empty() {
                         text = msg.text.clone();
@@ -523,14 +592,28 @@ impl TimelineItem {
                         attachments = msg.attachments.clone();
                     }
                     context = context.or(msg.context.as_ref());
+                    if scheduled_task_id.is_none() {
+                        scheduled_task_id = msg.scheduled_task_id.clone();
+                    }
+                    if created_by.is_none() && !msg.created_by.is_empty() {
+                        created_by = Some(msg.created_by.clone());
+                    }
                 }
                 let text = lower_line_notes(strip_context(&text), context);
+                let (text, automation) = resolve_automation_prompt(
+                    &message_id,
+                    &id,
+                    text,
+                    created_by.as_deref(),
+                    scheduled_task_id,
+                );
                 Some(Self::UserMessage {
                     id,
                     message_id,
                     text,
                     attachments,
                     timestamp,
+                    automation,
                 })
             }
             "assistant_message" => {
@@ -1346,12 +1429,20 @@ pub fn extract_timeline_with_runs(
             .iter()
             .map(|msg| {
                 if msg.role == "user" {
+                    let (text, automation) = resolve_automation_prompt(
+                        &msg.id,
+                        &msg.id,
+                        strip_context(&msg.text).to_owned(),
+                        (!msg.created_by.is_empty()).then_some(msg.created_by.as_str()),
+                        msg.scheduled_task_id.clone(),
+                    );
                     TimelineItem::UserMessage {
                         id: msg.id.clone(),
                         message_id: msg.id.clone(),
-                        text: strip_context(&msg.text).to_owned(),
+                        text,
                         attachments: msg.attachments.clone(),
                         timestamp: msg.updated_at.clone(),
+                        automation,
                     }
                 } else {
                     TimelineItem::AssistantMessage {

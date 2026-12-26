@@ -2139,6 +2139,7 @@ impl AppState {
                 }
                 if self.is_conversation_open(&thread_id) {
                     self.prefetch_thread_media(&thread_id);
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadHistoryPageLoaded {
@@ -2271,6 +2272,7 @@ impl AppState {
                 );
                 if added_any && self.is_conversation_open(&thread_id) {
                     self.prefetch_media_in_range(&thread_id, 0..added_count);
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadHistoryPageFailed { thread_id, error } => {
@@ -2313,9 +2315,28 @@ impl AppState {
                     id: incoming_id,
                     message_id,
                     text,
+                    automation,
                     ..
-                } = &item
+                } = &mut item
                 {
+                    if automation.is_none() {
+                        *automation = items.iter().find_map(|existing| match existing {
+                            TimelineItem::UserMessage {
+                                id,
+                                message_id: existing_mid,
+                                automation: Some(prev),
+                                ..
+                            } if id == incoming_id
+                                || (!message_id.is_empty() && existing_mid == message_id) =>
+                            {
+                                Some(prev.clone())
+                            }
+                            _ => None,
+                        });
+                    }
+                    let incoming_id = incoming_id.clone();
+                    let message_id = message_id.clone();
+                    let text = text.clone();
                     items.retain(|existing| {
                         !matches!(
                             existing,
@@ -2324,9 +2345,9 @@ impl AppState {
                                 message_id: existing_mid,
                                 text: existing_text,
                                 ..
-                            } if (id != incoming_id && !message_id.is_empty() && existing_mid == message_id)
+                            } if (*id != incoming_id && !message_id.is_empty() && *existing_mid == message_id)
                                 || (id.starts_with("local-")
-                                    && (existing_mid == message_id || existing_text == text))
+                                    && (*existing_mid == message_id || *existing_text == text))
                         )
                     });
                 }
@@ -2381,6 +2402,9 @@ impl AppState {
                     && self.is_diff_visible()
                 {
                     self.refresh_active_diff();
+                }
+                if user_msg && self.is_conversation_open(&thread_id) {
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
                 if let Some(mid) = item_id_for_media
                     && self.is_conversation_open(&thread_id)
@@ -2457,19 +2481,40 @@ impl AppState {
                 thread_id,
                 message_id,
                 text,
+                scheduled_task_id,
             } => {
+                let mut saw_automation_task = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for existing in items.iter_mut() {
                         if let TimelineItem::UserMessage {
+                            id,
                             message_id: mid,
                             text: existing_text,
+                            automation,
                             ..
                         } = existing
                             && mid == &message_id
                         {
-                            *existing_text = text.clone();
+                            let (resolved_text, resolved_auto) =
+                                crate::protocol::resolve_automation_prompt(
+                                    mid,
+                                    id,
+                                    text.clone(),
+                                    None,
+                                    scheduled_task_id.clone(),
+                                );
+                            *existing_text = resolved_text;
+                            if let Some(auto) = resolved_auto {
+                                if auto.scheduled_task_id.is_some() {
+                                    saw_automation_task = true;
+                                }
+                                *automation = Some(auto);
+                            }
                         }
                     }
+                }
+                if saw_automation_task && self.is_conversation_open(&thread_id) {
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadCheckpointCaptured {

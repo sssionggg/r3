@@ -529,3 +529,133 @@ fn editing_a_bound_task_shows_its_bound_threads_effective_access() {
         "bound task must not pretend approval-required choices override the bound thread"
     );
 }
+
+#[test]
+fn automation_prompt_folds_into_task_titled_bubble_and_opens_automation() {
+    let (mut state, sent) = live();
+    let tid = state.selected_thread.clone().expect("selected thread");
+    let prompt = "Run the 12-hour Metis check:\n\n1. Execute monitor.py\n2. Close duplicates.";
+    state.timelines.insert(
+        tid.clone(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-auto".to_owned(),
+                message_id: "m-auto".to_owned(),
+                text: prompt.to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-27T03:03:00Z".to_owned(),
+                automation: Some(Box::new(crate::protocol::AutomationPrompt {
+                    scheduled_task_id: Some("sched-1".to_owned()),
+                })),
+            },
+            assistant_msg("a-auto", "All metrics look healthy."),
+        ],
+    );
+    let mut rt = Runtime::new(state, view, (1360.0, 900.0), Env::new(true, 1.0));
+    rt.poll = Some(crate::poll);
+    rt.on_key = Some(handle_key);
+    settle(&mut rt);
+    commands(&sent);
+
+    // Folded by default: shows "Automation" + task title ("Morning PR & CI Digest"), hides body.
+    assert!(rt.find("automation-toggle/u-auto").is_some());
+    assert!(reads(&rt, "Automation"));
+    assert!(reads(&rt, "Morning PR & CI Digest"));
+    assert!(!reads(&rt, "Close duplicates."));
+    assert!(rt.find("automation-open/u-auto").is_none());
+
+    // Clicking the folded header reveals the full prompt body, Copy button, and "Open automation".
+    click(&mut rt, "automation-toggle/u-auto");
+    assert!(reads(&rt, "Close duplicates."));
+    assert!(rt.find("automation-open/u-auto").is_some());
+    assert!(rt.find("msg-copy/u-auto").is_some());
+
+    // Clicking Copy marks the automation message copied; clicking the header again folds it back.
+    click(&mut rt, "msg-copy/u-auto");
+    assert_eq!(rt.state.copied_message_id.as_deref(), Some("u-auto"));
+    click(&mut rt, "automation-toggle/u-auto");
+    assert!(!reads(&rt, "Close duplicates."));
+    assert!(rt.find("automation-open/u-auto").is_none());
+
+    // Expanding again and clicking "Open automation" navigates to Automations and edits sched-1.
+    click(&mut rt, "automation-toggle/u-auto");
+    click(&mut rt, "automation-open/u-auto");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
+    assert!(rt.state.new_task_form_open);
+    assert_eq!(rt.state.new_task.task_id(), Some("sched-1"));
+}
+
+#[test]
+fn automation_prompt_subscribes_for_task_title_and_reveals_for_find() {
+    let (mut state, sent) = live();
+    let tid = state.selected_thread.clone().expect("selected thread");
+    state.scheduled_tasks.clear();
+    state.scheduled_tasks_feed = FeedState::Loading;
+    state.scheduled_tasks_subscribed = false;
+    state.timelines.insert(tid.clone(), Vec::new());
+
+    let mut rt = Runtime::new(state, view, (1360.0, 900.0), Env::new(true, 1.0));
+    rt.poll = Some(crate::poll);
+    rt.on_key = Some(handle_key);
+    settle(&mut rt);
+    commands(&sent);
+
+    // Loading a thread timeline with an automation prompt subscribes to scheduled tasks on demand
+    // and falls back to the first line until the task title arrives.
+    let prompt = "Run the 12-hour Metis check:\n\nInspect needle-grafana-alert in logs.";
+    apply(
+        &mut rt,
+        ClientEvent::ThreadTimelineLoaded {
+            thread_id: tid.clone(),
+            items: vec![
+                TimelineItem::UserMessage {
+                    id: "u-auto-live".to_owned(),
+                    message_id: "m-auto-live".to_owned(),
+                    text: prompt.to_owned(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-27T03:03:00Z".to_owned(),
+                    automation: Some(Box::new(crate::protocol::AutomationPrompt {
+                        scheduled_task_id: Some("task-metis".to_owned()),
+                    })),
+                },
+                assistant_msg("a-auto-live", "Healthy."),
+            ],
+            run_ids: HashMap::new(),
+            history_cursor: None,
+            has_more_history: false,
+        },
+    );
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SubscribeScheduledTasks)),
+        "opening a thread with an automation prompt must subscribe to scheduled tasks for its title"
+    );
+    assert!(reads(&rt, "Run the 12-hour Metis check:"));
+    assert!(!reads(&rt, "needle-grafana-alert"));
+
+    // Once scheduled tasks arrive, the folded bubble updates live to the task's title.
+    let mut loaded_task = AppState::new_with_fixtures().scheduled_tasks[0].clone();
+    loaded_task.id = "task-metis".to_owned();
+    loaded_task.title = "Metis 12h Monitor".to_owned();
+    apply(
+        &mut rt,
+        ClientEvent::ScheduledTasksLoaded(ScheduledTaskListResult {
+            tasks: vec![loaded_task],
+            time_zone: None,
+        }),
+    );
+    assert!(reads(&rt, "Metis 12h Monitor"));
+    assert!(!reads(&rt, "needle-grafana-alert"));
+
+    // Find in thread auto-reveals a folded automation prompt when the active match is inside it.
+    rt.update(|s, _| {
+        s.open_thread_find();
+        s.thread_find_query = rune::TextEdit::new("needle-grafana-alert");
+    });
+    settle(&mut rt);
+    assert!(
+        reads(&rt, "needle-grafana-alert"),
+        "active find match inside a folded automation prompt must reveal its body"
+    );
+}

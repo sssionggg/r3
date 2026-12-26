@@ -346,6 +346,7 @@ impl AppState {
             text: shown,
             attachments: Vec::new(),
             timestamp: "now".to_owned(),
+            automation: None,
         });
         items.push(TimelineItem::AssistantMessage {
             id: format!("ui-a-{n}"),

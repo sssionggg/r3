@@ -635,3 +635,121 @@ fn streaming_canonical_json_digest_matches_reference_utf16_fnv1a() {
         server_config_snapshot_digest(&cfg_same),
     );
 }
+
+#[test]
+fn automation_prompts_are_detected_from_scheduled_task_id_and_legacy_headers() {
+    // 1. Direct `scheduledTaskId` on a `user_message` turn item.
+    let direct = TimelineItem::from_turn_item_value(
+        &json!({
+            "id": "it-auto-1",
+            "type": "user_message",
+            "messageId": "m-auto-1",
+            "text": "Run the 12-hour check\n\nClose duplicates.",
+            "scheduledTaskId": "task-nightly"
+        }),
+        &[],
+    )
+    .expect("automation user_message");
+    match direct {
+        TimelineItem::UserMessage {
+            text, automation, ..
+        } => {
+            assert_eq!(text, "Run the 12-hour check\n\nClose duplicates.");
+            assert_eq!(
+                automation.as_deref(),
+                Some(&AutomationPrompt {
+                    scheduled_task_id: Some("task-nightly".to_owned()),
+                })
+            );
+        }
+        other => panic!("expected UserMessage, got {other:?}"),
+    }
+
+    // 2. `scheduledTaskId` carried only on the paired `ConversationMessage`.
+    let msg = ConversationMessage {
+        id: "m-auto-2".to_owned(),
+        role: "user".to_owned(),
+        text: "Audit alerts".to_owned(),
+        scheduled_task_id: Some("task-alerts".to_owned()),
+        ..ConversationMessage::default()
+    };
+    let from_msg = TimelineItem::from_turn_item_value(
+        &json!({
+            "id": "it-auto-2",
+            "type": "user_message",
+            "messageId": "m-auto-2"
+        }),
+        &[msg],
+    )
+    .expect("automation from paired message");
+    assert!(matches!(
+        from_msg,
+        TimelineItem::UserMessage {
+            ref text,
+            automation: Some(ref auto),
+            ..
+        } if text == "Audit alerts" && auto.scheduled_task_id.as_deref() == Some("task-alerts")
+    ));
+
+    // 3. Legacy prefix + legacy `scheduled-task-message:` id strips prefix and extracts task id.
+    let legacy_id = TimelineItem::from_turn_item_value(
+        &json!({
+            "id": "it-legacy",
+            "type": "user_message",
+            "messageId": "scheduled-task-message:task-42:1700000000:scheduled",
+            "text": "[Triggered by schedule task: [prod] Nightly]\r\n\r\nCheck Grafana."
+        }),
+        &[],
+    )
+    .expect("legacy automation message");
+    assert!(matches!(
+        legacy_id,
+        TimelineItem::UserMessage {
+            ref text,
+            automation: Some(ref auto),
+            ..
+        } if text == "Check Grafana." && auto.scheduled_task_id.as_deref() == Some("task-42")
+    ));
+
+    // 4. Legacy prefix with `createdBy: "agent"` (no legacy id) strips prefix and folds without id.
+    let legacy_agent = TimelineItem::from_turn_item_value(
+        &json!({
+            "id": "it-legacy-agent",
+            "type": "user_message",
+            "messageId": "m-legacy-agent",
+            "createdBy": "agent",
+            "text": "[Triggered by schedule task: Daily]\n\nCheck logs."
+        }),
+        &[],
+    )
+    .expect("legacy agent automation message");
+    assert!(matches!(
+        legacy_agent,
+        TimelineItem::UserMessage {
+            ref text,
+            automation: Some(ref auto),
+            ..
+        } if text == "Check logs." && auto.scheduled_task_id.is_none()
+    ));
+
+    // 5. A normal person typing a bracketed prefix is NOT folded as an automation.
+    let manual = TimelineItem::from_turn_item_value(
+        &json!({
+            "id": "it-manual",
+            "type": "user_message",
+            "messageId": "m-manual",
+            "createdBy": "user",
+            "text": "[Triggered by schedule task: Fake]\n\nJust quoting it."
+        }),
+        &[],
+    )
+    .expect("manual user message");
+    assert!(matches!(
+        manual,
+        TimelineItem::UserMessage {
+            ref text,
+            automation: None,
+            ..
+        } if text == "[Triggered by schedule task: Fake]\n\nJust quoting it."
+    ));
+}

@@ -960,6 +960,7 @@ fn deleted_cancelled_and_rolled_back_messages_disappear_immediately() {
             text: "Optimistic queued".to_owned(),
             attachments: Vec::new(),
             timestamp: "now".to_owned(),
+            automation: None,
         },
     );
     state.apply_event(ClientEvent::ThreadItemUpserted {
@@ -992,6 +993,7 @@ fn deleted_cancelled_and_rolled_back_messages_disappear_immediately() {
         thread_id: "thr-del".to_owned(),
         message_id: "m1".to_owned(),
         text: "Keep me (edited)".to_owned(),
+        scheduled_task_id: None,
     });
 
     let remaining = state.active_timeline();
@@ -2300,6 +2302,7 @@ fn side_chat_electron_parity_dedups_user_message_adds_context_chip_and_reopens_f
             text: "what is the main thread about?".to_owned(),
             attachments: Vec::new(),
             timestamp: "now".to_owned(),
+            automation: None,
         }),
         run_id: None,
     });
@@ -4939,6 +4942,7 @@ fn electron_parity_quotes_steer_fanout_subagents_speech_and_annotate() {
             text: "Actually skip the mock and use real PNG bytes".to_owned(),
             attachments: Vec::new(),
             timestamp: "2026-12-20T02:02:00Z".to_owned(),
+            automation: None,
         });
     }
 
@@ -5292,6 +5296,7 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
                     },
                 ],
                 timestamp: "now".to_owned(),
+                automation: None,
             },
             assistant_msg("a-commentary", "Running workspace checks now."),
             TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
@@ -10731,6 +10736,7 @@ fn completed_user_input_wraps_long_answer_and_collapses_duplicate_steer_echo_mes
             text: echo_text,
             attachments: Vec::new(),
             timestamp: "2026-12-23T07:55:00Z".to_owned(),
+            automation: None,
         }),
         run_id: None,
     });
