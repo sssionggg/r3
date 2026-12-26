@@ -69,6 +69,7 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     dirty |= s.sync_sidebar_search();
     dirty |= s.apply_pending_layout_effects(tx);
     dirty |= s.poll_rename_field(tx);
+    dirty |= s.poll_pending_group_toggle(t, tx);
     dirty |= s.approval_cmd_copy.poll(t);
     dirty |= s.approval_code_copy.poll(t);
     dirty |= s.poll_pr_hover_card(t);

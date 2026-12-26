@@ -402,6 +402,7 @@ pub fn open_group_menu(
     let any_can_snooze = members.iter().any(|m| s.can_snooze_thread(m));
     let snooze_enabled = can_operate && (any_can_snooze || any_snoozed);
 
+    s.cancel_pending_group_toggle(tx);
     s.clear_active_tooltip();
     s.sidebar_snooze_menu_thread = None;
     s.sidebar_thread_menu = None;

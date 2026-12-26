@@ -16,6 +16,13 @@ use crate::protocol::ThreadGroup;
 /// scrolling to a row it has yet to build.
 const RENAME_FIELD_WAIT: u8 = 12;
 
+/// Keyed wake for deferring a group-title single-click collapse briefly so a double-click can
+/// open inline rename without flashing the group shut or clamping scroll under the cursor.
+const GROUP_TOGGLE_WAKE: rune::WakeKey = rune::WakeKey::new(0x6772_7074_6f67_676c);
+
+/// Maximum wait before a deferred single-click on a group title toggles collapse.
+const GROUP_TOGGLE_MAX_DELAY_SECS: f64 = 0.22;
+
 const GROUP_SECTIONS: [&str; 2] = ["pinned:", "active:"];
 
 /// The field a thread is renamed in. The classic sidebar's rows name their own.
@@ -187,8 +194,88 @@ impl AppState {
         }
     }
 
+    /// Cancels any deferred group-header collapse toggle and its scheduled wake.
+    pub fn cancel_pending_group_toggle(&mut self, tx: &mut Tx) {
+        if self.pending_group_toggle.take().is_some() {
+            tx.cancel_wake(GROUP_TOGGLE_WAKE);
+        }
+    }
+
+    /// Handles a primary press on a sidebar group header.
+    ///
+    /// Clicking the chevron, activating by keyboard, or interacting read-only toggles collapse
+    /// immediately. Clicking the title area defers the toggle briefly so a double-click can start
+    /// renaming in place without flashing the group collapsed or shifting the header under a
+    /// scrolled cursor.
+    pub fn press_group_header(
+        &mut self,
+        collapse_id: &str,
+        defer_for_double_click: bool,
+        tx: &mut Tx,
+    ) {
+        if self.renaming_group.is_some() {
+            self.cancel_pending_group_toggle(tx);
+            return;
+        }
+        if let Some((prev, _)) = self
+            .pending_group_toggle
+            .take_if(|(id, _)| id != collapse_id)
+        {
+            tx.cancel_wake(GROUP_TOGGLE_WAKE);
+            self.toggle_group_collapsed(&prev);
+        }
+        if !defer_for_double_click {
+            self.cancel_pending_group_toggle(tx);
+            self.toggle_group_collapsed(collapse_id);
+            return;
+        }
+        if tx.press_clicks() >= 2 {
+            if self.pending_group_toggle.take().is_some() {
+                tx.cancel_wake(GROUP_TOGGLE_WAKE);
+            } else {
+                // Click 1 already fired its deferred toggle (slow double-click); restore the
+                // group's prior collapse state before `on_double_press` opens rename.
+                self.toggle_group_collapsed(collapse_id);
+            }
+            return;
+        }
+        let delay = tx
+            .double_click_interval()
+            .clamp(0.0, GROUP_TOGGLE_MAX_DELAY_SECS);
+        if delay <= 0.0 {
+            self.cancel_pending_group_toggle(tx);
+            self.toggle_group_collapsed(collapse_id);
+            return;
+        }
+        let due = tx.clock() + delay;
+        self.pending_group_toggle = Some((collapse_id.to_owned(), due));
+        tx.wake_at_key(GROUP_TOGGLE_WAKE, due);
+    }
+
+    /// Fires a deferred single-click group collapse once its disambiguation window elapses.
+    pub fn poll_pending_group_toggle(&mut self, t: f64, tx: &mut Tx) -> bool {
+        if self.renaming_group.is_some() {
+            self.cancel_pending_group_toggle(tx);
+            return false;
+        }
+        let Some((_, due)) = self.pending_group_toggle.as_ref() else {
+            return false;
+        };
+        if t >= *due {
+            let Some((collapse_id, _)) = self.pending_group_toggle.take() else {
+                return false;
+            };
+            tx.cancel_wake(GROUP_TOGGLE_WAKE);
+            self.toggle_group_collapsed(&collapse_id);
+            return true;
+        }
+        tx.wake_at_key(GROUP_TOGGLE_WAKE, *due);
+        false
+    }
+
     /// Renames a group in the header `target` names. A bare group id takes its first header.
     pub fn start_rename_group(&mut self, target: &str) {
+        self.pending_group_toggle = None;
         self.close_group_menu();
         if !self.can("orchestration:operate") || self.renaming_group.as_deref() == Some(target) {
             return;
@@ -201,9 +288,15 @@ impl AppState {
         let name = self
             .threads
             .iter()
-            .filter_map(|t| t.group.as_ref())
-            .find(|g| g.id == group_id)
-            .map(|g| g.name.clone())
+            .find(|t| t.group.as_ref().is_some_and(|g| g.id == group_id))
+            .map(|t| {
+                let gname = t.group.as_ref().map(|g| g.name.as_str()).unwrap_or_default();
+                if !gname.trim().is_empty() {
+                    gname.to_owned()
+                } else {
+                    crate::protocol::single_line_title(&t.title)
+                }
+            })
             .unwrap_or_default();
         self.rename_group_input = name_to_edit(&name);
         self.renaming_group = Some(collapse_id);
@@ -360,11 +453,21 @@ impl AppState {
         }
         let group_id = group_id_of(target);
         let project_id = self
-            .threads
-            .iter()
-            .find(|t| t.group.as_ref().is_some_and(|g| g.id == group_id))?
-            .project_id
-            .clone();
+            .scoped_project_id
+            .as_deref()
+            .filter(|scope| {
+                self.threads.iter().any(|t| {
+                    t.project_id == *scope
+                        && t.group.as_ref().is_some_and(|g| g.id == group_id)
+                })
+            })
+            .map(str::to_owned)
+            .or_else(|| {
+                self.threads
+                    .iter()
+                    .find(|t| t.group.as_ref().is_some_and(|g| g.id == group_id))
+                    .map(|t| t.project_id.clone())
+            })?;
         self.reveal_thread_list(&project_id);
         let parts = self.partition_lab_threads();
         let has_group = |threads: &[&crate::protocol::ThreadShell]| {
