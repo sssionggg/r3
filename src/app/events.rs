@@ -254,13 +254,16 @@ impl AppState {
             }
         }
         let mut html_requests: Vec<(String, String)> = Vec::new();
+        let mut queued_html: HashSet<String> = HashSet::new();
         for (attachment_id, title, height) in to_fetch_html {
             let entry = self
                 .html_views
                 .entry(attachment_id.clone())
                 .or_insert_with(|| InlineHtmlView::new(title.clone(), height));
             if entry.loaded_html.is_none()
+                && entry.error.is_none()
                 && !self.requested_html_artifacts.contains(&attachment_id)
+                && queued_html.insert(attachment_id.clone())
             {
                 html_requests.push((attachment_id, html_render_file_name(&title)));
             }
@@ -285,6 +288,50 @@ impl AppState {
                 attachment_id,
                 file_name,
             });
+        }
+    }
+
+    /// Re-prefetches media for every currently open conversation (selected thread, popouts,
+    /// and open right-panel side chats/subagents), clearing transient HTML load errors so
+    /// previews recover automatically when connectivity returns.
+    pub(super) fn prefetch_open_threads_media(&mut self) {
+        let mut open_tids: Vec<String> = Vec::new();
+        if let Some(tid) = self.selected_thread.as_ref() {
+            open_tids.push(tid.clone());
+        }
+        for tid in self.popout_threads.keys() {
+            if !open_tids.iter().any(|existing| existing == tid) {
+                open_tids.push(tid.clone());
+            }
+        }
+        for panel in self.right_panel_by_thread.values() {
+            for surface in &panel.surfaces {
+                if let super::RightPanelSurfaceKind::SideChat { thread_id, .. }
+                | super::RightPanelSurfaceKind::Subagent { thread_id, .. } = &surface.kind
+                    && !open_tids.iter().any(|existing| existing == thread_id)
+                {
+                    open_tids.push(thread_id.clone());
+                }
+            }
+        }
+        for tid in open_tids {
+            if let Some(items) = self.timelines.get(&tid) {
+                let mut had_error = false;
+                for item in items {
+                    if let TimelineItem::HtmlArtifact { attachment_id, .. } = item
+                        && let Some(view) = self.html_views.get_mut(attachment_id)
+                        && view.loaded_html.is_none()
+                        && view.error.is_some()
+                    {
+                        view.clear_error();
+                        had_error = true;
+                    }
+                }
+                if had_error {
+                    self.media_prefetched_rev.remove(&tid);
+                }
+            }
+            self.prefetch_thread_media(&tid);
         }
     }
 
@@ -638,6 +685,7 @@ impl AppState {
                         if let Some(tid) = self.selected_thread.clone() {
                             self.sync_worktree_setup_subscription(&tid);
                         }
+                        self.prefetch_open_threads_media();
                     }
                     self.lose_sidebar_search();
                     if ws_live {
@@ -1068,6 +1116,7 @@ impl AppState {
                         }
                     }
                     self.subscribe_missing_visible_timelines(false);
+                    self.prefetch_open_threads_media();
                     self.ensure_active_workspace_snapshot(false);
                 }
             }
@@ -2805,6 +2854,7 @@ impl AppState {
                 attachment_id,
                 html,
             } => {
+                self.requested_html_artifacts.remove(&attachment_id);
                 let is_dark = self.is_dark_theme();
                 let waker = self.window_waker.clone();
                 let view = self

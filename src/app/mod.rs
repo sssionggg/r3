@@ -1685,6 +1685,8 @@ impl AppState {
         if self.timelines.contains_key(thread_id) {
             self.touch_timeline_lru(thread_id);
             self.prune_timelines();
+            self.prefetch_thread_media(thread_id);
+            self.ensure_scheduled_tasks_for_timeline(thread_id);
         }
         let needs_loading = force_snapshot || !self.timelines.contains_key(thread_id);
         let sent = self.send_live(ClientCommand::SubscribeSideThread {
@@ -1874,10 +1876,8 @@ impl AppState {
             self.attachment_preview_order.clear();
             self.attachment_raw_bytes.clear();
             self.attachment_raw_order.clear();
-            self.requested_asset_previews.clear();
             self.html_views.clear();
             self.html_view_order.clear();
-            self.requested_html_artifacts.clear();
             self.image_lightbox = None;
             self.bump_panel_net_rev();
             self.alerts.forget_threads_but(&self.thread_ids_elsewhere());
@@ -1907,6 +1907,9 @@ impl AppState {
             self.thread_completed_unseen.clear();
             self.panel_access.reset_server_jobs();
         }
+        self.requested_asset_previews.clear();
+        self.requested_html_artifacts.clear();
+        self.media_prefetched_rev.clear();
         self.lose_browser_page();
         self.scoped_project_id = None;
         self.project_scope_menu_open = false;
@@ -2198,6 +2201,7 @@ impl AppState {
                 }
             }
         }
+        let mut evicted_any = false;
         for evict in candidates {
             if unbacked_count <= max_unbacked && unbacked_bytes <= max_bytes {
                 break;
@@ -2208,7 +2212,11 @@ impl AppState {
                     .saturating_sub(view.loaded_html.as_ref().map_or(0, String::len));
                 self.html_view_order.retain(|id| id != &evict);
                 self.requested_html_artifacts.remove(&evict);
+                evicted_any = true;
             }
+        }
+        if evicted_any {
+            self.media_prefetched_rev.clear();
         }
     }
 

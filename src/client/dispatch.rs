@@ -679,10 +679,12 @@ struct AssetDownloadSpec {
     invalid_url_err: &'static str,
     empty_err: &'static str,
     too_large_err: &'static str,
+    priority: bool,
 }
 
 const ASSET_DOWNLOAD_WORKERS: usize = 4;
 const MAX_QUEUED_ASSET_DOWNLOADS: usize = 64;
+const MAX_PRIORITY_QUEUED_ASSET_DOWNLOADS: usize = MAX_QUEUED_ASSET_DOWNLOADS + 16;
 
 static ASSET_DOWNLOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -692,7 +694,10 @@ pub(super) fn cancel_pending_asset_downloads() {
 
 type AssetDownloadJob = Box<dyn FnOnce() + Send + 'static>;
 
-fn enqueue_asset_download_job(job: AssetDownloadJob) -> bool {
+fn try_enqueue_asset_download_job(
+    priority: bool,
+    build: impl FnOnce() -> AssetDownloadJob,
+) -> bool {
     static POOL: OnceLock<Arc<(Mutex<VecDeque<AssetDownloadJob>>, Condvar)>> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let shared = Arc::new((Mutex::new(VecDeque::<AssetDownloadJob>::new()), Condvar::new()));
@@ -720,10 +725,20 @@ fn enqueue_asset_download_job(job: AssetDownloadJob) -> bool {
     });
     let (lock, cvar) = &**pool;
     let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if queue.len() >= MAX_QUEUED_ASSET_DOWNLOADS {
+    let limit = if priority {
+        MAX_PRIORITY_QUEUED_ASSET_DOWNLOADS
+    } else {
+        MAX_QUEUED_ASSET_DOWNLOADS
+    };
+    if queue.len() >= limit {
         return false;
     }
-    queue.push_back(job);
+    let job = build();
+    if priority {
+        queue.push_front(job);
+    } else {
+        queue.push_back(job);
+    }
     drop(queue);
     cvar.notify_one();
     true
@@ -747,36 +762,45 @@ fn spawn_asset_download(
     let url = format!("{}{}", session.base_url.trim_end_matches('/'), relative_url);
     let agent = session.agent.clone();
     let auth = session.auth.clone();
-    let sink = sink.clone();
+    let sink_job = sink.clone();
     let expected_gen = ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let sink_full = sink.clone();
-    if !enqueue_asset_download_job(Box::new(move || {
-        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
-            return;
-        }
-        let fetched = (|| -> Result<Vec<u8>, String> {
-            let req = agent
-                .get(&url)
-                .timeout(Duration::from_secs(spec.timeout_secs));
-            let authed = apply_http_auth(req, "GET", &url, &auth).map_err(|e| e.message())?;
-            let resp = authed.call().map_err(|e| e.to_string())?;
-            let mut buf = Vec::new();
-            let mut reader = std::io::Read::take(resp.into_reader(), spec.max_bytes + 1);
-            std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
-            if buf.is_empty() {
-                return Err(spec.empty_err.to_owned());
+    let mut on_result = Some(on_result);
+    let queued = try_enqueue_asset_download_job(spec.priority, || {
+        let on_result = on_result.take().expect("job builder runs once");
+        Box::new(move || {
+            if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
             }
-            if (buf.len() as u64) > spec.max_bytes {
-                return Err(spec.too_large_err.to_owned());
+            let fetched = (|| -> Result<Vec<u8>, String> {
+                let req = agent
+                    .get(&url)
+                    .timeout(Duration::from_secs(spec.timeout_secs));
+                let authed =
+                    apply_http_auth(req, "GET", &url, &auth).map_err(|e| e.message())?;
+                let resp = authed.call().map_err(|e| e.to_string())?;
+                let mut buf = Vec::new();
+                let mut reader = std::io::Read::take(resp.into_reader(), spec.max_bytes + 1);
+                std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
+                if buf.is_empty() {
+                    return Err(spec.empty_err.to_owned());
+                }
+                if (buf.len() as u64) > spec.max_bytes {
+                    return Err(spec.too_large_err.to_owned());
+                }
+                Ok(buf)
+            })();
+            if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+                return;
             }
-            Ok(buf)
-        })();
-        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
-            return;
-        }
-        sink.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
-    })) {
-        let _ = sink_full;
+            sink_job.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
+        })
+    });
+    if !queued
+        && let Some(on_result) = on_result
+    {
+        sink.emit(on_result(Err(
+            "Too many asset downloads in flight.".to_owned(),
+        )));
     }
 }
 
@@ -1535,6 +1559,7 @@ pub(super) fn handle_rpc_success(
                     invalid_url_err: "Server returned an invalid image URL.",
                     empty_err: "Image file is empty.",
                     too_large_err: "Image is too large to preview (over 24 MB).",
+                    priority: false,
                 },
                 sink,
                 move |res| match res {
@@ -1554,6 +1579,7 @@ pub(super) fn handle_rpc_success(
                     invalid_url_err: "Server returned an invalid HTML artifact URL.",
                     empty_err: "Artifact HTML response was empty.",
                     too_large_err: "Artifact HTML exceeds the 28 MiB viewer limit.",
+                    priority: true,
                 },
                 sink,
                 move |res| match res {

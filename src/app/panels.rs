@@ -706,7 +706,9 @@ impl AppState {
                 | RightPanelSurfaceKind::Subagent { thread_id, .. },
             ) => {
                 self.mark_thread_visited(&thread_id);
-                if !self.timelines.contains_key(&thread_id) {
+                if self.timelines.contains_key(&thread_id) {
+                    self.prefetch_thread_media(&thread_id);
+                } else {
                     self.subscribe_side_thread(&thread_id, false);
                 }
             }
