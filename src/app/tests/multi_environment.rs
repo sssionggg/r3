@@ -818,11 +818,13 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     assert!(shows(&rt, "rail-server"));
     assert!(shows_text(&rt, "2"));
 
-    // 2. Toolbar environment switcher switches directly to STUDIO with 0 reconnects!
-    assert!(shows(&rt, "toolbar-env-switcher"));
-    click(&mut rt, "toolbar-env-switcher");
-    assert!(shows(&rt, &format!("toolbar-env-opt/{STUDIO_ID}")));
-    click(&mut rt, &format!("toolbar-env-opt/{STUDIO_ID}"));
+    // 2. Toolbar stays clean (no redundant toolbar environment switcher pill); focusing STUDIO
+    //    directly hot-swaps with 0 reconnects.
+    assert!(!shows(&rt, "toolbar-env-switcher"));
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, None));
+    });
+    settle(&mut rt);
     assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
     assert!(
         !commands(&local_sent)
@@ -838,12 +840,18 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     assert!(shows(&rt, "draft-hero-env-label"));
     click(&mut rt, "draft-hero-env-label");
     assert!(shows(&rt, &format!("draft-hero-env-opt/{LOCAL_ID}")));
+    assert!(shows(&rt, &format!("draft-hero-env-opt/{STUDIO_ID}")));
+    assert!(
+        shows_text(&rt, "Dev MacBook Pro") && shows_text(&rt, "Build Mac Studio"),
+        "Run new thread on popover must render visible environment labels inside each row"
+    );
     click(&mut rt, &format!("draft-hero-env-opt/{LOCAL_ID}"));
     assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
     assert!(rt.state.is_active_thread_draft_hero());
     assert_eq!(to_markdown(&rt.state.composer), "Check GPU shader cache");
 
-    // 4. Hub environment switcher bar renders across PRs & Issues, Automations, and Usage, and switches focus.
+    // 4. Hub environment switcher bar renders across PRs & Issues, Automations, and Usage, and
+    //    switches focus without reordering the pills under the user's cursor.
     for tab in [
         WorkspaceTab::PullRequests,
         WorkspaceTab::Automations,
@@ -855,8 +863,47 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
         assert!(shows(&rt, &format!("hub-env-pill/{LOCAL_ID}")));
         assert!(shows(&rt, &format!("hub-env-pill/{STUDIO_ID}")));
     }
+    let pill_order_before: Vec<String> = rt
+        .state
+        .connected_environment_summaries()
+        .into_iter()
+        .map(|e| e.environment_id)
+        .collect();
+    let local_x_before = rt.find(&format!("hub-env-pill/{LOCAL_ID}")).unwrap().0;
+    let studio_x_before = rt.find(&format!("hub-env-pill/{STUDIO_ID}")).unwrap().0;
     click(&mut rt, &format!("hub-env-pill/{STUDIO_ID}"));
+    settle(&mut rt);
     assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    let pill_order_after_studio: Vec<String> = rt
+        .state
+        .connected_environment_summaries()
+        .into_iter()
+        .map(|e| e.environment_id)
+        .collect();
+    assert_eq!(
+        pill_order_after_studio, pill_order_before,
+        "switching environments in Usage must not reorder environment pills"
+    );
+    let local_x_after = rt.find(&format!("hub-env-pill/{LOCAL_ID}")).unwrap().0;
+    let studio_x_after = rt.find(&format!("hub-env-pill/{STUDIO_ID}")).unwrap().0;
+    assert_eq!(
+        local_x_before < studio_x_before,
+        local_x_after < studio_x_after,
+        "environment pill left-to-right order must stay fixed across focus switches"
+    );
+    click(&mut rt, &format!("hub-env-pill/{LOCAL_ID}"));
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    click(&mut rt, &format!("hub-env-pill/{STUDIO_ID}"));
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    let pill_order_roundtrip: Vec<String> = rt
+        .state
+        .connected_environment_summaries()
+        .into_iter()
+        .map(|e| e.environment_id)
+        .collect();
+    assert_eq!(pill_order_roundtrip, pill_order_before);
 
     // 5. Multi-environment Approvals Inbox lists the waiting thread on pooled STUDIO while LOCAL is focused
     //    and jumps straight to STUDIO + selects that thread!

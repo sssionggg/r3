@@ -369,6 +369,9 @@ rail-shell
                        sc0
                         k0
                         k1
+                       sc1
+                        k0
+                        k1
                      i2
                       b0
                        sc0
