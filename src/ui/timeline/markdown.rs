@@ -353,6 +353,7 @@ pub(super) fn render_markdown_code_block(
     let display_code = code.strip_suffix('\n').unwrap_or(code);
     let trimmed_cmd = display_code.trim();
     let is_shell = is_shell_language(language);
+    let is_mermaid = language.eq_ignore_ascii_case("mermaid");
     let can_run = target.is_some()
         && !streaming
         && closed
@@ -362,6 +363,11 @@ pub(super) fn render_markdown_code_block(
         && !has_unsafe_terminal_control_chars(display_code);
 
     let live_streaming = streaming && !closed;
+    let mermaid_diagram = (is_mermaid && closed && !live_streaming)
+        .then(|| super::mermaid::parse_mermaid(display_code))
+        .flatten();
+    let mermaid_show_source = s.is_mermaid_showing_source(block_key);
+    let render_as_diagram = mermaid_diagram.is_some() && !mermaid_show_source;
     let code_hash = fnv1a_str(display_code);
     let mut hasher = FastHasher::new();
     (dark, s.persisted.compact_chat, live_streaming).hash(&mut hasher);
@@ -373,6 +379,8 @@ pub(super) fn render_markdown_code_block(
     copied.hash(&mut hasher);
     target.hash(&mut hasher);
     can_run.hash(&mut hasher);
+    render_as_diagram.hash(&mut hasher);
+    mermaid_diagram.is_some().hash(&mut hasher);
     (find, find_keyed).hash(&mut hasher);
     let version = hasher.finish();
 
@@ -439,7 +447,34 @@ pub(super) fn render_markdown_code_block(
             Placement::Top,
         );
 
-        let mut actions = row().gap(2.0).center_y().shrink_by(0.0).child(wrap_btn);
+        let mut actions = row().gap(2.0).center_y().shrink_by(0.0);
+        if mermaid_diagram.is_some() {
+            let toggle_key = block_key.to_owned();
+            let toggle_label = if render_as_diagram { "Source" } else { "Diagram" };
+            actions = actions.child(
+                row()
+                    .key(format!("cb-mermaid-toggle/{block_key}"))
+                    .role("button")
+                    .label(if render_as_diagram {
+                        "Show Mermaid source"
+                    } else {
+                        "Show Mermaid diagram"
+                    })
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .center()
+                    .cursor(rune::Cursor::Pointer)
+                    .fill(c.layer_02)
+                    .hover_fill(c.layer_03)
+                    .border(1.0, c.border_weak)
+                    .on_press(move |s: &mut AppState| s.toggle_mermaid_source(&toggle_key))
+                    .child(text(toggle_label).font(meta_medium_font(k)).color(c.text_muted)),
+            );
+        }
+        if !render_as_diagram {
+            actions = actions.child(wrap_btn);
+        }
 
         if let Some((owner, cwd)) = target.filter(|_| can_run) {
             let owner = owner.to_owned();
@@ -522,7 +557,20 @@ pub(super) fn render_markdown_code_block(
             code_text = code_text.w_full().min_w(0.0).wrap_anywhere();
         }
 
-        let code_body = if wrapped {
+        let code_body = if let Some(diagram) = mermaid_diagram.as_ref().filter(|_| render_as_diagram) {
+            ScrollBar::scroll_bar_styled(
+                row()
+                    .key(format!("mermaid-scroll/{block_key}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(10.0)
+                    .scroll_x()
+                    .scroll_edge_fade(SCROLL_FADE)
+                    .child(super::mermaid::render_mermaid_diagram(diagram, block_key, k)),
+                crate::ui::theme::horizontal_scrollbar_style(k),
+            )
+        } else if wrapped {
             col()
                 .w_full()
                 .min_w(0.0)

@@ -48,8 +48,16 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "server.reclaimDatabaseSpace",
     "tools.list",
     "workflows.answer",
+    "workflows.getDefinition",
+    "workflows.saveDefinition",
+    "workflows.deleteDefinition",
     "scheduledTasks.upsert",
     "scheduledTasks.runNow",
+    "scheduledTasks.rotateWebhookToken",
+    "scheduledTasks.listWebhookDeliveries",
+    "scheduledTasks.getWebhookDelivery",
+    "orchestration.subscribePromptSuggestion",
+    "server.getWrappedHistory",
     "getUsageSummary",
     "getTurnItem",
     "forceStopThread",
@@ -1469,4 +1477,214 @@ fn tier2_upstream_rpcs_round_trip() {
         issue_key: "77".to_owned(),
     });
     client.wait(|ev| matches!(ev, ClientEvent::ThreadIssueLinkFinished { linked: false, result: Ok(()), .. }).then_some(()));
+}
+
+#[test]
+fn tier3_upstream_rpcs_round_trip() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "scheduledTasks.upsert" => {
+            assert_eq!(payload["schedule"]["type"], "once");
+            assert_eq!(payload["threadMode"], "continue");
+            assert_eq!(payload["sendMode"], "auto");
+            assert_eq!(payload["gateScript"], "test -f READY");
+            assert_eq!(payload["unbindThread"], true);
+            Answer::Succeed(json!({ "task": { "id": "task-1", "title": "Once" } }))
+        }
+        "scheduledTasks.rotateWebhookToken" => {
+            assert_eq!(payload["id"], "task-1");
+            Answer::Succeed(json!({
+                "task": {
+                    "id": "task-1",
+                    "title": "Hook",
+                    "schedule": { "type": "webhook", "signature": null },
+                    "webhook": {
+                        "path": "/api/webhooks/rotated",
+                        "url": "https://host/api/webhooks/rotated",
+                        "hasSecret": true
+                    }
+                }
+            }))
+        }
+        "scheduledTasks.listWebhookDeliveries" => {
+            assert_eq!(payload["id"], "task-1");
+            assert_eq!(payload["acceptAnyOutcome"], true);
+            Answer::Succeed(json!({
+                "deliveries": [{
+                    "id": "dlv-9",
+                    "taskId": "task-1",
+                    "receivedAt": "2026-12-27T12:00:00Z",
+                    "method": "POST",
+                    "contentType": "application/json",
+                    "bodyBytes": 16,
+                    "outcome": "accepted",
+                    "signatureVerified": true,
+                    "missingFields": [],
+                    "error": null
+                }]
+            }))
+        }
+        "scheduledTasks.getWebhookDelivery" => {
+            assert_eq!(payload["id"], "task-1");
+            assert_eq!(payload["deliveryId"], "dlv-9");
+            assert_eq!(payload["acceptAnyOutcome"], true);
+            Answer::Succeed(json!({
+                "delivery": {
+                    "id": "dlv-9",
+                    "taskId": "task-1",
+                    "receivedAt": "2026-12-27T12:00:00Z",
+                    "method": "POST",
+                    "contentType": "application/json",
+                    "bodyBytes": 16,
+                    "outcome": "accepted",
+                    "signatureVerified": true,
+                    "missingFields": [],
+                    "error": null,
+                    "query": "v=1",
+                    "headers": { "x-test": "ok" },
+                    "body": "{\"ok\":true}",
+                    "bodyTruncated": false,
+                    "renderedPrompt": "Run hook"
+                }
+            }))
+        }
+        "workflows.getDefinition" => Answer::Succeed(json!({
+            "directory": "/srv/workflows",
+            "single": false,
+            "files": [{
+                "name": "ci.ts",
+                "source": "export default {};",
+                "workflows": ["ci@1"],
+                "problems": []
+            }],
+            "problems": [],
+            "revision": 7,
+            "problem": null
+        })),
+        "workflows.saveDefinition" => {
+            assert_eq!(payload["name"], "ci.ts");
+            assert_eq!(payload["source"], "export default { v: 2 };");
+            Answer::Succeed(json!({ "changed": true, "problems": [] }))
+        }
+        "workflows.deleteDefinition" => {
+            assert_eq!(payload["name"], "ci.ts");
+            Answer::Succeed(json!({ "changed": true, "problems": [] }))
+        }
+        "orchestration.subscribePromptSuggestion" => {
+            assert_eq!(payload["threadId"], "thr-ps");
+            Answer::Stream(json!([
+                { "runId": "run-1", "text": "Summarize the diff" },
+                null,
+            ]))
+        }
+        "server.getWrappedHistory" => Answer::Succeed(json!({
+            "threads": ["t1"],
+            "models": [{ "name": "claude-opus-5-6", "family": "claude" }],
+            "prompts": [{ "t": 0, "at": 1796083200000u64, "f": "claude", "m": 0 }],
+            "settled": [[0, 1796083260000u64]],
+            "turns": [[0, 1796083200000u64, 1796083260000u64]],
+            "tasks": [],
+            "spend": { "since": 1796083200000u64, "items": [{ "t": 0, "m": 0, "usd": 3.5 }] }
+        })),
+        other => panic!("unexpected RPC {other}"),
+    });
+
+    // 1. Scheduled task upsert + webhook token rotation + deliveries
+    client.send(ClientCommand::SaveScheduledTask(Box::new(ScheduledTaskInput {
+        id: Some("task-1".to_owned()),
+        title: "Once".to_owned(),
+        prompt: "Check".to_owned(),
+        enabled: true,
+        schedule: json!({ "type": "once", "runAt": "2026-12-31T09:00:00Z" }),
+        project_id: "proj-1".to_owned(),
+        workspace_strategy: json!({ "type": "root" }),
+        model_selection: ModelSelection::new("claude", "claude-opus-5-6"),
+        runtime_mode: "auto".to_owned(),
+        interaction_mode: "default".to_owned(),
+        thread_mode: Some("continue".to_owned()),
+        send_mode: Some("auto".to_owned()),
+        gate_script: Some(Some("test -f READY".to_owned())),
+        unbind_thread: true,
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::ScheduledTaskSaved(Ok(()))).then_some(()));
+
+    client.send(ClientCommand::RotateScheduledTaskWebhookToken("task-1".to_owned()));
+    let rotated_url = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookTokenRotated { id, result: Ok(task) } if id == "task-1" => {
+            task.webhook.as_ref().and_then(|w| w.url.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(rotated_url, "https://host/api/webhooks/rotated");
+
+    client.send(ClientCommand::ListScheduledTaskWebhookDeliveries("task-1".to_owned()));
+    let dlv_len = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result: Ok(list) } if id == "task-1" => {
+            Some(list.len())
+        }
+        _ => None,
+    });
+    assert_eq!(dlv_len, 1);
+
+    client.send(ClientCommand::GetScheduledTaskWebhookDelivery {
+        id: "task-1".to_owned(),
+        delivery_id: "dlv-9".to_owned(),
+    });
+    let rendered = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookDeliveryLoaded { id, delivery_id, result: Ok(d) }
+            if id == "task-1" && delivery_id == "dlv-9" =>
+        {
+            d.rendered_prompt.clone()
+        }
+        _ => None,
+    });
+    assert_eq!(rendered, "Run hook");
+
+    // 2. Workflow definitions get / save / delete
+    client.send(ClientCommand::LoadWorkflowDefinitions);
+    let rev = client.wait(|ev| match ev {
+        ClientEvent::WorkflowDefinitionsLoaded(Ok(defs)) => Some(defs.revision),
+        _ => None,
+    });
+    assert_eq!(rev, 7);
+
+    client.send(ClientCommand::SaveWorkflowDefinition {
+        name: "ci.ts".to_owned(),
+        source: "export default { v: 2 };".to_owned(),
+    });
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::WorkflowDefinitionSaved { name, result: Ok(r) } if name == "ci.ts" && r.changed)
+            .then_some(())
+    });
+
+    client.send(ClientCommand::DeleteWorkflowDefinition {
+        name: "ci.ts".to_owned(),
+    });
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::WorkflowDefinitionDeleted { name, result: Ok(r) } if name == "ci.ts" && r.changed)
+            .then_some(())
+    });
+
+    // 3. Prompt suggestion stream (value then null clear)
+    client.send(ClientCommand::SubscribePromptSuggestion {
+        thread_id: Some("thr-ps".to_owned()),
+    });
+    let suggested = client.wait(|ev| match ev {
+        ClientEvent::PromptSuggestionUpdated { thread_id, suggestion: Some(s) } if thread_id == "thr-ps" => {
+            Some(s.text.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(suggested, "Summarize the diff");
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::PromptSuggestionUpdated { thread_id, suggestion: None } if thread_id == "thr-ps")
+            .then_some(())
+    });
+
+    // 4. Wrapped history
+    client.send(ClientCommand::LoadWrappedHistory);
+    let wrapped_prompts = client.wait(|ev| match ev {
+        ClientEvent::WrappedHistoryLoaded(Ok(h)) => Some(h.prompts.len()),
+        _ => None,
+    });
+    assert_eq!(wrapped_prompts, 1);
 }

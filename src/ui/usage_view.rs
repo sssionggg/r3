@@ -1190,6 +1190,9 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         }
     }
 
+    let show_wrapped = !s.connection.is_live()
+        || s.environment.capabilities.wrapped_history == Some(true)
+        || s.wrapped_history.is_some();
     header = header
         .child(segmented(
             "usage-metric-toggle",
@@ -1203,6 +1206,11 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             |s: &mut AppState, v, _| s.set_usage_metric(v),
             k,
         ))
+        .children(show_wrapped.then(|| {
+            small_button("usage-open-wrapped", "Year in review", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.open_wrapped_modal())
+                .build(k)
+        }))
         .child(refresh_icon_button(
             "usage-refresh",
             if showing_limits {

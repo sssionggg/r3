@@ -28,6 +28,7 @@ impl PendingRpc {
                 | Self::IssueLinkedThreads { .. }
                 | Self::UsageSummary { .. }
                 | Self::ProviderLimits
+                | Self::WrappedHistory
                 | Self::GetTurnItem { .. }
                 | Self::PeerLinks
                 | Self::ListGuestShares
@@ -36,6 +37,9 @@ impl PendingRpc {
                 | Self::ThreadHandoffOptions { .. }
                 | Self::CheckServerRelease { .. }
                 | Self::LoadAgentTools { .. }
+                | Self::ListScheduledTaskWebhookDeliveries { .. }
+                | Self::GetScheduledTaskWebhookDelivery { .. }
+                | Self::LoadWorkflowDefinitions
         ) || self.changes_something()
     }
 
@@ -49,7 +53,10 @@ impl PendingRpc {
                 | Self::ThreadIssueLink { .. }
                 | Self::SaveScheduledTask
                 | Self::RunScheduledTask { .. }
+                | Self::RotateScheduledTaskWebhookToken { .. }
                 | Self::AnswerWorkflowQuestion { .. }
+                | Self::SaveWorkflowDefinition { .. }
+                | Self::DeleteWorkflowDefinition { .. }
                 | Self::GuestShareCreated { .. }
                 | Self::CloseGuestShare { .. }
                 | Self::MoveThreadWorkspace { .. }
@@ -173,6 +180,9 @@ impl PendingRpc {
             Self::ProviderLimits => {
                 ClientEvent::ProviderLimitsRefreshed(Err(could_not_load("Limits")))
             }
+            Self::WrappedHistory => {
+                ClientEvent::WrappedHistoryLoaded(Err(could_not_load("Year in review")))
+            }
             Self::SaveScheduledTask => ClientEvent::ScheduledTaskSaved(Err(failure.say(
                 "The task couldn’t be saved.",
                 "the task wasn’t saved",
@@ -186,6 +196,29 @@ impl PendingRpc {
                     "the server confirmed the run. Check its threads before starting it again",
                 )),
             },
+            Self::RotateScheduledTaskWebhookToken { id } => {
+                ClientEvent::ScheduledTaskWebhookTokenRotated {
+                    id,
+                    result: Err(failure.say(
+                        "The webhook token couldn’t be rotated.",
+                        "the webhook token wasn’t rotated",
+                        "the server confirmed rotating the webhook token",
+                    )),
+                }
+            }
+            Self::ListScheduledTaskWebhookDeliveries { id } => {
+                ClientEvent::ScheduledTaskWebhookDeliveriesLoaded {
+                    id,
+                    result: Err(could_not_load("Webhook deliveries")),
+                }
+            }
+            Self::GetScheduledTaskWebhookDelivery { id, delivery_id } => {
+                ClientEvent::ScheduledTaskWebhookDeliveryLoaded {
+                    id,
+                    delivery_id,
+                    result: Err(could_not_load("Webhook delivery")),
+                }
+            }
             Self::AnswerWorkflowQuestion { run_id, name } => {
                 ClientEvent::WorkflowQuestionAnswered {
                     run_id,
@@ -197,6 +230,25 @@ impl PendingRpc {
                     )),
                 }
             }
+            Self::LoadWorkflowDefinitions => {
+                ClientEvent::WorkflowDefinitionsLoaded(Err(could_not_load("Workflow definitions")))
+            }
+            Self::SaveWorkflowDefinition { name } => ClientEvent::WorkflowDefinitionSaved {
+                name,
+                result: Err(failure.say(
+                    "The workflow definition couldn’t be saved.",
+                    "the file wasn’t saved",
+                    "the server confirmed saving the workflow definition",
+                )),
+            },
+            Self::DeleteWorkflowDefinition { name } => ClientEvent::WorkflowDefinitionDeleted {
+                name,
+                result: Err(failure.say(
+                    "The workflow definition couldn’t be deleted.",
+                    "the file wasn’t deleted",
+                    "the server confirmed deleting the workflow definition",
+                )),
+            },
             Self::GuestShareCreated { thread_id } => ClientEvent::GuestShareCreated {
                 thread_id,
                 result: Err(failure.say(

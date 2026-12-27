@@ -453,6 +453,10 @@ pub struct PersistedState {
     /// Quit confirmation mode (`hold`, `double-click`, or `direct`), matching Electron's `QuitHold`.
     #[serde(default)]
     pub quit_confirmation_mode: QuitConfirmationMode,
+    /// When true, closing the main window hides r3 to the menu bar / tray instead of quitting,
+    /// matching upstream `keepRunningInTray`.
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
     /// Recently used SSH tunnel targets for remote T3 Code servers.
     #[serde(default)]
     pub saved_ssh_targets: Vec<SavedSshTarget>,
@@ -563,6 +567,7 @@ impl Default for PersistedState {
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
+            keep_running_in_tray: false,
             saved_ssh_targets: Vec::new(),
             compact_chat: false,
             fold_background_updates: false,
@@ -1863,6 +1868,7 @@ mod tests {
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
+            keep_running_in_tray: false,
             saved_ssh_targets: Vec::new(),
             compact_chat: true,
             fold_background_updates: true,

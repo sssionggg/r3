@@ -403,12 +403,30 @@ pub(super) enum PendingRpc {
         bounds: Box<UsageWindowBounds>,
     },
     ProviderLimits,
+    WrappedHistory,
     SaveScheduledTask,
     RunScheduledTask {
         id: String,
     },
+    RotateScheduledTaskWebhookToken {
+        id: String,
+    },
+    ListScheduledTaskWebhookDeliveries {
+        id: String,
+    },
+    GetScheduledTaskWebhookDelivery {
+        id: String,
+        delivery_id: String,
+    },
     AnswerWorkflowQuestion {
         run_id: String,
+        name: String,
+    },
+    LoadWorkflowDefinitions,
+    SaveWorkflowDefinition {
+        name: String,
+    },
+    DeleteWorkflowDefinition {
         name: String,
     },
     CreateAttachmentUploadUrl {
@@ -505,6 +523,8 @@ pub(super) struct Session {
     pub(super) scheduled_tasks_sub_id: Option<String>,
     pub(super) worktree_setup_sub_id: Option<String>,
     pub(super) worktree_setup_thread_id: Option<String>,
+    pub(super) prompt_suggestion_sub_id: Option<String>,
+    pub(super) prompt_suggestion_thread_id: Option<String>,
     /// The repository on screen.
     pub(super) watched_repo: Option<WatchedRepo>,
     pub(super) pr_refresh_sub_id: Option<String>,
@@ -555,6 +575,7 @@ enum SubSlot {
     Workflows,
     ScheduledTasks,
     WorktreeSetup,
+    PromptSuggestion,
     PullRequestRefreshes,
 }
 
@@ -890,6 +911,7 @@ impl Session {
             SubSlot::Workflows => &mut self.workflows_sub_id,
             SubSlot::ScheduledTasks => &mut self.scheduled_tasks_sub_id,
             SubSlot::WorktreeSetup => &mut self.worktree_setup_sub_id,
+            SubSlot::PromptSuggestion => &mut self.prompt_suggestion_sub_id,
             SubSlot::PullRequestRefreshes => &mut self.pr_refresh_sub_id,
         }
     }
@@ -1218,6 +1240,30 @@ impl Session {
         self.worktree_setup_thread_id = None;
     }
 
+    pub(super) fn subscribe_prompt_suggestion(&mut self, thread_id: &str) -> Result<(), String> {
+        if self.prompt_suggestion_thread_id.as_deref() == Some(thread_id)
+            && self.prompt_suggestion_sub_id.is_some()
+        {
+            return Ok(());
+        }
+        self.prompt_suggestion_thread_id = None;
+        self.replace_stream(
+            SubSlot::PromptSuggestion,
+            "prompt-sug",
+            "orchestration.subscribePromptSuggestion",
+            json!({ "threadId": thread_id }),
+        )?;
+        self.prompt_suggestion_thread_id = Some(thread_id.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn unsubscribe_prompt_suggestion(&mut self) {
+        if let Some(old_id) = self.prompt_suggestion_sub_id.take() {
+            self.interrupt_stream(old_id);
+        }
+        self.prompt_suggestion_thread_id = None;
+    }
+
     /// Follows the Git status of `cwd` and of nothing else. Returns the status it already has.
     pub(super) fn watch_repo(&mut self, cwd: Option<String>) -> Option<VcsStatus> {
         let mut feed = VcsStatusFeed::default();
@@ -1274,6 +1320,7 @@ impl Session {
             &mut self.terminals_sub_id,
             &mut self.browser_tabs_sub_id,
             &mut self.local_sites_sub_id,
+            &mut self.prompt_suggestion_sub_id,
         ];
         feeds.into_iter().any(|feed| {
             let ended = feed.as_deref() == Some(req_id);
@@ -1297,6 +1344,7 @@ impl Session {
         self.terminals_sub_id = None;
         self.pr_refresh_sub_id = None;
         self.worktree_setup_sub_id = None;
+        self.prompt_suggestion_sub_id = None;
 
         let _ = self.subscribe_server();
         if let Some(tid) = self.subscribed_thread_id.clone() {
@@ -1330,6 +1378,9 @@ impl Session {
         }
         if let Some(wt_tid) = self.worktree_setup_thread_id.clone() {
             let _ = self.subscribe_worktree_setup(&wt_tid);
+        }
+        if let Some(ps_tid) = self.prompt_suggestion_thread_id.clone() {
+            let _ = self.subscribe_prompt_suggestion(&ps_tid);
         }
         self.resend_outbox();
     }

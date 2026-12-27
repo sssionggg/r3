@@ -1293,6 +1293,8 @@ pub enum ActiveModal {
     LinkEnvironment,
     /// Linking several environments together in a mesh (`Link several…`).
     LinkSeveral,
+    /// Annual T3 Code Wrapped summary (`server.getWrappedHistory`).
+    Wrapped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

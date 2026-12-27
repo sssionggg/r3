@@ -17,18 +17,20 @@ use crate::protocol::{
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareListEntry,
     GuestShareResult, HostPressure, IssueDetail, IssueLinkedThread, IssueListResult, MergeOutcome,
     ModelSelection, PeerLinkSummary, ProjectCloneStartResult, ProjectContentMatch,
-    ProjectCreateNewResult, ProjectEntry, ProjectShell, ProviderAuthState, PullRequestActivity,
+    ProjectCreateNewResult, ProjectEntry, ProjectShell, PromptSuggestion, ProviderAuthState,
+    PullRequestActivity,
     PullRequestArtifacts, PullRequestChecks, PullRequestDetail, PullRequestDiffResult,
     PullRequestEntry, PullRequestFilesViewedResult, PullRequestListResult, PullRequestPreview,
     PullRequestRefresh, PullRequestReviewGuideResult, PullRequestStack, PullRequestStackHead,
     QueuedRunItem, ResolvedThreadPr, ReviewComment, ReviewVerdict,
-    RunStopChange, RunStops, ScheduledTaskListResult, ServerConfigSnapshot, ServerNpmRelease,
+    RunStopChange, RunStops, ScheduledTaskListResult, ScheduledTaskWebhookDelivery,
+    ScheduledTaskWebhookDeliverySummary, ServerConfigSnapshot, ServerNpmRelease,
     ServerProvider, ServerProviderWorkspaceSnapshot, ServerSelfUpdateResult, ShellSnapshot,
     SourceControlDiscoveryResult, SourceControlRepositoryInfo, StorageCleanupReport,
     TerminalListNews, ThreadChange, ThreadGroup, ThreadHandoff, ThreadHandoffOptionsResult,
     ThreadSearchInThreadResult, ThreadSearchMatch, ThreadShell, TimelineItem, TurnItemDetail,
-    UsageSummary, UsageWindowBounds, VcsRef, VcsStatus, WorkflowRunsSnapshot,
-    WorktreeSetupSnapshot,
+    UsageSummary, UsageWindowBounds, VcsRef, VcsStatus, WorkflowDefinitionChangeResult,
+    WorkflowDefinitionFiles, WorkflowRunsSnapshot, WorktreeSetupSnapshot, WrappedHistory,
 };
 use crate::storage::PersistedConnectHostSession;
 use crate::t3_connect::{
@@ -185,6 +187,11 @@ pub struct ScheduledTaskInput {
     pub model_selection: ModelSelection,
     pub runtime_mode: String,
     pub interaction_mode: String,
+    pub thread_mode: Option<String>,
+    pub send_mode: Option<String>,
+    /// `None` omits the field (keep stored / none); `Some(Some(cmd))` sets it; `Some(None)` clears (`null`).
+    pub gate_script: Option<Option<String>>,
+    pub unbind_thread: bool,
 }
 
 /// The composer a message was written in, and goes back to if it is not sent.
@@ -531,6 +538,9 @@ pub enum ClientCommand {
         thread_id: String,
     },
     UnsubscribeWorktreeSetup,
+    SubscribePromptSuggestion {
+        thread_id: Option<String>,
+    },
     CancelWorktreeSetup {
         thread_id: String,
     },
@@ -1133,6 +1143,14 @@ pub enum ClientCommand {
     },
     ResumeWorkflow(String),
     CancelWorkflow(String),
+    LoadWorkflowDefinitions,
+    SaveWorkflowDefinition {
+        name: String,
+        source: String,
+    },
+    DeleteWorkflowDefinition {
+        name: String,
+    },
     SubscribeScheduledTasks,
     SaveScheduledTask(Box<ScheduledTaskInput>),
     ToggleScheduledTask {
@@ -1141,12 +1159,19 @@ pub enum ClientCommand {
     },
     RunScheduledTaskNow(String),
     DeleteScheduledTask(String),
+    RotateScheduledTaskWebhookToken(String),
+    ListScheduledTaskWebhookDeliveries(String),
+    GetScheduledTaskWebhookDelivery {
+        id: String,
+        delivery_id: String,
+    },
     LoadUsageSummary {
         bounds: Box<UsageWindowBounds>,
         await_refresh: bool,
         recap_id: Option<uuid::Uuid>,
     },
     RefreshProviderLimits,
+    LoadWrappedHistory,
     OpenInEditor {
         cwd: String,
         editor: String,
@@ -1455,6 +1480,10 @@ pub enum ClientEvent {
     WorktreeSetupUpdated {
         thread_id: String,
         snapshot: Option<Box<WorktreeSetupSnapshot>>,
+    },
+    PromptSuggestionUpdated {
+        thread_id: String,
+        suggestion: Option<PromptSuggestion>,
     },
     ThreadHistoryPageLoaded {
         thread_id: String,
@@ -1858,6 +1887,15 @@ pub enum ClientEvent {
         name: String,
         result: Result<(), String>,
     },
+    WorkflowDefinitionsLoaded(Result<Box<WorkflowDefinitionFiles>, String>),
+    WorkflowDefinitionSaved {
+        name: String,
+        result: Result<WorkflowDefinitionChangeResult, String>,
+    },
+    WorkflowDefinitionDeleted {
+        name: String,
+        result: Result<WorkflowDefinitionChangeResult, String>,
+    },
     ScheduledTasksLoaded(ScheduledTaskListResult),
     ScheduledTasksFailed(String),
     ScheduledTaskSaved(Result<(), String>),
@@ -1865,6 +1903,19 @@ pub enum ClientEvent {
     ScheduledTaskStarted {
         id: String,
         result: Result<Option<Box<crate::protocol::ScheduledTaskSummary>>, String>,
+    },
+    ScheduledTaskWebhookTokenRotated {
+        id: String,
+        result: Result<Box<crate::protocol::ScheduledTaskSummary>, String>,
+    },
+    ScheduledTaskWebhookDeliveriesLoaded {
+        id: String,
+        result: Result<Vec<ScheduledTaskWebhookDeliverySummary>, String>,
+    },
+    ScheduledTaskWebhookDeliveryLoaded {
+        id: String,
+        delivery_id: String,
+        result: Result<Box<ScheduledTaskWebhookDelivery>, String>,
     },
     UsageSummaryLoaded(Box<UsageSummary>),
     UsageSummaryFailed {
@@ -1876,6 +1927,7 @@ pub enum ClientEvent {
         id: uuid::Uuid,
         summary: Option<Box<UsageSummary>>,
     },
+    WrappedHistoryLoaded(Result<Box<WrappedHistory>, String>),
     Notice(String),
     Error(String),
     /// A port could not be forwarded. The tunnel and the session are unaffected.

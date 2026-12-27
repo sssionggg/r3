@@ -2175,6 +2175,8 @@ pub(super) fn commit_connected_session(
         scheduled_tasks_sub_id: None,
         worktree_setup_sub_id: None,
         worktree_setup_thread_id: None,
+        prompt_suggestion_sub_id: None,
+        prompt_suggestion_thread_id: None,
         watched_repo: None,
         pr_refresh_sub_id: None,
         last_pr_refresh: None,

@@ -10,7 +10,7 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use super::active_workspace::{ActiveWorkspace, GitDraft, VcsAction};
-use super::automations::{TaskForm, WorkflowReply};
+use super::automations::{TaskForm, WorkflowDefinitionsState, WorkflowReply};
 use super::browser::Browser;
 use super::env_catalog::{
     build_connect_route_targets, clear_catalog_tokens_for_env, find_matching_route_id,
@@ -124,6 +124,7 @@ pub struct EnvironmentSessionData {
     pub run_stops: HashMap<String, RunStops>,
     pub force_stopping: HashSet<String>,
     pub worktree_setups: HashMap<String, WorktreeSetupSnapshot>,
+    pub prompt_suggestions: HashMap<String, crate::protocol::PromptSuggestion>,
     pub runtime_requests: RuntimeRequests,
     pub secret_inputs: HashMap<String, TextEdit>,
     pub secret_field_inputs: HashMap<(String, String), TextEdit>,
@@ -140,16 +141,28 @@ pub struct EnvironmentSessionData {
     pub workflows: WorkflowRunsSnapshot,
     pub workflows_feed: FeedState,
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
+    pub workflow_defs: WorkflowDefinitionsState,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
     pub scheduled_tasks_subscribed: bool,
     pub scheduled_tasks_zone: Option<String>,
     pub starting_tasks: HashSet<String>,
+    pub rotating_webhook_tasks: HashSet<String>,
+    pub webhook_deliveries_task: Option<String>,
+    pub webhook_deliveries: Vec<crate::protocol::ScheduledTaskWebhookDeliverySummary>,
+    pub webhook_deliveries_loading: bool,
+    pub webhook_deliveries_error: Option<String>,
+    pub selected_webhook_delivery_id: Option<String>,
+    pub selected_webhook_delivery: Option<crate::protocol::ScheduledTaskWebhookDelivery>,
+    pub selected_webhook_delivery_loading: bool,
     pub task_drafts: HashMap<Option<String>, TaskForm>,
     pub usage_summary: Arc<UsageSummary>,
     pub usage_cache: HashMap<UsageWindow, Arc<UsageSummary>>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
+    pub wrapped_history: Option<Box<crate::protocol::WrappedHistory>>,
+    pub wrapped_loading: bool,
+    pub wrapped_error: Option<String>,
     pub host_pressure: Option<HostPressure>,
     pub server_clock_offset_ms: Option<i64>,
     pub available_editors: Vec<String>,
@@ -277,6 +290,7 @@ impl Default for EnvironmentSessionData {
             run_stops: HashMap::new(),
             force_stopping: HashSet::new(),
             worktree_setups: HashMap::new(),
+            prompt_suggestions: HashMap::new(),
             runtime_requests: RuntimeRequests::default(),
             secret_inputs: HashMap::new(),
             secret_field_inputs: HashMap::new(),
@@ -293,16 +307,28 @@ impl Default for EnvironmentSessionData {
             workflows: WorkflowRunsSnapshot::default(),
             workflows_feed: FeedState::default(),
             workflow_replies: HashMap::new(),
+            workflow_defs: WorkflowDefinitionsState::default(),
             scheduled_tasks: Vec::new(),
             scheduled_tasks_feed: FeedState::default(),
             scheduled_tasks_subscribed: false,
             scheduled_tasks_zone: None,
             starting_tasks: HashSet::new(),
+            rotating_webhook_tasks: HashSet::new(),
+            webhook_deliveries_task: None,
+            webhook_deliveries: Vec::new(),
+            webhook_deliveries_loading: false,
+            webhook_deliveries_error: None,
+            selected_webhook_delivery_id: None,
+            selected_webhook_delivery: None,
+            selected_webhook_delivery_loading: false,
             task_drafts: HashMap::new(),
             usage_summary: Arc::new(UsageSummary::default()),
             usage_cache: HashMap::new(),
             usage_loading: false,
             usage_error: None,
+            wrapped_history: None,
+            wrapped_loading: false,
+            wrapped_error: None,
             host_pressure: None,
             server_clock_offset_ms: None,
             available_editors: Vec::new(),
@@ -912,6 +938,8 @@ impl AppState {
         live.run_stops = std::mem::take(&mut self.run_stops);
         live.force_stopping = std::mem::take(&mut self.force_stopping);
         live.worktree_setups = std::mem::take(&mut self.worktree_setups);
+        live.prompt_suggestions = std::mem::take(&mut self.prompt_suggestions);
+        self.prompt_suggestion_subscribed_thread = None;
         live.runtime_requests = std::mem::take(&mut self.runtime_requests);
         live.secret_inputs = std::mem::take(&mut self.secret_inputs);
         live.secret_field_inputs = std::mem::take(&mut self.secret_field_inputs);
@@ -928,17 +956,30 @@ impl AppState {
         live.workflows = std::mem::take(&mut self.workflows);
         live.workflows_feed = std::mem::take(&mut self.workflows_feed);
         live.workflow_replies = std::mem::take(&mut self.workflow_replies);
+        live.workflow_defs = std::mem::take(&mut self.workflow_defs);
         live.scheduled_tasks = std::mem::take(&mut self.scheduled_tasks);
         live.scheduled_tasks_feed = std::mem::take(&mut self.scheduled_tasks_feed);
         live.scheduled_tasks_subscribed = std::mem::take(&mut self.scheduled_tasks_subscribed);
         live.scheduled_tasks_zone = self.scheduled_tasks_zone.take();
         live.starting_tasks = std::mem::take(&mut self.starting_tasks);
+        live.rotating_webhook_tasks = std::mem::take(&mut self.rotating_webhook_tasks);
+        live.webhook_deliveries_task = self.webhook_deliveries_task.take();
+        live.webhook_deliveries = std::mem::take(&mut self.webhook_deliveries);
+        live.webhook_deliveries_loading = std::mem::take(&mut self.webhook_deliveries_loading);
+        live.webhook_deliveries_error = self.webhook_deliveries_error.take();
+        live.selected_webhook_delivery_id = self.selected_webhook_delivery_id.take();
+        live.selected_webhook_delivery = self.selected_webhook_delivery.take();
+        live.selected_webhook_delivery_loading =
+            std::mem::take(&mut self.selected_webhook_delivery_loading);
         live.task_drafts = std::mem::take(&mut self.task_drafts);
         live.new_task = std::mem::take(&mut self.new_task);
         live.usage_summary = std::mem::replace(&mut self.usage_summary, Arc::new(UsageSummary::default()));
         live.usage_cache = std::mem::take(&mut self.usage_cache);
         live.usage_loading = std::mem::take(&mut self.usage_loading);
         live.usage_error = self.usage_error.take();
+        live.wrapped_history = self.wrapped_history.take();
+        live.wrapped_loading = std::mem::take(&mut self.wrapped_loading);
+        live.wrapped_error = self.wrapped_error.take();
         live.host_pressure = self.host_pressure.take();
         live.server_clock_offset_ms = self.server_clock_offset_ms.take();
         live.available_editors = std::mem::take(&mut self.available_editors);
@@ -1115,6 +1156,8 @@ impl AppState {
         self.run_stops = live.run_stops;
         self.force_stopping = live.force_stopping;
         self.worktree_setups = live.worktree_setups;
+        self.prompt_suggestions = live.prompt_suggestions;
+        self.prompt_suggestion_subscribed_thread = None;
         self.runtime_requests = live.runtime_requests;
         self.secret_inputs = live.secret_inputs;
         self.secret_field_inputs = live.secret_field_inputs;
@@ -1131,17 +1174,29 @@ impl AppState {
         self.workflows = live.workflows;
         self.workflows_feed = live.workflows_feed;
         self.workflow_replies = live.workflow_replies;
+        self.workflow_defs = live.workflow_defs;
         self.scheduled_tasks = live.scheduled_tasks;
         self.scheduled_tasks_feed = live.scheduled_tasks_feed;
         self.scheduled_tasks_subscribed = live.scheduled_tasks_subscribed;
         self.scheduled_tasks_zone = live.scheduled_tasks_zone;
         self.starting_tasks = live.starting_tasks;
+        self.rotating_webhook_tasks = live.rotating_webhook_tasks;
+        self.webhook_deliveries_task = live.webhook_deliveries_task;
+        self.webhook_deliveries = live.webhook_deliveries;
+        self.webhook_deliveries_loading = live.webhook_deliveries_loading;
+        self.webhook_deliveries_error = live.webhook_deliveries_error;
+        self.selected_webhook_delivery_id = live.selected_webhook_delivery_id;
+        self.selected_webhook_delivery = live.selected_webhook_delivery;
+        self.selected_webhook_delivery_loading = live.selected_webhook_delivery_loading;
         self.task_drafts = live.task_drafts;
         self.new_task = live.new_task;
         self.usage_summary = live.usage_summary;
         self.usage_cache = live.usage_cache;
         self.usage_loading = live.usage_loading;
         self.usage_error = live.usage_error;
+        self.wrapped_history = live.wrapped_history;
+        self.wrapped_loading = live.wrapped_loading;
+        self.wrapped_error = live.wrapped_error;
         self.host_pressure = live.host_pressure;
         self.server_clock_offset_ms = live.server_clock_offset_ms;
         self.available_editors = live.available_editors;

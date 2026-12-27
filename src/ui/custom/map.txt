@@ -248,6 +248,8 @@ rail-shell
          automations-workspace
           automations-area
            automations-scroll
+            wf-defs-toggle
+             label
             automations-refresh
             wf-run-*
              label

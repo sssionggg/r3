@@ -4490,6 +4490,51 @@ impl AppState {
         self.usage_chart_hover_idx = None;
     }
 
+    pub fn open_wrapped_modal(&mut self) {
+        self.open_modal(ActiveModal::Wrapped);
+    }
+
+    pub fn ensure_wrapped_history_loaded(&mut self) {
+        if self.wrapped_history.is_none() && !self.wrapped_loading {
+            self.load_wrapped_history();
+        }
+    }
+
+    pub fn load_wrapped_history(&mut self) {
+        if self.connection.is_live() {
+            self.wrapped_loading = true;
+            self.wrapped_error = None;
+            let sent = self
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.try_send(ClientCommand::LoadWrappedHistory));
+            if !sent {
+                self.wrapped_loading = false;
+                self.wrapped_error = Some(NOT_CONNECTED.to_owned());
+            }
+        } else {
+            self.wrapped_loading = false;
+            self.wrapped_error = None;
+            self.wrapped_history = Some(Box::new(demo_wrapped_history()));
+        }
+    }
+
+    pub(super) fn finish_wrapped_history_loaded(
+        &mut self,
+        result: Result<Box<crate::protocol::WrappedHistory>, String>,
+    ) {
+        self.wrapped_loading = false;
+        match result {
+            Ok(history) => {
+                self.wrapped_history = Some(history);
+                self.wrapped_error = None;
+            }
+            Err(error) => {
+                self.wrapped_error = Some(error);
+            }
+        }
+    }
+
     pub(super) fn load_usage_summary_inner(&mut self, await_refresh: bool) {
         let bounds = usage_window_bounds(self.usage_window.days(), self.usage_window.is_hourly());
         self.usage_bounds = bounds.clone();
@@ -5249,6 +5294,16 @@ impl AppState {
         let next = !self.is_code_block_wrapped(block_id);
         self.code_block_wrap_overrides
             .insert(block_id.to_owned(), next);
+    }
+
+    pub fn is_mermaid_showing_source(&self, block_id: &str) -> bool {
+        self.mermaid_source_blocks.contains(block_id)
+    }
+
+    pub fn toggle_mermaid_source(&mut self, block_id: &str) {
+        if !self.mermaid_source_blocks.remove(block_id) {
+            self.mermaid_source_blocks.insert(block_id.to_owned());
+        }
     }
 
     pub fn mark_code_block_copied(&mut self, block_id: String) {
@@ -6290,4 +6345,61 @@ fn count_patch_line_totals(raw_patch: &str) -> (usize, usize) {
         }
     }
     (ins, del)
+}
+
+fn demo_wrapped_history() -> crate::protocol::WrappedHistory {
+    use crate::protocol::{
+        WrappedHistory, WrappedModel, WrappedPrompt, WrappedSpend, WrappedSpendItem, WrappedTask,
+    };
+    let day0 = 1_796_083_200_000u64; // 2026-12-01T00:00:00Z
+    let day_ms = 86_400_000u64;
+    WrappedHistory {
+        threads: vec!["t1".into(), "t2".into(), "t3".into(), "t4".into()],
+        models: vec![
+            WrappedModel {
+                name: "claude-opus-5-6".into(),
+                family: "claude".into(),
+            },
+            WrappedModel {
+                name: "gpt-6.3-astra".into(),
+                family: "codex".into(),
+            },
+            WrappedModel {
+                name: "gemini-4-neon".into(),
+                family: "gemini".into(),
+            },
+        ],
+        prompts: vec![
+            WrappedPrompt { t: 0, at: day0 + 3_600_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            WrappedPrompt { t: 0, at: day0 + 7_200_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            WrappedPrompt { t: 1, at: day0 + day_ms + 3_600_000, f: "codex".into(), m: Some(1), phone: Some(1), untyped: None },
+            WrappedPrompt { t: 2, at: day0 + 2 * day_ms + 3_600_000, f: "gemini".into(), m: Some(2), phone: None, untyped: None },
+            WrappedPrompt { t: 3, at: day0 + 2 * day_ms + 9_000_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+        ],
+        settled: vec![(0, day0 + 10_000_000), (1, day0 + day_ms + 10_000_000)],
+        turns: vec![
+            (0, day0 + 3_600_000, day0 + 3_600_000 + 240_000),
+            (1, day0 + day_ms + 3_600_000, day0 + day_ms + 3_600_000 + 510_000),
+            (2, day0 + 2 * day_ms + 3_600_000, day0 + 2 * day_ms + 3_600_000 + 420_000),
+        ],
+        tasks: vec![WrappedTask {
+            t: 0,
+            at: day0 + 5_000_000,
+            from: Some(0),
+            to: Some(1),
+        }],
+        spend: Some(WrappedSpend {
+            since: day0,
+            items: vec![
+                WrappedSpendItem { t: 0, m: Some(0), d: Some("claude".into()), usd: 14.25 },
+                WrappedSpendItem { t: 1, m: Some(1), d: Some("codex".into()), usd: 9.80 },
+                WrappedSpendItem { t: 2, m: Some(2), d: Some("gemini".into()), usd: 6.40 },
+            ],
+            by_day: Some(vec![
+                (0, day0, 14.25),
+                (1, day0 + day_ms, 9.80),
+                (2, day0 + 2 * day_ms, 6.40),
+            ]),
+        }),
+    }
 }

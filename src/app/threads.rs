@@ -1258,6 +1258,7 @@ impl AppState {
             self.recap_activity_at(jiff::Zoned::now());
         }
         self.sync_worktree_setup_subscription(&thread_id);
+        self.sync_prompt_suggestion_subscription();
         self.request_focus_composer();
         self.sync_right_panel_pane();
         self.item_details.clear_in_diff();

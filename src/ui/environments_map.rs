@@ -754,6 +754,30 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
                 k,
             ),
             settings_row(
+                "Prompt suggestions",
+                "Predict a suggested follow-up prompt after completed turns.",
+                toggle(
+                    "settings-host-prompt-suggestions",
+                    "Prompt suggestions",
+                    hs.prompt_suggestions_enabled,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.prompt_suggestions_enabled;
+                        s.update_server_setting_bool(
+                            "promptSuggestionsEnabled",
+                            next,
+                            if next {
+                                "Enabled prompt suggestions"
+                            } else {
+                                "Disabled prompt suggestions"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
                 "Auto-update providers",
                 "Automatically update installed agent CLIs on this host when newer versions release.",
                 toggle(

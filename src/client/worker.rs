@@ -1917,6 +1917,16 @@ pub(super) fn worker_loop(
                         s.unsubscribe_worktree_setup();
                     }
                 }
+                ClientCommand::SubscribePromptSuggestion { thread_id } => {
+                    if let Some(s) = session.as_mut() {
+                        match thread_id {
+                            Some(tid) => {
+                                let _ = s.subscribe_prompt_suggestion(&tid);
+                            }
+                            None => s.unsubscribe_prompt_suggestion(),
+                        }
+                    }
+                }
                 ClientCommand::CancelWorktreeSetup { thread_id } => call_session_rpc(
                     &mut session,
                     ("wt-cancel", "worktreeSetup.cancel"),
@@ -4364,6 +4374,33 @@ pub(super) fn worker_loop(
                     json!({ "runId": run_id }),
                     Some(PendingRpc::Toast("Workflow cancelled".to_owned())),
                 ),
+                ClientCommand::LoadWorkflowDefinitions => {
+                    request(
+                        session.as_mut(),
+                        ("wfdef", "workflows.getDefinition"),
+                        json!({}),
+                        PendingRpc::LoadWorkflowDefinitions,
+                        &sink,
+                    );
+                }
+                ClientCommand::SaveWorkflowDefinition { name, source } => {
+                    request(
+                        session.as_mut(),
+                        ("wfdefsave", "workflows.saveDefinition"),
+                        json!({ "name": name, "source": source }),
+                        PendingRpc::SaveWorkflowDefinition { name },
+                        &sink,
+                    );
+                }
+                ClientCommand::DeleteWorkflowDefinition { name } => {
+                    request(
+                        session.as_mut(),
+                        ("wfdefdel", "workflows.deleteDefinition"),
+                        json!({ "name": name }),
+                        PendingRpc::DeleteWorkflowDefinition { name },
+                        &sink,
+                    );
+                }
                 ClientCommand::SubscribeScheduledTasks => {
                     if let Some(s) = session.as_mut() {
                         let _ = s.subscribe_scheduled_tasks();
@@ -4388,6 +4425,21 @@ pub(super) fn worker_loop(
                         payload["id"] = Value::String(id);
                         // One that was deleted meanwhile stays deleted.
                         payload["requireExisting"] = Value::Bool(true);
+                    }
+                    if let Some(thread_mode) = task.thread_mode {
+                        payload["threadMode"] = Value::String(thread_mode);
+                    }
+                    if let Some(send_mode) = task.send_mode {
+                        payload["sendMode"] = Value::String(send_mode);
+                    }
+                    if let Some(gate_script) = task.gate_script {
+                        payload["gateScript"] = match gate_script {
+                            Some(cmd) => Value::String(cmd),
+                            None => Value::Null,
+                        };
+                    }
+                    if task.unbind_thread {
+                        payload["unbindThread"] = Value::Bool(true);
                     }
                     request(
                         session.as_mut(),
@@ -4425,6 +4477,33 @@ pub(super) fn worker_loop(
                     json!({ "id": id }),
                     Some(PendingRpc::Toast("Scheduled task deleted".to_owned())),
                 ),
+                ClientCommand::RotateScheduledTaskWebhookToken(id) => {
+                    request(
+                        session.as_mut(),
+                        ("schedrot", "scheduledTasks.rotateWebhookToken"),
+                        json!({ "id": id }),
+                        PendingRpc::RotateScheduledTaskWebhookToken { id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ListScheduledTaskWebhookDeliveries(id) => {
+                    request(
+                        session.as_mut(),
+                        ("scheddlv", "scheduledTasks.listWebhookDeliveries"),
+                        json!({ "id": id, "acceptAnyOutcome": true }),
+                        PendingRpc::ListScheduledTaskWebhookDeliveries { id },
+                        &sink,
+                    );
+                }
+                ClientCommand::GetScheduledTaskWebhookDelivery { id, delivery_id } => {
+                    request(
+                        session.as_mut(),
+                        ("scheddlvget", "scheduledTasks.getWebhookDelivery"),
+                        json!({ "id": id, "deliveryId": delivery_id, "acceptAnyOutcome": true }),
+                        PendingRpc::GetScheduledTaskWebhookDelivery { id, delivery_id },
+                        &sink,
+                    );
+                }
                 ClientCommand::LoadUsageSummary {
                     bounds,
                     await_refresh,
@@ -4474,6 +4553,15 @@ pub(super) fn worker_loop(
                             Some(PendingRpc::ServerGetConfig),
                         );
                     }
+                }
+                ClientCommand::LoadWrappedHistory => {
+                    request(
+                        session.as_mut(),
+                        ("wrapped", "server.getWrappedHistory"),
+                        json!({}),
+                        PendingRpc::WrappedHistory,
+                        &sink,
+                    );
                 }
                 ClientCommand::OpenInEditor { cwd, editor } => {
                     let label = crate::protocol::editor_display_label(&editor).to_owned();

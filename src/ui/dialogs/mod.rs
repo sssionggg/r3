@@ -191,7 +191,266 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
     mount_add_project(s, k, layer);
     mount_connect(s, k, layer);
     mount_settings(s, window_kit, window, layer);
+    mount_wrapped_dialog(s, k, layer);
     peer_link::mount_peer_link_dialogs(s, k, layer);
+}
+
+fn format_wrapped_duration(ms: u64) -> String {
+    if ms < 60_000 {
+        return format!("{}s", ms / 1000);
+    }
+    let mins = ms / 60_000;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        format!("{hours}h {rem_m:02}m")
+    } else {
+        let days = hours / 24;
+        let rem_h = hours % 24;
+        format!("{days}d {rem_h}h")
+    }
+}
+
+fn mount_wrapped_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if s.active_modal != ActiveModal::Wrapped {
+        return;
+    }
+    let c = &k.c;
+    let mut body = col().w_full().gap(16.0);
+
+    if let Some(err) = &s.wrapped_error {
+        body = body.child(
+            text(err.clone())
+                .key("wrapped-error")
+                .font(k.ty.ui)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    } else if s.wrapped_loading && s.wrapped_history.is_none() {
+        body = body.child(
+            row()
+                .key("wrapped-loading")
+                .py(28.0)
+                .gap(8.0)
+                .center()
+                .child(loading_spinner(15.0, c.text_muted))
+                .child(
+                    text("Reading this year’s history…")
+                        .font(k.ty.ui)
+                        .color(c.text_muted),
+                ),
+        );
+    } else if let Some(history) = s.wrapped_history.as_deref() {
+        let sum = crate::protocol::WrappedSummary::from_history(history);
+        let stat_card = |label: &str, value: String, sub: Option<String>| {
+            let mut card = col()
+                .grow(1.0)
+                .flex_basis(140.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(3.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(text(label).font(meta_font(k)).color(c.text_muted))
+                .child(
+                    text(value)
+                        .font(TextStyle {
+                            size: 20.0,
+                            weight: 650.0,
+                            line_height: 24.0,
+                            ..k.ty.ui
+                        })
+                        .color(c.text_strong),
+                );
+            if let Some(sub) = sub {
+                card = card.child(text(sub).font(meta_font(k)).color(c.text_faint));
+            }
+            card
+        };
+
+        let spend_str = sum
+            .total_spend_usd
+            .map(|usd| format!("${usd:.2}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let peak_spend_sub = sum
+            .peak_spend_day
+            .as_ref()
+            .map(|(day, usd)| format!("Peak ${usd:.2} on {day}"));
+        let busiest_sub = sum
+            .busiest_day
+            .as_ref()
+            .map(|(day, count)| format!("Peak {count} on {day}"));
+        let settled_sub = (sum.settled_threads > 0)
+            .then(|| format!("{} settled", sum.settled_threads));
+
+        body = body.child(
+            row()
+                .key("wrapped-hero-stats")
+                .w_full()
+                .gap(10.0)
+                .flex_wrap()
+                .child(stat_card(
+                    "Prompts sent",
+                    crate::ui::theme::group_digits(sum.typed_prompts as u64),
+                    busiest_sub,
+                ))
+                .child(stat_card(
+                    "Threads",
+                    crate::ui::theme::group_digits(sum.unique_threads as u64),
+                    settled_sub,
+                ))
+                .child(stat_card(
+                    "Active days",
+                    crate::ui::theme::group_digits(sum.active_days as u64),
+                    (sum.phone_prompts > 0)
+                        .then(|| format!("{} from mobile", sum.phone_prompts)),
+                ))
+                .child(stat_card(
+                    "Agent runtime",
+                    format_wrapped_duration(sum.total_agent_ms),
+                    (sum.delegated_tasks > 0)
+                        .then(|| format!("{} delegated tasks", sum.delegated_tasks)),
+                ))
+                .child(stat_card("Estimated API spend", spend_str, peak_spend_sub)),
+        );
+
+        if !sum.top_models.is_empty() {
+            let max_prompts = sum
+                .top_models
+                .iter()
+                .map(|m| m.prompts)
+                .max()
+                .unwrap_or(1)
+                .max(1) as f32;
+            let mut models_col = col().key("wrapped-top-models").w_full().gap(8.0).child(
+                text("Top models")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong),
+            );
+            for m in &sum.top_models {
+                let pct = (m.prompts as f32 / max_prompts).clamp(0.04, 1.0);
+                let meta = if m.spend_usd > 0.0 {
+                    format!("{} prompts · ${:.2}", m.prompts, m.spend_usd)
+                } else {
+                    format!("{} prompts", m.prompts)
+                };
+                models_col = models_col.child(
+                    col()
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(m.name.clone())
+                                        .font(k.ty.ui_medium)
+                                        .color(c.text_base)
+                                        .grow(1.0)
+                                        .shrink()
+                                        .truncate(),
+                                )
+                                .child(text(meta).font(meta_font(k)).color(c.text_muted)),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(c.layer_02)
+                                .child(
+                                    el().w_frac(pct)
+                                        .h(6.0)
+                                        .radius(3.0)
+                                        .fill(c.bg_accent),
+                                ),
+                        ),
+                );
+            }
+            body = body.child(models_col);
+        }
+
+        if !sum.top_families.is_empty() {
+            let mut fam_row = row().key("wrapped-families").w_full().gap(6.0).flex_wrap();
+            for fam in &sum.top_families {
+                let pct = (fam.share * 100.0).round() as u32;
+                fam_row = fam_row.child(
+                    row()
+                        .px(9.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .radius(999.0)
+                        .fill(c.layer_01)
+                        .border(1.0, c.border_weak)
+                        .child(
+                            text(crate::ui::theme::sentence_case(&fam.family))
+                                .font(meta_medium_font(k))
+                                .color(c.text_strong),
+                        )
+                        .child(
+                            text(format!("{pct}%"))
+                                .font(meta_font(k))
+                                .color(c.text_muted),
+                        ),
+                );
+            }
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(text("Model families").font(k.ty.ui_medium).color(c.text_strong))
+                    .child(fam_row),
+            );
+        }
+
+        if sum.total_prompts == 0 && sum.unique_threads == 0 {
+            body = body.child(
+                text("No history recorded on this server for this year yet.")
+                    .font(k.ty.ui)
+                    .color(c.text_muted),
+            );
+        }
+    }
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if s.wrapped_loading { "Refreshing…" } else { "Refresh" })
+                .variant(ButtonVariant::Outline)
+                .disabled(s.wrapped_loading)
+                .on_press(|s: &mut AppState| s.load_wrapped_history())
+                .build(k)
+                .key("wrapped-refresh-btn"),
+        )
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Close")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.close_modals();
+                    s.apply_pending_layout_effects(tx);
+                })
+                .build(k)
+                .key("wrapped-close-btn"),
+        );
+
+    Dialog::new("wrapped-dialog", "Year in review")
+        .open(true)
+        .width(620.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .child(body)
+        .footer(footer)
+        .on_close(|s: &mut AppState| s.close_modals())
+        .build(k, layer);
 }
 
 /// Asks before a thread, project, or scheduled task is deleted. Sits over whatever asked.

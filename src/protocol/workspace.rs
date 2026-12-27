@@ -1662,6 +1662,56 @@ impl WorkflowQuestion {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionProblem {
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionFile {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub workflows: Vec<String>,
+    #[serde(default)]
+    pub problems: Vec<WorkflowDefinitionProblem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionFiles {
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default)]
+    pub single: bool,
+    #[serde(default)]
+    pub files: Vec<WorkflowDefinitionFile>,
+    #[serde(default)]
+    pub problems: Vec<WorkflowDefinitionProblem>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionChangeResult {
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub problems: Vec<WorkflowDefinitionProblem>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunsSnapshot {
@@ -1671,6 +1721,75 @@ pub struct WorkflowRunsSnapshot {
     pub runs: Vec<WorkflowRun>,
     #[serde(default)]
     pub questions: Vec<WorkflowQuestion>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskWebhookEndpoint {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub has_secret: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskWebhookDeliverySummary {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub received_at: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub body_bytes: u64,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub pending_window: Option<bool>,
+    #[serde(default)]
+    pub missing_fields: Vec<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskWebhookDelivery {
+    #[serde(flatten)]
+    pub summary: ScheduledTaskWebhookDeliverySummary,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub body_truncated: bool,
+    #[serde(default)]
+    pub rendered_prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskListWebhookDeliveriesResult {
+    #[serde(default)]
+    pub deliveries: Vec<ScheduledTaskWebhookDeliverySummary>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledTaskGetWebhookDeliveryResult {
+    #[serde(default)]
+    pub delivery: ScheduledTaskWebhookDelivery,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1690,6 +1809,12 @@ pub struct ScheduledTaskSummary {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub thread_mode: Option<String>,
+    #[serde(default)]
+    pub send_mode: Option<String>,
+    #[serde(default)]
+    pub gate_script: Option<String>,
+    #[serde(default)]
+    pub webhook: Option<ScheduledTaskWebhookEndpoint>,
     #[serde(default)]
     pub next_run_at: Option<String>,
     #[serde(default)]
@@ -1719,15 +1844,33 @@ pub struct ScheduledTaskSummary {
 }
 
 impl ScheduledTaskSummary {
-    /// Whether this task continues running in an existing bound thread rather than creating fresh
-    /// threads (matching `scheduledTaskThreadMode` in `packages/contracts/src/scheduledTask.ts`).
-    pub fn bound_thread_id(&self) -> Option<&str> {
-        let mode = self.thread_mode.as_deref().unwrap_or(if self.thread_id.is_some() {
+    /// Effective thread mode matching `scheduledTaskThreadMode` in `packages/contracts/src/scheduledTask.ts`.
+    pub fn effective_thread_mode(&self) -> &str {
+        self.thread_mode.as_deref().unwrap_or(if self.thread_id.is_some() {
             "continue"
         } else {
             "new_thread"
-        });
-        if mode == "new_thread" {
+        })
+    }
+
+    /// Effective send mode matching `scheduledTaskEffectiveSendMode`.
+    pub fn effective_send_mode(&self) -> &str {
+        if self.effective_thread_mode() == "continue" {
+            self.send_mode.as_deref().unwrap_or("queue")
+        } else {
+            "queue"
+        }
+    }
+
+    pub fn is_webhook(&self) -> bool {
+        self.schedule.get("type").and_then(Value::as_str) == Some("webhook")
+            || self.webhook.is_some()
+    }
+
+    /// Whether this task continues running in an existing bound thread rather than creating fresh
+    /// threads (matching `scheduledTaskThreadMode` in `packages/contracts/src/scheduledTask.ts`).
+    pub fn bound_thread_id(&self) -> Option<&str> {
+        if self.effective_thread_mode() == "new_thread" {
             None
         } else {
             self.thread_id.as_deref().filter(|id| !id.is_empty())

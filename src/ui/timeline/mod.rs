@@ -3,6 +3,7 @@
 mod command_output;
 mod density;
 mod markdown;
+pub(crate) mod mermaid;
 mod items;
 pub(crate) mod requests;
 mod draft_hero;

@@ -17,17 +17,20 @@ use crate::protocol::{
     IssueListResult, LocalSite,
     MergeOutcome, OlderSettledThreadsPage, PeerLinkSummary, ProjectCloneStartResult,
     ProjectCreateNewResult, ProjectEntriesResult, ProjectFileReadResult,
-    ProjectSearchContentsResult, ProjectShell, ProviderAuthState, PullRequestActionSummary,
+    ProjectSearchContentsResult, ProjectShell, PromptSuggestion, ProviderAuthState,
+    PullRequestActionSummary,
     PullRequestActivity, PullRequestArtifacts, PullRequestChecks, PullRequestDetail,
     PullRequestEntry, PullRequestFilesViewedResult, PullRequestListResult, PullRequestPreview,
     PullRequestRefresh, PullRequestReviewGuideResult, PullRequestStack,
-    RpcAckEnvelope, RunStopChange, ScheduledTaskListResult, SearchThreadsResult,
+    RpcAckEnvelope, RunStopChange, ScheduledTaskGetWebhookDeliveryResult,
+    ScheduledTaskListResult, ScheduledTaskListWebhookDeliveriesResult, SearchThreadsResult,
     ServerConfigSnapshot, ServerNpmRelease, ServerProvider, ServerSelfUpdateResult, ShellSnapshot,
     SourceControlDiscoveryResult, SourceControlRepositoryInfo, StorageCleanupReport,
     TerminalListNews, ThreadDetailSnapshot, ThreadDiffResponse, ThreadHandoff,
     ThreadHandoffOptionsResult, ThreadProjection, ThreadSearchInThreadResult, ThreadShell,
-    TimelineItem, TurnItemDetail, UsageSummary, VcsListRefsResult, VcsStatus, WorkflowRunsSnapshot,
-    WorktreeSetupSnapshot, apply_discovery_update_json, apply_server_provider_check_stamps_json,
+    TimelineItem, TurnItemDetail, UsageSummary, VcsListRefsResult, VcsStatus,
+    WorkflowDefinitionChangeResult, WorkflowDefinitionFiles, WorkflowRunsSnapshot,
+    WorktreeSetupSnapshot, WrappedHistory, apply_discovery_update_json, apply_server_provider_check_stamps_json,
     apply_server_provider_deltas_json, expand_compact_server_config, expand_shell_wire_value,
     expand_snapshot_unchanged_config_json, parse_iso8601_utc_ms, redact_sensitive_text,
     resolve_ack_window,
@@ -189,6 +192,22 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                                 snapshot: snap.map(Box::new),
                             });
                         }
+                    }
+                } else if session.prompt_suggestion_sub_id.as_deref() == Some(req_id.as_str())
+                    && let Some(ps_tid) = session.prompt_suggestion_thread_id.clone()
+                {
+                    for val in values {
+                        let suggestion = if val.is_null() {
+                            None
+                        } else {
+                            serde_json::from_value::<PromptSuggestion>(val)
+                                .ok()
+                                .filter(|s| !s.text.trim().is_empty())
+                        };
+                        sink.emit(ClientEvent::PromptSuggestionUpdated {
+                            thread_id: ps_tid.clone(),
+                            suggestion,
+                        });
                     }
                 }
             }
@@ -1780,16 +1799,46 @@ pub(super) fn handle_rpc_success(
         PendingRpc::ProviderLimits => {
             sink.emit(ClientEvent::ProviderLimitsRefreshed(Ok(())));
         }
+        PendingRpc::WrappedHistory => {
+            let result = serde_json::from_value::<WrappedHistory>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid Wrapped history: {err}"));
+            sink.emit(ClientEvent::WrappedHistoryLoaded(result));
+        }
         PendingRpc::SaveScheduledTask => {
             sink.emit(ClientEvent::ScheduledTaskSaved(Ok(())));
         }
         PendingRpc::RunScheduledTask { id } => {
-            let task = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(val)
+            let task_val = val.get("task").cloned().unwrap_or(val);
+            let task = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(task_val)
                 .ok()
                 .map(Box::new);
             sink.emit(ClientEvent::ScheduledTaskStarted {
                 id,
                 result: Ok(task),
+            });
+        }
+        PendingRpc::RotateScheduledTaskWebhookToken { id } => {
+            let task_val = val.get("task").cloned().unwrap_or(val);
+            let result = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(task_val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid rotated scheduled task: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookTokenRotated { id, result });
+        }
+        PendingRpc::ListScheduledTaskWebhookDeliveries { id } => {
+            let result = serde_json::from_value::<ScheduledTaskListWebhookDeliveriesResult>(val)
+                .map(|r| r.deliveries)
+                .map_err(|err| format!("Invalid webhook deliveries list: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result });
+        }
+        PendingRpc::GetScheduledTaskWebhookDelivery { id, delivery_id } => {
+            let result = serde_json::from_value::<ScheduledTaskGetWebhookDeliveryResult>(val)
+                .map(|r| Box::new(r.delivery))
+                .map_err(|err| format!("Invalid webhook delivery detail: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookDeliveryLoaded {
+                id,
+                delivery_id,
+                result,
             });
         }
         PendingRpc::AnswerWorkflowQuestion { run_id, name } => {
@@ -1798,6 +1847,22 @@ pub(super) fn handle_rpc_success(
                 name,
                 result: Ok(()),
             });
+        }
+        PendingRpc::LoadWorkflowDefinitions => {
+            let result = serde_json::from_value::<WorkflowDefinitionFiles>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid workflow definitions: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionsLoaded(result));
+        }
+        PendingRpc::SaveWorkflowDefinition { name } => {
+            let result = serde_json::from_value::<WorkflowDefinitionChangeResult>(val)
+                .map_err(|err| format!("Invalid workflow save result: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionSaved { name, result });
+        }
+        PendingRpc::DeleteWorkflowDefinition { name } => {
+            let result = serde_json::from_value::<WorkflowDefinitionChangeResult>(val)
+                .map_err(|err| format!("Invalid workflow delete result: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionDeleted { name, result });
         }
         PendingRpc::CreateAttachmentUploadUrl {
             local_id,

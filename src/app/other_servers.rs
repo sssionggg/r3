@@ -1444,6 +1444,20 @@ impl AppState {
                 }
                 return;
             }
+            ClientEvent::PromptSuggestionUpdated {
+                thread_id,
+                suggestion,
+            } => {
+                match suggestion {
+                    Some(sug) if !sug.text.trim().is_empty() => {
+                        server.live.prompt_suggestions.insert(thread_id, sug);
+                    }
+                    _ => {
+                        server.live.prompt_suggestions.remove(&thread_id);
+                    }
+                }
+                return;
+            }
             ClientEvent::SessionLoaded(auth) => {
                 server.auth = auth;
                 return;

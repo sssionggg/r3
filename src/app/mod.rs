@@ -59,7 +59,8 @@ pub use add_project::{
 };
 pub use attention::{AttentionItem, AttentionKind};
 pub use automations::{
-    TaskForm, TaskRepeat, TaskWorkspace, WorkflowReply, workflow_reason_key,
+    TaskForm, TaskRepeat, TaskWorkspace, WorkflowDefinitionsState, WorkflowReply,
+    workflow_reason_key,
 };
 pub use browser::{BROWSER_ADDRESS, BROWSER_PAGE, Browser, OpenPage, PageStage, page_fit};
 pub use commit::{COMMIT_MESSAGE_FIELD, GitAction};
@@ -602,6 +603,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub workflows_feed: FeedState,
     /// Answers to workflow questions being written or sent, by run and question.
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
+    /// Workflow definition files editor state (`workflows.getDefinition` / save / delete).
+    pub workflow_defs: WorkflowDefinitionsState,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
     /// Whether `SubscribeScheduledTasks` has already been requested for the current connection.
@@ -610,6 +613,16 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub scheduled_tasks_zone: Option<String>,
     /// Tasks the server was asked to run right now, until it answers.
     pub starting_tasks: HashSet<String>,
+    /// Tasks whose webhook token rotation is in flight.
+    pub rotating_webhook_tasks: HashSet<String>,
+    /// Task id whose webhook deliveries panel is currently expanded.
+    pub webhook_deliveries_task: Option<String>,
+    pub webhook_deliveries: Vec<crate::protocol::ScheduledTaskWebhookDeliverySummary>,
+    pub webhook_deliveries_loading: bool,
+    pub webhook_deliveries_error: Option<String>,
+    pub selected_webhook_delivery_id: Option<String>,
+    pub selected_webhook_delivery: Option<crate::protocol::ScheduledTaskWebhookDelivery>,
+    pub selected_webhook_delivery_loading: bool,
     /// Whether the form for a task shows on the Automations page.
     pub new_task_form_open: bool,
     /// Task id requested via an inline automation bubble's "Open automation" link while waiting
@@ -632,6 +645,13 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub usage_loading: bool,
     pub usage_awaiting_fresh: bool,
     pub usage_error: Option<String>,
+    pub wrapped_history: Option<Box<crate::protocol::WrappedHistory>>,
+    pub wrapped_loading: bool,
+    pub wrapped_error: Option<String>,
+    /// Native Rune app handle (populated in `main.rs` on startup for tray open/quit).
+    pub(crate) app_handle: Option<rune::AppHandle<AppState>>,
+    /// Active menu-bar / system-tray icon when `keep_running_in_tray` is enabled.
+    tray_icon: Option<rune::Tray>,
     pub limits_loading: bool,
     pub limits_error: Option<String>,
     pub usage_chart_hover_idx: Option<usize>,
@@ -791,6 +811,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
 
     // Markdown code block, message hover, steer badge & selection quote toolbar (#5)
     pub code_block_wrap_overrides: HashMap<String, bool>,
+    /// Code block keys currently showing raw source instead of rendered Mermaid diagram.
+    pub mermaid_source_blocks: HashSet<String>,
     pub copied_code_block: Option<String>,
     pub hovered_timeline_item: Option<String>,
     pub copied_message_id: Option<String>,
@@ -872,6 +894,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Messages that were not sent, by thread, until the thread is opened again.
     pub returned_messages: HashMap<String, ComposerContent>,
     pub worktree_setups: HashMap<String, crate::protocol::WorktreeSetupSnapshot>,
+    /// Live prompt suggestions per thread (`orchestration.subscribePromptSuggestion`).
+    pub prompt_suggestions: HashMap<String, crate::protocol::PromptSuggestion>,
+    /// Last thread id requested via `SubscribePromptSuggestion` for the focused session.
+    pub(super) prompt_suggestion_subscribed_thread: Option<String>,
     pub activity_expanded: bool,
     // Reopen closed panel tab (`⌘⇧T`) & Hold-`⌘Q` quit guard (#10, Electron QuitHold parity)
     pub closed_right_panel_tabs: Vec<(String, RightPanelSurface)>,
@@ -2094,6 +2120,11 @@ impl AppState {
         self.queued_runs.clear();
         self.active_run_ids.clear();
         self.worktree_setups.clear();
+        self.prompt_suggestions.clear();
+        self.prompt_suggestion_subscribed_thread = None;
+        self.wrapped_history = None;
+        self.wrapped_loading = false;
+        self.wrapped_error = None;
         self.loading_threads.clear();
         self.forget_item_details();
         self.run_stops.clear();
@@ -3012,10 +3043,75 @@ impl AppState {
         }
     }
 
-    pub fn handle_reopen(&mut self, tx: &mut rune::Tx) {
-        tx.focus_window("main");
+    pub fn handle_reopen(&mut self, has_visible: bool, tx: &mut rune::Tx) -> bool {
         self.window_focused = true;
         self.sync_dock_badge();
+        if has_visible {
+            tx.focus_window("main");
+            true
+        } else {
+            // Returning false lets Rune restore and activate the hidden/closed main window.
+            false
+        }
+    }
+
+    pub fn set_app_handle(&mut self, handle: rune::AppHandle<AppState>) {
+        self.app_handle = Some(handle);
+        self.sync_tray_icon();
+    }
+
+    pub fn toggle_keep_running_in_tray(&mut self) {
+        self.persisted.keep_running_in_tray = !self.persisted.keep_running_in_tray;
+        self.save_persisted();
+        self.sync_tray_icon();
+    }
+
+    /// Intercepts user window close (red traffic light / ⌘W / Alt+F4). When `keep_running_in_tray`
+    /// is enabled, lets Rune close/hide the window while keeping the app running in the tray;
+    /// otherwise quits the app cleanly.
+    pub fn handle_close_request(&mut self, tx: &mut rune::Tx) -> rune::CloseResponse {
+        if self.persisted.keep_running_in_tray {
+            self.window_focused = false;
+            self.sync_tray_icon();
+            rune::CloseResponse::Close
+        } else {
+            tx.quit();
+            rune::CloseResponse::Close
+        }
+    }
+
+    /// Creates or tears down the native OS menu-bar / system-tray icon to match
+    /// `persisted.keep_running_in_tray`. No-op in headless tests.
+    pub fn sync_tray_icon(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        if !self.persisted.keep_running_in_tray {
+            self.tray_icon = None;
+            return;
+        }
+        if self.tray_icon.is_some() {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let icon = build_tray_template_icon();
+        let spec = rune::TraySpec::new("dev.siong.r3", "r3", icon)
+            .tooltip("r3 — T3 Code")
+            .menu(vec![
+                rune::TrayItem::action("open", "Open r3"),
+                rune::TrayItem::Separator,
+                rune::TrayItem::action("quit", "Quit r3"),
+            ]);
+        if let Ok(tray) = rune::Tray::new(spec, move |ev| match ev {
+            rune::TrayEvent::Activate { .. } => handle.open(),
+            rune::TrayEvent::Menu(id) if id == "open" => handle.open(),
+            rune::TrayEvent::Menu(id) if id == "quit" => handle.request_quit(),
+            _ => {}
+        }) {
+            self.tray_icon = Some(tray);
+        }
     }
 
     pub fn handle_open_url(&mut self, url: &str, tx: &mut rune::Tx) {
@@ -3048,6 +3144,7 @@ impl AppState {
     }
 
     pub fn on_app_quit(&mut self) {
+        self.tray_icon = None;
         self.leave_server_for_good();
         if self.bridge.is_some() {
             // Preserve a prior workday's timestamp if quitting before the morning check runs.
@@ -4064,4 +4161,45 @@ impl AppState {
             self.send_live(ClientCommand::SubscribeScheduledTasks);
         }
     }
+}
+
+/// Builds a crisp 36x36 monochrome template icon (18x18 pt @2x) for the OS menu bar / tray.
+fn build_tray_template_icon() -> rune::TrayIcon {
+    const W: usize = 36;
+    const H: usize = 36;
+    let mut rgba = vec![0u8; W * H * 4];
+    let mut set_px = |x: usize, y: usize, a: u8| {
+        if x < W && y < H {
+            let i = (y * W + x) * 4;
+            rgba[i] = 0;
+            rgba[i + 1] = 0;
+            rgba[i + 2] = 0;
+            rgba[i + 3] = a;
+        }
+    };
+    // Rounded outer terminal frame.
+    for y in 4..32 {
+        for x in 4..32 {
+            let corner = !(7..=28).contains(&x) && !(7..=28).contains(&y);
+            let on_border = x <= 6 || x >= 29 || y <= 6 || y >= 29;
+            if on_border && !corner {
+                set_px(x, y, 255);
+            }
+        }
+    }
+    // Crisp `>_` prompt glyph inside the frame.
+    for step in 0..6 {
+        for dy in 0..3 {
+            set_px(10 + step, 13 + step + dy, 255);
+            set_px(10 + step, 23 - step - dy, 255);
+        }
+    }
+    for x in 18..26 {
+        for y in 22..25 {
+            set_px(x, y, 255);
+        }
+    }
+    rune::TrayIcon::rgba(W as u32, H as u32, rgba)
+        .point_size(18.0, 18.0)
+        .template(true)
 }

@@ -434,6 +434,9 @@ impl AppState {
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
+            ActiveModal::Wrapped => {
+                self.ensure_wrapped_history_loaded();
+            }
             ActiveModal::Settings => {
                 self.settings_search = TextEdit::new("");
                 self.settings_search.focused = true;
@@ -688,6 +691,7 @@ impl AppState {
             cmd("cmd-approvals-inbox", "Open approvals inbox", "Approvals, questions and secrets that wait on you, in every thread", Some("⇧⌘I"), OpenModal(ActiveModal::ApprovalsInbox)),
             cmd("cmd-daily-recap", "Daily update", "Recap yesterday and see what's ahead", None, OpenModal(ActiveModal::Recap(RecapKind::Daily))),
             cmd("cmd-weekly-recap", "Weekly recap", "See last week's activity, token usage and costs, or share a recap", None, OpenModal(ActiveModal::Recap(RecapKind::Weekly))),
+            cmd("cmd-wrapped", "Year in review (Wrapped)", "Annual summary of prompts, threads, top models, and spend", None, OpenModal(ActiveModal::Wrapped)),
         ]);
         for (id, panel) in &self.custom.look.spec.panels {
             if panel.place == Place::Slot(Slot::Page) {
@@ -1539,6 +1543,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::ReviewApproval
         | ActiveModal::ApprovalsInbox
         | ActiveModal::CustomSnooze
+        | ActiveModal::Wrapped
         | ActiveModal::Recap(_) => {}
     }
     if escape {

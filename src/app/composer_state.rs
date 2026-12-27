@@ -917,6 +917,74 @@ impl AppState {
         self.send_live(ClientCommand::CancelWorktreeSetup { thread_id: tid });
     }
 
+    /// Returns the live predicted next prompt for the active thread when the composer is empty
+    /// and the thread is idle.
+    pub fn active_prompt_suggestion(&self) -> Option<&crate::protocol::PromptSuggestion> {
+        if !self.server_settings.prompt_suggestions_enabled
+            || !self.composer.text.trim().is_empty()
+            || !self.can("orchestration:operate")
+        {
+            return None;
+        }
+        let tid = self.selected_thread.as_deref()?;
+        if self.draft_threads.contains(tid) {
+            return None;
+        }
+        if self.thread_by_id(tid).is_some_and(|t| t.is_working_or_waiting()) {
+            return None;
+        }
+        self.prompt_suggestions
+            .get(tid)
+            .filter(|s| !s.text.trim().is_empty())
+    }
+
+    /// Inserts the active prompt suggestion into the composer and focuses it.
+    pub fn accept_prompt_suggestion(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(tid) = self.selected_thread.clone() else {
+            return false;
+        };
+        let Some(sug) = self.active_prompt_suggestion().cloned() else {
+            return false;
+        };
+        self.prompt_suggestions.remove(&tid);
+        self.composer = crate::composer_md::new_rich_edit(&sug.text);
+        let end = self.composer.text.len();
+        self.composer.anchor = end;
+        self.composer.focus = end;
+        self.composer.focused = true;
+        self.composer_menu_dismissed_text = None;
+        tx.focus("composer-input", false);
+        true
+    }
+
+    /// Hides the current prompt suggestion for the active thread until a new one arrives.
+    pub fn dismiss_prompt_suggestion(&mut self) {
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.prompt_suggestions.remove(tid);
+        }
+    }
+
+    /// Keeps `orchestration.subscribePromptSuggestion` synced to the selected non-draft thread.
+    pub fn sync_prompt_suggestion_subscription(&mut self) {
+        if !self.connection.is_live() {
+            self.prompt_suggestion_subscribed_thread = None;
+            return;
+        }
+        let desired = if self.server_settings.prompt_suggestions_enabled {
+            self.selected_thread
+                .as_ref()
+                .filter(|tid| !self.draft_threads.contains(tid.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        if self.prompt_suggestion_subscribed_thread == desired {
+            return;
+        }
+        self.prompt_suggestion_subscribed_thread = desired.clone();
+        self.send_live(ClientCommand::SubscribePromptSuggestion { thread_id: desired });
+    }
+
     pub fn start_queued_run(&mut self, run_id: &str) {
         if let Some((tid, run)) = self.take_queued_run(run_id) {
             self.change_queue(tid, QueueChange::Start(run));
@@ -1011,6 +1079,9 @@ impl AppState {
         }
         if self.needs_server_to_send() {
             return false;
+        }
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.prompt_suggestions.remove(tid);
         }
         let Some(tid) = self.selected_thread.clone() else {
             return self.submit_composer();
@@ -2959,6 +3030,9 @@ impl AppState {
         }
         if self.needs_server_to_send() {
             return false;
+        }
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.prompt_suggestions.remove(tid);
         }
         let text = self.take_message_text(&raw_text);
         if self.editing_queued_run.is_none() && self.composer_fanout_models.len() >= 2 {

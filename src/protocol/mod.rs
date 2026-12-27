@@ -126,6 +126,16 @@ pub struct EnvironmentCapabilities {
     pub storage_cleanup_run: Option<bool>,
     #[serde(default)]
     pub agent_mcp_server_updates: Option<bool>,
+    #[serde(default)]
+    pub one_time_schedules: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_thread_modes: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_send_mode: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_gate_scripts: Option<bool>,
+    #[serde(default)]
+    pub wrapped_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -567,6 +577,274 @@ pub struct ConfiguredMcpServer {
     pub raw_config: Value,
 }
 
+/// Unpersisted predicted next prompt emitted by `orchestration.subscribePromptSuggestion`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSuggestion {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedModel {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub family: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedPrompt {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub f: String,
+    #[serde(default)]
+    pub m: Option<usize>,
+    #[serde(default)]
+    pub phone: Option<u8>,
+    #[serde(default)]
+    pub untyped: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedTask {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub from: Option<usize>,
+    #[serde(default)]
+    pub to: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedSpendItem {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub m: Option<usize>,
+    #[serde(default)]
+    pub d: Option<String>,
+    #[serde(default)]
+    pub usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedSpend {
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub items: Vec<WrappedSpendItem>,
+    #[serde(default)]
+    pub by_day: Option<Vec<(usize, u64, f64)>>,
+}
+
+/// Annual activity history returned by `server.getWrappedHistory` (`packages/contracts/src/wrapped.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedHistory {
+    #[serde(default)]
+    pub threads: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<WrappedModel>,
+    #[serde(default)]
+    pub prompts: Vec<WrappedPrompt>,
+    #[serde(default)]
+    pub settled: Vec<(usize, u64)>,
+    #[serde(default)]
+    pub turns: Vec<(usize, u64, u64)>,
+    #[serde(default)]
+    pub tasks: Vec<WrappedTask>,
+    #[serde(default)]
+    pub spend: Option<WrappedSpend>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedModelStat {
+    pub name: String,
+    pub family: String,
+    pub prompts: usize,
+    pub spend_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedFamilyStat {
+    pub family: String,
+    pub prompts: usize,
+    pub share: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedSummary {
+    pub typed_prompts: usize,
+    pub total_prompts: usize,
+    pub phone_prompts: usize,
+    pub unique_threads: usize,
+    pub settled_threads: usize,
+    pub delegated_tasks: usize,
+    pub active_days: usize,
+    pub total_agent_ms: u64,
+    pub total_spend_usd: Option<f64>,
+    pub peak_spend_day: Option<(String, f64)>,
+    pub busiest_day: Option<(String, usize)>,
+    pub top_models: Vec<WrappedModelStat>,
+    pub top_families: Vec<WrappedFamilyStat>,
+}
+
+impl WrappedSummary {
+    pub fn from_history(h: &WrappedHistory) -> Self {
+        use std::collections::{BTreeMap, HashSet};
+
+        let utc_day_from_ms = |ms: u64| -> String {
+            let secs = (ms / 1000) as i64;
+            format::iso8601_utc_from_epoch_secs(secs)
+                .get(..10)
+                .unwrap_or("unknown")
+                .to_owned()
+        };
+
+        let mut typed_prompts = 0usize;
+        let mut phone_prompts = 0usize;
+        let mut active_day_set: HashSet<u64> = HashSet::new();
+        let mut day_prompt_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut model_prompts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut family_prompts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut active_threads: HashSet<usize> = HashSet::new();
+
+        for p in &h.prompts {
+            active_threads.insert(p.t);
+            let day_idx = p.at / 86_400_000;
+            active_day_set.insert(day_idx);
+            *day_prompt_counts.entry(utc_day_from_ms(p.at)).or_insert(0) += 1;
+            if p.untyped != Some(1) {
+                typed_prompts += 1;
+            }
+            if p.phone == Some(1) {
+                phone_prompts += 1;
+            }
+            if let Some(mi) = p.m {
+                *model_prompts.entry(mi).or_insert(0) += 1;
+            }
+            let fam = if p.f.is_empty() { "other".to_owned() } else { p.f.clone() };
+            *family_prompts.entry(fam).or_insert(0) += 1;
+        }
+
+        let mut total_agent_ms = 0u64;
+        for &(t, start, end) in &h.turns {
+            active_threads.insert(t);
+            if start > 0 {
+                active_day_set.insert(start / 86_400_000);
+            }
+            if end > start {
+                total_agent_ms = total_agent_ms.saturating_add(end - start);
+            }
+        }
+        for &(t, at) in &h.settled {
+            active_threads.insert(t);
+            if at > 0 {
+                active_day_set.insert(at / 86_400_000);
+            }
+        }
+
+        let mut model_spend: BTreeMap<usize, f64> = BTreeMap::new();
+        let (total_spend_usd, peak_spend_day) = match &h.spend {
+            Some(spend) => {
+                let mut total = 0.0f64;
+                for item in &spend.items {
+                    if item.usd.is_finite() && item.usd >= 0.0 {
+                        total += item.usd;
+                        if let Some(mi) = item.m {
+                            *model_spend.entry(mi).or_insert(0.0) += item.usd;
+                        }
+                    }
+                }
+                let mut by_day_totals: BTreeMap<String, f64> = BTreeMap::new();
+                if let Some(by_day) = &spend.by_day {
+                    for &(_, day_ms, usd) in by_day {
+                        if usd.is_finite() && usd > 0.0 {
+                            *by_day_totals.entry(utc_day_from_ms(day_ms)).or_insert(0.0) += usd;
+                        }
+                    }
+                }
+                let peak = by_day_totals
+                    .into_iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                (Some(total), peak)
+            }
+            None => (None, None),
+        };
+
+        let mut top_models: Vec<WrappedModelStat> = h
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let prompts = model_prompts.get(&i).copied().unwrap_or(0);
+                let spend_usd = model_spend.get(&i).copied().unwrap_or(0.0);
+                (prompts > 0 || spend_usd > 0.0).then(|| WrappedModelStat {
+                    name: m.name.clone(),
+                    family: m.family.clone(),
+                    prompts,
+                    spend_usd,
+                })
+            })
+            .collect();
+        top_models.sort_by(|a, b| {
+            b.prompts
+                .cmp(&a.prompts)
+                .then_with(|| b.spend_usd.total_cmp(&a.spend_usd))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        top_models.truncate(6);
+
+        let total_prompts = h.prompts.len();
+        let denom = total_prompts.max(1) as f64;
+        let mut top_families: Vec<WrappedFamilyStat> = family_prompts
+            .into_iter()
+            .map(|(family, prompts)| WrappedFamilyStat {
+                family,
+                prompts,
+                share: prompts as f64 / denom,
+            })
+            .collect();
+        top_families.sort_by(|a, b| b.prompts.cmp(&a.prompts).then_with(|| a.family.cmp(&b.family)));
+
+        let busiest_day = day_prompt_counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+
+        let unique_threads = h.threads.len().max(active_threads.len());
+        let settled_set: HashSet<usize> = h.settled.iter().map(|&(t, _)| t).collect();
+
+        Self {
+            typed_prompts,
+            total_prompts,
+            phone_prompts,
+            unique_threads,
+            settled_threads: settled_set.len(),
+            delegated_tasks: h.tasks.len(),
+            active_days: active_day_set.len(),
+            total_agent_ms,
+            total_spend_usd,
+            peak_spend_day,
+            busiest_day,
+            top_models,
+            top_families,
+        }
+    }
+}
+
 /// Core host settings read out of `ServerConfigSnapshot.settings` and edited via `server.updateSettings`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerRuntimeSettings {
@@ -575,6 +853,7 @@ pub struct ServerRuntimeSettings {
     pub enable_agent_browser_access: bool,
     pub guest_sharing_enabled: bool,
     pub review_guides_enabled: bool,
+    pub prompt_suggestions_enabled: bool,
     pub enable_provider_update_checks: bool,
     pub auto_update_providers: bool,
     pub mcp_servers: Vec<ConfiguredMcpServer>,
@@ -588,6 +867,7 @@ impl Default for ServerRuntimeSettings {
             enable_agent_browser_access: true,
             guest_sharing_enabled: false,
             review_guides_enabled: false,
+            prompt_suggestions_enabled: true,
             enable_provider_update_checks: true,
             auto_update_providers: false,
             mcp_servers: Vec::new(),
@@ -652,6 +932,7 @@ impl ServerRuntimeSettings {
             enable_agent_browser_access: bool_or("enableAgentBrowserAccess", true),
             guest_sharing_enabled: bool_or("guestSharingEnabled", false),
             review_guides_enabled: bool_or("reviewGuidesEnabled", false),
+            prompt_suggestions_enabled: bool_or("promptSuggestionsEnabled", true),
             enable_provider_update_checks: bool_or("enableProviderUpdateChecks", true),
             auto_update_providers: bool_or("autoUpdateProviders", false),
             mcp_servers,

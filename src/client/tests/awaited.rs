@@ -50,6 +50,10 @@ fn task(id: Option<&str>) -> ScheduledTaskInput {
         model_selection: ModelSelection::new("codex", "gpt-6"),
         runtime_mode: "approval-required".to_owned(),
         interaction_mode: "default".to_owned(),
+        thread_mode: None,
+        send_mode: None,
+        gate_script: None,
+        unbind_thread: false,
     }
 }
 

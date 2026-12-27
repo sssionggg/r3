@@ -1734,6 +1734,7 @@ impl AppState {
                 // before `Connected` / `ShellLoaded` arrived, make sure both fetch live now.
                 if self.connection.is_live() {
                     self.subscribe_missing_visible_timelines(true);
+                    self.sync_prompt_suggestion_subscription();
                 }
                 self.last_working_tick_sec = self.adjusted_epoch_ms().div_euclid(1000);
                 self.mark_diff_dirty();
@@ -2308,6 +2309,17 @@ impl AppState {
                     }
                 }
             }
+            ClientEvent::PromptSuggestionUpdated {
+                thread_id,
+                suggestion,
+            } => match suggestion {
+                Some(sug) if !sug.text.trim().is_empty() => {
+                    self.prompt_suggestions.insert(thread_id, sug);
+                }
+                _ => {
+                    self.prompt_suggestions.remove(&thread_id);
+                }
+            },
             ClientEvent::ThreadProjectionMeta {
                 thread_id,
                 shell,
@@ -3901,6 +3913,15 @@ impl AppState {
             ClientEvent::WorkflowQuestionAnswered { run_id, name, result } => {
                 self.finish_workflow_answer(run_id, name, result);
             }
+            ClientEvent::WorkflowDefinitionsLoaded(result) => {
+                self.finish_workflow_definitions_loaded(result);
+            }
+            ClientEvent::WorkflowDefinitionSaved { name, result } => {
+                self.finish_workflow_definition_saved(name, result);
+            }
+            ClientEvent::WorkflowDefinitionDeleted { name, result } => {
+                self.finish_workflow_definition_deleted(name, result);
+            }
             ClientEvent::ScheduledTasksLoaded(res) => {
                 self.finish_refresh_spin(RefreshTarget::Automations);
                 self.show_scheduled_tasks(res);
@@ -3912,8 +3933,20 @@ impl AppState {
             ClientEvent::ScheduledTaskStarted { id, result } => {
                 self.finish_starting_task(&id, result);
             }
+            ClientEvent::ScheduledTaskWebhookTokenRotated { id, result } => {
+                self.finish_rotate_webhook_token(&id, result);
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result } => {
+                self.finish_webhook_deliveries_loaded(&id, result);
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveryLoaded { id, delivery_id, result } => {
+                self.finish_webhook_delivery_loaded(&id, &delivery_id, result);
+            }
             ClientEvent::RecapUsageLoaded { id, summary } => {
                 self.recaps.finish_usage(id, summary.map(|s| *s));
+            }
+            ClientEvent::WrappedHistoryLoaded(result) => {
+                self.finish_wrapped_history_loaded(result);
             }
             ClientEvent::UsageSummaryLoaded(summary) => {
                 let summary = std::sync::Arc::new(*summary);

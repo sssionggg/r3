@@ -44,6 +44,7 @@ impl AppState {
         let parsed = ServerRuntimeSettings::from_settings(settings);
         self.fast_worktree_checkout = parsed.fast_worktree_checkout;
         self.server_settings = parsed;
+        self.sync_prompt_suggestion_subscription();
     }
 
     pub fn update_server_setting_bool(&mut self, key: &str, value: bool, notice: &str) {
@@ -75,6 +76,13 @@ impl AppState {
             }
             "reviewGuidesEnabled" => {
                 self.server_settings.review_guides_enabled = value;
+            }
+            "promptSuggestionsEnabled" => {
+                self.server_settings.prompt_suggestions_enabled = value;
+                if !value {
+                    self.prompt_suggestions.clear();
+                }
+                self.sync_prompt_suggestion_subscription();
             }
             "enableProviderUpdateChecks" => {
                 self.server_settings.enable_provider_update_checks = value;
