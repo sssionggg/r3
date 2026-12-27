@@ -247,25 +247,91 @@ pub fn insert_route_sorted(
 }
 
 /// Updates an existing route with the same `id` or same address, or inserts it in priority order.
-pub fn upsert_route(routes: &mut Vec<CatalogRoute>, route: CatalogRoute) {
-    if let Some(pos) = routes.iter().position(|existing| existing.id == route.id) {
+/// Preserves existing `learned:` route identity and borrowed-credential provenance so reconnecting
+/// over a learned route never turns a borrowed token into a standalone HTTP-paired credential.
+pub fn upsert_route(routes: &mut Vec<CatalogRoute>, mut route: CatalogRoute) {
+    let existing_pos = routes
+        .iter()
+        .position(|existing| existing.id == route.id)
+        .or_else(|| {
+            let addr = route.base_url.as_deref()?;
+            let norm =
+                normalize_origin(addr).unwrap_or_else(|| addr.trim_end_matches('/').to_owned());
+            routes.iter().position(|existing| {
+                existing
+                    .base_url
+                    .as_deref()
+                    .and_then(normalize_origin)
+                    .is_some_and(|u| u == norm)
+            })
+        });
+    if let Some(pos) = existing_pos {
+        let existing = &routes[pos];
+        if existing.learned && !route.learned {
+            // Keep learned route identity and borrowed credential provenance intact.
+            let preserve_borrowed = matches!(
+                existing.auth,
+                RouteAuth::T3Connect
+                    | RouteAuth::Bearer {
+                        shared_from_route_id: Some(_),
+                        ..
+                    }
+            );
+            route.id = existing.id.clone();
+            route.learned = true;
+            route.tailscale_network = existing.tailscale_network;
+            if preserve_borrowed {
+                route.auth = existing.auth.clone();
+            }
+        }
+        // Never weaken HTTPS pairing provenance on an existing bearer route.
+        if let (
+            RouteAuth::Bearer {
+                paired_over_https: true,
+                shared_from_route_id: existing_shared,
+                ..
+            },
+            RouteAuth::Bearer {
+                paired_over_https: next_https,
+                shared_from_route_id: next_shared,
+                ..
+            },
+        ) = (&existing.auth, &mut route.auth)
+        {
+            *next_https = true;
+            if next_shared.is_none() && existing_shared.is_some() {
+                *next_shared = existing_shared.clone();
+            }
+        }
         routes[pos] = route;
         return;
     }
-    if let Some(addr) = route.base_url.as_deref() {
-        let norm = normalize_origin(addr).unwrap_or_else(|| addr.trim_end_matches('/').to_owned());
-        if let Some(pos) = routes.iter().position(|existing| {
-            existing
-                .base_url
+    insert_route_sorted(routes, route, true);
+}
+
+/// Finds an existing route ID in `env` matching the active connection URL/transport, preserving
+/// `learned:` route IDs when reconnecting over a learned LAN/Tailscale route.
+pub fn find_matching_route_id(
+    env: &CatalogEnvironment,
+    base_url: &str,
+    via_t3_connect: bool,
+) -> Option<String> {
+    if let Some(norm) = normalize_origin(base_url)
+        && let Some(existing) = env.routes.iter().find(|r| {
+            r.base_url
                 .as_deref()
                 .and_then(normalize_origin)
                 .is_some_and(|u| u == norm)
-        }) {
-            routes[pos] = route;
-            return;
-        }
+        })
+    {
+        return Some(existing.id.clone());
     }
-    insert_route_sorted(routes, route, true);
+    if via_t3_connect
+        && let Some(relay) = env.routes.iter().find(|r| r.kind == RouteKind::Relay)
+    {
+        return Some(relay.id.clone());
+    }
+    None
 }
 
 pub fn can_remove_route(env: &CatalogEnvironment, route_id: &str) -> bool {
@@ -274,9 +340,81 @@ pub fn can_remove_route(env: &CatalogEnvironment, route_id: &str) -> bool {
         return false;
     };
     if target.learned {
-        return true;
+        return false;
     }
     non_learned_count > 1
+}
+
+/// Removes a manual route and any learned routes whose credentials depend on it.
+pub fn remove_route_and_dependents(env: &mut CatalogEnvironment, route_id: &str) -> bool {
+    if !can_remove_route(env, route_id) {
+        return false;
+    }
+    let removing_relay = env
+        .routes
+        .iter()
+        .any(|r| r.id == route_id && r.kind == RouteKind::Relay);
+    env.routes.retain(|r| {
+        if r.id == route_id {
+            return false;
+        }
+        if r.learned {
+            if removing_relay && matches!(r.auth, RouteAuth::T3Connect) {
+                return false;
+            }
+            if matches!(
+                &r.auth,
+                RouteAuth::Bearer {
+                    shared_from_route_id: Some(src),
+                    ..
+                } if src == route_id
+            ) {
+                return false;
+            }
+        }
+        true
+    });
+    true
+}
+
+/// Removes all T3 Connect Relay and T3-Connect-authorized routes on cloud sign-out (matching
+/// upstream `routesAfterSignOut`), dropping non-local environments left with zero routes.
+pub fn prune_t3_connect_routes(catalog: &mut Vec<CatalogEnvironment>) {
+    for env in catalog.iter_mut() {
+        env.routes
+            .retain(|r| r.kind != RouteKind::Relay && !matches!(r.auth, RouteAuth::T3Connect));
+    }
+    catalog.retain(|env| !env.routes.is_empty() || env.is_local);
+}
+
+/// Scrubs bearer & SSH tokens from matching catalog routes when a host reports `SessionRevoked`.
+pub fn clear_catalog_tokens_for_env(
+    catalog: &mut [CatalogEnvironment],
+    env_id: &str,
+    revoked_url: Option<&str>,
+) {
+    let norm_revoked = revoked_url.and_then(normalize_origin);
+    for env in catalog.iter_mut() {
+        let env_matches = !env_id.is_empty() && env.environment_id == env_id;
+        for route in &mut env.routes {
+            let url_matches = norm_revoked.as_ref().is_some_and(|u| {
+                route
+                    .base_url
+                    .as_deref()
+                    .and_then(normalize_origin)
+                    .as_ref()
+                    == Some(u)
+            });
+            if env_matches || url_matches {
+                if let RouteAuth::Bearer { token, .. } = &mut route.auth {
+                    token.clear();
+                }
+                if let Some(ssh) = route.ssh_target.as_mut() {
+                    ssh.bearer_token.clear();
+                }
+            }
+        }
+    }
 }
 
 pub fn move_route(env: &mut CatalogEnvironment, route_id: &str, delta: isize) -> bool {
@@ -327,7 +465,7 @@ pub fn sends_token_in_clear(routes: &[CatalogRoute], route: &CatalogRoute) -> bo
                 .base_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("http://"));
-            if !is_plain_http || route.tailscale_network || route.kind == RouteKind::Tailnet {
+            if !is_plain_http || route.tailscale_network {
                 return false;
             }
             if *paired_over_https {
@@ -662,9 +800,7 @@ pub fn build_connect_route_targets(
                                 credential: tok,
                                 auth_mode: AuthMode::BearerToken,
                                 expected_environment_id: Some(env.environment_id.clone()),
-                                require_https: paired_https
-                                    && !route.tailscale_network
-                                    && route.kind != RouteKind::Tailnet,
+                                require_https: paired_https && !route.tailscale_network,
                             },
                             is_nearby: route.kind.is_nearby(),
                         });
@@ -707,10 +843,14 @@ pub fn higher_priority_probe_targets(
         .collect()
 }
 
-/// Idempotently populates `persisted.environment_catalog` from legacy single-route persistence
-/// (`saved_environments`, `opened_connect_servers`, `saved_ssh_targets`, `last_connect_environment_id`)
-/// so upgrading users seamlessly get simultaneous multi-environment connections and route failover.
+/// One-time versioned migration from legacy single-route persistence (`saved_environments`,
+/// `opened_connect_servers`, `saved_ssh_targets`, `last_connect_environment_id`) into
+/// `persisted.environment_catalog`. Gated by `catalog_migration_version` so deleted environments
+/// or routes never resurrect on restart.
 pub fn migrate_legacy_to_catalog(persisted: &mut PersistedState) {
+    if persisted.catalog_migration_version >= 1 {
+        return;
+    }
     // 1. Direct / loopback saved environments.
     for saved in &persisted.saved_environments {
         if saved.id.is_empty() || saved.base_url.is_empty() {
@@ -837,6 +977,7 @@ pub fn migrate_legacy_to_catalog(persisted: &mut PersistedState) {
             persisted.excluded_sidebar_environments.push(hidden.clone());
         }
     }
+    persisted.catalog_migration_version = 1;
 }
 
 /// Inserts or updates a catalog environment with a new route (additive — never removes other

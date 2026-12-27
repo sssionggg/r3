@@ -2342,3 +2342,602 @@ fn evicted_thread_and_side_thread_reload_fetch_full_snapshot_without_stale_after
 
     drop(bridge);
 }
+
+// ---------------------------------------------------------------------------
+// Regression Suite 3: Real-worker multi-route failover, ProbeBetterRoute -> RouteUpgraded,
+// directEndpoints: [] pruning, and MintPeerLinkPairingCode capability/purpose/access guards
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multi_route_runtime_failover_switches_from_dead_primary_to_standby_and_sends_connection_method() {
+    let env_json = mock_environment_json("env-failover", "Failover Host", "0.3.0", None);
+    let env_primary = env_json.clone();
+    let env_standby = env_json.clone();
+
+    let kill_primary = Arc::new(AtomicBool::new(false));
+    let kill_primary_ws = Arc::clone(&kill_primary);
+    let kill_primary_http = Arc::clone(&kill_primary);
+    let seen_ws_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ws_paths_primary = Arc::clone(&seen_ws_paths);
+
+    let (primary_port, _h1) = spawn_mock_server(
+        16,
+        move |_, req, stream| {
+            seen_ws_paths_primary.lock().unwrap().push(req.path.clone());
+            if kill_primary_ws.load(Ordering::SeqCst) {
+                drop(stream);
+                return;
+            }
+            let mut ws = req.accept_ws(stream);
+            let _ = ws.0.get_mut().inner.set_read_timeout(Some(Duration::from_millis(50)));
+            loop {
+                if kill_primary_ws.load(Ordering::SeqCst) {
+                    let _ = ws.0.close(None);
+                    break;
+                }
+                match ws.0.read() {
+                    Ok(Message::Text(txt)) => {
+                        let msg: Value = serde_json::from_str(txt.as_str()).unwrap();
+                        let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                        match msg["tag"].as_str().unwrap_or("") {
+                            "server.getConfig" => {
+                                ws.try_exit_ok(&rid, json!({ "providers": [] }));
+                            }
+                            "orchestration.subscribeShell" => {
+                                ws.chunk(&rid, json!([]));
+                            }
+                            _ => ws.try_exit_ok(&rid, json!({})),
+                        }
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Err(tungstenite::Error::Io(ref e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+        },
+        move |_, req, stream| {
+            if kill_primary_http.load(Ordering::SeqCst) {
+                respond_json(stream, "503 Service Unavailable", &json!({ "error": "gone" }));
+                return;
+            }
+            respond_standard_bootstrap(stream, &req.path, &env_primary, "ticket-primary", 1);
+        },
+    );
+
+    let standby_ws_hits = Arc::new(AtomicUsize::new(0));
+    let standby_ws_hits_ws = Arc::clone(&standby_ws_hits);
+    let (standby_port, _h2) = spawn_mock_server(
+        16,
+        move |_, req, stream| {
+            standby_ws_hits_ws.fetch_add(1, Ordering::SeqCst);
+            let mut ws = req.accept_ws(stream);
+            while let Some(msg) = ws.next_json() {
+                let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                match msg["tag"].as_str().unwrap_or("") {
+                    "server.getConfig" => ws.try_exit_ok(&rid, json!({ "providers": [] })),
+                    "orchestration.subscribeShell" => ws.chunk(&rid, json!([])),
+                    _ => ws.try_exit_ok(&rid, json!({})),
+                }
+            }
+        },
+        move |_, req, stream| {
+            respond_standard_bootstrap(stream, &req.path, &env_standby, "ticket-standby", 1);
+        },
+    );
+
+    let primary_url = format!("http://127.0.0.1:{primary_port}");
+    let standby_url = format!("http://127.0.0.1:{standby_port}");
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::ConnectMultiRoute {
+        label: "Failover Host".to_owned(),
+        routes: vec![
+            ConnectRouteTarget::Direct {
+                route_id: "route-lan".to_owned(),
+                cfg: ConnectConfig {
+                    base_url: primary_url,
+                    credential: "tok-primary".to_owned(),
+                    auth_mode: AuthMode::BearerToken,
+                    expected_environment_id: Some("env-failover".to_owned()),
+                    require_https: false,
+                },
+                is_nearby: true,
+            },
+            ConnectRouteTarget::Direct {
+                route_id: "route-standby".to_owned(),
+                cfg: ConnectConfig {
+                    base_url: standby_url.clone(),
+                    credential: "tok-standby".to_owned(),
+                    auth_mode: AuthMode::BearerToken,
+                    expected_environment_id: Some("env-failover".to_owned()),
+                    require_https: false,
+                },
+                is_nearby: false,
+            },
+        ],
+        background: false,
+    });
+
+    let mut connected_count = 0usize;
+    let mut active_route = None::<String>;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            match ev {
+                ClientEvent::Connected { .. } => connected_count += 1,
+                ClientEvent::RouteStatusUpdated { active_route_id, .. } => {
+                    active_route = active_route_id;
+                }
+                _ => {}
+            }
+        }
+        connected_count == 1 && active_route.as_deref() == Some("route-lan")
+    });
+    assert_eq!(connected_count, 1);
+    assert_eq!(active_route.as_deref(), Some("route-lan"));
+    assert!(
+        seen_ws_paths
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.contains("connectionMethod=direct")),
+        "WS upgrade must send connectionMethod=direct query param: {:?}",
+        seen_ws_paths.lock().unwrap()
+    );
+
+    // Drop the primary route -> worker MUST automatically fail over to route-standby in place!
+    kill_primary.store(true, Ordering::SeqCst);
+
+    let mut upgraded_to = None::<(String, String)>;
+    poll_bridge_until(&bridge, Duration::from_secs(10), Duration::from_millis(25), |evs| {
+        for ev in evs {
+            match ev {
+                ClientEvent::Connected { .. } => connected_count += 1,
+                ClientEvent::RouteUpgraded {
+                    route_id, base_url, ..
+                } => {
+                    upgraded_to = Some((route_id, base_url));
+                }
+                ClientEvent::RouteStatusUpdated { active_route_id, .. } => {
+                    active_route = active_route_id;
+                }
+                _ => {}
+            }
+        }
+        upgraded_to.as_ref().is_some_and(|(id, _)| id == "route-standby")
+    });
+    assert_eq!(
+        upgraded_to,
+        Some(("route-standby".to_owned(), standby_url)),
+        "post-connect route drop must fail over to standby route and emit RouteUpgraded"
+    );
+    assert_eq!(
+        connected_count, 1,
+        "runtime failover must NOT emit a second cold ClientEvent::Connected"
+    );
+    assert!(standby_ws_hits.load(Ordering::SeqCst) >= 1);
+    drop(bridge);
+}
+
+#[test]
+fn probe_better_route_emits_route_upgraded_and_preserves_open_files_drafts_and_subscriptions() {
+    let env_json = mock_environment_json("env-upgrade", "Upgrade Host", "0.3.0", None);
+    let env_slow = env_json.clone();
+    let env_fast = env_json.clone();
+
+    let (slow_port, _h1) = spawn_mock_server(
+        16,
+        move |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(msg) = ws.next_json() {
+                let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                match msg["tag"].as_str().unwrap_or("") {
+                    "server.getConfig" => ws.try_exit_ok(&rid, json!({ "providers": [] })),
+                    "orchestration.subscribeShell" | "orchestration.subscribeThread" => {
+                        ws.chunk(&rid, json!([]));
+                    }
+                    _ => ws.try_exit_ok(&rid, json!({})),
+                }
+            }
+        },
+        move |_, req, stream| match req.path.as_str() {
+            path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 1,
+                    "projects": [mock_project_json("p-1", "r3", "/repo/r3", "2026-12-27T00:00:00Z")],
+                    "threads": [mock_thread_json("thr-u1", "p-1", "Upgrade thread", "2026-12-27T00:00:00Z", "2026-12-27T01:00:00Z", json!({}))],
+                    "archivedThreads": []
+                }),
+            ),
+            path if path.starts_with("/api/orchestration/threads/thr-u1/bounded") => respond_ok(
+                stream,
+                &json!({
+                    "snapshotSequence": 5,
+                    "historyCursor": null,
+                    "hasMoreHistory": false,
+                    "projection": {
+                        "messages": [],
+                        "visibleTurnItems": [{
+                            "sourceItemId": "u-1",
+                            "item": {
+                                "id": "u-1",
+                                "type": "user_message",
+                                "status": "completed",
+                                "messageId": "m-1",
+                                "text": "Keep me across route upgrade",
+                                "updatedAt": "2026-12-27T01:00:00Z"
+                            }
+                        }]
+                    }
+                }),
+            ),
+            path => respond_standard_bootstrap(stream, path, &env_slow, "ticket-slow", 1),
+        },
+    );
+
+    let fast_resub_tags = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fast_resub_tags_ws = Arc::clone(&fast_resub_tags);
+    let (fast_port, _h2) = spawn_mock_server(
+        16,
+        move |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(msg) = ws.next_json() {
+                let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                let tag = msg["tag"].as_str().unwrap_or("").to_owned();
+                fast_resub_tags_ws.lock().unwrap().push(tag.clone());
+                match tag.as_str() {
+                    "server.getConfig" => ws.try_exit_ok(&rid, json!({ "providers": [] })),
+                    "orchestration.subscribeShell" | "orchestration.subscribeThread" => {
+                        ws.chunk(&rid, json!([]));
+                    }
+                    _ => ws.try_exit_ok(&rid, json!({})),
+                }
+            }
+        },
+        move |_, req, stream| {
+            respond_standard_bootstrap(stream, &req.path, &env_fast, "ticket-fast", 1);
+        },
+    );
+
+    let slow_url = format!("http://127.0.0.1:{slow_port}");
+    let fast_url = format!("http://127.0.0.1:{fast_port}");
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::ConnectMultiRoute {
+        label: "Upgrade Host".to_owned(),
+        routes: vec![ConnectRouteTarget::Direct {
+            route_id: "route-slow".to_owned(),
+            cfg: ConnectConfig {
+                base_url: slow_url,
+                credential: "tok-u".to_owned(),
+                auth_mode: AuthMode::BearerToken,
+                expected_environment_id: Some("env-upgrade".to_owned()),
+                require_https: false,
+            },
+            is_nearby: false,
+        }],
+        background: false,
+    });
+
+    let mut app = crate::app::AppState::new(false);
+    let mut connected_events = 0usize;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            if matches!(ev, ClientEvent::Connected { .. }) {
+                connected_events += 1;
+            }
+            app.apply_event(ev);
+        }
+        app.connection.is_live() && app.threads.iter().any(|t| t.id == "thr-u1")
+    });
+    assert_eq!(connected_events, 1);
+
+    // Open thread & create unsaved file + composer draft before probing a faster route.
+    app.selected_thread = Some("thr-u1".to_owned());
+    bridge.send(ClientCommand::SelectThread("thr-u1".to_owned()));
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            app.apply_event(ev);
+        }
+        app.timelines.get("thr-u1").is_some_and(|tl| !tl.is_empty())
+    });
+    app.composer = crate::composer_md::new_rich_edit("Unsent draft during route upgrade");
+    app.unsaved_files.insert(
+        ("/repo/r3".to_owned(), "src/app/mod.rs".to_owned()),
+        crate::app::UnsavedFile {
+            text: "unsaved buffer".to_owned(),
+            replaces: vec!["rev-1".to_owned()],
+        },
+    );
+
+    // Probe faster route -> must upgrade transport in place via `RouteUpgraded`!
+    bridge.send(ClientCommand::ProbeBetterRoute {
+        routes: vec![ConnectRouteTarget::Direct {
+            route_id: "route-fast".to_owned(),
+            cfg: ConnectConfig {
+                base_url: fast_url.clone(),
+                credential: "tok-u".to_owned(),
+                auth_mode: AuthMode::BearerToken,
+                expected_environment_id: Some("env-upgrade".to_owned()),
+                require_https: false,
+            },
+            is_nearby: true,
+        }],
+    });
+
+    let mut saw_route_upgraded = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            match &ev {
+                ClientEvent::Connected { .. } => connected_events += 1,
+                ClientEvent::RouteUpgraded { route_id, .. } if route_id == "route-fast" => {
+                    saw_route_upgraded = true;
+                }
+                _ => {}
+            }
+            app.apply_event(ev);
+        }
+        saw_route_upgraded
+            && fast_resub_tags
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|t| t == "orchestration.subscribeThread")
+    });
+
+    assert!(saw_route_upgraded, "ProbeBetterRoute must emit RouteUpgraded");
+    assert_eq!(
+        connected_events, 1,
+        "RouteUpgraded must NOT trigger a second cold Connected reset"
+    );
+    assert_eq!(app.active_route_id.as_deref(), Some("route-fast"));
+    assert_eq!(
+        crate::composer_md::to_markdown(&app.composer),
+        "Unsent draft during route upgrade",
+        "composer draft must survive RouteUpgraded"
+    );
+    assert_eq!(
+        app.unsaved_files
+            .get(&("/repo/r3".to_owned(), "src/app/mod.rs".to_owned()))
+            .map(|u| u.text.as_str()),
+        Some("unsaved buffer"),
+        "unsaved file edit must survive RouteUpgraded"
+    );
+    assert!(
+        app.timelines.get("thr-u1").is_some_and(|tl| !tl.is_empty()),
+        "loaded timeline must survive RouteUpgraded"
+    );
+    let tags = fast_resub_tags.lock().unwrap().clone();
+    assert!(
+        tags.iter().any(|t| t == "orchestration.subscribeShell")
+            && tags.iter().any(|t| t == "orchestration.subscribeThread"),
+        "fast route must re-subscribe active shell & thread streams, got: {tags:?}"
+    );
+    drop(bridge);
+}
+
+#[test]
+fn server_config_direct_endpoints_empty_array_prunes_withdrawn_learned_routes() {
+    let omitted: crate::protocol::ServerConfigSnapshot =
+        serde_json::from_value(json!({})).expect("omitted directEndpoints");
+    assert!(omitted.direct_endpoints.is_none());
+
+    let empty: crate::protocol::ServerConfigSnapshot =
+        serde_json::from_value(json!({ "directEndpoints": [] })).expect("empty directEndpoints");
+    assert_eq!(empty.direct_endpoints, Some(Vec::new()));
+
+    let mut app = crate::app::AppState::new(false);
+    app.environment.environment_id = "env-prune".to_owned();
+    app.connected_via_t3_connect = true;
+    app.persisted.environment_catalog = vec![crate::storage::CatalogEnvironment {
+        environment_id: "env-prune".to_owned(),
+        label: "Prune Host".to_owned(),
+        machine_kind: None,
+        is_local: false,
+        enabled: true,
+        pinned: false,
+        routes: vec![
+            crate::storage::CatalogRoute {
+                id: "learned:env-prune:http://192.168.1.77:3773".to_owned(),
+                kind: crate::storage::RouteKind::Lan,
+                base_url: Some("http://192.168.1.77:3773".to_owned()),
+                ssh_target: None,
+                auth: crate::storage::RouteAuth::T3Connect,
+                learned: true,
+                tailscale_network: false,
+                managed_local: false,
+            },
+            crate::storage::CatalogRoute {
+                id: "relay".to_owned(),
+                kind: crate::storage::RouteKind::Relay,
+                base_url: None,
+                ssh_target: None,
+                auth: crate::storage::RouteAuth::T3Connect,
+                learned: false,
+                tailscale_network: false,
+                managed_local: false,
+            },
+        ],
+    }];
+
+    // Omitted `directEndpoints` leaves learned routes untouched.
+    app.apply_event(ClientEvent::ServerConfigLoaded(Box::new(omitted)));
+    assert_eq!(app.persisted.environment_catalog[0].routes.len(), 2);
+
+    // Explicit `directEndpoints: []` prunes withdrawn learned routes while keeping manual Relay.
+    app.apply_event(ClientEvent::ServerConfigLoaded(Box::new(empty)));
+    assert_eq!(app.persisted.environment_catalog[0].routes.len(), 1);
+    assert_eq!(
+        app.persisted.environment_catalog[0].routes[0].kind,
+        crate::storage::RouteKind::Relay
+    );
+}
+
+#[test]
+fn mint_peer_link_pairing_code_enforces_capability_and_verifies_purpose_and_access() {
+    // Case A: Server lacks `peerLinkPairingCodes: true` capability -> fail fast without HTTP call!
+    let env_no_cap = mock_environment_json("env-nocap", "Old Host", "0.1.0", Some(json!({})));
+    let mint_hits_a = Arc::new(AtomicUsize::new(0));
+    let mint_hits_a_http = Arc::clone(&mint_hits_a);
+    let (port_a, _ha) = spawn_mock_server(
+        12,
+        |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(msg) = ws.next_json() {
+                let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                ws.try_exit_ok(&rid, json!({}));
+            }
+        },
+        move |_, req, stream| {
+            if req.path == "/api/auth/pairing-token" {
+                mint_hits_a_http.fetch_add(1, Ordering::SeqCst);
+                respond_ok(
+                    stream,
+                    &json!({
+                        "id": "p-bad",
+                        "credential": "SHOULD-NOT-MINT",
+                        "expiresAt": "2026-12-28T00:00:00Z"
+                    }),
+                );
+                return;
+            }
+            respond_standard_bootstrap(stream, &req.path, &env_no_cap, "ticket-a", 1);
+        },
+    );
+    let bridge_a = connect_bridge(bearer_connect_config(
+        format!("http://127.0.0.1:{port_a}"),
+        "tok-a",
+    ));
+    let mut connected = false;
+    poll_bridge_until(&bridge_a, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        connected |= evs.iter().any(|e| matches!(e, ClientEvent::Connected { .. }));
+        connected
+    });
+    assert!(connected);
+    bridge_a.send(ClientCommand::MintPeerLinkPairingCode {
+        request_id: 1,
+        access: "read-only".to_owned(),
+    });
+    let mut outcome_a = None;
+    poll_bridge_until(&bridge_a, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            if let ClientEvent::PeerLinkPairingCodeMinted { request_id: 1, result } = ev {
+                outcome_a = Some(result);
+            }
+        }
+        outcome_a.is_some()
+    });
+    assert!(
+        outcome_a.as_ref().is_some_and(Result::is_err),
+        "must reject MintPeerLinkPairingCode when server lacks peerLinkPairingCodes capability: {outcome_a:?}"
+    );
+    assert_eq!(
+        mint_hits_a.load(Ordering::SeqCst),
+        0,
+        "must fail fast without issuing HTTP POST when capability is absent"
+    );
+    drop(bridge_a);
+
+    // Case B & C: Server advertises capability; first returns mismatched purpose/access (rejected),
+    // then returns verified `purpose: "peer-link"` & `access: "read-only"` (accepted).
+    let env_cap = mock_environment_json(
+        "env-cap",
+        "New Host",
+        "0.3.0",
+        Some(json!({ "peerLinkPairingCodes": true })),
+    );
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_http = Arc::clone(&call_num);
+    let (port_b, _hb) = spawn_mock_server(
+        16,
+        |_, req, stream| {
+            let mut ws = req.accept_ws(stream);
+            while let Some(msg) = ws.next_json() {
+                let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                ws.try_exit_ok(&rid, json!({}));
+            }
+        },
+        move |_, req, stream| {
+            if req.path == "/api/auth/pairing-token" {
+                let n = call_num_http.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Older/misbehaving server ignores requested access and mints full client code!
+                    respond_ok(
+                        stream,
+                        &json!({
+                            "id": "p-escalated",
+                            "credential": "ESCALATED-CLIENT-TOKEN",
+                            "expiresAt": "2026-12-28T00:00:00Z",
+                            "purpose": "client",
+                            "access": "full-access"
+                        }),
+                    );
+                } else {
+                    respond_ok(
+                        stream,
+                        &json!({
+                            "id": "p-ok",
+                            "credential": "PEER-RO-TOKEN",
+                            "expiresAt": "2026-12-28T00:00:00Z",
+                            "purpose": "peer-link",
+                            "access": "read-only"
+                        }),
+                    );
+                }
+                return;
+            }
+            respond_standard_bootstrap(stream, &req.path, &env_cap, "ticket-b", 1);
+        },
+    );
+    let bridge_b = connect_bridge(bearer_connect_config(
+        format!("http://127.0.0.1:{port_b}"),
+        "tok-b",
+    ));
+    let mut connected_b = false;
+    poll_bridge_until(&bridge_b, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        connected_b |= evs.iter().any(|e| matches!(e, ClientEvent::Connected { .. }));
+        connected_b
+    });
+    assert!(connected_b);
+
+    bridge_b.send(ClientCommand::MintPeerLinkPairingCode {
+        request_id: 2,
+        access: "read-only".to_owned(),
+    });
+    let mut outcome_b = None;
+    poll_bridge_until(&bridge_b, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            if let ClientEvent::PeerLinkPairingCodeMinted { request_id: 2, result } = ev {
+                outcome_b = Some(result);
+            }
+        }
+        outcome_b.is_some()
+    });
+    assert!(
+        outcome_b
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("purpose/access"))),
+        "must reject pairing code when server returns wrong purpose/access: {outcome_b:?}"
+    );
+
+    bridge_b.send(ClientCommand::MintPeerLinkPairingCode {
+        request_id: 3,
+        access: "read-only".to_owned(),
+    });
+    let mut outcome_c = None;
+    poll_bridge_until(&bridge_b, Duration::from_secs(5), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            if let ClientEvent::PeerLinkPairingCodeMinted { request_id: 3, result } = ev {
+                outcome_c = Some(result);
+            }
+        }
+        outcome_c.is_some()
+    });
+    assert_eq!(outcome_c, Some(Ok("PEER-RO-TOKEN".to_owned())));
+    drop(bridge_b);
+}

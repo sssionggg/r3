@@ -168,7 +168,6 @@ rail-shell
        spacer
        trailing
         toolbar-trailing
-         toolbar-env-switcher
          palette-toggle
          toolbar-diff
          toolbar-files
@@ -331,7 +330,6 @@ rail-shell
               draft-hero-local-btn
               draft-hero-worktree-toggle
              draft-hero-base-branch-btn
-             draft-hero-env-label
           chat-main-column
            timeline-stage
             timeline-area/*

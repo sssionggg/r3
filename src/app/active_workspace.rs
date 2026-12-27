@@ -207,7 +207,7 @@ impl AppState {
     // --- Git ---
 
     /// Keeps what was typed for the repository left, and brings back what was typed for this one.
-    fn swap_git_draft(&mut self, left: Option<String>) {
+    pub(super) fn swap_git_draft(&mut self, left: Option<String>) {
         let typed = GitDraft {
             commit_message: std::mem::take(&mut self.commit_message.text),
             new_branch_name: std::mem::take(&mut self.new_branch_name.text),

@@ -280,7 +280,7 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
     forget(&sent);
 
     state.apply_event(ClientEvent::ServerConfigLoaded(Box::new(ServerConfigSnapshot {
-        direct_endpoints: vec![
+        direct_endpoints: Some(vec![
             ServerDirectEndpoint {
                 kind: "lan".to_owned(),
                 http_base_url: "http://192.168.1.50:3773".to_owned(),
@@ -289,7 +289,7 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
                 kind: "tailnet".to_owned(),
                 http_base_url: "https://studio.tailnet.ts.net".to_owned(),
             },
-        ],
+        ]),
         ..Default::default()
     })));
 
@@ -559,12 +559,21 @@ fn peer_links_health_codeless_two_way_link_mesh_and_unlink() {
 
     // 2. Code-less two-way linking between LOCAL <-> STUDIO via LinkEnvironmentDialog.
     let (mut rt, local_sent) = two_live_environments();
+    // Give LOCAL a reachable Tailnet endpoint so STUDIO can reverse-link back to LOCAL without
+    // using loopback (`127.0.0.1` must be filtered out of peer-link URLs).
+    rt.update(|s, _| {
+        s.direct_endpoints = vec![ServerDirectEndpoint {
+            kind: "tailnet".to_owned(),
+            http_base_url: "https://macbook.tailnet.ts.net".to_owned(),
+        }];
+    });
     rt.update(|s, _| {
         s.open_link_environment_dialog(LOCAL_ID.to_owned(), Some(STUDIO_ID.to_owned()));
-        if let Some(d) = s.peer_link_dialog.as_mut() {
-            d.access = PeerLinkAccess::FullAccess;
-            d.also_link_back = true;
-        }
+        let dlg = s.peer_link_dialog.as_mut().expect("dialog open");
+        assert_eq!(dlg.access, PeerLinkAccess::ApprovalRequired);
+        assert!(!dlg.also_link_back);
+        dlg.access = PeerLinkAccess::FullAccess;
+        dlg.also_link_back = true;
         s.submit_link_environment_dialog();
     });
     settle(&mut rt);
@@ -648,17 +657,20 @@ fn peer_links_health_codeless_two_way_link_mesh_and_unlink() {
         .find_map(|c| match c {
             ClientCommand::LinkPeerEnvironment {
                 request_id,
+                url,
                 pairing_code,
                 expected_environment_id,
                 ..
-            } if pairing_code == "MINTED-LOCAL-2"
+            } if url == "https://macbook.tailnet.ts.net"
+                && !url.contains("127.0.0.1")
+                && pairing_code == "MINTED-LOCAL-2"
                 && expected_environment_id.as_deref() == Some(LOCAL_ID) =>
             {
                 Some(*request_id)
             }
             _ => None,
         })
-        .expect("STUDIO must receive reverse LinkPeerEnvironment");
+        .expect("STUDIO must receive reverse LinkPeerEnvironment with non-loopback URL");
 
     // Step E: Reverse link finishes -> dialog closes back to Settings & refreshes peer links!
     rt.state.other_servers.wires[STUDIO_ID]
@@ -692,16 +704,35 @@ fn peer_links_health_codeless_two_way_link_mesh_and_unlink() {
     rt.update(|s, _| {
         s.apply_event(ClientEvent::PeerLinkRemoved {
             environment_id: STUDIO_ID.to_owned(),
-            result: Ok(()),
+            result: Ok(crate::protocol::PeerLinkUnlinkOutcome {
+                removed: true,
+                ended_there: true,
+            }),
         });
     });
     assert!(rt.state.peer_links.is_empty());
 
-    // 4. LinkSeveral queues all ordered pairs across selected live machines.
+    // 4. LinkSeveral waits for loaded peer links, then queues all unlinked directed pairs!
     rt.update(|s, _| {
         s.open_link_several_dialog();
+        // Submitting while `peer_links_loading == true` must wait instead of queueing stale pairs.
         s.submit_link_several_dialog();
     });
+    assert!(
+        rt.state
+            .link_several_dialog
+            .as_ref()
+            .is_some_and(|d| !d.busy && !d.errors.is_empty()),
+        "LinkSeveral must wait while existing peer links are still loading"
+    );
+    // Deliver empty peer-link snapshots for both LOCAL and STUDIO, then submit!
+    rt.update(|s, _| s.apply_event(ClientEvent::PeerLinksLoaded(Vec::new())));
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::PeerLinksLoaded(Vec::new()))
+        .unwrap();
+    settle(&mut rt);
+    rt.update(|s, _| s.submit_link_several_dialog());
     settle(&mut rt);
     let dlg = rt.state.link_several_dialog.as_ref().expect("link several open");
     assert_eq!(dlg.total, 2, "2 selected machines -> 2 directed pairs (A->B and B->A)");
@@ -846,4 +877,769 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     click(&mut rt, &format!("approvals-inbox-jump/{}", studio_item.key()));
     assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("studio-1"));
+}
+
+// ---------------------------------------------------------------------------
+// Adversarial review regression suites (Suites 1, 2, 4, 5)
+// ---------------------------------------------------------------------------
+
+struct TempDraftDir(std::path::PathBuf);
+
+impl TempDraftDir {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("r3-multi-env-drafts-{}", uuid::Uuid::new_v4())))
+    }
+}
+
+impl Drop for TempDraftDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Regression Suite 1: Disk-backed `DraftKeeper` hot-swap + quit/restart round-trip verifying
+/// zero cross-environment draft overwrite or loss.
+#[test]
+fn disk_backed_draft_keeper_hot_swap_and_quit_restart_never_cross_overwrite_or_lose_drafts() {
+    let dir = TempDraftDir::new();
+    let (mut rt, _local_sent) = two_live_environments();
+
+    // Seed a pre-existing disk draft for STUDIO so we verify first-focus hydration too!
+    let studio_disk_key = format!("{STUDIO_ID}@connect:acct-1");
+    {
+        let mut files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+        let mut seeded = crate::saved_drafts::ServerDrafts::default();
+        seeded.composers.insert(
+            "studio-1".to_owned(),
+            crate::saved_drafts::SavedDraft {
+                markdown: "Pre-existing studio disk draft".to_owned(),
+                ..Default::default()
+            },
+        );
+        files.save(&studio_disk_key, seeded);
+        files.finish();
+    }
+
+    // Bind DraftKeeper on LOCAL and write a draft.
+    rt.update(|s, _| {
+        s.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+        s.restore_drafts();
+        assert!(s.keeps_drafts(), "DraftKeeper must be active on LOCAL");
+        write(s, "Local MacBook draft");
+        s.save_drafts();
+    });
+    settle(&mut rt);
+
+    // Hot-swap to STUDIO: must flush LOCAL, rebind DraftKeeper to STUDIO, and hydrate STUDIO's
+    // pre-existing disk draft!
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-1".to_owned())));
+        assert!(s.keeps_drafts(), "DraftKeeper must rebind and stay active on STUDIO");
+    });
+    settle(&mut rt);
+    assert_eq!(
+        to_markdown(&rt.state.composer),
+        "Pre-existing studio disk draft",
+        "STUDIO's disk draft must hydrate on first focus"
+    );
+
+    // Edit STUDIO's composer and flush via `save_drafts()` + `poll_drafts`.
+    rt.update(|s, tx| {
+        write(s, "Updated Studio draft after hot-swap");
+        s.poll_drafts(tx);
+        s.save_drafts();
+        s.draft_keeper.files.finish();
+    });
+    settle(&mut rt);
+
+    // Verify LOCAL's disk drafts were NOT overwritten by STUDIO's composer!
+    let files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+    let local_on_disk = files.of(LOCAL_ID);
+    assert_eq!(
+        local_on_disk
+            .composers
+            .get("local-1")
+            .map(|d| d.markdown.as_str()),
+        Some("Local MacBook draft"),
+        "LOCAL's disk draft must never be overwritten by STUDIO's DraftKeeper poll"
+    );
+    let studio_on_disk = files.of(&studio_disk_key);
+    assert_eq!(
+        studio_on_disk
+            .composers
+            .get("studio-1")
+            .map(|d| d.markdown.as_str()),
+        Some("Updated Studio draft after hot-swap"),
+        "STUDIO's disk draft must save under STUDIO's own key"
+    );
+
+    // Simulate a background draft change on pooled LOCAL (e.g. returned message) and quit!
+    rt.update(|s, _| {
+        s.other_servers
+            .get_mut_pub(LOCAL_ID)
+            .unwrap()
+            .live
+            .composer_content
+            .markdown = "Local draft updated before quit".to_owned();
+        s.on_app_quit();
+    });
+
+    // Fresh restart: connect to LOCAL and STUDIO and confirm both drafts survive on disk.
+    let mut fresh_local = AppState::new(false);
+    fresh_local.environment = env_descriptor(LOCAL_ID, "Dev MacBook Pro", "darwin");
+    fresh_local.connection = ConnectionState::Connected {
+        base_url: "http://127.0.0.1:3773".to_owned(),
+        ws_live: true,
+    };
+    fresh_local.selected_thread = Some("local-1".to_owned());
+    fresh_local.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+    fresh_local.restore_drafts();
+    assert_eq!(
+        to_markdown(&fresh_local.composer),
+        "Local draft updated before quit",
+        "pooled LOCAL draft flushed by on_app_quit must restore after restart"
+    );
+
+    let mut fresh_studio = AppState::new(false);
+    fresh_studio.environment = env_descriptor(STUDIO_ID, "Build Mac Studio", "darwin");
+    fresh_studio.connection = ConnectionState::Connected {
+        base_url: "http://192.168.1.50:3773".to_owned(),
+        ws_live: true,
+    };
+    fresh_studio.connected_via_t3_connect = true;
+    fresh_studio.persisted.cloud_account = Some(account());
+    fresh_studio.selected_thread = Some("studio-1".to_owned());
+    fresh_studio.draft_keeper.files = crate::saved_drafts::DraftFiles::open(dir.0.clone());
+    fresh_studio.restore_drafts();
+    assert_eq!(
+        to_markdown(&fresh_studio.composer),
+        "Updated Studio draft after hot-swap",
+        "focused STUDIO draft flushed by on_app_quit must restore after restart"
+    );
+}
+
+/// Regression Suite 2: Failed/cancelled additive connect, `Reach::Connecting` focus guard,
+/// Hide/Disable/Remove/Local-Off/Disconnect unsaved-work guards, sign-out/SessionRevoked token
+/// scrubbing, and versioned legacy migration non-resurrection.
+#[test]
+fn failed_cancelled_additive_connect_and_guards_preserve_pooled_environments_and_unsaved_work() {
+    let (mut rt, local_sent) = two_live_environments();
+
+    // Put unsaved file edits on BOTH focused LOCAL and pooled STUDIO.
+    rt.update(|s, _| {
+        s.unsaved_files.insert(
+            ("/repo/local".to_owned(), "src/lib.rs".to_owned()),
+            UnsavedFile {
+                text: "local edit".to_owned(),
+                replaces: vec!["r1".to_owned()],
+            },
+        );
+        s.other_servers
+            .get_mut_pub(STUDIO_ID)
+            .unwrap()
+            .live
+            .unsaved_files
+            .insert(
+                ("/repo/studio".to_owned(), "src/bench.rs".to_owned()),
+                UnsavedFile {
+                    text: "studio edit".to_owned(),
+                    replaces: vec!["r2".to_owned()],
+                },
+            );
+    });
+    settle(&mut rt);
+
+    // 1. Open `+ Add environment` modal and submit an invalid URL via Enter (`submit_connect_modal`).
+    rt.update(|s, _| {
+        s.open_add_environment_modal();
+        assert!(s.connect_additive_mode);
+        s.connect_tab = ConnectModalTab::Direct;
+        s.server_url = rune::TextEdit::new("not a valid url :::");
+        s.submit_connect_modal();
+    });
+    settle(&mut rt);
+    assert!(rt.state.connect_error.is_some());
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert!(rt.state.connection.is_live());
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+    assert!(rt.state.other_servers.get(STUDIO_ID).unwrap().live.unsaved_files.len() == 1);
+
+    // 2. Submit invalid SSH host in additive mode: must preserve LOCAL + STUDIO.
+    rt.update(|s, _| {
+        s.connect_tab = ConnectModalTab::Ssh;
+        s.ssh_host_input = rune::TextEdit::new("");
+        s.submit_connect_modal();
+    });
+    settle(&mut rt);
+    assert!(rt.state.connect_error.is_some());
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+
+    // 3. Start a valid additive connect, then cancel it -> LOCAL + STUDIO stay live!
+    rt.update(|s, _| {
+        s.connect_tab = ConnectModalTab::Direct;
+        s.server_url = rune::TextEdit::new("https://gpu.example.com");
+        s.submit_connect_modal();
+        assert!(s.pending_additive_bridge.is_some());
+        assert!(s.is_connecting());
+        s.cancel_connecting();
+        assert!(s.pending_additive_bridge.is_none());
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert!(rt.state.connection.is_live());
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+
+    // 4. `SessionRevoked` on pending additive bridge leaves LOCAL + STUDIO live & intact.
+    rt.update(|s, _| {
+        let (bridge, _cmd_rx, ev_tx) = crate::client::ServerBridge::recording_and_answering();
+        s.pending_additive_bridge = Some(bridge);
+        s.pending_additive_status = Some("Connecting to https://gpu.example.com".to_owned());
+        ev_tx
+            .send(ClientEvent::SessionRevoked("Token expired".to_owned()))
+            .unwrap();
+        assert!(s.poll_pending_additive_bridge());
+        assert!(s.pending_additive_bridge.is_none());
+        assert!(s.connect_error.is_some());
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert!(rt.state.connection.is_live());
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+
+    // 5. Attempting to focus a `Reach::Connecting` server MUST be rejected (never drops to Disconnected).
+    rt.update(|s, _| {
+        let mut connecting_srv = crate::app::OtherServer::new(
+            "env-connecting".to_owned(),
+            "Connecting Box".to_owned(),
+        );
+        connecting_srv.reach = Reach::Connecting;
+        s.other_servers.list_mut().push(connecting_srv);
+        assert!(!s.focus_environment("env-connecting", None));
+        s.other_servers.list_mut().retain(|o| o.id != "env-connecting");
+    });
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+
+    // 6. Hiding STUDIO from sidebar keeps it live in the pool with its unsaved work intact.
+    rt.update(|s, _| s.set_server_listed(STUDIO_ID, false));
+    settle(&mut rt);
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().reach, Reach::Live);
+    assert_eq!(rt.state.other_servers.get(STUDIO_ID).unwrap().live.unsaved_files.len(), 1);
+    rt.update(|s, _| s.set_server_listed(STUDIO_ID, true));
+
+    // 7. Disable, Remove, Local-Off, and Disconnect MUST guard pooled & focused unsaved work!
+    rt.update(|s, _| s.set_catalog_environment_enabled(STUDIO_ID, false));
+    assert!(
+        rt.state.pending_disconnect_confirm.is_some(),
+        "disabling STUDIO with unsaved work must prompt before dropping it"
+    );
+    assert!(rt.state.other_servers.get(STUDIO_ID).is_some());
+    rt.update(|s, _| s.cancel_disconnect());
+
+    rt.update(|s, _| s.remove_catalog_environment(STUDIO_ID));
+    assert!(
+        rt.state.pending_disconnect_confirm.is_some(),
+        "removing STUDIO with unsaved work must prompt before dropping it"
+    );
+    rt.update(|s, _| s.cancel_disconnect());
+
+    rt.update(|s, _| s.set_local_environment_enabled(false));
+    assert!(
+        rt.state.pending_disconnect_confirm.is_some(),
+        "turning off Local environment with unsaved work must prompt"
+    );
+    rt.update(|s, _| s.cancel_disconnect());
+
+    // Clear LOCAL's unsaved work so ONLY pooled STUDIO has unsaved work -> Disconnect MUST still prompt!
+    rt.update(|s, _| {
+        s.unsaved_files.clear();
+        s.disconnect_from_server();
+    });
+    let (_, summary) = rt
+        .state
+        .disconnect_prompt()
+        .expect("disconnect_from_server must guard pooled STUDIO unsaved work");
+    assert!(
+        summary.contains("Build Mac Studio"),
+        "disconnect summary should name pooled STUDIO unsaved work: {summary}"
+    );
+    rt.update(|s, _| s.cancel_disconnect());
+
+    // 8. `SessionRevoked` on focused slot does NOT destroy live pooled environments, and scrubs
+    //    matching catalog bearer tokens!
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::SessionRevoked("revoked".to_owned()));
+    });
+    settle(&mut rt);
+    assert!(
+        rt.state.other_servers.get(STUDIO_ID).is_some_and(|o| o.reach == Reach::Live),
+        "SessionRevoked on focused slot must NOT wipe pooled live environments"
+    );
+    let local_cat = rt
+        .state
+        .persisted
+        .environment_catalog
+        .iter()
+        .find(|e| e.environment_id == LOCAL_ID)
+        .unwrap();
+    assert!(
+        matches!(&local_cat.routes[0].auth, RouteAuth::Bearer { token, .. } if token.is_empty()),
+        "SessionRevoked must scrub catalog bearer token for the revoked environment"
+    );
+
+    // 9. T3 Connect sign-out broadcasts `DropCloudSessions` & prunes Relay / T3Connect routes.
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    rt.update(|s, _| {
+        s.cloud_sign_out();
+        s.apply_event(ClientEvent::CloudSignedOut);
+    });
+    assert!(
+        commands(&rt.state.other_servers.wires[STUDIO_ID].0)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::DropCloudSessions)),
+        "cloud_sign_out must broadcast DropCloudSessions to pooled bridges"
+    );
+    assert!(
+        !rt.state
+            .persisted
+            .environment_catalog
+            .iter()
+            .flat_map(|e| &e.routes)
+            .any(|r| r.kind == RouteKind::Relay || matches!(r.auth, RouteAuth::T3Connect)),
+        "signing out of T3 Connect must prune all Relay and RouteAuth::T3Connect routes"
+    );
+
+    // 10. Versioned legacy migration never resurrects a deleted catalog environment on restart.
+    let mut persisted = PersistedState::default();
+    persisted.saved_environments.push(SavedEnvironment {
+        id: "env-del".to_owned(),
+        label: "Deleted Host".to_owned(),
+        base_url: "https://deleted.example.com".to_owned(),
+        bearer_token: "tok".to_owned(),
+        managed_local: false,
+        paired_over_https: true,
+    });
+    migrate_legacy_to_catalog(&mut persisted);
+    assert_eq!(persisted.catalog_migration_version, 1);
+    assert_eq!(persisted.environment_catalog.len(), 1);
+    persisted.environment_catalog.clear();
+    migrate_legacy_to_catalog(&mut persisted);
+    assert!(
+        persisted.environment_catalog.is_empty(),
+        "versioned migration must not resurrect deleted environments on restart"
+    );
+}
+
+/// Regression Suite 4: Background streaming timeline gap prevention, delivery/upload/file-save
+/// failures, pooled `ShellLoaded` preserving local draft threads, pooled search extra threads,
+/// and `shown_workspace` reset on hot-swap refocus.
+#[test]
+fn background_events_preserve_drafts_prevent_sequence_gaps_and_reattach_workspace_on_refocus() {
+    let (mut rt, local_sent) = two_live_environments();
+
+    // Put STUDIO into focus briefly so we can populate a draft thread, cached timeline, uploading
+    // attachment, and workspace state, then park STUDIO back into the background pool.
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-1".to_owned())));
+        s.start_new_draft_thread();
+        let draft_id = s.selected_thread.clone().unwrap();
+        write(s, "Draft work on studio");
+        s.select_thread("studio-1".to_owned());
+        s.timelines.insert(
+            "studio-1".to_owned(),
+            vec![crate::protocol::TimelineItem::UserMessage {
+                id: "u-1".to_owned(),
+                message_id: "m-1".to_owned(),
+                text: "Initial prompt".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-27T11:00:00Z".to_owned(),
+            }],
+        );
+        s.thread_sequences.insert("studio-1".to_owned(), 10);
+        s.composer_attachments.push(ComposerAttachment {
+            local_id: "att-local-1".to_owned(),
+            kind: "image".to_owned(),
+            name: "shot.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            size_bytes: 128,
+            status: ComposerAttachmentStatus::Uploading,
+            preview: None,
+            raw_bytes: None,
+        });
+        assert!(s.draft_threads.contains(&draft_id));
+        // Park STUDIO back into pool by focusing LOCAL.
+        assert!(s.focus_environment(LOCAL_ID, Some("local-1".to_owned())));
+    });
+    settle(&mut rt);
+
+    let draft_id_on_studio = rt
+        .state
+        .other_servers
+        .get(STUDIO_ID)
+        .unwrap()
+        .live
+        .draft_threads
+        .iter()
+        .next()
+        .cloned()
+        .expect("STUDIO should retain draft thread in pool");
+
+    // 1. Pooled `ShellLoaded` must NOT delete STUDIO's local draft thread!
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::ShellLoaded(ShellSnapshot {
+            projects: vec![project("p-studio", "studio-bench")],
+            threads: vec![thread("studio-1", "p-studio", "Benchmark metal kernels", 11)],
+            ..Default::default()
+        }))
+        .unwrap();
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .other_servers
+            .get(STUDIO_ID)
+            .unwrap()
+            .threads
+            .iter()
+            .any(|t| t.id == draft_id_on_studio),
+        "pooled ShellLoaded must preserve local draft threads"
+    );
+
+    // 2. Streaming delta + sequence update on pooled STUDIO must NOT advance `thread_sequences`
+    //    blindly — it must mark `studio-1` stale so refocusing fetches a gap-free snapshot!
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::ThreadTextDelta {
+            thread_id: "studio-1".to_owned(),
+            target: "message".to_owned(),
+            id: "a-1".to_owned(),
+            mirror_item_id: None,
+            chunk: "streaming chunk".to_owned(),
+            done: false,
+        })
+        .unwrap();
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::ThreadSequenceUpdated {
+            thread_id: "studio-1".to_owned(),
+            sequence: 18,
+        })
+        .unwrap();
+    settle(&mut rt);
+    {
+        let studio = rt.state.other_servers.get(STUDIO_ID).unwrap();
+        assert_eq!(
+            studio.live.thread_sequences.get("studio-1"),
+            Some(&10),
+            "background ThreadSequenceUpdated must NOT advance cursor past applied timeline"
+        );
+        assert!(studio.live.stale_timeline_threads.contains("studio-1"));
+    }
+
+    // 3. Background `MessageDispatchFailed`, `AttachmentUploadReady`, `ProjectFileSaveFailed`, and
+    //    `ThreadSearchResults` with extra settled threads all land in `server.live`!
+    rt.update(|s, _| {
+        s.search = rune::TextEdit::new("kernel");
+        s.sync_sidebar_search();
+    });
+    settle(&mut rt);
+    let studio_tx = &rt.state.other_servers.wires[STUDIO_ID].1;
+    studio_tx
+        .send(ClientEvent::MessageDispatchFailed {
+            thread_id: "studio-1".to_owned(),
+            message_id: "m-lost".to_owned(),
+            draft: Box::new(crate::client::MessageDraft::text_only(
+                crate::client::ComposerKind::Main,
+                "Unsent background reply".to_owned(),
+            )),
+            error: "socket closed".to_owned(),
+        })
+        .unwrap();
+    studio_tx
+        .send(ClientEvent::AttachmentUploadReady {
+            local_id: "att-local-1".to_owned(),
+            attachment_id: "srv-att-99".to_owned(),
+        })
+        .unwrap();
+    studio_tx
+        .send(ClientEvent::ProjectFileSaveFailed {
+            save: crate::client::FileSave {
+                cwd: "/repo/studio".to_owned(),
+                relative_path: "Cargo.toml".to_owned(),
+                contents: std::sync::Arc::from("[package]\nname = \"bench\""),
+                replaces: Some(vec!["rev-old".to_owned()]),
+            },
+            failure: crate::client::FileSaveFailure::Other("disk full".to_owned()),
+        })
+        .unwrap();
+    let mut old_settled = thread("studio-old-1", "p-studio", "Old kernel tune", 5);
+    old_settled.settled_at = Some("2026-12-20T00:00:00Z".into());
+    studio_tx
+        .send(ClientEvent::ThreadSearchResults {
+            query: "kernel".to_owned(),
+            matches: vec![crate::protocol::ThreadSearchMatch {
+                thread_id: "studio-old-1".to_owned(),
+                project_id: "p-studio".to_owned(),
+                message_id: Some("msg-old-1".to_owned()),
+                snippet: "kernel benchmark".to_owned(),
+                ..Default::default()
+            }],
+            threads: vec![old_settled],
+        })
+        .unwrap();
+    settle(&mut rt);
+
+    // Pooled search extra thread must be discoverable via `find_thread` and `thread_elsewhere`.
+    assert!(rt.state.other_servers.find_thread("studio-old-1").is_some());
+    assert!(rt.state.thread_elsewhere(STUDIO_ID, "studio-old-1").is_some());
+
+    // Focus STUDIO and verify every background state update arrived cleanly + stale timeline evicted!
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, Some("studio-1".to_owned())));
+    });
+    settle(&mut rt);
+    assert!(
+        !rt.state.thread_sequences.contains_key("studio-1"),
+        "stale sequence cursor must be cleared on focus so worker fetches a complete snapshot"
+    );
+    assert!(
+        commands(&rt.state.other_servers.wires[STUDIO_ID].0)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SelectThread(tid) if tid == "studio-1")),
+        "focusing STUDIO with a background-stale active thread must re-subscribe via SelectThread"
+    );
+    assert!(
+        to_markdown(&rt.state.composer).contains("Unsent background reply"),
+        "background MessageDispatchFailed draft must be returned to the composer on focus"
+    );
+    assert!(
+        rt.state.composer_attachments.iter().any(|a| {
+            a.local_id == "att-local-1"
+                && a.status == ComposerAttachmentStatus::Ready("srv-att-99".to_owned())
+        }),
+        "background AttachmentUploadReady must update attachment status"
+    );
+    assert_eq!(
+        rt.state
+            .unsaved_files
+            .get(&("/repo/studio".to_owned(), "Cargo.toml".to_owned()))
+            .map(|u| u.text.as_str()),
+        Some("[package]\nname = \"bench\""),
+        "background ProjectFileSaveFailed must preserve edit in unsaved_files"
+    );
+
+    // 4. Returning to LOCAL resets `shown_workspace` and re-syncs workspace/terminals!
+    forget(&local_sent);
+    rt.update(|s, _| {
+        s.other_servers
+            .get_mut_pub(LOCAL_ID)
+            .unwrap()
+            .projects[0]
+            .workspace_root = "/repo/r3".to_owned();
+        assert!(s.focus_environment(LOCAL_ID, Some("local-1".to_owned())));
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.shown_workspace.cwd.as_deref(),
+        Some("/repo/r3"),
+        "sync_active_workspace must re-bind workspace after hot-swap"
+    );
+    assert!(
+        commands(&local_sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::TerminalAttach(_) | ClientCommand::RefreshVcsStatus { .. })),
+        "refocusing LOCAL must re-attach terminals and workspace status"
+    );
+}
+
+/// Regression Suite 5: Hub switcher preserves `PullRequests`/`Automations`/`Usage` tab, Access
+/// Settings clears `last_created_pairing` & `confirming_revoke_others` on env switch, frozen
+/// pending peer-link dialog rejects mid-flight mutations & wrong senders, `trouble_rank` chooses
+/// worse health & preserves asymmetric links, and `PrJob` is bound to its environment.
+#[test]
+fn hub_tab_preservation_access_clearing_frozen_peer_link_trouble_rank_and_pr_job_binding() {
+    let (mut rt, _local_sent) = two_live_environments();
+
+    // 1. Hub switcher preserves PullRequests, Automations, and Usage tabs across env switches!
+    for tab in [
+        WorkspaceTab::PullRequests,
+        WorkspaceTab::Automations,
+        WorkspaceTab::Usage,
+    ] {
+        rt.update(move |s, _| {
+            s.switch_tab(tab);
+            assert!(s.focus_environment(LOCAL_ID, None));
+        });
+        settle(&mut rt);
+        click(&mut rt, &format!("hub-env-pill/{STUDIO_ID}"));
+        assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+        assert_eq!(
+            rt.state.active_tab, tab,
+            "clicking hub env switcher on {tab:?} must keep {tab:?} active instead of kicking to Chat"
+        );
+    }
+
+    // 2. Access Settings clears `last_created_pairing` and `confirming_revoke_others` on env switch!
+    rt.update(|s, _| {
+        s.last_created_pairing = Some(crate::protocol::AuthPairingCredentialResult {
+            id: "pair-1".to_owned(),
+            credential: "SECRET-PAIR-CODE".to_owned(),
+            label: Some("Laptop".to_owned()),
+            expires_at: "2026-12-28T00:00:00Z".to_owned(),
+            purpose: None,
+            access: None,
+        });
+        s.confirming_revoke_others = true;
+        assert!(s.focus_environment(LOCAL_ID, None));
+    });
+    assert!(rt.state.last_created_pairing.is_none());
+    assert!(!rt.state.confirming_revoke_others);
+
+    // 3. Frozen pending peer-link dialog resists mid-flight target/access mutation & wrong sender!
+    rt.update(|s, _| {
+        s.open_link_environment_dialog(LOCAL_ID.to_owned(), Some(STUDIO_ID.to_owned()));
+        let d = s.peer_link_dialog.as_mut().unwrap();
+        assert_eq!(d.access, PeerLinkAccess::ApprovalRequired);
+        assert!(!d.also_link_back);
+        d.access = PeerLinkAccess::ReadOnly;
+        s.submit_link_environment_dialog();
+        assert!(s.peer_link_dialog.as_ref().unwrap().busy);
+        // Simulate hostile/accidental mutation of UI fields while request is in flight.
+        let d = s.peer_link_dialog.as_mut().unwrap();
+        d.target_env_id = Some("env-hijacked".to_owned());
+        d.access = PeerLinkAccess::FullAccess;
+        d.also_link_back = true;
+    });
+    settle(&mut rt);
+
+    let studio_cmds = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+    let mint_req = studio_cmds
+        .iter()
+        .find_map(|c| match c {
+            ClientCommand::MintPeerLinkPairingCode { request_id, access }
+                if access == "read-only" =>
+            {
+                Some(*request_id)
+            }
+            _ => None,
+        })
+        .expect("STUDIO must be asked to mint a read-only pairing code");
+
+    // A spoofed/wrong sender replying with the same request_id must be ignored!
+    rt.update(|s, _| {
+        s.handle_peer_link_code_minted(
+            "env-hijacked",
+            mint_req,
+            Ok("SPOOFED-CODE".to_owned()),
+        );
+    });
+    assert!(
+        rt.state.peer_link_dialog.as_ref().is_some_and(|d| d.busy),
+        "wrong sender env_id must be rejected"
+    );
+
+    // The legitimate sender (STUDIO) completes minting -> LinkPeerEnvironment MUST use the
+    // snapshotted ReadOnly access and STUDIO_ID target, ignoring the mutated dialog fields!
+    let local_sent_ref = {
+        let (bridge, rx, _tx) = crate::client::ServerBridge::recording_and_answering();
+        rt.state.bridge = Some(bridge);
+        rx
+    };
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::PeerLinkPairingCodeMinted {
+            request_id: mint_req,
+            result: Ok("LEGIT-RO-CODE".to_owned()),
+        })
+        .unwrap();
+    settle(&mut rt);
+    let sent_after_mint = commands(&local_sent_ref);
+    assert!(
+        sent_after_mint.iter().any(|c| matches!(
+            c,
+            ClientCommand::LinkPeerEnvironment {
+                access,
+                expected_environment_id,
+                pairing_code,
+                ..
+            } if access == "read-only"
+                && expected_environment_id.as_deref() == Some(STUDIO_ID)
+                && pairing_code == "LEGIT-RO-CODE"
+        )),
+        "in-flight peer link must honor immutable submit-time snapshot, got: {sent_after_mint:?}"
+    );
+    rt.update(|s, _| s.close_peer_link_dialogs());
+
+    // 4. `trouble_rank` picks the WORSE health on bidirectional edges, and asymmetric access levels
+    //    do NOT collapse into a single edge!
+    let healthy = PeerLinkHealth::Reachable {
+        expires_in_days: None,
+    };
+    let expiring = PeerLinkHealth::Reachable {
+        expires_in_days: Some(2),
+    };
+    let failing = PeerLinkHealth::Failing {
+        detail: "refused".to_owned(),
+    };
+    assert_eq!(
+        crate::ui::environments_map::combine_peer_edge_health(
+            healthy.clone(),
+            Some(PeerLinkHealth::Expired)
+        ),
+        PeerLinkHealth::Expired
+    );
+    assert_eq!(
+        crate::ui::environments_map::combine_peer_edge_health(expiring, Some(failing.clone())),
+        failing
+    );
+    let link_ro = PeerLinkSummary {
+        environment_id: STUDIO_ID.to_owned(),
+        label: "Build Mac Studio".to_owned(),
+        access: "read-only".to_owned(),
+        status: "reachable".to_owned(),
+        ..Default::default()
+    };
+    let link_full = PeerLinkSummary {
+        environment_id: LOCAL_ID.to_owned(),
+        label: "Dev MacBook Pro".to_owned(),
+        access: "full-access".to_owned(),
+        status: "reachable".to_owned(),
+        ..Default::default()
+    };
+    assert!(
+        !crate::ui::environments_map::can_collapse_bidirectional_link(&link_ro, &link_full),
+        "asymmetric access levels must remain separate directed edges"
+    );
+    assert!(crate::ui::environments_map::can_collapse_bidirectional_link(
+        &link_ro,
+        &PeerLinkSummary {
+            access: "read-only".to_owned(),
+            ..link_full.clone()
+        }
+    ));
+
+    // Also confirm Map renders an unconnected synthetic peer node AND separate edges for asymmetric links.
+    rt.update(|s, _| {
+        s.peer_links = vec![
+            link_ro.clone(),
+            PeerLinkSummary {
+                environment_id: "env-external".to_owned(),
+                label: "External GPU Box".to_owned(),
+                access: "approval-required".to_owned(),
+                status: "reachable".to_owned(),
+                ..Default::default()
+            },
+        ];
+        s.other_servers.get_mut_pub(STUDIO_ID).unwrap().live.peer_links = vec![link_full.clone()];
+        s.persisted.environments_view_mode = EnvironmentsViewMode::Map;
+        s.settings_tab = SettingsTab::Connections;
+        s.open_modal(ActiveModal::Settings);
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "env-map-node/env-external"), "unconnected peer target must synthesize a map node");
+    assert!(shows(&rt, &format!("env-map-link/{LOCAL_ID}/{STUDIO_ID}")));
+    assert!(shows(&rt, &format!("env-map-link/{STUDIO_ID}/{LOCAL_ID}")));
 }

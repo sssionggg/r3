@@ -1082,3 +1082,26 @@ fn site_waiting_queue_is_capped_and_server_jobs_reset_on_disconnect() {
     rt2.state.apply_event(crate::client::ClientEvent::Disconnected);
     assert!(!asks(&rt2));
 }
+
+#[test]
+fn panel_pr_job_refuses_to_run_after_environment_hot_swap() {
+    let (mut rt, sent, entry) = pr_panel();
+    let code = code(&rt);
+    rt.state.environment.environment_id = "env-a".to_owned();
+    rt.state.persisted.panel_permissions.keep("helper", &code, "merge-pull-requests");
+    // Queue PR merge while focused on env-a (waits for fresh PR detail before sending merge).
+    push(&mut rt, "merge");
+    assert!(!asks(&rt) && merges(&sent).is_empty());
+
+    // Switch focused environment to env-b before PR detail arrives / merge runs!
+    rt.state.environment.environment_id = "env-b".to_owned();
+    load(&mut rt, &entry, json!({}));
+
+    assert!(merges(&sent).is_empty(), "PR merge authorized on env-a must NEVER execute on env-b");
+    assert_eq!(said(&rt), ["false"]);
+    let why = rt.state.error_banner.clone().unwrap_or_default();
+    assert!(
+        why.contains("active environment changed"),
+        "expected cross-environment rejection banner, got: {why}"
+    );
+}

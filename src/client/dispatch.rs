@@ -702,12 +702,6 @@ struct AssetDownloadSpec {
 const ASSET_DOWNLOAD_WORKERS: usize = 4;
 const MAX_QUEUED_ASSET_DOWNLOADS: usize = 64;
 
-static ASSET_DOWNLOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn cancel_pending_asset_downloads() {
-    ASSET_DOWNLOAD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
 type AssetDownloadJob = Box<dyn FnOnce() + Send + 'static>;
 
 fn enqueue_asset_download_job(job: AssetDownloadJob) -> bool {
@@ -766,10 +760,11 @@ fn spawn_asset_download(
     let agent = session.agent.clone();
     let auth = session.auth.clone();
     let sink = sink.clone();
-    let expected_gen = ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let gen_counter = Arc::clone(&session.asset_download_gen);
+    let expected_gen = gen_counter.load(std::sync::atomic::Ordering::Acquire);
     let sink_full = sink.clone();
     if !enqueue_asset_download_job(Box::new(move || {
-        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+        if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
             return;
         }
         let fetched = (|| -> Result<Vec<u8>, String> {
@@ -789,7 +784,7 @@ fn spawn_asset_download(
             }
             Ok(buf)
         })();
-        if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+        if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
             return;
         }
         sink.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
@@ -1318,9 +1313,14 @@ pub(super) fn handle_rpc_success(
             sink.emit(ClientEvent::PeerLinkCreated { request_id, result });
         }
         PendingRpc::UnlinkPeerEnvironment { environment_id } => {
+            let removed = val.get("removed").and_then(Value::as_bool).unwrap_or(true);
+            let ended_there = val.get("endedThere").and_then(Value::as_bool).unwrap_or(true);
             sink.emit(ClientEvent::PeerLinkRemoved {
                 environment_id,
-                result: Ok(()),
+                result: Ok(crate::protocol::PeerLinkUnlinkOutcome {
+                    removed,
+                    ended_there,
+                }),
             });
         }
         PendingRpc::PullRequests {

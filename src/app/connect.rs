@@ -20,6 +20,9 @@ pub(super) enum LeaveServer {
     Connect(String, ConnectRequest),
     Cloud { environment_id: String, label: String },
     StartLocal,
+    DisableEnvironment(String),
+    RemoveEnvironment(String),
+    DisableLocalEnvironment,
 }
 
 pub(super) fn is_loopback_origin(url: &str) -> bool {
@@ -138,10 +141,77 @@ impl AppState {
         }
     }
 
+    /// Unsaved work that will be lost by a specific destructive action (including pooled
+    /// background environments when disconnecting all or disabling/removing a pooled machine).
+    pub(super) fn unsaved_work_items_for_action(&self, action: &LeaveServer) -> Vec<String> {
+        let keeps_drafts = self.keeps_drafts();
+        match action {
+            LeaveServer::Disconnect => {
+                let mut losses = self.unsaved_work_items(true);
+                for other in self.other_servers.list() {
+                    for item in other.live.unsaved_work_items(keeps_drafts) {
+                        losses.push(format!("{item} on {}", other.label));
+                    }
+                }
+                losses
+            }
+            LeaveServer::DisableEnvironment(env_id) | LeaveServer::RemoveEnvironment(env_id) => {
+                if self.environment.environment_id == *env_id {
+                    self.unsaved_work_items(true)
+                } else if let Some(other) = self.other_servers.get(env_id) {
+                    other
+                        .live
+                        .unsaved_work_items(keeps_drafts)
+                        .into_iter()
+                        .map(|item| format!("{item} on {}", other.label))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            LeaveServer::DisableLocalEnvironment => {
+                let local_ids: HashSet<&str> = self
+                    .persisted
+                    .environment_catalog
+                    .iter()
+                    .filter(|c| c.is_local)
+                    .map(|c| c.environment_id.as_str())
+                    .collect();
+                let focused_is_local = local_ids.contains(self.environment.environment_id.as_str())
+                    || matches!(&self.connection, ConnectionState::Connected { base_url, .. }
+                        if !self.connected_via_t3_connect
+                            && self.active_ssh_tunnel.is_none()
+                            && is_loopback_origin(base_url));
+                let mut losses = if focused_is_local {
+                    self.unsaved_work_items(true)
+                } else {
+                    Vec::new()
+                };
+                for other in self.other_servers.list() {
+                    if local_ids.contains(other.id.as_str()) {
+                        for item in other.live.unsaved_work_items(keeps_drafts) {
+                            losses.push(format!("{item} on {}", other.label));
+                        }
+                    }
+                }
+                losses
+            }
+            LeaveServer::Connect(..) | LeaveServer::Cloud { .. } | LeaveServer::StartLocal => {
+                self.unsaved_work_items(true)
+            }
+        }
+    }
+
     pub fn disconnect_prompt(&self) -> Option<(bool, String)> {
         let action = self.pending_disconnect_confirm.as_ref()?;
-        let switching = !matches!(action, LeaveServer::Disconnect);
-        let losses = self.unsaved_work_items(true);
+        let switching = !matches!(
+            action,
+            LeaveServer::Disconnect
+                | LeaveServer::DisableEnvironment(_)
+                | LeaveServer::RemoveEnvironment(_)
+                | LeaveServer::DisableLocalEnvironment
+        );
+        let losses = self.unsaved_work_items_for_action(action);
         let summary = Self::format_unsaved_work_summary(&losses);
         Some((switching, summary))
     }
@@ -157,11 +227,11 @@ impl AppState {
         }
     }
 
-    fn request_leave(&mut self, action: LeaveServer, same_server: bool) {
+    pub(super) fn request_leave(&mut self, action: LeaveServer, same_server: bool) {
         if self.pending_disconnect_confirm.is_some() {
             return;
         }
-        if !same_server && !self.unsaved_work_items(true).is_empty() {
+        if !same_server && !self.unsaved_work_items_for_action(&action).is_empty() {
             self.clear_active_tooltip();
             self.pending_disconnect_confirm = Some(action);
             return;
@@ -184,9 +254,18 @@ impl AppState {
             }
             LeaveServer::StartLocal => {
                 self.begin_connecting("Starting local t3 serve…".to_owned());
-                if let Some(bridge) = self.bridge.as_ref() {
-                    bridge.send(ClientCommand::StartLocalServer);
+                if let Some(hb) = self.host_bridge() {
+                    hb.send(ClientCommand::StartManagedLocalServer);
                 }
+            }
+            LeaveServer::DisableEnvironment(env_id) => {
+                self.disable_catalog_environment_now(&env_id);
+            }
+            LeaveServer::RemoveEnvironment(env_id) => {
+                self.remove_catalog_environment_now(&env_id);
+            }
+            LeaveServer::DisableLocalEnvironment => {
+                self.disable_local_environment_now();
             }
         }
     }
@@ -215,31 +294,6 @@ impl AppState {
         self.open_modal(ActiveModal::Connect);
     }
 
-    /// Adds a direct/pairing-URL environment simultaneously alongside currently connected
-    /// environments (parking the active environment into the live pool without disconnecting it).
-    pub fn add_environment_direct(&mut self) {
-        if self.is_connecting() {
-            return;
-        }
-        if self.connection.is_live() {
-            self.park_focused_for_additive_connect();
-        }
-        self.connect_additive_mode = false;
-        self.connect_to_server();
-    }
-
-    /// Adds an SSH environment simultaneously alongside currently connected environments.
-    pub fn add_environment_ssh(&mut self) {
-        if self.is_connecting() {
-            return;
-        }
-        if self.connection.is_live() {
-            self.park_focused_for_additive_connect();
-        }
-        self.connect_additive_mode = false;
-        self.connect_ssh_environment();
-    }
-
     /// Attaches a discovered local server simultaneously alongside any already-connected remote
     /// environments (or focuses it immediately if already connected).
     pub fn add_discovered_local_server(&mut self, idx: usize) {
@@ -250,15 +304,38 @@ impl AppState {
             self.close_connect();
             return;
         }
-        if self.connection.is_live() {
-            self.park_focused_for_additive_connect();
-        }
-        self.connect_additive_mode = false;
+        let prev = self.connect_additive_mode;
+        self.connect_additive_mode = true;
         self.attach_discovered_local_server(idx);
+        if self.pending_additive_bridge.is_none() && !self.is_connecting() {
+            self.connect_additive_mode = prev;
+        }
+    }
+
+    /// Centralized Connect modal submit honoring `connect_additive_mode` for Enter, footer
+    /// Connect/Add button, and SSH password prompt submission.
+    pub fn submit_connect_modal(&mut self) {
+        match self.connect_tab {
+            ConnectModalTab::Direct => self.connect_to_server(),
+            ConnectModalTab::Ssh => {
+                if self.pending_ssh_password_prompt.is_some() {
+                    self.submit_ssh_password_prompt();
+                } else {
+                    self.connect_ssh_environment();
+                }
+            }
+            ConnectModalTab::T3Connect => match &self.cloud_auth_step {
+                ClerkAuthStep::Idle => self.cloud_start_email_sign_in(),
+                ClerkAuthStep::AwaitingEmailCode { .. }
+                | ClerkAuthStep::AwaitingPassword { .. } => self.cloud_submit_first_factor(),
+                ClerkAuthStep::AwaitingSecondFactor { .. } => self.cloud_submit_second_factor(),
+            },
+        }
     }
 
     pub fn is_connecting(&self) -> bool {
         matches!(self.connection, ConnectionState::Connecting(_))
+            || self.pending_additive_bridge.is_some()
     }
 
     /// Clears what the last attempt left behind and shows `status` until the next answer.
@@ -275,14 +352,14 @@ impl AppState {
     }
 
     fn send_connect_request(&mut self, status: String, mut request: ConnectRequest) {
-        let current = &self.environment.environment_id;
+        let current = self.environment.environment_id.clone();
         let same_server = match &request {
             ConnectRequest::Direct(cfg) => cfg.expected_environment_id.as_ref().map_or_else(
                 || {
                     matches!(&self.connection, ConnectionState::Connected { base_url, .. }
                     if base_url.trim_end_matches('/') == cfg.base_url.trim().trim_end_matches('/'))
                 },
-                |id| id == current,
+                |id| id == &current,
             ),
             ConnectRequest::Ssh { target, expected_environment_id, .. } => {
                 expected_environment_id.as_ref().map_or_else(
@@ -293,11 +370,44 @@ impl AppState {
                                 && tunnel.remote_port == target.remote_port
                         })
                     },
-                    |id| id == current,
+                    |id| id == &current,
                 )
             }
-            ConnectRequest::LocalServer(server) => &server.environment_id == current,
+            ConnectRequest::LocalServer(server) => server.environment_id == current,
         };
+        // If the target environment is already live in the simultaneous pool, hot-swap instantly!
+        let target_env_id = match &request {
+            ConnectRequest::Direct(cfg) => cfg.expected_environment_id.clone(),
+            ConnectRequest::Ssh { expected_environment_id, .. } => {
+                expected_environment_id.clone()
+            }
+            ConnectRequest::LocalServer(srv) => Some(srv.environment_id.clone()),
+        };
+        if let Some(eid) = target_env_id.as_deref()
+            && self.other_servers.get(eid).is_some_and(|o| {
+                o.reach == super::other_servers::Reach::Live && o.bridge.is_some()
+            })
+            && self.focus_environment(eid, None)
+        {
+            self.close_connect();
+            return;
+        }
+
+        // Additive connect: run on a separate pending bridge so failures, invalid credentials, or
+        // cancellation NEVER disturb the focused environment or any pooled environments!
+        if self.connect_additive_mode && self.connection.is_live() && !same_server {
+            self.connect_error = None;
+            self.pending_identity_mismatch = None;
+            self.pending_ssh_password_prompt = None;
+            self.ssh_password_input = TextEdit::new("");
+            let bridge = self.spawn_foreground_bridge();
+            bridge.send(request.clone().into_command());
+            self.pending_additive_bridge = Some(bridge);
+            self.pending_additive_status = Some(status);
+            self.pending_additive_request = Some(request);
+            return;
+        }
+
         // Even at the same address, a different identity must go through the switch guard.
         if same_server && !current.is_empty() {
             request = request.expecting(current.clone());
@@ -308,6 +418,17 @@ impl AppState {
     /// Gives up on the connection being made. The worker may still be busy with it, so whatever it
     /// says until it catches up is ignored.
     pub fn cancel_connecting(&mut self) {
+        if let Some(bridge) = self.pending_additive_bridge.take() {
+            bridge.send(ClientCommand::CancelConnect);
+            bridge.retire();
+            self.pending_additive_status = None;
+            self.pending_additive_request = None;
+            self.connect_error = None;
+            self.pending_identity_mismatch = None;
+            self.pending_ssh_password_prompt = None;
+            self.ssh_password_input = TextEdit::new("");
+            return;
+        }
         if !self.is_connecting() {
             return;
         }
@@ -749,6 +870,21 @@ impl AppState {
         if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::CloudSignOut { account: acct });
         }
+        // Broadcast cloud session teardown to focused, additive, and all pooled workers so no
+        // active DPoP session or retry/probe survives sign-out.
+        if self.system_bridge.is_some()
+            && let Some(bridge) = self.bridge.as_ref()
+        {
+            bridge.send(ClientCommand::DropCloudSessions);
+        }
+        if let Some(bridge) = self.pending_additive_bridge.as_ref() {
+            bridge.send(ClientCommand::DropCloudSessions);
+        }
+        for other in self.other_servers.list() {
+            if let Some(bridge) = other.bridge.as_ref() {
+                bridge.send(ClientCommand::DropCloudSessions);
+            }
+        }
     }
 
     pub fn cloud_refresh_environments(&mut self) {
@@ -860,8 +996,13 @@ impl AppState {
             self.credential = TextEdit::new(code);
             self.auth_mode = AuthMode::PairingCode;
         }
-        let raw_url = crate::client::normalize_base_url(&self.server_url.text)
-            .unwrap_or_else(|_| self.server_url.text.trim().trim_end_matches('/').to_owned());
+        let raw_url = match crate::client::normalize_base_url(&self.server_url.text) {
+            Ok(url) => url,
+            Err(err) => {
+                self.connect_error = Some(err);
+                return;
+            }
+        };
         let saved = self
             .persisted
             .saved_environments
@@ -929,13 +1070,20 @@ impl AppState {
             .map(|e| e.base_url.trim_end_matches('/').to_owned())
             .collect();
         self.persisted.saved_environments.retain(|e| e.id != id);
+        self.persisted
+            .saved_ssh_targets
+            .retain(|s| s.environment_id.as_deref() != Some(id));
+        self.persisted.opened_connect_servers.remove(id);
+        self.persisted.cached_connect_sessions.remove(id);
         self.persisted.environment_catalog.retain(|e| e.environment_id != id);
         self.persisted.queued_thread_changes.retain(|q| q.environment_id != id);
         self.persisted.hidden_servers.retain(|hidden| hidden != id);
         self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != id);
+        self.other_servers.list_mut().retain(|o| o.id != id);
         if self.environment.environment_id != id {
             self.draft_keeper.files.forget_matching(|key| {
                 key == id
+                    || key.starts_with(&format!("{id}@connect:"))
                     || removed_urls
                         .iter()
                         .any(|url| key == format!("{id}@direct:{url}"))
@@ -951,13 +1099,27 @@ impl AppState {
         if self.is_connecting() {
             return;
         }
+        if self.connect_additive_mode && self.connection.is_live() {
+            self.persisted.local_environment_enabled = true;
+            self.save_persisted();
+            if let Some(hb) = self.host_bridge() {
+                hb.send(ClientCommand::StartManagedLocalServer);
+            }
+            self.set_notice_banner("Starting local environment…");
+            return;
+        }
         let same_server = matches!(&self.connection, ConnectionState::Connected { base_url, .. }
             if self.local_server_url.as_ref() == Some(base_url));
         self.request_leave(LeaveServer::StartLocal, same_server);
     }
 
     pub fn stop_local_server(&mut self) {
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(hb) = self.host_bridge() {
+            hb.send(ClientCommand::StopManagedLocalServer);
+        }
+        if self.system_bridge.is_some()
+            && let Some(bridge) = self.bridge.as_ref()
+        {
             bridge.send(ClientCommand::StopLocalServer);
         }
         self.local_server_running = false;
@@ -1006,6 +1168,13 @@ impl AppState {
 
     fn disconnect_now(&mut self) {
         self.put_drafts_away();
+        self.save_pooled_drafts();
+        if let Some(bridge) = self.pending_additive_bridge.take() {
+            bridge.send(ClientCommand::CancelConnect);
+            bridge.retire();
+        }
+        self.pending_additive_status = None;
+        self.pending_additive_request = None;
         self.recent_activity = Default::default();
         if let Some(bridge) = self.bridge.as_ref() {
             bridge.send(ClientCommand::Disconnect);
@@ -1013,6 +1182,7 @@ impl AppState {
         self.connection = ConnectionState::Disconnected;
         self.connected_via_t3_connect = false;
         self.last_connected_server_key = None;
+        self.last_connected_env_id = None;
         self.environment = EnvironmentDescriptor::disconnected();
         self.other_servers.list_mut().clear();
         self.auth_session = AuthSessionState::default();

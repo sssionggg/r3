@@ -481,6 +481,8 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         has_right_panel.hash(&mut th);
         live_env_count.hash(&mut th);
         active_env_label.hash(&mut th);
+        s.connection.is_live().hash(&mut th);
+        s.other_servers.list().is_empty().hash(&mut th);
         s.toolbar_env_menu_open.hash(&mut th);
         s.other_servers.rev().hash(&mut th);
         if has_card {
@@ -597,12 +599,25 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 .children(script_button(s, width, k))
                 .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
         });
-        let env_switcher = (live_env_count > 1 && !active_env_label.trim().is_empty()).then(|| {
+        let show_env_switcher = live_env_count > 1
+            || (live_env_count > 0
+                && (!s.connection.is_live() || !s.other_servers.list().is_empty()));
+        let env_switcher = show_env_switcher.then(|| {
+            let pill_label = if !active_env_label.trim().is_empty() {
+                active_env_label.clone()
+            } else {
+                format!("{live_env_count} live")
+            };
+            let dot_col = if s.connection.is_live() {
+                c.success.fg
+            } else {
+                c.warning.fg
+            };
             icon_tooltip(
                 row()
                     .role("button")
                     .tab_stop(k)
-                    .label(format!("Active environment: {active_env_label}"))
+                    .label(format!("Active environment: {pill_label}"))
                     .h(CONTROL_H_TOOLBAR)
                     .mr(4.0)
                     .px(8.0)
@@ -622,9 +637,9 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                     .on_press(|s: &mut AppState| {
                         s.toolbar_env_menu_open = !s.toolbar_env_menu_open;
                     })
-                    .child(status_dot(c.success.fg))
+                    .child(status_dot(dot_col))
                     .child(
-                        text(active_env_label.clone())
+                        text(pill_label.clone())
                             .max_w(130.0)
                             .font(theme::meta_font(k))
                             .color(c.text_base)
@@ -632,7 +647,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                     )
                     .child(icon(&theme::ICON_CHEVRON_DOWN, 11.0).color(c.icon_muted)),
                 "toolbar-env-switcher",
-                format!("{active_env_label} ({live_env_count} connected)"),
+                format!("{pill_label} ({live_env_count} live)"),
                 None,
                 Placement::Bottom,
             )

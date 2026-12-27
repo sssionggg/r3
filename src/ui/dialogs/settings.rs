@@ -1440,12 +1440,17 @@ pub(super) fn mount_settings(
         ConnectionState::Connected { ws_live: false, .. }
         | ConnectionState::Offline { .. }
         | ConnectionState::Connecting(_) => c.warning.fg,
+        ConnectionState::Disconnected if live_env_count > 0 => c.success.fg,
         ConnectionState::Disconnected => c.text_faint,
     };
-    let nav_footer_label = if live_env_count > 1 {
-        format!("{} · +{live_env_count} live", s.environment.label)
-    } else if !s.environment.label.trim().is_empty() {
-        s.environment.label.clone()
+    let nav_footer_label = if !s.environment.label.trim().is_empty() {
+        if live_env_count > 1 {
+            format!("{} · +{} live", s.environment.label, live_env_count - 1)
+        } else {
+            s.environment.label.clone()
+        }
+    } else if live_env_count > 0 {
+        format!("{live_env_count} live")
     } else {
         "Not connected".to_owned()
     };

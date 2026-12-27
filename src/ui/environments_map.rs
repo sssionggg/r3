@@ -23,8 +23,9 @@ use crate::storage::{CatalogRoute, EnvironmentsViewMode, RouteKind};
 use crate::ui::theme::{
     ICON_ARROW_DOWN, ICON_ARROW_UP, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CLOSE,
     ICON_CPU, ICON_INFO, ICON_LINK, ICON_MAXIMIZE, ICON_MINIMIZE, ICON_MONITOR, ICON_PIN,
-    ICON_PIN_FILLED, ICON_PLUS, ICON_SEARCH, ICON_SERVER, ICON_TRASH, h_hairline, meta_font,
-    meta_medium_font, mono_tiny, segmented, small_button, status_dot, status_label, toggle,
+    ICON_PIN_FILLED, ICON_PLUS, ICON_SEARCH, ICON_SERVER, ICON_TRASH, TabStop, h_hairline,
+    meta_font, meta_medium_font, mono_tiny, segmented, small_button, status_dot, status_label,
+    toggle,
 };
 
 use super::dialogs::settings::{empty_row, settings_card, settings_row, settings_section};
@@ -53,6 +54,8 @@ struct MapEnvNode {
     w: f32,
     h: f32,
     routes: Vec<MapRouteNode>,
+    /// True when synthesized solely as an unconnected target of another machine's peer link.
+    synthetic_peer: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +77,7 @@ struct FleetGraph {
     envs: Vec<MapEnvNode>,
     edges: Vec<MapPeerEdge>,
     needs_attention_count: usize,
+    content_w: f32,
     canvas_h: f32,
     hub_x: f32,
     hub_y: f32,
@@ -81,6 +85,27 @@ struct FleetGraph {
     hub_h: f32,
     route_col_x: f32,
     route_pill_w: f32,
+}
+
+/// Combines health across a bidirectional peer link by keeping the *worse* (lower `trouble_rank`)
+/// status so degraded or expired links are never masked by a healthy reverse direction.
+pub(crate) fn combine_peer_edge_health(
+    fwd: PeerLinkHealth,
+    rev: Option<PeerLinkHealth>,
+) -> PeerLinkHealth {
+    match rev {
+        Some(rh) if rh.trouble_rank() < fwd.trouble_rank() => rh,
+        _ => fwd,
+    }
+}
+
+/// Only collapse reciprocal A→B and B→A peer links into a single bidirectional edge when both
+/// directions grant the exact same access level.
+pub(crate) fn can_collapse_bidirectional_link(
+    fwd: &PeerLinkSummary,
+    rev: &PeerLinkSummary,
+) -> bool {
+    fwd.access_level() == rev.access_level()
 }
 
 fn machine_icon(kind: &str) -> &'static rune::Icon {
@@ -135,13 +160,13 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
         });
     }
 
-    let hub_w: f32 = 132.0;
-    let hub_h: f32 = 44.0;
-    let hub_x: f32 = 18.0;
-    let route_col_x: f32 = 236.0;
-    let route_pill_w: f32 = 104.0;
-    let env_x: f32 = 404.0;
-    let env_w: f32 = 204.0;
+    let hub_w: f32 = 112.0;
+    let hub_h: f32 = 42.0;
+    let hub_x: f32 = 14.0;
+    let route_col_x: f32 = 166.0;
+    let route_pill_w: f32 = 92.0;
+    let env_x: f32 = 296.0;
+    let env_w: f32 = 184.0;
     let env_h: f32 = 64.0;
     let row_gap: f32 = 34.0;
     let top_pad: f32 = 46.0;
@@ -195,8 +220,68 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
             w: env_w,
             h: card_h,
             routes: route_nodes,
+            synthetic_peer: false,
         });
         cur_y += card_h + row_gap;
+    }
+
+    // Synthesize target-only peer nodes for outgoing links to unconnected machines so peer links
+    // are always visible even when the target machine isn't directly connected from this client.
+    let mut extra_peers: Vec<(String, String)> = Vec::new();
+    for node in &env_nodes {
+        for link in &node.summary.peer_links {
+            if link.environment_id.is_empty()
+                || id_to_idx.contains_key(&link.environment_id)
+                || extra_peers.iter().any(|(id, _)| id == &link.environment_id)
+            {
+                continue;
+            }
+            let lbl = if link.label.trim().is_empty() {
+                link.environment_id.clone()
+            } else {
+                link.label.clone()
+            };
+            if !query.is_empty()
+                && !lbl.to_ascii_lowercase().contains(&query)
+                && !link.environment_id.to_ascii_lowercase().contains(&query)
+            {
+                continue;
+            }
+            extra_peers.push((link.environment_id.clone(), lbl));
+        }
+    }
+    extra_peers.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+    for (peer_id, peer_label) in extra_peers {
+        let idx = env_nodes.len();
+        id_to_idx.insert(peer_id.clone(), idx);
+        env_nodes.push(MapEnvNode {
+            summary: ConnectedEnvSummary {
+                environment_id: peer_id,
+                label: peer_label,
+                machine_kind: "server".to_owned(),
+                is_local: false,
+                is_focused: false,
+                enabled: false,
+                pinned: false,
+                reach: Reach::Offline,
+                active_route_id: None,
+                refused_route_ids: Vec::new(),
+                routes: Vec::new(),
+                peer_links: Vec::new(),
+                peer_links_loading: false,
+                peer_links_error: None,
+                project_count: 0,
+                thread_count: 0,
+                waiting_count: 0,
+            },
+            x: env_x,
+            y: cur_y,
+            w: env_w,
+            h: env_h,
+            routes: Vec::new(),
+            synthetic_peer: true,
+        });
+        cur_y += env_h + row_gap;
     }
 
     let canvas_h = (cur_y + 24.0).max(264.0);
@@ -209,7 +294,8 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
         ((first_mid + last_mid) * 0.5 - hub_h * 0.5).max(top_pad)
     };
 
-    // Build peer-link edges (collapsing reciprocal A->B and B->A pairs into one bidirectional edge).
+    // Build peer-link edges, collapsing reciprocal A->B and B->A pairs ONLY when both directions
+    // grant identical access levels.
     let now_secs = epoch_secs_now();
     let mut edges: Vec<MapPeerEdge> = Vec::new();
     let mut collapsed_pairs: HashSet<(String, String)> = HashSet::new();
@@ -227,7 +313,7 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
             } else {
                 (link.environment_id.clone(), node.summary.environment_id.clone())
             };
-            if !collapsed_pairs.insert(pair_key) {
+            if collapsed_pairs.contains(&pair_key) {
                 continue;
             }
             let reverse = env_nodes[dst_idx]
@@ -235,18 +321,15 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
                 .peer_links
                 .iter()
                 .find(|l| l.environment_id == node.summary.environment_id);
+            let matching_reverse = reverse.filter(|rev| can_collapse_bidirectional_link(link, rev));
+            if matching_reverse.is_some() {
+                collapsed_pairs.insert(pair_key);
+            }
             let fwd_health = link.health_at(now_secs);
-            let eff_health = match reverse {
-                Some(rev) => {
-                    let rh = rev.health_at(now_secs);
-                    if rh.trouble_rank() > fwd_health.trouble_rank() {
-                        rh
-                    } else {
-                        fwd_health
-                    }
-                }
-                None => fwd_health,
-            };
+            let eff_health = combine_peer_edge_health(
+                fwd_health,
+                matching_reverse.map(|rev| rev.health_at(now_secs)),
+            );
             edges.push(MapPeerEdge {
                 source_id: node.summary.environment_id.clone(),
                 target_id: link.environment_id.clone(),
@@ -254,7 +337,7 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
                 target_label: env_nodes[dst_idx].summary.label.clone(),
                 access: link.access_level(),
                 health: eff_health,
-                bidirectional: reverse.is_some(),
+                bidirectional: matching_reverse.is_some(),
                 link: link.clone(),
                 source_idx: src_idx,
                 target_idx: dst_idx,
@@ -262,9 +345,19 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
         }
     }
 
+    let content_w = if edges.is_empty() {
+        env_x + env_w + 36.0
+    } else {
+        env_x + env_w + 26.0 + (edges.len().saturating_sub(1) as f32) * 18.0 + 132.0
+    };
+
     let mut attention_envs = env_nodes
         .iter()
-        .filter(|n| n.summary.enabled && !matches!(n.summary.reach, Reach::Live | Reach::Connecting))
+        .filter(|n| {
+            !n.synthetic_peer
+                && n.summary.enabled
+                && !matches!(n.summary.reach, Reach::Live | Reach::Connecting)
+        })
         .count();
     attention_envs += edges.iter().filter(|e| e.health.needs_attention()).count();
 
@@ -272,6 +365,7 @@ fn build_fleet_graph(s: &AppState) -> FleetGraph {
         envs: env_nodes,
         edges,
         needs_attention_count: attention_envs,
+        content_w,
         canvas_h,
         hub_x,
         hub_y,
@@ -541,8 +635,9 @@ use crate::app::ConnectionState;
 fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let graph = build_fleet_graph(s);
-    let zoom = s.env_map.zoom.clamp(0.6, 1.5);
+    let zoom = s.env_map.zoom.clamp(0.45, 1.5);
     let pan = s.env_map.pan;
+    const VIEWPORT_W: f32 = 636.0;
 
     // 1. Top toolbar inside map container: `Find a machine` | `Link several…` | `?`
     let live_count = graph
@@ -620,6 +715,13 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
     let graph_for_canvas = graph.clone();
 
     let viewport_h = (graph.canvas_h * zoom).clamp(260.0, 420.0);
+    let content_w = graph.content_w;
+    let content_h = graph.canvas_h;
+    let clamp_pan = move |p: [f32; 2], z: f32| -> [f32; 2] {
+        let min_x = (VIEWPORT_W - content_w * z - 28.0).min(0.0);
+        let min_y = (viewport_h - content_h * z - 28.0).min(0.0);
+        [p[0].clamp(min_x, 40.0), p[1].clamp(min_y, 40.0)]
+    };
 
     let bg_canvas = canvas_with(move |[w, h], _scale| {
         let mut shape = Shape::new();
@@ -648,8 +750,11 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
         let pill_l_x = tx(graph_for_canvas.route_col_x);
         let pill_r_x = tx(graph_for_canvas.route_col_x + graph_for_canvas.route_pill_w);
 
-        // Route wires: This device -> Route pill -> Environment card
+        // Route wires: This device -> Route pill -> Environment card (skipped for synthetic peers)
         for env_node in &graph_for_canvas.envs {
+            if env_node.synthetic_peer {
+                continue;
+            }
             let env_in_x = tx(env_node.x);
             let env_mid_y = ty(env_node.y + env_node.h * 0.5);
             for route in &env_node.routes {
@@ -687,62 +792,60 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
             }
         }
 
-        // Curved peer-link edges along the left gutter of the Environments column
+        // Curved peer-link edges in a dedicated right-hand lane clear of route wires & `+` handles
         for (edge_idx, edge) in graph_for_canvas.edges.iter().enumerate() {
             let src = &graph_for_canvas.envs[edge.source_idx];
             let dst = &graph_for_canvas.envs[edge.target_idx];
             let edge_col = match edge.health {
-                PeerLinkHealth::Reachable {
-                    expires_in_days: Some(d),
-                } if d <= 7 => warn_col,
-                PeerLinkHealth::Reachable { .. } => warn_col, // warm amber matching Electron screenshot
-                PeerLinkHealth::Unreachable { .. } | PeerLinkHealth::Failing { .. } => warn_col,
+                PeerLinkHealth::Reachable { .. }
+                | PeerLinkHealth::Unreachable { .. }
+                | PeerLinkHealth::Failing { .. } => warn_col,
                 PeerLinkHealth::Expired => danger_col,
             };
-            let gutter_x = tx(src.x - 16.0 - (edge_idx as f32) * 14.0);
-            let sy = ty(src.y + src.h * 0.5 + 8.0);
-            let dy = ty(dst.y + dst.h * 0.5 + 8.0);
-            let ex = tx(src.x);
+            let right_edge = src.x + src.w;
+            let lane_x = tx(right_edge + 26.0 + (edge_idx as f32) * 18.0);
+            let sy = ty(src.y + src.h * 0.5 + 14.0);
+            let dy = ty(dst.y + dst.h * 0.5 - 14.0);
+            let ex = tx(right_edge);
 
-            // Clean rounded U-bracket path: src left edge -> gutter -> dst left edge
-            let r = 8.0 * zoom;
+            let r = (8.0 * zoom).min((dy - sy).abs() * 0.4);
             let dir = if dy < sy { -1.0 } else { 1.0 };
             let pts = vec![
                 [ex, sy],
-                [gutter_x + r, sy],
-                [gutter_x, sy + dir * r],
-                [gutter_x, dy - dir * r],
-                [gutter_x + r, dy],
-                [ex - 3.0, dy],
+                [lane_x - r, sy],
+                [lane_x, sy + dir * r],
+                [lane_x, dy - dir * r],
+                [lane_x - r, dy],
+                [ex + 3.0, dy],
             ];
             shape = shape.stroke(pts, 2.2, edge_col);
-            // Arrowhead pointing into target card
+            // Arrowhead pointing LEFT into target card right edge
             let arrow = 5.0 * zoom;
             shape = shape.segment(
-                [ex - arrow - 2.0, dy - arrow * 0.75],
-                [ex - 2.0, dy],
+                [ex + arrow + 2.0, dy - arrow * 0.75],
+                [ex + 2.0, dy],
                 2.0,
                 LineCap::Round,
                 edge_col,
             );
             shape = shape.segment(
-                [ex - arrow - 2.0, dy + arrow * 0.75],
-                [ex - 2.0, dy],
+                [ex + arrow + 2.0, dy + arrow * 0.75],
+                [ex + 2.0, dy],
                 2.0,
                 LineCap::Round,
                 edge_col,
             );
             if edge.bidirectional {
                 shape = shape.segment(
-                    [ex - arrow - 2.0, sy - arrow * 0.75],
-                    [ex - 2.0, sy],
+                    [ex + arrow + 2.0, sy - arrow * 0.75],
+                    [ex + 2.0, sy],
                     2.0,
                     LineCap::Round,
                     edge_col,
                 );
                 shape = shape.segment(
-                    [ex - arrow - 2.0, sy + arrow * 0.75],
-                    [ex - 2.0, sy],
+                    [ex + arrow + 2.0, sy + arrow * 0.75],
+                    [ex + 2.0, sy],
                     2.0,
                     LineCap::Round,
                     edge_col,
@@ -753,13 +856,27 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
     })
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
-    // 3. Positioned interactive overlay nodes inside the map viewport
+    // 3. Positioned interactive overlay nodes inside the map viewport (with drag & wheel panning)
     let mut overlay = el()
         .key("env-map-canvas")
         .w_full()
         .h(viewport_h)
         .fill(c.bg_deep)
         .clip_rounded(0.0)
+        .cursor(Cursor::Grab)
+        .on_drag(move |s: &mut AppState, drag, _| {
+            let z = s.env_map.zoom.clamp(0.45, 1.5);
+            if drag.phase == rune::Phase::Down {
+                drag.data_xy = clamp_pan(s.env_map.pan, z);
+            }
+            s.env_map.pan = clamp_pan([drag.data_xy[0] + drag.dx, drag.data_xy[1] + drag.dy], z);
+        })
+        .on_wheel(move |s: &mut AppState, ev, _| {
+            let z = s.env_map.zoom.clamp(0.45, 1.5);
+            let cur = clamp_pan(s.env_map.pan, z);
+            s.env_map.pan = clamp_pan([cur[0] + ev.dx, cur[1] + ev.dy], z);
+            true
+        })
         .child(bg_canvas);
 
     // Column headings ("This app", "Environments")
@@ -781,7 +898,7 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
                 .color(c.text_faint)
                 .pin(
                     Some(
-                        (graph.envs.first().map_or(404.0, |n| n.x) * zoom + pan[0]).max(180.0),
+                        (graph.envs.first().map_or(296.0, |n| n.x) * zoom + pan[0]).max(180.0),
                     ),
                     Some(14.0),
                     None,
@@ -794,10 +911,11 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
     let hub_pill = row()
         .key("env-map-hub")
         .role("button")
+        .tab_stop(k)
         .label("This device")
         .w(graph.hub_w * zoom)
         .h(graph.hub_h * zoom)
-        .px(14.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
         .radius((graph.hub_h * zoom) * 0.5)
@@ -867,6 +985,7 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
             let pill = row()
                 .key(format!("env-map-route/{}/{}", env_id, rn.route_id))
                 .role("button")
+                .tab_stop(k)
                 .label(format!("{} route {}", env_node.summary.label, rn.label))
                 .w(graph.route_pill_w * zoom)
                 .h(pill_h)
@@ -901,15 +1020,20 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
             Reach::Offline => c.text_faint,
             Reach::Refused(_) => c.danger.fg,
         };
-        let links_out_txt = match env_node.summary.peer_links.len() {
-            0 => "No links out".to_owned(),
-            1 => "1 link out".to_owned(),
-            n => format!("{n} links out"),
+        let links_out_txt = if env_node.synthetic_peer {
+            "Linked peer".to_owned()
+        } else {
+            match env_node.summary.peer_links.len() {
+                0 => "No links out".to_owned(),
+                1 => "1 link out".to_owned(),
+                n => format!("{n} links out"),
+            }
         };
         let card_select_id = env_id.clone();
         let card = row()
             .key(format!("env-map-node/{env_id}"))
             .role("button")
+            .tab_stop(k)
             .label(env_node.summary.label.clone())
             .w(env_node.w * zoom)
             .h(env_node.h * zoom)
@@ -967,39 +1091,43 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
             );
         overlay = overlay.child(card);
 
-        // Blue circular `+` link handle on the right edge of the environment card
-        let link_src_id = env_id.clone();
-        let handle_sz = 22.0;
-        let plus_handle = row()
-            .key(format!("env-map-link-plus/{env_id}"))
-            .role("button")
-            .label(format!("Link {} to another environment", env_node.summary.label))
-            .w(handle_sz)
-            .h(handle_sz)
-            .center()
-            .radius(handle_sz * 0.5)
-            .fill(c.bg_accent)
-            .hover_fill(c.bg_accent.alpha(0.85))
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| {
-                s.open_link_environment_dialog(link_src_id.clone(), None);
-            })
-            .child(icon(&ICON_PLUS, 12.0).color(Color::WHITE))
-            .pin(
-                Some((env_node.x + env_node.w) * zoom + pan[0] - handle_sz * 0.5),
-                Some((env_node.y + env_node.h * 0.5) * zoom + pan[1] - handle_sz * 0.5),
-                None,
-                None,
-            );
-        overlay = overlay.child(plus_handle);
+        // Blue circular `+` link handle on the right edge of directly connected environment cards
+        if !env_node.synthetic_peer {
+            let link_src_id = env_id.clone();
+            let handle_sz = 22.0;
+            let plus_handle = row()
+                .key(format!("env-map-link-plus/{env_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Link {} to another environment", env_node.summary.label))
+                .w(handle_sz)
+                .h(handle_sz)
+                .center()
+                .radius(handle_sz * 0.5)
+                .fill(c.bg_accent)
+                .hover_fill(c.bg_accent.alpha(0.85))
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    s.open_link_environment_dialog(link_src_id.clone(), None);
+                })
+                .child(icon(&ICON_PLUS, 12.0).color(Color::WHITE))
+                .pin(
+                    Some((env_node.x + env_node.w) * zoom + pan[0] - handle_sz * 0.5),
+                    Some((env_node.y + env_node.h * 0.5) * zoom + pan[1] - handle_sz * 0.5),
+                    None,
+                    None,
+                );
+            overlay = overlay.child(plus_handle);
+        }
     }
 
-    // Peer-link access meter badge pills positioned cleanly between linked machine cards
+    // Peer-link access meter badge pills positioned in the dedicated right-hand peer-link lane
     for (edge_idx, edge) in graph.edges.iter().enumerate() {
         let src = &graph.envs[edge.source_idx];
         let dst = &graph.envs[edge.target_idx];
         let mid_y = ((src.y + src.h * 0.5) + (dst.y + dst.h * 0.5)) * 0.5;
-        let badge_x = (src.x - 24.0 - (edge_idx as f32) * 14.0) * zoom + pan[0];
+        let lane_x = src.x + src.w + 26.0 + (edge_idx as f32) * 18.0;
+        let badge_x = (lane_x + 6.0) * zoom + pan[0];
         let badge_y = mid_y * zoom + pan[1] - 12.0;
         let edge_selected = matches!(
             &s.env_map.selected,
@@ -1021,6 +1149,7 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
         let badge = row()
             .key(format!("env-map-link/{}/{}", edge.source_id, edge.target_id))
             .role("button")
+            .tab_stop(k)
             .label(format!(
                 "Link from {} to {}: {}",
                 edge.source_label, edge.target_label, badge_label
@@ -1142,7 +1271,7 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
                         .on_press(|s: &mut AppState| {
-                            s.env_map.zoom = (s.env_map.zoom - 0.15).clamp(0.6, 1.5);
+                            s.env_map.zoom = (s.env_map.zoom - 0.15).clamp(0.45, 1.5);
                         })
                         .build(k)
                         .key("env-map-zoom-out"),
@@ -1153,7 +1282,7 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
                         .on_press(|s: &mut AppState| {
-                            s.env_map.zoom = (s.env_map.zoom + 0.15).clamp(0.6, 1.5);
+                            s.env_map.zoom = (s.env_map.zoom + 0.15).clamp(0.45, 1.5);
                         })
                         .build(k)
                         .key("env-map-zoom-in"),
@@ -1163,9 +1292,15 @@ fn build_environments_map_section(s: &AppState, k: &Kit) -> El {
                         .label("Fit map to view")
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
-                        .on_press(|s: &mut AppState| {
-                            s.env_map.zoom = 1.0;
-                            s.env_map.pan = [0.0, 0.0];
+                        .on_press(move |s: &mut AppState| {
+                            let fit_w = (VIEWPORT_W - 20.0) / content_w.max(1.0);
+                            let fit_h = (viewport_h - 16.0) / content_h.max(1.0);
+                            let fit_zoom = fit_w.min(fit_h).clamp(0.45, 1.0);
+                            s.env_map.zoom = fit_zoom;
+                            s.env_map.pan = [
+                                ((VIEWPORT_W - content_w * fit_zoom) * 0.5).max(0.0),
+                                ((viewport_h - content_h * fit_zoom) * 0.5).max(0.0),
+                            ];
                         })
                         .build(k)
                         .key("env-map-zoom-fit"),
@@ -1384,10 +1519,15 @@ fn build_selected_link_details(edge: &MapPeerEdge, k: &Kit) -> El {
     };
     let src_unlink = edge.source_id.clone();
     let dst_unlink = edge.target_id.clone();
+    let src_unlink_fwd = edge.source_id.clone();
+    let dst_unlink_fwd = edge.target_id.clone();
+    let src_unlink_rev = edge.target_id.clone();
+    let dst_unlink_rev = edge.source_id.clone();
     let src_relink = edge.source_id.clone();
     let dst_relink = edge.target_id.clone();
+    let is_bidi = edge.bidirectional;
 
-    let arrow_sym = if edge.bidirectional { "↔" } else { "→" };
+    let arrow_sym = if is_bidi { "↔" } else { "→" };
     let mut detail = col()
         .w_full()
         .px(14.0)
@@ -1426,12 +1566,19 @@ fn build_selected_link_details(edge: &MapPeerEdge, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    small_button("peer-link-unlink-btn", "Unlink", ButtonVariant::Danger)
-                        .on_press(move |s: &mut AppState| {
-                            s.env_map.selected = None;
-                            s.unlink_peer_link(&src_unlink, &dst_unlink);
-                        })
-                        .build(k),
+                    small_button(
+                        "peer-link-unlink-btn",
+                        if is_bidi { "Unlink both" } else { "Unlink" },
+                        ButtonVariant::Danger,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.env_map.selected = None;
+                        s.unlink_peer_link(&src_unlink, &dst_unlink);
+                        if is_bidi {
+                            s.unlink_peer_link(&dst_unlink, &src_unlink);
+                        }
+                    })
+                    .build(k),
                 )
                 .child(
                     IconButton::new(&ICON_CLOSE)
@@ -1439,7 +1586,8 @@ fn build_selected_link_details(edge: &MapPeerEdge, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .variant(IconButtonVariant::GhostMuted)
                         .on_press(|s: &mut AppState| s.env_map.selected = None)
-                        .build(k),
+                        .build(k)
+                        .key("peer-link-details-close"),
                 ),
         )
         .child(
@@ -1447,6 +1595,39 @@ fn build_selected_link_details(edge: &MapPeerEdge, k: &Kit) -> El {
                 .font(meta_font(k))
                 .color(c.text_muted),
         );
+
+    if is_bidi {
+        detail = detail.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    small_button(
+                        "peer-link-unlink-fwd",
+                        format!("Unlink {} → {}", edge.source_label, edge.target_label),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.env_map.selected = None;
+                        s.unlink_peer_link(&src_unlink_fwd, &dst_unlink_fwd);
+                    })
+                    .build(k),
+                )
+                .child(
+                    small_button(
+                        "peer-link-unlink-rev",
+                        format!("Unlink {} → {}", edge.target_label, edge.source_label),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.env_map.selected = None;
+                        s.unlink_peer_link(&src_unlink_rev, &dst_unlink_rev);
+                    })
+                    .build(k),
+                ),
+        );
+    }
 
     if let Some(err) = edge.link.last_error.as_deref().filter(|e| !e.is_empty()) {
         detail = detail.child(
@@ -1490,7 +1671,11 @@ fn build_routes_list_block(env: &ConnectedEnvSummary, k: &Kit) -> El {
         let rid_dn = route.id.clone();
         let env_rm = env.environment_id.clone();
         let rid_rm = route.id.clone();
-        let removable = route.learned || env.routes.iter().filter(|r| !r.learned).count() > 1;
+        let removable =
+            !route.learned && env.routes.iter().filter(|r| !r.learned).count() > 1;
+        let up_key = format!("env-route-up/{}/{}", env.environment_id, route.id);
+        let dn_key = format!("env-route-down/{}/{}", env.environment_id, route.id);
+        let rm_key = format!("env-route-remove/{}/{}", env.environment_id, route.id);
 
         let r_row = row()
             .key(format!("env-route-row/{}/{}", env.environment_id, route.id))
@@ -1525,6 +1710,7 @@ fn build_routes_list_block(env: &ConnectedEnvSummary, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .on_press(move |s: &mut AppState| s.move_catalog_route(&env_up, &rid_up, -1))
                     .build(k)
+                    .key(up_key)
             }))
             .children((idx + 1 < route_count).then(|| {
                 IconButton::new(&ICON_ARROW_DOWN)
@@ -1533,6 +1719,7 @@ fn build_routes_list_block(env: &ConnectedEnvSummary, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .on_press(move |s: &mut AppState| s.move_catalog_route(&env_dn, &rid_dn, 1))
                     .build(k)
+                    .key(dn_key)
             }))
             .children(removable.then(|| {
                 IconButton::new(&ICON_TRASH)
@@ -1541,6 +1728,7 @@ fn build_routes_list_block(env: &ConnectedEnvSummary, k: &Kit) -> El {
                     .variant(IconButtonVariant::GhostMuted)
                     .on_press(move |s: &mut AppState| s.remove_catalog_route(&env_rm, &rid_rm))
                     .build(k)
+                    .key(rm_key)
             }));
         box_col = box_col.child(r_row);
     }
@@ -1968,6 +2156,7 @@ pub(crate) fn hub_env_bar(s: &AppState, k: &Kit) -> Option<El> {
             row()
                 .key(format!("hub-env-pill/{eid}"))
                 .role("button")
+                .tab_stop(k)
                 .label(env.label.clone())
                 .h(24.0)
                 .px(9.0)
@@ -2046,6 +2235,7 @@ pub(crate) fn mount_toolbar_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<E
             row()
                 .key(format!("toolbar-env-opt/{eid}"))
                 .role("button")
+                .tab_stop(k)
                 .label(env.label.clone())
                 .w_full()
                 .px(8.0)
@@ -2062,7 +2252,7 @@ pub(crate) fn mount_toolbar_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<E
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut AppState| {
                     s.toolbar_env_menu_open = false;
-                    s.focus_environment(&eid, None);
+                    s.select_toolbar_environment(&eid);
                 })
                 .child(status_dot(dot_col))
                 .child(
@@ -2092,6 +2282,7 @@ pub(crate) fn mount_toolbar_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<E
             row()
                 .key("toolbar-env-open-map")
                 .role("button")
+                .tab_stop(k)
                 .label("Environments map")
                 .w_full()
                 .px(8.0)
@@ -2117,6 +2308,7 @@ pub(crate) fn mount_toolbar_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<E
             row()
                 .key("toolbar-env-add")
                 .role("button")
+                .tab_stop(k)
                 .label("Add environment")
                 .w_full()
                 .px(8.0)

@@ -429,6 +429,18 @@ pub struct AuthPairingCredentialResult {
     pub label: Option<String>,
     #[serde(default)]
     pub expires_at: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub access: Option<String>,
+}
+
+/// Outcome of `peerLinks.unlink`, reporting whether the local record was removed and whether
+/// the remote peer also revoked its token (`endedThere`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLinkUnlinkOutcome {
+    pub removed: bool,
+    pub ended_there: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]

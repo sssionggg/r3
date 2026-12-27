@@ -1126,7 +1126,7 @@ impl AppState {
         }
     }
 
-    fn discard_empty_draft_thread(&mut self, thread_id: &str) {
+    pub(super) fn discard_empty_draft_thread(&mut self, thread_id: &str) {
         self.threads.retain(|t| t.id != thread_id);
         self.draft_threads.remove(thread_id);
         self.timelines.remove(thread_id);
@@ -1603,6 +1603,8 @@ impl AppState {
                 credential: code,
                 label: (!label.is_empty()).then_some(label),
                 expires_at: "2026-12-18T05:00:00Z".to_owned(),
+                purpose: None,
+                access: None,
             });
             self.notice_banner = Some("Minted one-time pairing code (Demo)".to_owned());
         }

@@ -379,7 +379,6 @@ pub enum ClientCommand {
         origin: String,
         expected_environment_id: String,
     },
-    StartLocalServer,
     StopLocalServer,
     Disconnect,
     /// Gives up on the connection being made, answered by [`ClientEvent::ConnectCancelled`].
@@ -780,6 +779,13 @@ pub enum ClientCommand {
         routes: Vec<ConnectRouteTarget>,
         background: bool,
     },
+    /// Pushes updated ordered failover routes into a live worker without restarting its socket.
+    UpdateSessionRoutes {
+        routes: Vec<ConnectRouteTarget>,
+    },
+    /// Drops any active T3 Connect DPoP session, retries, and probes on this bridge without
+    /// calling Clerk sign-out remotely (used to broadcast sign-out across all bridges).
+    DropCloudSessions,
     /// Checks whether a higher-priority route (e.g. LAN) is now reachable and upgrades to it.
     ProbeBetterRoute {
         routes: Vec<ConnectRouteTarget>,
@@ -956,12 +962,22 @@ pub enum ClientEvent {
         base_url: Option<String>,
     },
     ManagedLocalServerStarted {
+        environment_id: String,
+        label: String,
         base_url: String,
         bearer_token: String,
     },
     RouteStatusUpdated {
         active_route_id: Option<String>,
         refused_route_ids: Vec<String>,
+    },
+    /// Active session seamlessly switched transport route for the same verified `environment_id`
+    /// (e.g. Relay -> learned LAN upgrade, or LAN -> Relay failover) without resetting user work.
+    RouteUpgraded {
+        route_id: String,
+        base_url: String,
+        via_t3_connect: bool,
+        paired_over_https: bool,
     },
     LocalServersDiscovered(Vec<DiscoveredLocalServer>),
     SshHostsDiscovered(Vec<DiscoveredSshHost>),
@@ -1434,7 +1450,7 @@ pub enum ClientEvent {
     },
     PeerLinkRemoved {
         environment_id: String,
-        result: Result<(), String>,
+        result: Result<crate::protocol::PeerLinkUnlinkOutcome, String>,
     },
     PeerLinkPairingCodeMinted {
         request_id: u64,

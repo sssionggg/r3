@@ -342,6 +342,10 @@ impl AppState {
         self.close_connect();
         self.settings_search.focused = false;
         self.confirming_revoke_others = false;
+        self.peer_link_dialog = None;
+        self.link_several_dialog = None;
+        self.toolbar_env_menu_open = false;
+        self.draft_hero_env_menu_open = false;
         self.add_project.input.focused = false;
         self.custom.deleted_theme = None;
         self.pending_scratch = None;
@@ -1532,6 +1536,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
+        if s.toolbar_env_menu_open || s.draft_hero_env_menu_open {
+            s.toolbar_env_menu_open = false;
+            s.draft_hero_env_menu_open = false;
+            return true;
+        }
         if s.citation_editor.is_some() {
             s.cancel_citation_editor(tx);
             s.apply_pending_layout_effects(tx);

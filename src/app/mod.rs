@@ -260,6 +260,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Dedicated host-services bridge (local server discovery, managed local server, SSH host
     /// discovery, Clerk T3 Connect account auth/refresh) that stays alive across environment swaps.
     pub system_bridge: Option<ServerBridge>,
+    /// Separate bridge used for additive ("+ Add environment") connects so failures or cancels
+    /// never tear down or disturb the currently focused environment or pooled machines.
+    pub(crate) pending_additive_bridge: Option<ServerBridge>,
+    pub(crate) pending_additive_status: Option<String>,
+    pub(crate) pending_additive_request: Option<ConnectRequest>,
+    pub(super) last_connected_env_id: Option<String>,
     pub persisted: PersistedState,
     pub connection: ConnectionState,
     /// True when the active session was established via the T3 Connect cloud relay.
@@ -704,6 +710,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub diff_note: Option<DiffNote>,
     /// Takes what is typed into a field whose comment is gone.
     no_diff_note: TextEdit,
+    /// Safe fallback for modal text inputs if a dialog closes before an edit event lands.
+    pub(crate) fallback_text_edit: TextEdit,
     pub vcs_refs: Vec<VcsRef>,
     pub new_branch_name: TextEdit,
     pub commit_message: TextEdit,
@@ -1147,22 +1155,69 @@ impl AppState {
                 || std::env::var("T3CODE_URL")
                     .ok()
                     .is_some_and(|s| !s.trim().is_empty()));
+        let catalog_auto_target = if with_bridge
+            && !explicit_connect
+            && !cli_args.start_local
+            && !suppress_auto_connect
+            && persisted.auto_connect_on_startup
+            && !persisted.environment_catalog.is_empty()
+        {
+            persisted
+                .active_environment_id
+                .as_deref()
+                .and_then(|id| {
+                    persisted.environment_catalog.iter().find(|e| {
+                        e.environment_id == id
+                            && e.enabled
+                            && (!e.is_local || persisted.local_environment_enabled)
+                            && !e.routes.is_empty()
+                    })
+                })
+                .or_else(|| {
+                    persisted.environment_catalog.iter().find(|e| {
+                        e.enabled
+                            && (!e.is_local || persisted.local_environment_enabled)
+                            && !e.routes.is_empty()
+                    })
+                })
+                .map(|e| e.environment_id.clone())
+        } else {
+            None
+        };
+        let active_saved_allowed = active_saved.as_ref().is_some_and(|e| {
+            let is_local = e.managed_local || Self::is_loopback_origin(&e.base_url);
+            !e.bearer_token.is_empty()
+                && !e.managed_local
+                && (!is_local || persisted.local_environment_enabled)
+                && persisted
+                    .environment_catalog
+                    .iter()
+                    .find(|c| c.environment_id == e.id)
+                    .is_none_or(|c| c.enabled)
+        });
         let cloud_auto_connect = with_bridge
             && !explicit_connect
             && !cli_args.start_local
             && !suppress_auto_connect
             && persisted.auto_connect_on_startup
+            && catalog_auto_target.is_none()
             && cloud_signed_in
-            && last_connect_env_id.as_deref().is_some_and(|s| !s.is_empty());
+            && last_connect_env_id.as_deref().is_some_and(|id| {
+                !id.is_empty()
+                    && persisted
+                        .environment_catalog
+                        .iter()
+                        .find(|c| c.environment_id == id)
+                        .is_none_or(|c| c.enabled && (!c.is_local || persisted.local_environment_enabled))
+            });
         let saved_auto_connect = with_bridge
             && !explicit_connect
             && !cli_args.start_local
+            && catalog_auto_target.is_none()
             && !cloud_auto_connect
             && !suppress_auto_connect
             && persisted.auto_connect_on_startup
-            && active_saved
-                .as_ref()
-                .is_some_and(|e| !e.bearer_token.is_empty() && !e.managed_local);
+            && active_saved_allowed;
 
         let default_connect_tab = if explicit_connect
             || cli_args.start_local
@@ -1278,13 +1333,14 @@ impl AppState {
         // Hydrate private local warm cache (<10ms) before connecting so cold start renders
         // projects, threads, and PR counts immediately on frame 1 while live sync runs.
         if !is_headless_snap {
-            let warm_target_env = if cloud_auto_connect {
-                last_connect_env_id.as_deref()
-            } else if saved_auto_connect {
-                active_saved.as_ref().map(|e| e.id.as_str())
-            } else {
-                None
-            };
+            let warm_target_env = catalog_auto_target
+                .as_deref()
+                .or_else(|| cloud_auto_connect.then_some(last_connect_env_id.as_deref()).flatten())
+                .or_else(|| {
+                    saved_auto_connect
+                        .then(|| active_saved.as_ref().map(|e| e.id.as_str()))
+                        .flatten()
+                });
             if let Some(env_id) = warm_target_env {
                 state.hydrate_warm_cache(env_id);
             }
@@ -1297,31 +1353,7 @@ impl AppState {
             state.connect_to_server();
         } else if with_bridge && cli_args.start_local {
             state.start_local_server();
-        } else if with_bridge
-            && !is_headless_snap
-            && state.persisted.auto_connect_on_startup
-            && !state.persisted.environment_catalog.is_empty()
-            && let Some(cat_id) = state
-                .persisted
-                .active_environment_id
-                .as_deref()
-                .and_then(|id| {
-                    state
-                        .persisted
-                        .environment_catalog
-                        .iter()
-                        .find(|e| e.environment_id == id && e.enabled && (!e.is_local || state.persisted.local_environment_enabled))
-                })
-                .or_else(|| {
-                    state
-                        .persisted
-                        .environment_catalog
-                        .iter()
-                        .find(|e| e.enabled && (!e.is_local || state.persisted.local_environment_enabled))
-                })
-                .filter(|e| e.routes.len() > 1)
-                .map(|e| e.environment_id.clone())
-        {
+        } else if let Some(cat_id) = catalog_auto_target {
             state.connect_catalog_environment_focused(&cat_id);
         } else if cloud_auto_connect
             && let Some(env_id) = last_connect_env_id
@@ -1466,11 +1498,13 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Server-scoped storage key for unsent drafts and attachment files. Loopback direct servers
-    /// stay keyed by `environment_id` (ports may rotate across restarts), while remote direct,
-    /// SSH, and T3 Connect connections bind to their verified origin, SSH destination, or cloud
-    /// account so another server/account advertising the same `environment_id` never receives
-    /// restored attachments.
+    /// Environment-scoped storage key for unsent drafts and attachment files.
+    /// - T3 Connect (both Relay and learned LAN/Tailscale routes) binds to `{env_id}@connect:{acct}`
+    ///   so route upgrades preserve drafts while different cloud accounts remain strictly isolated.
+    /// - Loopback binds to `{env_id}` (ports rotate across restarts).
+    /// - Remote direct/SSH binds to its verified origin (or, for a learned route borrowing a parent
+    ///   route's credentials, its parent manual route's origin) so route upgrades share drafts while
+    ///   unrelated untrusted origins advertising the same `environment_id` never inherit drafts.
     pub(super) fn draft_server_key(&self) -> Option<String> {
         let env_id = self.environment.environment_id.trim();
         if env_id.is_empty() {
@@ -1500,9 +1534,43 @@ impl AppState {
             if Self::is_loopback_origin(url) {
                 return Some(env_id.to_owned());
             }
+            // If connected over a learned route borrowing another manual route's token, anchor to
+            // the parent route's verified origin so upgrading/failing over preserves drafts without
+            // relaxing cross-origin isolation for unrelated servers.
+            let norm = env_catalog::normalize_origin(url)
+                .unwrap_or_else(|| url.trim_end_matches('/').to_owned());
+            if let Some(cat) = self
+                .persisted
+                .environment_catalog
+                .iter()
+                .find(|c| c.environment_id == env_id)
+                && let Some(matched) = cat.routes.iter().find(|r| {
+                    r.learned
+                        && r.base_url
+                            .as_deref()
+                            .and_then(env_catalog::normalize_origin)
+                            .as_deref()
+                            == Some(norm.as_str())
+                })
+                && let crate::storage::RouteAuth::Bearer {
+                    shared_from_route_id: Some(parent_id),
+                    ..
+                } = &matched.auth
+                && let Some(parent_url) = cat
+                    .routes
+                    .iter()
+                    .find(|r| r.id == *parent_id)
+                    .and_then(|r| r.base_url.as_deref())
+            {
+                return Some(format!("{env_id}@direct:{}", parent_url.trim_end_matches('/')));
+            }
             return Some(format!("{env_id}@direct:{}", url.trim_end_matches('/')));
         }
         Some(env_id.to_owned())
+    }
+
+    pub(super) fn legacy_draft_server_key(&self) -> Option<String> {
+        None
     }
 
     /// Has r3's own theme, and any other that can be either, be dark or light, or follow the
@@ -2059,6 +2127,7 @@ impl AppState {
         self.persisted.cached_connect_sessions.clear();
         self.persisted.cached_cloud_environments.clear();
         self.persisted.opened_connect_servers.clear();
+        env_catalog::prune_t3_connect_routes(&mut self.persisted.environment_catalog);
         // Rotate the device DPoP keypair on cloud sign-out so a subsequent account on this
         // device is not linkable via the previous account's thumbprint.
         if let Ok(fresh_key) = crate::t3_connect::DpopKeyPair::generate() {
@@ -2898,6 +2967,7 @@ impl AppState {
             }
             crate::storage::flush_credential_vault();
             self.save_drafts();
+            self.save_pooled_drafts();
             self.draft_keeper.files.finish();
             self.recent_activity.flush(true);
         }
@@ -2905,7 +2975,12 @@ impl AppState {
         if !cfg!(test) {
             let _ = rune::taskbar::set_app_badge(None);
         }
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(hb) = self.host_bridge() {
+            hb.send(ClientCommand::StopManagedLocalServer);
+        }
+        if self.system_bridge.is_some()
+            && let Some(bridge) = self.bridge.as_ref()
+        {
             bridge.send(ClientCommand::StopLocalServer);
         }
         crate::webview::cleanup_artifact_temp_dir();

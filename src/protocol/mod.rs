@@ -517,7 +517,7 @@ pub struct ServerConfigSnapshot {
     #[serde(default)]
     pub available_editors: Vec<String>,
     #[serde(default)]
-    pub direct_endpoints: Vec<ServerDirectEndpoint>,
+    pub direct_endpoints: Option<Vec<ServerDirectEndpoint>>,
     #[serde(default)]
     pub shell_thread_families: Option<bool>,
     #[serde(default)]

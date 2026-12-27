@@ -64,6 +64,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 
 fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     let mut dirty = s.poll_system_bridge();
+    dirty |= s.poll_pending_additive_bridge();
     dirty |= s.poll_bridge();
     dirty |= s.poll_other_servers(tx);
     dirty |= s.recaps.poll_share();

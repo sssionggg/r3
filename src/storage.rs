@@ -515,6 +515,9 @@ pub struct PersistedState {
     /// Environments hidden from the multi-environment sidebar filter.
     #[serde(default)]
     pub excluded_sidebar_environments: Vec<String>,
+    /// Schema migration version for one-time legacy -> `environment_catalog` migration.
+    #[serde(default)]
+    pub catalog_migration_version: u32,
 }
 
 impl fmt::Debug for PersistedState {
@@ -575,6 +578,7 @@ impl Default for PersistedState {
             environment_catalog: Vec::new(),
             environments_view_mode: EnvironmentsViewMode::Map,
             excluded_sidebar_environments: Vec::new(),
+            catalog_migration_version: 0,
         }
     }
 }
@@ -1876,6 +1880,7 @@ mod tests {
             environment_catalog: Vec::new(),
             environments_view_mode: EnvironmentsViewMode::Map,
             excluded_sidebar_environments: Vec::new(),
+            catalog_migration_version: 0,
         };
 
         save_state_to(&path, &state).expect("write private state");

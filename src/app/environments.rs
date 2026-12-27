@@ -13,9 +13,10 @@ use super::active_workspace::{ActiveWorkspace, GitDraft, VcsAction};
 use super::automations::{TaskForm, WorkflowReply};
 use super::browser::Browser;
 use super::env_catalog::{
-    build_connect_route_targets, can_remove_route, higher_priority_probe_targets,
-    make_direct_route, make_relay_route, make_ssh_route, merge_learned_routes, move_route,
-    normalize_origin, rebind_loopback_route_port, upsert_catalog_environment,
+    build_connect_route_targets, clear_catalog_tokens_for_env, find_matching_route_id,
+    higher_priority_probe_targets, make_direct_route, make_relay_route, make_ssh_route,
+    merge_learned_routes, move_route, normalize_origin, rebind_loopback_route_port,
+    remove_route_and_dependents, upsert_catalog_environment,
 };
 use super::file_edit::UnsavedFile;
 use super::idle_cache::SeenThreadRun;
@@ -163,6 +164,13 @@ pub struct EnvironmentSessionData {
     pub cached_pr_view_order: VecDeque<String>,
     pub pr_page_key: Option<String>,
     pub issue_view: Option<IssueView>,
+    pub draft_server_key: Option<String>,
+    pub draft_uploaded_at: HashMap<String, i64>,
+    pub drafts_hydrated: bool,
+    pub stale_timeline_threads: HashSet<String>,
+    pub new_task: TaskForm,
+    pub guest_share_urls: HashMap<String, String>,
+    pub thread_changes: super::thread_changes::ThreadChangeSync,
 }
 
 impl Default for EnvironmentSessionData {
@@ -282,6 +290,13 @@ impl Default for EnvironmentSessionData {
             cached_pr_view_order: VecDeque::new(),
             pr_page_key: None,
             issue_view: None,
+            draft_server_key: None,
+            draft_uploaded_at: HashMap::new(),
+            drafts_hydrated: false,
+            stale_timeline_threads: HashSet::new(),
+            new_task: TaskForm::default(),
+            guest_share_urls: HashMap::new(),
+            thread_changes: super::thread_changes::ThreadChangeSync::default(),
         }
     }
 }
@@ -382,6 +397,22 @@ impl Default for EnvMapState {
     }
 }
 
+/// Immutable snapshot of an in-flight peer-link request captured at submit time so mutating
+/// dialog UI fields while busy can never redirect access grants or reverse links to another host.
+#[derive(Clone, Debug)]
+pub struct InFlightPeerLink {
+    pub source_env_id: String,
+    pub target_env_id: Option<String>,
+    pub manual_mode: bool,
+    pub access: PeerLinkAccess,
+    pub also_link_back: bool,
+    pub linking_reverse: bool,
+    pub pending_mint_id: Option<u64>,
+    pub pending_link_id: Option<u64>,
+    pub expected_mint_from: Option<String>,
+    pub expected_link_from: Option<String>,
+}
+
 /// Dialog state for linking one environment to another (`peerLinks.link`).
 #[derive(Clone, Debug)]
 pub struct LinkEnvironmentDialogState {
@@ -394,10 +425,7 @@ pub struct LinkEnvironmentDialogState {
     pub also_link_back: bool,
     pub busy: bool,
     pub error: Option<String>,
-    pub pending_mint_id: Option<u64>,
-    pub pending_link_id: Option<u64>,
-    /// True once the forward link succeeded and we are now linking target -> source.
-    pub linking_reverse: bool,
+    pub in_flight: Option<InFlightPeerLink>,
 }
 
 impl LinkEnvironmentDialogState {
@@ -408,13 +436,11 @@ impl LinkEnvironmentDialogState {
             manual_mode: false,
             manual_url: TextEdit::default(),
             manual_code: TextEdit::default(),
-            access: PeerLinkAccess::AutoAcceptEdits,
-            also_link_back: true,
+            access: PeerLinkAccess::ApprovalRequired,
+            also_link_back: false,
             busy: false,
             error: None,
-            pending_mint_id: None,
-            pending_link_id: None,
-            linking_reverse: false,
+            in_flight: None,
         }
     }
 }
@@ -432,13 +458,14 @@ pub struct LinkSeveralDialogState {
     pub active_pair: Option<(String, String)>,
     pub active_mint_id: Option<u64>,
     pub active_link_id: Option<u64>,
+    pub in_flight_access: Option<PeerLinkAccess>,
 }
 
 impl Default for LinkSeveralDialogState {
     fn default() -> Self {
         Self {
             selected_env_ids: HashSet::new(),
-            access: PeerLinkAccess::AutoAcceptEdits,
+            access: PeerLinkAccess::ApprovalRequired,
             busy: false,
             completed: 0,
             total: 0,
@@ -447,6 +474,7 @@ impl Default for LinkSeveralDialogState {
             active_pair: None,
             active_mint_id: None,
             active_link_id: None,
+            in_flight_access: None,
         }
     }
 }
@@ -503,6 +531,8 @@ impl AppState {
 
     /// Drains events from the host-wide `system_bridge` (local server discovery, managed local
     /// server lifecycle, SSH host discovery, Clerk account auth & T3 Connect environment list).
+    /// Tagged separately so system errors (e.g. Clerk failures) never clobber `self.connection`
+    /// or share `cancelled_connects` with environment sessions.
     pub fn poll_system_bridge(&mut self) -> bool {
         let events = match self.system_bridge.as_ref() {
             Some(bridge) => bridge.drain(),
@@ -512,26 +542,217 @@ impl AppState {
             return false;
         }
         for ev in events {
-            self.apply_event(ev);
+            self.apply_system_event(ev);
+        }
+        true
+    }
+
+    fn apply_system_event(&mut self, event: crate::client::ClientEvent) {
+        use crate::client::ClientEvent;
+        match event {
+            ClientEvent::CloudAccountTokenRotated(token) => {
+                self.cloud_token_rotated(super::other_servers::TokenRotationSource::System, token);
+            }
+            ClientEvent::Error(err) => {
+                let cloud_was_busy = std::mem::take(&mut self.cloud_busy);
+                self.finish_refresh_spin(super::RefreshTarget::CloudEnvironments);
+                self.finish_refresh_spin(super::RefreshTarget::LocalServers);
+                self.finish_refresh_spin(super::RefreshTarget::SshHosts);
+                if cloud_was_busy || self.active_modal == ActiveModal::Connect {
+                    self.report_connect_problem(err);
+                } else {
+                    self.set_error_banner(err);
+                }
+            }
+            ClientEvent::Notice(msg) => self.set_notice_banner(msg),
+            other => self.apply_event(other),
+        }
+    }
+
+    /// Polls the dedicated additive connect bridge (`+ Add environment`). Promotes the new
+    /// environment to focus ONLY when `ClientEvent::Connected` arrives; failures, refusals, or
+    /// cancellation leave the currently focused environment and all pooled machines untouched.
+    pub fn poll_pending_additive_bridge(&mut self) -> bool {
+        use crate::client::ClientEvent;
+        let events = match self.pending_additive_bridge.as_ref() {
+            Some(bridge) => bridge.drain(),
+            None => return false,
+        };
+        if events.is_empty() {
+            return false;
+        }
+        let mut iter = events.into_iter();
+        while let Some(ev) = iter.next() {
+            match ev {
+                ClientEvent::Connecting(status) => {
+                    self.pending_additive_status = Some(status);
+                }
+                ClientEvent::Connected { .. } => {
+                    // Promote additive bridge into focus while keeping previous focused env live!
+                    if self.connection.is_live()
+                        && let Some(outgoing) = self.pack_focused_environment()
+                    {
+                        let outgoing_id = outgoing.id.clone();
+                        self.other_servers
+                            .list_mut()
+                            .retain(|o| o.id != outgoing_id);
+                        self.other_servers.list_mut().push(outgoing);
+                    }
+                    let promoted = self.pending_additive_bridge.take();
+                    self.bridge = promoted;
+                    self.pending_additive_status = None;
+                    self.connect_request = self.pending_additive_request.take();
+                    self.connect_additive_mode = false;
+                    self.apply_event(ev);
+                    for rest in iter {
+                        self.apply_event(rest);
+                    }
+                    return true;
+                }
+                ClientEvent::Error(err) | ClientEvent::SessionRevoked(err) => {
+                    if let Some(b) = self.pending_additive_bridge.take() {
+                        b.retire();
+                    }
+                    self.pending_additive_status = None;
+                    self.pending_additive_request = None;
+                    self.report_connect_problem(err);
+                    return true;
+                }
+                ClientEvent::IdentityMismatch {
+                    base_url,
+                    expected_id,
+                    actual_id,
+                    actual_label,
+                } => {
+                    if let Some(b) = self.pending_additive_bridge.take() {
+                        b.retire();
+                    }
+                    self.pending_additive_status = None;
+                    let req = self.pending_additive_request.take();
+                    self.pending_identity_mismatch = Some(super::IdentityMismatchPrompt {
+                        base_url,
+                        expected_id,
+                        actual_id,
+                        actual_label,
+                        request: req,
+                    });
+                    self.active_modal = ActiveModal::Connect;
+                    return true;
+                }
+                ClientEvent::SshPasswordPrompt {
+                    target,
+                    destination,
+                    prompt,
+                    auth_mode,
+                    credential,
+                    expected_environment_id,
+                } => {
+                    if let Some(b) = self.pending_additive_bridge.take() {
+                        b.retire();
+                    }
+                    self.pending_additive_status = None;
+                    self.pending_additive_request = None;
+                    self.pending_ssh_password_prompt = Some(super::SshPasswordPromptState {
+                        target: *target,
+                        destination,
+                        prompt,
+                        auth_mode,
+                        credential,
+                        expected_environment_id,
+                    });
+                    self.ssh_password_input = TextEdit::new("");
+                    self.ssh_password_input.focused = true;
+                    self.connect_tab = super::ConnectModalTab::Ssh;
+                    self.active_modal = ActiveModal::Connect;
+                    return true;
+                }
+                ClientEvent::ConnectApprovalPending {
+                    environment_id,
+                    label,
+                    verification_code,
+                } => {
+                    if let Some(b) = self.pending_additive_bridge.take() {
+                        b.retire();
+                    }
+                    self.pending_additive_status = None;
+                    self.pending_additive_request = None;
+                    self.pending_connect_approval = Some(super::ConnectApprovalPrompt {
+                        environment_id,
+                        label: label.clone(),
+                        verification_code: verification_code.clone(),
+                    });
+                    self.connect_tab = super::ConnectModalTab::T3Connect;
+                    self.active_modal = ActiveModal::Connect;
+                    self.set_notice_banner(format!(
+                        "Approve this device ({verification_code}) on {label}, then click Retry."
+                    ));
+                    return true;
+                }
+                ClientEvent::CloudAccountTokenRotated(token) => {
+                    self.cloud_token_rotated(
+                        super::other_servers::TokenRotationSource::PendingAdditive,
+                        token,
+                    );
+                }
+                ClientEvent::SshTunnelUpdated(_)
+                | ClientEvent::ConnectCancelled
+                | ClientEvent::Disconnected => {}
+                ClientEvent::Notice(msg) => self.set_notice_banner(msg),
+                _ => {}
+            }
         }
         true
     }
 
     /// Packs the currently focused environment's live state and `ServerBridge` into an
     /// `OtherServer` so it continues running uninterrupted in the background pool.
-    fn pack_focused_environment(&mut self) -> Option<OtherServer> {
+    pub(super) fn pack_focused_environment(&mut self) -> Option<OtherServer> {
         let env_id = self.environment.environment_id.clone();
         if env_id.is_empty() {
             return None;
         }
-        // Flush any dirty open file and active composer draft before swapping away.
+        // Flush any dirty open file, Git draft, active composer draft, and on-disk DraftKeeper
+        // state BEFORE moving composer/workspace buffers into the background pool!
+        self.swap_git_draft(self.shown_workspace.cwd.clone());
+        self.cancel_commit();
+        self.lose_browser_page();
         self.set_file_edit_aside();
         self.close_workspace_file();
         self.stop_dictation();
         self.close_diff_note();
         self.leave_queued_edit();
+        let (draft_server_key, draft_uploaded_at) = self.take_draft_keeper_binding();
         let composer_content = self.take_composer();
         self.detach_terminal();
+
+        // Clear global transient per-focus dialogs/caches that must never leak to another machine.
+        self.last_created_pairing = None;
+        self.confirming_revoke_others = false;
+        self.pending_delete = None;
+        self.pending_rollback = None;
+        self.new_task_form_open = false;
+        self.pr_reply_target = None;
+        self.revoking_guest_shares.clear();
+        self.pending_guest_share = None;
+        self.thread_diffs.clear();
+        self.thread_diff_order.clear();
+        self.file_entries.clear();
+        self.file_entries_cwd = None;
+        self.file_index_requested = None;
+        self.file_tree = super::WorkspaceTree::default();
+        self.clear_file_search_results();
+        self.forget_item_details();
+        self.reset_pr_refreshes();
+        self.pr_follow = Default::default();
+        self.attachment_previews.clear();
+        self.attachment_preview_order.clear();
+        self.attachment_raw_bytes.clear();
+        self.attachment_raw_order.clear();
+        self.requested_asset_previews.clear();
+        self.html_views.clear();
+        self.html_view_order.clear();
+        self.requested_html_artifacts.clear();
+        self.popout_threads.clear();
 
         let label = if self.environment.label.trim().is_empty() {
             env_id.clone()
@@ -559,6 +780,7 @@ impl AppState {
         live.connection = std::mem::take(&mut self.connection);
         live.connected_via_t3_connect = std::mem::take(&mut self.connected_via_t3_connect);
         live.last_connected_server_key = self.last_connected_server_key.take();
+        self.last_connected_env_id = None;
         live.environment = std::mem::replace(
             &mut self.environment,
             EnvironmentDescriptor::disconnected(),
@@ -631,6 +853,7 @@ impl AppState {
         live.scheduled_tasks_zone = self.scheduled_tasks_zone.take();
         live.starting_tasks = std::mem::take(&mut self.starting_tasks);
         live.task_drafts = std::mem::take(&mut self.task_drafts);
+        live.new_task = std::mem::take(&mut self.new_task);
         live.usage_summary = std::mem::replace(&mut self.usage_summary, Arc::new(UsageSummary::default()));
         live.usage_cache = std::mem::take(&mut self.usage_cache);
         live.usage_loading = std::mem::take(&mut self.usage_loading);
@@ -650,7 +873,10 @@ impl AppState {
         live.unsaved_files = std::mem::take(&mut self.unsaved_files);
         live.last_open_files = std::mem::take(&mut self.last_open_files);
         live.git_drafts = std::mem::take(&mut self.git_drafts);
-        live.shown_workspace = std::mem::take(&mut self.shown_workspace);
+        // Never preserve stale `shown_workspace` — forcing `ActiveWorkspace::default()` guarantees
+        // `sync_active_workspace()` re-attaches terminals, files, and browser tabs on return.
+        self.shown_workspace = ActiveWorkspace::default();
+        live.shown_workspace = ActiveWorkspace::default();
         live.vcs_status = self.vcs_status.take();
         live.vcs_error = self.vcs_error.take();
         live.vcs_in_flight = std::mem::take(&mut self.vcs_in_flight);
@@ -673,6 +899,11 @@ impl AppState {
         live.cached_pr_view_order = std::mem::take(&mut self.cached_pr_view_order);
         live.pr_page_key = self.pr_page_key.take();
         live.issue_view = self.issue_view.take();
+        live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
+        live.thread_changes = std::mem::take(&mut self.thread_changes);
+        live.draft_server_key = draft_server_key;
+        live.draft_uploaded_at = draft_uploaded_at;
+        live.drafts_hydrated = true;
 
         // Mark its current way as already connected so `sync_other_servers` doesn't restart its bridge!
         server.mark_way_synced();
@@ -681,7 +912,7 @@ impl AppState {
 
     /// Unpacks a pooled `OtherServer` into `AppState`'s focused environment slots with zero
     /// reconnect and zero unsaved-work loss.
-    fn unpack_focused_environment(&mut self, mut server: OtherServer) {
+    pub(super) fn unpack_focused_environment(&mut self, mut server: OtherServer) {
         let mut live = std::mem::take(&mut *server.live);
         if live.environment.environment_id.is_empty() {
             live.environment.environment_id = server.id.clone();
@@ -699,6 +930,14 @@ impl AppState {
             };
         }
 
+        // Always clear global transient Access/modal state on environment switch.
+        self.last_created_pairing = None;
+        self.confirming_revoke_others = false;
+        self.pending_delete = None;
+        self.pending_rollback = None;
+        self.new_task_form_open = false;
+        self.pr_reply_target = None;
+
         self.bridge = server.bridge.take();
         if let Some(bridge) = self.bridge.as_ref() {
             bridge.send(ClientCommand::SetBackgroundMode(false));
@@ -706,8 +945,9 @@ impl AppState {
 
         self.connection = live.connection;
         self.connected_via_t3_connect = live.connected_via_t3_connect;
-        self.last_connected_server_key = live.last_connected_server_key;
         self.environment = live.environment;
+        self.last_connected_env_id = Some(self.environment.environment_id.clone());
+        self.last_connected_server_key = self.draft_server_key();
         self.active_route_id = live.active_route_id;
         self.refused_route_ids = live.refused_route_ids;
         self.direct_endpoints = live.direct_endpoints;
@@ -731,6 +971,14 @@ impl AppState {
         self.cached_thread_pages = live.cached_thread_pages;
         self.cached_thread_page_order = live.cached_thread_page_order;
         self.thread_sequences = live.thread_sequences;
+        // Evict stale sequence cursors for threads that received streaming deltas while in the
+        // background so selecting/focusing them fetches a complete gap-free snapshot!
+        for stale_tid in live.stale_timeline_threads {
+            self.thread_sequences.remove(&stale_tid);
+            self.cached_thread_pages.remove(&stale_tid);
+            self.timelines.remove(&stale_tid);
+            self.loading_threads.remove(&stale_tid);
+        }
         self.selected_thread = live.selected_thread;
         self.selected_draft_was_listed = live.selected_draft_was_listed;
         self.draft_threads = live.draft_threads;
@@ -779,6 +1027,7 @@ impl AppState {
         self.scheduled_tasks_zone = live.scheduled_tasks_zone;
         self.starting_tasks = live.starting_tasks;
         self.task_drafts = live.task_drafts;
+        self.new_task = live.new_task;
         self.usage_summary = live.usage_summary;
         self.usage_cache = live.usage_cache;
         self.usage_loading = live.usage_loading;
@@ -798,7 +1047,7 @@ impl AppState {
         self.unsaved_files = live.unsaved_files;
         self.last_open_files = live.last_open_files;
         self.git_drafts = live.git_drafts;
-        self.shown_workspace = live.shown_workspace;
+        self.shown_workspace = ActiveWorkspace::default();
         self.vcs_status = live.vcs_status;
         self.vcs_error = live.vcs_error;
         self.vcs_in_flight = live.vcs_in_flight;
@@ -821,6 +1070,19 @@ impl AppState {
         self.cached_pr_view_order = live.cached_pr_view_order;
         self.pr_page_key = live.pr_page_key;
         self.issue_view = live.issue_view;
+        self.guest_share_urls = live.guest_share_urls;
+        self.thread_changes = live.thread_changes;
+
+        // Rebind `DraftKeeper` to the newly focused environment, hydrating disk drafts once!
+        self.restore_draft_keeper_binding(
+            live.draft_server_key,
+            live.draft_uploaded_at,
+            live.drafts_hydrated,
+        );
+        // Surface any message returned while this environment was running in the background.
+        if let Some(tid) = self.selected_thread.clone() {
+            self.open_returned_message(&tid);
+        }
 
         // Clear transient per-focus view caches so Rune rebuilds cleanly for the newly focused host.
         self.scoped_project_id = None;
@@ -844,11 +1106,16 @@ impl AppState {
             }
             return true;
         }
+        // Only hot-swap to an environment that is actually Live (`Reach::Live`) with a bridge so
+        // focusing a still-connecting server can never drop focus into `Disconnected`.
         let Some(pos) = self.other_servers.list().iter().position(|o| {
-            o.id == env_id && o.bridge.is_some() && matches!(o.reach, Reach::Live | Reach::Connecting)
+            o.id == env_id && o.bridge.is_some() && o.reach == Reach::Live
         }) else {
             return false;
         };
+
+        let preserve_hub_tab = target_thread_id.is_none();
+        let prev_tab = self.active_tab;
 
         let incoming = self.other_servers.list_mut().remove(pos);
         if let Some(outgoing) = self.pack_focused_environment() {
@@ -865,17 +1132,26 @@ impl AppState {
 
         if let Some(tid) = target_thread_id {
             self.select_thread(tid);
-        } else if let Some(tid) = self.selected_thread.clone() {
-            self.select_thread(tid);
-        } else if let Some(initial) = super::pick_initial_thread(&self.threads).map(|t| t.id.clone())
-        {
-            self.select_thread(initial);
+        } else {
+            if let Some(tid) = self.selected_thread.clone() {
+                self.select_thread(tid);
+            } else if let Some(initial) =
+                super::pick_initial_thread(&self.threads).map(|t| t.id.clone())
+            {
+                self.select_thread(initial);
+            }
+            if preserve_hub_tab {
+                self.active_tab = prev_tab;
+            }
         }
 
-        // Hydrate active-view feeds if the newly focused environment hasn't fetched them yet.
+        // Hydrate active-view feeds & reload any background-stale visible timelines.
         if self.connection.is_live() {
+            self.subscribe_missing_visible_timelines(true);
             if self.active_modal == ActiveModal::Settings {
-                self.send_live(ClientCommand::SubscribeAuthAccess);
+                if self.can("access:read") {
+                    self.send_live(ClientCommand::SubscribeAuthAccess);
+                }
                 self.send_live(ClientCommand::LoadPeerLinks);
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
             }
@@ -899,50 +1175,148 @@ impl AppState {
         true
     }
 
+    /// Handles clicking an environment row in the toolbar switcher popover: focuses live
+    /// environments instantaneously, wakes/reconnects offline enabled ones, or notifies clearly
+    /// when connecting, disabled, or refused.
+    pub fn select_toolbar_environment(&mut self, env_id: &str) {
+        if self.focus_environment(env_id, None) {
+            return;
+        }
+        let summary = self
+            .connected_environment_summaries()
+            .into_iter()
+            .find(|e| e.environment_id == env_id);
+        let Some(env) = summary else { return };
+        if !env.enabled {
+            self.set_notice_banner(format!(
+                "{} is disabled. Enable it in Settings → Environments.",
+                env.label
+            ));
+            return;
+        }
+        match env.reach {
+            Reach::Connecting => {
+                self.set_notice_banner(format!("Still connecting to {}…", env.label));
+            }
+            Reach::Offline => {
+                if let Some(server) = self.other_servers.get_mut_pub(env_id)
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    bridge.send(ClientCommand::WakeProbe);
+                } else {
+                    self.wake_other_servers();
+                }
+                self.set_notice_banner(format!("Reconnecting to {}…", env.label));
+            }
+            Reach::Refused(_) => {
+                self.set_notice_banner(format!(
+                    "{} needs attention — sign in or re-approve in Connect.",
+                    env.label
+                ));
+                self.open_modal(ActiveModal::Connect);
+            }
+            Reach::Live => {}
+        }
+    }
+
     /// Switches which connected environment a new draft thread targets (Electron
-    /// `BranchToolbarEnvironmentSelector` parity), preserving the current draft prompt and
-    /// composer attachments across the 0ms environment swap.
+    /// `BranchToolbarEnvironmentSelector` parity), preflighting write permissions, discarding the
+    /// empty draft on the source environment, stripping server-scoped context handles, and
+    /// re-uploading carried attachments onto the destination machine.
     pub fn switch_draft_environment(&mut self, env_id: &str) {
         self.draft_hero_env_menu_open = false;
         if env_id.is_empty() || self.environment.environment_id == env_id {
             return;
         }
-        let carried = self.take_composer();
+        // Preflight destination write permission BEFORE modifying either machine's composer.
+        let Some(target) = self.other_servers.get(env_id) else {
+            self.set_error_banner("Target environment is not connected.");
+            return;
+        };
+        if target.reach != Reach::Live {
+            self.set_error_banner(format!("{} is offline.", target.label));
+            return;
+        }
+        if !target.can_organize() {
+            self.set_error_banner(format!(
+                "You don’t have permission to start new threads on {}.",
+                target.label
+            ));
+            return;
+        }
+
+        let mut carried = self.take_composer();
+        // Discard the empty prompt-less draft on the source environment so it doesn't linger.
+        if let Some(old_draft) = self.selected_thread.clone()
+            && self.draft_threads.contains(&old_draft)
+        {
+            self.discard_empty_draft_thread(&old_draft);
+        }
+
+        // Strip server-scoped handles (context threads and diff line notes belong to the source
+        // machine) and reset attachments so they re-upload cleanly onto the destination host.
+        carried.context_threads.clear();
+        carried.line_notes.clear();
+        for att in &mut carried.attachments {
+            att.status = super::ComposerAttachmentStatus::Waiting;
+        }
+
         if self.focus_environment(env_id, None) {
             self.start_new_draft_thread();
             if !carried.is_empty() {
+                let uploads: Vec<_> = carried
+                    .attachments
+                    .iter()
+                    .map(|a| {
+                        let bytes = a.raw_bytes.clone().or_else(|| {
+                            self.draft_keeper
+                                .files
+                                .read_file(&a.local_id)
+                                .map(Arc::from)
+                        });
+                        (
+                            a.local_id.clone(),
+                            a.kind.clone(),
+                            a.name.clone(),
+                            a.mime_type.clone(),
+                            bytes,
+                        )
+                    })
+                    .collect();
+                for (local_id, _, _, _, bytes) in &uploads {
+                    if let Some(att) = carried
+                        .attachments
+                        .iter_mut()
+                        .find(|a| a.local_id == *local_id)
+                    {
+                        att.status = if bytes.is_some() {
+                            super::ComposerAttachmentStatus::Uploading
+                        } else {
+                            super::ComposerAttachmentStatus::Failed(
+                                "Re-attach file on this environment.".to_owned(),
+                            )
+                        };
+                    }
+                }
                 self.set_composer(carried);
+                for (local_id, kind, name, mime_type, bytes) in uploads {
+                    if let Some(bytes) = bytes {
+                        self.send_live(ClientCommand::UploadAttachment {
+                            local_id,
+                            kind,
+                            name,
+                            mime_type,
+                            bytes,
+                        });
+                    }
+                }
             }
         } else if !carried.is_empty() {
             self.set_composer(carried);
         }
     }
 
-    /// Parks the currently focused live environment into `other_servers` and spawns a fresh
-    /// `ServerBridge` for `self.bridge`, allowing an additive new environment connection without
-    /// tearing down any existing connection or losing any unsaved work.
-    pub(crate) fn park_focused_for_additive_connect(&mut self) -> bool {
-        if !self.connection.is_live() || self.environment.environment_id.is_empty() {
-            return false;
-        }
-        let Some(outgoing) = self.pack_focused_environment() else {
-            return false;
-        };
-        let outgoing_id = outgoing.id.clone();
-        self.other_servers
-            .list_mut()
-            .retain(|o| o.id != outgoing_id);
-        self.other_servers.list_mut().push(outgoing);
-
-        let next_bridge = self.spawn_foreground_bridge();
-        self.bridge = Some(next_bridge);
-        self.connection = ConnectionState::Disconnected;
-        self.environment = EnvironmentDescriptor::disconnected();
-        self.selected_thread = None;
-        true
-    }
-
-    fn spawn_foreground_bridge(&self) -> ServerBridge {
+    pub(super) fn spawn_foreground_bridge(&self) -> ServerBridge {
         #[cfg(not(test))]
         let bridge = ServerBridge::spawn();
         #[cfg(test)]
@@ -954,8 +1328,24 @@ impl AppState {
     }
 
     /// Returns a unified snapshot of all known/connected environments (focused first, followed by
-    /// enabled pooled environments and disabled/unconnected catalog entries).
+    /// enabled pooled environments and disabled/unconnected catalog entries). Route tokens are
+    /// scrubbed from UI summaries so credentials are never cloned unnecessarily.
     pub fn connected_environment_summaries(&self) -> Vec<ConnectedEnvSummary> {
+        let scrub_routes = |routes: &[CatalogRoute]| -> Vec<CatalogRoute> {
+            routes
+                .iter()
+                .map(|r| {
+                    let mut copy = r.clone();
+                    if let RouteAuth::Bearer { token, .. } = &mut copy.auth {
+                        token.clear();
+                    }
+                    if let Some(ssh) = copy.ssh_target.as_mut() {
+                        ssh.bearer_token.clear();
+                    }
+                    copy
+                })
+                .collect()
+        };
         let mut out: Vec<ConnectedEnvSummary> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -980,7 +1370,7 @@ impl AppState {
             let waiting_count = self
                 .threads
                 .iter()
-                .filter(|t| t.is_in_inbox() && t.needs_attention())
+                .filter(|t| t.is_in_inbox() && t.is_waiting_on_user())
                 .count();
             out.push(ConnectedEnvSummary {
                 environment_id: id,
@@ -999,7 +1389,7 @@ impl AppState {
                 reach,
                 active_route_id: self.active_route_id.clone(),
                 refused_route_ids: self.refused_route_ids.clone(),
-                routes: cat.map(|c| c.routes.clone()).unwrap_or_default(),
+                routes: cat.map(|c| scrub_routes(&c.routes)).unwrap_or_default(),
                 peer_links: self.peer_links.clone(),
                 peer_links_loading: self.peer_links_loading,
                 peer_links_error: self.peer_links_error.clone(),
@@ -1023,7 +1413,7 @@ impl AppState {
             let waiting_count = server
                 .threads
                 .iter()
-                .filter(|t| t.is_in_inbox() && t.needs_attention())
+                .filter(|t| t.is_in_inbox() && t.is_waiting_on_user())
                 .count();
             let mk = cat
                 .and_then(|c| c.machine_kind.clone())
@@ -1040,7 +1430,7 @@ impl AppState {
                 reach: server.reach,
                 active_route_id: server.live.active_route_id.clone(),
                 refused_route_ids: server.live.refused_route_ids.clone(),
-                routes: cat.map(|c| c.routes.clone()).unwrap_or_default(),
+                routes: cat.map(|c| scrub_routes(&c.routes)).unwrap_or_default(),
                 peer_links: server.live.peer_links.clone(),
                 peer_links_loading: server.live.peer_links_loading,
                 peer_links_error: server.live.peer_links_error.clone(),
@@ -1069,7 +1459,7 @@ impl AppState {
                 reach: Reach::Offline,
                 active_route_id: None,
                 refused_route_ids: Vec::new(),
-                routes: cat.routes.clone(),
+                routes: scrub_routes(&cat.routes),
                 peer_links: Vec::new(),
                 peer_links_loading: false,
                 peer_links_error: None,
@@ -1113,6 +1503,13 @@ impl AppState {
         let is_local = !via_t3_connect
             && self.active_ssh_tunnel.is_none()
             && super::connect::is_loopback_origin(base_url);
+        let existing_learned_id = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|e| e.environment_id == env_id)
+            .and_then(|cat| find_matching_route_id(cat, base_url, via_t3_connect));
+
         let route = if via_t3_connect {
             // Check whether we connected via a learned LAN direct URL with T3 Connect DPoP or relay.
             if let Some(norm) = normalize_origin(base_url)
@@ -1126,6 +1523,11 @@ impl AppState {
                 let mut r = make_direct_route(&norm, String::new(), false, false);
                 r.auth = RouteAuth::T3Connect;
                 r.learned = true;
+                if let Some(existing_id) = existing_learned_id.as_ref()
+                    && existing_id.starts_with("learned:")
+                {
+                    r.id = existing_id.clone();
+                }
                 r
             } else {
                 make_relay_route()
@@ -1148,8 +1550,9 @@ impl AppState {
             let managed_local = self.local_server_url.as_deref() == Some(base_url);
             make_direct_route(base_url, bearer_token.to_owned(), paired_over_https, managed_local)
         };
+        let fallback_route_id = existing_learned_id.unwrap_or_else(|| route.id.clone());
         if self.active_route_id.is_none() {
-            self.active_route_id = Some(route.id.clone());
+            self.active_route_id = Some(fallback_route_id);
         }
         upsert_catalog_environment(
             &mut self.persisted.environment_catalog,
@@ -1170,17 +1573,19 @@ impl AppState {
         {
             cat.routes.push(make_relay_route());
         }
+        self.persisted.active_environment_id = Some(env_id);
     }
 
-    /// Processes `ServerConfig.directEndpoints` for either the focused or a pooled environment,
-    /// persisting learned LAN/Tailscale routes and triggering a background `ProbeBetterRoute`
-    /// upgrade if a faster direct route was discovered while on T3 Connect!
+    /// Processes `ServerConfig.directEndpoints` (including an explicit empty `[]`, which prunes
+    /// withdrawn learned routes) for either the focused or a pooled environment, pushes updated
+    /// failover routes to the live worker, and triggers `ProbeBetterRoute` when a higher-priority
+    /// direct route is available!
     pub(super) fn handle_direct_endpoints_learned(
         &mut self,
         env_id: &str,
         endpoints: &[ServerDirectEndpoint],
     ) {
-        if env_id.is_empty() || endpoints.is_empty() {
+        if env_id.is_empty() {
             return;
         }
         let active_route_id = if self.environment.environment_id == env_id {
@@ -1201,6 +1606,7 @@ impl AppState {
         }
         if changed {
             self.save_persisted();
+            self.push_catalog_routes_to_env(env_id);
         }
         // If we are currently on a lower-priority route (e.g. T3 Connect relay) and a higher-priority
         // direct route (e.g. LAN or Tailscale) exists, probe it silently in the background!
@@ -1229,6 +1635,40 @@ impl AppState {
         }
     }
 
+    pub(super) fn push_catalog_routes_to_env(&mut self, env_id: &str) {
+        let Some(cat) = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|e| e.environment_id == env_id)
+            .cloned()
+        else {
+            return;
+        };
+        let dpop_key = if self.cloud_account().is_some() {
+            self.ensure_dpop_keypair()
+        } else {
+            self.dpop_key.clone()
+        };
+        let routes = build_connect_route_targets(
+            &cat,
+            self.cloud_account(),
+            dpop_key.as_ref(),
+            &self.persisted.cached_connect_sessions,
+        );
+        if !routes.is_empty() {
+            self.send_to_env(env_id, ClientCommand::UpdateSessionRoutes { routes });
+        }
+    }
+
+    pub(super) fn scrub_revoked_catalog_tokens(&mut self, env_id: &str, revoked_url: Option<&str>) {
+        clear_catalog_tokens_for_env(
+            &mut self.persisted.environment_catalog,
+            env_id,
+            revoked_url,
+        );
+    }
+
     /// Rebinds any local environment loopback routes when `discovered_local_servers` reports a
     /// live server on a rotated port.
     pub(super) fn rebind_catalog_local_ports(&mut self) {
@@ -1248,37 +1688,62 @@ impl AppState {
     }
 
     /// Toggles Electron-parity "Local environment" switch in Settings -> Environments.
+    /// Turning OFF goes through the unified unsaved-work guard so local edits are never silently lost.
     pub fn set_local_environment_enabled(&mut self, enabled: bool) {
         if self.persisted.local_environment_enabled == enabled {
             return;
         }
-        self.persisted.local_environment_enabled = enabled;
+        if !enabled {
+            self.request_leave(super::connect::LeaveServer::DisableLocalEnvironment, false);
+            return;
+        }
+        self.persisted.local_environment_enabled = true;
         for cat in &mut self.persisted.environment_catalog {
             if cat.is_local {
-                cat.enabled = enabled;
+                cat.enabled = true;
             }
         }
         self.save_persisted();
 
-        if enabled {
-            // Re-enable local: attach a discovered running local server, or start managed t3 serve!
-            let local_env_id = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .find(|c| c.is_local)
-                .map(|c| c.environment_id.clone());
-            if let Some(id) = local_env_id
-                && (self.environment.environment_id == id || self.other_servers.get(&id).is_some())
-            {
-                return;
-            }
-            if !self.discovered_local_servers.is_empty() {
-                if self.connection.is_live() {
-                    // Add it alongside currently connected remote environments via catalog sync!
-                    let srv = self.discovered_local_servers[0].clone();
+        // Re-enable local: attach a discovered running local server (preserving any saved token),
+        // or start managed `t3 serve` on `system_bridge`.
+        let local_env_id = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|c| c.is_local)
+            .map(|c| c.environment_id.clone());
+        if let Some(id) = local_env_id
+            && (self.environment.environment_id == id || self.other_servers.get(&id).is_some())
+        {
+            return;
+        }
+        if !self.discovered_local_servers.is_empty() {
+            if self.connection.is_live() {
+                let srv = self.discovered_local_servers[0].clone();
+                let saved_token = self
+                    .persisted
+                    .environment_catalog
+                    .iter()
+                    .find(|c| c.environment_id == srv.environment_id)
+                    .and_then(|c| {
+                        c.routes.iter().find_map(|r| match &r.auth {
+                            RouteAuth::Bearer { token, .. } if !token.is_empty() => {
+                                Some(token.clone())
+                            }
+                            _ => None,
+                        })
+                    })
+                    .or_else(|| {
+                        self.persisted
+                            .saved_environments
+                            .iter()
+                            .find(|e| e.id == srv.environment_id && !e.bearer_token.is_empty())
+                            .map(|e| e.bearer_token.clone())
+                    });
+                if let Some(token) = saved_token {
                     let managed = self.local_server_url.as_deref() == Some(srv.origin.as_str());
-                    let route = make_direct_route(&srv.origin, String::new(), false, managed);
+                    let route = make_direct_route(&srv.origin, token, false, managed);
                     upsert_catalog_environment(
                         &mut self.persisted.environment_catalog,
                         &srv.environment_id,
@@ -1289,63 +1754,76 @@ impl AppState {
                     );
                     self.save_persisted();
                 } else {
-                    self.attach_discovered_local_server(0);
+                    // No saved token yet: provision a fresh local token additively via AttachDiscoveredLocalServer.
+                    self.add_discovered_local_server(0);
                 }
-            } else if self.host_bridge().is_some() {
-                if let Some(hb) = self.host_bridge() {
-                    hb.send(ClientCommand::StartManagedLocalServer);
-                }
-                self.set_notice_banner("Starting local environment…");
+            } else {
+                self.attach_discovered_local_server(0);
             }
-        } else {
-            // Disable local WITHOUT touching remote environments!
-            if let Some(hb) = self.host_bridge() {
-                hb.send(ClientCommand::StopManagedLocalServer);
-            }
-            self.local_server_running = false;
-            self.local_server_url = None;
-
-            let local_ids: Vec<String> = self
-                .persisted
-                .environment_catalog
-                .iter()
-                .filter(|c| c.is_local)
-                .map(|c| c.environment_id.clone())
-                .collect();
-
-            // If focused environment is local, swap to an online remote environment first.
-            let focused_is_local = local_ids.contains(&self.environment.environment_id)
-                || matches!(&self.connection, ConnectionState::Connected { base_url, .. }
-                    if !self.connected_via_t3_connect
-                        && self.active_ssh_tunnel.is_none()
-                        && super::connect::is_loopback_origin(base_url));
-            if focused_is_local {
-                let fallback = self
-                    .other_servers
-                    .list()
-                    .iter()
-                    .find(|o| !local_ids.contains(&o.id) && o.reach == Reach::Live)
-                    .map(|o| o.id.clone());
-                if let Some(next_id) = fallback {
-                    self.focus_environment(&next_id, None);
-                } else {
-                    self.disconnect_focused_only();
-                }
-            }
-            // Drop any local servers from background pool.
-            self.other_servers
-                .list_mut()
-                .retain(|o| !local_ids.contains(&o.id));
+        } else if let Some(hb) = self.host_bridge() {
+            hb.send(ClientCommand::StartManagedLocalServer);
+            self.set_notice_banner("Starting local environment…");
         }
+    }
+
+    pub(super) fn disable_local_environment_now(&mut self) {
+        self.persisted.local_environment_enabled = false;
+        for cat in &mut self.persisted.environment_catalog {
+            if cat.is_local {
+                cat.enabled = false;
+            }
+        }
+        self.save_persisted();
+
+        // Disable local WITHOUT touching remote environments!
+        if let Some(hb) = self.host_bridge() {
+            hb.send(ClientCommand::StopManagedLocalServer);
+        }
+        self.local_server_running = false;
+        self.local_server_url = None;
+
+        let local_ids: Vec<String> = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .filter(|c| c.is_local)
+            .map(|c| c.environment_id.clone())
+            .collect();
+
+        let focused_is_local = local_ids.contains(&self.environment.environment_id)
+            || matches!(&self.connection, ConnectionState::Connected { base_url, .. }
+                if !self.connected_via_t3_connect
+                    && self.active_ssh_tunnel.is_none()
+                    && super::connect::is_loopback_origin(base_url));
+        if focused_is_local {
+            let fallback = self
+                .other_servers
+                .list()
+                .iter()
+                .find(|o| !local_ids.contains(&o.id) && o.reach == Reach::Live)
+                .map(|o| o.id.clone());
+            if let Some(next_id) = fallback {
+                self.focus_environment(&next_id, None);
+            } else {
+                self.disconnect_focused_only();
+            }
+        }
+        self.save_pooled_drafts();
+        self.other_servers
+            .list_mut()
+            .retain(|o| !local_ids.contains(&o.id));
     }
 
     /// Disconnects only the focused environment without clearing background remote environments.
     pub(crate) fn disconnect_focused_only(&mut self) {
+        self.put_drafts_away();
         if let Some(bridge) = self.bridge.as_ref() {
             bridge.send(ClientCommand::Disconnect);
         }
         self.connection = ConnectionState::Disconnected;
         self.connected_via_t3_connect = false;
+        self.last_connected_server_key = None;
+        self.last_connected_env_id = None;
         self.active_route_id = None;
         self.refused_route_ids.clear();
         self.direct_endpoints.clear();
@@ -1357,41 +1835,67 @@ impl AppState {
     }
 
     /// Enables or disables an individual catalog environment (toggle switch in List / Map Details).
+    /// Disabling goes through the unified unsaved-work guard.
     pub fn set_catalog_environment_enabled(&mut self, env_id: &str, enabled: bool) {
-        let Some(cat) = self
+        let Some(is_local) = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|e| e.environment_id == env_id)
+            .map(|e| e.is_local)
+        else {
+            return;
+        };
+        if is_local {
+            self.set_local_environment_enabled(enabled);
+            return;
+        }
+        if !enabled {
+            self.request_leave(
+                super::connect::LeaveServer::DisableEnvironment(env_id.to_owned()),
+                false,
+            );
+            return;
+        }
+        if let Some(cat) = self
             .persisted
             .environment_catalog
             .iter_mut()
             .find(|e| e.environment_id == env_id)
-        else {
-            return;
-        };
-        if cat.is_local {
-            self.set_local_environment_enabled(enabled);
-            return;
+        {
+            cat.enabled = true;
         }
-        cat.enabled = enabled;
         self.save_persisted();
-
-        if !enabled {
-            if self.environment.environment_id == env_id {
-                let fallback = self
-                    .other_servers
-                    .list()
-                    .iter()
-                    .find(|o| o.id != env_id && o.reach == Reach::Live)
-                    .map(|o| o.id.clone());
-                if let Some(next_id) = fallback {
-                    self.focus_environment(&next_id, None);
-                } else {
-                    self.disconnect_focused_only();
-                }
-            }
-            self.other_servers.list_mut().retain(|o| o.id != env_id);
-        } else if !self.connection.is_live() {
-            // No focused environment currently connected: connect this one as focused!
+        if !self.connection.is_live() {
             self.connect_catalog_environment_focused(env_id);
         }
+    }
+
+    pub(super) fn disable_catalog_environment_now(&mut self, env_id: &str) {
+        if let Some(cat) = self
+            .persisted
+            .environment_catalog
+            .iter_mut()
+            .find(|e| e.environment_id == env_id)
+        {
+            cat.enabled = false;
+        }
+        self.save_persisted();
+        if self.environment.environment_id == env_id {
+            let fallback = self
+                .other_servers
+                .list()
+                .iter()
+                .find(|o| o.id != env_id && o.reach == Reach::Live)
+                .map(|o| o.id.clone());
+            if let Some(next_id) = fallback {
+                self.focus_environment(&next_id, None);
+            } else {
+                self.disconnect_focused_only();
+            }
+        }
+        self.save_pooled_drafts();
+        self.other_servers.list_mut().retain(|o| o.id != env_id);
     }
 
     /// Connects a catalog environment as the focused connection via `ConnectMultiRoute`.
@@ -1455,6 +1959,7 @@ impl AppState {
             .is_some_and(|cat| move_route(cat, route_id, delta));
         if changed {
             self.save_persisted();
+            self.push_catalog_routes_to_env(env_id);
             // Probe immediately if a higher-priority route moved ahead of the active route.
             let active = if self.environment.environment_id == env_id {
                 self.active_route_id.clone()
@@ -1489,26 +1994,41 @@ impl AppState {
     }
 
     pub fn remove_catalog_route(&mut self, env_id: &str, route_id: &str) {
-        let Some(cat) = self
+        let removed = self
             .persisted
             .environment_catalog
             .iter_mut()
             .find(|e| e.environment_id == env_id)
-        else {
-            return;
-        };
-        if !can_remove_route(cat, route_id) {
+            .is_some_and(|cat| remove_route_and_dependents(cat, route_id));
+        if !removed {
             return;
         }
-        cat.routes.retain(|r| r.id != route_id);
         self.save_persisted();
+        self.push_catalog_routes_to_env(env_id);
     }
 
     pub fn remove_catalog_environment(&mut self, env_id: &str) {
+        self.request_leave(
+            super::connect::LeaveServer::RemoveEnvironment(env_id.to_owned()),
+            false,
+        );
+    }
+
+    pub(super) fn remove_catalog_environment_now(&mut self, env_id: &str) {
+        let removed_urls: Vec<String> = self
+            .persisted
+            .saved_environments
+            .iter()
+            .filter(|e| e.id == env_id)
+            .map(|e| e.base_url.trim_end_matches('/').to_owned())
+            .collect();
         self.persisted
             .environment_catalog
             .retain(|e| e.environment_id != env_id);
         self.persisted.saved_environments.retain(|e| e.id != env_id);
+        self.persisted
+            .saved_ssh_targets
+            .retain(|s| s.environment_id.as_deref() != Some(env_id));
         self.persisted.opened_connect_servers.remove(env_id);
         self.persisted.cached_connect_sessions.remove(env_id);
         self.persisted
@@ -1533,6 +2053,13 @@ impl AppState {
             }
         }
         self.other_servers.list_mut().retain(|o| o.id != env_id);
+        self.draft_keeper.files.forget_matching(|key| {
+            key == env_id
+                || key.starts_with(&format!("{env_id}@connect:"))
+                || removed_urls
+                    .iter()
+                    .any(|url| key == format!("{env_id}@direct:{url}"))
+        });
         if self.bridge.is_some() {
             crate::storage::clear_warm_cache_for_env(env_id);
         }
@@ -1637,30 +2164,41 @@ impl AppState {
         }
     }
 
-    /// Collects candidate HTTP base URLs by which `source_env_id` can reach `target_env_id`.
+    /// Collects candidate HTTP/HTTPS base URLs by which another machine can reach `target_env_id`.
+    /// Excludes loopback (`127.0.0.1`/`localhost`) addresses and prioritizes HTTPS/Tailscale URLs
+    /// ahead of plain HTTP LAN addresses.
     pub(crate) fn peer_link_urls_for_target(&self, target_env_id: &str) -> Vec<String> {
-        let mut urls: Vec<String> = Vec::new();
-        let mut push_unique = |raw: &str| {
-            if let Some(norm) = normalize_origin(raw)
-                && !urls.contains(&norm)
-            {
-                urls.push(norm);
+        let mut preferred: Vec<String> = Vec::new();
+        let mut plain_lan: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str, is_tailnet: bool| {
+            let Some(norm) = normalize_origin(raw) else {
+                return;
+            };
+            if super::connect::is_loopback_origin(&norm) {
+                return;
+            }
+            if norm.starts_with("https://") || is_tailnet {
+                if !preferred.contains(&norm) {
+                    preferred.push(norm);
+                }
+            } else if !plain_lan.contains(&norm) && !preferred.contains(&norm) {
+                plain_lan.push(norm);
             }
         };
-        // 1. Reported direct endpoints (LAN + Tailnet) first
+        // 1. Reported direct endpoints (Tailnet/HTTPS first, then LAN)
         if self.environment.environment_id == target_env_id {
             for ep in &self.direct_endpoints {
-                push_unique(&ep.http_base_url);
+                push_unique(&ep.http_base_url, ep.kind.eq_ignore_ascii_case("tailnet"));
             }
             if let ConnectionState::Connected { base_url, .. } = &self.connection {
-                push_unique(base_url);
+                push_unique(base_url, false);
             }
         } else if let Some(other) = self.other_servers.get(target_env_id) {
             for ep in &other.live.direct_endpoints {
-                push_unique(&ep.http_base_url);
+                push_unique(&ep.http_base_url, ep.kind.eq_ignore_ascii_case("tailnet"));
             }
             if let ConnectionState::Connected { base_url, .. } = &other.live.connection {
-                push_unique(base_url);
+                push_unique(base_url, false);
             }
         }
         // 2. Catalog direct routes
@@ -1672,22 +2210,62 @@ impl AppState {
         {
             for r in &cat.routes {
                 if let Some(u) = r.base_url.as_deref() {
-                    push_unique(u);
+                    push_unique(u, r.tailscale_network);
                 }
             }
         }
-        // 3. Cached T3 Connect relay endpoint
+        // 3. Cached T3 Connect relay endpoint (HTTPS)
         if let Some(sess) = self.persisted.cached_connect_sessions.get(target_env_id) {
-            push_unique(&sess.http_base_url);
+            push_unique(&sess.http_base_url, false);
         }
         if let Some(cloud) = self
             .cloud_environments
             .iter()
             .find(|c| c.environment_id == target_env_id)
         {
-            push_unique(&cloud.endpoint.http_base_url);
+            push_unique(&cloud.endpoint.http_base_url, false);
         }
-        urls
+        preferred.extend(plain_lan);
+        preferred
+    }
+
+    fn env_display_label(&self, env_id: &str) -> String {
+        if self.environment.environment_id == env_id && !self.environment.label.trim().is_empty() {
+            return self.environment.label.clone();
+        }
+        if let Some(other) = self.other_servers.get(env_id)
+            && !other.label.trim().is_empty()
+        {
+            return other.label.clone();
+        }
+        if let Some(cat) = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|c| c.environment_id == env_id)
+            && !cat.label.trim().is_empty()
+        {
+            return cat.label.clone();
+        }
+        env_id.to_owned()
+    }
+
+    fn env_has_peer_link(&self, src_id: &str, dst_id: &str) -> bool {
+        if self.environment.environment_id == src_id {
+            return self.peer_links.iter().any(|l| l.environment_id == dst_id);
+        }
+        self.other_servers
+            .get(src_id)
+            .is_some_and(|o| o.live.peer_links.iter().any(|l| l.environment_id == dst_id))
+    }
+
+    fn env_peer_links_loading(&self, env_id: &str) -> bool {
+        if self.environment.environment_id == env_id {
+            return self.peer_links_loading;
+        }
+        self.other_servers
+            .get(env_id)
+            .is_some_and(|o| o.live.peer_links_loading)
     }
 
     fn next_peer_link_request_id(&mut self) -> u64 {
@@ -1728,7 +2306,18 @@ impl AppState {
                 if sent {
                     d.busy = true;
                     d.error = None;
-                    d.pending_link_id = Some(req_id);
+                    d.in_flight = Some(InFlightPeerLink {
+                        source_env_id: dlg.source_env_id.clone(),
+                        target_env_id: None,
+                        manual_mode: true,
+                        access: dlg.access,
+                        also_link_back: false,
+                        linking_reverse: false,
+                        pending_mint_id: None,
+                        pending_link_id: Some(req_id),
+                        expected_mint_from: None,
+                        expected_link_from: Some(dlg.source_env_id),
+                    });
                 } else {
                     d.error = Some("Source environment is not connected.".to_owned());
                 }
@@ -1754,8 +2343,18 @@ impl AppState {
             if sent {
                 d.busy = true;
                 d.error = None;
-                d.linking_reverse = false;
-                d.pending_mint_id = Some(mint_id);
+                d.in_flight = Some(InFlightPeerLink {
+                    source_env_id: dlg.source_env_id,
+                    target_env_id: Some(target_id.clone()),
+                    manual_mode: false,
+                    access: dlg.access,
+                    also_link_back: dlg.also_link_back,
+                    linking_reverse: false,
+                    pending_mint_id: Some(mint_id),
+                    pending_link_id: None,
+                    expected_mint_from: Some(target_id),
+                    expected_link_from: None,
+                });
             } else {
                 d.error = Some("Target environment must be online to link without a code. Switch to manual pairing code instead.".to_owned());
             }
@@ -1763,30 +2362,52 @@ impl AppState {
     }
 
     pub fn submit_link_several_dialog(&mut self) {
-        let Some(dlg) = self.link_several_dialog.as_mut() else {
+        let Some((ids, access)) = self.link_several_dialog.as_ref().and_then(|dlg| {
+            if dlg.busy {
+                return None;
+            }
+            let mut ids: Vec<String> = dlg.selected_env_ids.iter().cloned().collect();
+            ids.sort();
+            Some((ids, dlg.access))
+        }) else {
             return;
         };
-        if dlg.busy {
+        if ids.len() < 2 {
+            if let Some(dlg) = self.link_several_dialog.as_mut() {
+                dlg.errors = vec!["Select at least 2 connected environments.".to_owned()];
+            }
             return;
         }
-        let ids: Vec<String> = dlg.selected_env_ids.iter().cloned().collect();
-        if ids.len() < 2 {
-            dlg.errors = vec!["Select at least 2 connected environments.".to_owned()];
+        if ids.iter().any(|id| self.env_peer_links_loading(id)) {
+            if let Some(dlg) = self.link_several_dialog.as_mut() {
+                dlg.errors = vec![
+                    "Still loading existing links for selected environments. Try again in a moment."
+                        .to_owned(),
+                ];
+            }
             return;
         }
         let mut queue = VecDeque::new();
         for src in &ids {
             for dst in &ids {
-                if src != dst {
+                if src != dst && !self.env_has_peer_link(src, dst) {
                     queue.push_back((src.clone(), dst.clone()));
                 }
             }
         }
-        dlg.total = queue.len();
-        dlg.completed = 0;
-        dlg.errors.clear();
-        dlg.queue = queue;
-        dlg.busy = true;
+        if queue.is_empty() {
+            self.set_notice_banner("All selected environments are already linked to each other.");
+            self.close_peer_link_dialogs();
+            return;
+        }
+        if let Some(dlg) = self.link_several_dialog.as_mut() {
+            dlg.total = queue.len();
+            dlg.completed = 0;
+            dlg.errors.clear();
+            dlg.queue = queue;
+            dlg.in_flight_access = Some(access);
+            dlg.busy = true;
+        }
         self.advance_link_several_queue();
     }
 
@@ -1801,6 +2422,7 @@ impl AppState {
                 d.active_pair = None;
                 d.active_mint_id = None;
                 d.active_link_id = None;
+                d.in_flight_access = None;
                 let completed = d.completed;
                 let err_count = d.errors.len();
                 if err_count == 0 {
@@ -1814,8 +2436,10 @@ impl AppState {
         let access_wire = self
             .link_several_dialog
             .as_ref()
-            .map(|d| d.access.as_wire().to_owned())
-            .unwrap_or_else(|| PeerLinkAccess::AutoAcceptEdits.as_wire().to_owned());
+            .and_then(|d| d.in_flight_access)
+            .unwrap_or(PeerLinkAccess::ApprovalRequired)
+            .as_wire()
+            .to_owned();
         let mint_id = self.next_peer_link_request_id();
         let sent = self.send_to_env(
             &dst,
@@ -1824,12 +2448,13 @@ impl AppState {
                 access: access_wire,
             },
         );
+        let dst_name = self.env_display_label(&dst);
         if let Some(d) = self.link_several_dialog.as_mut() {
             d.active_pair = Some((src.clone(), dst.clone()));
             if sent {
                 d.active_mint_id = Some(mint_id);
             } else {
-                d.errors.push(format!("{dst} is offline"));
+                d.errors.push(format!("{dst_name} is offline"));
                 self.advance_link_several_queue();
             }
         }
@@ -1854,16 +2479,26 @@ impl AppState {
         request_id: u64,
         result: Result<String, String>,
     ) {
-        // 1. Check LinkEnvironmentDialog
-        if let Some(dlg) = self.peer_link_dialog.clone()
-            && dlg.pending_mint_id == Some(request_id)
+        // 1. Check LinkEnvironmentDialog using immutable in-flight snapshot & sender validation
+        if let Some(in_flight) = self
+            .peer_link_dialog
+            .as_ref()
+            .and_then(|d| d.in_flight.clone())
+            && in_flight.pending_mint_id == Some(request_id)
+            && in_flight.expected_mint_from.as_deref() == Some(from_env_id)
         {
             match result {
                 Ok(code) => {
-                    let (src_id, dst_id) = if dlg.linking_reverse {
-                        (dlg.target_env_id.clone().unwrap_or_default(), dlg.source_env_id.clone())
+                    let (src_id, dst_id) = if in_flight.linking_reverse {
+                        (
+                            in_flight.target_env_id.clone().unwrap_or_default(),
+                            in_flight.source_env_id.clone(),
+                        )
                     } else {
-                        (dlg.source_env_id.clone(), dlg.target_env_id.clone().unwrap_or_default())
+                        (
+                            in_flight.source_env_id.clone(),
+                            in_flight.target_env_id.clone().unwrap_or_default(),
+                        )
                     };
                     let mut urls = self.peer_link_urls_for_target(&dst_id);
                     let primary_url = if urls.is_empty() {
@@ -1873,17 +2508,13 @@ impl AppState {
                     };
                     if primary_url.is_empty() {
                         if let Some(d) = self.peer_link_dialog.as_mut() {
-                            d.pending_mint_id = None;
+                            d.in_flight = None;
                             d.busy = false;
-                            d.error = Some("No reachable URL known for target environment.".to_owned());
+                            d.error = Some("No reachable non-loopback URL known for target environment.".to_owned());
                         }
                         return;
                     }
-                    let dst_label = self
-                        .connected_environment_summaries()
-                        .into_iter()
-                        .find(|e| e.environment_id == dst_id)
-                        .map(|e| e.label);
+                    let dst_label = Some(self.env_display_label(&dst_id));
                     let link_req_id = self.next_peer_link_request_id();
                     let sent = self.send_to_env(
                         &src_id,
@@ -1892,37 +2523,46 @@ impl AppState {
                             url: primary_url,
                             alternate_urls: urls,
                             pairing_code: code,
-                            access: dlg.access.as_wire().to_owned(),
+                            access: in_flight.access.as_wire().to_owned(),
                             expected_environment_id: Some(dst_id),
                             expected_label: dst_label,
                         },
                     );
                     if let Some(d) = self.peer_link_dialog.as_mut() {
-                        d.pending_mint_id = None;
                         if sent {
-                            d.pending_link_id = Some(link_req_id);
+                            if let Some(flight) = d.in_flight.as_mut() {
+                                flight.pending_mint_id = None;
+                                flight.expected_mint_from = None;
+                                flight.pending_link_id = Some(link_req_id);
+                                flight.expected_link_from = Some(src_id);
+                            }
                         } else {
+                            d.in_flight = None;
                             d.busy = false;
                             d.error = Some("Source environment disconnected.".to_owned());
                         }
                     }
                 }
                 Err(err) => {
+                    let label = self.env_display_label(from_env_id);
                     if let Some(d) = self.peer_link_dialog.as_mut() {
-                        d.pending_mint_id = None;
+                        d.in_flight = None;
                         d.busy = false;
-                        d.error = Some(format!("Could not mint pairing code on {from_env_id}: {err}"));
+                        d.error = Some(format!("Could not mint pairing code on {label}: {err}"));
                     }
                 }
             }
             return;
         }
 
-        // 2. Check LinkSeveralDialog
+        // 2. Check LinkSeveralDialog (validating sender == active dst)
         if let Some(dlg) = self.link_several_dialog.clone()
             && dlg.active_mint_id == Some(request_id)
             && let Some((src_id, dst_id)) = dlg.active_pair
+            && from_env_id == dst_id
         {
+            let src_name = self.env_display_label(&src_id);
+            let dst_name = self.env_display_label(&dst_id);
             match result {
                 Ok(code) => {
                     let mut urls = self.peer_link_urls_for_target(&dst_id);
@@ -1934,16 +2574,16 @@ impl AppState {
                     if primary_url.is_empty() {
                         if let Some(d) = self.link_several_dialog.as_mut() {
                             d.active_mint_id = None;
-                            d.errors.push(format!("{src_id} → {dst_id}: no reachable URL"));
+                            d.errors.push(format!("{src_name} → {dst_name}: no reachable URL"));
                         }
                         self.advance_link_several_queue();
                         return;
                     }
-                    let dst_label = self
-                        .connected_environment_summaries()
-                        .into_iter()
-                        .find(|e| e.environment_id == dst_id)
-                        .map(|e| e.label);
+                    let access_wire = dlg
+                        .in_flight_access
+                        .unwrap_or(dlg.access)
+                        .as_wire()
+                        .to_owned();
                     let link_req_id = self.next_peer_link_request_id();
                     let sent = self.send_to_env(
                         &src_id,
@@ -1952,9 +2592,9 @@ impl AppState {
                             url: primary_url,
                             alternate_urls: urls,
                             pairing_code: code,
-                            access: dlg.access.as_wire().to_owned(),
+                            access: access_wire,
                             expected_environment_id: Some(dst_id),
-                            expected_label: dst_label,
+                            expected_label: Some(dst_name.clone()),
                         },
                     );
                     if let Some(d) = self.link_several_dialog.as_mut() {
@@ -1962,7 +2602,7 @@ impl AppState {
                         if sent {
                             d.active_link_id = Some(link_req_id);
                         } else {
-                            d.errors.push(format!("{src_id} disconnected"));
+                            d.errors.push(format!("{src_name} disconnected"));
                             self.advance_link_several_queue();
                         }
                     }
@@ -1970,7 +2610,7 @@ impl AppState {
                 Err(err) => {
                     if let Some(d) = self.link_several_dialog.as_mut() {
                         d.active_mint_id = None;
-                        d.errors.push(format!("{src_id} → {dst_id}: {err}"));
+                        d.errors.push(format!("{src_name} → {dst_name}: {err}"));
                     }
                     self.advance_link_several_queue();
                 }
@@ -1986,28 +2626,36 @@ impl AppState {
     ) {
         self.send_to_env(from_env_id, ClientCommand::LoadPeerLinks);
 
-        if let Some(dlg) = self.peer_link_dialog.clone()
-            && dlg.pending_link_id == Some(request_id)
+        if let Some(in_flight) = self
+            .peer_link_dialog
+            .as_ref()
+            .and_then(|d| d.in_flight.clone())
+            && in_flight.pending_link_id == Some(request_id)
+            && in_flight.expected_link_from.as_deref() == Some(from_env_id)
         {
             match result {
                 Ok(summary) => {
-                    if !dlg.manual_mode
-                        && dlg.also_link_back
-                        && !dlg.linking_reverse
-                        && dlg.target_env_id.is_some()
+                    if !in_flight.manual_mode
+                        && in_flight.also_link_back
+                        && !in_flight.linking_reverse
+                        && in_flight.target_env_id.is_some()
                     {
                         let mint_id = self.next_peer_link_request_id();
                         if self.send_to_env(
-                            &dlg.source_env_id,
+                            &in_flight.source_env_id,
                             ClientCommand::MintPeerLinkPairingCode {
                                 request_id: mint_id,
-                                access: dlg.access.as_wire().to_owned(),
+                                access: in_flight.access.as_wire().to_owned(),
                             },
                         ) {
-                            if let Some(d) = self.peer_link_dialog.as_mut() {
-                                d.linking_reverse = true;
-                                d.pending_link_id = None;
-                                d.pending_mint_id = Some(mint_id);
+                            if let Some(d) = self.peer_link_dialog.as_mut()
+                                && let Some(flight) = d.in_flight.as_mut()
+                            {
+                                flight.linking_reverse = true;
+                                flight.pending_link_id = None;
+                                flight.expected_link_from = None;
+                                flight.pending_mint_id = Some(mint_id);
+                                flight.expected_mint_from = Some(in_flight.source_env_id);
                             }
                             return;
                         }
@@ -2018,7 +2666,7 @@ impl AppState {
                 }
                 Err(err) => {
                     if let Some(d) = self.peer_link_dialog.as_mut() {
-                        d.pending_link_id = None;
+                        d.in_flight = None;
                         d.busy = false;
                         d.error = Some(err);
                     }
@@ -2029,19 +2677,21 @@ impl AppState {
 
         if let Some(dlg) = self.link_several_dialog.clone()
             && dlg.active_link_id == Some(request_id)
+            && dlg
+                .active_pair
+                .as_ref()
+                .is_some_and(|(src_id, _)| src_id == from_env_id)
         {
+            let pair_label = dlg
+                .active_pair
+                .as_ref()
+                .map(|(a, b)| format!("{} → {}", self.env_display_label(a), self.env_display_label(b)))
+                .unwrap_or_default();
             if let Some(d) = self.link_several_dialog.as_mut() {
                 d.active_link_id = None;
                 match result {
                     Ok(_) => d.completed += 1,
-                    Err(err) => {
-                        let pair = d
-                            .active_pair
-                            .as_ref()
-                            .map(|(a, b)| format!("{a} → {b}"))
-                            .unwrap_or_default();
-                        d.errors.push(format!("{pair}: {err}"));
-                    }
+                    Err(err) => d.errors.push(format!("{pair_label}: {err}")),
                 }
             }
             self.advance_link_several_queue();
@@ -2052,17 +2702,24 @@ impl AppState {
         &mut self,
         from_env_id: &str,
         environment_id: String,
-        result: Result<(), String>,
+        result: Result<crate::protocol::PeerLinkUnlinkOutcome, String>,
     ) {
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
                 if self.environment.environment_id == from_env_id {
                     self.peer_links.retain(|l| l.environment_id != environment_id);
                 } else if let Some(other) = self.other_servers.get_mut_pub(from_env_id) {
                     other.live.peer_links.retain(|l| l.environment_id != environment_id);
                 }
                 self.send_to_env(from_env_id, ClientCommand::LoadPeerLinks);
-                self.set_notice_banner("Environment link removed.");
+                if !outcome.ended_there {
+                    let target_name = self.env_display_label(&environment_id);
+                    self.set_notice_banner(format!(
+                        "Removed link locally, but {target_name} couldn’t be reached to revoke its peer token."
+                    ));
+                } else {
+                    self.set_notice_banner("Environment link removed.");
+                }
             }
             Err(err) => {
                 self.set_error_banner(format!("Could not remove environment link: {err}"));

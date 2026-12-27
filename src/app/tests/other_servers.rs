@@ -232,19 +232,17 @@ fn a_server_can_be_left_out_of_the_list() {
     let menu = rt.popup_menu().expect("the menu is open");
     assert!(popup_direct_item_ids(menu).ends_with(&["open-server", "server:env-build", "add-project"]));
     pick_popup(&mut rt, "server:env-build");
-    assert!(rt.state.other_servers.list().is_empty());
+    assert_eq!(rt.state.other_servers.list().len(), 1, "hiding from sidebar must keep live pool connection");
     assert!(!shows(&rt, &far_key("far-1")));
-    assert!(is_let_go(&rt, BUILD));
+    assert!(!is_let_go(&rt, BUILD));
     assert_eq!(rt.state.persisted.hidden_servers, [BUILD]);
 
     click(&mut rt, "project-scope-trigger");
     pick_popup(&mut rt, "server:env-build");
     assert!(rt.state.persisted.hidden_servers.is_empty());
-    assert!(matches!(&asked(&rt, BUILD)[..], [ClientCommand::Connect(_)]));
+    assert!(shows(&rt, &far_key("far-1")), "re-listing restores sidebar rows immediately without reconnect");
 
     // From one of its threads, too.
-    join(&mut rt, BUILD, "Build server");
-    say(&mut rt, BUILD, list_of(Vec::new(), far()));
     right_click(&mut rt, &far_key("far-1"));
     pick_popup(&mut rt, "hide");
     assert_eq!(rt.state.persisted.hidden_servers, [BUILD]);
