@@ -140,7 +140,7 @@ pub fn mount_minimap_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         return;
     };
     let items = s.active_timeline();
-    let Some((turn_idx, turn_count, turn)) = minimap_turn_preview(items, hovered_turn) else {
+    let Some((turn_idx, turn_count, turn)) = minimap_turn_preview(s, items, hovered_turn) else {
         return;
     };
     let mark_count = turn_count.min(TIMELINE_MINIMAP_MAX_MARKS);
@@ -195,6 +195,7 @@ pub fn mount_minimap_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
 /// Computes the user/assistant preview snippets only for the single hovered minimap turn.
 pub(super) fn minimap_turn_preview(
+    s: &AppState,
     items: &[TimelineItem],
     hovered_turn: usize,
 ) -> Option<(usize, usize, MinimapTurn)> {
@@ -213,6 +214,7 @@ pub(super) fn minimap_turn_preview(
     let TimelineItem::UserMessage {
         text,
         attachments,
+        automation,
         ..
     } = &items[idx]
     else {
@@ -229,7 +231,14 @@ pub(super) fn minimap_turn_preview(
         }
     }
     let cleaned = clean_user_message_text(text);
-    let user_preview = if !cleaned.trim().is_empty() {
+    let user_preview = if let Some(auto) = automation.as_deref() {
+        let summary = super::items::automation_summary_text(s, auto, &cleaned);
+        if summary.is_empty() {
+            "Automation".to_owned()
+        } else {
+            compact_snippet(&format!("Automation · {summary}"), 72)
+        }
+    } else if !cleaned.trim().is_empty() {
         compact_snippet(&cleaned, 72)
     } else if !attachments.is_empty() {
         format!("Attached {}", attachments[0].name)

@@ -1864,6 +1864,7 @@ mod tests {
                     text: body.to_owned(),
                     timestamp: "2026-01-01T00:00:00Z".to_owned(),
                     attachments: Vec::new(),
+                    automation: None,
                 }],
                 run_ids: HashMap::from([("r1".to_owned(), "m-1".to_owned())]),
                 ..CachedThreadPage::default()

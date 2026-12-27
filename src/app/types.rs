@@ -1546,12 +1546,19 @@ pub fn thread_find_item_match<'a>(
 ) -> Option<(&'static str, std::borrow::Cow<'a, str>)> {
     use std::borrow::Cow;
     let (role, text_opt): (&'static str, Option<Cow<'a, str>>) = match item {
-        TimelineItem::UserMessage { text, .. } => {
+        TimelineItem::UserMessage {
+            text, automation, ..
+        } => {
+            let role = if automation.is_some() {
+                "Automation"
+            } else {
+                "You"
+            };
             if text.contains("t3-citation://v1/") || has_line_notes(text) {
                 let words = assistant_citations_to_plain_text(&line_notes_to_plain_text(text));
-                ("You", Some(Cow::Owned(words)))
+                (role, Some(Cow::Owned(words)))
             } else {
-                ("You", Some(Cow::Borrowed(text.as_str())))
+                (role, Some(Cow::Borrowed(text.as_str())))
             }
         }
         TimelineItem::AssistantMessage { text, .. } => ("Assistant", Some(Cow::Borrowed(text.as_str()))),

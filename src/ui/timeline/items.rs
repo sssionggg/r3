@@ -5,8 +5,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use rune::{
-    Color, Cursor, El, ElementShader, Icon, ShaderSpec, Span, SurfaceFit, TextEdit, TextHighlight,
-    TextStyle, Tx, col, el, icon, row, text,
+    Color, Cursor, El, ElementShader, Icon, ScrollSpec, ShaderSpec, Span, SurfaceFit, TextEdit,
+    TextHighlight, TextStyle, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
     ButtonVariant, Callout, CalloutVariant, ControlSize, Kit, TextInput, over,
@@ -16,20 +16,21 @@ use crate::ui::custom::memo;
 use crate::app::{AppState, DetailStatus, RollbackTarget, open_external_url};
 use crate::client::RuntimeKey;
 use crate::protocol::{
-    AssistantCitation, LineNote, ThreadShell, TimelineItem, ToolActivityKind, UserMessageSegment,
-    assistant_citation_label, assistant_citations_to_plain_text, clean_user_message_text,
-    collapse_single_line, collapse_whitespace, create_assistant_citation, format_subagent_elapsed,
-    format_work_duration, is_runtime_request_pending, is_subagent_status_active,
-    is_subagent_status_settled, parse_iso8601_utc_secs, split_line_notes, split_message_with_citations,
+    AssistantCitation, AutomationPrompt, LineNote, ThreadShell, TimelineItem, ToolActivityKind,
+    UserMessageSegment, assistant_citation_label, assistant_citations_to_plain_text,
+    clean_user_message_text, collapse_single_line, collapse_whitespace, create_assistant_citation,
+    format_subagent_elapsed, format_work_duration, is_runtime_request_pending,
+    is_subagent_status_active, is_subagent_status_settled, parse_iso8601_utc_secs,
+    split_line_notes, split_message_with_citations,
 };
 use crate::ui::theme::{
-    ICON_ALERT, ICON_ARROW_RIGHT, ICON_BRAIN, ICON_CHECK, ICON_CHECKPOINT,
+    ICON_ALARM_CLOCK, ICON_ALERT, ICON_ARROW_RIGHT, ICON_BRAIN, ICON_CHECK, ICON_CHECKPOINT,
     ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CIRCLE_STOP, ICON_CLOSE,
     ICON_COMPOSE, ICON_COPY, ICON_DIFF, ICON_EYE, ICON_EYE_OFF, ICON_HAMMER, ICON_KEY,
     ICON_LIST_TODO, ICON_MINIMIZE, ICON_QUOTE, ICON_SEND, ICON_SERVER, ICON_SHIELD, ICON_SPARK,
-    ICON_TERMINAL, SCROLL_FADE, count_label, diff_stat, flush_end, group_digits, h_hairline,
-    is_dark, loading_spinner, meta_font, meta_medium_font, mono_small, num, provider_badge_mark,
-    sentence_case, small_button, small_prose, status_label, v_rule,
+    ICON_TERMINAL, SCROLL_FADE, TabStop as _, count_label, diff_stat, flush_end, group_digits,
+    h_hairline, is_dark, loading_spinner, meta_font, meta_medium_font, mono_small, num,
+    provider_badge_mark, sentence_case, small_button, small_prose, status_label, v_rule,
 };
 
 use super::*;
@@ -462,9 +463,17 @@ pub(super) fn render_timeline_item_with_footer(
     // Messages mark the matching words themselves. Other rows (and a match that only exists in
     // a link's address) may not show the text that matched, so the row is outlined instead.
     let marks_words = match item {
-        TimelineItem::UserMessage { text, .. } => {
+        TimelineItem::UserMessage {
+            id,
+            text,
+            automation,
+            ..
+        } => {
             let plain = assistant_citations_to_plain_text(&clean_user_message_text(text));
-            find.by(MessageAuthor::User).is_in_message(&plain)
+            let body_visible = automation.is_none()
+                || s.expanded_automation_messages.contains(id)
+                || find.current;
+            body_visible && find.by(MessageAuthor::User).is_in_message(&plain)
         }
         TimelineItem::AssistantMessage { text, .. } => find.is_in_message(text),
         _ => false,
@@ -676,6 +685,291 @@ fn sent_line_note(
         }))
 }
 
+/// One-line summary for a folded automation prompt: the scheduled task's title when loaded,
+/// falling back to the first non-empty line of the cleaned prompt text (matching Electron's
+/// `AutomationMessageRow`).
+pub(super) fn automation_summary_text<'a>(
+    s: &'a AppState,
+    auto: &AutomationPrompt,
+    cleaned: &'a str,
+) -> &'a str {
+    auto.scheduled_task_id
+        .as_deref()
+        .and_then(|tid| s.scheduled_task_title(tid))
+        .or_else(|| cleaned.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("")
+}
+
+/// Renders an automation-triggered user message folded into a compact right-aligned bubble titled
+/// by its scheduled task, matching Electron's `AutomationMessageRow` + `FoldedMessageHeader`.
+#[allow(clippy::too_many_arguments)]
+fn render_automation_message_row(
+    s: &AppState,
+    feed: Feed<'_>,
+    owner: Option<&str>,
+    id: &str,
+    auto: &AutomationPrompt,
+    notes: &[LineNote],
+    cleaned: &str,
+    attachments: &[crate::protocol::ChatAttachmentSummary],
+    clock_time: &str,
+    is_steered: bool,
+    copied: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let find = FindTerm::for_item(s, id);
+    let find_reveals = find.as_ref().is_some_and(|f| {
+        f.current
+            && f.by(MessageAuthor::User)
+                .is_in_message(&assistant_citations_to_plain_text(cleaned))
+    });
+    let expanded = s.expanded_automation_messages.contains(id) || find_reveals;
+    let summary = automation_summary_text(s, auto, cleaned);
+    let header_label = if summary.is_empty() {
+        "Automation".to_owned()
+    } else {
+        format!("Automation: {summary}")
+    };
+
+    let toggle_id = id.to_owned();
+    let mut header = row()
+        .key(format!("automation-toggle/{id}"))
+        .role("button")
+        .label(header_label)
+        .tab_stop(k)
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(16.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState| s.toggle_automation_message(&toggle_id))
+        .child(icon(&ICON_ALARM_CLOCK, 14.0).color(c.text_muted))
+        .child(
+            text("Automation")
+                .font(k.ty.ui_medium)
+                .color(c.text_muted)
+                .shrink_by(0.0),
+        );
+    if expanded {
+        header = header.w_full();
+    }
+    if !summary.is_empty() {
+        let mut summary_el = text(summary.to_owned())
+            .shrink()
+            .min_w(0.0)
+            .font(k.ty.ui)
+            .color(c.text_base)
+            .truncate();
+        if expanded {
+            summary_el = summary_el.grow(1.0);
+        }
+        header = header.child(summary_el);
+    } else if expanded {
+        header = header.child(el().grow(1.0));
+    }
+    header = header.child(
+        icon(
+            if expanded {
+                &ICON_CHEVRON_UP
+            } else {
+                &ICON_CHEVRON_DOWN
+            },
+            12.0,
+        )
+        .color(c.text_muted)
+        .shrink_by(0.0),
+    );
+
+    let bubble_max_w = 580.0;
+    let mut bubble = col()
+        .key("user-bubble")
+        .shrink()
+        .min_w(0.0)
+        .max_w(bubble_max_w)
+        .radius(16.0)
+        .fill(c.layer_02)
+        .child(header);
+    if expanded {
+        bubble = bubble.w_full();
+        let bubble_md_w = (feed.width.min(bubble_max_w) - 24.0).max(160.0);
+        let mut body_col = col().w_full().min_w(0.0).px(12.0).pb(12.0).gap(8.0);
+        if !attachments.is_empty() {
+            let mut att_row = row()
+                .min_w(0.0)
+                .gap(8.0)
+                .scroll_x()
+                .scroll_edge_fade(SCROLL_FADE);
+            for att in attachments {
+                att_row = att_row.child(render_message_attachment_chip(s, att, k));
+            }
+            att_row = att_row.child(el().grow(1.0));
+            body_col = body_col.child(att_row);
+        }
+        for (idx, note) in notes.iter().enumerate() {
+            body_col = body_col.child(sent_line_note(
+                s,
+                owner,
+                (id, idx),
+                note,
+                find.as_ref(),
+                bubble_md_w,
+                k,
+            ));
+        }
+        let segments = if cleaned.trim().is_empty() {
+            Vec::new()
+        } else {
+            split_message_with_citations(cleaned)
+        };
+        if !segments.is_empty() {
+            let mut cit_idx = 0usize;
+            for (seg_idx, seg) in segments.into_iter().enumerate() {
+                match seg {
+                    UserMessageSegment::Citation(citation) => {
+                        body_col = body_col.child(render_user_citation_embed(
+                            s,
+                            owner,
+                            id,
+                            cit_idx,
+                            &citation,
+                            find.as_ref(),
+                            bubble_md_w,
+                            k,
+                        ));
+                        cit_idx += 1;
+                    }
+                    UserMessageSegment::Text(seg_text) => {
+                        if seg_text.trim().is_empty() {
+                            continue;
+                        }
+                        let md_key = if seg_idx == 0 {
+                            id.to_owned()
+                        } else {
+                            format!("{id}-s{seg_idx}")
+                        };
+                        body_col = body_col.child(user_text_or_markdown(
+                            s,
+                            owner,
+                            MarkdownId {
+                                item: id,
+                                key: &md_key,
+                            },
+                            None,
+                            &seg_text,
+                            find.as_ref(),
+                            bubble_md_w,
+                            k,
+                        ));
+                    }
+                }
+            }
+        }
+        if !find_reveals {
+            body_col = body_col
+                .max_h(384.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(SCROLL_FADE);
+        }
+        bubble = bubble.child(body_col);
+    }
+
+    let mut stack = col().shrink().min_w(0.0).items_end().gap(4.0);
+    if expanded {
+        stack = stack.w_full().max_w(bubble_max_w);
+    }
+    if is_steered {
+        stack = stack.child(
+            row()
+                .key(format!("msg-steer/{id}"))
+                .px(4.0)
+                .gap(4.0)
+                .center_y()
+                .child(text("↪ Steer").font(k.ty.small).color(c.text_faint)),
+        );
+    }
+    stack = stack.child(bubble);
+
+    if expanded {
+        let copy_id = id.to_owned();
+        let copy_owner = owner.map(str::to_owned);
+        let mut meta_row = row()
+            .key(format!("msg-meta/{id}"))
+            .h(18.0)
+            .px(4.0)
+            .gap(8.0)
+            .center_y();
+        if let Some(task_id) = auto.scheduled_task_id.clone() {
+            meta_row = meta_row.child(
+                row()
+                    .key(format!("automation-open/{id}"))
+                    .role("button")
+                    .label("Open automation")
+                    .tab_stop(k)
+                    .h(18.0)
+                    .px(4.0)
+                    .radius(4.0)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_scheduled_task(&task_id, tx);
+                    })
+                    .child(
+                        text("Open automation")
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        if !clock_time.is_empty() {
+            meta_row = meta_row.child(text(clock_time.to_owned()).font(k.ty.small).color(c.text_faint));
+        }
+        meta_row = meta_row.child(
+            row()
+                .key(format!("msg-copy/{id}"))
+                .role("button")
+                .label("Copy message")
+                .h(18.0)
+                .px(4.0)
+                .gap(3.0)
+                .radius(4.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(body) =
+                        lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
+                    {
+                        let copy_text =
+                            assistant_citations_to_plain_text(&clean_user_message_text(body));
+                        tx.copy(copy_text);
+                        s.mark_message_copied(copy_id.clone());
+                    }
+                })
+                .child(icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 11.5).color(
+                    if copied { c.success.fg } else { c.text_faint },
+                )),
+        );
+        stack = stack.child(meta_row);
+    }
+
+    track_timeline_hover(
+        row()
+            .key(format!("item/{id}"))
+            .w_full()
+            .min_w(0.0)
+            .justify_end()
+            .py(2.0),
+        id,
+    )
+    .child(stack)
+}
+
 pub(super) fn render_timeline_item_content(
     s: &AppState,
     feed: Feed<'_>,
@@ -693,6 +987,7 @@ pub(super) fn render_timeline_item_content(
             text: body,
             attachments,
             timestamp,
+            automation,
         } => {
             let (notes, typed) = split_line_notes(body);
             let cleaned = clean_user_message_text(&typed);
@@ -701,6 +996,23 @@ pub(super) fn render_timeline_item_content(
                 || s.steered_message_ids.contains(message_id);
             let copied = s.copied_message_id.as_deref() == Some(id.as_str());
             let clock_time = format_message_clock_time(timestamp);
+
+            if let Some(auto) = automation.as_deref() {
+                return render_automation_message_row(
+                    s,
+                    feed,
+                    owner.as_deref(),
+                    id,
+                    auto,
+                    &notes,
+                    &cleaned,
+                    attachments,
+                    &clock_time,
+                    is_steered,
+                    copied,
+                    k,
+                );
+            }
 
             let segments = if cleaned.trim().is_empty() {
                 Vec::new()

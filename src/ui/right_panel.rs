@@ -962,6 +962,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                         title.as_str(),
                         shell.map(|t| t.title.as_str()),
                         shell.is_some_and(ThreadShell::is_busy),
+                        shell.is_some_and(|t| s.is_side_chat_done_unseen(t)),
                     )
                         .hash(&mut vh);
                 }
@@ -1018,6 +1019,15 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 Placement::Bottom,
             );
 
+            let side_chat_tid = match &surf.kind {
+                RightPanelSurfaceKind::SideChat { thread_id, .. } => Some(thread_id.clone()),
+                _ => None,
+            };
+            let is_side_chat_unread = side_chat_tid
+                .as_deref()
+                .and_then(|tid| s.thread_by_id(tid))
+                .is_some_and(|t| s.is_side_chat_done_unseen(t));
+
             let mut tab_btn = row()
                 .key(format!("rp-tab/{}", surf.id))
                 .role("button")
@@ -1038,7 +1048,18 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.right_panel_activate_surface(&id_act);
                     s.apply_pending_layout_effects(tx);
-                })
+                });
+            if let Some(side_ctx) = side_chat_tid {
+                tab_btn = tab_btn.on_secondary_press(move |s: &mut AppState, p, tx| {
+                    crate::ui::native_menus::open_side_chat_context_menu(
+                        s,
+                        side_ctx.clone(),
+                        p,
+                        tx,
+                    );
+                });
+            }
+            tab_btn = tab_btn
                 .child(icon(ic, 12.0).color(if is_active {
                     ic_color
                 } else {
@@ -1059,6 +1080,8 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 );
             if is_busy {
                 tab_btn = tab_btn.child(status_dot(c.text_accent));
+            } else if is_side_chat_unread {
+                tab_btn = tab_btn.child(status_dot(c.success.fg));
             }
             tab_btn = tab_btn.child(close_tab_btn);
             tabs_strip = tabs_strip.child(tab_btn);

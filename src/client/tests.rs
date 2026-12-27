@@ -2342,3 +2342,42 @@ fn evicted_thread_and_side_thread_reload_fetch_full_snapshot_without_stale_after
 
     drop(bridge);
 }
+
+#[test]
+fn fetch_asset_commands_emit_failure_when_worker_disconnected() {
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::FetchAssetHtml {
+        attachment_id: "att-offline-html".to_owned(),
+        file_name: "report.html".to_owned(),
+    });
+    bridge.send(ClientCommand::FetchAssetImage {
+        cache_key: "img-offline".to_owned(),
+        resource: json!({ "_tag": "attachment", "attachmentId": "img-offline" }),
+    });
+    let mut saw_html_fail = false;
+    let mut saw_img_fail = false;
+    poll_bridge_until(&bridge, Duration::from_secs(3), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            match ev {
+                ClientEvent::AssetHtmlFailed { attachment_id, .. }
+                    if attachment_id == "att-offline-html" =>
+                {
+                    saw_html_fail = true;
+                }
+                ClientEvent::AssetImageFailed { cache_key, .. } if cache_key == "img-offline" => {
+                    saw_img_fail = true;
+                }
+                _ => {}
+            }
+        }
+        saw_html_fail && saw_img_fail
+    });
+    assert!(
+        saw_html_fail,
+        "FetchAssetHtml while disconnected must emit AssetHtmlFailed instead of dropping silently"
+    );
+    assert!(
+        saw_img_fail,
+        "FetchAssetImage while disconnected must emit AssetImageFailed instead of dropping silently"
+    );
+}

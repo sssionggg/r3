@@ -906,6 +906,7 @@ pub(super) fn lab_thread_card(
             let sc_is_last = sc_idx + 1 == sc_total;
             let sc_press = sc_id.clone();
             let sc_hover = sc_id.clone();
+            let sc_ctx = sc_id.clone();
             nested = nested.child(tree_branch_row(
                 row()
                     .key(format!("sidebar-side-chat/{sc_id}"))
@@ -958,6 +959,14 @@ pub(super) fn lab_thread_card(
                             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 s.open_side_chat_from_sidebar(&sc_id);
                                 s.apply_pending_layout_effects(tx);
+                            })
+                            .on_secondary_press(move |s: &mut AppState, p, tx| {
+                                crate::ui::native_menus::open_side_chat_context_menu(
+                                    s,
+                                    sc_ctx.clone(),
+                                    p,
+                                    tx,
+                                );
                             })
                             .child(icon(&ICON_COMPOSE, 11.0).color(if sc_active {
                                 c.text_base

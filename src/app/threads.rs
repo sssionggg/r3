@@ -701,6 +701,7 @@ impl AppState {
             text,
             attachments,
             timestamp: "now".to_owned(),
+            automation: None,
         }
     }
 
@@ -1055,6 +1056,7 @@ impl AppState {
                         text: prompt.clone(),
                         attachments: Vec::new(),
                         timestamp: "now".to_owned(),
+                        automation: None,
                     },
                     TimelineItem::AssistantMessage {
                         id: format!("a-{id}"),
@@ -1257,7 +1259,6 @@ impl AppState {
         self.sync_right_panel_pane();
         self.item_details.clear_in_diff();
         self.mark_diff_dirty();
-        self.prefetch_thread_media(&thread_id);
         self.ensure_active_workspace_snapshot(false);
         let is_local_draft = self.draft_threads.contains(&thread_id);
         let cached_seq = if !is_local_draft {
@@ -1280,6 +1281,8 @@ impl AppState {
         if self.timelines.contains_key(&thread_id) {
             self.touch_timeline_lru(&thread_id);
             self.prune_timelines();
+            self.prefetch_thread_media(&thread_id);
+            self.ensure_scheduled_tasks_for_timeline(&thread_id);
         }
         if self.connection.is_live() && !is_local_draft {
             if !self.timelines.contains_key(&thread_id) {

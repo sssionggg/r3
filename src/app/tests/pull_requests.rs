@@ -607,6 +607,7 @@ fn wide_markdown_table_scrolls_horizontally_with_bottom_scrollbar() {
                 text: "Compare regions".to_owned(),
                 attachments: Vec::new(),
                 timestamp: String::new(),
+                automation: None,
             },
             crate::protocol::TimelineItem::AssistantMessage {
                 id: "a-tbl".to_owned(),

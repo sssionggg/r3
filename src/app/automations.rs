@@ -185,7 +185,7 @@ impl TaskForm {
         form
     }
 
-    fn task_id(&self) -> Option<&str> {
+    pub(crate) fn task_id(&self) -> Option<&str> {
         self.editing.as_deref().map(|task| task.id.as_str())
     }
 
@@ -456,6 +456,25 @@ impl AppState {
         self.open_task_form(Some(id));
     }
 
+    /// Switches to the Automations tab and opens the editor for `id` (or queues it until the
+    /// scheduled task list finishes loading).
+    pub fn open_scheduled_task(&mut self, id: &str, tx: &mut rune::Tx) {
+        self.pending_open_scheduled_task = Some(id.to_owned());
+        self.switch_tab(WorkspaceTab::Automations);
+        if self.scheduled_tasks.iter().any(|t| t.id == id) {
+            self.pending_open_scheduled_task = None;
+            if self.can("orchestration:operate") {
+                self.edit_scheduled_task(id);
+                self.apply_pending_layout_effects(tx);
+                tx.scroll_into_view("sched-new-form");
+            } else {
+                tx.scroll_into_view(format!("sched-{id}"));
+            }
+        } else if self.scheduled_tasks_feed != FeedState::Ready {
+            self.refresh_automations();
+        }
+    }
+
     fn open_task_form(&mut self, id: Option<&str>) {
         let is_shown = self.new_task.task_id() == id;
         if self.new_task.saving && !is_shown {
@@ -687,9 +706,17 @@ impl AppState {
         self.scheduled_tasks = loaded.tasks;
         self.scheduled_tasks_zone = loaded.time_zone;
         self.scheduled_tasks_feed = FeedState::Ready;
+        self.scheduled_tasks_subscribed = true;
         let tasks = &self.scheduled_tasks;
         self.task_drafts
             .retain(|id, _| id.as_ref().is_none_or(|id| tasks.iter().any(|t| &t.id == id)));
+        if let Some(pending_id) = self.pending_open_scheduled_task.take()
+            && self.active_tab == WorkspaceTab::Automations
+            && self.can("orchestration:operate")
+            && self.scheduled_tasks.iter().any(|t| t.id == pending_id)
+        {
+            self.edit_scheduled_task(&pending_id);
+        }
     }
 
     /// Answers a workflow's question. A choice that needs a reason asks for one first.
@@ -787,7 +814,9 @@ impl AppState {
         self.workflow_replies.clear();
         self.scheduled_tasks.clear();
         self.scheduled_tasks_feed = FeedState::Loading;
+        self.scheduled_tasks_subscribed = false;
         self.scheduled_tasks_zone = None;
+        self.pending_open_scheduled_task = None;
         self.starting_tasks.clear();
     }
 

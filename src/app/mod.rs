@@ -542,12 +542,17 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
+    /// Whether `SubscribeScheduledTasks` has already been requested for the current connection.
+    pub(super) scheduled_tasks_subscribed: bool,
     /// The time zone the server reads a task's time of day in.
     pub scheduled_tasks_zone: Option<String>,
     /// Tasks the server was asked to run right now, until it answers.
     pub starting_tasks: HashSet<String>,
     /// Whether the form for a task shows on the Automations page.
     pub new_task_form_open: bool,
+    /// Task id requested via an inline automation bubble's "Open automation" link while waiting
+    /// for `scheduled_tasks` to finish loading.
+    pub(super) pending_open_scheduled_task: Option<String>,
     pub new_task: TaskForm,
     /// Other forms that were left with something in them, by their task. A new one has no task.
     task_drafts: HashMap<Option<String>, TaskForm>,
@@ -946,6 +951,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub commands_read_live: HashSet<String>,
     pub expanded_work_groups: HashSet<String>,
     pub expanded_todos: HashSet<String>,
+    /// Automation user-message rows expanded in the timeline (folded by default).
+    pub expanded_automation_messages: HashSet<String>,
     /// Commands that show all of their output, not only its first and last lines.
     pub expanded_command_outputs: HashSet<String>,
     /// What open rows show that the server sends only when asked.
@@ -1678,6 +1685,8 @@ impl AppState {
         if self.timelines.contains_key(thread_id) {
             self.touch_timeline_lru(thread_id);
             self.prune_timelines();
+            self.prefetch_thread_media(thread_id);
+            self.ensure_scheduled_tasks_for_timeline(thread_id);
         }
         let needs_loading = force_snapshot || !self.timelines.contains_key(thread_id);
         let sent = self.send_live(ClientCommand::SubscribeSideThread {
@@ -1867,10 +1876,8 @@ impl AppState {
             self.attachment_preview_order.clear();
             self.attachment_raw_bytes.clear();
             self.attachment_raw_order.clear();
-            self.requested_asset_previews.clear();
             self.html_views.clear();
             self.html_view_order.clear();
-            self.requested_html_artifacts.clear();
             self.image_lightbox = None;
             self.bump_panel_net_rev();
             self.alerts.forget_threads_but(&self.thread_ids_elsewhere());
@@ -1893,11 +1900,16 @@ impl AppState {
             self.expanded_side_chat_parents.clear();
             self.expanded_reasoning.clear();
             self.expanded_todos.clear();
+            self.expanded_automation_messages.clear();
+            self.pending_open_scheduled_task = None;
             self.code_block_wrap_overrides.clear();
             self.observed_completed_at.clear();
             self.thread_completed_unseen.clear();
             self.panel_access.reset_server_jobs();
         }
+        self.requested_asset_previews.clear();
+        self.requested_html_artifacts.clear();
+        self.media_prefetched_rev.clear();
         self.lose_browser_page();
         self.scoped_project_id = None;
         self.project_scope_menu_open = false;
@@ -2189,6 +2201,7 @@ impl AppState {
                 }
             }
         }
+        let mut evicted_any = false;
         for evict in candidates {
             if unbacked_count <= max_unbacked && unbacked_bytes <= max_bytes {
                 break;
@@ -2199,7 +2212,11 @@ impl AppState {
                     .saturating_sub(view.loaded_html.as_ref().map_or(0, String::len));
                 self.html_view_order.retain(|id| id != &evict);
                 self.requested_html_artifacts.remove(&evict);
+                evicted_any = true;
             }
+        }
+        if evicted_any {
+            self.media_prefetched_rev.clear();
         }
     }
 
@@ -3785,5 +3802,47 @@ impl AppState {
 
     pub fn toggle_todo(&mut self, id: &str) {
         toggle_set(&mut self.expanded_todos, id);
+    }
+
+    pub fn toggle_automation_message(&mut self, id: &str) {
+        toggle_set(&mut self.expanded_automation_messages, id);
+    }
+
+    /// Returns the display title of a scheduled task by id, if loaded and non-empty.
+    pub fn scheduled_task_title(&self, task_id: &str) -> Option<&str> {
+        self.scheduled_tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .map(|t| t.title.trim())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Subscribes to scheduled tasks on demand when an open timeline contains an automation
+    /// message so its folded header can display the automation's title (matching Electron's
+    /// `useScheduledTaskTitle`).
+    pub fn ensure_scheduled_tasks_for_timeline(&mut self, thread_id: &str) {
+        if !self.connection.is_live()
+            || self.bridge.is_none()
+            || self.scheduled_tasks_subscribed
+            || self.scheduled_tasks_feed == FeedState::Ready
+        {
+            return;
+        }
+        let has_automation_task = self.timelines.get(thread_id).is_some_and(|items| {
+            items.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItem::UserMessage {
+                        automation: Some(auto),
+                        ..
+                    } if auto.scheduled_task_id.is_some()
+                )
+            })
+        });
+        if has_automation_task {
+            self.scheduled_tasks_subscribed = true;
+            self.scheduled_tasks_feed = FeedState::Loading;
+            self.send_live(ClientCommand::SubscribeScheduledTasks);
+        }
     }
 }

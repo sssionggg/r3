@@ -255,6 +255,151 @@ fn html_views_cap_unbacked_views_and_pin_active_thread_artifacts() {
 }
 
 #[test]
+fn html_artifact_fetches_when_hydrated_from_cache_evicted_or_reconnected() {
+    let (mut state, sent) = super::harness::live();
+    state.html_views.clear();
+    state.html_view_order.clear();
+    state.requested_html_artifacts.clear();
+    state.media_prefetched_rev.clear();
+
+    let html_item = |att_id: &str, title: &str| TimelineItem::HtmlArtifact {
+        id: format!("item-{att_id}"),
+        attachment_id: att_id.to_owned(),
+        title: title.to_owned(),
+        height: 280.0,
+    };
+
+    let fetch_html_ids = |rx: &std::sync::mpsc::Receiver<crate::client::ClientCommand>| -> Vec<String> {
+        super::harness::commands(rx)
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                crate::client::ClientCommand::FetchAssetHtml { attachment_id, .. } => {
+                    Some(attachment_id)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Selecting a thread whose timeline is hydrated from `cached_thread_pages` (hover/idle
+    //    prefetch or disk cache) must immediately dispatch FetchAssetHtml even if the server's
+    //    incremental cursor replay produces zero new events.
+    let cached_tid = "thr-cached-html".to_owned();
+    let mut cached_thr = test_thread(&cached_tid, "proj-1", "Cached HTML thread");
+    cached_thr.status = "completed".to_owned();
+    state.threads.push(cached_thr);
+    state.store_cached_thread_page(
+        cached_tid.clone(),
+        Arc::new(CachedThreadPage {
+            snapshot_sequence: 42,
+            items: vec![html_item("att-cached-1", "Benchmark Report")],
+            ..Default::default()
+        }),
+    );
+    super::harness::forget(&sent);
+
+    state.select_thread(cached_tid.clone());
+    assert!(state.timelines.contains_key(&cached_tid));
+    assert_eq!(
+        fetch_html_ids(&sent),
+        vec!["att-cached-1".to_owned()],
+        "selecting a cache-hydrated thread must fetch its HTML artifact immediately"
+    );
+    assert!(state.html_views.contains_key("att-cached-1"));
+    assert!(state.requested_html_artifacts.contains("att-cached-1"));
+
+    // Receiving AssetHtmlLoaded clears requested_html_artifacts and populates loaded_html.
+    state.apply_event(ClientEvent::AssetHtmlLoaded {
+        attachment_id: "att-cached-1".to_owned(),
+        html: "<div>ok</div>".to_owned(),
+    });
+    assert!(!state.requested_html_artifacts.contains("att-cached-1"));
+    assert!(
+        state
+            .html_views
+            .get("att-cached-1")
+            .and_then(|v| v.loaded_html.as_deref())
+            == Some("<div>ok</div>")
+    );
+
+    // 2. Switching away, evicting off-screen HTML views, and returning to the still-hydrated
+    //    thread must re-dispatch FetchAssetHtml instead of getting stuck on "Loading preview…".
+    let other_tid = state.threads[0].id.clone();
+    state.select_thread(other_tid.clone());
+    state.prune_html_views(None, 0, 0);
+    assert!(!state.html_views.contains_key("att-cached-1"));
+    super::harness::forget(&sent);
+
+    state.select_thread(cached_tid.clone());
+    assert_eq!(
+        fetch_html_ids(&sent),
+        vec!["att-cached-1".to_owned()],
+        "returning to a thread whose HTML view was evicted must re-fetch the artifact"
+    );
+
+    // 3. Subscribing a cache-hydrated side chat must also fetch its HTML artifact.
+    let side_tid = "thr-side-html".to_owned();
+    let mut side_thr = test_thread(&side_tid, "proj-1", "Side HTML");
+    side_thr.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        parent_thread_id: Some(cached_tid.clone()),
+        root_thread_id: Some(cached_tid.clone()),
+        side_chat: Some(true),
+        ..Default::default()
+    }));
+    state.threads.push(side_thr);
+    state.store_cached_thread_page(
+        side_tid.clone(),
+        Arc::new(CachedThreadPage {
+            snapshot_sequence: 7,
+            items: vec![html_item("att-side-1", "Side Chart")],
+            ..Default::default()
+        }),
+    );
+    super::harness::forget(&sent);
+
+    state.open_side_chat_from_sidebar(&side_tid);
+    assert_eq!(
+        fetch_html_ids(&sent),
+        vec!["att-side-1".to_owned()],
+        "opening a cache-hydrated side chat must fetch its HTML artifact"
+    );
+
+    // 4. A transient failure while offline/reconnecting recovers automatically on WsStatus(true),
+    //    and same-environment reconnect resets stale requested_html_artifacts / media_prefetched_rev.
+    state.apply_event(ClientEvent::AssetHtmlFailed {
+        attachment_id: "att-side-1".to_owned(),
+        error: "disconnected".to_owned(),
+    });
+    assert!(state.html_views["att-side-1"].error.is_some());
+    state.apply_event(ClientEvent::WsStatus(false));
+    super::harness::forget(&sent);
+
+    state.apply_event(ClientEvent::WsStatus(true));
+    let retried = fetch_html_ids(&sent);
+    assert!(
+        retried.iter().any(|id| id == "att-side-1"),
+        "WsStatus(true) must clear transient errors and retry open HTML artifacts, got {retried:?}"
+    );
+    assert!(state.html_views["att-side-1"].error.is_none());
+
+    state.requested_html_artifacts.insert("att-stale".to_owned());
+    state.requested_asset_previews.insert("img-stale".to_owned());
+    state.reset_server_session_state(true);
+    assert!(
+        state.requested_html_artifacts.is_empty(),
+        "same-environment session reset must clear in-flight HTML requests"
+    );
+    assert!(
+        state.requested_asset_previews.is_empty(),
+        "same-environment session reset must clear in-flight image requests"
+    );
+    assert!(
+        state.media_prefetched_rev.is_empty(),
+        "same-environment session reset must clear media_prefetched_rev"
+    );
+}
+
+#[test]
 fn file_editor_stays_empty_on_view_clears_on_close_and_recaps_clear_on_modal_switch() {
     let mut state = AppState::new_with_fixtures();
     let cwd = state
