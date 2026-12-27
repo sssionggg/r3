@@ -818,11 +818,13 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     assert!(shows(&rt, "rail-server"));
     assert!(shows_text(&rt, "2"));
 
-    // 2. Toolbar environment switcher switches directly to STUDIO with 0 reconnects!
-    assert!(shows(&rt, "toolbar-env-switcher"));
-    click(&mut rt, "toolbar-env-switcher");
-    assert!(shows(&rt, &format!("toolbar-env-opt/{STUDIO_ID}")));
-    click(&mut rt, &format!("toolbar-env-opt/{STUDIO_ID}"));
+    // 2. Toolbar stays clean (no redundant toolbar environment switcher pill); focusing STUDIO
+    //    directly hot-swaps with 0 reconnects.
+    assert!(!shows(&rt, "toolbar-env-switcher"));
+    rt.update(|s, _| {
+        assert!(s.focus_environment(STUDIO_ID, None));
+    });
+    settle(&mut rt);
     assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
     assert!(
         !commands(&local_sent)

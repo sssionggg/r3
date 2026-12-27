@@ -501,7 +501,6 @@ pub struct ConnectedEnvSummary {
     pub peer_links_error: Option<String>,
     pub project_count: usize,
     pub thread_count: usize,
-    pub waiting_count: usize,
 }
 
 impl AppState {
@@ -1184,50 +1183,6 @@ impl AppState {
         true
     }
 
-    /// Handles clicking an environment row in the toolbar switcher popover: focuses live
-    /// environments instantaneously, wakes/reconnects offline enabled ones, or notifies clearly
-    /// when connecting, disabled, or refused.
-    pub fn select_toolbar_environment(&mut self, env_id: &str) {
-        if self.focus_environment(env_id, None) {
-            return;
-        }
-        let summary = self
-            .connected_environment_summaries()
-            .into_iter()
-            .find(|e| e.environment_id == env_id);
-        let Some(env) = summary else { return };
-        if !env.enabled {
-            self.set_notice_banner(format!(
-                "{} is disabled. Enable it in Settings → Environments.",
-                env.label
-            ));
-            return;
-        }
-        match env.reach {
-            Reach::Connecting => {
-                self.set_notice_banner(format!("Still connecting to {}…", env.label));
-            }
-            Reach::Offline => {
-                if let Some(server) = self.other_servers.get_mut_pub(env_id)
-                    && let Some(bridge) = server.bridge.as_ref()
-                {
-                    bridge.send(ClientCommand::WakeProbe);
-                } else {
-                    self.wake_other_servers();
-                }
-                self.set_notice_banner(format!("Reconnecting to {}…", env.label));
-            }
-            Reach::Refused(_) => {
-                self.set_notice_banner(format!(
-                    "{} needs attention — sign in or re-approve in Connect.",
-                    env.label
-                ));
-                self.open_modal(ActiveModal::Connect);
-            }
-            Reach::Live => {}
-        }
-    }
-
     /// Switches which connected environment a new draft thread targets (Electron
     /// `BranchToolbarEnvironmentSelector` parity), preflighting write permissions, discarding the
     /// empty draft on the source environment, stripping server-scoped context handles, and
@@ -1378,11 +1333,6 @@ impl AppState {
                 ConnectionState::Connecting(_) => Reach::Connecting,
                 _ => Reach::Offline,
             };
-            let waiting_count = self
-                .threads
-                .iter()
-                .filter(|t| t.is_in_inbox() && t.is_waiting_on_user())
-                .count();
             out.push(ConnectedEnvSummary {
                 environment_id: id,
                 label: if self.environment.label.trim().is_empty() {
@@ -1406,7 +1356,6 @@ impl AppState {
                 peer_links_error: self.peer_links_error.clone(),
                 project_count: self.projects.len(),
                 thread_count: self.threads.iter().filter(|t| t.is_listed()).count(),
-                waiting_count,
             });
         }
 
@@ -1421,11 +1370,6 @@ impl AppState {
                 .iter()
                 .find(|e| e.environment_id == server.id);
             let is_local = cat.is_some_and(|c| c.is_local);
-            let waiting_count = server
-                .threads
-                .iter()
-                .filter(|t| t.is_in_inbox() && t.is_waiting_on_user())
-                .count();
             let mk = cat
                 .and_then(|c| c.machine_kind.clone())
                 .filter(|s| !s.is_empty())
@@ -1447,7 +1391,6 @@ impl AppState {
                 peer_links_error: server.live.peer_links_error.clone(),
                 project_count: server.projects.len(),
                 thread_count: server.threads.iter().filter(|t| t.is_listed()).count(),
-                waiting_count,
             });
         }
 
@@ -1476,7 +1419,6 @@ impl AppState {
                 peer_links_error: None,
                 project_count: 0,
                 thread_count: 0,
-                waiting_count: 0,
             });
         }
 

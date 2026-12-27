@@ -462,8 +462,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     let card_shown = has_card && s.thread_card_shown();
     let terminal_active = on_threads_page && s.terminal_host().is_some();
     let has_right_panel = on_threads_page && s.has_right_panel_page();
-    let live_env_count = s.live_environment_count();
-    let active_env_label = s.environment.label.clone();
 
     let trailing_ver = {
         let mut th = theme::FastHasher::new();
@@ -479,12 +477,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         card_shown.hash(&mut th);
         terminal_active.hash(&mut th);
         has_right_panel.hash(&mut th);
-        live_env_count.hash(&mut th);
-        active_env_label.hash(&mut th);
-        s.connection.is_live().hash(&mut th);
-        s.other_servers.list().is_empty().hash(&mut th);
-        s.toolbar_env_menu_open.hash(&mut th);
-        s.other_servers.rev().hash(&mut th);
         if has_card {
             let can_term = s.can("terminal:operate");
             can_term.hash(&mut th);
@@ -599,64 +591,10 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 .children(script_button(s, width, k))
                 .child(theme::v_hairline(k).key("toolbar-actions-div").h(16.0).mx(6.0))
         });
-        let show_env_switcher = live_env_count > 1
-            || (live_env_count > 0
-                && (!s.connection.is_live() || !s.other_servers.list().is_empty()));
-        let env_switcher = show_env_switcher.then(|| {
-            let pill_label = if !active_env_label.trim().is_empty() {
-                active_env_label.clone()
-            } else {
-                format!("{live_env_count} live")
-            };
-            let dot_col = if s.connection.is_live() {
-                c.success.fg
-            } else {
-                c.warning.fg
-            };
-            icon_tooltip(
-                row()
-                    .role("button")
-                    .tab_stop(k)
-                    .label(format!("Active environment: {pill_label}"))
-                    .h(CONTROL_H_TOOLBAR)
-                    .mr(4.0)
-                    .px(8.0)
-                    .gap(5.0)
-                    .radius(k.radius.sm)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .fill(if s.toolbar_env_menu_open {
-                        c.layer_02
-                    } else if dark {
-                        c.layer_01.alpha(0.75)
-                    } else {
-                        c.layer_01
-                    })
-                    .border(1.0, c.border_weak)
-                    .hover_fill(c.layer_02)
-                    .on_press(|s: &mut AppState| {
-                        s.toolbar_env_menu_open = !s.toolbar_env_menu_open;
-                    })
-                    .child(status_dot(dot_col))
-                    .child(
-                        text(pill_label.clone())
-                            .max_w(130.0)
-                            .font(theme::meta_font(k))
-                            .color(c.text_base)
-                            .truncate(),
-                    )
-                    .child(icon(&theme::ICON_CHEVRON_DOWN, 11.0).color(c.icon_muted)),
-                "toolbar-env-switcher",
-                format!("{pill_label} ({live_env_count} live)"),
-                None,
-                Placement::Bottom,
-            )
-        });
         let trailing_group = row()
             .shrink_by(0.0)
             .gap(2.0)
             .center_y()
-            .children(env_switcher)
             .child(icon_tooltip(
                 palette_trigger,
                 "palette-toggle",
@@ -1545,7 +1483,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     timeline::mount_minimap_hover_card(s, &k, &mut layer);
     timeline::mount_draft_hero_base_popover(s, &k, &mut layer);
     timeline::mount_draft_hero_env_popover(s, &k, &mut layer);
-    environments_map::mount_toolbar_env_popover(s, &k, &mut layer);
     mount_icon_tooltip(s, &k, &mut layer);
     if let Some(req) = &s.fallback_popup_menu {
         let _ = rune_kit::Menu::from_popup_menu(

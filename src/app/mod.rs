@@ -294,7 +294,6 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// When true, Connect modal adds a new environment alongside currently connected environments.
     pub connect_additive_mode: bool,
     pub draft_hero_env_menu_open: bool,
-    pub toolbar_env_menu_open: bool,
     pub providers: crate::tracked::TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
     pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
