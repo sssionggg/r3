@@ -1604,7 +1604,7 @@ pub fn switch_kit(k: &Kit) -> std::rc::Rc<Kit> {
 /// An on/off setting. `label` is what it turns on, for screen readers: the row beside it already
 /// says so in text.
 pub fn toggle(
-    key: &'static str,
+    key: impl rune::IntoMemoKey,
     label: impl Into<String>,
     on: bool,
     on_toggle: impl Fn(&mut AppState) + 'static,

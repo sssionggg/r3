@@ -1247,6 +1247,10 @@ pub enum ActiveModal {
     ApprovalsInbox,
     /// Typing a time to snooze until.
     CustomSnooze,
+    /// Linking one environment to another (`peerLinks.link`).
+    LinkEnvironment,
+    /// Linking several environments together in a mesh (`Link several…`).
+    LinkSeveral,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

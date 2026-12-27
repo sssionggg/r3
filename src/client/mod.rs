@@ -55,16 +55,23 @@ pub struct ServerBridge {
 impl ServerBridge {
     /// A bridge for the server that is open in the app.
     pub fn spawn() -> Self {
-        Self::spawn_following(false)
+        Self::spawn_with_mode(false, false)
     }
 
-    /// A bridge that only follows a server's list of threads, for one that isn't open. It takes
-    /// changes to threads as well, and nothing else.
+    /// A full bridge for a simultaneously connected background environment: subscribes to config,
+    /// shell, PR refreshes, terminals, and browser, while skipping initial thread preload and using
+    /// a relaxed idle socket read timeout until focused.
+    #[cfg(not(test))]
+    pub fn spawn_background() -> Self {
+        Self::spawn_with_mode(false, true)
+    }
+
+    #[cfg(test)]
     pub fn follow_threads() -> Self {
-        Self::spawn_following(true)
+        Self::spawn_with_mode(true, false)
     }
 
-    fn spawn_following(only_threads: bool) -> Self {
+    fn spawn_with_mode(only_threads: bool, background: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCommand>();
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>();
         let (wake_tx, wake_rx) = socket_wake_pair();
@@ -72,7 +79,11 @@ impl ServerBridge {
         let waker: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let worker_waker = Arc::clone(&waker);
 
-        let sink = EventSink { only_threads, ..EventSink::new(event_tx, worker_waker) };
+        let sink = EventSink {
+            only_threads,
+            background,
+            ..EventSink::new(event_tx, worker_waker)
+        };
 
         let worker = thread::Builder::new()
             .name("t3-rune-net".to_owned())
@@ -285,6 +296,8 @@ pub(super) enum PendingRpc {
     GuestShareCreated { thread_id: String },
     CloseGuestShare { thread_id: String },
     PeerLinks,
+    LinkPeerEnvironment { request_id: u64 },
+    UnlinkPeerEnvironment { environment_id: String },
     PullRequests {
         state: String,
         project_id: Option<String>,
@@ -370,6 +383,8 @@ pub(super) struct Session {
     pub(super) ws: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
     /// Only the list of threads is followed.
     pub(super) only_threads: bool,
+    /// Full session currently running in the background (unfocused environment).
+    pub(super) background: bool,
     pub(super) next_req_id: u64,
     pub(super) config_sub_id: Option<String>,
     pub(super) config_sub_can_fallback_deltas: bool,
@@ -535,6 +550,8 @@ impl Session {
         self.last_activity_at = now;
         self.ws_read_timeout = if self.only_threads {
             Duration::from_millis(100)
+        } else if self.background {
+            Duration::from_millis(50)
         } else {
             Duration::from_millis(5)
         };
@@ -547,11 +564,29 @@ impl Session {
     pub(super) fn note_ws_activity(&mut self) {
         self.last_activity_at = Instant::now();
         if !self.only_threads
+            && !self.background
             && self.ws_read_timeout != Duration::from_millis(5)
             && let Some(ws) = self.ws.as_ref()
         {
             set_read_timeout(ws, Duration::from_millis(5));
             self.ws_read_timeout = Duration::from_millis(5);
+        }
+    }
+
+    pub(super) fn set_background_mode(&mut self, background: bool) {
+        self.background = background;
+        let desired = if self.only_threads {
+            Duration::from_millis(100)
+        } else if background {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(5)
+        };
+        if self.ws_read_timeout != desired
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_read_timeout(ws, desired);
+            self.ws_read_timeout = desired;
         }
     }
 
@@ -1194,6 +1229,8 @@ pub(super) struct EventSink {
     waker: Arc<Mutex<Option<WakeCallback>>>,
     /// The bridge only follows the list of threads. See [`ServerBridge::follow_threads`].
     pub(super) only_threads: bool,
+    /// Connected as a background environment in the simultaneous multi-environment pool.
+    pub(super) background: bool,
 }
 
 impl EventSink {
@@ -1201,7 +1238,7 @@ impl EventSink {
         tx: mpsc::Sender<ClientEvent>,
         waker: Arc<Mutex<Option<WakeCallback>>>,
     ) -> Self {
-        Self { tx, waker, only_threads: false }
+        Self { tx, waker, only_threads: false, background: false }
     }
 
     pub(super) fn emit(&self, ev: ClientEvent) {

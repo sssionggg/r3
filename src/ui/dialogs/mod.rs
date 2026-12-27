@@ -5,6 +5,7 @@ mod attention;
 mod commit;
 mod palette;
 mod connect;
+mod peer_link;
 mod snooze;
 pub(in crate::ui) mod settings;
 
@@ -187,6 +188,7 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
     mount_add_project(s, k, layer);
     mount_connect(s, k, layer);
     mount_settings(s, window_kit, window, layer);
+    peer_link::mount_peer_link_dialogs(s, k, layer);
 }
 
 /// Asks before a thread, project, or scheduled task is deleted. Sits over whatever asked.

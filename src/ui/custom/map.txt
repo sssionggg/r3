@@ -167,16 +167,18 @@ rail-shell
          toolbar-thread-status
        spacer
        trailing
-        palette-toggle
-        toolbar-diff
-        toolbar-files
-        toolbar-actions-div
-        thread-card-toggle
-         icon
-        terminal-toggle
-         icon
-        inspector-toggle
-         icon
+        toolbar-trailing
+         toolbar-env-switcher
+         palette-toggle
+         toolbar-diff
+         toolbar-files
+         toolbar-actions-div
+         thread-card-toggle
+          icon
+         terminal-toggle
+          icon
+         inspector-toggle
+          icon
       main-row
        main-pane
         workspace-main
@@ -312,16 +314,17 @@ rail-shell
               scroll-scroll-area
                scroll
                 input
-             composer-tools
-              composer-attach
-               icon
-              composer-mic-btn
-               icon
-              composer-plan-toggle
-             composer-actions
-              composer-model-picker
-              composer-send
-               icon
+             composer-action-bar
+              composer-tools
+               composer-attach
+                icon
+               composer-mic-btn
+                icon
+               composer-plan-toggle
+              composer-actions
+               composer-model-picker
+               composer-send
+                icon
            draft-hero-bottom
             draft-hero-workspace-bar/*
              draft-workspace-mode
@@ -485,21 +488,22 @@ rail-shell
               scroll-scroll-area
                scroll
                 input
-             composer-tools
-              composer-attach
-               icon
-              composer-mic-btn
-               icon
-              composer-stash-btn
-               icon
-              composer-plan-toggle
-             composer-actions
-              composer-model-picker
-              composer-queue-btn
-               label
-              composer-stop
-              composer-send
-               icon
+             composer-action-bar
+              composer-tools
+               composer-attach
+                icon
+               composer-mic-btn
+                icon
+               composer-stash-btn
+                icon
+               composer-plan-toggle
+              composer-actions
+               composer-model-picker
+               composer-queue-btn
+                label
+               composer-stop
+               composer-send
+                icon
          terminal-drawer
           terminal-resize-div
           terminal-header

@@ -35,17 +35,19 @@ use super::browser_stream::BrowserStream;
 use super::dispatch::handle_ws_message;
 use super::file_save;
 use super::http::{
-    ConnectOutcome, DpopExchangeError, HttpCallError, SocketWakeReceiver, SocketWakeSender,
-    apply_http_auth, connect_session, connect_t3_connect_session, fetch_descriptor,
-    fetch_host_cloud_link_state, fetch_shell, fetch_thread, fetch_thread_history_page,
-    link_host_to_t3_connect, mint_clerk_jwt_with_rotation, now_epoch_ms, obtain_relay_dpop_token,
-    open_websocket, post_auth_json, renew_t3_connect_session, set_nonblocking,
-    wait_socket_or_wake,
+    ConnectOutcome, DpopExchangeError, HttpCallError, RouteAttemptOutcome, SocketWakeReceiver,
+    SocketWakeSender, apply_http_auth, build_http_agent, connect_session,
+    connect_t3_connect_session, fetch_descriptor, fetch_host_cloud_link_state, fetch_shell,
+    fetch_thread, fetch_thread_history_page, link_host_to_t3_connect,
+    mint_clerk_jwt_with_rotation, now_epoch_ms, obtain_relay_dpop_token, open_websocket,
+    post_auth_json, renew_t3_connect_session, set_nonblocking, try_direct_route,
+    try_t3_connect_route, wait_socket_or_wake,
 };
 use super::outbox::{send_or_hand_back, send_vcs_action};
 use super::{
-    AuthMode, ClientCommand, ClientEvent, ConnectConfig, EventSink, LaunchThreadRequest,
-    PendingRpc, QueueChange, RuntimeKey, Session, SessionAuth, emit_thread_projection,
+    AuthMode, ClientCommand, ClientEvent, ConnectConfig, ConnectRouteTarget, EventSink,
+    LaunchThreadRequest, PendingRpc, QueueChange, RuntimeKey, Session, SessionAuth,
+    emit_thread_projection,
 };
 
 type RelayCtx<'a> = (
@@ -60,6 +62,10 @@ enum WorkerInternal {
         env_id: String,
         thread_id: String,
         result: Result<Box<ThreadDetailSnapshot>, String>,
+    },
+    BetterRouteReady {
+        session_gen: u64,
+        route: Box<ConnectRouteTarget>,
     },
 }
 
@@ -79,6 +85,10 @@ enum PendingConnectRetry {
         auth_mode: AuthMode,
         credential: String,
         expected_environment_id: Option<String>,
+    },
+    MultiRoute {
+        label: String,
+        routes: Vec<ConnectRouteTarget>,
     },
 }
 
@@ -108,6 +118,7 @@ impl PendingConnectRetryState {
             PendingConnectRetry::Direct(cfg) => cfg.base_url.clone(),
             PendingConnectRetry::T3Connect(t3) => t3.label.clone(),
             PendingConnectRetry::Ssh { target, .. } => target.destination(),
+            PendingConnectRetry::MultiRoute { label, .. } => label.clone(),
         }
     }
 }
@@ -380,11 +391,128 @@ fn try_renew_t3_connect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn connect_multi_route(
+    routes: &[ConnectRouteTarget],
+    relay_agent: &ureq::Agent,
+    connect_cfg: &T3ConnectConfig,
+    latest_cloud_client_token: &mut Option<String>,
+    relay_dpop_cache: &mut Option<CachedRelayDpopToken>,
+    ssh_manager: &mut SshTunnelManager,
+    active_ssh_target: &mut Option<SshTunnelTarget>,
+    sink: &EventSink,
+) -> ConnectOutcome {
+    let mut refused_route_ids: Vec<String> = Vec::new();
+    let mut last_unreachable: Option<String> = None;
+    let mut last_refused: Option<String> = None;
+    let mut last_approval: Option<(String, String, String)> = None;
+
+    for route in routes {
+        let route_id = route.route_id().to_owned();
+        let outcome = match route {
+            ConnectRouteTarget::Direct { cfg, is_nearby, .. } => {
+                try_direct_route(cfg.clone(), *is_nearby, sink)
+            }
+            ConnectRouteTarget::Ssh {
+                target,
+                auth_mode,
+                credential,
+                expected_environment_id,
+                ..
+            } => {
+                let params = SshConnectParams {
+                    target,
+                    auth_mode: *auth_mode,
+                    credential,
+                    ssh_password: None,
+                    expected_environment_id: expected_environment_id.as_deref(),
+                };
+                match connect_via_ssh_tunnel(ssh_manager, active_ssh_target, &params, sink) {
+                    ConnectOutcome::Connected(s) => RouteAttemptOutcome::Connected(s),
+                    ConnectOutcome::Offline(detail) => RouteAttemptOutcome::Unreachable(detail),
+                    ConnectOutcome::Failed => {
+                        RouteAttemptOutcome::Refused("SSH connection failed.".to_owned())
+                    }
+                }
+            }
+            ConnectRouteTarget::T3Connect {
+                environment_id,
+                label,
+                account,
+                dpop_key,
+                cached_session,
+                direct_base_url,
+                ..
+            } => try_t3_connect_route(
+                relay_agent,
+                connect_cfg.clone(),
+                (**account).clone(),
+                latest_cloud_client_token,
+                Arc::clone(dpop_key),
+                environment_id.clone(),
+                label.clone(),
+                cached_session.as_deref().cloned(),
+                direct_base_url.clone(),
+                relay_dpop_cache,
+                sink,
+            ),
+        };
+        match outcome {
+            RouteAttemptOutcome::Connected(session) => {
+                sink.emit(ClientEvent::RouteStatusUpdated {
+                    active_route_id: Some(route_id),
+                    refused_route_ids,
+                });
+                return ConnectOutcome::Connected(session);
+            }
+            RouteAttemptOutcome::Unreachable(detail) => {
+                last_unreachable = Some(detail);
+            }
+            RouteAttemptOutcome::Refused(err) => {
+                if !refused_route_ids.contains(&route_id) {
+                    refused_route_ids.push(route_id);
+                }
+                last_refused = Some(err);
+            }
+            RouteAttemptOutcome::ApprovalPending {
+                environment_id,
+                label,
+                verification_code,
+            } => {
+                if !refused_route_ids.contains(&route_id) {
+                    refused_route_ids.push(route_id);
+                }
+                last_approval = Some((environment_id, label, verification_code));
+            }
+        }
+    }
+
+    sink.emit(ClientEvent::RouteStatusUpdated {
+        active_route_id: None,
+        refused_route_ids,
+    });
+    if let Some((environment_id, label, verification_code)) = last_approval {
+        sink.emit(ClientEvent::ConnectApprovalPending {
+            environment_id,
+            label,
+            verification_code,
+        });
+        return ConnectOutcome::Failed;
+    }
+    if let Some(detail) = last_unreachable {
+        return ConnectOutcome::Offline(detail);
+    }
+    if let Some(err) = last_refused {
+        sink.emit(ClientEvent::SessionRevoked(err));
+    }
+    ConnectOutcome::Failed
+}
+
 pub(super) fn worker_loop(
     cmd_rx: mpsc::Receiver<ClientCommand>,
     wake_tx: SocketWakeSender,
     wake_rx: SocketWakeReceiver,
-    sink: EventSink,
+    mut sink: EventSink,
 ) {
     let mut session: Option<Session> = None;
     let mut session_gen: u64 = 0;
@@ -404,71 +532,128 @@ pub(super) fn worker_loop(
     let mut consecutive_cmds: u8 = 0;
 
     loop {
-        while let Some(WorkerInternal::ThreadHttpFinished {
-            session_gen: ev_gen,
-            env_id,
-            thread_id,
-            result,
-        }) = next_internal.take().or_else(|| internal_rx.try_recv().ok())
-        {
-            if ev_gen != session_gen {
-                continue;
-            }
-            in_flight_thread_http.remove(&thread_id);
-            if let Some(s) = session.as_mut()
-                && s.environment_id == env_id
-            {
-                match result {
-                    Ok(detail) => {
-                        let seq = detail.snapshot_sequence;
-                        sink.record_activity(
-                            &env_id,
-                            &thread_id,
-                            ThreadActivity::from_projection(&thread_id, &detail.projection),
-                        );
-                        let page = Arc::new(crate::protocol::CachedThreadPage::from_detail(&detail));
-                        drop(detail);
-                        let _ = upsert_cached_thread_page(
-                            &env_id,
-                            &thread_id,
-                            Arc::clone(&page),
-                            now_epoch_ms(),
-                            false,
-                        );
-                        sink.emit(ClientEvent::IdleThreadSnapshotCached {
-                            environment_id: env_id,
-                            thread_id: thread_id.clone(),
-                            page,
-                        });
-                        s.thread_sequences
-                            .entry(thread_id.clone())
-                            .and_modify(|cur| *cur = (*cur).max(seq))
-                            .or_insert(seq);
-                        if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
-                            && s.ws.is_some()
-                            && s.thread_sub_id.is_none()
-                            && s.subscribe_thread(&thread_id, Some(seq)).is_err()
-                        {
-                            s.ws = None;
-                            s.schedule_reconnect();
-                        }
+        while let Some(internal) = next_internal.take().or_else(|| internal_rx.try_recv().ok()) {
+            match internal {
+                WorkerInternal::BetterRouteReady { session_gen: ev_gen, route } => {
+                    if ev_gen != session_gen || session.is_none() {
+                        continue;
                     }
-                    Err(err) => {
-                        sink.emit(ClientEvent::ThreadPrefetchFailed(thread_id.clone()));
-                        if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
-                            && s.thread_sub_id.is_none()
-                        {
-                            if s.ws.is_some() && s.subscribe_thread(&thread_id, None).is_ok() {
-                                // Mirror Electron `boundedThreadSnapshotHttp.ts`: any HTTP error
-                                // leaves the initial snapshot to the live WebSocket subscription.
-                            } else {
-                                s.ws = None;
-                                if s.reconnect_at.is_none() {
-                                    s.reconnect_at = Some(Instant::now());
+                    let route_id = route.route_id().to_owned();
+                    let upgraded = match *route {
+                        ConnectRouteTarget::Direct { cfg, is_nearby, .. } => {
+                            try_direct_route(cfg, is_nearby, &sink)
+                        }
+                        ConnectRouteTarget::T3Connect {
+                            environment_id,
+                            label,
+                            account,
+                            dpop_key,
+                            cached_session,
+                            direct_base_url: Some(direct_url),
+                            ..
+                        } => try_t3_connect_route(
+                            &relay_agent,
+                            connect_cfg.clone(),
+                            *account,
+                            &mut latest_cloud_client_token,
+                            dpop_key,
+                            environment_id,
+                            label,
+                            cached_session.map(|b| *b),
+                            Some(direct_url),
+                            &mut relay_dpop_cache,
+                            &sink,
+                        ),
+                        _ => continue,
+                    };
+                    if let RouteAttemptOutcome::Connected(mut next_sess) = upgraded {
+                        if let Some(prev) = session.as_ref() {
+                            next_sess.set_background_mode(prev.background);
+                            if let Some(tid) = prev.subscribed_thread_id.clone()
+                                && next_sess.ws.is_some()
+                            {
+                                let seq = prev.thread_sequences.get(&tid).copied();
+                                let _ = next_sess.subscribe_thread(&tid, seq);
+                            }
+                        }
+                        close_session(&mut session);
+                        session = Some(*next_sess);
+                        sink.emit(ClientEvent::RouteStatusUpdated {
+                            active_route_id: Some(route_id),
+                            refused_route_ids: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                WorkerInternal::ThreadHttpFinished {
+                    session_gen: ev_gen,
+                    env_id,
+                    thread_id,
+                    result,
+                } => {
+                    if ev_gen != session_gen {
+                        continue;
+                    }
+                    in_flight_thread_http.remove(&thread_id);
+                    if let Some(s) = session.as_mut()
+                        && s.environment_id == env_id
+                    {
+                        match result {
+                            Ok(detail) => {
+                                let seq = detail.snapshot_sequence;
+                                sink.record_activity(
+                                    &env_id,
+                                    &thread_id,
+                                    ThreadActivity::from_projection(&thread_id, &detail.projection),
+                                );
+                                let page =
+                                    Arc::new(crate::protocol::CachedThreadPage::from_detail(&detail));
+                                drop(detail);
+                                let _ = upsert_cached_thread_page(
+                                    &env_id,
+                                    &thread_id,
+                                    Arc::clone(&page),
+                                    now_epoch_ms(),
+                                    false,
+                                );
+                                sink.emit(ClientEvent::IdleThreadSnapshotCached {
+                                    environment_id: env_id,
+                                    thread_id: thread_id.clone(),
+                                    page,
+                                });
+                                s.thread_sequences
+                                    .entry(thread_id.clone())
+                                    .and_modify(|cur| *cur = (*cur).max(seq))
+                                    .or_insert(seq);
+                                if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
+                                    && s.ws.is_some()
+                                    && s.thread_sub_id.is_none()
+                                    && s.subscribe_thread(&thread_id, Some(seq)).is_err()
+                                {
+                                    s.ws = None;
+                                    s.schedule_reconnect();
                                 }
-                                sink.emit(ClientEvent::Error(format!(
-                                    "Failed to load thread: {err}"
-                                )));
+                            }
+                            Err(err) => {
+                                sink.emit(ClientEvent::ThreadPrefetchFailed(thread_id.clone()));
+                                if s.subscribed_thread_id.as_deref() == Some(thread_id.as_str())
+                                    && s.thread_sub_id.is_none()
+                                {
+                                    if s.ws.is_some()
+                                        && s.subscribe_thread(&thread_id, None).is_ok()
+                                    {
+                                        // Mirror Electron `boundedThreadSnapshotHttp.ts`: any HTTP error
+                                        // leaves the initial snapshot to the live WebSocket subscription.
+                                    } else {
+                                        s.ws = None;
+                                        if s.reconnect_at.is_none() {
+                                            s.reconnect_at = Some(Instant::now());
+                                        }
+                                        sink.emit(ClientEvent::Error(format!(
+                                            "Failed to load thread: {err}"
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2582,6 +2767,202 @@ pub(super) fn worker_loop(
                     json!({}),
                     Some(PendingRpc::PeerLinks),
                 ),
+                ClientCommand::LinkPeerEnvironment {
+                    request_id,
+                    url,
+                    alternate_urls,
+                    pairing_code,
+                    access,
+                    expected_environment_id,
+                    expected_label,
+                } => {
+                    let mut payload = json!({
+                        "url": url,
+                        "pairingCode": pairing_code,
+                        "access": access,
+                    });
+                    if !alternate_urls.is_empty() {
+                        payload["alternateUrls"] = json!(alternate_urls);
+                    }
+                    insert_non_empty_str(&mut payload, "expectedEnvironmentId", expected_environment_id);
+                    insert_non_empty_str(&mut payload, "expectedLabel", expected_label);
+                    request(
+                        session.as_mut(),
+                        ("peerlink", "peerLinks.link"),
+                        payload,
+                        PendingRpc::LinkPeerEnvironment { request_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::UnlinkPeerEnvironment { environment_id } => {
+                    request(
+                        session.as_mut(),
+                        ("peerunlink", "peerLinks.unlink"),
+                        json!({ "environmentId": environment_id }),
+                        PendingRpc::UnlinkPeerEnvironment { environment_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::MintPeerLinkPairingCode { request_id, access } => {
+                    let body = json!({
+                        "label": "T3 Code link",
+                        "access": access,
+                        "purpose": "peer-link",
+                    });
+                    if let Some(s) = session.as_ref() {
+                        let agent = s.agent.clone();
+                        let base_url = s.base_url.clone();
+                        let auth = s.auth.clone();
+                        let sink = sink.clone();
+                        thread::spawn(move || {
+                            let result = match post_auth_json(
+                                &agent,
+                                &base_url,
+                                "/api/auth/pairing-token",
+                                &auth,
+                                Some(body),
+                            ) {
+                                Ok(val) => serde_json::from_value::<AuthPairingCredentialResult>(val)
+                                    .map(|parsed| parsed.credential)
+                                    .map_err(|e| format!("Invalid pairing token response: {e}")),
+                                Err(HttpCallError::Unauthorized(err)) => Err(err),
+                                Err(HttpCallError::Other(err)) => Err(err),
+                            };
+                            sink.emit(ClientEvent::PeerLinkPairingCodeMinted { request_id, result });
+                        });
+                    } else {
+                        sink.emit(ClientEvent::PeerLinkPairingCodeMinted {
+                            request_id,
+                            result: Err("Target environment is not connected.".to_owned()),
+                        });
+                    }
+                }
+                ClientCommand::ConnectMultiRoute {
+                    label,
+                    routes,
+                    background,
+                } => {
+                    sink.background = background;
+                    close_session(&mut session);
+                    reset_active_connection(
+                        &mut session_gen,
+                        &mut in_flight_thread_http,
+                        &mut pending_connect_retry,
+                        &mut active_ssh_target,
+                        &mut ssh_manager,
+                        &sink,
+                    );
+                    if !background {
+                        sink.emit(ClientEvent::Connecting(format!("Connecting to {label}…")));
+                    }
+                    match connect_multi_route(
+                        &routes,
+                        &relay_agent,
+                        &connect_cfg,
+                        &mut latest_cloud_client_token,
+                        &mut relay_dpop_cache,
+                        &mut ssh_manager,
+                        &mut active_ssh_target,
+                        &sink,
+                    ) {
+                        ConnectOutcome::Connected(s) => session = Some(*s),
+                        ConnectOutcome::Offline(detail) => {
+                            session = None;
+                            pending_connect_retry = Some(PendingConnectRetryState::new(
+                                PendingConnectRetry::MultiRoute {
+                                    label: label.clone(),
+                                    routes,
+                                },
+                            ));
+                            sink.emit(ClientEvent::ConnectionOffline { label, detail });
+                        }
+                        ConnectOutcome::Failed => session = None,
+                    }
+                }
+                ClientCommand::ProbeBetterRoute { routes } => {
+                    if let Some(s) = session.as_ref() {
+                        let expected_env = s.environment_id.clone();
+                        let gen_id = session_gen;
+                        let itx = internal_tx.clone();
+                        let wake = wake_tx.clone();
+                        thread::spawn(move || {
+                            let agent = build_http_agent(2, 4);
+                            for route in routes {
+                                let candidate_url = match &route {
+                                    ConnectRouteTarget::Direct { cfg, .. } => {
+                                        super::http::normalize_base_url(&cfg.base_url)
+                                            .ok()
+                                            .filter(|u| !cfg.require_https || u.starts_with("https://"))
+                                    }
+                                    ConnectRouteTarget::T3Connect {
+                                        direct_base_url: Some(raw),
+                                        ..
+                                    } => super::http::normalize_base_url(raw).ok(),
+                                    _ => None,
+                                };
+                                if let Some(url) = candidate_url
+                                    && let Ok(desc) = fetch_descriptor(&agent, &url)
+                                    && desc.environment_id == expected_env
+                                {
+                                    let _ = itx.send(WorkerInternal::BetterRouteReady {
+                                        session_gen: gen_id,
+                                        route: Box::new(route),
+                                    });
+                                    wake.wake();
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+                ClientCommand::SetBackgroundMode(bg) => {
+                    sink.background = bg;
+                    if let Some(s) = session.as_mut() {
+                        s.set_background_mode(bg);
+                    }
+                }
+                ClientCommand::StartManagedLocalServer => {
+                    if let Some(srv) = local_server.as_ref() {
+                        sink.emit(ClientEvent::ManagedLocalServerStarted {
+                            base_url: srv.base_url.clone(),
+                            bearer_token: srv.bearer_token.clone(),
+                        });
+                        sink.emit(ClientEvent::LocalServerState {
+                            running: true,
+                            base_url: Some(srv.base_url.clone()),
+                        });
+                    } else {
+                        match ManagedLocalServer::start(None) {
+                            Ok(srv) => {
+                                sink.emit(ClientEvent::LocalServerState {
+                                    running: true,
+                                    base_url: Some(srv.base_url.clone()),
+                                });
+                                sink.emit(ClientEvent::ManagedLocalServerStarted {
+                                    base_url: srv.base_url.clone(),
+                                    bearer_token: srv.bearer_token.clone(),
+                                });
+                                local_server = Some(srv);
+                            }
+                            Err(err) => {
+                                sink.emit(ClientEvent::LocalServerState {
+                                    running: false,
+                                    base_url: None,
+                                });
+                                sink.emit(ClientEvent::Error(redact_sensitive_text(&err)));
+                            }
+                        }
+                    }
+                }
+                ClientCommand::StopManagedLocalServer => {
+                    if let Some(mut srv) = local_server.take() {
+                        srv.stop();
+                    }
+                    sink.emit(ClientEvent::LocalServerState {
+                        running: false,
+                        base_url: None,
+                    });
+                }
                 ClientCommand::LoadPullRequests {
                     state,
                     project_id,
@@ -3270,6 +3651,16 @@ pub(super) fn worker_loop(
                         ssh_password: None,
                         expected_environment_id: expected_environment_id.as_deref(),
                     },
+                    &sink,
+                ),
+                PendingConnectRetry::MultiRoute { routes, .. } => connect_multi_route(
+                    routes,
+                    &relay_agent,
+                    &connect_cfg,
+                    &mut latest_cloud_client_token,
+                    &mut relay_dpop_cache,
+                    &mut ssh_manager,
+                    &mut active_ssh_target,
                     &sink,
                 ),
             };

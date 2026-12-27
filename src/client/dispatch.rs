@@ -547,6 +547,24 @@ fn handle_rpc_failure(
                 failed: true,
             });
         }
+        Some(PendingRpc::PeerLinks) => {
+            sink.emit(ClientEvent::PeerLinksFailed(failure_text(
+                exit,
+                "Could not load linked environments.",
+            )));
+        }
+        Some(PendingRpc::LinkPeerEnvironment { request_id }) => {
+            sink.emit(ClientEvent::PeerLinkCreated {
+                request_id,
+                result: Err(failure_text(exit, "Could not link environment.")),
+            });
+        }
+        Some(PendingRpc::UnlinkPeerEnvironment { environment_id }) => {
+            sink.emit(ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result: Err(failure_text(exit, "Could not unlink environment.")),
+            });
+        }
         Some(PendingRpc::CreateAssetUrl { cache_key }) => {
             sink.emit(ClientEvent::AssetImageFailed {
                 cache_key,
@@ -1276,9 +1294,34 @@ pub(super) fn handle_rpc_success(
             });
         }
         PendingRpc::PeerLinks => {
-            if let Ok(links) = serde_json::from_value::<Vec<PeerLinkSummary>>(val) {
-                sink.emit(ClientEvent::PeerLinksLoaded(links));
+            let parsed = val
+                .get("links")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PeerLinkSummary>>(v).ok())
+                .or_else(|| serde_json::from_value::<Vec<PeerLinkSummary>>(val).ok());
+            match parsed {
+                Some(links) => sink.emit(ClientEvent::PeerLinksLoaded(links)),
+                None => sink.emit(ClientEvent::PeerLinksFailed(
+                    "Invalid linked environments response.".to_owned(),
+                )),
             }
+        }
+        PendingRpc::LinkPeerEnvironment { request_id } => {
+            let result = serde_json::from_value::<PeerLinkSummary>(val)
+                .map(|mut summary| {
+                    if summary.status.is_empty() {
+                        summary.status = "reachable".to_owned();
+                    }
+                    Box::new(summary)
+                })
+                .map_err(|err| format!("Invalid peer link reply: {err}"));
+            sink.emit(ClientEvent::PeerLinkCreated { request_id, result });
+        }
+        PendingRpc::UnlinkPeerEnvironment { environment_id } => {
+            sink.emit(ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result: Ok(()),
+            });
         }
         PendingRpc::PullRequests {
             state,

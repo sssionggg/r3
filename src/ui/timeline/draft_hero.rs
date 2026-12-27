@@ -505,6 +505,59 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
     choices
 }
 
+/// Environment selector popover anchored above `draft-hero-env-label` (Electron
+/// `BranchToolbarEnvironmentSelector` parity) when >1 live environment is connected.
+pub fn mount_draft_hero_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.draft_hero_env_menu_open || !s.is_active_thread_draft_hero() {
+        return;
+    }
+    let live_envs: Vec<_> = s
+        .connected_environment_summaries()
+        .into_iter()
+        .filter(|e| e.reach == crate::app::Reach::Live)
+        .collect();
+    if live_envs.len() <= 1 {
+        return;
+    }
+    let c = &k.c;
+    let mut list = col().w_full().gap(2.0).child(
+        text("Run new thread on")
+            .px(8.0)
+            .pt(4.0)
+            .pb(2.0)
+            .font(k.ty.small_medium)
+            .color(c.text_faint),
+    );
+    for env in live_envs {
+        let eid = env.environment_id.clone();
+        let active = env.is_focused;
+        list = list.child(
+            menu_option_row(
+                format!("draft-hero-env-opt/{eid}"),
+                env.label.clone(),
+                active,
+                28.0,
+                k,
+            )
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.switch_draft_environment(&eid);
+                s.apply_pending_layout_effects(tx);
+            }),
+        );
+    }
+    Popover::new("draft-hero-env-popover")
+        .anchor_key("draft-hero-env-label")
+        .placement(Placement::TopEnd)
+        .gutter(6.0)
+        .padding(4.0)
+        .width(240.0)
+        .label("Switch environment")
+        .open(true)
+        .child(list)
+        .on_close(|s: &mut AppState| s.draft_hero_env_menu_open = false)
+        .build_overlay(k, layer);
+}
+
 fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
     let c = &k.c;
     let Some(thr) = s.active_thread() else {
@@ -577,24 +630,51 @@ fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
             Placement::Bottom,
         ));
     }
-    let host_icon = row()
+    let multi_env = s.live_environment_count() > 1;
+    let mut host_el = row()
         .gap(5.0)
         .shrink()
         .min_w(0.0)
         .center_y()
-        .child(icon(&ICON_MONITOR, 14.0).color(c.icon_muted))
+        .child(icon(&ICON_MONITOR, 14.0).color(if multi_env { c.success.fg } else { c.icon_muted }))
         .children((!worktree || width >= 505.0).then(|| {
             text(host.clone())
-                .font(k.ty.small)
-                .color(c.text_muted)
+                .font(if multi_env { k.ty.small_medium } else { k.ty.small })
+                .color(if multi_env { c.text_base } else { c.text_muted })
                 .shrink()
                 .min_w(0.0)
                 .truncate()
         }));
+    if multi_env {
+        host_el = host_el
+            .role("button")
+            .label(format!("Switch environment, currently {host}"))
+            .focusable(true)
+            .focus_ring(2.0, 1.0, c.border_focus)
+            .h(CONTROL_H_MD)
+            .px(8.0)
+            .radius(k.radius.md)
+            .cursor(Cursor::Pointer)
+            .fill(if s.draft_hero_env_menu_open {
+                c.layer_02
+            } else {
+                c.layer_01
+            })
+            .border(1.0, c.border_weak)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState| {
+                s.draft_hero_env_menu_open = !s.draft_hero_env_menu_open;
+            })
+            .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.icon_muted));
+    }
     bar = bar.child(el().grow(1.0)).child(icon_tooltip(
-        host_icon,
+        host_el,
         "draft-hero-env-label",
-        host,
+        if multi_env {
+            format!("Environment · {host} (click to switch)")
+        } else {
+            host
+        },
         None,
         Placement::Bottom,
     ));

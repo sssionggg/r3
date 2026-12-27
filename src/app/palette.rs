@@ -316,6 +316,8 @@ impl AppState {
             | ActiveModal::PreparingScratch
             | ActiveModal::ApprovalsInbox
             | ActiveModal::CustomSnooze
+            | ActiveModal::LinkEnvironment
+            | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
             ActiveModal::Settings => {
                 self.settings_search = TextEdit::new("");
@@ -323,7 +325,7 @@ impl AppState {
                 if self.can("access:read") {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
                 }
-                self.send_live(ClientCommand::LoadPeerLinks);
+                self.refresh_all_peer_links();
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
             }
         }
@@ -1334,6 +1336,13 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
             s.close_modals();
             s.apply_pending_layout_effects(tx);
             return Some(true);
+        }
+        ActiveModal::LinkEnvironment | ActiveModal::LinkSeveral => {
+            if escape {
+                s.close_peer_link_dialogs();
+                return Some(true);
+            }
+            return Some(claimed);
         }
         ActiveModal::Settings
         | ActiveModal::Connect

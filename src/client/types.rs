@@ -59,6 +59,71 @@ impl std::fmt::Debug for ConnectConfig {
     }
 }
 
+/// One candidate transport route for an environment in multi-route failover order.
+#[derive(Clone)]
+pub enum ConnectRouteTarget {
+    Direct {
+        route_id: String,
+        cfg: ConnectConfig,
+        /// Loopback or LAN route: use short connect timeout so failover to T3 Connect is fast.
+        is_nearby: bool,
+    },
+    Ssh {
+        route_id: String,
+        target: SshTunnelTarget,
+        auth_mode: AuthMode,
+        credential: String,
+        expected_environment_id: Option<String>,
+    },
+    T3Connect {
+        route_id: String,
+        environment_id: String,
+        label: String,
+        account: Box<PersistedCloudAccount>,
+        dpop_key: Arc<DpopKeyPair>,
+        cached_session: Option<Box<PersistedConnectHostSession>>,
+        /// When set, authorizes with T3 Connect DPoP credentials directly against this LAN/Tailscale
+        /// endpoint (matching `t3code`'s `authorization: "t3-connect"` learned direct routes).
+        direct_base_url: Option<String>,
+    },
+}
+
+impl ConnectRouteTarget {
+    pub fn route_id(&self) -> &str {
+        match self {
+            Self::Direct { route_id, .. }
+            | Self::Ssh { route_id, .. }
+            | Self::T3Connect { route_id, .. } => route_id,
+        }
+    }
+}
+
+impl std::fmt::Debug for ConnectRouteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct { route_id, cfg, is_nearby } => f
+                .debug_struct("Direct")
+                .field("route_id", route_id)
+                .field("cfg", cfg)
+                .field("is_nearby", is_nearby)
+                .finish(),
+            Self::Ssh { route_id, target, auth_mode, expected_environment_id, .. } => f
+                .debug_struct("Ssh")
+                .field("route_id", route_id)
+                .field("target", target)
+                .field("auth_mode", auth_mode)
+                .field("expected_environment_id", expected_environment_id)
+                .finish(),
+            Self::T3Connect { route_id, environment_id, label, .. } => f
+                .debug_struct("T3Connect")
+                .field("route_id", route_id)
+                .field("environment_id", environment_id)
+                .field("label", label)
+                .finish(),
+        }
+    }
+}
+
 /// A scheduled task as the user filled it in, in the terms of `scheduledTasks.upsert`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScheduledTaskInput {
@@ -693,6 +758,38 @@ pub enum ClientCommand {
     ApproveConnectDevice(String),
     RevokeConnectDevice(String),
     LoadPeerLinks,
+    LinkPeerEnvironment {
+        request_id: u64,
+        url: String,
+        alternate_urls: Vec<String>,
+        pairing_code: String,
+        access: String,
+        expected_environment_id: Option<String>,
+        expected_label: Option<String>,
+    },
+    UnlinkPeerEnvironment {
+        environment_id: String,
+    },
+    MintPeerLinkPairingCode {
+        request_id: u64,
+        access: String,
+    },
+    /// Connects using ordered multi-route failover (e.g. LAN -> Tailscale -> T3 Connect).
+    ConnectMultiRoute {
+        label: String,
+        routes: Vec<ConnectRouteTarget>,
+        background: bool,
+    },
+    /// Checks whether a higher-priority route (e.g. LAN) is now reachable and upgrades to it.
+    ProbeBetterRoute {
+        routes: Vec<ConnectRouteTarget>,
+    },
+    /// Tunes idle socket polling cadence when an environment moves between focused and background.
+    SetBackgroundMode(bool),
+    /// Starts `r3`'s isolated local `t3 serve` process without tying its lifetime to a session.
+    StartManagedLocalServer,
+    /// Stops `r3`'s isolated local `t3 serve` process without tearing down remote sessions.
+    StopManagedLocalServer,
     // Pull Requests, Issues, Workflows, Scheduled Tasks & Usage
     LoadPullRequests {
         state: String,
@@ -857,6 +954,14 @@ pub enum ClientEvent {
     LocalServerState {
         running: bool,
         base_url: Option<String>,
+    },
+    ManagedLocalServerStarted {
+        base_url: String,
+        bearer_token: String,
+    },
+    RouteStatusUpdated {
+        active_route_id: Option<String>,
+        refused_route_ids: Vec<String>,
     },
     LocalServersDiscovered(Vec<DiscoveredLocalServer>),
     SshHostsDiscovered(Vec<DiscoveredSshHost>),
@@ -1322,6 +1427,19 @@ pub enum ClientEvent {
     AuthPairingLinkRemoved(String),
     PairingCodeCreated(AuthPairingCredentialResult),
     PeerLinksLoaded(Vec<PeerLinkSummary>),
+    PeerLinksFailed(String),
+    PeerLinkCreated {
+        request_id: u64,
+        result: Result<Box<PeerLinkSummary>, String>,
+    },
+    PeerLinkRemoved {
+        environment_id: String,
+        result: Result<(), String>,
+    },
+    PeerLinkPairingCodeMinted {
+        request_id: u64,
+        result: Result<String, String>,
+    },
     GuestShareCreated {
         thread_id: String,
         result: Result<GuestShareResult, String>,

@@ -13,6 +13,8 @@ mod connect;
 mod customize;
 mod diff_scopes;
 mod draft_keeping;
+mod env_catalog;
+mod environments;
 mod events;
 mod file_edit;
 mod file_tree;
@@ -66,6 +68,11 @@ pub use file_edit::{FileEdit, UnsavedFile};
 pub use file_tree::{FileTreeNode, FolderNote, WorkspaceTree};
 pub use idle_cache::{SeenThreadRun, threads_that_went_idle};
 pub use diff_scopes::DiffCommits;
+pub use env_catalog::{route_address_display, route_label};
+pub use environments::{
+    ConnectedEnvSummary, EnvMapState, LinkEnvironmentDialogState, LinkSeveralDialogState,
+    MapSelection,
+};
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use issue_detail::{IssueView, issue_identity};
@@ -250,10 +257,19 @@ pub(crate) struct EntityIndexCache {
 define_app_state! {
 pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub bridge: Option<ServerBridge>,
+    /// Dedicated host-services bridge (local server discovery, managed local server, SSH host
+    /// discovery, Clerk T3 Connect account auth/refresh) that stays alive across environment swaps.
+    pub system_bridge: Option<ServerBridge>,
     pub persisted: PersistedState,
     pub connection: ConnectionState,
     /// True when the active session was established via the T3 Connect cloud relay.
     pub connected_via_t3_connect: bool,
+    /// Currently active transport route id (from `CatalogEnvironment.routes`) for the focused env.
+    pub active_route_id: Option<String>,
+    /// Route ids that refused credentials/identity on the focused env.
+    pub refused_route_ids: Vec<String>,
+    /// Direct LAN / Tailscale endpoints reported by the focused host's `ServerConfig`.
+    pub direct_endpoints: Vec<crate::protocol::ServerDirectEndpoint>,
     pub(super) last_connected_server_key: Option<String>,
     pub local_server_running: bool,
     pub local_server_url: Option<String>,
@@ -263,6 +279,16 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub auth_session: AuthSessionState,
     pub auth_access: AuthAccessSnapshot,
     pub peer_links: Vec<PeerLinkSummary>,
+    pub peer_links_loading: bool,
+    pub peer_links_error: Option<String>,
+    pub env_map: EnvMapState,
+    pub peer_link_dialog: Option<LinkEnvironmentDialogState>,
+    pub link_several_dialog: Option<LinkSeveralDialogState>,
+    pub(crate) next_peer_link_req_id: u64 = 1,
+    /// When true, Connect modal adds a new environment alongside currently connected environments.
+    pub connect_additive_mode: bool,
+    pub draft_hero_env_menu_open: bool,
+    pub toolbar_env_menu_open: bool,
     pub providers: crate::tracked::TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
     pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
@@ -1058,6 +1084,9 @@ impl AppState {
         } else {
             PersistedState::default()
         };
+        if with_bridge && !is_headless_snap {
+            env_catalog::migrate_legacy_to_catalog(&mut persisted);
+        }
 
         let cli_args = parse_cli_args();
         let suppress_auto_connect = is_headless_snap;
@@ -1149,6 +1178,11 @@ impl AppState {
         } else {
             None
         };
+        let system_bridge = if with_bridge && !cfg!(test) {
+            Some(ServerBridge::spawn())
+        } else {
+            None
+        };
 
         let initial_pr_quick_fix_threads: HashMap<(String, u64), String> = persisted
             .pr_thread_memory
@@ -1207,6 +1241,7 @@ impl AppState {
             Custom::new(with_bridge.then(Store::default_place).flatten()),
         );
         state.bridge = bridge;
+        state.system_bridge = system_bridge;
         state.persisted = persisted;
         state.remember_opened_connect_servers();
         state.suppress_auto_connect = suppress_auto_connect;
@@ -1262,6 +1297,32 @@ impl AppState {
             state.connect_to_server();
         } else if with_bridge && cli_args.start_local {
             state.start_local_server();
+        } else if with_bridge
+            && !is_headless_snap
+            && state.persisted.auto_connect_on_startup
+            && !state.persisted.environment_catalog.is_empty()
+            && let Some(cat_id) = state
+                .persisted
+                .active_environment_id
+                .as_deref()
+                .and_then(|id| {
+                    state
+                        .persisted
+                        .environment_catalog
+                        .iter()
+                        .find(|e| e.environment_id == id && e.enabled && (!e.is_local || state.persisted.local_environment_enabled))
+                })
+                .or_else(|| {
+                    state
+                        .persisted
+                        .environment_catalog
+                        .iter()
+                        .find(|e| e.enabled && (!e.is_local || state.persisted.local_environment_enabled))
+                })
+                .filter(|e| e.routes.len() > 1)
+                .map(|e| e.environment_id.clone())
+        {
+            state.connect_catalog_environment_focused(&cat_id);
         } else if cloud_auto_connect
             && let Some(env_id) = last_connect_env_id
         {
@@ -1972,6 +2033,13 @@ impl AppState {
         self.reset_usage();
         self.auth_access = AuthAccessSnapshot::default();
         self.peer_links.clear();
+        self.peer_links_loading = false;
+        self.peer_links_error = None;
+        self.direct_endpoints.clear();
+        if !same_environment {
+            self.active_route_id = None;
+            self.refused_route_ids.clear();
+        }
         self.rebuild_diff_state();
     }
 

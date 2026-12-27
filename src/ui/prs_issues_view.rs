@@ -1490,7 +1490,15 @@ pub fn prs_issues_workspace(s: &AppState, stage_w: f32, stage_h: f32, k: &Kit) -
     if s.pr_project_menu_open {
         page = page.child(project_menu(s, list_w, k));
     }
-    page
+    match crate::ui::environments_map::hub_env_bar(s, k) {
+        Some(bar) => col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(bar)
+            .child(page),
+        None => page,
+    }
 }
 
 /// Scrolls `list` and remembers where it was, so coming back to the page lands there.

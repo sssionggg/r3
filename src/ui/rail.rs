@@ -116,12 +116,16 @@ fn connection_status(s: &AppState, k: &Kit) -> (Color, String) {
         "" => "server",
         label => label,
     };
+    let live_count = s.live_environment_count();
     let tooltip = match &s.connection {
         ConnectionState::Disconnected => "Connect to server".to_owned(),
         ConnectionState::Connecting(_) => "Connecting to server".to_owned(),
         ConnectionState::Offline { label, .. } => {
             let target = if label.trim().is_empty() { name } else { label.as_str() };
             format!("Offline · Reconnecting to {target}")
+        }
+        ConnectionState::Connected { ws_live: true, .. } if live_count > 1 => {
+            format!("Connected to {live_count} environments ({name} active)")
         }
         ConnectionState::Connected { ws_live: true, .. } => format!("Connected to {name}"),
         ConnectionState::Connected { .. } => format!("Reconnecting to {name}"),
@@ -165,6 +169,8 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         ConnectionState::Disconnected | ConnectionState::Connecting(_) => {}
     }
     s.environment.label.hash(&mut vh);
+    s.live_environment_count().hash(&mut vh);
+    s.other_servers.rev().hash(&mut vh);
     s.custom.page.hash(&mut vh);
     let ver = vh.finish();
 
@@ -237,10 +243,15 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         let prs = with_count(prs, count_badge(waiting_prs, false, k));
 
         let (dot, connection) = connection_status(s, k);
-        let server = icon_tooltip(
+        let live_envs = s.live_environment_count();
+        let server_tile = with_count(
             tile(&ICON_SERVER, &connection, false, k)
                 .child(status_dot(dot, k))
                 .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect)),
+            (live_envs > 1).then(|| count_badge(live_envs, false, k)).flatten(),
+        );
+        let server = icon_tooltip(
+            server_tile,
             "rail-server",
             connection,
             Some("⇧⌘,"),

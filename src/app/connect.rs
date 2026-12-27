@@ -112,6 +112,16 @@ impl AppState {
         if has_edited_tasks || has_new_task_draft {
             losses.push("unsaved automation changes".to_owned());
         }
+        // When quitting the app, also protect unsaved work preserved in any pooled background
+        // environments.
+        if !leaving_server {
+            let keeps_drafts = self.keeps_drafts();
+            for other in self.other_servers.list() {
+                for item in other.live.unsaved_work_items(keeps_drafts) {
+                    losses.push(format!("{item} on {}", other.label));
+                }
+            }
+        }
         losses
     }
 
@@ -182,19 +192,69 @@ impl AppState {
     }
 
     pub fn discover_local_servers(&mut self) {
-        let has_bridge = self.bridge.is_some();
+        let has_bridge = self.host_bridge().is_some();
         self.start_refresh_spin(RefreshTarget::LocalServers, has_bridge);
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::DiscoverLocalServers);
         }
     }
 
     pub fn discover_ssh_hosts(&mut self) {
-        let has_bridge = self.bridge.is_some();
+        let has_bridge = self.host_bridge().is_some();
         self.start_refresh_spin(RefreshTarget::SshHosts, has_bridge);
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::DiscoverSshHosts);
         }
+    }
+
+    /// Opens the Connect modal in additive mode ("+ Add environment") so connecting a new
+    /// machine adds it alongside already-connected environments without disconnecting them.
+    pub fn open_add_environment_modal(&mut self) {
+        self.connect_additive_mode = true;
+        self.connect_error = None;
+        self.open_modal(ActiveModal::Connect);
+    }
+
+    /// Adds a direct/pairing-URL environment simultaneously alongside currently connected
+    /// environments (parking the active environment into the live pool without disconnecting it).
+    pub fn add_environment_direct(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        if self.connection.is_live() {
+            self.park_focused_for_additive_connect();
+        }
+        self.connect_additive_mode = false;
+        self.connect_to_server();
+    }
+
+    /// Adds an SSH environment simultaneously alongside currently connected environments.
+    pub fn add_environment_ssh(&mut self) {
+        if self.is_connecting() {
+            return;
+        }
+        if self.connection.is_live() {
+            self.park_focused_for_additive_connect();
+        }
+        self.connect_additive_mode = false;
+        self.connect_ssh_environment();
+    }
+
+    /// Attaches a discovered local server simultaneously alongside any already-connected remote
+    /// environments (or focuses it immediately if already connected).
+    pub fn add_discovered_local_server(&mut self, idx: usize) {
+        let Some(srv) = self.discovered_local_servers.get(idx).cloned() else {
+            return;
+        };
+        if self.focus_environment(&srv.environment_id, None) {
+            self.close_connect();
+            return;
+        }
+        if self.connection.is_live() {
+            self.park_focused_for_additive_connect();
+        }
+        self.connect_additive_mode = false;
+        self.attach_discovered_local_server(idx);
     }
 
     pub fn is_connecting(&self) -> bool {
@@ -284,6 +344,7 @@ impl AppState {
         self.ssh_password_input = TextEdit::new("");
         self.connect_error = None;
         self.pending_identity_mismatch = None;
+        self.connect_additive_mode = false;
         if self.active_modal == ActiveModal::Connect {
             self.active_modal = ActiveModal::None;
         }
@@ -549,7 +610,7 @@ impl AppState {
         self.connect_error = None;
         self.notice_banner = None;
         self.cloud_busy = true;
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::CloudStartEmailSignIn {
                 email,
                 use_password: self.cloud_use_password,
@@ -577,7 +638,7 @@ impl AppState {
                 }
                 self.connect_error = None;
                 self.cloud_busy = true;
-                if let Some(bridge) = self.bridge.as_ref() {
+                if let Some(bridge) = self.host_bridge() {
                     bridge.send(ClientCommand::CloudAttemptFirstFactor {
                         sign_in_id,
                         client_token,
@@ -601,7 +662,7 @@ impl AppState {
                 }
                 self.connect_error = None;
                 self.cloud_busy = true;
-                if let Some(bridge) = self.bridge.as_ref() {
+                if let Some(bridge) = self.host_bridge() {
                     bridge.send(ClientCommand::CloudAttemptFirstFactor {
                         sign_in_id,
                         client_token,
@@ -634,7 +695,7 @@ impl AppState {
             }
             self.connect_error = None;
             self.cloud_busy = true;
-            if let Some(bridge) = self.bridge.as_ref() {
+            if let Some(bridge) = self.host_bridge() {
                 bridge.send(ClientCommand::CloudAttemptSecondFactor {
                     sign_in_id,
                     client_token,
@@ -659,7 +720,7 @@ impl AppState {
         {
             self.connect_error = None;
             self.cloud_busy = true;
-            if let Some(bridge) = self.bridge.as_ref() {
+            if let Some(bridge) = self.host_bridge() {
                 bridge.send(ClientCommand::CloudResendEmailCode {
                     sign_in_id,
                     client_token,
@@ -675,7 +736,7 @@ impl AppState {
         self.cloud_busy = false;
         self.cloud_code_input = TextEdit::new("");
         self.cloud_password_input = TextEdit::new("");
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::CloudCancelAuth);
         }
     }
@@ -685,7 +746,7 @@ impl AppState {
             return;
         };
         self.clear_cloud_auth_state();
-        if let Some(bridge) = self.bridge.as_ref() {
+        if let Some(bridge) = self.host_bridge() {
             bridge.send(ClientCommand::CloudSignOut { account: acct });
         }
     }
@@ -697,11 +758,13 @@ impl AppState {
         let Some(dpop_key) = self.ensure_dpop_keypair() else {
             return;
         };
-        let has_bridge = self.bridge.is_some();
+        let has_bridge = self.host_bridge().is_some();
         self.start_refresh_spin(RefreshTarget::CloudEnvironments, has_bridge);
-        if let Some(bridge) = self.bridge.as_ref() {
+        if has_bridge {
             self.cloud_busy = true;
-            bridge.send(ClientCommand::CloudRefreshEnvironments { account, dpop_key });
+            if let Some(bridge) = self.host_bridge() {
+                bridge.send(ClientCommand::CloudRefreshEnvironments { account, dpop_key });
+            }
         }
     }
 
@@ -866,8 +929,10 @@ impl AppState {
             .map(|e| e.base_url.trim_end_matches('/').to_owned())
             .collect();
         self.persisted.saved_environments.retain(|e| e.id != id);
+        self.persisted.environment_catalog.retain(|e| e.environment_id != id);
         self.persisted.queued_thread_changes.retain(|q| q.environment_id != id);
         self.persisted.hidden_servers.retain(|hidden| hidden != id);
+        self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != id);
         if self.environment.environment_id != id {
             self.draft_keeper.files.forget_matching(|key| {
                 key == id

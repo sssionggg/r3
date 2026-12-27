@@ -81,6 +81,16 @@ pub struct EnvironmentCapabilities {
     #[serde(default)]
     pub peer_links: Option<bool>,
     #[serde(default)]
+    pub peer_link_pairing_codes: Option<bool>,
+    #[serde(default)]
+    pub link_client_pairing: Option<bool>,
+    #[serde(default)]
+    pub link_pairing_for_link: Option<bool>,
+    #[serde(default)]
+    pub environment_name: Option<bool>,
+    #[serde(default)]
+    pub environment_icon: Option<bool>,
+    #[serde(default)]
     pub usage_limit_sources: Option<bool>,
     #[serde(default)]
     pub provider_workspace_snapshots_on_demand: Option<bool>,
@@ -113,6 +123,27 @@ impl EnvironmentDescriptor {
             ..Self::default()
         }
     }
+
+    pub fn machine_kind(&self) -> &str {
+        if let Some(m) = self.platform.machine.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            return m;
+        }
+        match self.platform.os.as_str() {
+            "darwin" => "laptop",
+            "linux" => "linux",
+            "windows" => "desktop",
+            _ => "server",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDirectEndpoint {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub http_base_url: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -485,6 +516,8 @@ pub struct ServerConfigSnapshot {
     pub model_capability_profiles: std::collections::HashMap<String, Vec<ProviderOptionDescriptor>>,
     #[serde(default)]
     pub available_editors: Vec<String>,
+    #[serde(default)]
+    pub direct_endpoints: Vec<ServerDirectEndpoint>,
     #[serde(default)]
     pub shell_thread_families: Option<bool>,
     #[serde(default)]

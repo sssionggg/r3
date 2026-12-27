@@ -15,6 +15,8 @@ const PROTECTED: &[(&str, &str)] = &[
     ("ui-change/*", "it is where customizations are undone"),
     ("connect-*", TRUST),
     ("cloud-*", TRUST),
+    ("peer-link-*", TRUST),
+    ("link-several-*", TRUST),
     ("ssh-password-*", TRUST),
     ("identity-mismatch-callout", TRUST),
     ("trust-mismatch-btn", TRUST),

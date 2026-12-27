@@ -1006,6 +1006,9 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         access: "full-access".to_owned(),
         status: "reachable".to_owned(),
         last_error: None,
+        linked_at: "2026-12-01T10:00:00Z".to_owned(),
+        expires_at: "2027-03-01T10:00:00Z".to_owned(),
+        last_reached_at: Some("2026-12-27T12:55:00Z".to_owned()),
     }];
 
     let mk_pr = |project: (&str, &str),

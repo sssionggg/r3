@@ -232,6 +232,143 @@ impl fmt::Debug for PersistedConnectHostSession {
     }
 }
 
+/// Display mode for Settings -> Environments (matches Electron's Map / List toggle).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnvironmentsViewMode {
+    #[default]
+    Map,
+    List,
+}
+
+/// Transport classification for an environment route (priority order matches `t3code/routes.ts`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteKind {
+    Loopback,
+    Lan,
+    Tailnet,
+    Vpn,
+    #[default]
+    Public,
+    Ssh,
+    Relay,
+}
+
+impl RouteKind {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Loopback => 0,
+            Self::Lan => 1,
+            Self::Tailnet | Self::Vpn => 2,
+            Self::Public => 3,
+            Self::Ssh => 4,
+            Self::Relay => 5,
+        }
+    }
+
+    pub const fn is_nearby(self) -> bool {
+        matches!(self, Self::Loopback | Self::Lan)
+    }
+}
+
+/// How a catalog route authenticates to its host.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RouteAuth {
+    #[default]
+    None,
+    Bearer {
+        #[serde(default)]
+        token: String,
+        #[serde(default)]
+        paired_over_https: bool,
+        /// When learned from another paired bearer route, references that route's id so we reuse
+        /// its credential and honor its HTTPS-downgrade rules.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_from_route_id: Option<String>,
+    },
+    T3Connect,
+}
+
+impl fmt::Debug for RouteAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "None"),
+            Self::Bearer {
+                token,
+                paired_over_https,
+                shared_from_route_id,
+            } => f
+                .debug_struct("Bearer")
+                .field("token", &if token.is_empty() { "<empty>" } else { "[REDACTED]" })
+                .field("paired_over_https", paired_over_https)
+                .field("shared_from_route_id", shared_from_route_id)
+                .finish(),
+            Self::T3Connect => write!(f, "T3Connect"),
+        }
+    }
+}
+
+/// One transport route to reach a `CatalogEnvironment` (e.g. `LAN` [In use] + `T3 Connect` [Standby]).
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogRoute {
+    pub id: String,
+    #[serde(default)]
+    pub kind: RouteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<SavedSshTarget>,
+    #[serde(default)]
+    pub auth: RouteAuth,
+    /// Automatically discovered from `ServerConfig.directEndpoints` rather than manually added.
+    #[serde(default)]
+    pub learned: bool,
+    /// Host confirmed this address belongs to a Tailscale tailnet (`kind == "tailnet"`).
+    #[serde(default)]
+    pub tailscale_network: bool,
+    /// True for a managed local `t3 serve` process started by r3.
+    #[serde(default)]
+    pub managed_local: bool,
+}
+
+impl fmt::Debug for CatalogRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CatalogRoute")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("base_url", &self.base_url)
+            .field("ssh_target", &self.ssh_target)
+            .field("auth", &self.auth)
+            .field("learned", &self.learned)
+            .field("tailscale_network", &self.tailscale_network)
+            .field("managed_local", &self.managed_local)
+            .finish()
+    }
+}
+
+/// One saved environment in r3's simultaneous multi-environment catalog.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogEnvironment {
+    pub environment_id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_kind: Option<String>,
+    /// True for the local machine environment (controlled by the Local environment toggle).
+    #[serde(default)]
+    pub is_local: bool,
+    /// Whether r3 keeps a live simultaneous connection open to this environment.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Pinned environments appear first in Settings -> Environments -> List view.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Candidate routes ordered by connection preference / failover priority.
+    #[serde(default)]
+    pub routes: Vec<CatalogRoute>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -365,6 +502,19 @@ pub struct PersistedState {
     /// The T3 Connect servers opened from this device, and what they are called.
     #[serde(default)]
     pub opened_connect_servers: HashMap<String, String>,
+    /// Whether the local environment on this computer is enabled (mirrors Electron's Local
+    /// environment toggle in Settings -> Environments).
+    #[serde(default = "default_true")]
+    pub local_environment_enabled: bool,
+    /// Simultaneous multi-environment catalog with ordered failover routes per environment.
+    #[serde(default)]
+    pub environment_catalog: Vec<CatalogEnvironment>,
+    /// Active view mode in Settings -> Environments (`map` or `list`).
+    #[serde(default)]
+    pub environments_view_mode: EnvironmentsViewMode,
+    /// Environments hidden from the multi-environment sidebar filter.
+    #[serde(default)]
+    pub excluded_sidebar_environments: Vec<String>,
 }
 
 impl fmt::Debug for PersistedState {
@@ -421,6 +571,10 @@ impl Default for PersistedState {
             dictation_on_device_only: true,
             hidden_servers: Vec::new(),
             opened_connect_servers: HashMap::new(),
+            local_environment_enabled: true,
+            environment_catalog: Vec::new(),
+            environments_view_mode: EnvironmentsViewMode::Map,
+            excluded_sidebar_environments: Vec::new(),
         }
     }
 }
@@ -1147,6 +1301,8 @@ struct SecretVault {
     ssh_tokens: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     connect_access_tokens: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    catalog_route_tokens: BTreeMap<String, String>,
 }
 
 impl SecretVault {
@@ -1156,7 +1312,16 @@ impl SecretVault {
             && self.env_tokens.is_empty()
             && self.ssh_tokens.is_empty()
             && self.connect_access_tokens.is_empty()
+            && self.catalog_route_tokens.is_empty()
     }
+}
+
+fn catalog_route_vault_key(env_id: &str, route_id: &str) -> String {
+    format!("{env_id}::{route_id}")
+}
+
+fn catalog_route_ssh_vault_key(env_id: &str, route_id: &str) -> String {
+    format!("{env_id}::{route_id}::ssh")
 }
 
 fn extract_secrets(state: &PersistedState) -> (PersistedState, SecretVault) {
@@ -1187,6 +1352,26 @@ fn extract_secrets(state: &PersistedState) -> (PersistedState, SecretVault) {
                 .insert(env_id.clone(), std::mem::take(&mut sess.access_token));
         }
     }
+    for env in &mut public.environment_catalog {
+        for route in &mut env.routes {
+            if let RouteAuth::Bearer { token, .. } = &mut route.auth
+                && !token.is_empty()
+            {
+                vault.catalog_route_tokens.insert(
+                    catalog_route_vault_key(&env.environment_id, &route.id),
+                    std::mem::take(token),
+                );
+            }
+            if let Some(ssh) = route.ssh_target.as_mut()
+                && !ssh.bearer_token.is_empty()
+            {
+                vault.catalog_route_tokens.insert(
+                    catalog_route_ssh_vault_key(&env.environment_id, &route.id),
+                    std::mem::take(&mut ssh.bearer_token),
+                );
+            }
+        }
+    }
     (public, vault)
 }
 
@@ -1213,6 +1398,24 @@ fn merge_secrets(state: &mut PersistedState, vault: &SecretVault) {
     for (env_id, sess) in &mut state.cached_connect_sessions {
         if let Some(tok) = vault.connect_access_tokens.get(env_id) {
             sess.access_token = tok.clone();
+        }
+    }
+    for env in &mut state.environment_catalog {
+        for route in &mut env.routes {
+            if let RouteAuth::Bearer { token, .. } = &mut route.auth
+                && let Some(tok) = vault
+                    .catalog_route_tokens
+                    .get(&catalog_route_vault_key(&env.environment_id, &route.id))
+            {
+                *token = tok.clone();
+            }
+            if let Some(ssh) = route.ssh_target.as_mut()
+                && let Some(tok) = vault
+                    .catalog_route_tokens
+                    .get(&catalog_route_ssh_vault_key(&env.environment_id, &route.id))
+            {
+                ssh.bearer_token = tok.clone();
+            }
         }
     }
 }
@@ -1669,6 +1872,10 @@ mod tests {
             dictation_on_device_only: true,
             hidden_servers: vec!["env-2".to_owned()],
             opened_connect_servers: HashMap::from([("env-3".to_owned(), "Studio".to_owned())]),
+            local_environment_enabled: true,
+            environment_catalog: Vec::new(),
+            environments_view_mode: EnvironmentsViewMode::Map,
+            excluded_sidebar_environments: Vec::new(),
         };
 
         save_state_to(&path, &state).expect("write private state");
@@ -1900,6 +2107,91 @@ mod tests {
         // Mismatched environment starts empty.
         let other = load_cached_thread_pages_from(&path, "env-other");
         assert!(other.pages.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_route_bearer_tokens_are_scrubbed_into_credential_vault() {
+        let dir = std::env::temp_dir().join(format!("r3-catalog-vault-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        let creds = Credentials::memory();
+
+        let mut state = PersistedState::default();
+        state.environment_catalog.push(CatalogEnvironment {
+            environment_id: "env-studio".to_owned(),
+            label: "Build Mac Studio".to_owned(),
+            machine_kind: Some("mac-studio".to_owned()),
+            is_local: false,
+            enabled: true,
+            pinned: true,
+            routes: vec![
+                CatalogRoute {
+                    id: "direct:https://studio.tailnet.ts.net".to_owned(),
+                    kind: RouteKind::Tailnet,
+                    base_url: Some("https://studio.tailnet.ts.net".to_owned()),
+                    ssh_target: None,
+                    auth: RouteAuth::Bearer {
+                        token: "catalog-super-secret-bearer".to_owned(),
+                        paired_over_https: true,
+                        shared_from_route_id: None,
+                    },
+                    learned: false,
+                    tailscale_network: true,
+                    managed_local: false,
+                },
+                CatalogRoute {
+                    id: "ssh:dev@studio.lan:22:3773".to_owned(),
+                    kind: RouteKind::Ssh,
+                    base_url: None,
+                    ssh_target: Some(SavedSshTarget {
+                        host: "studio.lan".to_owned(),
+                        user: Some("dev".to_owned()),
+                        ssh_port: Some(22),
+                        remote_port: 3773,
+                        label: Some("Build Mac Studio".to_owned()),
+                        environment_id: Some("env-studio".to_owned()),
+                        bearer_token: "catalog-ssh-secret-bearer".to_owned(),
+                    }),
+                    auth: RouteAuth::Bearer {
+                        token: "catalog-ssh-secret-bearer".to_owned(),
+                        paired_over_https: false,
+                        shared_from_route_id: None,
+                    },
+                    learned: false,
+                    tailscale_network: false,
+                    managed_local: false,
+                },
+            ],
+        });
+
+        save_state_with_store(&path, &state, &creds).expect("save catalog state");
+        let disk = fs::read_to_string(&path).expect("read state.json");
+        assert!(
+            !disk.contains("catalog-super-secret-bearer")
+                && !disk.contains("catalog-ssh-secret-bearer"),
+            "catalog route bearer tokens must never be written in plaintext to state.json"
+        );
+
+        let loaded = load_state_with_store(&path, &path, Some(&creds));
+        assert_eq!(loaded.environment_catalog.len(), 1);
+        let env = &loaded.environment_catalog[0];
+        assert!(matches!(
+            &env.routes[0].auth,
+            RouteAuth::Bearer { token, paired_over_https: true, .. }
+                if token == "catalog-super-secret-bearer"
+        ));
+        assert!(matches!(
+            &env.routes[1].auth,
+            RouteAuth::Bearer { token, .. }
+                if token == "catalog-ssh-secret-bearer"
+        ));
+        assert_eq!(
+            env.routes[1].ssh_target.as_ref().map(|s| s.bearer_token.as_str()),
+            Some("catalog-ssh-secret-bearer")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

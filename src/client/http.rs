@@ -406,6 +406,17 @@ pub(super) enum ConnectOutcome {
     Failed,
 }
 
+pub(super) enum RouteAttemptOutcome {
+    Connected(Box<Session>),
+    Unreachable(String),
+    Refused(String),
+    ApprovalPending {
+        environment_id: String,
+        label: String,
+        verification_code: String,
+    },
+}
+
 /// Exchanges a relay-issued T3 Connect bootstrap credential for a 1-hour DPoP-bound host session token.
 pub(super) fn exchange_dpop_bootstrap(
     agent: &ureq::Agent,
@@ -1074,7 +1085,10 @@ pub(super) fn open_websocket(
         }
         if let Some(dpop_proof) = upgrade_dpop.as_deref() {
             q.append_pair("dpop", dpop_proof);
-            q.append_pair("connectionMethod", "relay");
+            q.append_pair(
+                "connectionMethod",
+                if ws_base_url.is_some() { "relay" } else { "direct" },
+            );
         }
     }
 
@@ -1086,6 +1100,15 @@ pub(super) fn open_websocket(
 pub(super) fn connect_session(
     cfg: ConnectConfig,
     allow_offline_retry: bool,
+    sink: &EventSink,
+) -> ConnectOutcome {
+    connect_session_with_timeouts(cfg, allow_offline_retry, (8, 30), sink)
+}
+
+pub(super) fn connect_session_with_timeouts(
+    cfg: ConnectConfig,
+    allow_offline_retry: bool,
+    timeouts_secs: (u64, u64),
     sink: &EventSink,
 ) -> ConnectOutcome {
     let base_url = match normalize_base_url(&cfg.base_url) {
@@ -1107,7 +1130,7 @@ pub(super) fn connect_session(
 
     sink.emit(ClientEvent::Connecting(base_url.clone()));
 
-    let agent = build_http_agent(8, 30);
+    let agent = build_http_agent(timeouts_secs.0, timeouts_secs.1);
 
     // Unauthenticated discovery FIRST: verify environment identity before transmitting any credential.
     let descriptor = match fetch_descriptor(&agent, &base_url) {
@@ -1170,6 +1193,402 @@ pub(super) fn connect_session(
         allow_offline_retry && cfg.auth_mode != AuthMode::PairingCode,
         sink,
     )
+}
+
+/// Attempts a single direct route during multi-route failover without emitting terminal errors
+/// while fallback routes remain.
+pub(super) fn try_direct_route(
+    cfg: ConnectConfig,
+    is_nearby: bool,
+    sink: &EventSink,
+) -> RouteAttemptOutcome {
+    let base_url = match normalize_base_url(&cfg.base_url) {
+        Ok(u) => u,
+        Err(err) => return RouteAttemptOutcome::Refused(err),
+    };
+    let is_https = base_url.starts_with("https://");
+    if cfg.require_https && !is_https {
+        return RouteAttemptOutcome::Refused(
+            "Security block: refused to send an HTTPS token over plain HTTP.".to_owned(),
+        );
+    }
+    let agent = if is_nearby {
+        build_http_agent(2, 6)
+    } else {
+        build_http_agent(5, 15)
+    };
+    let descriptor = match fetch_descriptor(&agent, &base_url) {
+        Ok(d) => d,
+        Err(err) => return RouteAttemptOutcome::Unreachable(format!("Could not reach {base_url}: {err}")),
+    };
+    if let Some(expected_id) = cfg.expected_environment_id.as_deref()
+        && !expected_id.is_empty()
+        && descriptor.environment_id != expected_id
+    {
+        return RouteAttemptOutcome::Refused(format!(
+            "{base_url} answered as {} instead of {expected_id}.",
+            descriptor.environment_id
+        ));
+    }
+    let trimmed_cred = cfg.credential.trim();
+    let bearer_token = if trimmed_cred.is_empty() {
+        None
+    } else {
+        match cfg.auth_mode {
+            AuthMode::BearerToken => Some(trimmed_cred.to_owned()),
+            AuthMode::PairingCode => match exchange_pairing_code(&agent, &base_url, trimmed_cred) {
+                Ok(tok) => Some(tok),
+                Err(err) => return RouteAttemptOutcome::Refused(format!("Pairing code rejected: {err}")),
+            },
+        }
+    };
+    let auth = match bearer_token.as_ref() {
+        Some(tok) => SessionAuth::Bearer(tok.clone()),
+        None => SessionAuth::None,
+    };
+    match bootstrap_session_streams(
+        &agent,
+        &base_url,
+        None,
+        &auth,
+        sink.only_threads || sink.background,
+    ) {
+        Ok(ready) => RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
+            ready,
+            agent,
+            base_url,
+            None,
+            descriptor,
+            auth,
+            bearer_token.unwrap_or_default(),
+            is_https,
+            false,
+            sink,
+        ))),
+        Err(SessionBootstrapError::Unauthorized(err)) => RouteAttemptOutcome::Refused(err),
+        Err(SessionBootstrapError::Other(err)) => RouteAttemptOutcome::Unreachable(err),
+    }
+}
+
+/// Attempts a T3 Connect relay route (or a learned LAN/Tailscale direct route authorized via
+/// T3 Connect DPoP when `direct_base_url` is `Some`) during multi-route failover without emitting
+/// terminal errors while other routes remain.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_t3_connect_route(
+    relay_agent: &ureq::Agent,
+    cfg: T3ConnectConfig,
+    mut account: PersistedCloudAccount,
+    latest_client_token: &mut Option<String>,
+    dpop_key: Arc<DpopKeyPair>,
+    environment_id: String,
+    label: String,
+    cached_session: Option<PersistedConnectHostSession>,
+    direct_base_url: Option<String>,
+    relay_cache: &mut Option<CachedRelayDpopToken>,
+    sink: &EventSink,
+) -> RouteAttemptOutcome {
+    if let Some(tok) = latest_client_token.as_ref() {
+        account.client_token = tok.clone();
+    }
+
+    // Learned LAN/Tailnet route authorized via T3 Connect DPoP (matches Electron `authorizeDpop`
+    // with `directEndpoint`). Verify reachability locally first so an unreachable LAN IP fails over
+    // quickly without burning a relay round trip.
+    if let Some(raw_direct) = direct_base_url {
+        let direct_http = match normalize_base_url(&raw_direct) {
+            Ok(u) => u,
+            Err(err) => return RouteAttemptOutcome::Refused(err),
+        };
+        let direct_agent = build_http_agent(2, 6);
+        let descriptor = match fetch_descriptor(&direct_agent, &direct_http) {
+            Ok(d) => d,
+            Err(err) => {
+                return RouteAttemptOutcome::Unreachable(format!(
+                    "Could not reach {direct_http}: {err}"
+                ));
+            }
+        };
+        if descriptor.environment_id != environment_id {
+            return RouteAttemptOutcome::Refused(format!(
+                "{direct_http} answered as {} instead of {environment_id}.",
+                descriptor.environment_id
+            ));
+        }
+        let is_https = direct_http.starts_with("https://");
+        if let Some(cached) = cached_session.as_ref() {
+            let now_ms = now_epoch_ms();
+            let account_matches = !cached.account_id.is_empty()
+                && !account.account_id.is_empty()
+                && cached.account_id == account.account_id;
+            let still_fresh = now_ms.saturating_add(90_000) < cached.expires_at_epoch_ms;
+            if cached.environment_id == environment_id
+                && cached.dpop_thumbprint == dpop_key.thumbprint()
+                && account_matches
+                && still_fresh
+            {
+                let remaining_ms = cached
+                    .expires_at_epoch_ms
+                    .saturating_sub(now_epoch_ms())
+                    .max(60_000);
+                let auth = SessionAuth::Dpop {
+                    access_token: cached.access_token.clone(),
+                    key_pair: Arc::clone(&dpop_key),
+                    connect: Box::new(T3ConnectSessionContext {
+                        config: cfg.clone(),
+                        account: account.clone(),
+                        environment_id: environment_id.clone(),
+                        label: if descriptor.label.is_empty() {
+                            label.clone()
+                        } else {
+                            descriptor.label.clone()
+                        },
+                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                    }),
+                };
+                match bootstrap_session_streams(
+                    &direct_agent,
+                    &direct_http,
+                    None,
+                    &auth,
+                    sink.only_threads || sink.background,
+                ) {
+                    Ok(ready) => {
+                        return RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
+                            ready,
+                            direct_agent,
+                            direct_http,
+                            None,
+                            descriptor,
+                            auth,
+                            String::new(),
+                            is_https,
+                            true,
+                            sink,
+                        )));
+                    }
+                    Err(SessionBootstrapError::Other(err)) => {
+                        return RouteAttemptOutcome::Unreachable(err);
+                    }
+                    Err(SessionBootstrapError::Unauthorized(_)) => {
+                        // Fall through to mint a fresh DPoP token via T3 Connect.
+                    }
+                }
+            }
+        }
+        return match mint_t3_connect_host_session(
+            relay_agent,
+            &cfg,
+            &mut account,
+            latest_client_token,
+            &dpop_key,
+            &environment_id,
+            &label,
+            relay_cache,
+            false,
+            sink,
+        ) {
+            Ok((_relay_host_agent, relay_http, relay_ws, relay_desc, access_token, ttl)) => {
+                let cached_to_store = build_cached_host_session(
+                    &account,
+                    &dpop_key,
+                    &relay_desc,
+                    &relay_http,
+                    &relay_ws,
+                    &access_token,
+                    ttl,
+                );
+                sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(
+                    cached_to_store,
+                )));
+                let auth = SessionAuth::Dpop {
+                    access_token,
+                    key_pair: Arc::clone(&dpop_key),
+                    connect: Box::new(T3ConnectSessionContext {
+                        config: cfg,
+                        account,
+                        environment_id,
+                        label: descriptor.label.clone(),
+                        expires_at: Instant::now() + ttl,
+                    }),
+                };
+                match bootstrap_session_streams(
+                    &direct_agent,
+                    &direct_http,
+                    None,
+                    &auth,
+                    sink.only_threads || sink.background,
+                ) {
+                    Ok(ready) => RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
+                        ready,
+                        direct_agent,
+                        direct_http,
+                        None,
+                        descriptor,
+                        auth,
+                        String::new(),
+                        is_https,
+                        true,
+                        sink,
+                    ))),
+                    Err(SessionBootstrapError::Unauthorized(err)) => {
+                        RouteAttemptOutcome::Refused(err)
+                    }
+                    Err(SessionBootstrapError::Other(err)) => {
+                        RouteAttemptOutcome::Unreachable(err)
+                    }
+                }
+            }
+            Err(DpopExchangeError::ApprovalPending) => RouteAttemptOutcome::ApprovalPending {
+                environment_id,
+                label,
+                verification_code: dpop_key.verification_code(),
+            },
+            Err(DpopExchangeError::Transient(err)) => RouteAttemptOutcome::Unreachable(err),
+            Err(DpopExchangeError::Revoked(err)) => {
+                sink.emit(ClientEvent::ConnectHostSessionCleared(environment_id));
+                RouteAttemptOutcome::Refused(err)
+            }
+        };
+    }
+
+    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+    if let Some(cached) = cached_session {
+        let now_ms = now_epoch_ms();
+        let account_matches = !cached.account_id.is_empty()
+            && !account.account_id.is_empty()
+            && cached.account_id == account.account_id;
+        let still_fresh = now_ms.saturating_add(90_000) < cached.expires_at_epoch_ms;
+        if cached.environment_id == environment_id
+            && cached.dpop_thumbprint == dpop_key.thumbprint()
+            && account_matches
+            && still_fresh
+            && let Ok(http_base_url) = normalize_base_url(&cached.http_base_url)
+            && (is_loopback_test_relay || http_base_url.starts_with("https://"))
+            && let Ok(ws_base_url) = normalize_ws_base_url(
+                &cached.ws_base_url,
+                &http_base_url,
+                is_loopback_test_relay,
+            )
+        {
+            let fast_agent = build_http_agent(4, 20);
+            if let Ok(descriptor) = fetch_descriptor(&fast_agent, &http_base_url)
+                && descriptor.environment_id == environment_id
+            {
+                let remaining_ms = cached
+                    .expires_at_epoch_ms
+                    .saturating_sub(now_epoch_ms())
+                    .max(60_000);
+                let is_https = http_base_url.starts_with("https://");
+                let auth = SessionAuth::Dpop {
+                    access_token: cached.access_token.clone(),
+                    key_pair: Arc::clone(&dpop_key),
+                    connect: Box::new(T3ConnectSessionContext {
+                        config: cfg.clone(),
+                        account: account.clone(),
+                        environment_id: environment_id.clone(),
+                        label: if descriptor.label.is_empty() {
+                            if cached.label.is_empty() { label.clone() } else { cached.label.clone() }
+                        } else {
+                            descriptor.label.clone()
+                        },
+                        expires_at: Instant::now() + Duration::from_millis(remaining_ms),
+                    }),
+                };
+                if let Ok(ready) = bootstrap_session_streams(
+                    &fast_agent,
+                    &http_base_url,
+                    Some(&ws_base_url),
+                    &auth,
+                    sink.only_threads || sink.background,
+                ) {
+                    return RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
+                        ready,
+                        fast_agent,
+                        http_base_url,
+                        Some(ws_base_url),
+                        descriptor,
+                        auth,
+                        String::new(),
+                        is_https,
+                        true,
+                        sink,
+                    )));
+                }
+            }
+        }
+    }
+
+    match mint_t3_connect_host_session(
+        relay_agent,
+        &cfg,
+        &mut account,
+        latest_client_token,
+        &dpop_key,
+        &environment_id,
+        &label,
+        relay_cache,
+        false,
+        sink,
+    ) {
+        Ok((agent, http_base_url, ws_base_url, descriptor, access_token, ttl)) => {
+            let is_https = http_base_url.starts_with("https://");
+            let cached_to_store = build_cached_host_session(
+                &account,
+                &dpop_key,
+                &descriptor,
+                &http_base_url,
+                &ws_base_url,
+                &access_token,
+                ttl,
+            );
+            let auth = SessionAuth::Dpop {
+                access_token,
+                key_pair: Arc::clone(&dpop_key),
+                connect: Box::new(T3ConnectSessionContext {
+                    config: cfg,
+                    account,
+                    environment_id,
+                    label: descriptor.label.clone(),
+                    expires_at: Instant::now() + ttl,
+                }),
+            };
+            match bootstrap_session_streams(
+                &agent,
+                &http_base_url,
+                Some(&ws_base_url),
+                &auth,
+                sink.only_threads || sink.background,
+            ) {
+                Ok(ready) => {
+                    sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
+                    RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
+                        ready,
+                        agent,
+                        http_base_url,
+                        Some(ws_base_url),
+                        descriptor,
+                        auth,
+                        String::new(),
+                        is_https,
+                        true,
+                        sink,
+                    )))
+                }
+                Err(SessionBootstrapError::Unauthorized(err)) => RouteAttemptOutcome::Refused(err),
+                Err(SessionBootstrapError::Other(err)) => RouteAttemptOutcome::Unreachable(err),
+            }
+        }
+        Err(DpopExchangeError::ApprovalPending) => RouteAttemptOutcome::ApprovalPending {
+            environment_id,
+            label,
+            verification_code: dpop_key.verification_code(),
+        },
+        Err(DpopExchangeError::Transient(err)) => RouteAttemptOutcome::Unreachable(err),
+        Err(DpopExchangeError::Revoked(err)) => {
+            sink.emit(ClientEvent::ConnectHostSessionCleared(environment_id));
+            RouteAttemptOutcome::Refused(err)
+        }
+    }
 }
 
 pub(super) enum SessionBootstrapError {
@@ -1279,7 +1698,8 @@ pub(super) fn commit_connected_session(
         ws,
     } = ready;
 
-    let initial_thread = pick_initial_thread(&shell.threads).filter(|_| !sink.only_threads);
+    let initial_thread =
+        pick_initial_thread(&shell.threads).filter(|_| !sink.only_threads && !sink.background);
     let initial_thread_id = initial_thread.map(|t| t.id.clone());
     let initial_project_cwd = initial_thread
         .and_then(|t| {
@@ -1324,6 +1744,7 @@ pub(super) fn commit_connected_session(
         agent,
         ws,
         only_threads: sink.only_threads,
+        background: sink.background,
         next_req_id: 0,
         config_sub_id: None,
         config_sub_can_fallback_deltas: true,
@@ -1366,6 +1787,8 @@ pub(super) fn commit_connected_session(
         last_activity_at: Instant::now(),
         ws_read_timeout: if sink.only_threads {
             Duration::from_millis(100)
+        } else if sink.background {
+            Duration::from_millis(50)
         } else {
             Duration::from_millis(5)
         },
@@ -1430,6 +1853,7 @@ pub(super) fn commit_connected_session(
     }
     if ws_live
         && !sink.only_threads
+        && !sink.background
         && let Some(cwd) = initial_project_cwd
         && !cwd.is_empty()
     {
@@ -1457,7 +1881,7 @@ pub(super) fn finalize_connected_session(
         &base_url,
         ws_base_url.as_deref(),
         &auth,
-        sink.only_threads,
+        sink.only_threads || sink.background,
     ) {
         Ok(ready) => ConnectOutcome::Connected(Box::new(commit_connected_session(
             ready,
@@ -1946,9 +2370,11 @@ pub(super) fn renew_t3_connect_session(
     );
     sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
 
-    session.agent = agent;
-    session.base_url = http_base_url;
-    session.ws_base_url = Some(ws_base_url);
+    if session.ws_base_url.is_some() {
+        session.agent = agent;
+        session.base_url = http_base_url;
+        session.ws_base_url = Some(ws_base_url);
+    }
     session.auth = SessionAuth::Dpop {
         access_token,
         key_pair: dpop_key,

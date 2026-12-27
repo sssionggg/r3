@@ -93,7 +93,13 @@ fn outlives_cancelled_connect(ev: &ClientEvent) -> bool {
         ev,
         ClientEvent::ConnectCancelled
             | ClientEvent::LocalServerState { .. }
+            | ClientEvent::ManagedLocalServerStarted { .. }
             | ClientEvent::LocalServersDiscovered(_)
+            | ClientEvent::RouteStatusUpdated { .. }
+            | ClientEvent::PeerLinksFailed(_)
+            | ClientEvent::PeerLinkCreated { .. }
+            | ClientEvent::PeerLinkRemoved { .. }
+            | ClientEvent::PeerLinkPairingCodeMinted { .. }
             | ClientEvent::SshHostsDiscovered(_)
             | ClientEvent::SshTunnelUpdated(_)
             | ClientEvent::CloudAuthStep(_)
@@ -521,9 +527,86 @@ impl AppState {
                 self.local_server_running = running;
                 self.local_server_url = base_url;
             }
+            ClientEvent::ManagedLocalServerStarted {
+                base_url,
+                bearer_token,
+            } => {
+                self.local_server_running = true;
+                self.local_server_url = Some(base_url.clone());
+                if !self.connection.is_live() {
+                    self.server_url = TextEdit::new(base_url);
+                    self.credential = TextEdit::new(bearer_token);
+                    self.auth_mode = crate::client::AuthMode::BearerToken;
+                    self.connect_to_server();
+                } else {
+                    // Connect the newly started local server simultaneously alongside connected
+                    // remote environments!
+                    let env_id = self
+                        .persisted
+                        .environment_catalog
+                        .iter()
+                        .find(|e| e.is_local)
+                        .map(|e| e.environment_id.clone())
+                        .unwrap_or_else(|| "local-managed".to_owned());
+                    let route = super::env_catalog::make_direct_route(
+                        &base_url,
+                        bearer_token,
+                        false,
+                        true,
+                    );
+                    super::env_catalog::upsert_catalog_environment(
+                        &mut self.persisted.environment_catalog,
+                        &env_id,
+                        "This computer",
+                        None,
+                        true,
+                        route,
+                    );
+                    self.save_persisted();
+                    self.set_notice_banner("Local environment started.");
+                }
+            }
+            ClientEvent::RouteStatusUpdated {
+                active_route_id,
+                refused_route_ids,
+            } => {
+                self.active_route_id = active_route_id;
+                self.refused_route_ids = refused_route_ids;
+            }
             ClientEvent::LocalServersDiscovered(found) => {
                 self.finish_refresh_spin(RefreshTarget::LocalServers);
                 self.discovered_local_servers = found;
+                self.rebind_catalog_local_ports();
+                // If local_environment_enabled is true and we are already connected to a remote
+                // server, auto-register a running local server in the catalog if it isn't there yet
+                // (only when saved_environments already knew it so we never attach unasked!).
+                if self.persisted.local_environment_enabled && !self.suppress_auto_connect {
+                    for srv in self.discovered_local_servers.clone() {
+                        if let Some(saved) = self.persisted.saved_environments.iter().find(|e| {
+                            e.id == srv.environment_id
+                                && !e.bearer_token.is_empty()
+                                && !e.paired_over_https
+                                && super::connect::is_loopback_origin(&e.base_url)
+                        }) {
+                            let managed =
+                                self.local_server_url.as_deref() == Some(srv.origin.as_str());
+                            let route = super::env_catalog::make_direct_route(
+                                &srv.origin,
+                                saved.bearer_token.clone(),
+                                false,
+                                managed,
+                            );
+                            super::env_catalog::upsert_catalog_environment(
+                                &mut self.persisted.environment_catalog,
+                                &srv.environment_id,
+                                &srv.label,
+                                None,
+                                true,
+                                route,
+                            );
+                        }
+                    }
+                }
                 // If not connected yet and auto-connect is enabled, rebind seamlessly if a running
                 // local server matches a saved environmentId (even after a port change).
                 if !self.connection.is_live()
@@ -648,6 +731,7 @@ impl AppState {
                     self.failed_launch_drafts.clear();
                 }
 
+                let bearer_for_catalog = bearer_token.clone();
                 if via_t3_connect {
                     // Persist last connected T3 Connect environment ID + friendly label;
                     // the 1-hour DPoP token itself is persisted via `ConnectHostSessionCached`.
@@ -710,6 +794,12 @@ impl AppState {
                     });
                     self.persisted.active_environment_id = Some(descriptor.environment_id);
                 }
+                self.record_active_in_catalog(
+                    &base_url,
+                    &bearer_for_catalog,
+                    paired_over_https,
+                    via_t3_connect,
+                );
                 self.save_persisted();
 
                 // Quietly fetch open PRs (scoped to tracked projects, limit 99, unstarved by
@@ -1107,6 +1197,11 @@ impl AppState {
                 }
                 if !cfg.available_editors.is_empty() {
                     self.available_editors = cfg.available_editors;
+                }
+                if !cfg.direct_endpoints.is_empty() {
+                    self.direct_endpoints = cfg.direct_endpoints.clone();
+                    let env_id = self.environment.environment_id.clone();
+                    self.handle_direct_endpoints_learned(&env_id, &cfg.direct_endpoints);
                 }
                 self.ensure_active_workspace_snapshot(false);
             }
@@ -2869,6 +2964,27 @@ impl AppState {
             }
             ClientEvent::PeerLinksLoaded(links) => {
                 self.peer_links = links;
+                self.peer_links_loading = false;
+                self.peer_links_error = None;
+            }
+            ClientEvent::PeerLinksFailed(err) => {
+                self.peer_links_loading = false;
+                self.peer_links_error = Some(err);
+            }
+            ClientEvent::PeerLinkCreated { request_id, result } => {
+                let env_id = self.environment.environment_id.clone();
+                self.handle_peer_link_created(&env_id, request_id, result);
+            }
+            ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result,
+            } => {
+                let env_id = self.environment.environment_id.clone();
+                self.handle_peer_link_removed(&env_id, environment_id, result);
+            }
+            ClientEvent::PeerLinkPairingCodeMinted { request_id, result } => {
+                let env_id = self.environment.environment_id.clone();
+                self.handle_peer_link_code_minted(&env_id, request_id, result);
             }
             ClientEvent::GuestShareCreated { thread_id, result } => {
                 self.finish_guest_share_created(thread_id, result);
