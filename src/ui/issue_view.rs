@@ -4,18 +4,22 @@
 //! on it. Nothing here changes the issue.
 
 use rune::{Cursor, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeVariant, ButtonVariant, ControlSize, Kit, Markdown, Placement};
+use rune_kit::{
+    Badge, BadgeVariant, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown,
+    Placement, TextArea,
+};
 
 use crate::app::{AppState, IssueView, open_external_url};
 use crate::protocol::{
-    IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, PullRequestActor,
-    format_relative_time, safe_external_url,
+    IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueLinkedThread,
+    PullRequestActor, format_relative_time, safe_external_url,
 };
 use crate::ui::pr_detail_view::{load_error, not_loaded};
 use crate::ui::prs_issues_view::is_closed;
 use crate::ui::theme::{
-    AccentBadge as _, Button, ICON_SPARK, TabStop as _, group_label, icon_tooltip, merged_color,
-    pr_look, refresh_text_button, status_label,
+    AccentBadge as _, Button, ICON_CLOSE, ICON_LINK, ICON_SPARK, TabStop as _, group_label,
+    icon_tooltip, merged_color, meta_font, pr_look, refresh_text_button, small_button,
+    status_label,
 };
 
 /// Below this width the buttons go under the title.
@@ -128,9 +132,83 @@ fn pull_request(pr: &IssueLinkedPullRequest, k: &Kit) -> El {
     icon_tooltip(pill, key, format!("{says} · ⌘-click opens it in your browser"), None, Placement::Bottom)
 }
 
-fn actions(issue: &IssueEntry, view: &IssueView, can_operate: bool, k: &Kit) -> El {
+fn linked_thread_pill(
+    thr: &IssueLinkedThread,
+    can_operate: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let tid_open = thr.id.clone();
+    let tid_unlink = thr.id.clone();
+    let title = if thr.title.trim().is_empty() {
+        "Thread".to_owned()
+    } else {
+        thr.title.clone()
+    };
+    row()
+        .key(format!("issue-linked-thread/{}", thr.id))
+        .h(24.0)
+        .max_w(320.0)
+        .pl(8.0)
+        .pr(4.0)
+        .gap(5.0)
+        .radius(999.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .role("button")
+                .label(format!("Open linked thread: {title}"))
+                .gap(5.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .shrink()
+                .min_w(0.0)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_issue_linked_thread(tid_open.clone(), tx);
+                })
+                .child(icon(&ICON_LINK, 11.0).color(c.icon_muted).shrink_by(0.0))
+                .child(
+                    text(title)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .children(can_operate.then(|| {
+            IconButton::new(&ICON_CLOSE)
+                .label("Unlink thread")
+                .control_size(ControlSize::Small)
+                .variant(IconButtonVariant::GhostMuted)
+                .on_press(move |s: &mut AppState| s.unlink_thread_from_open_issue(&tid_unlink))
+                .build(k)
+                .key(format!("issue-unlink-thread/{}", thr.id))
+                .shrink_by(0.0)
+        }))
+}
+
+fn actions(s: &AppState, issue: &IssueEntry, view: &IssueView, can_operate: bool, k: &Kit) -> El {
     let start = issue.clone();
     let url = safe_external_url(&issue.url);
+    let next_state = s.open_issue_next_state();
+    let state_busy = s
+        .issue_action_busy
+        .as_deref()
+        .is_some_and(|b| b == format!("state:{}", view.key));
+    let any_busy = s.issue_action_busy.is_some();
+    let linked = s.issue_linked_threads.get(&view.key);
+    let can_link_active = s.connection.is_live()
+        && can_operate
+        && !issue.host.trim().is_empty()
+        && s.selected_thread
+            .as_deref()
+            .is_some_and(|tid| {
+                !s.draft_threads.contains(tid)
+                    && linked.is_none_or(|list| !list.iter().any(|t| t.id == tid))
+            });
     row()
         .key("issue-actions")
         .gap(6.0)
@@ -146,6 +224,28 @@ fn actions(issue: &IssueEntry, view: &IssueView, can_operate: bool, k: &Kit) -> 
             AppState::refresh_open_issue,
             k,
         ))
+        .children(next_state.map(|(_, label)| {
+            Button::new(if state_busy {
+                "Updating…".to_owned()
+            } else {
+                label
+            })
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Outline)
+            .disabled(any_busy)
+            .on_press(AppState::toggle_open_issue_state)
+            .build(k)
+            .key("issue-toggle-state")
+        }))
+        .children(can_link_active.then(|| {
+            Button::new("Link thread")
+                .icon(&ICON_LINK)
+                .control_size(ControlSize::Small)
+                .variant(ButtonVariant::Outline)
+                .on_press(AppState::link_active_thread_to_open_issue)
+                .build(k)
+                .key("issue-link-active-thread")
+        }))
         .children(url.map(|url| {
             icon_tooltip(
                 Button::new("Open in tracker")
@@ -255,8 +355,17 @@ fn header(s: &AppState, view: &IssueView, issue: &IssueEntry, w: f32, k: &Kit) -
             k,
         ));
     }
+    if let Some(threads) = s.issue_linked_threads.get(&view.key).filter(|t| !t.is_empty()) {
+        let can_operate = s.can("orchestration:operate");
+        let pills = threads.iter().map(|t| linked_thread_pill(t, can_operate, k));
+        facts = facts.child(fact(
+            "Threads",
+            row().key("issue-linked-threads").gap(5.0).flex_wrap().children(pills),
+            k,
+        ));
+    }
 
-    let buttons = actions(issue, view, s.can("orchestration:operate"), k);
+    let buttons = actions(s, issue, view, s.can("orchestration:operate"), k);
     let top = if w < STACKED_HEADER_W {
         col().w_full().gap(8.0).child(title.w_full()).child(meta).child(buttons.w_full().flex_wrap())
     } else {
@@ -389,25 +498,93 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
         return body;
     };
     let words = detail.body.trim();
-    body.child(
-        card(k)
-            .key("issue-body")
-            .child(text("Description").font(k.ty.small_medium).color(c.text_faint))
-            .child(if words.is_empty() {
-                text("No description provided.").font(k.ty.ui).color(c.text_faint)
-            } else {
-                let ver = (
-                    crate::ui::theme::is_dark(k),
-                    text_w.to_bits(),
-                    hash_str(words),
-                    words.len(),
-                );
-                crate::ui::custom::memo(format!("issue-body-md/{}", view.key), ver, || {
-                    prose(words, text_w, k)
-                })
-            }),
-    )
-    .child(comments(detail, text_w, k))
+    let mut out = body
+        .child(
+            card(k)
+                .key("issue-body")
+                .child(text("Description").font(k.ty.small_medium).color(c.text_faint))
+                .child(if words.is_empty() {
+                    text("No description provided.").font(k.ty.ui).color(c.text_faint)
+                } else {
+                    let ver = (
+                        crate::ui::theme::is_dark(k),
+                        text_w.to_bits(),
+                        hash_str(words),
+                        words.len(),
+                    );
+                    crate::ui::custom::memo(format!("issue-body-md/{}", view.key), ver, || {
+                        prose(words, text_w, k)
+                    })
+                }),
+        )
+        .child(comments(detail, text_w, k));
+
+    if s.can_comment_open_issue() {
+        let sending = s
+            .issue_action_busy
+            .as_deref()
+            .is_some_and(|b| b == format!("comment:{}", view.key));
+        let busy = s.issue_action_busy.is_some();
+        out = out.child(
+            card(k)
+                .key("issue-comment-box")
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(k.radius.md)
+                        .fill(c.bg_base)
+                        .border(
+                            1.0,
+                            if s.issue_comment.focused {
+                                c.border_focus
+                            } else {
+                                c.border_base
+                            },
+                        )
+                        .opacity(if sending { 0.6 } else { 1.0 })
+                        .child(
+                            TextArea::new(&s.issue_comment)
+                                .plain()
+                                .width(None)
+                                .placeholder("Add a comment…")
+                                .auto_grow(2, 8)
+                                .read_only(sending)
+                                .return_inserts_newline(true)
+                                .on_edit(|s: &mut AppState| &mut s.issue_comment)
+                                .on_submit(|s: &mut AppState, _: &mut Tx| s.send_issue_comment())
+                                .build(k)
+                                .grow(1.0)
+                                .key("issue-comment-input"),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("⌘↩ to comment")
+                                .grow(1.0)
+                                .font(meta_font(k))
+                                .color(c.text_faint),
+                        )
+                        .child(
+                            small_button(
+                                "issue-comment-send",
+                                if sending { "Commenting…" } else { "Comment" },
+                                ButtonVariant::Contrast,
+                            )
+                            .disabled(busy || s.issue_comment.text.trim().is_empty())
+                            .on_press(AppState::send_issue_comment)
+                            .build(k),
+                        ),
+                ),
+        );
+    }
+    out
 }
 
 /// The open issue, `w` wide, or what to do to open one.

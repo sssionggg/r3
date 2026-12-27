@@ -569,6 +569,8 @@ rail-shell
                   label
                  inspector-delete
                   label
+               inspector-tools-refresh
+               inspector-tools-card
                git-pull
                 label
                git-refresh
@@ -700,6 +702,12 @@ rail-shell
                   b0
                pr-comment/*
                 b0
+               pr-comment-box
+                pr-comment-input
+                 scroll
+                  input
+                pr-comment-send
+                 label
         pane-open
         pane-open-main
         inspector-grip

@@ -213,6 +213,7 @@ impl AppState {
         self.active_modal != ActiveModal::None
             || self.pending_delete.is_some()
             || self.pending_guest_share.is_some()
+            || self.thread_handoff_dialog.is_some()
             || self.pending_disconnect_confirm.is_some()
             || self.panel_access.is_asking()
             || self.asks_rollback_in_main()
@@ -1583,6 +1584,7 @@ impl AppState {
         }
         // Neither belongs to the pull request that comes into view.
         self.close_pr_reply();
+        self.pr_comment = TextEdit::default();
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;
         if let Some(prev) = self.active_pr_view.take() {
@@ -1795,8 +1797,10 @@ impl AppState {
     pub fn set_pr_page_tab(&mut self, tab: PrViewTab) {
         self.pr_page_tab = tab;
         self.close_pr_reply();
-        if tab == PrViewTab::Files {
-            self.ensure_active_pr_diff_loaded();
+        match tab {
+            PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
+            PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
+            _ => {}
         }
     }
 
@@ -2004,6 +2008,149 @@ impl AppState {
         self.send_live(resolve);
     }
 
+    pub fn toggle_active_pr_file_viewed(&mut self, file_idx: usize) {
+        let changed = self
+            .active_pr_view
+            .as_mut()
+            .and_then(|v| v.toggle_file_viewed(file_idx));
+        let Some((path, viewed)) = changed else {
+            return;
+        };
+        if !self.connection.is_live() || !self.can("orchestration:operate") {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_ref().filter(|v| v.can_load()) else {
+            return;
+        };
+        let cmd = pr_cmd!(
+            view,
+            SetPullRequestFilesViewed,
+            files: vec![(path, viewed)],
+        );
+        self.send_live(cmd);
+    }
+
+    pub fn send_pr_comment(&mut self) {
+        let body = self.pr_comment.text.trim().to_owned();
+        if body.is_empty() || !self.can("orchestration:operate") {
+            return;
+        }
+        let live = self.connection.is_live();
+        let Some(view) = self.active_pr_view.as_mut() else {
+            return;
+        };
+        if view.action_busy.is_some() {
+            return;
+        }
+        if !live {
+            let key = view.key.clone();
+            if let Some(act) = view.activity.as_mut() {
+                act.comments.push(crate::protocol::PullRequestComment {
+                    body,
+                    author: Some(crate::protocol::PullRequestActor {
+                        login: "you".to_owned(),
+                        name: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            self.finish_pr_action(&key, "comment:pr");
+            return;
+        }
+        view.action_busy = Some("comment:pr".to_owned());
+        let cmd = pr_cmd!(view, CommentOnPullRequest, body);
+        self.send_live(cmd);
+    }
+
+    pub fn ensure_active_pr_files_viewed_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.files_viewed_requested)
+        else {
+            return;
+        };
+        view.files_viewed_requested = true;
+        let cmd = pr_cmd!(view, LoadPullRequestFilesViewed);
+        self.send_live(cmd);
+    }
+
+    pub fn ensure_active_pr_review_guide_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.review_guide_requested)
+        else {
+            return;
+        };
+        view.review_guide_requested = true;
+        view.review_guide_loading = true;
+        view.review_guide_error = None;
+        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide);
+        self.send_live(cmd);
+    }
+
+    pub fn generate_active_pr_review_guide(&mut self) {
+        if !self.connection.is_live() || !self.can("orchestration:operate") {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_mut().filter(|v| v.can_load()) else {
+            return;
+        };
+        if view.review_guide_loading {
+            return;
+        }
+        view.review_guide_requested = true;
+        view.review_guide_loading = true;
+        view.review_guide_error = None;
+        let cmd = pr_cmd!(view, GeneratePullRequestReviewGuide);
+        self.send_live(cmd);
+    }
+
+    pub fn ensure_active_pr_artifacts_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.artifacts_requested)
+        else {
+            return;
+        };
+        view.artifacts_requested = true;
+        view.artifacts_loading = true;
+        view.artifacts_error = None;
+        let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: 1, head_sha);
+        self.send_live(cmd);
+    }
+
+    pub fn load_more_active_pr_artifacts(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_mut().filter(|v| v.can_load()) else {
+            return;
+        };
+        if view.artifacts_loading {
+            return;
+        }
+        let next_page = view.artifacts_page.saturating_add(1).max(1);
+        view.artifacts_requested = true;
+        view.artifacts_loading = true;
+        view.artifacts_error = None;
+        let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: next_page, head_sha);
+        self.send_live(cmd);
+    }
+
     /// Shows what a finished action changed straight away; the reload that follows confirms it.
     pub(super) fn finish_pr_action(&mut self, key: &str, action: &str) {
         let (verb, thread_id) = action.split_once(':').unwrap_or((action, ""));
@@ -2097,6 +2244,11 @@ impl AppState {
                 self.pr_reply_drafts.remove(&sent);
                 if self.pr_reply_target.as_ref() == Some(&sent) {
                     self.discard_pr_reply();
+                }
+            }
+            "comment" => {
+                if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
+                    self.pr_comment = TextEdit::default();
                 }
             }
             "resolve" | "reopen" => {
@@ -2316,6 +2468,7 @@ impl AppState {
         if self.active_pr_view.as_ref().is_some_and(|v| v.diff.is_none()) {
             self.request_active_pr_diff(false);
         }
+        self.ensure_active_pr_files_viewed_loaded();
     }
 
     fn request_active_pr_diff(&mut self, fresh: bool) {
@@ -2817,7 +2970,7 @@ impl AppState {
         match tab {
             PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
             PrViewTab::Commits | PrViewTab::Conversation => self.ensure_active_pr_activity_loaded(),
-            PrViewTab::Checks => {}
+            PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
         }
     }
 

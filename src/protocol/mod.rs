@@ -108,6 +108,24 @@ pub struct EnvironmentCapabilities {
     pub guest_share_list: Option<bool>,
     #[serde(default)]
     pub base64_file_transfer: Option<bool>,
+    #[serde(default)]
+    pub shell_older_settled: Option<bool>,
+    #[serde(default)]
+    pub thread_import: Option<bool>,
+    #[serde(default)]
+    pub issue_linked_threads: Option<bool>,
+    #[serde(default)]
+    pub server_self_update: Option<String>,
+    #[serde(default)]
+    pub server_self_update_progress: Option<bool>,
+    #[serde(default)]
+    pub database_storage: Option<bool>,
+    #[serde(default)]
+    pub storage_cleanup: Option<bool>,
+    #[serde(default)]
+    pub storage_cleanup_run: Option<bool>,
+    #[serde(default)]
+    pub agent_mcp_server_updates: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -403,6 +421,244 @@ impl ServerProviderWorkspaceSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderSetup {
+    #[serde(default)]
+    pub can_authenticate: bool,
+    #[serde(default)]
+    pub can_install: bool,
+    #[serde(default)]
+    pub documentation_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderVersionAdvisory {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub current_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_command: Option<String>,
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderUpdateState {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthState {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub authorization_url: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerNpmRelease {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub database_migration: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSelfUpdateResult {
+    #[serde(default)]
+    pub target_version: String,
+    #[serde(default)]
+    pub method: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupCounts {
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default)]
+    pub kept: u64,
+    #[serde(default)]
+    pub failed: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupReport {
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+    #[serde(default)]
+    pub counts: StorageCleanupCounts,
+    #[serde(default)]
+    pub bytes_freed: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsMcpServer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub defined_by: String,
+    #[serde(default)]
+    pub settings_enabled: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsSkill {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub settings_enabled: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsList {
+    #[serde(default)]
+    pub mcp_servers: Vec<AgentToolsMcpServer>,
+    #[serde(default)]
+    pub skills: Vec<AgentToolsSkill>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfiguredMcpServer {
+    pub name: String,
+    pub enabled: bool,
+    pub summary: String,
+    /// Full server config JSON kept verbatim so toggling `enabled` preserves redacted secrets and transport.
+    pub raw_config: Value,
+}
+
+/// Core host settings read out of `ServerConfigSnapshot.settings` and edited via `server.updateSettings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerRuntimeSettings {
+    pub fast_worktree_checkout: bool,
+    pub keep_awake_while_agents_work: bool,
+    pub enable_agent_browser_access: bool,
+    pub guest_sharing_enabled: bool,
+    pub review_guides_enabled: bool,
+    pub enable_provider_update_checks: bool,
+    pub auto_update_providers: bool,
+    pub mcp_servers: Vec<ConfiguredMcpServer>,
+}
+
+impl Default for ServerRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            fast_worktree_checkout: false,
+            keep_awake_while_agents_work: true,
+            enable_agent_browser_access: true,
+            guest_sharing_enabled: false,
+            review_guides_enabled: false,
+            enable_provider_update_checks: true,
+            auto_update_providers: false,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+impl ServerRuntimeSettings {
+    pub fn from_settings(settings: &Value) -> Self {
+        let bool_or = |key: &str, default: bool| {
+            settings
+                .get(key)
+                .and_then(Value::as_bool)
+                .unwrap_or(default)
+        };
+        let mut mcp_servers: Vec<ConfiguredMcpServer> = settings
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, cfg)| {
+                let obj = cfg.as_object()?;
+                let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let summary = obj
+                    .get("transport")
+                    .and_then(Value::as_object)
+                    .map(|t| {
+                        if t.get("type").and_then(Value::as_str) == Some("stdio") {
+                            let cmd = t.get("command").and_then(Value::as_str).unwrap_or("");
+                            let args: Vec<&str> = t
+                                .get("args")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect();
+                            if args.is_empty() {
+                                cmd.to_owned()
+                            } else {
+                                format!("{cmd} {}", args.join(" "))
+                            }
+                        } else {
+                            t.get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned()
+                        }
+                    })
+                    .unwrap_or_default();
+                Some(ConfiguredMcpServer {
+                    name: name.clone(),
+                    enabled,
+                    summary,
+                    raw_config: cfg.clone(),
+                })
+            })
+            .collect();
+        mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+        Self {
+            fast_worktree_checkout: bool_or("fastWorktreeCheckout", false),
+            keep_awake_while_agents_work: bool_or("keepAwakeWhileAgentsWork", true),
+            enable_agent_browser_access: bool_or("enableAgentBrowserAccess", true),
+            guest_sharing_enabled: bool_or("guestSharingEnabled", false),
+            review_guides_enabled: bool_or("reviewGuidesEnabled", false),
+            enable_provider_update_checks: bool_or("enableProviderUpdateChecks", true),
+            auto_update_providers: bool_or("autoUpdateProviders", false),
+            mcp_servers,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProvider {
@@ -417,6 +673,16 @@ pub struct ServerProvider {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub installed: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub setup: Option<ServerProviderSetup>,
+    #[serde(default)]
+    pub version_advisory: Option<ServerProviderVersionAdvisory>,
+    #[serde(default)]
+    pub update_state: Option<ServerProviderUpdateState>,
     #[serde(default)]
     pub auth: Option<ServerProviderAuth>,
     /// What the server's last check has to say, such as how to sign in.
@@ -461,6 +727,19 @@ impl ServerProvider {
 
     pub fn is_signed_out(&self) -> bool {
         self.auth.as_ref().is_some_and(|a| a.status == "unauthenticated")
+    }
+
+    pub fn effective_version(&self) -> Option<&str> {
+        self.installed_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| self.version.as_deref().filter(|v| !v.trim().is_empty()))
+    }
+
+    pub fn can_update_cli(&self) -> bool {
+        self.version_advisory
+            .as_ref()
+            .is_some_and(|adv| adv.can_update && adv.status == "behind_latest")
     }
 
     pub fn workspace_snapshot_for_cwd(&self, cwd: &str) -> Option<&ServerProviderWorkspaceSnapshot> {
@@ -538,6 +817,8 @@ pub struct ServerConfigSnapshot {
     pub direct_endpoints: Option<Vec<ServerDirectEndpoint>>,
     #[serde(default)]
     pub shell_thread_families: Option<bool>,
+    #[serde(default)]
+    pub shell_older_settled: Option<bool>,
     #[serde(default)]
     pub settings: Value,
 }
@@ -898,11 +1179,79 @@ impl ThreadLineage {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLinkOrigin {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub adopted: Option<bool>,
+}
+
+impl ThreadLinkOrigin {
+    pub fn is_fenced(&self) -> bool {
+        self.access.as_deref() != Some("full-access") && self.adopted != Some(true)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHandoff {
     #[serde(default)]
     pub state: Option<String>,
+    #[serde(default)]
+    pub handoff_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffProjectChoice {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffOption {
+    #[serde(default)]
+    pub environment_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub project_selection_required: Option<bool>,
+    #[serde(default)]
+    pub project_choices: Vec<ThreadHandoffProjectChoice>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffOptionsResult {
+    #[serde(default)]
+    pub options: Vec<ThreadHandoffOption>,
+    #[serde(default)]
+    pub scratch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -1123,6 +1472,8 @@ pub struct ThreadShell {
     pub delegated_from: bool,
     #[serde(default)]
     pub handoff: Option<Box<ThreadHandoff>>,
+    #[serde(default)]
+    pub link_origin: Option<Box<ThreadLinkOrigin>>,
     #[serde(default)]
     pub group: Option<Box<ThreadGroup>>,
     #[serde(default)]
@@ -1364,6 +1715,21 @@ impl ThreadShell {
     pub fn is_blocked_by_background_work(&self) -> bool {
         matches!(self.status.as_str(), "failed" | "error")
             && self.last_error_code.as_deref() == Some(ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE)
+    }
+
+    /// True when this thread arrived via a move over a limited link and awaits local adoption.
+    pub fn awaits_handoff_adoption(&self) -> bool {
+        self.id.starts_with("thread:import:")
+            && self.handoff.is_none()
+            && self.link_origin.as_deref().is_some_and(ThreadLinkOrigin::is_fenced)
+    }
+
+    /// True while a thread handoff is departing or already departed, so sends stay closed here.
+    pub fn handoff_closes_composer(&self) -> bool {
+        matches!(
+            self.handoff.as_deref().and_then(|h| h.state.as_deref()),
+            Some("departing" | "departed")
+        )
     }
 
     pub fn parent_thread_id(&self) -> Option<&str> {
@@ -1803,6 +2169,8 @@ impl ThreadShell {
             opt_str "pinOrderKey" => pin_order_key,
             opt_bool "handoffBlocked" => handoff_blocked,
             opt_bool "blockedOnThreadWait" => blocked_on_thread_wait,
+            opt_json "handoff" => handoff,
+            opt_json "linkOrigin" => link_origin,
             opt_usize "runningSubagentCount" => running_subagent_count,
             json "pullRequests" => pull_requests,
             json "pendingBackgroundTasks" => pending_background_tasks,
@@ -1850,6 +2218,63 @@ pub struct ArchivedShellSnapshot {
     pub threads: Vec<ThreadShell>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledCount {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledSummary {
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub as_of_sequence: u64,
+    #[serde(default)]
+    pub counts: Vec<OlderSettledCount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledThreadsPage {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub threads: Vec<ThreadShell>,
+    #[serde(default)]
+    pub counts: Vec<OlderSettledCount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadServerFindMatch {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub occurrence: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchInThreadResult {
+    #[serde(default)]
+    pub complete: Option<bool>,
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub total_matches: usize,
+    #[serde(default)]
+    pub active_index: usize,
+    #[serde(default)]
+    pub r#match: Option<ThreadServerFindMatch>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {
@@ -1861,6 +2286,8 @@ pub struct ShellSnapshot {
     pub threads: Vec<ThreadShell>,
     #[serde(default)]
     pub archived_threads: Vec<ThreadShell>,
+    #[serde(default)]
+    pub older_settled: Option<OlderSettledSummary>,
 }
 
 impl ShellSnapshot {

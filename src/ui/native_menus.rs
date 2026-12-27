@@ -279,6 +279,14 @@ pub fn open_thread_context_menu(
                 .item(PopupItem::new("move-project-note", "Files don't move").enabled(false));
             menu = menu.submenu_enabled("Move to project", move_sub, can_operate);
         }
+
+        if s.can_handoff_thread(&thread) {
+            menu = menu.item(
+                PopupItem::new("handoff", "Move to another machine…")
+                    .symbol("laptopcomputer.and.arrow.down")
+                    .enabled(can_operate),
+            );
+        }
     }
 
     menu = menu.separator();
@@ -359,6 +367,7 @@ pub fn open_thread_context_menu(
                 s.blur_for_sidebar_action(tx);
             }
             "share" => s.ask_guest_share_for_thread(&tid),
+            "handoff" => s.open_thread_handoff_dialog(&tid, None),
             "copy-id" => {
                 tx.copy(tid);
                 s.set_notice_banner("Copied thread ID");

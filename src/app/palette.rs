@@ -74,6 +74,7 @@ impl<'a> PaletteCmdBuilder<'a> {
             | SnoozeThreadCustom
             | MoveThread { .. }
             | MoveThreadToProject { .. }
+            | HandoffThread
             | ForkThread => self.writable && self.in_chat && !self.draft,
             RegenerateThreadTitle => {
                 self.in_chat
@@ -468,6 +469,7 @@ impl AppState {
         self.active_modal = ActiveModal::None;
         self.runtime_requests.review = None;
         self.pending_guest_share = None;
+        self.thread_handoff_dialog = None;
         self.model_picker_open = false;
         self.model_picker_permissions_open = false;
         self.composer_stash_menu_open = false;
@@ -632,6 +634,16 @@ impl AppState {
                         MoveThreadToProject { project_id: pid },
                     );
                 }
+            }
+            if self.can_handoff_thread(thr) {
+                b.push_cmd(
+                    "cmd-handoff-thread",
+                    "Current thread",
+                    "Move thread to another machine…",
+                    "Hand off this thread to a linked environment",
+                    None,
+                    HandoffThread,
+                );
             }
         }
 
@@ -1235,6 +1247,11 @@ impl AppState {
                     self.move_thread_workspace(&tid, project_id);
                 }
             }
+            PaletteAction::HandoffThread => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.open_thread_handoff_dialog(&tid, None);
+                }
+            }
             PaletteAction::TogglePinThread => self.toggle_pin_active_thread(),
             PaletteAction::PopOutActiveThread => {
                 self.pending_popout_thread = self.selected_thread.clone();
@@ -1408,6 +1425,12 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
     if s.pending_guest_share.is_some() {
         if escape {
             s.cancel_guest_share();
+        }
+        return Some(escape || claimed);
+    }
+    if s.thread_handoff_dialog.is_some() {
+        if escape {
+            s.close_thread_handoff_dialog();
         }
         return Some(escape || claimed);
     }

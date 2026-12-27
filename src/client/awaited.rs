@@ -20,13 +20,22 @@ impl PendingRpc {
             Self::PullRequests { .. }
                 | Self::PullRequestDetail { .. }
                 | Self::PullRequestActivity { .. }
+                | Self::PullRequestFilesViewed { .. }
+                | Self::PullRequestReviewGuide { .. }
+                | Self::PullRequestArtifacts { .. }
                 | Self::Issues { .. }
                 | Self::IssueDetail { .. }
+                | Self::IssueLinkedThreads { .. }
                 | Self::UsageSummary { .. }
                 | Self::ProviderLimits
                 | Self::GetTurnItem { .. }
                 | Self::PeerLinks
                 | Self::ListGuestShares
+                | Self::OlderSettledThreads { .. }
+                | Self::SearchThread { .. }
+                | Self::ThreadHandoffOptions { .. }
+                | Self::CheckServerRelease { .. }
+                | Self::LoadAgentTools { .. }
         ) || self.changes_something()
     }
 
@@ -35,12 +44,26 @@ impl PendingRpc {
         matches!(
             self,
             Self::PullRequestAction { .. }
+                | Self::SetPullRequestFilesViewed
+                | Self::IssueAction { .. }
+                | Self::ThreadIssueLink { .. }
                 | Self::SaveScheduledTask
                 | Self::RunScheduledTask { .. }
                 | Self::AnswerWorkflowQuestion { .. }
                 | Self::GuestShareCreated { .. }
                 | Self::CloseGuestShare { .. }
                 | Self::MoveThreadWorkspace { .. }
+                | Self::StartThreadHandoff { .. }
+                | Self::CancelThreadHandoff { .. }
+                | Self::AdoptThreadHandoff { .. }
+                | Self::UpdateServerSettings { .. }
+                | Self::UpdateProvider { .. }
+                | Self::ProviderAuthStart { .. }
+                | Self::ProviderAuthLogout { .. }
+                | Self::UpdateServer { .. }
+                | Self::RunStorageCleanup
+                | Self::ReclaimDatabaseSpace
+                | Self::SetThreadToolOverrides { .. }
                 | Self::ForceStop { .. }
                 | Self::LinkPeerEnvironment { .. }
                 | Self::UnlinkPeerEnvironment { .. }
@@ -67,6 +90,31 @@ impl PendingRpc {
                 key,
                 generation,
                 error: could_not_load("The issue"),
+            },
+            Self::IssueAction { key, .. } => ClientEvent::IssueActionFailed {
+                key,
+                error: failure.say(
+                    "The issue couldn’t be updated.",
+                    "nothing was changed on the issue",
+                    "the server confirmed the change. Refresh the issue before trying again",
+                ),
+            },
+            Self::IssueLinkedThreads { key } => ClientEvent::IssueLinkedThreadsLoaded {
+                key,
+                result: Err(could_not_load("Linked threads")),
+            },
+            Self::ThreadIssueLink { thread_id, linked } => ClientEvent::ThreadIssueLinkFinished {
+                thread_id,
+                linked,
+                result: Err(failure.say(
+                    if linked {
+                        "Could not link the thread to this issue."
+                    } else {
+                        "Could not unlink the thread from this issue."
+                    },
+                    "nothing changed",
+                    "the server confirmed the change",
+                )),
             },
             Self::GetTurnItem { item_id } => ClientEvent::TurnItemLoaded {
                 item_id,
@@ -95,6 +143,26 @@ impl PendingRpc {
                     "nothing was changed on the pull request",
                     "the server confirmed the change. Check the pull request before trying again",
                 ),
+            },
+            Self::PullRequestFilesViewed { key } => ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                result: Err(could_not_load("Viewed file states")),
+            },
+            Self::SetPullRequestFilesViewed => ClientEvent::PullRequestFilesViewedSaved(Err(
+                failure.say(
+                    "Could not save viewed file state.",
+                    "nothing changed",
+                    "the server confirmed it",
+                ),
+            )),
+            Self::PullRequestReviewGuide { key } => ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                result: Err(could_not_load("Review guide")),
+            },
+            Self::PullRequestArtifacts { key, page } => ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                result: Err(could_not_load("Pull request artifacts")),
             },
             Self::UsageSummary { recap_id: Some(id), .. } => {
                 ClientEvent::RecapUsageLoaded { id, summary: None }
@@ -148,6 +216,19 @@ impl PendingRpc {
             Self::ListGuestShares => {
                 ClientEvent::GuestSharesLoaded(Err(could_not_load("Shared threads")))
             }
+            Self::OlderSettledThreads { .. } => {
+                ClientEvent::OlderSettledThreadsFailed(could_not_load("Older settled threads"))
+            }
+            Self::SearchThread {
+                request_id,
+                thread_id,
+                query,
+            } => ClientEvent::ThreadInFindResult {
+                request_id,
+                thread_id,
+                query,
+                result: Err(could_not_load("Thread search")),
+            },
             Self::MoveThreadWorkspace {
                 thread_id,
                 destination_label,
@@ -160,6 +241,100 @@ impl PendingRpc {
                     "the server confirmed the move. Refresh before trying again",
                 )),
             },
+            Self::ThreadHandoffOptions { thread_id } => ClientEvent::ThreadHandoffOptionsLoaded {
+                thread_id,
+                result: Err(could_not_load("Linked machines")),
+            },
+            Self::StartThreadHandoff { thread_id } => ClientEvent::ThreadHandoffStarted {
+                thread_id,
+                result: Err(failure.say(
+                    "Could not move the thread.",
+                    "the move wasn’t started",
+                    "the server confirmed the move. Check the thread before trying again",
+                )),
+            },
+            Self::CancelThreadHandoff { thread_id } => ClientEvent::ThreadHandoffCancelled {
+                thread_id,
+                result: Err(failure.say(
+                    "Could not cancel the move.",
+                    "the move wasn’t cancelled",
+                    "the server confirmed cancelling the move",
+                )),
+            },
+            Self::AdoptThreadHandoff { thread_id } => ClientEvent::ThreadHandoffAdopted {
+                thread_id,
+                result: Err(failure.say(
+                    "Could not make it a normal thread.",
+                    "nothing changed",
+                    "the server confirmed it",
+                )),
+            },
+            Self::UpdateServerSettings { .. } => ClientEvent::ServerSettingsUpdated {
+                result: Err(failure.say(
+                    "Could not save host settings.",
+                    "the setting wasn’t saved",
+                    "the server confirmed saving the setting",
+                )),
+            },
+            Self::UpdateProvider { instance_id } => ClientEvent::ProviderUpdateFinished {
+                instance_id,
+                result: Err(failure.say(
+                    "Could not update the provider.",
+                    "the update didn’t start",
+                    "the server confirmed the provider update",
+                )),
+            },
+            Self::ProviderAuthStart { instance_id } => ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result: Err(failure.say(
+                    "Could not start sign-in.",
+                    "sign-in didn’t start",
+                    "the server confirmed sign-in",
+                )),
+            },
+            Self::ProviderAuthLogout { instance_id } => ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result: Err(failure.say(
+                    "Could not sign out of the provider.",
+                    "you weren’t signed out",
+                    "the server confirmed signing out",
+                )),
+            },
+            Self::CheckServerRelease { spec } => ClientEvent::ServerReleaseChecked {
+                spec,
+                result: Err(could_not_load("Server release info")),
+            },
+            Self::UpdateServer { .. } => ClientEvent::ServerSelfUpdateStarted {
+                result: Err(failure.say(
+                    "Could not update the server.",
+                    "the server update didn’t start",
+                    "the server started updating",
+                )),
+            },
+            Self::RunStorageCleanup => ClientEvent::StorageCleanupFinished(Err(failure.say(
+                "Could not run storage cleanup.",
+                "storage cleanup didn’t run",
+                "the server finished cleaning up storage",
+            ))),
+            Self::ReclaimDatabaseSpace => ClientEvent::DatabaseSpaceReclaimed(Err(failure.say(
+                "Could not reclaim database space.",
+                "the database wasn’t compacted",
+                "the server finished compacting the database",
+            ))),
+            Self::LoadAgentTools { thread_id } => ClientEvent::AgentToolsLoaded {
+                thread_id,
+                result: Err(could_not_load("Thread tools")),
+            },
+            Self::SetThreadToolOverrides { thread_id } => {
+                ClientEvent::ThreadToolOverridesUpdated {
+                    thread_id,
+                    result: Err(failure.say(
+                        "Could not update thread tools.",
+                        "nothing changed",
+                        "the server confirmed the tool change",
+                    )),
+                }
+            }
             Self::PeerLinks => ClientEvent::PeerLinksFailed(could_not_load("Linked environments")),
             Self::LinkPeerEnvironment { request_id } => ClientEvent::PeerLinkCreated {
                 request_id,

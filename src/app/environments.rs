@@ -34,8 +34,8 @@ use super::{
 use crate::client::{ClientCommand, MessageDraft, ServerBridge};
 use crate::protocol::{
     AssistantCitation, AuthAccessSnapshot, CachedThreadPage, DefaultModels, EnvironmentDescriptor,
-    GuestShareListEntry, HostPressure, IssueDetail, IssueEntry, PeerLinkAccess, PeerLinkSummary,
-    ProjectedSubagent,
+    GuestShareListEntry, HostPressure, IssueDetail, IssueEntry, OlderSettledSummary,
+    PeerLinkAccess, PeerLinkSummary, ProjectedSubagent,
     ProviderOptionDescriptor, PullRequestEntry, QueuedRunItem, ResolvedThreadPr, RunStops,
     ScheduledTaskSummary, ScriptSettings, ServerDirectEndpoint, ServerProvider, ThreadSearchMatch,
     ThreadShell, TimelineItem, UsageSummary, VcsRef, VcsStatus, WorkflowRunsSnapshot,
@@ -69,8 +69,25 @@ pub struct EnvironmentSessionData {
     pub providers: TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
     pub fast_worktree_checkout: bool,
+    pub server_settings: crate::protocol::ServerRuntimeSettings,
+    pub updating_providers: HashSet<String>,
+    pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
+    pub provider_auth_busy: HashSet<String>,
+    pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
+    pub server_release_checking: bool,
+    pub server_updating: bool,
+    pub storage_cleanup_running: bool,
+    pub last_storage_cleanup: Option<crate::protocol::StorageCleanupReport>,
+    pub db_reclaiming: bool,
+    pub thread_agent_tools: HashMap<String, crate::protocol::AgentToolsList>,
+    pub thread_agent_tools_loading: HashSet<String>,
+    pub thread_tool_overrides_saving: HashSet<String>,
     pub model_capability_profiles: TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub archived_threads: TrackedVec<ThreadShell>,
+    pub older_settled: Option<OlderSettledSummary>,
+    pub older_settled_loading: bool,
+    pub older_settled_exhausted: bool,
+    pub older_settled_error: Option<String>,
     pub timelines: TrackedMap<String, TrackedVec<TimelineItem>>,
     pub timeline_lru: VecDeque<String>,
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
@@ -113,6 +130,7 @@ pub struct EnvironmentSessionData {
     pub pull_requests: TrackedVec<PullRequestEntry>,
     pub pr_viewers: HashMap<String, String>,
     pub pr_reply: TextEdit,
+    pub pr_comment: TextEdit,
     pub pr_reply_drafts: HashMap<(String, String), TextEdit>,
     pub pr_reviews: PrReviews,
     pub pr_quick_fix_threads: HashMap<(String, u64), String>,
@@ -170,6 +188,10 @@ pub struct EnvironmentSessionData {
     pub cached_pr_view_order: VecDeque<String>,
     pub pr_page_key: Option<String>,
     pub issue_view: Option<IssueView>,
+    pub issue_comment: TextEdit,
+    pub issue_action_busy: Option<String>,
+    pub issue_linked_threads: HashMap<String, Vec<crate::protocol::IssueLinkedThread>>,
+    pub issue_linked_threads_loading: HashSet<String>,
     pub draft_server_key: Option<String>,
     pub draft_uploaded_at: HashMap<String, i64>,
     pub drafts_hydrated: bool,
@@ -200,8 +222,25 @@ impl Default for EnvironmentSessionData {
             providers: TrackedVec::default(),
             default_models: DefaultModels::default(),
             fast_worktree_checkout: false,
+            server_settings: crate::protocol::ServerRuntimeSettings::default(),
+            updating_providers: HashSet::new(),
+            provider_auth_states: HashMap::new(),
+            provider_auth_busy: HashSet::new(),
+            latest_server_release: None,
+            server_release_checking: false,
+            server_updating: false,
+            storage_cleanup_running: false,
+            last_storage_cleanup: None,
+            db_reclaiming: false,
+            thread_agent_tools: HashMap::new(),
+            thread_agent_tools_loading: HashSet::new(),
+            thread_tool_overrides_saving: HashSet::new(),
             model_capability_profiles: TrackedMap::default(),
             archived_threads: TrackedVec::default(),
+            older_settled: None,
+            older_settled_loading: false,
+            older_settled_exhausted: false,
+            older_settled_error: None,
             timelines: TrackedMap::default(),
             timeline_lru: VecDeque::new(),
             timeline_run_ids: HashMap::new(),
@@ -244,6 +283,7 @@ impl Default for EnvironmentSessionData {
             pull_requests: TrackedVec::default(),
             pr_viewers: HashMap::new(),
             pr_reply: TextEdit::default(),
+            pr_comment: TextEdit::default(),
             pr_reply_drafts: HashMap::new(),
             pr_reviews: PrReviews::default(),
             pr_quick_fix_threads: HashMap::new(),
@@ -301,6 +341,10 @@ impl Default for EnvironmentSessionData {
             cached_pr_view_order: VecDeque::new(),
             pr_page_key: None,
             issue_view: None,
+            issue_comment: TextEdit::default(),
+            issue_action_busy: None,
+            issue_linked_threads: HashMap::new(),
+            issue_linked_threads_loading: HashSet::new(),
             draft_server_key: None,
             draft_uploaded_at: HashMap::new(),
             drafts_hydrated: false,
@@ -813,8 +857,25 @@ impl AppState {
         live.providers = std::mem::take(&mut self.providers);
         live.default_models = std::mem::take(&mut self.default_models);
         live.fast_worktree_checkout = std::mem::take(&mut self.fast_worktree_checkout);
+        live.server_settings = std::mem::take(&mut self.server_settings);
+        live.updating_providers = std::mem::take(&mut self.updating_providers);
+        live.provider_auth_states = std::mem::take(&mut self.provider_auth_states);
+        live.provider_auth_busy = std::mem::take(&mut self.provider_auth_busy);
+        live.latest_server_release = self.latest_server_release.take();
+        live.server_release_checking = std::mem::take(&mut self.server_release_checking);
+        live.server_updating = std::mem::take(&mut self.server_updating);
+        live.storage_cleanup_running = std::mem::take(&mut self.storage_cleanup_running);
+        live.last_storage_cleanup = self.last_storage_cleanup.take();
+        live.db_reclaiming = std::mem::take(&mut self.db_reclaiming);
+        live.thread_agent_tools = std::mem::take(&mut self.thread_agent_tools);
+        live.thread_agent_tools_loading = std::mem::take(&mut self.thread_agent_tools_loading);
+        live.thread_tool_overrides_saving = std::mem::take(&mut self.thread_tool_overrides_saving);
         live.model_capability_profiles = std::mem::take(&mut self.model_capability_profiles);
         live.archived_threads = std::mem::take(&mut self.archived_threads);
+        live.older_settled = self.older_settled.take();
+        live.older_settled_loading = std::mem::take(&mut self.older_settled_loading);
+        live.older_settled_exhausted = std::mem::take(&mut self.older_settled_exhausted);
+        live.older_settled_error = self.older_settled_error.take();
         live.timelines = std::mem::take(&mut self.timelines);
         live.timeline_lru = std::mem::take(&mut self.timeline_lru);
         live.timeline_run_ids = std::mem::take(&mut self.timeline_run_ids);
@@ -857,6 +918,7 @@ impl AppState {
         live.pull_requests = std::mem::take(&mut self.pull_requests);
         live.pr_viewers = std::mem::take(&mut self.pr_viewers);
         live.pr_reply = std::mem::take(&mut self.pr_reply);
+        live.pr_comment = std::mem::take(&mut self.pr_comment);
         live.pr_reply_drafts = std::mem::take(&mut self.pr_reply_drafts);
         live.pr_reviews = std::mem::take(&mut self.pr_reviews);
         live.pr_quick_fix_threads = std::mem::take(&mut self.pr_quick_fix_threads);
@@ -918,6 +980,10 @@ impl AppState {
         live.cached_pr_view_order = std::mem::take(&mut self.cached_pr_view_order);
         live.pr_page_key = self.pr_page_key.take();
         live.issue_view = self.issue_view.take();
+        live.issue_comment = std::mem::take(&mut self.issue_comment);
+        live.issue_action_busy = self.issue_action_busy.take();
+        live.issue_linked_threads = std::mem::take(&mut self.issue_linked_threads);
+        live.issue_linked_threads_loading = std::mem::take(&mut self.issue_linked_threads_loading);
         live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
         live.thread_changes = std::mem::take(&mut self.thread_changes);
         live.draft_server_key = draft_server_key;
@@ -984,10 +1050,27 @@ impl AppState {
         self.providers = live.providers;
         self.default_models = live.default_models;
         self.fast_worktree_checkout = live.fast_worktree_checkout;
+        self.server_settings = live.server_settings;
+        self.updating_providers = live.updating_providers;
+        self.provider_auth_states = live.provider_auth_states;
+        self.provider_auth_busy = live.provider_auth_busy;
+        self.latest_server_release = live.latest_server_release;
+        self.server_release_checking = live.server_release_checking;
+        self.server_updating = live.server_updating;
+        self.storage_cleanup_running = live.storage_cleanup_running;
+        self.last_storage_cleanup = live.last_storage_cleanup;
+        self.db_reclaiming = live.db_reclaiming;
+        self.thread_agent_tools = live.thread_agent_tools;
+        self.thread_agent_tools_loading = live.thread_agent_tools_loading;
+        self.thread_tool_overrides_saving = live.thread_tool_overrides_saving;
         self.model_capability_profiles = live.model_capability_profiles;
         self.projects = std::mem::take(&mut server.projects).into();
         self.threads = std::mem::take(&mut server.threads).into();
         self.archived_threads = live.archived_threads;
+        self.older_settled = live.older_settled;
+        self.older_settled_loading = live.older_settled_loading;
+        self.older_settled_exhausted = live.older_settled_exhausted;
+        self.older_settled_error = live.older_settled_error;
         self.timelines = live.timelines;
         self.timeline_lru = live.timeline_lru;
         self.timeline_run_ids = live.timeline_run_ids;
@@ -1038,6 +1121,7 @@ impl AppState {
         self.pull_requests = live.pull_requests;
         self.pr_viewers = live.pr_viewers;
         self.pr_reply = live.pr_reply;
+        self.pr_comment = live.pr_comment;
         self.pr_reply_drafts = live.pr_reply_drafts;
         self.pr_reviews = live.pr_reviews;
         self.pr_quick_fix_threads = live.pr_quick_fix_threads;
@@ -1096,6 +1180,10 @@ impl AppState {
         self.cached_pr_view_order = live.cached_pr_view_order;
         self.pr_page_key = live.pr_page_key;
         self.issue_view = live.issue_view;
+        self.issue_comment = live.issue_comment;
+        self.issue_action_busy = live.issue_action_busy;
+        self.issue_linked_threads = live.issue_linked_threads;
+        self.issue_linked_threads_loading = live.issue_linked_threads_loading;
         self.guest_share_urls = live.guest_share_urls;
         self.thread_changes = live.thread_changes;
 

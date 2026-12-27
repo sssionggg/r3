@@ -1558,6 +1558,139 @@ impl AppState {
         out
     }
 
+    pub(super) fn reset_thread_find_server_state(&mut self) {
+        self.thread_find_server_query.clear();
+        self.thread_find_server_total = None;
+        self.thread_find_server_active_idx = 0;
+        self.thread_find_server_loading = false;
+        self.thread_find_pending_entry_id = None;
+        self.thread_find_history_hops = 0;
+    }
+
+    fn should_use_server_thread_find(&self) -> bool {
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return false;
+        };
+        self.connection.is_live()
+            && !self.draft_threads.contains(tid)
+            && self.active_thread_history().is_some_and(|h| h.has_more)
+    }
+
+    fn dispatch_server_thread_find(&mut self, index: Option<usize>, offset: Option<isize>) {
+        let query = self.thread_find_query.text.trim().to_owned();
+        if query.is_empty() || !self.should_use_server_thread_find() {
+            self.reset_thread_find_server_state();
+            return;
+        }
+        let Some(thread_id) = self.selected_thread.clone() else {
+            return;
+        };
+        self.thread_find_server_seq = self.thread_find_server_seq.wrapping_add(1).max(1);
+        let request_id = self.thread_find_server_seq;
+        self.thread_find_server_query = query.clone();
+        self.thread_find_server_loading = true;
+        let dark = self.is_dark_theme();
+        self.send_live(ClientCommand::SearchThread {
+            request_id,
+            thread_id,
+            query,
+            index,
+            offset,
+            dark,
+        });
+    }
+
+    pub(super) fn scroll_to_timeline_item_id(&mut self, item_id: &str) -> bool {
+        let items = self.active_timeline();
+        let mut current_turn_id = String::new();
+        let mut found_row_key: Option<String> = None;
+        for item in items {
+            if let TimelineItem::UserMessage { id, .. } = item {
+                current_turn_id = id.clone();
+            }
+            if item.id() == item_id {
+                found_row_key = Some(if current_turn_id.is_empty() {
+                    "timeline-orphan-lead".to_owned()
+                } else {
+                    format!("turn/{current_turn_id}")
+                });
+                break;
+            }
+        }
+        let Some(row_key) = found_row_key else {
+            return false;
+        };
+        self.thread_find_active_item = Some(item_id.to_owned());
+        self.minimap_active_turn_id = None;
+        self.timeline_away_from_bottom = true;
+        self.pending_scroll_to_bottom = false;
+        self.pending_scroll_to_bottom_instant = false;
+        *self.scroll_restore_guard.borrow_mut() = None;
+        self.pending_scroll_to_key = Some((row_key, THREAD_FIND_MATCH_TOP));
+        self.pending_scroll_to_find_match = true;
+        true
+    }
+
+    pub(super) fn apply_thread_find_result(
+        &mut self,
+        request_id: u64,
+        thread_id: &str,
+        query: &str,
+        result: Result<crate::protocol::ThreadSearchInThreadResult, String>,
+    ) {
+        if request_id != self.thread_find_server_seq
+            || self.selected_thread.as_deref() != Some(thread_id)
+            || self.thread_find_query.text.trim() != query.trim()
+        {
+            return;
+        }
+        self.thread_find_server_loading = false;
+        let Ok(res) = result else {
+            // Older servers without `orchestration.searchThread` fall back silently to local find.
+            self.thread_find_server_total = None;
+            self.thread_find_pending_entry_id = None;
+            return;
+        };
+        self.thread_find_server_total = Some(res.total_matches);
+        self.thread_find_server_active_idx = res.active_index;
+        self.thread_find_history_hops = 0;
+        let Some(hit) = res.r#match else {
+            self.thread_find_pending_entry_id = None;
+            return;
+        };
+        if self.scroll_to_timeline_item_id(&hit.entry_id) {
+            self.thread_find_pending_entry_id = None;
+        } else {
+            self.thread_find_pending_entry_id = Some(hit.entry_id);
+            self.continue_pending_thread_find_history();
+        }
+    }
+
+    pub(super) fn continue_pending_thread_find_history(&mut self) {
+        let Some(target_id) = self.thread_find_pending_entry_id.clone() else {
+            return;
+        };
+        if self.scroll_to_timeline_item_id(&target_id) {
+            self.thread_find_pending_entry_id = None;
+            self.thread_find_history_hops = 0;
+            return;
+        }
+        const MAX_FIND_HISTORY_HOPS: u8 = 10;
+        if self.thread_find_history_hops >= MAX_FIND_HISTORY_HOPS {
+            self.thread_find_pending_entry_id = None;
+            return;
+        }
+        if self
+            .active_thread_history()
+            .is_some_and(|h| h.has_more && !h.loading && h.error.is_none())
+        {
+            self.thread_find_history_hops += 1;
+            self.load_earlier_messages();
+        } else if !self.active_thread_history().is_some_and(|h| h.loading) {
+            self.thread_find_pending_entry_id = None;
+        }
+    }
+
     pub fn open_thread_find(&mut self) {
         self.thread_find_open = true;
         self.thread_find_query.anchor = 0;
@@ -1566,20 +1699,40 @@ impl AppState {
         self.composer.focused = false;
         self.pending_focus_key = Some("thread-find-input".to_owned());
         self.thread_find_scroll_to_active();
+        if !self.thread_find_query.text.trim().is_empty() && self.should_use_server_thread_find() {
+            self.dispatch_server_thread_find(Some(0), None);
+        }
     }
 
     pub fn close_thread_find(&mut self) {
         self.thread_find_open = false;
         self.thread_find_query.focused = false;
+        self.reset_thread_find_server_state();
         self.request_focus_composer();
     }
 
     pub fn thread_find_on_query_change(&mut self) {
         self.thread_find_active_idx = 0;
+        self.reset_thread_find_server_state();
         self.thread_find_scroll_to_active();
+        if !self.thread_find_query.text.trim().is_empty() && self.should_use_server_thread_find() {
+            self.dispatch_server_thread_find(Some(0), None);
+        }
     }
 
     pub fn thread_find_step(&mut self, delta: isize) {
+        let query = self.thread_find_query.text.trim();
+        if !query.is_empty()
+            && self.thread_find_server_query == query
+            && let Some(total) = self.thread_find_server_total
+        {
+            if total == 0 {
+                return;
+            }
+            let cur = self.thread_find_server_active_idx.min(total.saturating_sub(1));
+            self.dispatch_server_thread_find(Some(cur), Some(delta));
+            return;
+        }
         let matches = self.thread_find_matches();
         if matches.is_empty() {
             self.thread_find_active_idx = 0;

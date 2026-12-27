@@ -2,12 +2,15 @@
 
 //! The issue open beside the list on the Issues page, read only.
 
-use rune::Tx;
+use rune::{TextEdit, Tx};
 
 use super::{AppState, WorkspaceTab, open_external_url};
-use crate::client::ClientCommand;
+use crate::client::{
+    ClientCommand, IssueCommentCommand, IssueSetStateCommand, ThreadIssueLinkCommand,
+};
 use crate::protocol::{
-    IssueDetail, IssueEntry, IssueLinkedPullRequest, ResolvedThreadPr, safe_external_url,
+    IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueLinkedThread,
+    PullRequestActor, ResolvedThreadPr, safe_external_url,
 };
 use crate::ui::prs_issues_view::{issue_row_key, shown_issues};
 
@@ -94,6 +97,8 @@ impl AppState {
         if self.is_issue_open(issue) && self.issue_view.as_ref().is_some_and(|v| v.error.is_none()) {
             return;
         }
+        self.issue_comment = TextEdit::default();
+        self.issue_action_busy = None;
         self.issue_view = Some(IssueView {
             key: issue_key(issue),
             generation: 0,
@@ -102,6 +107,7 @@ impl AppState {
             error: None,
         });
         self.load_open_issue(false);
+        self.load_open_issue_linked_threads();
     }
 
     /// Goes back to the list.
@@ -235,8 +241,326 @@ impl AppState {
     /// Forgets the issues of a server that is no longer the one connected to.
     pub(super) fn forget_issue_details(&mut self) {
         self.issue_view = None;
+        self.issue_comment = TextEdit::default();
+        self.issue_action_busy = None;
+        self.issue_linked_threads.clear();
+        self.issue_linked_threads_loading.clear();
         self.issue_details.clear();
         self.issue_detail_latest_gen.clear();
+    }
+
+    pub fn load_open_issue_linked_threads(&mut self) {
+        if !self.connection.is_live()
+            || self.environment.capabilities.issue_linked_threads != Some(true)
+        {
+            return;
+        }
+        let Some(view) = self.issue_view.as_ref() else {
+            return;
+        };
+        let entry = self
+            .issue_details
+            .get(&view.key)
+            .map_or(&view.entry, |d| &d.summary);
+        if entry.host.trim().is_empty()
+            || entry.tracker.trim().is_empty()
+            || entry.scope.trim().is_empty()
+            || entry.key.trim().is_empty()
+        {
+            return;
+        }
+        let key = view.key.clone();
+        self.issue_linked_threads_loading.insert(key.clone());
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::LoadIssueLinkedThreads {
+                key,
+                tracker: entry.tracker.clone(),
+                host: entry.host.clone(),
+                scope: entry.scope.clone(),
+                issue_key: entry.key.clone(),
+            });
+        }
+    }
+
+    pub fn can_comment_open_issue(&self) -> bool {
+        if !self.can("orchestration:operate") {
+            return false;
+        }
+        let Some(detail) = self.open_issue_detail() else {
+            return false;
+        };
+        if detail.writable == Some(false) {
+            return false;
+        }
+        if detail.capabilities.as_ref().is_some_and(|c| !c.comment) {
+            return false;
+        }
+        if detail.viewer_permissions.as_ref().is_some_and(|p| !p.comment) {
+            return false;
+        }
+        true
+    }
+
+    /// Returns `(wire_state_name, button_label)` for closing or reopening the open issue.
+    pub fn open_issue_next_state(&self) -> Option<(String, String)> {
+        if !self.can("orchestration:operate") {
+            return None;
+        }
+        let detail = self.open_issue_detail()?;
+        if detail.writable == Some(false) {
+            return None;
+        }
+        if detail.viewer_permissions.as_ref().is_some_and(|p| !p.set_state) {
+            return None;
+        }
+        let closed = crate::ui::prs_issues_view::is_closed(&detail.summary);
+        let target_cat = if closed { "open" } else { "closed" };
+        if !detail.states.is_empty() {
+            let target = detail
+                .states
+                .iter()
+                .find(|st| st.category.eq_ignore_ascii_case(target_cat))?;
+            let label = if target.name.eq_ignore_ascii_case("closed") {
+                "Close issue".to_owned()
+            } else if target.name.eq_ignore_ascii_case("open") {
+                "Reopen issue".to_owned()
+            } else {
+                format!("Move to {}", target.name)
+            };
+            return Some((target.name.clone(), label));
+        }
+        if !self.connection.is_live() {
+            return Some(if closed {
+                ("open".to_owned(), "Reopen issue".to_owned())
+            } else {
+                ("closed".to_owned(), "Close issue".to_owned())
+            });
+        }
+        None
+    }
+
+    pub fn send_issue_comment(&mut self) {
+        let body = self.issue_comment.text.trim().to_owned();
+        if body.is_empty() || !self.can_comment_open_issue() || self.issue_action_busy.is_some() {
+            return;
+        }
+        let Some(view) = self.issue_view.as_ref() else {
+            return;
+        };
+        let key = view.key.clone();
+        let entry = self
+            .issue_details
+            .get(&key)
+            .map_or(&view.entry, |d| &d.summary)
+            .clone();
+        if !self.connection.is_live() {
+            if let Some(detail) = self.issue_details.get_mut(&key) {
+                detail.comments.push(IssueComment {
+                    id: format!("local-comment-{}", detail.comments.len() + 1),
+                    author: Some(PullRequestActor {
+                        login: "you".to_owned(),
+                        name: None,
+                    }),
+                    body,
+                    created_at: String::new(),
+                    internal: false,
+                });
+                detail.summary.comment_count = detail.summary.comment_count.max(detail.comments.len());
+            }
+            self.issue_comment = TextEdit::default();
+            self.set_notice_banner("Comment posted");
+            return;
+        }
+        self.issue_action_busy = Some(format!("comment:{key}"));
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::CommentOnIssue(Box::new(IssueCommentCommand {
+                key,
+                project_id: entry.project_id,
+                tracker: entry.tracker,
+                host: entry.host,
+                scope: entry.scope,
+                issue_key: entry.key,
+                body,
+            })));
+        }
+    }
+
+    pub fn toggle_open_issue_state(&mut self) {
+        if self.issue_action_busy.is_some() {
+            return;
+        }
+        let Some((target_state, _)) = self.open_issue_next_state() else {
+            return;
+        };
+        let Some(view) = self.issue_view.as_ref() else {
+            return;
+        };
+        let key = view.key.clone();
+        let entry = self
+            .issue_details
+            .get(&key)
+            .map_or(&view.entry, |d| &d.summary)
+            .clone();
+        if !self.connection.is_live() {
+            let next_cat = if crate::ui::prs_issues_view::is_closed(&entry) {
+                "open"
+            } else {
+                "closed"
+            };
+            if let Some(detail) = self.issue_details.get_mut(&key) {
+                detail.summary.state.category = next_cat.to_owned();
+                detail.summary.state.name = target_state.clone();
+            }
+            if let Some(listed) = self.issues.iter_mut().find(|i| issue_key(i) == key) {
+                listed.state.category = next_cat.to_owned();
+                listed.state.name = target_state.clone();
+            }
+            self.set_notice_banner(format!("Updated issue state to {target_state}"));
+            return;
+        }
+        self.issue_action_busy = Some(format!("state:{key}"));
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::SetIssueState(Box::new(IssueSetStateCommand {
+                key,
+                project_id: entry.project_id,
+                tracker: entry.tracker,
+                host: entry.host,
+                scope: entry.scope,
+                issue_key: entry.key,
+                state: target_state,
+            })));
+        }
+    }
+
+    pub fn link_active_thread_to_open_issue(&mut self) {
+        if !self.connection.is_live() || !self.can("orchestration:operate") {
+            return;
+        }
+        let Some(tid) = self
+            .selected_thread
+            .clone()
+            .filter(|id| !self.draft_threads.contains(id))
+        else {
+            return;
+        };
+        let Some(entry) = self.open_issue_entry().cloned() else {
+            return;
+        };
+        if entry.host.trim().is_empty()
+            || entry.tracker.trim().is_empty()
+            || entry.scope.trim().is_empty()
+            || entry.key.trim().is_empty()
+            || entry.project_id.trim().is_empty()
+        {
+            return;
+        }
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::LinkThreadIssue(Box::new(ThreadIssueLinkCommand {
+                thread_id: tid,
+                project_id: entry.project_id,
+                tracker: entry.tracker,
+                host: entry.host,
+                scope: entry.scope,
+                issue_key: entry.key,
+                url: entry.url,
+                display_key: entry.display_key,
+                title: entry.title,
+                source: "manual".to_owned(),
+            })));
+        }
+    }
+
+    pub fn unlink_thread_from_open_issue(&mut self, thread_id: &str) {
+        if !self.connection.is_live() || !self.can("orchestration:operate") {
+            return;
+        }
+        let Some(entry) = self.open_issue_entry().cloned() else {
+            return;
+        };
+        if entry.host.trim().is_empty() {
+            return;
+        }
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::UnlinkThreadIssue {
+                thread_id: thread_id.to_owned(),
+                tracker: entry.tracker,
+                host: entry.host,
+                scope: entry.scope,
+                issue_key: entry.key,
+            });
+        }
+    }
+
+    pub fn open_issue_linked_thread(&mut self, thread_id: String, tx: &mut Tx) {
+        self.switch_tab(WorkspaceTab::Chat);
+        self.open_resolved_thread_in_current_env(thread_id, false);
+        self.apply_pending_layout_effects(tx);
+    }
+
+    pub(super) fn finish_issue_action_done(&mut self, key: &str, notice: String) {
+        let was_comment = self
+            .issue_action_busy
+            .as_deref()
+            .is_some_and(|b| b == format!("comment:{key}"));
+        if self
+            .issue_action_busy
+            .as_deref()
+            .is_some_and(|b| b.ends_with(key))
+        {
+            self.issue_action_busy = None;
+        }
+        if was_comment && self.issue_view.as_ref().is_some_and(|v| v.key == key) {
+            self.issue_comment = TextEdit::default();
+        }
+        self.set_notice_banner(notice);
+        if self.issue_view.as_ref().is_some_and(|v| v.key == key) {
+            self.load_open_issue(true);
+        }
+    }
+
+    pub(super) fn finish_issue_action_failed(&mut self, key: &str, error: String) {
+        if self
+            .issue_action_busy
+            .as_deref()
+            .is_some_and(|b| b.ends_with(key))
+        {
+            self.issue_action_busy = None;
+        }
+        let msg = self.humanize_server_error(&error);
+        self.set_error_banner(msg);
+    }
+
+    pub(super) fn finish_issue_linked_threads(
+        &mut self,
+        key: &str,
+        result: Result<Vec<IssueLinkedThread>, String>,
+    ) {
+        self.issue_linked_threads_loading.remove(key);
+        if let Ok(threads) = result {
+            self.issue_linked_threads.insert(key.to_owned(), threads);
+        }
+    }
+
+    pub(super) fn finish_thread_issue_link(
+        &mut self,
+        _thread_id: &str,
+        linked: bool,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.set_notice_banner(if linked {
+                    "Linked thread to issue"
+                } else {
+                    "Unlinked thread from issue"
+                });
+                self.load_open_issue_linked_threads();
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                self.set_error_banner(msg);
+            }
+        }
     }
 
     /// Asks again for what the last connection never answered, including issues opened while offline.

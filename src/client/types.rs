@@ -10,21 +10,25 @@ use super::browser_stream::{BrowserWatch, PageEvent};
 use crate::local_server::DiscoveredLocalServer;
 use crate::ssh::{ActiveSshTunnelInfo, DiscoveredSshHost, SshTunnelTarget};
 use crate::protocol::{
-    BranchCommits, BrowserNews, BrowserTab, BrowserTabList, DiffScope, LocalSite,
+    AgentToolsList, BranchCommits, BrowserNews, BrowserTab, BrowserTabList, DiffScope, LocalSite,
     AuthAccessSnapshot, AuthClientSession, AuthPairingCredentialResult, AuthPairingLink,
     AuthSessionState, CachedThreadPage, ChatAttachmentSummary, CommandOutputFrame,
     EnvironmentDescriptor,
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareListEntry,
-    GuestShareResult, HostPressure, IssueDetail, IssueListResult, MergeOutcome,
+    GuestShareResult, HostPressure, IssueDetail, IssueLinkedThread, IssueListResult, MergeOutcome,
     ModelSelection, PeerLinkSummary, ProjectCloneStartResult, ProjectContentMatch,
-    ProjectCreateNewResult, ProjectEntry, ProjectShell, PullRequestActivity, PullRequestChecks,
-    PullRequestDetail, PullRequestDiffResult, PullRequestEntry, PullRequestListResult,
-    PullRequestPreview, PullRequestRefresh, PullRequestStack, PullRequestStackHead, QueuedRunItem, ResolvedThreadPr, ReviewComment, ReviewVerdict,
-    RunStopChange, RunStops,
-    ScheduledTaskListResult, ServerConfigSnapshot, ServerProviderWorkspaceSnapshot, ShellSnapshot,
-    SourceControlDiscoveryResult, SourceControlRepositoryInfo, TerminalListNews, ThreadChange,
-    ThreadGroup, ThreadSearchMatch, ThreadShell, TimelineItem, TurnItemDetail, UsageSummary, UsageWindowBounds, VcsRef,
-    VcsStatus, WorkflowRunsSnapshot, WorktreeSetupSnapshot,
+    ProjectCreateNewResult, ProjectEntry, ProjectShell, ProviderAuthState, PullRequestActivity,
+    PullRequestArtifacts, PullRequestChecks, PullRequestDetail, PullRequestDiffResult,
+    PullRequestEntry, PullRequestFilesViewedResult, PullRequestListResult, PullRequestPreview,
+    PullRequestRefresh, PullRequestReviewGuideResult, PullRequestStack, PullRequestStackHead,
+    QueuedRunItem, ResolvedThreadPr, ReviewComment, ReviewVerdict,
+    RunStopChange, RunStops, ScheduledTaskListResult, ServerConfigSnapshot, ServerNpmRelease,
+    ServerProvider, ServerProviderWorkspaceSnapshot, ServerSelfUpdateResult, ShellSnapshot,
+    SourceControlDiscoveryResult, SourceControlRepositoryInfo, StorageCleanupReport,
+    TerminalListNews, ThreadChange, ThreadGroup, ThreadHandoff, ThreadHandoffOptionsResult,
+    ThreadSearchInThreadResult, ThreadSearchMatch, ThreadShell, TimelineItem, TurnItemDetail,
+    UsageSummary, UsageWindowBounds, VcsRef, VcsStatus, WorkflowRunsSnapshot,
+    WorktreeSetupSnapshot,
 };
 use crate::storage::PersistedConnectHostSession;
 use crate::t3_connect::{
@@ -35,6 +39,42 @@ use crate::t3_connect::{
 pub enum ThreadMoveTarget {
     Project(String),
     Scratch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueCommentCommand {
+    pub key: String,
+    pub project_id: String,
+    pub tracker: String,
+    pub host: String,
+    pub scope: String,
+    pub issue_key: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueSetStateCommand {
+    pub key: String,
+    pub project_id: String,
+    pub tracker: String,
+    pub host: String,
+    pub scope: String,
+    pub issue_key: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadIssueLinkCommand {
+    pub thread_id: String,
+    pub project_id: String,
+    pub tracker: String,
+    pub host: String,
+    pub scope: String,
+    pub issue_key: String,
+    pub url: String,
+    pub display_key: String,
+    pub title: String,
+    pub source: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,7 +446,55 @@ pub enum ClientCommand {
     ReloadThread(String),
     RefreshShell,
     LoadArchivedThreads,
+    /// Fetches a page of older settled threads omitted from the initial shell snapshot.
+    LoadOlderSettledThreads {
+        before_settled_at: String,
+        before_thread_id: Option<String>,
+        project_ids: Option<Vec<String>>,
+        limit: usize,
+    },
+    /// Searches the full history of one thread server-side (`orchestration.searchThread`).
+    SearchThread {
+        request_id: u64,
+        thread_id: String,
+        query: String,
+        index: Option<usize>,
+        offset: Option<isize>,
+        dark: bool,
+    },
     RefreshProviders,
+    UpdateServerSettings {
+        patch: Box<Value>,
+        notice: Option<String>,
+    },
+    UpdateProvider {
+        provider: String,
+        instance_id: String,
+        target_version: Option<String>,
+    },
+    ProviderAuthStart {
+        instance_id: String,
+    },
+    ProviderAuthLogout {
+        instance_id: String,
+    },
+    CheckServerRelease {
+        spec: String,
+    },
+    UpdateServer {
+        target_version: String,
+        target_database_migration: Option<i64>,
+    },
+    RunStorageCleanup,
+    ReclaimDatabaseSpace,
+    LoadAgentTools {
+        thread_id: String,
+    },
+    SetThreadToolOverrides {
+        thread_id: String,
+        mcp_servers: std::collections::BTreeMap<String, bool>,
+        skills: std::collections::BTreeMap<String, bool>,
+    },
     RefreshProviderWorkspaceSnapshot {
         instance_id: String,
         cwd: String,
@@ -579,6 +667,26 @@ pub enum ClientCommand {
     /// Declines an agent's request to hand off a thread (`threadHandoff.cancel`).
     DeclineHandoffRequest {
         key: RuntimeKey,
+    },
+    /// Lists linked target environments and project choices for moving a thread (`threadHandoff.options`).
+    LoadThreadHandoffOptions {
+        thread_id: String,
+    },
+    /// Starts moving a thread to another linked environment (`threadHandoff.start`).
+    StartThreadHandoff {
+        thread_id: String,
+        environment_id: String,
+        project_id: Option<String>,
+        turn_item_id: Option<String>,
+    },
+    /// Cancels a pending handoff or clears a failed handoff (`threadHandoff.cancel`).
+    CancelThreadHandoff {
+        thread_id: String,
+        handoff_id: Option<String>,
+    },
+    /// Adopts a thread moved here over a limited link so it becomes a normal thread (`threadHandoff.adopt`).
+    AdoptThreadHandoff {
+        thread_id: String,
     },
     CreateGuestShare(String),
     /// Revokes an active guest share link on the thread (`thread.guest-share.close`).
@@ -932,6 +1040,46 @@ pub enum ClientCommand {
         review_thread_id: String,
         resolved: bool,
     },
+    LoadPullRequestFilesViewed {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+    },
+    SetPullRequestFilesViewed {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+        files: Vec<(String, bool)>,
+    },
+    CommentOnPullRequest {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+        body: String,
+    },
+    LoadPullRequestReviewGuide {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+    },
+    GeneratePullRequestReviewGuide {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+    },
+    LoadPullRequestArtifacts {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+        page: u32,
+        head_sha: Option<String>,
+    },
     LoadThreadHistoryPage {
         thread_id: String,
         cursor: String,
@@ -958,6 +1106,23 @@ pub enum ClientCommand {
         scope: String,
         issue_key: String,
         fresh: bool,
+    },
+    CommentOnIssue(Box<IssueCommentCommand>),
+    SetIssueState(Box<IssueSetStateCommand>),
+    LoadIssueLinkedThreads {
+        key: String,
+        tracker: String,
+        host: String,
+        scope: String,
+        issue_key: String,
+    },
+    LinkThreadIssue(Box<ThreadIssueLinkCommand>),
+    UnlinkThreadIssue {
+        thread_id: String,
+        tracker: String,
+        host: String,
+        scope: String,
+        issue_key: String,
     },
     SubscribeWorkflows,
     AnswerWorkflowQuestion {
@@ -1065,6 +1230,34 @@ pub enum ClientEvent {
     },
     WsStatus(bool),
     ServerConfigLoaded(Box<ServerConfigSnapshot>),
+    ServerSettingsUpdated {
+        result: Result<Option<String>, String>,
+    },
+    ProviderUpdateFinished {
+        instance_id: String,
+        result: Result<Option<Vec<ServerProvider>>, String>,
+    },
+    ProviderAuthStateLoaded {
+        instance_id: String,
+        result: Result<Box<ProviderAuthState>, String>,
+    },
+    ServerReleaseChecked {
+        spec: String,
+        result: Result<Option<ServerNpmRelease>, String>,
+    },
+    ServerSelfUpdateStarted {
+        result: Result<ServerSelfUpdateResult, String>,
+    },
+    StorageCleanupFinished(Result<Box<StorageCleanupReport>, String>),
+    DatabaseSpaceReclaimed(Result<(), String>),
+    AgentToolsLoaded {
+        thread_id: String,
+        result: Result<Box<AgentToolsList>, String>,
+    },
+    ThreadToolOverridesUpdated {
+        thread_id: String,
+        result: Result<(), String>,
+    },
     ProviderWorkspaceSnapshotRefreshed {
         environment_id: String,
         instance_id: String,
@@ -1145,6 +1338,17 @@ pub enum ClientEvent {
     },
     ProjectsEnriched(Vec<ProjectShell>),
     ArchivedThreadsLoaded(Vec<ThreadShell>),
+    OlderSettledThreadsLoaded {
+        threads: Vec<ThreadShell>,
+        exhausted: bool,
+    },
+    OlderSettledThreadsFailed(String),
+    ThreadInFindResult {
+        request_id: u64,
+        thread_id: String,
+        query: String,
+        result: Result<ThreadSearchInThreadResult, String>,
+    },
     ProjectUpdated(Box<ProjectShell>),
     ProjectRemoved(String),
     ThreadUpdated(Box<ThreadShell>),
@@ -1509,6 +1713,22 @@ pub enum ClientEvent {
         destination_label: String,
         result: Result<(String, String), String>,
     },
+    ThreadHandoffOptionsLoaded {
+        thread_id: String,
+        result: Result<ThreadHandoffOptionsResult, String>,
+    },
+    ThreadHandoffStarted {
+        thread_id: String,
+        result: Result<ThreadHandoff, String>,
+    },
+    ThreadHandoffCancelled {
+        thread_id: String,
+        result: Result<(), String>,
+    },
+    ThreadHandoffAdopted {
+        thread_id: String,
+        result: Result<(), String>,
+    },
     PullRequestsLoaded {
         result: PullRequestListResult,
         merge: bool,
@@ -1581,6 +1801,20 @@ pub enum ClientEvent {
         key: String,
         error: String,
     },
+    PullRequestFilesViewedLoaded {
+        key: String,
+        result: Result<Box<PullRequestFilesViewedResult>, String>,
+    },
+    PullRequestFilesViewedSaved(Result<(), String>),
+    PullRequestReviewGuideLoaded {
+        key: String,
+        result: Result<Box<PullRequestReviewGuideResult>, String>,
+    },
+    PullRequestArtifactsLoaded {
+        key: String,
+        page: u32,
+        result: Result<Box<PullRequestArtifacts>, String>,
+    },
     IssuesLoaded {
         result: IssueListResult,
         merge: bool,
@@ -1599,6 +1833,23 @@ pub enum ClientEvent {
         key: String,
         generation: u64,
         error: String,
+    },
+    IssueActionDone {
+        key: String,
+        notice: String,
+    },
+    IssueActionFailed {
+        key: String,
+        error: String,
+    },
+    IssueLinkedThreadsLoaded {
+        key: String,
+        result: Result<Vec<IssueLinkedThread>, String>,
+    },
+    ThreadIssueLinkFinished {
+        thread_id: String,
+        linked: bool,
+        result: Result<(), String>,
     },
     WorkflowsLoaded(WorkflowRunsSnapshot),
     WorkflowsFailed(String),

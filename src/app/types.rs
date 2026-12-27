@@ -431,6 +431,16 @@ pub struct OpenPullRequestView {
     pub diff_error: Option<String>,
     pub diff_state: DiffState,
     pub viewed_files: HashSet<String>,
+    pub files_viewed_requested: bool,
+    pub review_guide_requested: bool,
+    pub review_guide_loading: bool,
+    pub review_guide: Option<crate::protocol::PullRequestReviewGuideResult>,
+    pub review_guide_error: Option<String>,
+    pub artifacts_requested: bool,
+    pub artifacts_loading: bool,
+    pub artifacts_page: u32,
+    pub artifacts: Option<crate::protocol::PullRequestArtifacts>,
+    pub artifacts_error: Option<String>,
     pub tab: PrViewTab,
     pub merge_method: String,
     pub action_busy: Option<String>,
@@ -474,6 +484,16 @@ impl OpenPullRequestView {
             diff_error: None,
             diff_state: DiffState::new(Vec::new()),
             viewed_files: HashSet::new(),
+            files_viewed_requested: false,
+            review_guide_requested: false,
+            review_guide_loading: false,
+            review_guide: None,
+            review_guide_error: None,
+            artifacts_requested: false,
+            artifacts_loading: false,
+            artifacts_page: 0,
+            artifacts: None,
+            artifacts_error: None,
             tab: PrViewTab::Conversation,
             merge_method: "squash".to_owned(),
             action_busy: None,
@@ -524,6 +544,7 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.files_viewed_requested = false;
     }
 
     /// Drops parsed diff and activity buffers from an older background cached PR view while
@@ -534,6 +555,16 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.files_viewed_requested = false;
+        self.review_guide = None;
+        self.review_guide_requested = false;
+        self.review_guide_loading = false;
+        self.review_guide_error = None;
+        self.artifacts = None;
+        self.artifacts_requested = false;
+        self.artifacts_loading = false;
+        self.artifacts_page = 0;
+        self.artifacts_error = None;
         self.activity = None;
         self.activity_requested = false;
         self.activity_error = None;
@@ -569,15 +600,14 @@ impl OpenPullRequestView {
             .count()
     }
 
-    pub fn toggle_file_viewed(&mut self, file_idx: usize) {
-        let Some(path) = self.diff_state.files().get(file_idx).map(|f| f.path().to_owned()) else {
-            return;
-        };
+    pub fn toggle_file_viewed(&mut self, file_idx: usize) -> Option<(String, bool)> {
+        let path = self.diff_state.files().get(file_idx).map(|f| f.path().to_owned())?;
         if self.viewed_files.remove(&path) {
-            return;
+            return Some((path, false));
         }
-        self.viewed_files.insert(path);
+        self.viewed_files.insert(path.clone());
         self.diff_state.set_collapsed(file_idx, true);
+        Some((path, true))
     }
 
     pub fn supports_stack_actions(&self) -> bool {
@@ -1221,6 +1251,18 @@ pub struct PendingGuestShare {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadHandoffDialogState {
+    pub thread_id: String,
+    pub turn_item_id: Option<String>,
+    pub loading: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub options: Vec<crate::protocol::ThreadHandoffOption>,
+    pub selected_env_id: Option<String>,
+    pub selected_project_id: Option<String>,
+}
+
 /// Exact pull request merge operation awaiting a second confirmation click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrConfirmMerge {
@@ -1508,6 +1550,7 @@ pub enum PaletteAction {
     MoveThreadToProject {
         project_id: Option<String>,
     },
+    HandoffThread,
     TogglePinThread,
     PopOutActiveThread,
     RegenerateThreadTitle,

@@ -903,13 +903,18 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         || active.is_some_and(|t| {
             t.pending_background_tasks.iter().any(|b| b.needs_user_action == Some(true))
         });
+    let handoff = active.and_then(|t| render_thread_handoff_banner(s, t, k));
     let stopping = active.and_then(|t| render_run_stop(s, &t.id, k));
-    let parts = [approvals, stopping, render_activity(s, can_operate, k)]
+    let parts = [approvals, handoff, stopping, render_activity(s, can_operate, k)]
         .into_iter()
         .flatten()
         .collect();
     if let Some(stack) = composer_status_stack(parts, needs_you, k) {
         shell = shell.child(stack);
+    }
+
+    if active.is_some_and(ThreadShell::handoff_closes_composer) {
+        return frame.child(shell);
     }
 
     if !can_operate {

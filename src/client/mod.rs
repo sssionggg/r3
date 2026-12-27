@@ -186,6 +186,14 @@ pub(super) enum PendingRpc {
         requested_at_ms: i64,
     },
     ArchivedThreads,
+    OlderSettledThreads {
+        limit: usize,
+    },
+    SearchThread {
+        request_id: u64,
+        thread_id: String,
+        query: String,
+    },
     LaunchThread {
         requested_thread_id: Option<String>,
         link_pr: Option<Box<ResolvedThreadPr>>,
@@ -306,6 +314,44 @@ pub(super) enum PendingRpc {
         thread_id: String,
         destination_label: String,
     },
+    ThreadHandoffOptions {
+        thread_id: String,
+    },
+    StartThreadHandoff {
+        thread_id: String,
+    },
+    CancelThreadHandoff {
+        thread_id: String,
+    },
+    AdoptThreadHandoff {
+        thread_id: String,
+    },
+    UpdateServerSettings {
+        notice: Option<String>,
+    },
+    UpdateProvider {
+        instance_id: String,
+    },
+    ProviderAuthStart {
+        instance_id: String,
+    },
+    ProviderAuthLogout {
+        instance_id: String,
+    },
+    CheckServerRelease {
+        spec: String,
+    },
+    UpdateServer {
+        target_version: String,
+    },
+    RunStorageCleanup,
+    ReclaimDatabaseSpace,
+    LoadAgentTools {
+        thread_id: String,
+    },
+    SetThreadToolOverrides {
+        thread_id: String,
+    },
     PeerLinks,
     LinkPeerEnvironment { request_id: u64 },
     UnlinkPeerEnvironment { environment_id: String },
@@ -332,12 +378,26 @@ pub(super) enum PendingRpc {
         /// The number of the pull request a merge is for. What came of it is in the answer.
         merges: Option<u64>,
     },
+    PullRequestFilesViewed {
+        key: String,
+    },
+    SetPullRequestFilesViewed,
+    PullRequestReviewGuide {
+        key: String,
+    },
+    PullRequestArtifacts {
+        key: String,
+        page: u32,
+    },
     SearchThreads { query: String },
     Issues {
         merge: bool,
         refresh_epoch: u64,
     },
     IssueDetail { key: String, generation: u64 },
+    IssueAction { key: String, notice: String },
+    IssueLinkedThreads { key: String },
+    ThreadIssueLink { thread_id: String, linked: bool },
     UsageSummary {
         recap_id: Option<uuid::Uuid>,
         bounds: Box<UsageWindowBounds>,
@@ -410,6 +470,7 @@ pub(super) struct Session {
     pub(super) config_received_initial: bool,
     pub(super) wire_config_json: Option<Value>,
     pub(super) shell_thread_families: bool,
+    pub(super) shell_older_settled: bool,
     pub(super) effective_ack_window: usize,
     pub(super) byte_windowed_reqs: HashSet<String>,
     pub(super) acked_chunks_by_req: HashMap<String, usize>,
@@ -920,6 +981,9 @@ impl Session {
         });
         if self.shell_thread_families {
             payload["omitIdleSubagents"] = Value::Bool(true);
+        }
+        if self.shell_older_settled {
+            payload["omitOlderSettled"] = Value::Bool(true);
         }
         self.replace_stream(SubSlot::Shell, "shell", "orchestration.subscribeShell", payload)
     }

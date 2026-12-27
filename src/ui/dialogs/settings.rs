@@ -848,7 +848,8 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (Customize, "What panels may do", "panel permissions ask first full access", "custom-access"),
         (Customize, "History", "undo restore changes", "settings-section/History"),
         (Customize, "Files", "ui.json panels copy path open folder", "settings-section/Files"),
-        (Providers, "Providers", "models claude codex cursor gemini opencode refresh", "settings-section/Providers"),
+        (Providers, "Providers", "models claude codex cursor gemini opencode refresh auth sign in update", "settings-section/Providers"),
+        (Providers, "MCP servers", "mcp tools model context protocol servers", "settings-section/MCP servers"),
         (Projects, "Projects", "repositories folders workspace paths add remove", "settings-section/Projects"),
         (Connections, "Local environment", "this computer local server toggle remote only", "settings-local-env-toggle"),
         (Connections, "Environments", "map list routes failover peer links machines add", "settings-section/Environments"),
@@ -856,6 +857,8 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (Connections, "T3 Connect", "relay cloud account sign in manage", "settings-cloud-account"),
         (Connections, "T3 Connect on this host", "enable link cloud", "settings-host-link"),
         (Connections, "Publish T3 Connect activity", "privacy relay live activities notifications", "settings-t3-connect-activity"),
+        (Connections, "Host settings", "fast worktree checkout keep awake browser access guest sharing review guides auto update providers", "settings-section/Host settings"),
+        (Connections, "Storage & database", "cleanup storage reclaim database space vacuum", "settings-section/Storage & database"),
         (Access, "Waiting for approval", "approve device", "settings-section/Waiting for approval"),
         (Access, "Pair a device", "security pairing code create", "pairing-label-input"),
         (Access, "Sessions", "client revoke all others", "settings-section/Sessions"),
@@ -864,7 +867,7 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (Access, "Linked servers", "peer links", "settings-section/Linked servers"),
         (Access, "Your permissions", "scopes security signed in", "settings-section/Your permissions"),
         (About, "r3", "version rune ghostty native desktop client", "settings-version"),
-        (About, "T3 Code server", "version", "settings-server-version"),
+        (About, "T3 Code server", "version update check npm release", "settings-server-version"),
         (About, "License", "MIT trademarks", "settings-license"),
     ] {
         let shown = match target {
@@ -872,6 +875,10 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
             "custom-toggle" => s.custom.off || !s.custom.doc.is_plain(),
             "settings-section/History" => !s.custom.history.is_empty(),
             "settings-section/Files" => s.custom.store().is_some(),
+            "settings-section/MCP servers" => !s.server_settings.mcp_servers.is_empty(),
+            "settings-section/Host settings" | "settings-section/Storage & database" => {
+                s.connection.is_live()
+            }
             "settings-host-link" => s.connection.is_live() && s.host_cloud_link_state.is_some(),
             "settings-section/Waiting for approval" => s.auth_access.pairing_links.iter()
                 .any(|link| link.connect_device_request.is_some()),
@@ -1167,6 +1174,7 @@ pub(super) fn mount_settings(
             }))
         }
         SettingsTab::Providers => {
+            let can_manage = s.connection.is_live() && s.can("providers:manage");
             let mut provider_rows: Vec<El> = Vec::new();
             for (idx, p) in s.providers.iter().enumerate() {
                 let health = p.health();
@@ -1182,44 +1190,171 @@ pub(super) fn mount_settings(
                     1 => "1 model".to_owned(),
                     n => format!("{n} models"),
                 };
+                let mut title_row = row()
+                    .gap(7.0)
+                    .center_y()
+                    .child(text(p.label().to_owned()).font(k.ty.ui_medium).color(c.text_base))
+                    .child(text(models).font(meta_font(k)).color(c.text_faint));
+                if let Some(ver) = p.effective_version() {
+                    title_row = title_row.child(
+                        text(format!("v{}", ver.trim_start_matches('v')))
+                            .font(meta_font(k))
+                            .color(c.text_faint),
+                    );
+                }
+
+                let auth_state = s.provider_auth_states.get(&p.instance_id);
+                let mut subtitle_lines: Vec<El> = Vec::new();
+                if let Some(why) = problem {
+                    subtitle_lines.push(
+                        text(why)
+                            .key(format!("settings-provider-problem/{}", p.instance_id))
+                            .selectable(true)
+                            .font(small_prose(k))
+                            .color(c.text_muted)
+                            .wrap(),
+                    );
+                } else if !preview_models.is_empty() {
+                    subtitle_lines.push(
+                        text(preview_models).font(meta_font(k)).color(c.text_muted).truncate(),
+                    );
+                }
+                if let Some(auth_st) = auth_state {
+                    let mut auth_line = row().gap(8.0).center_y().flex_wrap();
+                    let note = auth_st
+                        .message
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .or_else(|| {
+                            (auth_st.phase == "waiting")
+                                .then_some("Finish signing in in your browser.")
+                        });
+                    if let Some(msg) = note {
+                        auth_line = auth_line.child(
+                            text(msg.to_owned())
+                                .font(meta_font(k))
+                                .color(if auth_st.phase == "failed" {
+                                    c.danger.fg
+                                } else {
+                                    c.text_muted
+                                })
+                                .wrap(),
+                        );
+                    }
+                    if let Some(url) = auth_st
+                        .authorization_url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                    {
+                        let url_open = url.to_owned();
+                        auth_line = auth_line.child(
+                            small_button(
+                                format!("settings-provider-auth-open/{}", p.instance_id),
+                                "Open sign-in",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_press(move |_: &mut AppState| {
+                                crate::app::open_external_url(&url_open);
+                            })
+                            .build(k),
+                        );
+                    }
+                    if note.is_some() || auth_st.authorization_url.is_some() {
+                        subtitle_lines.push(auth_line);
+                    }
+                }
+                let subtitle_el = if subtitle_lines.is_empty() {
+                    None
+                } else if subtitle_lines.len() == 1 {
+                    subtitle_lines.pop()
+                } else {
+                    Some(col().w_full().gap(4.0).children(subtitle_lines))
+                };
+
+                let mut trailing = row().gap(8.0).center_y();
+                let updating = s.updating_providers.contains(&p.instance_id)
+                    || p.update_state
+                        .as_ref()
+                        .is_some_and(|st| matches!(st.status.as_str(), "queued" | "running"));
+                if p.can_update_cli() || updating {
+                    let id_upd = p.instance_id.clone();
+                    let upd_label = if updating {
+                        "Updating…".to_owned()
+                    } else if let Some(latest) = p
+                        .version_advisory
+                        .as_ref()
+                        .and_then(|adv| adv.latest_version.as_deref())
+                    {
+                        format!("Update ({latest})")
+                    } else {
+                        "Update".to_owned()
+                    };
+                    trailing = trailing.child(
+                        small_button(
+                            format!("settings-provider-update/{}", p.instance_id),
+                            upd_label,
+                            ButtonVariant::Outline,
+                        )
+                        .disabled(!can_manage || updating)
+                        .on_press(move |s: &mut AppState| s.update_provider_cli(&id_upd))
+                        .build(k),
+                    );
+                }
+
+                let can_auth = p.setup.as_ref().is_some_and(|st| st.can_authenticate);
+                let auth_busy = s.provider_auth_busy.contains(&p.instance_id);
+                if can_auth && p.is_signed_out() {
+                    let id_in = p.instance_id.clone();
+                    trailing = trailing.child(
+                        small_button(
+                            format!("settings-provider-signin/{}", p.instance_id),
+                            if auth_busy { "Signing in…" } else { "Sign in" },
+                            ButtonVariant::Contrast,
+                        )
+                        .disabled(!can_manage || auth_busy)
+                        .on_press(move |s: &mut AppState| s.start_provider_auth(&id_in))
+                        .build(k),
+                    );
+                } else if can_auth
+                    && p.auth
+                        .as_ref()
+                        .is_some_and(|a| a.status == "authenticated")
+                {
+                    let id_out = p.instance_id.clone();
+                    trailing = trailing.child(
+                        small_button(
+                            format!("settings-provider-signout/{}", p.instance_id),
+                            if auth_busy { "Signing out…" } else { "Sign out" },
+                            ButtonVariant::Outline,
+                        )
+                        .disabled(!can_manage || auth_busy)
+                        .on_press(move |s: &mut AppState| s.logout_provider(&id_out))
+                        .build(k),
+                    );
+                }
+
+                trailing = trailing.child(status_label(
+                    health.label(),
+                    match health {
+                        ProviderHealth::Ready => c.success.fg,
+                        ProviderHealth::Unavailable => c.danger.fg,
+                        ProviderHealth::SignedOut
+                        | ProviderHealth::NeedsAttention
+                        | ProviderHealth::NotInstalled => c.warning.fg,
+                        ProviderHealth::Checking
+                        | ProviderHealth::SignInUnchecked
+                        | ProviderHealth::Disabled => c.text_muted,
+                    },
+                    k,
+                ));
+
                 provider_rows.push(
                     card_list_row(
                         format!("settings-provider-{idx}"),
                         provider_badge_mark(&p.driver, 20.0, is_dark(k), k),
-                        row()
-                            .gap(7.0)
-                            .center_y()
-                            .child(
-                                text(p.label().to_owned()).font(k.ty.ui_medium).color(c.text_base),
-                            )
-                            .child(text(models).font(meta_font(k)).color(c.text_faint)),
-                        match problem {
-                            Some(why) => Some(
-                                text(why)
-                                    .key(format!("settings-provider-problem/{}", p.instance_id))
-                                    .selectable(true)
-                                    .font(small_prose(k))
-                                    .color(c.text_muted)
-                                    .wrap(),
-                            ),
-                            None => (!preview_models.is_empty()).then(|| {
-                                text(preview_models).font(meta_font(k)).color(c.text_muted).truncate()
-                            }),
-                        },
-                        status_label(
-                            health.label(),
-                            match health {
-                                ProviderHealth::Ready => c.success.fg,
-                                ProviderHealth::Unavailable => c.danger.fg,
-                                ProviderHealth::SignedOut
-                                | ProviderHealth::NeedsAttention
-                                | ProviderHealth::NotInstalled => c.warning.fg,
-                                ProviderHealth::Checking
-                                | ProviderHealth::SignInUnchecked
-                                | ProviderHealth::Disabled => c.text_muted,
-                            },
-                            k,
-                        ),
+                        title_row,
+                        subtitle_el,
+                        trailing,
                     )
                     .py(11.0)
                     .gap(12.0),
@@ -1237,17 +1372,56 @@ pub(super) fn mount_settings(
                 ));
             }
 
-            let section = settings_section(
+            let mut body = col().w_full().gap(22.0);
+            if let Some(switcher) = settings_env_switcher(s, k) {
+                body = body.child(switcher);
+            }
+            body = body.child(settings_section(
                 "Providers",
                 Some("The agents this server can run, and their models."),
                 None,
                 settings_card(provider_rows, k),
                 k,
-            );
-            match settings_env_switcher(s, k) {
-                Some(switcher) => col().w_full().gap(16.0).child(switcher).child(section),
-                None => section,
+            ));
+
+            if !s.server_settings.mcp_servers.is_empty() {
+                let mcp_rows: Vec<El> = s
+                    .server_settings
+                    .mcp_servers
+                    .iter()
+                    .map(|srv| {
+                        let name = srv.name.clone();
+                        let name_toggle = srv.name.clone();
+                        let desc = if srv.summary.is_empty() {
+                            "Configured on this host".to_owned()
+                        } else {
+                            srv.summary.clone()
+                        };
+                        settings_row(
+                            &name,
+                            &desc,
+                            toggle(
+                                format!("settings-mcp/{name}"),
+                                format!("Enable MCP server {name}"),
+                                srv.enabled,
+                                move |s: &mut AppState| s.toggle_global_mcp_server(&name_toggle),
+                                k,
+                            )
+                            .disabled(!can_manage),
+                            k,
+                        )
+                        .key(format!("settings-mcp-row/{name}"))
+                    })
+                    .collect();
+                body = body.child(settings_section(
+                    "MCP servers",
+                    Some("Shared tool servers injected into agent sessions on this host."),
+                    None,
+                    settings_card(mcp_rows, k),
+                    k,
+                ));
             }
+            body
         }
         SettingsTab::Projects => {
             let can_operate = s.can("orchestration:operate");
@@ -1309,6 +1483,49 @@ pub(super) fn mount_settings(
         SettingsTab::Access => access_tab(s, k),
         SettingsTab::About => {
             let connected = !s.environment.server_version.trim().is_empty();
+            let current_ver = s.environment.server_version.trim();
+            let newer_release = s
+                .latest_server_release
+                .as_ref()
+                .filter(|r| !r.version.trim().is_empty() && r.version.trim() != current_ver);
+            let mut server_trailing = row().gap(8.0).center_y();
+            if !current_ver.is_empty() {
+                server_trailing = server_trailing.child(meta_text(current_ver, k));
+            }
+            if s.connection.is_live() {
+                server_trailing = server_trailing.child(
+                    small_button(
+                        "settings-server-check-update",
+                        if s.server_release_checking {
+                            "Checking…"
+                        } else {
+                            "Check for update"
+                        },
+                        ButtonVariant::Outline,
+                    )
+                    .disabled(s.server_release_checking || s.server_updating)
+                    .on_press(AppState::check_server_release)
+                    .build(k),
+                );
+                if let Some(release) = newer_release
+                    && s.environment.capabilities.server_self_update.is_some()
+                {
+                    server_trailing = server_trailing.child(
+                        small_button(
+                            "settings-server-update",
+                            if s.server_updating {
+                                "Updating…".to_owned()
+                            } else {
+                                format!("Update to {}", release.version)
+                            },
+                            ButtonVariant::Contrast,
+                        )
+                        .disabled(s.server_updating)
+                        .on_press(AppState::update_server_now)
+                        .build(k),
+                    );
+                }
+            }
             let about_card = settings_card(
                 vec![
                     settings_row(
@@ -1327,7 +1544,7 @@ pub(super) fn mount_settings(
                     settings_row(
                         "T3 Code server",
                         if connected { s.environment.label.as_str() } else { "Not connected" },
-                        meta_text(s.environment.server_version.trim(), k),
+                        server_trailing,
                         k,
                     ).key("settings-server-version"),
                     settings_row(

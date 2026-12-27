@@ -388,7 +388,8 @@ impl AppState {
         // Rebuild once on the next Activity render, even when an entire batch arrives.
         if matches!(&ev,
             ClientEvent::RecapActivity { .. } | ClientEvent::ShellLoaded(_)
-            | ClientEvent::ArchivedThreadsLoaded(_) | ClientEvent::ThreadUpdated(_)
+            | ClientEvent::ArchivedThreadsLoaded(_) | ClientEvent::OlderSettledThreadsLoaded { .. }
+            | ClientEvent::ThreadUpdated(_)
             | ClientEvent::ThreadPatched { .. } | ClientEvent::ThreadRemoved(_)
         ) {
             self.usage_activity.take();
@@ -1330,11 +1331,7 @@ impl AppState {
                 self.ghq_clone_layout = ghq_layout;
                 self.offered_source_control_providers = offered;
                 self.default_models = DefaultModels::from_settings(&cfg.settings);
-                self.fast_worktree_checkout = cfg
-                    .settings
-                    .get("fastWorktreeCheckout")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+                self.apply_server_settings_json(&cfg.settings);
                 self.script_settings = ScriptSettings::from_settings(&cfg.settings);
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
@@ -1707,6 +1704,10 @@ impl AppState {
                 if !snap.archived_threads.is_empty() {
                     self.archived_threads = snap.archived_threads.into();
                 }
+                self.older_settled = snap.older_settled;
+                self.older_settled_loading = false;
+                self.older_settled_exhausted = false;
+                self.older_settled_error = None;
                 self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 let still_exists = self
                     .selected_thread
@@ -1766,6 +1767,37 @@ impl AppState {
             ClientEvent::ArchivedThreadsLoaded(mut archived) => {
                 archived.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 self.archived_threads = archived.into();
+            }
+            ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+                self.older_settled_loading = false;
+                self.older_settled_error = None;
+                if exhausted {
+                    self.older_settled_exhausted = true;
+                }
+                let existing: HashSet<String> =
+                    self.threads.iter().map(|t| t.id.clone()).collect();
+                let mut added = false;
+                for thr in threads {
+                    if !existing.contains(&thr.id) {
+                        self.threads.push(thr);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                }
+            }
+            ClientEvent::OlderSettledThreadsFailed(err) => {
+                self.older_settled_loading = false;
+                self.older_settled_error = Some(self.humanize_server_error(&err));
+            }
+            ClientEvent::ThreadInFindResult {
+                request_id,
+                thread_id,
+                query,
+                result,
+            } => {
+                self.apply_thread_find_result(request_id, &thread_id, &query, result);
             }
             ClientEvent::ProjectUpdated(project) => {
                 upsert_by(&mut self.projects, *project, |a, b| a.id == b.id);
@@ -2503,6 +2535,9 @@ impl AppState {
                     self.prefetch_media_in_range(&thread_id, 0..added_count);
                     self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
+                if is_active {
+                    self.continue_pending_thread_find_history();
+                }
             }
             ClientEvent::ThreadHistoryPageFailed { thread_id, error } => {
                 if let Some(state) = self.thread_history.get_mut(&thread_id) {
@@ -3191,6 +3226,51 @@ impl AppState {
             } => {
                 self.finish_thread_workspace_moved(&thread_id, &destination_label, result);
             }
+            ClientEvent::ThreadHandoffOptionsLoaded { thread_id, result } => {
+                self.finish_thread_handoff_options(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffStarted { thread_id, result } => {
+                self.finish_thread_handoff_started(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffCancelled { thread_id, result } => {
+                self.finish_thread_handoff_cancelled(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffAdopted { thread_id, result } => {
+                self.finish_thread_handoff_adopted(&thread_id, result);
+            }
+            ClientEvent::ServerSettingsUpdated { result } => {
+                self.finish_server_settings_updated(result);
+            }
+            ClientEvent::ProviderUpdateFinished {
+                instance_id,
+                result,
+            } => {
+                self.finish_provider_update(&instance_id, result);
+            }
+            ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result,
+            } => {
+                self.finish_provider_auth_state(&instance_id, result);
+            }
+            ClientEvent::ServerReleaseChecked { spec, result } => {
+                self.finish_server_release_checked(&spec, result);
+            }
+            ClientEvent::ServerSelfUpdateStarted { result } => {
+                self.finish_server_self_update(result);
+            }
+            ClientEvent::StorageCleanupFinished(result) => {
+                self.finish_storage_cleanup(result);
+            }
+            ClientEvent::DatabaseSpaceReclaimed(result) => {
+                self.finish_database_reclaim(result);
+            }
+            ClientEvent::AgentToolsLoaded { thread_id, result } => {
+                self.finish_agent_tools_loaded(&thread_id, result);
+            }
+            ClientEvent::ThreadToolOverridesUpdated { thread_id, result } => {
+                self.finish_thread_tool_overrides_updated(&thread_id, result);
+            }
             ClientEvent::PullRequestsLoaded {
                 result: res,
                 merge,
@@ -3474,6 +3554,11 @@ impl AppState {
                 if let Some(cmd) = fetch_stack {
                     self.send_live(cmd);
                 }
+                if self.server_settings.review_guides_enabled
+                    && self.active_pr_view.as_ref().is_some_and(|v| v.key == key)
+                {
+                    self.ensure_active_pr_review_guide_loaded();
+                }
                 self.reconcile_pr_merge_ui();
             }
             ClientEvent::PullRequestsChanged(refresh) => self.pull_requests_changed(&refresh),
@@ -3671,6 +3756,75 @@ impl AppState {
                     self.recheck_open_pr(&key);
                 }
             }
+            ClientEvent::PullRequestFilesViewedLoaded { key, result } => {
+                if let Some(view) = self.pr_view_mut(&key) {
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            view.viewed_files.clear();
+                            for f in res.files {
+                                if f.state == "viewed" {
+                                    view.viewed_files.insert(f.path);
+                                }
+                            }
+                            for idx in 0..view.diff_state.files().len() {
+                                if view.is_file_viewed(idx) {
+                                    view.diff_state.set_collapsed(idx, true);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Older servers without `pullRequests.filesViewed` simply keep local viewed state.
+                        }
+                    }
+                }
+            }
+            ClientEvent::PullRequestFilesViewedSaved(result) => {
+                if let Err(err) = result {
+                    let msg = self.humanize_server_error(&err);
+                    self.set_error_banner(msg);
+                }
+            }
+            ClientEvent::PullRequestReviewGuideLoaded { key, result } => {
+                if let Some(view) = self.pr_view_mut(&key) {
+                    view.review_guide_loading = false;
+                    match result {
+                        Ok(res) => {
+                            view.review_guide = Some(*res);
+                            view.review_guide_error = None;
+                        }
+                        Err(err) => {
+                            view.review_guide_error = Some(err);
+                        }
+                    }
+                }
+            }
+            ClientEvent::PullRequestArtifactsLoaded { key, page, result } => {
+                if let Some(view) = self.pr_view_mut(&key) {
+                    view.artifacts_loading = false;
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            view.artifacts_page = page;
+                            view.artifacts_error = None;
+                            if page <= 1 {
+                                view.artifacts = Some(res);
+                            } else if let Some(existing) = view.artifacts.as_mut() {
+                                existing.items.extend(res.items);
+                                existing.has_next_page = res.has_next_page;
+                                if res.html.is_some() {
+                                    existing.html = res.html;
+                                }
+                            } else {
+                                view.artifacts = Some(res);
+                            }
+                        }
+                        Err(err) => {
+                            view.artifacts_error = Some(err);
+                        }
+                    }
+                }
+            }
             ClientEvent::IssuesLoaded {
                 result: res,
                 merge,
@@ -3705,6 +3859,22 @@ impl AppState {
             ClientEvent::IssueDetailFailed { key, generation, error } => {
                 let error = self.humanize_server_error(&error);
                 self.issue_detail_failed(&key, generation, error);
+            }
+            ClientEvent::IssueActionDone { key, notice } => {
+                self.finish_issue_action_done(&key, notice);
+            }
+            ClientEvent::IssueActionFailed { key, error } => {
+                self.finish_issue_action_failed(&key, error);
+            }
+            ClientEvent::IssueLinkedThreadsLoaded { key, result } => {
+                self.finish_issue_linked_threads(&key, result);
+            }
+            ClientEvent::ThreadIssueLinkFinished {
+                thread_id,
+                linked,
+                result,
+            } => {
+                self.finish_thread_issue_link(&thread_id, linked, result);
             }
             ClientEvent::IssuesFailed { refresh_epoch, error } => {
                 if refresh_epoch > 0 && refresh_epoch == self.issue_refresh_epoch {

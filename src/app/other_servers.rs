@@ -924,11 +924,8 @@ impl AppState {
                     server.live.available_editors = cfg.available_editors;
                 }
                 server.live.default_models = crate::protocol::DefaultModels::from_settings(&cfg.settings);
-                server.live.fast_worktree_checkout = cfg
-                    .settings
-                    .get("fastWorktreeCheckout")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
+                server.live.server_settings = crate::protocol::ServerRuntimeSettings::from_settings(&cfg.settings);
+                server.live.fast_worktree_checkout = server.live.server_settings.fast_worktree_checkout;
                 server.live.script_settings = crate::protocol::ScriptSettings::from_settings(&cfg.settings);
                 server.live.scratch_workspace_root = cfg.scratch_workspace_root;
                 server.live.new_projects_root = cfg.new_projects_root;
@@ -986,6 +983,26 @@ impl AppState {
                 if let Some(thr) = server.threads.iter_mut().find(|t| t.id == thread_id) {
                     thr.project_id = project_id;
                 }
+                return;
+            }
+            ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+                server.live.older_settled_loading = false;
+                server.live.older_settled_error = None;
+                if exhausted {
+                    server.live.older_settled_exhausted = true;
+                }
+                let existing: HashSet<String> =
+                    server.threads.iter().map(|t| t.id.clone()).collect();
+                for thr in threads {
+                    if !existing.contains(&thr.id) {
+                        server.threads.push(thr);
+                    }
+                }
+                return;
+            }
+            ClientEvent::OlderSettledThreadsFailed(err) => {
+                server.live.older_settled_loading = false;
+                server.live.older_settled_error = Some(err);
                 return;
             }
             ClientEvent::PullRequestsLoaded { result: res, merge, .. } => {

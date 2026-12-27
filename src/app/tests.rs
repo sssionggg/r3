@@ -34,6 +34,7 @@ mod browser;
 mod terminals;
 mod themes;
 mod thread_sync;
+mod tier2_sync;
 mod unsaved_work;
 mod wave3;
 mod workspace;

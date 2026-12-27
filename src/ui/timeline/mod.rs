@@ -3250,16 +3250,27 @@ pub(super) fn render_thread_find_bar(
     let c = &k.c;
     let dark = is_dark(k);
     let matches = s.thread_find_matches();
-    let has_query = !s.thread_find_query.text.trim().is_empty();
+    let query = s.thread_find_query.text.trim();
+    let has_query = !query.is_empty();
+    let server_active = has_query && s.thread_find_server_query == query;
+    let server_total = server_active.then_some(s.thread_find_server_total).flatten();
+    let total_matches = server_total.unwrap_or(matches.len());
     let count_text = if !has_query {
         String::new()
-    } else if matches.is_empty() {
+    } else if server_active && s.thread_find_server_loading && server_total.is_none() {
+        "Searching…".to_owned()
+    } else if total_matches == 0 {
         "0 / 0".to_owned()
     } else {
-        let cur = s.thread_find_active_idx.min(matches.len() - 1) + 1;
-        format!("{cur} / {}", matches.len())
+        let active_idx = if server_total.is_some() {
+            s.thread_find_server_active_idx
+        } else {
+            s.thread_find_active_idx
+        };
+        let cur = active_idx.min(total_matches - 1) + 1;
+        format!("{cur} / {total_matches}")
     };
-    let count_color = if has_query && matches.is_empty() {
+    let count_color = if has_query && total_matches == 0 && !s.thread_find_server_loading {
         c.danger.fg
     } else {
         c.text_faint
@@ -3323,7 +3334,7 @@ pub(super) fn render_thread_find_bar(
         );
     }
 
-    let can_nav = !matches.is_empty();
+    let can_nav = total_matches > 0;
     let nav_btn = |key: &'static str, label: &'static str, glyph: &'static rune::Icon, step: isize| {
         let color = if can_nav {
             c.text_muted

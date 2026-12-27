@@ -20,9 +20,33 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "pullRequests.activity",
     "pullRequests.runAction",
     "pullRequests.submitReview",
+    "pullRequests.filesViewed",
+    "pullRequests.setFilesViewed",
+    "pullRequests.comment",
+    "pullRequests.reviewGuide",
+    "pullRequests.generateReviewGuide",
+    "pullRequests.artifacts",
     "git.runStackedAction",
     "issues.list",
     "issues.detail",
+    "issues.comment",
+    "issues.setState",
+    "issues.linkedThreads",
+    "orchestration.getOlderSettledThreads",
+    "orchestration.searchThread",
+    "threadHandoff.options",
+    "threadHandoff.start",
+    "threadHandoff.cancel",
+    "threadHandoff.adopt",
+    "server.updateSettings",
+    "server.updateProvider",
+    "provider.auth.start",
+    "provider.auth.logout",
+    "server.getNpmRelease",
+    "server.updateServer",
+    "server.runStorageCleanup",
+    "server.reclaimDatabaseSpace",
+    "tools.list",
     "workflows.answer",
     "scheduledTasks.upsert",
     "scheduledTasks.runNow",
@@ -1085,4 +1109,364 @@ fn tier1_rpcs_round_trip_worktree_ahead_subagent_stop_move_guest_list_and_bg_ref
     assert_eq!(sub_stop["threadId"], json!("thr-parent"));
     assert_eq!(sub_stop["runId"], json!("run-1"));
     assert_eq!(sub_stop["subagentId"], json!("sub-1"));
+}
+
+#[test]
+fn tier2_upstream_rpcs_round_trip() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "orchestration.getOlderSettledThreads" => Answer::Succeed(json!({
+            "threads": [{
+                "id": "thr-old-1",
+                "projectId": "proj-1",
+                "title": "Archived work",
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "settledAt": "2026-12-02T00:00:00Z",
+                "modelSelection": { "provider": "codex", "model": "gpt-5.4" }
+            }]
+        })),
+        "orchestration.searchThread" => Answer::Succeed(json!({
+            "complete": true,
+            "snapshotSequence": 5,
+            "totalMatches": 2,
+            "activeIndex": 0,
+            "match": {
+                "entryId": "entry-9",
+                "runId": null,
+                "occurrence": 0
+            }
+        })),
+        "threadHandoff.options" => Answer::Succeed(json!({
+            "options": [{
+                "environmentId": "env-2",
+                "label": "Remote",
+                "projectId": "proj-r",
+                "reason": null
+            }],
+            "scratch": false
+        })),
+        "threadHandoff.start" => Answer::Succeed(json!({
+            "state": "pending",
+            "handoffId": "ho-1",
+            "environmentId": "env-2",
+            "label": "Remote",
+            "projectId": "proj-r"
+        })),
+        "server.updateSettings" => Answer::Succeed(json!({
+            "fastWorktreeCheckout": true,
+            "reviewGuidesEnabled": true
+        })),
+        "server.updateProvider" => Answer::Succeed(json!({ "providers": [] })),
+        "provider.auth.start" => Answer::Succeed(json!({
+            "instanceId": "codex",
+            "phase": "waiting",
+            "flowId": "flow-1",
+            "authorizationUrl": null,
+            "expiresAt": null,
+            "message": "Check browser"
+        })),
+        "server.getNpmRelease" => Answer::Succeed(json!({
+            "version": "0.5.0",
+            "databaseMigration": 12
+        })),
+        "server.updateServer" => Answer::Succeed(json!({
+            "targetVersion": "0.5.0",
+            "method": "npm"
+        })),
+        "server.runStorageCleanup" => Answer::Succeed(json!({
+            "trigger": "manual",
+            "startedAt": "2026-12-27T00:00:00Z",
+            "finishedAt": "2026-12-27T00:00:01Z",
+            "entries": [],
+            "counts": { "removed": 3, "kept": 1, "failed": 0 },
+            "omittedCount": 0,
+            "bytesFreed": 4096
+        })),
+        "tools.list" => Answer::Succeed(json!({
+            "mcpServers": [{
+                "name": "linear",
+                "summary": "https://mcp.linear.app",
+                "definedBy": "settings",
+                "settingsEnabled": true,
+                "enabled": false
+            }],
+            "skills": []
+        })),
+        "pullRequests.filesViewed" => Answer::Succeed(json!({
+            "files": [{ "path": "src/main.rs", "state": "viewed" }],
+            "truncated": false
+        })),
+        "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => Answer::Succeed(json!({
+            "guide": {
+                "headSha": "deadbeef",
+                "generatedAt": "2026-12-27T00:00:00Z",
+                "stops": []
+            },
+            "run": null,
+            "currentHeadSha": "deadbeef"
+        })),
+        "pullRequests.artifacts" => Answer::Succeed(json!({
+            "items": [{
+                "number": 1,
+                "name": "test-log",
+                "author": "ci",
+                "commitSha": "deadbeef",
+                "markdown": "All passed"
+            }],
+            "hasNextPage": false
+        })),
+        "issues.linkedThreads" => Answer::Succeed(json!({
+            "threads": [{
+                "id": "thr-linked",
+                "projectId": "proj-1",
+                "title": "Fix bug",
+                "archivedAt": null,
+                "settled": false
+            }]
+        })),
+        "orchestration.dispatchCommand" => {
+            assert!(matches!(
+                payload["type"].as_str(),
+                Some("thread.tool-overrides.set" | "thread.issue.link" | "thread.issue.unlink")
+            ));
+            Answer::Succeed(json!({}))
+        }
+        _ => Answer::Succeed(json!({})),
+    });
+
+    // Pillar 1: Older settled + server Find in Thread
+    client.send(ClientCommand::LoadOlderSettledThreads {
+        before_settled_at: "2026-12-10T00:00:00Z".to_owned(),
+        before_thread_id: None,
+        project_ids: None,
+        limit: 10,
+    });
+    let (older, exhausted) = client.wait(|ev| match ev {
+        ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+            Some((threads.len(), *exhausted))
+        }
+        _ => None,
+    });
+    assert_eq!((older, exhausted), (1, true));
+
+    client.send(ClientCommand::SearchThread {
+        request_id: 7,
+        thread_id: "thr-1".to_owned(),
+        query: "needle".to_owned(),
+        index: Some(0),
+        offset: None,
+        dark: true,
+    });
+    let found_total = client.wait(|ev| match ev {
+        ClientEvent::ThreadInFindResult { request_id: 7, result: Ok(r), .. } => Some(r.total_matches),
+        _ => None,
+    });
+    assert_eq!(found_total, 2);
+
+    // Pillar 2: Handoff options/start/cancel/adopt
+    client.send(ClientCommand::LoadThreadHandoffOptions { thread_id: "thr-1".to_owned() });
+    let opts = client.wait(|ev| match ev {
+        ClientEvent::ThreadHandoffOptionsLoaded { result: Ok(r), .. } => Some(r.options.len()),
+        _ => None,
+    });
+    assert_eq!(opts, 1);
+
+    client.send(ClientCommand::StartThreadHandoff {
+        thread_id: "thr-1".to_owned(),
+        environment_id: "env-2".to_owned(),
+        project_id: Some("proj-r".to_owned()),
+        turn_item_id: None,
+    });
+    let ho_status = client.wait(|ev| match ev {
+        ClientEvent::ThreadHandoffStarted { result: Ok(h), .. } => h.state.clone(),
+        _ => None,
+    });
+    assert_eq!(ho_status, "pending");
+
+    client.send(ClientCommand::CancelThreadHandoff {
+        thread_id: "thr-1".to_owned(),
+        handoff_id: Some("ho-1".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadHandoffCancelled { result: Ok(()), .. }).then_some(()));
+
+    client.send(ClientCommand::AdoptThreadHandoff { thread_id: "thr-1".to_owned() });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadHandoffAdopted { result: Ok(()), .. }).then_some(()));
+
+    // Pillar 3: Settings, provider update/auth, server update, storage cleanup, DB reclaim, tools
+    client.send(ClientCommand::UpdateServerSettings {
+        patch: Box::new(json!({ "fastWorktreeCheckout": true })),
+        notice: Some("Saved".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ServerSettingsUpdated { result: Ok(_) }).then_some(()));
+
+    client.send(ClientCommand::UpdateProvider {
+        provider: "codex".to_owned(),
+        instance_id: "codex".to_owned(),
+        target_version: Some("1.2.0".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ProviderUpdateFinished { result: Ok(_), .. }).then_some(()));
+
+    client.send(ClientCommand::ProviderAuthStart { instance_id: "codex".to_owned() });
+    let phase = client.wait(|ev| match ev {
+        ClientEvent::ProviderAuthStateLoaded { result: Ok(st), .. } => Some(st.phase.clone()),
+        _ => None,
+    });
+    assert_eq!(phase, "waiting");
+
+    client.send(ClientCommand::CheckServerRelease { spec: "latest".to_owned() });
+    let ver = client.wait(|ev| match ev {
+        ClientEvent::ServerReleaseChecked { result: Ok(Some(r)), .. } => Some(r.version.clone()),
+        _ => None,
+    });
+    assert_eq!(ver, "0.5.0");
+
+    client.send(ClientCommand::UpdateServer {
+        target_version: "0.5.0".to_owned(),
+        target_database_migration: Some(12),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ServerSelfUpdateStarted { result: Ok(_) }).then_some(()));
+
+    client.send(ClientCommand::RunStorageCleanup);
+    let freed = client.wait(|ev| match ev {
+        ClientEvent::StorageCleanupFinished(Ok(r)) => Some(r.bytes_freed),
+        _ => None,
+    });
+    assert_eq!(freed, 4096);
+
+    client.send(ClientCommand::ReclaimDatabaseSpace);
+    client.wait(|ev| matches!(ev, ClientEvent::DatabaseSpaceReclaimed(Ok(()))).then_some(()));
+
+    client.send(ClientCommand::LoadAgentTools { thread_id: "thr-1".to_owned() });
+    let mcp_count = client.wait(|ev| match ev {
+        ClientEvent::AgentToolsLoaded { result: Ok(l), .. } => Some(l.mcp_servers.len()),
+        _ => None,
+    });
+    assert_eq!(mcp_count, 1);
+
+    let mut mcp_ovr = std::collections::BTreeMap::new();
+    mcp_ovr.insert("linear".to_owned(), false);
+    client.send(ClientCommand::SetThreadToolOverrides {
+        thread_id: "thr-1".to_owned(),
+        mcp_servers: mcp_ovr,
+        skills: std::collections::BTreeMap::new(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadToolOverridesUpdated { result: Ok(()), .. }).then_some(()));
+
+    // Pillar 4: PR viewed files, comment, review guide, artifacts
+    client.send(ClientCommand::LoadPullRequestFilesViewed {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+    });
+    let viewed = client.wait(|ev| match ev {
+        ClientEvent::PullRequestFilesViewedLoaded { result: Ok(r), .. } => Some(r.files.len()),
+        _ => None,
+    });
+    assert_eq!(viewed, 1);
+
+    client.send(ClientCommand::SetPullRequestFilesViewed {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        files: vec![("src/main.rs".to_owned(), true)],
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::PullRequestFilesViewedSaved(Ok(()))).then_some(()));
+
+    client.send(ClientCommand::CommentOnPullRequest {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        body: "LGTM".to_owned(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::PullRequestActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::GeneratePullRequestReviewGuide {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+    });
+    let guide_sha = client.wait(|ev| match ev {
+        ClientEvent::PullRequestReviewGuideLoaded { result: Ok(r), .. } => {
+            r.guide.as_ref().map(|g| g.head_sha.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(guide_sha, "deadbeef");
+
+    client.send(ClientCommand::LoadPullRequestArtifacts {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        page: 1,
+        head_sha: Some("deadbeef".to_owned()),
+    });
+    let art_count = client.wait(|ev| match ev {
+        ClientEvent::PullRequestArtifactsLoaded { result: Ok(a), .. } => Some(a.items.len()),
+        _ => None,
+    });
+    assert_eq!(art_count, 1);
+
+    // Pillar 5: Issue comment, state, linked threads, thread.issue.link/unlink
+    client.send(ClientCommand::CommentOnIssue(Box::new(IssueCommentCommand {
+        key: "k1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        body: "Working on it".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::IssueActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::SetIssueState(Box::new(IssueSetStateCommand {
+        key: "k1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        state: "closed".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::IssueActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::LoadIssueLinkedThreads {
+        key: "k1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+    });
+    let linked_count = client.wait(|ev| match ev {
+        ClientEvent::IssueLinkedThreadsLoaded { result: Ok(t), .. } => Some(t.len()),
+        _ => None,
+    });
+    assert_eq!(linked_count, 1);
+
+    client.send(ClientCommand::LinkThreadIssue(Box::new(ThreadIssueLinkCommand {
+        thread_id: "thr-1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        url: "https://github.com/acme/r3/issues/77".to_owned(),
+        display_key: "#77".to_owned(),
+        title: "Bug".to_owned(),
+        source: "manual".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadIssueLinkFinished { linked: true, result: Ok(()), .. }).then_some(()));
+
+    client.send(ClientCommand::UnlinkThreadIssue {
+        thread_id: "thr-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadIssueLinkFinished { linked: false, result: Ok(()), .. }).then_some(()));
 }

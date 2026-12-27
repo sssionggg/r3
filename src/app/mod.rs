@@ -36,6 +36,7 @@ mod recaps;
 mod rename;
 mod requests;
 mod run_stop;
+mod server_settings;
 mod sidebar_index;
 mod sidebar_order;
 mod sidebar_state;
@@ -303,6 +304,19 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub default_models: DefaultModels,
     /// Server `settings.fastWorktreeCheckout` flag (gates `vcs.createWorktree` `ahead: true`).
     pub fast_worktree_checkout: bool,
+    pub server_settings: crate::protocol::ServerRuntimeSettings,
+    pub updating_providers: HashSet<String>,
+    pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
+    pub provider_auth_busy: HashSet<String>,
+    pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
+    pub server_release_checking: bool,
+    pub server_updating: bool,
+    pub storage_cleanup_running: bool,
+    pub last_storage_cleanup: Option<crate::protocol::StorageCleanupReport>,
+    pub db_reclaiming: bool,
+    pub thread_agent_tools: HashMap<String, crate::protocol::AgentToolsList>,
+    pub thread_agent_tools_loading: HashSet<String>,
+    pub thread_tool_overrides_saving: HashSet<String>,
     pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub projects: crate::tracked::TrackedVec<ProjectShell>,
     pub threads: crate::tracked::TrackedVec<ThreadShell>,
@@ -352,6 +366,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub snoozed_shelf_open: bool,
     pub settled_shelf_open: bool,
     pub settled_visible_limit: usize = 25,
+    pub older_settled: Option<crate::protocol::OlderSettledSummary>,
+    pub older_settled_loading: bool,
+    pub older_settled_exhausted: bool,
+    pub older_settled_error: Option<String>,
     pub archived_shelf_open: bool,
 
     pub active_tab: WorkspaceTab,
@@ -553,6 +571,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// The pull request and review thread that `pr_reply` answers.
     pr_reply_target: Option<(String, String)>,
     pub pr_reply: TextEdit,
+    /// Top-level comment draft for the active pull request (`pullRequests.comment`).
+    pub pr_comment: TextEdit,
     /// Replies that were closed before they were sent.
     pr_reply_drafts: HashMap<(String, String), TextEdit>,
     /// Reviews that aren't sent yet.
@@ -566,6 +586,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub issues: crate::tracked::TrackedVec<IssueEntry>,
     /// The issue open on the page.
     pub issue_view: Option<IssueView>,
+    pub issue_comment: TextEdit,
+    pub issue_action_busy: Option<String>,
+    pub issue_linked_threads: HashMap<String, Vec<crate::protocol::IssueLinkedThread>>,
+    pub issue_linked_threads_loading: HashSet<String>,
     /// What loaded of the issues opened so far, by `issue_key`.
     pub issue_details: HashMap<String, IssueDetail>,
     pub issue_detail_order: std::collections::VecDeque<String>,
@@ -820,6 +844,13 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_find_query: TextEdit,
     pub thread_find_active_idx: usize,
     pub thread_find_active_item: Option<String>,
+    pub thread_find_server_seq: u64,
+    pub thread_find_server_query: String,
+    pub thread_find_server_total: Option<usize>,
+    pub thread_find_server_active_idx: usize,
+    pub thread_find_server_loading: bool,
+    pub thread_find_pending_entry_id: Option<String>,
+    pub thread_find_history_hops: u8,
     pending_scroll_to_find_match: bool,
     // Composer prompt history (`↑`/`↓`) & Draft Stash
     pub prompt_history: Vec<String>,
@@ -943,6 +974,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pending_delete: Option<DeleteTarget>,
     /// What the open guest-share confirmation/link dialog is about.
     pub pending_guest_share: Option<PendingGuestShare>,
+    pub thread_handoff_dialog: Option<ThreadHandoffDialogState>,
+    pub adopting_handoff_threads: HashSet<String>,
+    pub cancelling_handoff_threads: HashSet<String>,
     /// What panels asked to do, and what the user said.
     pub panel_access: PanelAccess,
     /// The checkpoint the open rollback confirmation is about.
@@ -2127,6 +2161,27 @@ impl AppState {
         self.guest_shares.clear();
         self.guest_shares_loading = false;
         self.guest_shares_error = None;
+        self.older_settled = None;
+        self.older_settled_loading = false;
+        self.older_settled_exhausted = false;
+        self.older_settled_error = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.server_settings = crate::protocol::ServerRuntimeSettings::default();
+        self.updating_providers.clear();
+        self.provider_auth_states.clear();
+        self.provider_auth_busy.clear();
+        self.latest_server_release = None;
+        self.server_release_checking = false;
+        self.server_updating = false;
+        self.storage_cleanup_running = false;
+        self.last_storage_cleanup = None;
+        self.db_reclaiming = false;
+        self.thread_agent_tools.clear();
+        self.thread_agent_tools_loading.clear();
+        self.thread_tool_overrides_saving.clear();
+        self.reset_thread_find_server_state();
         self.direct_endpoints.clear();
         if !same_environment {
             self.active_route_id = None;

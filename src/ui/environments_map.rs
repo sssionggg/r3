@@ -620,13 +620,225 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
         .key("settings-t3-connect-activity-row"),
     );
 
-    page.child(settings_section(
+    page = page.child(settings_section(
         "T3 Connect & Host",
         None,
         None,
         settings_card(conn_rows, k),
         k,
-    ))
+    ));
+
+    if s.connection.is_live() {
+        let can_settings = s.can("settings:write");
+        let can_providers = s.can("providers:manage");
+        let hs = &s.server_settings;
+        let host_rows = vec![
+            settings_row(
+                "Fast worktree checkout",
+                "Prepare a new worktree while you type a draft so the first message starts sooner.",
+                toggle(
+                    "settings-host-fast-worktree",
+                    "Fast worktree checkout",
+                    hs.fast_worktree_checkout,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.fast_worktree_checkout;
+                        s.update_server_setting_bool(
+                            "fastWorktreeCheckout",
+                            next,
+                            if next {
+                                "Enabled fast worktree checkout"
+                            } else {
+                                "Disabled fast worktree checkout"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
+                "Keep awake while agents work",
+                "Prevent this host from sleeping while a thread is running.",
+                toggle(
+                    "settings-host-keep-awake",
+                    "Keep awake while agents work",
+                    hs.keep_awake_while_agents_work,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.keep_awake_while_agents_work;
+                        s.update_server_setting_bool(
+                            "keepAwakeWhileAgentsWork",
+                            next,
+                            if next {
+                                "Host will stay awake while agents work"
+                            } else {
+                                "Disabled keep-awake on this host"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
+                "Agent browser access",
+                "Allow agents on this host to open and interact with the built-in browser.",
+                toggle(
+                    "settings-host-browser-access",
+                    "Agent browser access",
+                    hs.enable_agent_browser_access,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.enable_agent_browser_access;
+                        s.update_server_setting_bool(
+                            "enableAgentBrowserAccess",
+                            next,
+                            if next {
+                                "Enabled agent browser access"
+                            } else {
+                                "Disabled agent browser access"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
+                "Guest thread sharing",
+                "Allow creating shareable guest links for threads on this host.",
+                toggle(
+                    "settings-host-guest-sharing",
+                    "Guest thread sharing",
+                    hs.guest_sharing_enabled,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.guest_sharing_enabled;
+                        s.update_server_setting_bool(
+                            "guestSharingEnabled",
+                            next,
+                            if next {
+                                "Enabled guest thread sharing"
+                            } else {
+                                "Disabled guest thread sharing"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
+                "Pull request review guides",
+                "Allow generating structured review walkthroughs on pull requests.",
+                toggle(
+                    "settings-host-review-guides",
+                    "Pull request review guides",
+                    hs.review_guides_enabled,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.review_guides_enabled;
+                        s.update_server_setting_bool(
+                            "reviewGuidesEnabled",
+                            next,
+                            if next {
+                                "Enabled pull request review guides"
+                            } else {
+                                "Disabled pull request review guides"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_settings),
+                k,
+            ),
+            settings_row(
+                "Auto-update providers",
+                "Automatically update installed agent CLIs on this host when newer versions release.",
+                toggle(
+                    "settings-host-auto-update-providers",
+                    "Auto-update providers",
+                    hs.auto_update_providers,
+                    |s: &mut AppState| {
+                        let next = !s.server_settings.auto_update_providers;
+                        s.update_server_setting_bool(
+                            "autoUpdateProviders",
+                            next,
+                            if next {
+                                "Enabled automatic provider updates"
+                            } else {
+                                "Disabled automatic provider updates"
+                            },
+                        );
+                    },
+                    k,
+                )
+                .disabled(!can_providers),
+                k,
+            ),
+        ];
+        page = page.child(settings_section(
+            "Host settings",
+            Some("Runtime preferences saved on the active server."),
+            None,
+            settings_card(host_rows, k),
+            k,
+        ));
+
+        let cleanup_desc = match s.last_storage_cleanup.as_ref() {
+            Some(rep) => format!(
+                "Last run removed {} items and kept {}.",
+                rep.counts.removed, rep.counts.kept
+            ),
+            None => "Remove expired worktrees, old logs, and stale browser artifacts.".to_owned(),
+        };
+        let maint_rows = vec![
+            settings_row(
+                "Storage cleanup",
+                &cleanup_desc,
+                small_button(
+                    "settings-host-storage-cleanup",
+                    if s.storage_cleanup_running {
+                        "Cleaning…"
+                    } else {
+                        "Clean up storage"
+                    },
+                    ButtonVariant::Outline,
+                )
+                .disabled(!can_settings || s.storage_cleanup_running)
+                .on_press(AppState::run_storage_cleanup)
+                .build(k),
+                k,
+            ),
+            settings_row(
+                "Database space",
+                "Compact the server SQLite database and reclaim unused disk space.",
+                small_button(
+                    "settings-host-db-reclaim",
+                    if s.db_reclaiming {
+                        "Reclaiming…"
+                    } else {
+                        "Reclaim database space"
+                    },
+                    ButtonVariant::Outline,
+                )
+                .disabled(!can_settings || s.db_reclaiming)
+                .on_press(AppState::reclaim_database_space)
+                .build(k),
+                k,
+            ),
+        ];
+        page = page.child(settings_section(
+            "Storage & database",
+            None,
+            None,
+            settings_card(maint_rows, k),
+            k,
+        ));
+    }
+
+    page
 }
 
 use crate::app::ConnectionState;

@@ -1272,6 +1272,128 @@ pub struct PullRequestDiffResult {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestFileViewed {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestFilesViewedResult {
+    #[serde(default)]
+    pub files: Vec<PullRequestFileViewed>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuideAttention {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuideFile {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuideStop {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub attention: Option<PullRequestReviewGuideAttention>,
+    #[serde(default)]
+    pub files: Vec<PullRequestReviewGuideFile>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuide {
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub generated_at: String,
+    #[serde(default)]
+    pub stops: Vec<PullRequestReviewGuideStop>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "_tag")]
+pub enum PullRequestReviewGuideRun {
+    #[serde(rename_all = "camelCase")]
+    Running {
+        #[serde(default)]
+        head_sha: String,
+        #[serde(default)]
+        started_at: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        #[serde(default)]
+        head_sha: String,
+        #[serde(default)]
+        failed_at: String,
+        #[serde(default)]
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestReviewGuideResult {
+    #[serde(default)]
+    pub guide: Option<PullRequestReviewGuide>,
+    #[serde(default)]
+    pub run: Option<PullRequestReviewGuideRun>,
+    #[serde(default)]
+    pub current_head_sha: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestArtifactItem {
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub commit_sha: Option<String>,
+    #[serde(default)]
+    pub markdown: Option<String>,
+    #[serde(default)]
+    pub html_updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestArtifacts {
+    #[serde(default)]
+    pub items: Vec<PullRequestArtifactItem>,
+    #[serde(default)]
+    pub has_next_page: bool,
+    #[serde(default)]
+    pub html: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueState {
@@ -1321,12 +1443,72 @@ pub struct IssueListResult {
     pub entries: Vec<IssueEntry>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueCapabilities {
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub edit: bool,
+    #[serde(default)]
+    pub comment: bool,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub assignees: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueViewerPermissions {
+    #[serde(default)]
+    pub set_state: bool,
+    #[serde(default)]
+    pub comment: bool,
+    #[serde(default)]
+    pub edit: bool,
+    #[serde(default)]
+    pub labels: bool,
+    #[serde(default)]
+    pub assignees: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueLinkedThread {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub archived_at: Option<String>,
+    #[serde(default)]
+    pub settled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueLinkedThreadsResult {
+    #[serde(default)]
+    pub threads: Vec<IssueLinkedThread>,
+}
+
 /// Everything `issues.detail` says of one issue that r3 shows.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssueDetail {
     #[serde(flatten)]
     pub summary: IssueEntry,
+    #[serde(default)]
+    pub writable: Option<bool>,
+    #[serde(default)]
+    pub capabilities: Option<IssueCapabilities>,
+    #[serde(default)]
+    pub viewer_permissions: Option<IssueViewerPermissions>,
+    #[serde(default)]
+    pub states: Vec<IssueState>,
     #[serde(default)]
     pub assignees: Vec<PullRequestActor>,
     #[serde(default)]

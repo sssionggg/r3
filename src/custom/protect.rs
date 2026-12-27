@@ -65,6 +65,7 @@ const PROTECTED: &[(&str, &str)] = &[
     ("composer-esc-stop-hint", ASKS),
     ("run-stop/*", ASKS),
     ("bg-work-stop/*", ASKS),
+    ("handoff-*", ASKS),
     ("banner-*", "it reports a problem"),
     ("floating-toast-stack", "it reports problems"),
     ("quit-hold-overlay", ASKS),

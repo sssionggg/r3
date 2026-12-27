@@ -153,6 +153,9 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
     if mount_guest_share_dialog(s, k, layer) {
         return;
     }
+    if mount_thread_handoff_dialog(s, k, layer) {
+        return;
+    }
     mount_approval(s, None, k, layer);
     if s.active_modal == ActiveModal::PreparingScratch {
         Dialog::new("preparing-scratch", "Opening a scratch folder…")
@@ -294,6 +297,199 @@ pub fn mount_confirm_rollback(
         .footer(footer)
         .on_close(AppState::cancel_rollback)
         .build(k, layer);
+}
+
+fn mount_thread_handoff_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> bool {
+    let Some(dialog) = s.thread_handoff_dialog.as_ref() else {
+        return false;
+    };
+    let c = &k.c;
+    let thread_name = s
+        .thread_by_id(&dialog.thread_id)
+        .map(|t| t.title.trim())
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| "this thread".to_owned(), |t| format!("“{t}”"));
+
+    let mut body = col().w_full().gap(10.0).child(
+        text(format!(
+            "Choose a linked machine to continue {thread_name}. Its conversation and workspace state move over the link."
+        ))
+        .font(small_prose(k))
+        .color(c.text_muted)
+        .wrap(),
+    );
+
+    if dialog.loading {
+        body = body.child(
+            row()
+                .key("handoff-dialog-loading")
+                .gap(8.0)
+                .py(8.0)
+                .center_y()
+                .child(loading_spinner(14.0, c.text_muted))
+                .child(text("Loading linked machines…").font(k.ty.ui).color(c.text_muted)),
+        );
+    } else if dialog.options.is_empty() && dialog.error.is_none() {
+        body = body.child(
+            text("No linked machines are available to move this thread to.")
+                .font(k.ty.ui)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else if !dialog.options.is_empty() {
+        let mut env_list = col().w_full().gap(4.0);
+        for opt in &dialog.options {
+            let available = opt.reason.is_none();
+            let selected = dialog.selected_env_id.as_deref() == Some(opt.environment_id.as_str());
+            let eid = opt.environment_id.clone();
+            let mut opt_row = row()
+                .key(format!("handoff-env/{}", opt.environment_id))
+                .role("button")
+                .label(opt.label.clone())
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .center_y()
+                .fill(if selected {
+                    c.layer_02
+                } else {
+                    c.layer_01
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        c.border_strong
+                    } else {
+                        c.border_weak
+                    },
+                );
+            if available {
+                opt_row = opt_row
+                    .cursor(rune::Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .on_press(move |s: &mut AppState| s.select_handoff_environment(&eid));
+            }
+            let mut info_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
+                text(opt.label.clone())
+                    .font(k.ty.ui_medium)
+                    .color(if available { c.text_base } else { c.text_muted })
+                    .truncate(),
+            );
+            if let Some(reason) = opt.reason.as_deref() {
+                info_col = info_col.child(
+                    text(reason.to_owned())
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+            }
+            opt_row = opt_row.child(info_col);
+            env_list = env_list.child(opt_row);
+        }
+        body = body.child(env_list);
+
+        if let Some(selected_opt) = dialog
+            .selected_env_id
+            .as_deref()
+            .and_then(|eid| dialog.options.iter().find(|o| o.environment_id == eid))
+            && !selected_opt.project_choices.is_empty()
+        {
+            let mut proj_col = col().w_full().gap(4.0).child(
+                text("Destination project")
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted),
+            );
+            for choice in &selected_opt.project_choices {
+                let picked = dialog.selected_project_id.as_deref() == Some(choice.id.as_str());
+                let pid = choice.id.clone();
+                proj_col = proj_col.child(
+                    row()
+                        .key(format!("handoff-project/{}", choice.id))
+                        .role("button")
+                        .label(choice.title.clone())
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .radius(k.radius.sm)
+                        .center_y()
+                        .cursor(rune::Cursor::Pointer)
+                        .fill(if picked { c.layer_02 } else { c.layer_01 })
+                        .border(1.0, if picked { c.border_strong } else { c.border_weak })
+                        .hover_fill(c.layer_02)
+                        .on_press(move |s: &mut AppState| s.select_handoff_project(&pid))
+                        .child(
+                            text(choice.title.clone())
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(
+                            text(choice.workspace_root.clone())
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.small.mono())
+                                .color(c.text_faint)
+                                .truncate(),
+                        ),
+                );
+            }
+            body = body.child(proj_col);
+        }
+    }
+
+    if let Some(err) = dialog.error.as_deref() {
+        body = body.child(text(err.to_owned()).font(k.ty.small).color(c.danger.fg).wrap());
+    }
+
+    let can_confirm = !dialog.loading
+        && !dialog.submitting
+        && dialog
+            .selected_env_id
+            .as_deref()
+            .and_then(|eid| dialog.options.iter().find(|o| o.environment_id == eid))
+            .is_some_and(|opt| {
+                opt.reason.is_none()
+                    && (opt.project_selection_required != Some(true)
+                        || dialog
+                            .selected_project_id
+                            .as_deref()
+                            .or(opt.project_id.as_deref())
+                            .is_some_and(|p| !p.trim().is_empty()))
+            });
+
+    let footer = row()
+        .gap(8.0)
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Outline)
+                .on_press(AppState::close_thread_handoff_dialog)
+                .build(k)
+                .key("handoff-dialog-cancel"),
+        )
+        .child(
+            Button::new(if dialog.submitting { "Moving…" } else { "Move thread" })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!can_confirm)
+                .on_press(AppState::confirm_thread_handoff)
+                .build(k)
+                .press_on_return()
+                .key("handoff-dialog-confirm"),
+        );
+
+    Dialog::new("handoff-dialog", "Move thread to another machine")
+        .open(true)
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .child(body)
+        .footer(footer)
+        .on_close(AppState::close_thread_handoff_dialog)
+        .build(k, layer);
+    true
 }
 
 fn mount_guest_share_dialog(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> bool {

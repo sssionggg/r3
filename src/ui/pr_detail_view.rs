@@ -1043,9 +1043,7 @@ pub(crate) fn pr_file_viewed_button(
         .checked(viewed)
         .tab_stop(k)
         .on_press(move |s: &mut AppState| {
-            if let Some(view) = s.active_pr_view.as_mut() {
-                view.toggle_file_viewed(idx);
-            }
+            s.toggle_active_pr_file_viewed(idx);
         })
         .child(check_box(viewed, k))
         .child(
@@ -1199,6 +1197,14 @@ pub(crate) fn render_overview(
                     }),
                 ),
         );
+
+        // Review guide card (shown when enabled in server settings or already loaded)
+        let show_guide = s.server_settings.review_guides_enabled
+            || view.review_guide.is_some()
+            || view.review_guide_loading;
+        if show_guide {
+            body = body.child(render_review_guide_card(s, view, k));
+        }
     } else if view.loading {
         body = body.child(
             centered_status(
@@ -1342,7 +1348,248 @@ pub(crate) fn render_overview(
         );
     }
 
+    // Top-level PR comment box (`pullRequests.comment`)
+    if let Some(detail) = view.detail.as_ref() {
+        let perms = detail.viewer_permissions.as_ref();
+        let can_comment = s.can("orchestration:operate")
+            && perms.is_none_or(|p| p.comment != Some(false));
+        if can_comment {
+            let sending = view.action_busy.as_deref() == Some("comment:pr");
+            let busy = view.action_busy.is_some();
+            body = body.child(
+                col()
+                    .key("pr-comment-box")
+                    .w_full()
+                    .px(12.0)
+                    .py(12.0)
+                    .gap(8.0)
+                    .radius(k.radius.md)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .px(10.0)
+                            .py(7.0)
+                            .radius(k.radius.md)
+                            .fill(c.bg_base)
+                            .border(
+                                1.0,
+                                if s.pr_comment.focused {
+                                    c.border_focus
+                                } else {
+                                    c.border_base
+                                },
+                            )
+                            .opacity(if sending { 0.6 } else { 1.0 })
+                            .child(
+                                TextArea::new(&s.pr_comment)
+                                    .plain()
+                                    .width(None)
+                                    .placeholder("Add a comment…")
+                                    .auto_grow(2, 8)
+                                    .read_only(sending)
+                                    .return_inserts_newline(true)
+                                    .on_edit(|s: &mut AppState| &mut s.pr_comment)
+                                    .on_submit(|s: &mut AppState, _: &mut Tx| s.send_pr_comment())
+                                    .build(k)
+                                    .grow(1.0)
+                                    .key("pr-comment-input"),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text("⌘↩ to comment")
+                                    .grow(1.0)
+                                    .font(meta_font(k))
+                                    .color(c.text_faint),
+                            )
+                            .child(
+                                small_button(
+                                    "pr-comment-send",
+                                    if sending { "Commenting…" } else { "Comment" },
+                                    ButtonVariant::Contrast,
+                                )
+                                .disabled(busy || s.pr_comment.text.trim().is_empty())
+                                .on_press(|s: &mut AppState| s.send_pr_comment())
+                                .build(k),
+                            ),
+                    ),
+            );
+        }
+    }
+
     body
+}
+
+fn render_review_guide_card(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
+    let c = &k.c;
+    let can_operate = s.connection.is_live() && s.can("orchestration:operate");
+    let running = view.review_guide_loading
+        || view.review_guide.as_ref().is_some_and(|rg| {
+            matches!(
+                rg.run,
+                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+            )
+        });
+    let has_guide = view
+        .review_guide
+        .as_ref()
+        .and_then(|rg| rg.guide.as_ref())
+        .is_some();
+
+    let mut card = col()
+        .key("pr-review-guide-card")
+        .w_full()
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .clip_rounded(k.radius.md)
+        .child(
+            row()
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(c.layer_02.alpha(0.32))
+                .child(icon(&ICON_SPARK, 12.5).color(c.icon_accent).shrink_by(0.0))
+                .child(
+                    text("Review guide")
+                        .font(meta_medium_font(k))
+                        .color(c.text_strong)
+                        .grow(1.0),
+                )
+                .child(
+                    small_button(
+                        "pr-review-guide-generate",
+                        if running {
+                            "Generating…"
+                        } else if has_guide {
+                            "Regenerate"
+                        } else {
+                            "Generate review guide"
+                        },
+                        ButtonVariant::Outline,
+                    )
+                    .disabled(!can_operate || running)
+                    .on_press(AppState::generate_active_pr_review_guide)
+                    .build(k),
+                ),
+        )
+        .child(h_hairline(k));
+
+    let mut content = col().w_full().px(14.0).py(12.0).gap(10.0);
+    if let Some(err) = view.review_guide_error.as_deref() {
+        content = content.child(
+            text(err.to_owned())
+                .font(k.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    } else if running {
+        content = content.child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(loading_spinner(13.0, c.text_muted))
+                .child(
+                    text("Generating a guided walkthrough of these changes…")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    } else if let Some(crate::protocol::PullRequestReviewGuideRun::Failed { detail, .. }) =
+        view.review_guide.as_ref().and_then(|rg| rg.run.as_ref())
+    {
+        content = content.child(
+            text(format!("Review guide failed: {detail}"))
+                .font(k.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    } else if let Some(guide) = view.review_guide.as_ref().and_then(|rg| rg.guide.as_ref()) {
+        if guide.stops.is_empty() {
+            content = content.child(
+                text("No review stops in this guide.")
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            );
+        } else {
+            for (idx, stop) in guide.stops.iter().enumerate() {
+                let mut stop_el = col()
+                    .key(format!("pr-guide-stop/{idx}"))
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                text(format!("{}. {}", idx + 1, stop.title))
+                                    .font(k.ty.small_medium)
+                                    .color(c.text_strong),
+                            )
+                            .children(stop.attention.as_ref().map(|att| {
+                                Badge::new(sentence_case(&att.kind))
+                                    .tinted(BadgeVariant::Warning, k)
+                                    .build(k)
+                            })),
+                    );
+                if !stop.summary.trim().is_empty() {
+                    stop_el = stop_el.child(
+                        text(stop.summary.trim().to_owned())
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .wrap(),
+                    );
+                }
+                if let Some(att) = stop.attention.as_ref().filter(|a| !a.note.trim().is_empty()) {
+                    stop_el = stop_el.child(
+                        text(att.note.trim().to_owned())
+                            .font(meta_font(k))
+                            .color(c.warning.fg)
+                            .wrap(),
+                    );
+                }
+                if !stop.files.is_empty() {
+                    let chips = stop.files.iter().map(|f| {
+                        Badge::new(f.path.clone())
+                            .tinted(BadgeVariant::Neutral, k)
+                            .mono()
+                            .build(k)
+                    });
+                    stop_el = stop_el.child(row().w_full().gap(5.0).flex_wrap().children(chips));
+                }
+                if !stop.questions.is_empty() {
+                    for q in &stop.questions {
+                        stop_el = stop_el.child(
+                            text(format!("• {q}"))
+                                .font(meta_font(k))
+                                .color(c.text_muted)
+                                .wrap(),
+                        );
+                    }
+                }
+                content = content.child(stop_el);
+            }
+        }
+    } else {
+        content = content.child(
+            text("Generate a structured walkthrough to review this pull request stop by stop.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    card = card.child(content);
+    card
 }
 
 fn review_thread_comment_ids(
@@ -1698,9 +1945,15 @@ pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
             k,
         );
     };
-    if detail.checks.is_empty() {
-        return centered_status(None, "No checks reported for this pull request.", None, None, k)
-            .py(36.0);
+    if detail.checks.is_empty() && view.artifacts.as_ref().is_none_or(|a| a.items.is_empty()) && !view.artifacts_loading {
+        return col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                centered_status(None, "No checks reported for this pull request.", None, None, k)
+                    .py(28.0),
+            )
+            .children(s.connection.is_live().then(|| render_pr_artifacts_section(view, k)));
     }
     let mut list = col().w_full().gap(6.0);
     for (idx, chk) in detail.checks.iter().enumerate() {
@@ -1775,7 +2028,106 @@ pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
         }
         list = list.child(r);
     }
+    if view.artifacts_loading
+        || view.artifacts.as_ref().is_some_and(|a| !a.items.is_empty())
+        || view.artifacts_error.is_some()
+    {
+        list = list.child(render_pr_artifacts_section(view, k).pt(8.0));
+    }
     list
+}
+
+fn render_pr_artifacts_section(view: &OpenPullRequestView, k: &Kit) -> El {
+    let c = &k.c;
+    let count = view.artifacts.as_ref().map(|a| a.items.len()).filter(|n| *n > 0);
+    let mut section = col()
+        .key("pr-artifacts-section")
+        .w_full()
+        .gap(6.0)
+        .child(group_label("Artifacts", count, k));
+    if let Some(err) = view.artifacts_error.as_deref() {
+        section = section.child(
+            text(err.to_owned())
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    if let Some(arts) = view.artifacts.as_ref() {
+        for item in &arts.items {
+            let meta = [
+                item.author.as_deref(),
+                item.commit_sha.as_deref().map(|sha| &sha[..sha.len().min(7)]),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            let mut row_el = col()
+                .key(format!("pr-artifact/{}", item.number))
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text(item.name.clone())
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .grow(1.0)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .children((!meta.is_empty()).then(|| faint_meta(meta, k))),
+                );
+            if let Some(md) = item.markdown.as_deref().filter(|m| !m.trim().is_empty()) {
+                row_el = row_el.child(
+                    text(md.trim().to_owned())
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                );
+            }
+            section = section.child(row_el);
+        }
+        if arts.has_next_page {
+            section = section.child(
+                small_button(
+                    "pr-artifacts-more",
+                    if view.artifacts_loading {
+                        "Loading more…"
+                    } else {
+                        "Load more artifacts"
+                    },
+                    ButtonVariant::Ghost,
+                )
+                .disabled(view.artifacts_loading)
+                .on_press(AppState::load_more_active_pr_artifacts)
+                .build(k),
+            );
+        }
+    } else if view.artifacts_loading {
+        section = section.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(loading_spinner(12.0, c.text_muted))
+                .child(
+                    text("Loading artifacts…")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    section
 }
 
 /// How many side chats and threads the side panel names before it counts the rest.
