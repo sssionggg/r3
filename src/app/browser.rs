@@ -528,6 +528,14 @@ impl AppState {
         self.focus_browser();
     }
 
+    pub fn toggle_right_panel_browser(&mut self) {
+        if self.is_browser_visible() {
+            self.close_right_panel();
+        } else if self.selected_thread.is_some() && self.can_browse() {
+            self.open_right_panel_browser();
+        }
+    }
+
     fn announce_no_page(&mut self) {
         if self.announces_page() {
             self.clear_notice_banner();

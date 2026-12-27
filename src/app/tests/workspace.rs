@@ -587,11 +587,27 @@ fn the_terminal_is_in_one_place_and_command_w_closes_it_there() {
     settle(&mut rt);
     assert_eq!(rt.state.terminal_host(), Some(TerminalHost::RightPanel), "it runs where it is");
     assert!(rt.state.is_terminal_focused());
+    // Without a server summary confirming idle, ⌘W asks before ending the shell.
     command(&mut rt, 'w', false);
+    assert!(rt.state.is_confirming_end_terminal());
+    click(&mut rt, "terminal-end-confirm");
     assert_eq!(rt.state.terminal_host(), None);
     assert!(rt.state.selected_thread.is_some());
 
-    rt.update(|s, _| s.toggle_terminal());
+    // Once the server reports the drawer shell idle, ⌘W closes it immediately.
+    rt.update(|s, _| {
+        s.toggle_terminal();
+        s.apply_event(ClientEvent::TerminalsListed(vec![
+            crate::protocol::TerminalListNews::All(vec![crate::protocol::TerminalSummary {
+                thread_id: A.to_owned(),
+                terminal_id: "term-1".to_owned(),
+                label: "Terminal 1".to_owned(),
+                cwd: REPO_A.to_owned(),
+                status: "running".to_owned(),
+                has_running_subprocess: false,
+            }]),
+        ]));
+    });
     settle(&mut rt);
     assert!(rt.state.is_terminal_focused());
     command(&mut rt, 'w', false);

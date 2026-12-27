@@ -859,7 +859,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("tooltip-preview", |s| {
         preview_setup(s, true);
-        s.show_tooltip("thread-card-toggle", "Toggle thread details", Some("⇧⌘D"), Placement::Bottom);
+        s.show_tooltip("thread-card-toggle", "Toggle thread details", Some("⇧⌘B"), Placement::Bottom);
     }),
     ("card-prs-scroll", |s| {
         preview_setup(s, true);

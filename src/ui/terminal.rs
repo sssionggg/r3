@@ -925,7 +925,7 @@ fn tab_strip(s: &AppState, tabs: &[TerminalTab], focused: bool, k: &Kit) -> El {
             .build(k),
         "terminal-new",
         "New terminal",
-        Some("⌘T"),
+        Some("⌘N"),
         Placement::Top,
     ))
 }

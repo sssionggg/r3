@@ -27,6 +27,7 @@ mod pull_requests;
 mod reach;
 mod recaps;
 mod reviewing;
+mod shortcuts;
 mod stopping;
 mod browser;
 mod terminals;
@@ -2082,7 +2083,7 @@ fn toggling_right_panel_preserves_timeline_scroll_and_bounded_snapshot_preserves
 }
 
 #[test]
-fn icon_hover_tooltips_show_action_and_shortcut_and_shift_cmd_d_toggles_details() {
+fn icon_hover_tooltips_show_action_and_shortcut_and_shift_cmd_b_toggles_details() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
     let mut rt = mount(state);
@@ -2094,7 +2095,7 @@ fn icon_hover_tooltips_show_action_and_shortcut_and_shift_cmd_d_toggles_details(
         s.show_tooltip(
             "thread-card-toggle",
             "Toggle thread details",
-            Some("⇧⌘D"),
+            Some("⇧⌘B"),
             rune_kit::Placement::Bottom,
         );
     });
@@ -2105,7 +2106,7 @@ fn icon_hover_tooltips_show_action_and_shortcut_and_shift_cmd_d_toggles_details(
     );
     let tip = rt.state.active_tooltip.as_ref().expect("active tooltip");
     assert_eq!(tip.action, "Toggle thread details");
-    assert_eq!(tip.shortcut, Some("⇧⌘D"));
+    assert_eq!(tip.shortcut, Some("⇧⌘B"));
 
     // Leaving clears tooltip
     rt.update(|s, _| {
@@ -2114,12 +2115,14 @@ fn icon_hover_tooltips_show_action_and_shortcut_and_shift_cmd_d_toggles_details(
     rt.frame(2.0 / 60.0);
     assert!(rt.find("icon-tooltip-body").is_none());
 
-    // ⇧⌘D toggles thread details card cleanly
+    // ⇧⌘B toggles thread details card cleanly without toggling the sidebar
     let before_open = rt.state.thread_workspace_card_open;
-    let ev = key_ev(Key::Command('d'), true, true, false);
+    let before_sidebar = rt.state.is_thread_list_visible();
+    let ev = key_ev(Key::Command('b'), true, true, false);
     let mut tx = rune::Tx::default();
     assert!(handle_key(&mut rt.state, &ev, &mut tx));
     assert_eq!(rt.state.thread_workspace_card_open, !before_open);
+    assert_eq!(rt.state.is_thread_list_visible(), before_sidebar);
 }
 
 #[test]

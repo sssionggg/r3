@@ -3073,7 +3073,7 @@ pub(super) fn render_thread_find_bar(
     };
     bar.child(nav_btn(
         "thread-find-prev",
-        "Previous match (⌘⇧G)",
+        "Previous match (⇧⌘G)",
         &ICON_CHEVRON_UP,
         -1,
     ))
