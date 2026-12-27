@@ -84,11 +84,11 @@ impl<'a> PaletteCmdBuilder<'a> {
                         .is_some_and(|t| self.app.can_regenerate_thread_title(t))
             }
             ToggleUnreadThread => {
-                self.in_chat
-                    && !self.draft
+                self.app.on_threads_page()
                     && self
                         .app
-                        .active_thread()
+                        .unread_target_thread_id()
+                        .and_then(|id| self.app.thread_by_id(id))
                         .is_some_and(|t| self.app.can_toggle_thread_unread(t))
             }
             ShareGuestLink => self.app.can_share_guest_link() && self.in_chat && !self.draft,
@@ -444,14 +444,31 @@ impl AppState {
             );
             let plan_title = if thr.interaction_mode == "plan" { "Switch to Build mode" } else { "Switch to Plan mode" };
             let settle_title = if thr.is_settled() { "Reopen thread" } else { "Settle thread" };
-            let unread_title = if self.is_thread_unread(thr) { "Mark thread read" } else { "Mark thread unread" };
+            let unread_target = self
+                .unread_target_thread_id()
+                .and_then(|id| self.thread_by_id(id));
+            let unread_is_side_chat = unread_target.is_some_and(ThreadShell::is_side_chat);
+            let unread_title = match (
+                unread_target.is_some_and(|t| self.is_thread_unread(t)),
+                unread_is_side_chat,
+            ) {
+                (true, true) => "Mark side chat read",
+                (false, true) => "Mark side chat unread",
+                (true, false) => "Mark thread read",
+                (false, false) => "Mark thread unread",
+            };
+            let unread_subtitle = if unread_is_side_chat {
+                "Mark this side chat as unread or read"
+            } else {
+                "Mark this thread as unread or read"
+            };
             let pin_title = if thr.is_pinned() { "Unpin thread" } else { "Pin thread" };
             let archive_title = if thr.is_archived() { "Unarchive thread" } else { "Archive thread" };
             let voice_title = if self.speech_listening { "Stop voice dictation" } else { "Start voice dictation" };
             b.push_group("Current thread", &[
                 cmd("cmd-plan-mode", plan_title, "Toggle between building and planning", Some("⇧⌘A"), TogglePlanMode),
                 cmd("cmd-settle", settle_title, "Move active thread to or from the Settled shelf", Some("⇧⌘S"), ToggleSettleThread),
-                cmd("cmd-mark-unread", unread_title, "Mark this thread as unread or read", Some("⇧⌘U"), ToggleUnreadThread),
+                cmd("cmd-mark-unread", unread_title, unread_subtitle, Some("⇧⌘U"), ToggleUnreadThread),
                 cmd("cmd-snooze-1h", "Snooze thread for 1 hour", "Hide until later in the Snoozed shelf", None, SnoozeThreadPreset("1h")),
                 cmd("cmd-snooze-tomorrow", "Snooze thread until tomorrow", "Wake tomorrow at 9:00 AM", None, SnoozeThreadPreset("tomorrow")),
                 cmd("cmd-snooze-custom", "Snooze thread until…", "Type a time, such as 1h30m, 14:30 or tomorrow 09:00", None, SnoozeThreadCustom),
@@ -1758,7 +1775,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('u') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.on_threads_page() && !tx.key_repeat() {
-            s.toggle_active_thread_unread();
+            s.toggle_active_thread_unread_with_focus(tx.focus_within("right-panel-root"));
         }
         return true;
     }

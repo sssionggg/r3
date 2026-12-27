@@ -385,6 +385,16 @@ impl AppState {
     ) -> Option<(&'static str, Cow<'a, str>)> {
         thread_find_item_match(item, needle_lower).or_else(|| {
             let (role, text) = match item {
+                TimelineItem::UserMessage {
+                    automation: Some(auto),
+                    ..
+                } => {
+                    let title = auto
+                        .scheduled_task_id
+                        .as_deref()
+                        .and_then(|tid| self.scheduled_task_title(tid))?;
+                    ("Automation", title)
+                }
                 TimelineItem::CommandExecution(_) => ("Command", self.command_output_of(item)?),
                 TimelineItem::FileChange(_) => ("File", self.file_change_of(item).patch?),
                 _ => return None,

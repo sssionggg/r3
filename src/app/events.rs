@@ -261,13 +261,16 @@ impl AppState {
             }
         }
         let mut html_requests: Vec<(String, String)> = Vec::new();
+        let mut queued_html: HashSet<String> = HashSet::new();
         for (attachment_id, title, height) in to_fetch_html {
             let entry = self
                 .html_views
                 .entry(attachment_id.clone())
                 .or_insert_with(|| InlineHtmlView::new(title.clone(), height));
             if entry.loaded_html.is_none()
+                && entry.error.is_none()
                 && !self.requested_html_artifacts.contains(&attachment_id)
+                && queued_html.insert(attachment_id.clone())
             {
                 html_requests.push((attachment_id, html_render_file_name(&title)));
             }
@@ -292,6 +295,50 @@ impl AppState {
                 attachment_id,
                 file_name,
             });
+        }
+    }
+
+    /// Re-prefetches media for every currently open conversation (selected thread, popouts,
+    /// and open right-panel side chats/subagents), clearing transient HTML load errors so
+    /// previews recover automatically when connectivity returns.
+    pub(super) fn prefetch_open_threads_media(&mut self) {
+        let mut open_tids: Vec<String> = Vec::new();
+        if let Some(tid) = self.selected_thread.as_ref() {
+            open_tids.push(tid.clone());
+        }
+        for tid in self.popout_threads.keys() {
+            if !open_tids.iter().any(|existing| existing == tid) {
+                open_tids.push(tid.clone());
+            }
+        }
+        for panel in self.right_panel_by_thread.values() {
+            for surface in &panel.surfaces {
+                if let super::RightPanelSurfaceKind::SideChat { thread_id, .. }
+                | super::RightPanelSurfaceKind::Subagent { thread_id, .. } = &surface.kind
+                    && !open_tids.iter().any(|existing| existing == thread_id)
+                {
+                    open_tids.push(thread_id.clone());
+                }
+            }
+        }
+        for tid in open_tids {
+            if let Some(items) = self.timelines.get(&tid) {
+                let mut had_error = false;
+                for item in items {
+                    if let TimelineItem::HtmlArtifact { attachment_id, .. } = item
+                        && let Some(view) = self.html_views.get_mut(attachment_id)
+                        && view.loaded_html.is_none()
+                        && view.error.is_some()
+                    {
+                        view.clear_error();
+                        had_error = true;
+                    }
+                }
+                if had_error {
+                    self.media_prefetched_rev.remove(&tid);
+                }
+            }
+            self.prefetch_thread_media(&tid);
         }
     }
 
@@ -810,6 +857,7 @@ impl AppState {
                         if let Some(tid) = self.selected_thread.clone() {
                             self.sync_worktree_setup_subscription(&tid);
                         }
+                        self.prefetch_open_threads_media();
                     }
                     self.lose_sidebar_search();
                     if ws_live {
@@ -1250,6 +1298,7 @@ impl AppState {
                         }
                     }
                     self.subscribe_missing_visible_timelines(false);
+                    self.prefetch_open_threads_media();
                     self.ensure_active_workspace_snapshot(false);
                 }
             }
@@ -2307,6 +2356,7 @@ impl AppState {
                 }
                 if self.is_conversation_open(&thread_id) {
                     self.prefetch_thread_media(&thread_id);
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadHistoryPageLoaded {
@@ -2439,6 +2489,7 @@ impl AppState {
                 );
                 if added_any && self.is_conversation_open(&thread_id) {
                     self.prefetch_media_in_range(&thread_id, 0..added_count);
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadHistoryPageFailed { thread_id, error } => {
@@ -2481,9 +2532,28 @@ impl AppState {
                     id: incoming_id,
                     message_id,
                     text,
+                    automation,
                     ..
-                } = &item
+                } = &mut item
                 {
+                    if automation.is_none() {
+                        *automation = items.iter().find_map(|existing| match existing {
+                            TimelineItem::UserMessage {
+                                id,
+                                message_id: existing_mid,
+                                automation: Some(prev),
+                                ..
+                            } if id == incoming_id
+                                || (!message_id.is_empty() && existing_mid == message_id) =>
+                            {
+                                Some(prev.clone())
+                            }
+                            _ => None,
+                        });
+                    }
+                    let incoming_id = incoming_id.clone();
+                    let message_id = message_id.clone();
+                    let text = text.clone();
                     items.retain(|existing| {
                         !matches!(
                             existing,
@@ -2492,9 +2562,9 @@ impl AppState {
                                 message_id: existing_mid,
                                 text: existing_text,
                                 ..
-                            } if (id != incoming_id && !message_id.is_empty() && existing_mid == message_id)
+                            } if (*id != incoming_id && !message_id.is_empty() && *existing_mid == message_id)
                                 || (id.starts_with("local-")
-                                    && (existing_mid == message_id || existing_text == text))
+                                    && (*existing_mid == message_id || *existing_text == text))
                         )
                     });
                 }
@@ -2549,6 +2619,9 @@ impl AppState {
                     && self.is_diff_visible()
                 {
                     self.refresh_active_diff();
+                }
+                if user_msg && self.is_conversation_open(&thread_id) {
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
                 if let Some(mid) = item_id_for_media
                     && self.is_conversation_open(&thread_id)
@@ -2625,19 +2698,40 @@ impl AppState {
                 thread_id,
                 message_id,
                 text,
+                scheduled_task_id,
             } => {
+                let mut saw_automation_task = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for existing in items.iter_mut() {
                         if let TimelineItem::UserMessage {
+                            id,
                             message_id: mid,
                             text: existing_text,
+                            automation,
                             ..
                         } = existing
                             && mid == &message_id
                         {
-                            *existing_text = text.clone();
+                            let (resolved_text, resolved_auto) =
+                                crate::protocol::resolve_automation_prompt(
+                                    mid,
+                                    id,
+                                    text.clone(),
+                                    None,
+                                    scheduled_task_id.clone(),
+                                );
+                            *existing_text = resolved_text;
+                            if let Some(auto) = resolved_auto {
+                                if auto.scheduled_task_id.is_some() {
+                                    saw_automation_task = true;
+                                }
+                                *automation = Some(auto);
+                            }
                         }
                     }
+                }
+                if saw_automation_task && self.is_conversation_open(&thread_id) {
+                    self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
             }
             ClientEvent::ThreadCheckpointCaptured {
@@ -2928,6 +3022,7 @@ impl AppState {
                 attachment_id,
                 html,
             } => {
+                self.requested_html_artifacts.remove(&attachment_id);
                 let is_dark = self.is_dark_theme();
                 let waker = self.window_waker.clone();
                 let view = self

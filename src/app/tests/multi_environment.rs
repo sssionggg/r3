@@ -1255,6 +1255,7 @@ fn background_events_preserve_drafts_prevent_sequence_gaps_and_reattach_workspac
                 text: "Initial prompt".to_owned(),
                 attachments: Vec::new(),
                 timestamp: "2026-12-27T11:00:00Z".to_owned(),
+                automation: None,
             }],
         );
         s.thread_sequences.insert("studio-1".to_owned(), 10);

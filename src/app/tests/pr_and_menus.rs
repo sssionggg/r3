@@ -211,6 +211,7 @@ fn multi_field_secret_request_interactive_focus_reveal_paste_and_escape_safety()
                 text: "run replay".to_owned(),
                 attachments: vec![],
                 timestamp: String::new(),
+                automation: None,
             },
             parsed,
         ],

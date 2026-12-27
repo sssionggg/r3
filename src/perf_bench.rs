@@ -82,6 +82,7 @@ fn build_heavy_timeline(thread_idx: usize, turn_count: usize) -> Vec<TimelineIte
             ),
             attachments: Vec::new(),
             timestamp: format!("2026-12-18T14:{:02}:00Z", t % 60),
+            automation: None,
         });
         items.push(TimelineItem::Reasoning {
             id: format!("t{thread_idx}-r-{t}"),

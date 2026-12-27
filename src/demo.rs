@@ -539,6 +539,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Port the T3 Code desktop experience to native Rune: chat, split DiffView, project file explorer, Git controls, PTY terminal drawer, command palette, and managed local server.".to_owned(),
                 attachments: Vec::new(),
                 timestamp: "02:58".to_owned(),
+                automation: None,
             },
             TimelineItem::Reasoning {
                 id: "it-2".to_owned(),
@@ -627,6 +628,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Verify that Effect RPC streaming subscriptions send Ack frames on every Chunk so withOutputWindow never stalls.".to_owned(),
                 attachments: Vec::new(),
                 timestamp: "02:10".to_owned(),
+                automation: None,
             },
             TimelineItem::AssistantMessage {
                 id: "w-2".to_owned(),
@@ -693,6 +695,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Draft a plan for virtualized multi-file checkpoint diffs in the Rune desktop client.".to_owned(),
                 attachments: Vec::new(),
                 timestamp: "21:00".to_owned(),
+                automation: None,
             },
             TimelineItem::ProposedPlan {
                 id: "d-plan".to_owned(),
@@ -723,6 +726,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Make sure remote environments don't drop live thread streams when a laptop wakes from sleep.".to_owned(),
                 attachments: Vec::new(),
                 timestamp: "18:10".to_owned(),
+                automation: None,
             },
             TimelineItem::AssistantMessage {
                 id: "r-2".to_owned(),

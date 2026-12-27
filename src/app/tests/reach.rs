@@ -108,6 +108,7 @@ fn user(id: &str, text: &str) -> TimelineItem {
         text: text.to_owned(),
         attachments: Vec::new(),
         timestamp: AT.to_owned(),
+        automation: None,
     }
 }
 

@@ -1252,6 +1252,7 @@ pub enum ClientEvent {
         thread_id: String,
         message_id: String,
         text: String,
+        scheduled_task_id: Option<String>,
     },
     ThreadCheckpointCaptured {
         thread_id: String,

@@ -123,6 +123,7 @@ impl AppState {
     /// Whether the thread currently counts as unread, including when settled or snoozed.
     pub fn is_thread_unread(&self, thread: &ThreadShell) -> bool {
         self.has_unseen_completion(thread)
+            || (thread.is_side_chat() && self.is_side_chat_done_unseen(thread))
             || (!thread.is_working_or_waiting()
                 && !thread.is_archived()
                 && !self.draft_threads.contains(&thread.id)
@@ -142,22 +143,34 @@ impl AppState {
 
     pub fn mark_thread_read(&mut self, thread_id: &str) {
         self.close_thread_context_menu();
-        if !self.thread_by_id(thread_id).is_some_and(|t| self.is_thread_unread(t)) {
+        let Some(is_side_chat) = self
+            .thread_by_id(thread_id)
+            .filter(|t| self.is_thread_unread(t))
+            .map(ThreadShell::is_side_chat)
+        else {
             return;
-        }
+        };
         if self.server_tracks_visits() && !self.can_organize_threads() {
             return;
         }
         self.mark_thread_visited(thread_id);
         self.sync_dock_badge();
-        self.set_notice_banner("Marked thread read");
+        self.set_notice_banner(if is_side_chat {
+            "Marked side chat read"
+        } else {
+            "Marked thread read"
+        });
     }
 
     pub fn mark_thread_unread(&mut self, thread_id: &str) {
         self.close_thread_context_menu();
-        if !self.thread_by_id(thread_id).is_some_and(|t| self.can_mark_unread(t)) {
+        let Some(is_side_chat) = self
+            .thread_by_id(thread_id)
+            .filter(|t| self.can_mark_unread(t))
+            .map(ThreadShell::is_side_chat)
+        else {
             return;
-        }
+        };
         if self.server_tracks_visits() {
             self.show_reading(thread_id, &ThreadChange::MarkUnread);
             self.change_thread(thread_id, ThreadChange::MarkUnread);
@@ -167,7 +180,11 @@ impl AppState {
             self.save_persisted();
         }
         self.sync_dock_badge();
-        self.set_notice_banner("Marked thread unread");
+        self.set_notice_banner(if is_side_chat {
+            "Marked side chat unread"
+        } else {
+            "Marked thread unread"
+        });
     }
 
     pub fn toggle_thread_unread(&mut self, thread_id: &str) {
@@ -181,8 +198,48 @@ impl AppState {
         }
     }
 
+    fn active_right_panel_only_side_chat_id(&self) -> Option<&str> {
+        if self.active_tab != super::WorkspaceTab::Chat || !self.is_right_panel_open() {
+            return None;
+        }
+        match self.active_right_panel_surface().map(|sf| &sf.kind) {
+            Some(super::RightPanelSurfaceKind::SideChat { thread_id, .. }) => {
+                Some(thread_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// The thread targeted by `⇧⌘U` and the Command Palette's Mark unread/read action:
+    /// the active side chat when focused or maximized in the right panel, otherwise the
+    /// selected main thread.
+    pub fn unread_target_thread_id(&self) -> Option<&str> {
+        self.unread_target_thread_id_with_focus(false)
+    }
+
+    pub fn unread_target_thread_id_with_focus(&self, right_panel_focused: bool) -> Option<&str> {
+        if let Some(side_id) = self.active_right_panel_only_side_chat_id()
+            && (self.is_right_panel_maximized()
+                || right_panel_focused
+                || self
+                    .side_chat_composers
+                    .get(side_id)
+                    .is_some_and(|ed| ed.focused))
+        {
+            return Some(side_id);
+        }
+        self.selected_thread.as_deref()
+    }
+
     pub fn toggle_active_thread_unread(&mut self) {
-        let Some(tid) = self.selected_thread.clone() else {
+        self.toggle_active_thread_unread_with_focus(false);
+    }
+
+    pub fn toggle_active_thread_unread_with_focus(&mut self, right_panel_focused: bool) {
+        let Some(tid) = self
+            .unread_target_thread_id_with_focus(right_panel_focused)
+            .map(str::to_owned)
+        else {
             return;
         };
         self.toggle_thread_unread(&tid);
@@ -270,6 +327,9 @@ impl AppState {
         }
         if let Some(selected) = self.selected_thread.clone() {
             self.follow_read_state(&selected);
+        }
+        if let Some(side) = self.active_right_panel_side_chat_id().map(str::to_owned) {
+            self.follow_read_state(&side);
         }
     }
 

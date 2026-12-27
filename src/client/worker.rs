@@ -1923,29 +1923,52 @@ pub(super) fn worker_loop(
                 ClientCommand::FetchAssetImage {
                     cache_key,
                     resource,
-                } => call_session_rpc(
-                    &mut session,
-                    ("asset-url", "assets.createUrl"),
-                    json!({ "resource": resource }),
-                    Some(PendingRpc::CreateAssetUrl { cache_key }),
-                ),
+                } => {
+                    let res = match session.as_mut() {
+                        Some(s) => s.call_rpc(
+                            "asset-url",
+                            "assets.createUrl",
+                            json!({ "resource": resource }),
+                            Some(PendingRpc::CreateAssetUrl {
+                                cache_key: cache_key.clone(),
+                            }),
+                        ),
+                        None => Err("Not connected to a server.".to_owned()),
+                    };
+                    if let Err(error) = res {
+                        sink.emit(ClientEvent::AssetImageFailed { cache_key, error });
+                    }
+                }
                 ClientCommand::FetchAssetHtml {
                     attachment_id,
                     file_name,
-                } => call_session_rpc(
-                    &mut session,
-                    ("asset-html", "assets.createUrl"),
-                    json!({
-                        "resource": {
-                            "_tag": "attachment",
-                            "attachmentId": attachment_id,
-                            "fileName": file_name,
-                            "mimeType": "text/html",
-                            "disposition": "inline",
-                        }
-                    }),
-                    Some(PendingRpc::CreateAssetHtmlUrl { attachment_id }),
-                ),
+                } => {
+                    let res = match session.as_mut() {
+                        Some(s) => s.call_rpc(
+                            "asset-html",
+                            "assets.createUrl",
+                            json!({
+                                "resource": {
+                                    "_tag": "attachment",
+                                    "attachmentId": attachment_id,
+                                    "fileName": file_name,
+                                    "mimeType": "text/html",
+                                    "disposition": "inline",
+                                }
+                            }),
+                            Some(PendingRpc::CreateAssetHtmlUrl {
+                                attachment_id: attachment_id.clone(),
+                            }),
+                        ),
+                        None => Err("Not connected to a server.".to_owned()),
+                    };
+                    if let Err(error) = res {
+                        sink.emit(ClientEvent::AssetHtmlFailed {
+                            attachment_id,
+                            error,
+                        });
+                    }
+                }
                 ClientCommand::StopThread(thread_id) => {
                     if let Some(s) = session.as_mut()
                         && let Err(err) =

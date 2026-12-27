@@ -119,6 +119,7 @@ pub struct EnvironmentSessionData {
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
+    pub scheduled_tasks_subscribed: bool,
     pub scheduled_tasks_zone: Option<String>,
     pub starting_tasks: HashSet<String>,
     pub task_drafts: HashMap<Option<String>, TaskForm>,
@@ -245,6 +246,7 @@ impl Default for EnvironmentSessionData {
             workflow_replies: HashMap::new(),
             scheduled_tasks: Vec::new(),
             scheduled_tasks_feed: FeedState::default(),
+            scheduled_tasks_subscribed: false,
             scheduled_tasks_zone: None,
             starting_tasks: HashSet::new(),
             task_drafts: HashMap::new(),
@@ -731,6 +733,8 @@ impl AppState {
         self.pending_delete = None;
         self.pending_rollback = None;
         self.new_task_form_open = false;
+        self.pending_open_scheduled_task = None;
+        self.expanded_automation_messages.clear();
         self.pr_reply_target = None;
         self.revoking_guest_shares.clear();
         self.pending_guest_share = None;
@@ -752,6 +756,7 @@ impl AppState {
         self.html_views.clear();
         self.html_view_order.clear();
         self.requested_html_artifacts.clear();
+        self.media_prefetched_rev.clear();
         self.popout_threads.clear();
 
         let label = if self.environment.label.trim().is_empty() {
@@ -850,6 +855,7 @@ impl AppState {
         live.workflow_replies = std::mem::take(&mut self.workflow_replies);
         live.scheduled_tasks = std::mem::take(&mut self.scheduled_tasks);
         live.scheduled_tasks_feed = std::mem::take(&mut self.scheduled_tasks_feed);
+        live.scheduled_tasks_subscribed = std::mem::take(&mut self.scheduled_tasks_subscribed);
         live.scheduled_tasks_zone = self.scheduled_tasks_zone.take();
         live.starting_tasks = std::mem::take(&mut self.starting_tasks);
         live.task_drafts = std::mem::take(&mut self.task_drafts);
@@ -936,6 +942,8 @@ impl AppState {
         self.pending_delete = None;
         self.pending_rollback = None;
         self.new_task_form_open = false;
+        self.pending_open_scheduled_task = None;
+        self.expanded_automation_messages.clear();
         self.pr_reply_target = None;
 
         self.bridge = server.bridge.take();
@@ -1024,6 +1032,7 @@ impl AppState {
         self.workflow_replies = live.workflow_replies;
         self.scheduled_tasks = live.scheduled_tasks;
         self.scheduled_tasks_feed = live.scheduled_tasks_feed;
+        self.scheduled_tasks_subscribed = live.scheduled_tasks_subscribed;
         self.scheduled_tasks_zone = live.scheduled_tasks_zone;
         self.starting_tasks = live.starting_tasks;
         self.task_drafts = live.task_drafts;

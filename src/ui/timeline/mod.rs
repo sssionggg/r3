@@ -69,6 +69,7 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             text,
             attachments,
             timestamp,
+            automation,
         } => {
             id.hash(h);
             message_id.hash(h);
@@ -81,6 +82,7 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
                 a.size_bytes.hash(h);
             }
             timestamp.hash(h);
+            automation.hash(h);
         }
         TimelineItem::AssistantMessage {
             id,
@@ -389,6 +391,7 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
     let has_expanded_out = !s.expanded_command_outputs.is_empty();
     let has_expanded_reasoning = !s.expanded_reasoning.is_empty();
     let has_expanded_todos = !s.expanded_todos.is_empty();
+    let has_expanded_auto = !s.expanded_automation_messages.is_empty();
     let has_steered = !s.steered_message_ids.is_empty();
     let has_wraps = !s.code_block_wrap_overrides.is_empty();
     let copied_code = s.copied_code_block.as_deref();
@@ -450,8 +453,53 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                     id.hash(h);
                 }
             }
-            TimelineItem::UserMessage { message_id, .. }
-            | TimelineItem::AssistantMessage { message_id, .. } => {
+            TimelineItem::UserMessage {
+                message_id,
+                automation,
+                ..
+            } => {
+                if has_expanded_auto && s.expanded_automation_messages.contains(id) {
+                    13u8.hash(h);
+                    id.hash(h);
+                }
+                if let Some(auto) = automation {
+                    14u8.hash(h);
+                    auto.scheduled_task_id
+                        .as_deref()
+                        .and_then(|tid| s.scheduled_task_title(tid))
+                        .hash(h);
+                }
+                if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
+                    9u8.hash(h);
+                    id.hash(h);
+                }
+                if has_steered
+                    && (s.steered_message_ids.contains(id)
+                        || s.steered_message_ids.contains(message_id))
+                {
+                    10u8.hash(h);
+                    id.hash(h);
+                }
+                if let Some(cb) = copied_code
+                    && (cb.contains(id) || cb.contains(message_id.as_str()))
+                {
+                    11u8.hash(h);
+                    cb.hash(h);
+                }
+                if has_wraps {
+                    let mut wx = 0u64;
+                    for (bk, w) in &s.code_block_wrap_overrides {
+                        if bk.contains(id) || bk.contains(message_id.as_str()) {
+                            let mut wh = H::default();
+                            bk.hash(&mut wh);
+                            w.hash(&mut wh);
+                            wx ^= wh.finish();
+                        }
+                    }
+                    wx.hash(h);
+                }
+            }
+            TimelineItem::AssistantMessage { message_id, .. } => {
                 if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
                     9u8.hash(h);
                     id.hash(h);
@@ -563,6 +611,16 @@ pub(super) fn hash_timeline_interactive_state<H: Hasher + Default>(s: &AppState,
     hash_str_set_xor(&s.expanded_command_outputs, h);
     hash_str_set_xor(&s.expanded_reasoning, h);
     hash_str_set_xor(&s.expanded_todos, h);
+    hash_str_set_xor(&s.expanded_automation_messages, h);
+    hash_unordered(
+        s.scheduled_tasks.len(),
+        &s.scheduled_tasks,
+        h,
+        |task, th| {
+            task.id.hash(th);
+            task.title.hash(th);
+        },
+    );
     hash_unordered(
         s.code_block_wrap_overrides.len(),
         &s.code_block_wrap_overrides,
@@ -931,6 +989,7 @@ fn render_sticky_prompt_bar(
         id,
         text: body,
         attachments,
+        automation,
         ..
     } = &items[turn_start]
     else {
@@ -949,12 +1008,19 @@ fn render_sticky_prompt_bar(
         .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if compact.is_empty() && attachments.is_empty() {
+    if compact.is_empty() && attachments.is_empty() && automation.is_none() {
         return None;
     }
 
     let c = &k.c;
-    let display_text = if compact.is_empty() {
+    let display_text = if let Some(auto) = automation.as_deref() {
+        let summary = automation_summary_text(s, auto, &cleaned);
+        if summary.is_empty() {
+            "Automation".to_owned()
+        } else {
+            format!("Automation · {summary}")
+        }
+    } else if compact.is_empty() {
         if attachments.len() == 1 {
             attachments[0].name.clone()
         } else {

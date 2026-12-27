@@ -505,6 +505,7 @@ fn user_msg(
         text: text.into(),
         attachments: Vec::new(),
         timestamp: timestamp.to_owned(),
+        automation: None,
     }
 }
 

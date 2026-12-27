@@ -706,7 +706,9 @@ impl AppState {
                 | RightPanelSurfaceKind::Subagent { thread_id, .. },
             ) => {
                 self.mark_thread_visited(&thread_id);
-                if !self.timelines.contains_key(&thread_id) {
+                if self.timelines.contains_key(&thread_id) {
+                    self.prefetch_thread_media(&thread_id);
+                } else {
                     self.subscribe_side_thread(&thread_id, false);
                 }
             }
@@ -1275,6 +1277,7 @@ impl AppState {
                         text,
                         attachments: Vec::new(),
                         timestamp: "now".to_owned(),
+                        automation: None,
                     });
             }
         } else {
@@ -1287,6 +1290,7 @@ impl AppState {
                 text: text.clone(),
                 attachments: Vec::new(),
                 timestamp: "now".to_owned(),
+                automation: None,
             });
             timeline.push(TimelineItem::AssistantMessage {
                 id: a_id.clone(),
@@ -4216,6 +4220,7 @@ impl AppState {
                     *feed = FeedState::Loading;
                 }
             }
+            self.scheduled_tasks_subscribed = true;
             self.send_live(ClientCommand::SubscribeWorkflows);
             self.send_live(ClientCommand::SubscribeScheduledTasks);
         }

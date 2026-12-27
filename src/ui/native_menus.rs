@@ -77,6 +77,10 @@ pub fn open_thread_context_menu(
     else {
         return;
     };
+    if thread.is_side_chat() {
+        open_side_chat_context_menu(s, thread.id, anchor, tx);
+        return;
+    }
 
     s.clear_active_tooltip();
     s.close_group_menu();
@@ -177,10 +181,11 @@ pub fn open_thread_context_menu(
     menu = menu.item(settle_item);
 
     if can_toggle_unread {
+        let is_unread_shortcut_target = s.unread_target_thread_id() == Some(thread.id.as_str());
         menu = menu.item(with_hint(
             PopupItem::new("mark-unread", if is_unread { "Mark read" } else { "Mark unread" })
                 .symbol(if is_unread { "envelope.open" } else { "envelope.badge" }),
-            is_active.then_some("mod+shift+u"),
+            is_unread_shortcut_target.then_some("mod+shift+u"),
         ));
     }
 
@@ -370,6 +375,103 @@ pub fn open_thread_context_menu(
                     s.blur_for_sidebar_action(tx);
                 }
             }
+        }
+    });
+}
+
+/// Opens a native right-click context menu for a side chat row or right-panel side-chat tab.
+pub fn open_side_chat_context_menu(
+    s: &mut AppState,
+    thread_id: String,
+    anchor: impl Into<PopupAnchor>,
+    tx: &mut Tx,
+) {
+    let Some(thread) = s
+        .threads
+        .iter()
+        .chain(s.archived_threads.iter())
+        .find(|t| t.id == thread_id)
+        .cloned()
+    else {
+        return;
+    };
+
+    s.clear_active_tooltip();
+    s.close_group_menu();
+    s.sidebar_snooze_menu_thread = None;
+    s.sidebar_thread_menu = Some(thread.id.clone());
+    s.dismiss_pr_hover_card();
+
+    let can_operate = s.can("orchestration:operate");
+    let is_draft = s.draft_threads.contains(&thread.id);
+    let is_archived = thread.is_archived();
+    let is_unread = s.is_thread_unread(&thread);
+    let can_toggle_unread = s.can_toggle_thread_unread(&thread);
+    let is_shortcut_target = s.unread_target_thread_id() == Some(thread.id.as_str());
+    let can_add_to_chat = can_operate && s.side_chat_has_user_message(&thread.id);
+
+    let mut menu = PopupMenu::new();
+    if can_toggle_unread {
+        menu = menu
+            .item(with_hint(
+                PopupItem::new(
+                    "mark-unread",
+                    if is_unread {
+                        "Mark read"
+                    } else {
+                        "Mark unread"
+                    },
+                )
+                .symbol(if is_unread {
+                    "envelope.open"
+                } else {
+                    "envelope.badge"
+                }),
+                is_shortcut_target.then_some("mod+shift+u"),
+            ))
+            .separator();
+    }
+
+    menu = menu.item(
+        PopupItem::new("add-to-chat", "Add to chat")
+            .symbol("arrow.turn.up.left")
+            .enabled(can_add_to_chat),
+    );
+    if !is_draft && !is_archived {
+        menu = menu.item(PopupItem::new("popout", "Pop out window").symbol("macwindow.badge.plus"));
+    }
+    menu = menu
+        .item(PopupItem::new("copy-id", "Copy thread ID").symbol("doc.on.doc"))
+        .separator()
+        .item(
+            PopupItem::new("delete", "Delete…")
+                .symbol("trash")
+                .destructive(true)
+                .enabled(can_operate),
+        );
+
+    let tid = thread.id;
+    tx.popup_menu(menu, anchor, move |s: &mut AppState, picked, tx: &mut Tx| {
+        s.sidebar_thread_menu = None;
+        let Some(id) = picked else {
+            return;
+        };
+        match id {
+            "mark-unread" => {
+                if is_unread {
+                    s.mark_thread_read(&tid);
+                } else {
+                    s.mark_thread_unread(&tid);
+                }
+            }
+            "add-to-chat" => s.add_side_chat_to_main_composer(&tid),
+            "popout" => s.pop_out_thread(&tid, tx),
+            "copy-id" => {
+                tx.copy(tid);
+                s.set_notice_banner("Copied thread ID");
+            }
+            "delete" => s.ask_delete(DeleteTarget::SideChat(tid), tx),
+            _ => {}
         }
     });
 }
