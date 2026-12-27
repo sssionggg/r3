@@ -1336,9 +1336,11 @@ impl AppState {
         bridge
     }
 
-    /// Returns a unified snapshot of all known/connected environments (focused first, followed by
-    /// enabled pooled environments and disabled/unconnected catalog entries). Route tokens are
-    /// scrubbed from UI summaries so credentials are never cloned unnecessarily.
+    /// Returns a unified snapshot of all known/connected environments in a stable order that does
+    /// not reshuffle when switching focus: pinned first, then enabled/reachable environments ahead
+    /// of offline/disabled ones, ordered by persisted catalog position (falling back to label and
+    /// environment ID). Route tokens are scrubbed from UI summaries so credentials are never
+    /// cloned unnecessarily.
     pub fn connected_environment_summaries(&self) -> Vec<ConnectedEnvSummary> {
         let scrub_routes = |routes: &[CatalogRoute]| -> Vec<CatalogRoute> {
             routes
@@ -1477,6 +1479,35 @@ impl AppState {
                 waiting_count: 0,
             });
         }
+
+        let catalog_index = |id: &str| -> usize {
+            self.persisted
+                .environment_catalog
+                .iter()
+                .position(|c| c.environment_id == id)
+                .unwrap_or(usize::MAX)
+        };
+        let reach_rank = |reach: &Reach| -> u8 {
+            match reach {
+                Reach::Live => 0,
+                Reach::Connecting => 1,
+                Reach::Offline => 2,
+                Reach::Refused(_) => 3,
+            }
+        };
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.enabled.cmp(&a.enabled))
+                .then_with(|| reach_rank(&a.reach).cmp(&reach_rank(&b.reach)))
+                .then_with(|| catalog_index(&a.environment_id).cmp(&catalog_index(&b.environment_id)))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
+                .then_with(|| a.environment_id.cmp(&b.environment_id))
+        });
 
         out
     }
