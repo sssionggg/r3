@@ -14,7 +14,8 @@ use crate::protocol::{
     AuthAccessSnapshot, AuthClientSession, AuthPairingCredentialResult, AuthPairingLink,
     AuthSessionState, CachedThreadPage, ChatAttachmentSummary, CommandOutputFrame,
     EnvironmentDescriptor,
-    FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareResult, HostPressure, IssueDetail, IssueListResult, MergeOutcome,
+    FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareListEntry,
+    GuestShareResult, HostPressure, IssueDetail, IssueListResult, MergeOutcome,
     ModelSelection, PeerLinkSummary, ProjectCloneStartResult, ProjectContentMatch,
     ProjectCreateNewResult, ProjectEntry, ProjectShell, PullRequestActivity, PullRequestChecks,
     PullRequestDetail, PullRequestDiffResult, PullRequestEntry, PullRequestListResult,
@@ -29,6 +30,12 @@ use crate::storage::PersistedConnectHostSession;
 use crate::t3_connect::{
     ClerkAuthStep, DpopKeyPair, HostCloudLinkState, PersistedCloudAccount, RelayEnvironmentRecord,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThreadMoveTarget {
+    Project(String),
+    Scratch,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthMode {
@@ -471,6 +478,14 @@ pub enum ClientCommand {
         thread_id: String,
         run_id: Option<String>,
     },
+    /// Stops one subagent on its parent thread without stopping the parent's own run.
+    StopSubagent {
+        thread_id: String,
+        run_id: String,
+        subagent_id: String,
+        /// Silently ignores failure on older servers that don't handle `subagent.stop`.
+        best_effort: bool,
+    },
     SetThreadModel {
         thread_id: String,
         model_selection: ModelSelection,
@@ -568,6 +583,19 @@ pub enum ClientCommand {
     CreateGuestShare(String),
     /// Revokes an active guest share link on the thread (`thread.guest-share.close`).
     CloseGuestShare(String),
+    /// Revokes a specific guest share by `shareId` (used from Settings -> Access -> Shared threads).
+    CloseGuestShareById {
+        thread_id: String,
+        share_id: String,
+    },
+    /// Lists threads on the host with an active guest link (`guestShare.list`).
+    ListGuestShares,
+    /// Moves a thread to another project or scratch (`threads.moveWorkspace`).
+    MoveThreadWorkspace {
+        thread_id: String,
+        target: ThreadMoveTarget,
+        destination_label: String,
+    },
     RollbackCheckpoint {
         thread_id: String,
         scope_id: String,
@@ -680,6 +708,12 @@ pub enum ClientCommand {
     CreateVcsRef {
         cwd: String,
         ref_name: String,
+    },
+    /// Prepares a new worktree ahead of send while the user types a draft (`vcs.createWorktree` with `ahead: true`).
+    CreateWorktreeAhead {
+        cwd: String,
+        ref_name: String,
+        start_from_origin: bool,
     },
     PullVcs {
         cwd: String,
@@ -1150,6 +1184,10 @@ pub enum ClientEvent {
         change: Box<QueueChange>,
         error: String,
     },
+    /// The server rejected a command on `thread_id` because background work is still running.
+    BackgroundWorkRefusal {
+        thread_id: String,
+    },
     ThreadForked {
         source_thread_id: String,
         target_thread_id: String,
@@ -1464,6 +1502,12 @@ pub enum ClientEvent {
     GuestShareClosed {
         thread_id: String,
         result: Result<(), String>,
+    },
+    GuestSharesLoaded(Result<Vec<GuestShareListEntry>, String>),
+    ThreadWorkspaceMoved {
+        thread_id: String,
+        destination_label: String,
+        result: Result<(String, String), String>,
     },
     PullRequestsLoaded {
         result: PullRequestListResult,

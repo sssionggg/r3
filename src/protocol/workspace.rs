@@ -407,6 +407,10 @@ pub struct AuthClientSession {
     pub connected: bool,
     #[serde(default)]
     pub current: bool,
+    /// Device key the session is bound to (`AuthConnectDevice` names it too). Revoking it ends
+    /// every session of that key.
+    #[serde(default)]
+    pub proof_key_thumbprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -613,6 +617,27 @@ impl PeerLinkSummary {
 #[serde(rename_all = "camelCase")]
 pub struct GuestShareResult {
     pub url: String,
+}
+
+/// One active guest share returned by `guestShare.list` (`packages/contracts/src/guestShare.ts`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestShareListEntry {
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub share_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub guest_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestShareListResult {
+    #[serde(default)]
+    pub shares: Vec<GuestShareListEntry>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1181,6 +1206,9 @@ pub struct PullRequestDetail {
     pub auto_merge_enabled: Option<bool>,
     #[serde(default)]
     pub auto_merge_method: Option<String>,
+    /// The host refuses an immediate merge until every thread is resolved; auto-merge can still be armed.
+    #[serde(default)]
+    pub unresolved_threads_block_merge: Option<bool>,
     #[serde(default)]
     pub merge_queue: Option<PullRequestMergeQueueEntry>,
     #[serde(default)]
@@ -1643,6 +1671,9 @@ pub struct UsageBucket {
     pub totals: UsageTokenTotals,
     #[serde(default)]
     pub cost_usd: f64,
+    /// The part of `cost_usd` from sessions T3 Code is known to have run. Absent when there is none.
+    #[serde(default)]
+    pub t3_cost_usd: Option<f64>,
     #[serde(default)]
     pub cache_savings_usd: f64,
     #[serde(default)]

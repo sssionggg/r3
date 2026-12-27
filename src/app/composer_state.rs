@@ -2424,6 +2424,66 @@ impl AppState {
         }
     }
 
+    /// Pre-creates a worktree on the server while the user types a draft that will start in a new
+    /// worktree (`vcs.createWorktree` with `ahead: true`), matching `createWorktreeWhileTyping`.
+    pub fn maybe_prepare_worktree_ahead(&mut self) {
+        if !self.connection.is_live()
+            || !self.fast_worktree_checkout
+            || self.environment.capabilities.create_worktree_ahead != Some(true)
+        {
+            return;
+        }
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return;
+        };
+        if !self.draft_threads.contains(tid) {
+            return;
+        }
+        let use_worktree = self
+            .draft_thread_worktree
+            .get(tid)
+            .copied()
+            .unwrap_or(self.new_thread_worktree);
+        if !use_worktree {
+            return;
+        }
+        let Some(thread) = self.thread_by_id(tid) else {
+            return;
+        };
+        if thread.worktree_path.is_some() {
+            return;
+        }
+        let project_id = thread.project_id.clone();
+        let Some(cwd) = self
+            .project_for(&project_id)
+            .map(|p| p.workspace_root.trim())
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if self.scratch_workspace_root.as_deref() == Some(cwd.as_str()) {
+            return;
+        }
+        let link_pr = self.draft_thread_pr_links.get(tid);
+        let ref_name = self
+            .draft_thread_base_ref
+            .get(tid)
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolve_worktree_base_ref(&project_id, Some(tid), link_pr));
+        if ref_name.is_empty() {
+            return;
+        }
+        let start_from_origin = !ref_name.eq_ignore_ascii_case("HEAD");
+        self.send_live(ClientCommand::CreateWorktreeAhead {
+            cwd,
+            ref_name,
+            start_from_origin,
+        });
+    }
+
     /// Consumes pending local-draft or forked-worktree launch metadata for `thread_id`.
     pub(super) fn take_waiting_launch(
         &mut self,

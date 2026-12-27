@@ -176,6 +176,16 @@ impl AppState {
                         "Waiting for you".to_owned(),
                         "Something in it needs you before it can go on.".to_owned(),
                     )
+                } else if thread.has_unseen_permission_denial()
+                    && !thread.is_busy()
+                    && thread.is_in_inbox()
+                {
+                    (
+                        AttentionKind::Unloaded,
+                        "Action blocked".to_owned(),
+                        "The provider blocked a tool call and stopped. Open the thread to review."
+                            .to_owned(),
+                    )
                 } else if thread.needs_attention() && thread.is_in_inbox() {
                     let why = first_of([thread.last_error.as_deref()]);
                     let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
@@ -277,6 +287,16 @@ impl AppState {
                 AttentionKind::Unloaded,
                 "Waiting for you".to_owned(),
                 "Something in it needs you before it can go on.".to_owned(),
+            )
+        } else if thread.has_unseen_permission_denial()
+            && !thread.is_busy()
+            && thread.is_in_inbox()
+        {
+            (
+                AttentionKind::Unloaded,
+                "Action blocked".to_owned(),
+                "The provider blocked a tool call and stopped. Open the thread to review."
+                    .to_owned(),
             )
         } else if thread.needs_attention()
             && thread.is_in_inbox()

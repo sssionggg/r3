@@ -368,6 +368,10 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
                 Some(sentence_case(&sess.client.device_type)),
                 sess.client.os.clone(),
                 sess.client.ip_address.clone(),
+                sess.proof_key_thumbprint
+                    .as_ref()
+                    .filter(|_| !sess.current)
+                    .map(|_| "Device-bound key (revoking ends all sessions for this key)".to_owned()),
             ]
             .into_iter()
             .flatten()
@@ -441,6 +445,87 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
         settings_card(rows, k),
         k,
     ));
+
+    if !s.guest_shares.is_empty() || s.guest_shares_error.is_some() {
+        let can_revoke = s.can_revoke_guest_link();
+        let rows: Vec<El> = if let Some(err) = s.guest_shares_error.as_deref() {
+            vec![
+                row()
+                    .key("settings-shared-threads-error")
+                    .w_full()
+                    .px(CARD_PAD_X)
+                    .py(12.0)
+                    .child(text(err.to_owned()).font(small_prose(k)).color(c.danger.fg).wrap()),
+            ]
+        } else {
+            s.guest_shares
+                .iter()
+                .map(|share| {
+                    let tid_open = share.thread_id.clone();
+                    let tid_stop = share.thread_id.clone();
+                    let sid_stop = share.share_id.clone();
+                    let title = if share.title.trim().is_empty() {
+                        "Untitled thread".to_owned()
+                    } else {
+                        share.title.clone()
+                    };
+                    let meta = match share
+                        .guest_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                    {
+                        Some(name) => format!("{name} is a guest"),
+                        None => "Guest link active".to_owned(),
+                    };
+                    let revoking = s.revoking_guest_shares.contains(&share.thread_id);
+                    let dot = if share.guest_name.is_some() {
+                        c.success.fg
+                    } else {
+                        c.info.fg
+                    };
+                    card_list_row(
+                        format!("settings-shared-thread/{}", share.thread_id),
+                        status_dot(dot),
+                        row()
+                            .key(format!("settings-shared-thread-open/{}", share.thread_id))
+                            .role("button")
+                            .label(format!("Open shared thread: {title}"))
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.close_modals();
+                                s.select_thread(tid_open.clone());
+                                s.apply_pending_layout_effects(tx);
+                            })
+                            .child(
+                                text(title)
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                        Some(text(meta).font(meta_font(k)).color(c.text_muted).truncate()),
+                        small_button(
+                            format!("settings-stop-sharing/{}", share.thread_id),
+                            if revoking { "Stopping…" } else { "Stop sharing" },
+                            ButtonVariant::Outline,
+                        )
+                        .disabled(!can_revoke || revoking)
+                        .on_press(move |s: &mut AppState| {
+                            s.revoke_guest_share_entry(&tid_stop, &sid_stop);
+                        })
+                        .build(k),
+                    )
+                })
+                .collect()
+        };
+        page = page.child(settings_section(
+            "Shared threads",
+            Some("Threads with an active guest link on this server."),
+            None,
+            settings_card(rows, k),
+            k,
+        ));
+    }
 
     if !s.auth_access.connect_devices.is_empty() {
         let rows = s
@@ -751,6 +836,7 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (General, "Play a sound", "notifications alerts sound", "settings-alert-sound"),
         (General, "Group threads by", "sidebar thread list activity project folders", "settings-sidebar-mode"),
         (General, "Keep running threads at the bottom", "working shelf sidebar thread list", "settings-working-shelf"),
+        (General, "Fold background updates", "timeline chat subagent pull request monitor wake collapse", "settings-fold-bg-updates"),
         (General, "Start in", "new threads project folder worktree branch default", "settings-default-worktree"),
         (General, "Permissions", "new threads full access supervised commands edits default", "settings-default-runtime"),
         (Customize, "Change r3", "ask agent interface ui", "custom-ask-input"),
@@ -773,6 +859,7 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (Access, "Waiting for approval", "approve device", "settings-section/Waiting for approval"),
         (Access, "Pair a device", "security pairing code create", "pairing-label-input"),
         (Access, "Sessions", "client revoke all others", "settings-section/Sessions"),
+        (Access, "Shared threads", "guest link active stop sharing revoke", "settings-section/Shared threads"),
         (Access, "Trusted devices", "revoke connect", "settings-section/Trusted devices"),
         (Access, "Linked servers", "peer links", "settings-section/Linked servers"),
         (Access, "Your permissions", "scopes security signed in", "settings-section/Your permissions"),
@@ -788,6 +875,7 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
             "settings-host-link" => s.connection.is_live() && s.host_cloud_link_state.is_some(),
             "settings-section/Waiting for approval" => s.auth_access.pairing_links.iter()
                 .any(|link| link.connect_device_request.is_some()),
+            "settings-section/Shared threads" => !s.guest_shares.is_empty() || s.guest_shares_error.is_some(),
             "settings-section/Trusted devices" => !s.auth_access.connect_devices.is_empty(),
             "settings-section/Linked servers" => !s.peer_links.is_empty(),
             _ => true,
@@ -976,6 +1064,22 @@ pub(super) fn mount_settings(
                 k,
             );
 
+            let conversations = settings_card(
+                vec![settings_row(
+                    "Fold background updates",
+                    "Fold short subagent and pull request updates once a newer reply replaces them.",
+                    toggle(
+                        "settings-fold-bg-updates",
+                        "Fold background updates",
+                        s.persisted.fold_background_updates,
+                        AppState::toggle_fold_background_updates,
+                        k,
+                    ),
+                    k,
+                )],
+                k,
+            );
+
             let new_threads = settings_card(
                 vec![
                     settings_row(
@@ -1018,6 +1122,7 @@ pub(super) fn mount_settings(
                 .child(settings_section("Launch and quit", None, None, startup, k))
                 .child(notification_settings(s, k))
                 .child(settings_section("Thread list", None, None, sidebar, k))
+                .child(settings_section("Conversations", None, None, conversations, k))
                 .child(settings_section(
                     "New threads",
                     Some("Changing these on a draft changes them here too."),
@@ -1357,6 +1462,9 @@ pub(super) fn mount_settings(
                     } else {
                         s.confirming_revoke_others = false;
                         s.settings_tab = tab_val;
+                        if tab_val == SettingsTab::Access {
+                            s.refresh_guest_shares();
+                        }
                         tx.scroll_to_instant("settings-content-scroll", 0.0, 0.0);
                     }
                 })

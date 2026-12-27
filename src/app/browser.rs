@@ -1138,7 +1138,12 @@ impl AppState {
             })
         });
         let text = (accept && dialog.kind == "prompt").then(|| page.answer.text.clone());
-        page.send(PageInput::Answer { accept, text, sign_in });
+        page.send(PageInput::Answer {
+            dialog_id: dialog.id,
+            accept,
+            text,
+            sign_in,
+        });
         page.name = TextEdit::new("");
         self.pending_focus_key = Some(BROWSER_PAGE.to_owned());
     }

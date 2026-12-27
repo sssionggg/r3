@@ -485,7 +485,12 @@ pub enum PageInput {
     Reload { ignore_cache: bool },
     Stop,
     Choose { menu: String, index: usize },
-    Answer { accept: bool, text: Option<String>, sign_in: Option<Box<PageSignIn>> },
+    Answer {
+        dialog_id: Option<String>,
+        accept: bool,
+        text: Option<String>,
+        sign_in: Option<Box<PageSignIn>>,
+    },
 }
 
 /// A name and password for a site. It is never kept, and says nothing about itself.
@@ -562,8 +567,11 @@ impl PageInput {
             Self::Choose { menu, index } => {
                 json!({ "type": "selectMenu", "id": menu, "index": index })
             }
-            Self::Answer { accept, text, sign_in } => {
+            Self::Answer { dialog_id, accept, text, sign_in } => {
                 let mut said = json!({ "type": "dialog", "accept": accept });
+                if let Some(dialog_id) = dialog_id {
+                    said["dialogId"] = json!(dialog_id);
+                }
                 if let Some(text) = text {
                     said["promptText"] = json!(text);
                 }
@@ -871,10 +879,16 @@ mod tests {
             name: "alice".to_owned(),
             password: "hunter2".to_owned(),
         };
-        let answer =
-            PageInput::Answer { accept: true, text: None, sign_in: Some(Box::new(sign_in)) };
+        let answer = PageInput::Answer {
+            dialog_id: Some("dlg-1".to_owned()),
+            accept: true,
+            text: None,
+            sign_in: Some(Box::new(sign_in)),
+        };
         assert!(!format!("{answer:?}").contains("hunter2"), "a password is never logged");
-        assert_eq!(sent(answer)["password"], "hunter2");
+        let answer_wire = sent(answer);
+        assert_eq!(answer_wire["dialogId"], "dlg-1");
+        assert_eq!(answer_wire["password"], "hunter2");
     }
 
     #[test]

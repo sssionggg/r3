@@ -13,7 +13,7 @@ use crate::protocol::{
     ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink, BrowserNews,
     BrowserTab, BrowserTabList,
     CommandOutputFrame, DiffScope, FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome,
-    GitActionEnd, GuestShareResult, HostPressure,
+    GitActionEnd, GuestShareListResult, GuestShareResult, HostPressure,
     IssueDetail, IssueListResult, LocalSite, MergeOutcome, PeerLinkSummary, ProjectCloneStartResult,
     ProjectCreateNewResult, ProjectEntriesResult, ProjectFileReadResult,
     ProjectSearchContentsResult, ProjectShell, PullRequestActionSummary, PullRequestActivity,
@@ -577,14 +577,35 @@ fn handle_rpc_failure(
                 error: failure_text(exit, "Could not fetch HTML artifact URL."),
             });
         }
-        // The checks shown stay as they are until the next read.
-        Some(PendingRpc::ListVcsRefs { .. } | PendingRpc::PullRequestChecks { .. }) => {}
+        // The checks shown stay as they are until the next read; pre-created worktrees and
+        // best-effort compatibility commands fail silently.
+        Some(
+            PendingRpc::ListVcsRefs { .. }
+                | PendingRpc::PullRequestChecks { .. }
+                | PendingRpc::CreateWorktreeAhead { .. }
+                | PendingRpc::SilentCommand,
+        ) => {}
         other => {
             if let Some(ref p) = other
                 && let Some(event) =
                     p.send_failure(SendFailure::Rejected(extract_rpc_failure_detail(exit)))
             {
+                let refused_thread = (extract_rpc_failure_code(exit).as_deref()
+                    == Some(crate::protocol::ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE))
+                .then(|| match p {
+                    PendingRpc::SendMessage { thread_id, .. }
+                    | PendingRpc::EditQueuedRun { thread_id, .. }
+                    | PendingRpc::ChangeQueue { thread_id, .. } => Some(thread_id.clone()),
+                    PendingRpc::LaunchThread { requested_thread_id, .. } => {
+                        requested_thread_id.clone()
+                    }
+                    _ => None,
+                })
+                .flatten();
                 sink.emit(event);
+                if let Some(thread_id) = refused_thread {
+                    sink.emit(ClientEvent::BackgroundWorkRefusal { thread_id });
+                }
                 if let PendingRpc::ChangeQueue { thread_id, .. } = p {
                     // The refusal can mean that the message already left the queue.
                     spawn_thread_snapshot_refresh(session, thread_id, sink);
@@ -655,6 +676,32 @@ pub(super) fn extract_rpc_failure_detail(exit: &Value) -> Option<String> {
     }
 
     Some("RPC request failed".to_owned())
+}
+
+/// Extracts the machine-readable `code` from an Effect RPC `Exit.Failure` payload, if any
+/// (e.g. `OrchestrationV2DispatchCommandError.code == "background_work_running"`).
+pub(super) fn extract_rpc_failure_code(exit: &Value) -> Option<String> {
+    let cause = exit.get("cause")?;
+    let reasons: Vec<&Value> = if let Some(arr) = cause.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = cause.get("reasons").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else if cause.is_object() {
+        vec![cause]
+    } else {
+        Vec::new()
+    };
+    for reason in reasons {
+        if let Some(code) = reason
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(code.to_owned());
+        }
+    }
+    None
 }
 
 fn extract_filesystem_browse_error(exit: &Value) -> FilesystemBrowseErrorInfo {
@@ -1210,6 +1257,7 @@ pub(super) fn handle_rpc_success(
                 });
             }
         }
+        PendingRpc::CreateWorktreeAhead { .. } | PendingRpc::SilentCommand => {}
         PendingRpc::VcsMutated { cwd, message, .. } => {
             session.refresh_vcs(&cwd);
             sink.emit(ClientEvent::VcsActionFinished {
@@ -1310,6 +1358,37 @@ pub(super) fn handle_rpc_success(
             sink.emit(ClientEvent::GuestShareClosed {
                 thread_id,
                 result: Ok(()),
+            });
+        }
+        PendingRpc::ListGuestShares => {
+            let result = serde_json::from_value::<GuestShareListResult>(val)
+                .map(|r| r.shares)
+                .map_err(|err| format!("Invalid shared threads reply: {err}"));
+            sink.emit(ClientEvent::GuestSharesLoaded(result));
+        }
+        PendingRpc::MoveThreadWorkspace {
+            thread_id,
+            destination_label,
+        } => {
+            let project_id = val
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let cwd = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let result = if project_id.is_empty() {
+                Err("Server did not return a destination project ID.".to_owned())
+            } else {
+                Ok((project_id, cwd))
+            };
+            sink.emit(ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                destination_label,
+                result,
             });
         }
         PendingRpc::PeerLinks => {

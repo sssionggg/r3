@@ -1505,6 +1505,9 @@ pub enum PaletteAction {
     MoveThread {
         up: bool,
     },
+    MoveThreadToProject {
+        project_id: Option<String>,
+    },
     TogglePinThread,
     PopOutActiveThread,
     RegenerateThreadTitle,

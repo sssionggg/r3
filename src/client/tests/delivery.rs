@@ -32,6 +32,9 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "subscribeCommandOutput",
     "subscribeVcsStatus",
     "vcs.listRefs",
+    "vcs.createWorktree",
+    "threads.moveWorkspace",
+    "guestShare.list",
     "terminal.attach",
     "terminal.close",
     "preview.list",
@@ -979,4 +982,107 @@ fn the_server_says_when_a_repository_or_a_pull_request_changes() {
     assert_eq!(changes.count(), 1, "the server says its last one again on a new connection");
     let errors = client.passed.iter().filter(|ev| matches!(ev, ClientEvent::Error(_)));
     assert_eq!(errors.count(), 0, "an older server is no news");
+}
+
+#[test]
+fn tier1_rpcs_round_trip_worktree_ahead_subagent_stop_move_guest_list_and_bg_refusal() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "vcs.createWorktree" => Answer::Silence,
+        "threads.moveWorkspace" => Answer::Succeed(json!({
+            "projectId": "proj-dest",
+            "cwd": "/work/dest"
+        })),
+        "guestShare.list" => Answer::Succeed(json!({
+            "shares": [{
+                "threadId": "thr-1",
+                "shareId": "share-9",
+                "title": "Shared work",
+                "guestName": "Sam"
+            }]
+        })),
+        "orchestration.dispatchCommand" if payload["type"] != "subagent.stop" => Answer::Fail(json!({
+            "code": "background_work_running",
+            "message": "Background work is still running"
+        })),
+        _ => Answer::Succeed(json!({})),
+    });
+
+    // Duplicate CreateWorktreeAhead requests deduplicate while one is in flight.
+    let ahead_cmd = || ClientCommand::CreateWorktreeAhead {
+        cwd: "/work/repo".to_owned(),
+        ref_name: "origin/main".to_owned(),
+        start_from_origin: true,
+    };
+    client.send(ahead_cmd());
+    client.send(ahead_cmd());
+
+    // StopSubagent dispatches exact subagent.stop command payload.
+    client.send(ClientCommand::StopSubagent {
+        thread_id: "thr-parent".to_owned(),
+        run_id: "run-1".to_owned(),
+        subagent_id: "sub-1".to_owned(),
+        best_effort: false,
+    });
+
+    // MoveThreadWorkspace round-trips threads.moveWorkspace.
+    client.send(ClientCommand::MoveThreadWorkspace {
+        thread_id: "thr-1".to_owned(),
+        target: ThreadMoveTarget::Project("proj-dest".to_owned()),
+        destination_label: "Dest".to_owned(),
+    });
+    let moved = client.wait(|ev| match ev {
+        ClientEvent::ThreadWorkspaceMoved { thread_id, destination_label, result } => {
+            Some((thread_id.clone(), destination_label.clone(), result.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        moved,
+        ("thr-1".to_owned(), "Dest".to_owned(), Ok(("proj-dest".to_owned(), "/work/dest".to_owned())))
+    );
+
+    // ListGuestShares round-trips guestShare.list.
+    client.send(ClientCommand::ListGuestShares);
+    let shares = client.wait(|ev| match ev {
+        ClientEvent::GuestSharesLoaded(Ok(list)) => Some(list.clone()),
+        _ => None,
+    });
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].share_id, "share-9");
+    assert_eq!(shares[0].guest_name.as_deref(), Some("Sam"));
+
+    // A background_work_running RPC refusal emits BackgroundWorkRefusal for the thread.
+    client.send(ClientCommand::SendMessage {
+        thread_id: "thr-bg".to_owned(),
+        message_id: "msg-bg".to_owned(),
+        draft: Box::new(MessageDraft::text_only(ComposerKind::Main, "hello".to_owned())),
+        model_selection: None,
+        title_seed: None,
+        dispatch_mode: None,
+        target_run_id: None,
+    });
+    let refused_tid = client.wait(|ev| match ev {
+        ClientEvent::BackgroundWorkRefusal { thread_id } => Some(thread_id.clone()),
+        _ => None,
+    });
+    assert_eq!(refused_tid, "thr-bg");
+
+    let rpcs = client.rpcs();
+    assert_eq!(
+        rpcs.iter().filter(|(m, _)| m == "vcs.createWorktree").count(),
+        1,
+        "in-flight CreateWorktreeAhead must deduplicate"
+    );
+    let ahead_payload = &rpcs.iter().find(|(m, _)| m == "vcs.createWorktree").unwrap().1;
+    assert_eq!(ahead_payload["ahead"], json!(true));
+    assert_eq!(ahead_payload["refName"], json!("origin/main"));
+
+    let sub_stop = &rpcs
+        .iter()
+        .find(|(m, p)| m == "orchestration.dispatchCommand" && p["type"] == "subagent.stop")
+        .expect("subagent.stop RPC")
+        .1;
+    assert_eq!(sub_stop["threadId"], json!("thr-parent"));
+    assert_eq!(sub_stop["runId"], json!("run-1"));
+    assert_eq!(sub_stop["subagentId"], json!("sub-1"));
 }

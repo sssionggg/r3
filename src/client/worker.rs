@@ -2002,6 +2002,31 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::StopSubagent {
+                    thread_id,
+                    run_id,
+                    subagent_id,
+                    best_effort,
+                } => {
+                    if let Some(s) = session.as_mut() {
+                        let cmd = json!({
+                            "type": "subagent.stop",
+                            "commandId": Uuid::new_v4().to_string(),
+                            "threadId": thread_id,
+                            "runId": run_id,
+                            "subagentId": subagent_id,
+                        });
+                        if let Err(err) = s.call_rpc(
+                            "cmd",
+                            "orchestration.dispatchCommand",
+                            cmd,
+                            best_effort.then_some(PendingRpc::SilentCommand),
+                        ) && !best_effort
+                        {
+                            sink.emit(ClientEvent::Error(err));
+                        }
+                    }
+                }
                 ClientCommand::SetThreadModel {
                     thread_id,
                     model_selection,
@@ -2666,6 +2691,42 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::CreateWorktreeAhead {
+                    cwd,
+                    ref_name,
+                    start_from_origin,
+                } => {
+                    if let Some(s) = session.as_mut() {
+                        let in_flight = s.pending_rpcs.values().any(|p| {
+                            matches!(
+                                p,
+                                PendingRpc::CreateWorktreeAhead {
+                                    cwd: c,
+                                    ref_name: r,
+                                    start_from_origin: o,
+                                } if c == &cwd && r == &ref_name && *o == start_from_origin
+                            )
+                        });
+                        if !in_flight {
+                            let _ = s.call_rpc(
+                                "wt-ahead",
+                                "vcs.createWorktree",
+                                json!({
+                                    "cwd": cwd,
+                                    "refName": ref_name,
+                                    "startFromOrigin": start_from_origin,
+                                    "path": null,
+                                    "ahead": true,
+                                }),
+                                Some(PendingRpc::CreateWorktreeAhead {
+                                    cwd,
+                                    ref_name,
+                                    start_from_origin,
+                                }),
+                            );
+                        }
+                    }
+                }
                 ClientCommand::PullVcs { cwd } => send_vcs_action(
                     session.as_mut(),
                     ("pull", "vcs.pull"),
@@ -2911,6 +2972,55 @@ pub(super) fn worker_loop(
                         ("cmd", "orchestration.dispatchCommand"),
                         command,
                         PendingRpc::CloseGuestShare { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::CloseGuestShareById {
+                    thread_id,
+                    share_id,
+                } => {
+                    let command = json!({
+                        "type": "thread.guest-share.close",
+                        "commandId": Uuid::new_v4().to_string(),
+                        "threadId": thread_id,
+                        "shareId": share_id,
+                    });
+                    request(
+                        session.as_mut(),
+                        ("cmd", "orchestration.dispatchCommand"),
+                        command,
+                        PendingRpc::CloseGuestShare { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ListGuestShares => {
+                    request(
+                        session.as_mut(),
+                        ("guest-list", "guestShare.list"),
+                        json!({}),
+                        PendingRpc::ListGuestShares,
+                        &sink,
+                    );
+                }
+                ClientCommand::MoveThreadWorkspace {
+                    thread_id,
+                    target,
+                    destination_label,
+                } => {
+                    let target_json = match target {
+                        super::ThreadMoveTarget::Project(project_id) => {
+                            json!({ "type": "project", "projectId": project_id })
+                        }
+                        super::ThreadMoveTarget::Scratch => json!({ "type": "scratch" }),
+                    };
+                    request(
+                        session.as_mut(),
+                        ("move-ws", "threads.moveWorkspace"),
+                        json!({ "threadId": thread_id, "target": target_json }),
+                        PendingRpc::MoveThreadWorkspace {
+                            thread_id,
+                            destination_label,
+                        },
                         &sink,
                     );
                 }

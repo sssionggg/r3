@@ -457,6 +457,7 @@ pub fn apply_discovery_update_json(config: &mut Value, payload: &Value) {
         "shellRevealInFileManagerKind",
         "remoteOpenTargets",
         "directEndpoints",
+        "refusedUpdates",
     ] {
         if let Some(val) = pobj.get(key) {
             cobj.insert(key.to_owned(), val.clone());

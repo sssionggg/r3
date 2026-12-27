@@ -26,6 +26,7 @@ impl PendingRpc {
                 | Self::ProviderLimits
                 | Self::GetTurnItem { .. }
                 | Self::PeerLinks
+                | Self::ListGuestShares
         ) || self.changes_something()
     }
 
@@ -39,6 +40,7 @@ impl PendingRpc {
                 | Self::AnswerWorkflowQuestion { .. }
                 | Self::GuestShareCreated { .. }
                 | Self::CloseGuestShare { .. }
+                | Self::MoveThreadWorkspace { .. }
                 | Self::ForceStop { .. }
                 | Self::LinkPeerEnvironment { .. }
                 | Self::UnlinkPeerEnvironment { .. }
@@ -141,6 +143,21 @@ impl PendingRpc {
                     "Could not revoke guest link.",
                     "the guest link wasn’t revoked",
                     "the server confirmed revoking the guest link. Try revoking again to be sure",
+                )),
+            },
+            Self::ListGuestShares => {
+                ClientEvent::GuestSharesLoaded(Err(could_not_load("Shared threads")))
+            }
+            Self::MoveThreadWorkspace {
+                thread_id,
+                destination_label,
+            } => ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                destination_label,
+                result: Err(failure.say(
+                    "Could not change the workspace.",
+                    "the thread wasn’t moved",
+                    "the server confirmed the move. Refresh before trying again",
                 )),
             },
             Self::PeerLinks => ClientEvent::PeerLinksFailed(could_not_load("Linked environments")),

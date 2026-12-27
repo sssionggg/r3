@@ -1117,6 +1117,11 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
     }
 
     if let Some(err) = s.error_banner.as_ref() {
+        let stop_tid = s
+            .error_banner_stop_thread
+            .as_ref()
+            .filter(|_| s.can("orchestration:operate"))
+            .cloned();
         toasts.push(
             floating_toast("banner-error", c.danger.border.alpha(0.8))
                 .w_full()
@@ -1137,6 +1142,11 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
                                 .wrap(),
                         ),
                 )
+                .children(stop_tid.map(|tid| {
+                    theme::small_button("banner-error-stop", "Stop", ButtonVariant::Danger)
+                        .on_press(move |s: &mut AppState| s.stop_thread_by_id(&tid))
+                        .build(k)
+                }))
                 .child(
                     theme::small_button("banner-error-copy", "Copy", ButtonVariant::Outline)
                         .on_press(|s: &mut AppState, tx: &mut Tx| {

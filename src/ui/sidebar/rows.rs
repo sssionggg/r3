@@ -321,7 +321,11 @@ pub(super) fn is_working_sub_minute(thread: &ThreadShell, now_secs: i64) -> bool
 }
 
 pub(super) fn has_status_label(thread: &ThreadShell, child_ask: Option<&ThreadShell>) -> bool {
-    child_ask.is_some() || thread.needs_attention() || thread.is_waiting() || thread.is_busy()
+    child_ask.is_some()
+        || thread.needs_attention()
+        || thread.has_unseen_permission_denial()
+        || thread.is_waiting()
+        || thread.is_busy()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -446,7 +450,9 @@ pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &m
     thread.latest_run_started_at.hash(hasher);
     thread.latest_run_requested_at.hash(hasher);
     thread.latest_run_completed_at.hash(hasher);
+    thread.last_result_at.hash(hasher);
     thread.latest_run_quiet.hash(hasher);
+    thread.latest_run_permission_denied.hash(hasher);
     thread.last_visited_at.hash(hasher);
     thread.pinned_at.hash(hasher);
     thread.pin_order_key.hash(hasher);
@@ -461,6 +467,7 @@ pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &m
     thread.snoozed_until.hash(hasher);
     thread.archived_at.hash(hasher);
     thread.last_error.is_some().hash(hasher);
+    thread.last_error_code.hash(hasher);
     thread
         .pending_runtime_request
         .as_ref()

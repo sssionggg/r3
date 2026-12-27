@@ -572,7 +572,7 @@ pub fn middle_truncate(input: &str, max_chars: usize) -> String {
 pub fn editor_display_label(editor_id: &str) -> &str {
     match editor_id {
         "zed" => "Zed",
-        "cursor" => "Cursor",
+        "cursor" => "Grok Build",
         "vscode" => "VS Code",
         "vscode-insiders" => "VS Code Insiders",
         "vscodium" => "VSCodium",

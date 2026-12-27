@@ -73,6 +73,7 @@ impl<'a> PaletteCmdBuilder<'a> {
             | SnoozeThreadPreset(_)
             | SnoozeThreadCustom
             | MoveThread { .. }
+            | MoveThreadToProject { .. }
             | ForkThread => self.writable && self.in_chat && !self.draft,
             RegenerateThreadTitle => {
                 self.in_chat
@@ -440,6 +441,7 @@ impl AppState {
                 }
                 self.refresh_all_peer_links();
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
+                self.refresh_guest_shares();
             }
         }
     }
@@ -615,6 +617,22 @@ impl AppState {
                 cmd("cmd-stash-draft", "Stash current draft", "Save composer draft to the draft stash for later", Some("⌘S"), StashDraft),
                 cmd("cmd-voice-dictation", voice_title, "Dictate directly into the composer using macOS Speech", Some("⇧⌘D"), ToggleVoiceDictation),
             ]);
+            if self.can_move_thread_workspace(thr) {
+                for (pid, label) in self.move_thread_destinations(thr) {
+                    let id = format!(
+                        "cmd-move-project-{}",
+                        pid.as_deref().unwrap_or("scratch")
+                    );
+                    b.push_cmd(
+                        &id,
+                        "Current thread",
+                        format!("Move thread to {label}"),
+                        "Files don't move",
+                        None,
+                        MoveThreadToProject { project_id: pid },
+                    );
+                }
+            }
         }
 
         let scope = self.right_panel_scope_key();
@@ -1211,6 +1229,11 @@ impl AppState {
             }
             PaletteAction::MoveThread { up: false } => {
                 self.move_selected_thread_down();
+            }
+            PaletteAction::MoveThreadToProject { project_id } => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.move_thread_workspace(&tid, project_id);
+                }
             }
             PaletteAction::TogglePinThread => self.toggle_pin_active_thread(),
             PaletteAction::PopOutActiveThread => {

@@ -7,7 +7,9 @@ use std::time::Instant;
 use rune::{TextEdit, Tx};
 use uuid::Uuid;
 
-use crate::client::{ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft};
+use crate::client::{
+    ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft, ThreadMoveTarget,
+};
 use crate::protocol::{
     AuthPairingCredentialResult, ChatAttachmentSummary, ModelSelection, ProjectShell,
     PullRequestEntry, ResolvedThreadPr, ThreadGroup, ThreadLineage, ThreadShell, TimelineItem,
@@ -1377,6 +1379,158 @@ impl AppState {
         self.can("access:write") && self.can("orchestration:read")
     }
 
+    /// Lists valid destination projects (plus `None` for "No project" / scratch) that `thread`
+    /// can be moved to via `threads.moveWorkspace`.
+    pub fn move_thread_destinations(&self, thread: &ThreadShell) -> Vec<(Option<String>, String)> {
+        let mut out: Vec<(Option<String>, String)> = self
+            .projects
+            .iter()
+            .filter(|p| {
+                p.archived_at.is_none()
+                    && p.id != thread.project_id
+                    && !self.is_project_scratch(p)
+            })
+            .map(|p| {
+                let label = if p.title.trim().is_empty() {
+                    p.workspace_root.clone()
+                } else {
+                    p.title.clone()
+                };
+                (Some(p.id.clone()), label)
+            })
+            .collect();
+        let already_scratch = self
+            .project_for(&thread.project_id)
+            .is_some_and(|p| self.is_project_scratch(p));
+        if self.scratch_workspace_root.is_some() && !already_scratch {
+            out.push((None, "No project".to_owned()));
+        }
+        out
+    }
+
+    pub fn can_move_thread_workspace(&self, thread: &ThreadShell) -> bool {
+        self.can("orchestration:operate")
+            && !self.draft_threads.contains(&thread.id)
+            && !thread.is_archived()
+            && !thread.is_subagent()
+            && !thread.is_side_chat()
+            && !thread.is_busy()
+            && (!self.connection.is_live()
+                || self.environment.capabilities.thread_workspace_moves == Some(true))
+            && !self.move_thread_destinations(thread).is_empty()
+    }
+
+    pub fn move_thread_workspace(&mut self, thread_id: &str, project_id: Option<String>) {
+        self.close_thread_context_menu();
+        let Some(thread) = self.thread_by_id(thread_id).cloned() else {
+            return;
+        };
+        if !self.can_move_thread_workspace(&thread) {
+            return;
+        }
+        let destination_label = match project_id.as_deref() {
+            Some(pid) => self
+                .project_for(pid)
+                .map(|p| {
+                    if p.title.trim().is_empty() {
+                        p.workspace_root.clone()
+                    } else {
+                        p.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| pid.to_owned()),
+            None => "No project".to_owned(),
+        };
+        if self.connection.is_live() {
+            let target = match project_id {
+                Some(pid) => ThreadMoveTarget::Project(pid),
+                None => ThreadMoveTarget::Scratch,
+            };
+            self.send_live(ClientCommand::MoveThreadWorkspace {
+                thread_id: thread_id.to_owned(),
+                target,
+                destination_label,
+            });
+        } else {
+            let new_pid = project_id.unwrap_or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|p| self.is_project_scratch(p))
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| "scratch".to_owned())
+            });
+            self.finish_thread_workspace_moved(
+                thread_id,
+                &destination_label,
+                Ok((new_pid, String::new())),
+            );
+        }
+    }
+
+    pub(super) fn finish_thread_workspace_moved(
+        &mut self,
+        thread_id: &str,
+        destination_label: &str,
+        result: Result<(String, String), String>,
+    ) {
+        match result {
+            Ok((project_id, _cwd)) => {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.project_id = project_id;
+                }
+                if self.selected_thread.as_deref() == Some(thread_id) {
+                    self.sync_active_workspace();
+                }
+                self.set_notice_banner(format!("Thread moved · {destination_label}"));
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                self.set_error_banner(msg);
+            }
+        }
+    }
+
+    pub fn refresh_guest_shares(&mut self) {
+        if !self.connection.is_live()
+            || self.environment.capabilities.guest_share_list != Some(true)
+        {
+            self.guest_shares_loading = false;
+            return;
+        }
+        self.guest_shares_loading = true;
+        self.guest_shares_error = None;
+        self.send_live(ClientCommand::ListGuestShares);
+    }
+
+    pub fn revoke_guest_share_entry(&mut self, thread_id: &str, share_id: &str) {
+        if !self.can_revoke_guest_link() || self.revoking_guest_shares.contains(thread_id) {
+            return;
+        }
+        let tid = thread_id.to_owned();
+        if self.connection.is_live() && !self.draft_threads.contains(&tid) {
+            self.revoking_guest_shares.insert(tid.clone());
+            let sent = self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.try_send(ClientCommand::CloseGuestShareById {
+                    thread_id: tid.clone(),
+                    share_id: share_id.to_owned(),
+                })
+            });
+            if !sent {
+                self.finish_guest_share_closed(
+                    &tid,
+                    Err("Could not reach the server to revoke the guest link.".to_owned()),
+                );
+            }
+        } else {
+            self.guest_shares.retain(|entry| entry.thread_id != tid);
+            self.guest_share_urls.remove(&tid);
+            if let Some(thr) = self.threads.iter_mut().find(|t| t.id == tid) {
+                thr.guest_share = None;
+            }
+            self.set_notice_banner("Guest share link revoked (Demo)");
+        }
+    }
+
     pub fn can_revoke_guest_link(&self) -> bool {
         self.can("orchestration:operate")
     }
@@ -1528,6 +1682,9 @@ impl AppState {
                     pending.error = None;
                 }
                 self.set_notice_banner("Guest share link created");
+                if self.active_modal == ActiveModal::Settings {
+                    self.refresh_guest_shares();
+                }
             }
             Err(err) => {
                 let msg = self.humanize_server_error(&err);
@@ -1557,6 +1714,7 @@ impl AppState {
         match result {
             Ok(()) => {
                 self.guest_share_urls.remove(thread_id);
+                self.guest_shares.retain(|entry| entry.thread_id != thread_id);
                 if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     thr.guest_share = None;
                 }
@@ -1568,6 +1726,9 @@ impl AppState {
                     self.pending_guest_share = None;
                 }
                 self.set_notice_banner("Guest share link revoked");
+                if self.active_modal == ActiveModal::Settings {
+                    self.refresh_guest_shares();
+                }
             }
             Err(err) => {
                 let msg = self.humanize_server_error(&err);

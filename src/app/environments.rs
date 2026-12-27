@@ -34,7 +34,8 @@ use super::{
 use crate::client::{ClientCommand, MessageDraft, ServerBridge};
 use crate::protocol::{
     AssistantCitation, AuthAccessSnapshot, CachedThreadPage, DefaultModels, EnvironmentDescriptor,
-    HostPressure, IssueDetail, IssueEntry, PeerLinkAccess, PeerLinkSummary, ProjectedSubagent,
+    GuestShareListEntry, HostPressure, IssueDetail, IssueEntry, PeerLinkAccess, PeerLinkSummary,
+    ProjectedSubagent,
     ProviderOptionDescriptor, PullRequestEntry, QueuedRunItem, ResolvedThreadPr, RunStops,
     ScheduledTaskSummary, ScriptSettings, ServerDirectEndpoint, ServerProvider, ThreadSearchMatch,
     ThreadShell, TimelineItem, UsageSummary, VcsRef, VcsStatus, WorkflowRunsSnapshot,
@@ -61,9 +62,13 @@ pub struct EnvironmentSessionData {
     pub peer_links: Vec<PeerLinkSummary>,
     pub peer_links_loading: bool,
     pub peer_links_error: Option<String>,
+    pub guest_shares: Vec<GuestShareListEntry>,
+    pub guest_shares_loading: bool,
+    pub guest_shares_error: Option<String>,
     pub host_cloud_link_state: Option<HostCloudLinkState>,
     pub providers: TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
+    pub fast_worktree_checkout: bool,
     pub model_capability_profiles: TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub archived_threads: TrackedVec<ThreadShell>,
     pub timelines: TrackedMap<String, TrackedVec<TimelineItem>>,
@@ -188,9 +193,13 @@ impl Default for EnvironmentSessionData {
             peer_links: Vec::new(),
             peer_links_loading: false,
             peer_links_error: None,
+            guest_shares: Vec::new(),
+            guest_shares_loading: false,
+            guest_shares_error: None,
             host_cloud_link_state: None,
             providers: TrackedVec::default(),
             default_models: DefaultModels::default(),
+            fast_worktree_checkout: false,
             model_capability_profiles: TrackedMap::default(),
             archived_threads: TrackedVec::default(),
             timelines: TrackedMap::default(),
@@ -797,9 +806,13 @@ impl AppState {
         live.peer_links = std::mem::take(&mut self.peer_links);
         live.peer_links_loading = std::mem::take(&mut self.peer_links_loading);
         live.peer_links_error = self.peer_links_error.take();
+        live.guest_shares = std::mem::take(&mut self.guest_shares);
+        live.guest_shares_loading = std::mem::take(&mut self.guest_shares_loading);
+        live.guest_shares_error = self.guest_shares_error.take();
         live.host_cloud_link_state = self.host_cloud_link_state.take();
         live.providers = std::mem::take(&mut self.providers);
         live.default_models = std::mem::take(&mut self.default_models);
+        live.fast_worktree_checkout = std::mem::take(&mut self.fast_worktree_checkout);
         live.model_capability_profiles = std::mem::take(&mut self.model_capability_profiles);
         live.archived_threads = std::mem::take(&mut self.archived_threads);
         live.timelines = std::mem::take(&mut self.timelines);
@@ -964,9 +977,13 @@ impl AppState {
         self.peer_links = live.peer_links;
         self.peer_links_loading = live.peer_links_loading;
         self.peer_links_error = live.peer_links_error;
+        self.guest_shares = live.guest_shares;
+        self.guest_shares_loading = live.guest_shares_loading;
+        self.guest_shares_error = live.guest_shares_error;
         self.host_cloud_link_state = live.host_cloud_link_state;
         self.providers = live.providers;
         self.default_models = live.default_models;
+        self.fast_worktree_checkout = live.fast_worktree_checkout;
         self.model_capability_profiles = live.model_capability_profiles;
         self.projects = std::mem::take(&mut server.projects).into();
         self.threads = std::mem::take(&mut server.threads).into();
@@ -1163,6 +1180,7 @@ impl AppState {
                 }
                 self.send_live(ClientCommand::LoadPeerLinks);
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
+                self.refresh_guest_shares();
             }
             match self.active_tab {
                 WorkspaceTab::PullRequests if self.pull_requests.is_empty() => {

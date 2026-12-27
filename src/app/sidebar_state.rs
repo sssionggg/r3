@@ -642,7 +642,9 @@ impl AppState {
                     .iter()
                     .filter(|t| {
                         t.is_in_inbox()
-                            && (t.needs_attention() || asks.contains_key(t.id.as_str()))
+                            && (t.needs_attention()
+                                || t.has_unseen_permission_denial()
+                                || asks.contains_key(t.id.as_str()))
                     })
                     .count()
             })

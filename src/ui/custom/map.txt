@@ -369,6 +369,9 @@ rail-shell
                        sc0
                         k0
                         k1
+                       sc1
+                        k0
+                        k1
                      i2
                       b0
                        sc0
@@ -468,6 +471,8 @@ rail-shell
               activity-details
                subagents-strip
                 subagent-row/*
+                subagent-row-stop/*
+                 icon
                background-work-banner
                 bg-task/*
                queued-runs-strip

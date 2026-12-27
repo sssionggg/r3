@@ -40,6 +40,7 @@ const PROVIDER_ORDER: &[&str] = &[
     "opencode",
     "antigravity",
     "pi",
+    "githubCopilot",
     "muse",
 ];
 
@@ -237,6 +238,7 @@ struct SpeedCostSummary {
 #[derive(Default)]
 struct MergedUsageView {
     total_cost: f64,
+    t3_cost_usd: f64,
     total_tokens: u64,
     tokens: UsageTokenTotals,
     cache_savings_usd: f64,
@@ -312,6 +314,7 @@ fn usage_merge_key(
             .hash(&mut h);
         (
             b.cost_usd.to_bits(),
+            b.t3_cost_usd.map(f64::to_bits),
             b.cache_savings_usd.to_bits(),
             b.fast_cost_usd.map(f64::to_bits),
             b.ultrafast_cost_usd.map(f64::to_bits),
@@ -413,6 +416,7 @@ fn merge_summary(
         .collect();
 
     let mut total_cost = 0.0f64;
+    let mut t3_cost_usd = 0.0f64;
     let mut cache_savings_usd = 0.0f64;
     let mut tokens = UsageTokenTotals::default();
     let mut cat = CategoryCostSummary::default();
@@ -442,6 +446,7 @@ fn merge_summary(
     for b in &visible_buckets {
         let bt = b.totals.total_tokens();
         total_cost += b.cost_usd;
+        t3_cost_usd += b.t3_cost_usd.unwrap_or(0.0);
         cache_savings_usd += b.cache_savings_usd;
         tokens.uncached_input_tokens += b.totals.uncached_input_tokens;
         tokens.cached_input_tokens += b.totals.cached_input_tokens;
@@ -594,6 +599,7 @@ fn merge_summary(
 
     MergedUsageView {
         total_cost,
+        t3_cost_usd,
         total_tokens,
         tokens,
         cache_savings_usd,
@@ -1021,6 +1027,21 @@ fn render_limit_window_row(
                 .gap(8.0)
                 .center_y()
                 .child(text(win.label.clone()).font(k.ty.ui).color(c.text_base))
+                .children((win.overage_allowed == Some(true)).then(|| {
+                    row()
+                        .key(format!("limit-overage/{}", win.id))
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(999.0)
+                        .center_y()
+                        .fill(c.layer_02)
+                        .border(1.0, c.border_weak)
+                        .child(
+                            text("Overage allowed")
+                                .font(meta_font(k))
+                                .color(c.text_muted),
+                        )
+                }))
                 .child(el().grow(1.0))
                 .child(faint_meta(resets_label, k))
                 .child(num(
@@ -1385,6 +1406,14 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                 };
                 let hero_sub = if is_tokens {
                     format!("{} {session_word}", group_digits(merged.sessions))
+                } else if merged.t3_cost_usd > 0.005
+                    && merged.total_cost > merged.t3_cost_usd + 0.005
+                {
+                    format!(
+                        "{} {session_word} · {} in T3 Code · estimated at API prices",
+                        group_digits(merged.sessions),
+                        format_usd(merged.t3_cost_usd),
+                    )
                 } else {
                     format!(
                         "{} {session_word} · estimated at API prices",

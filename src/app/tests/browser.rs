@@ -477,13 +477,20 @@ fn what_the_page_asks_is_answered_once() {
     press(&mut rt, Key::Enter);
     let answers = done(&watch);
     assert_eq!(answers.len(), 1);
-    assert_eq!((&answers[0]["accept"], &answers[0]["promptText"]), (&json!(true), &json!("30")));
+    assert_eq!(
+        (&answers[0]["accept"], &answers[0]["promptText"], &answers[0]["dialogId"]),
+        (&json!(true), &json!("30"), &json!("prompt"))
+    );
     assert!(!shows(&rt, "browser-dialog"));
 
     rt.update(|s, _| control(s, &watch, "you", ask("confirm")));
     settle(&mut rt);
     click(&mut rt, "browser-dialog-no");
-    assert_eq!(done(&watch)[0]["accept"], false);
+    let confirm_ans = done(&watch);
+    assert_eq!(
+        (&confirm_ans[0]["accept"], &confirm_ans[0]["dialogId"]),
+        (&json!(false), &json!("confirm"))
+    );
 
     let mut sign_in = ask("auth");
     sign_in["authChallengeId"] = json!("c1");

@@ -3034,6 +3034,15 @@ impl AppState {
         let Some(gate) = self.pr_gate(&key) else {
             return;
         };
+        let allowed = if action == "enable-auto-merge" {
+            gate.can_enable_auto_merge && !gate.is_draft && !gate.conflicting
+        } else {
+            gate.merge_ready()
+        };
+        if !allowed {
+            self.pr_confirm_merge = None;
+            return;
+        }
         let Some(snapshot) = self
             .active_pr_view
             .as_ref()

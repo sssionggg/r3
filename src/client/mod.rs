@@ -257,6 +257,11 @@ pub(super) enum PendingRpc {
     ListVcsRefs {
         cwd: String,
     },
+    CreateWorktreeAhead {
+        cwd: String,
+        ref_name: String,
+        start_from_origin: bool,
+    },
     BrowserTabs { thread_id: String },
     OpenBrowserTab { thread_id: String },
     VcsMutated {
@@ -296,6 +301,11 @@ pub(super) enum PendingRpc {
     },
     GuestShareCreated { thread_id: String },
     CloseGuestShare { thread_id: String },
+    ListGuestShares,
+    MoveThreadWorkspace {
+        thread_id: String,
+        destination_label: String,
+    },
     PeerLinks,
     LinkPeerEnvironment { request_id: u64 },
     UnlinkPeerEnvironment { environment_id: String },
@@ -352,6 +362,8 @@ pub(super) enum PendingRpc {
     CreateAssetHtmlUrl {
         attachment_id: String,
     },
+    /// Best-effort command whose failure (e.g. unsupported on an older server) is silently ignored.
+    SilentCommand,
     Toast(String),
 }
 

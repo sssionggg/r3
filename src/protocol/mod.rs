@@ -44,6 +44,8 @@ use serde_json::Value;
 
 pub const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
 pub const ORCHESTRATION_PROTOCOL_VERSION: &str = "2";
+/// On a failed run or a rejected command: background work blocks it until the user presses Stop.
+pub const ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE: &str = "background_work_running";
 pub const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 pub const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
@@ -96,6 +98,16 @@ pub struct EnvironmentCapabilities {
     pub provider_workspace_snapshots_on_demand: Option<bool>,
     #[serde(default)]
     pub server_browser: Option<bool>,
+    #[serde(default)]
+    pub fast_worktree_checkout: Option<bool>,
+    #[serde(default)]
+    pub create_worktree_ahead: Option<bool>,
+    #[serde(default)]
+    pub thread_workspace_moves: Option<bool>,
+    #[serde(default)]
+    pub guest_share_list: Option<bool>,
+    #[serde(default)]
+    pub base64_file_transfer: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -263,6 +275,9 @@ pub struct ServerProviderModel {
     pub is_default: Option<bool>,
     #[serde(default)]
     pub is_legacy: Option<bool>,
+    /// What the provider wants users to know before they pick this model, in plain text.
+    #[serde(default)]
+    pub notice: Option<String>,
     #[serde(default)]
     pub badge: Option<String>,
     #[serde(default)]
@@ -281,6 +296,9 @@ pub struct ServerProviderUsageWindow {
     pub used_percent: f64,
     #[serde(default)]
     pub resets_at: Option<String>,
+    /// The account keeps working past this limit, at extra cost.
+    #[serde(default)]
+    pub overage_allowed: Option<bool>,
     #[serde(default)]
     pub window_duration_mins: Option<u64>,
 }
@@ -1043,6 +1061,38 @@ pub struct ThreadGuestShareSummary {
     pub guest_name: Option<String>,
 }
 
+/// Heap-allocated string behind a thin pointer (`8 B` for `Option<ThinStr>` vs `16 B` for
+/// `Option<Box<str>>`), keeping cold `ThreadShell` fields compact while dereferencing to `str`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+#[allow(clippy::box_collection)]
+pub struct ThinStr(Box<String>);
+
+impl std::ops::Deref for ThinStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<&str> for ThinStr {
+    fn from(s: &str) -> Self {
+        Self(Box::new(s.to_owned()))
+    }
+}
+
+impl From<String> for ThinStr {
+    fn from(s: String) -> Self {
+        Self(Box::new(s))
+    }
+}
+
+impl AsRef<str> for ThinStr {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
@@ -1064,7 +1114,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub guest_share: Option<Box<ThreadGuestShareSummary>>,
     #[serde(default)]
-    pub creation_source: Option<Box<str>>,
+    pub creation_source: Option<ThinStr>,
     #[serde(
         default,
         deserialize_with = "deserialize_delegated_from_bool",
@@ -1097,6 +1147,9 @@ pub struct ThreadShell {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<Box<str>>,
+    /// Machine-readable code for `last_error` (e.g. `background_work_running`).
+    #[serde(default)]
+    pub last_error_code: Option<ThinStr>,
     #[serde(default)]
     pub pending_runtime_request: Option<Box<PendingRuntimeRequestSummary>>,
     #[serde(default)]
@@ -1104,7 +1157,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub latest_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub latest_run_requested_at: Option<Box<str>>,
+    pub latest_run_requested_at: Option<ThinStr>,
     #[serde(default)]
     pub latest_run_started_at: Option<Box<str>>,
     #[serde(default)]
@@ -1142,13 +1195,19 @@ pub struct ThreadShell {
     #[serde(default)]
     pub active_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub deleted_at: Option<Box<str>>,
+    pub deleted_at: Option<ThinStr>,
+    /// When the last result before the latest quiet scheduled runs came in. Read only while `latest_run_quiet`.
+    #[serde(default)]
+    pub last_result_at: Option<ThinStr>,
     /// Up to when the user has seen this thread, on any device. Absent from older servers.
     #[serde(default)]
     pub last_visited_at: Option<Box<str>>,
     /// The latest run was a scheduled check that had nothing to say.
     #[serde(default)]
     pub latest_run_quiet: Option<bool>,
+    /// The latest run ended on tool calls the provider blocked itself. Absent from older servers.
+    #[serde(default)]
+    pub latest_run_permission_denied: Option<bool>,
     /// The user stopped the latest run.
     #[serde(default)]
     pub latest_run_stop_requested: Option<bool>,
@@ -1240,12 +1299,12 @@ impl ThreadShell {
     /// Every "Working" label counts from here so the sidebar and chat agree.
     pub fn working_started_secs(&self) -> Option<i64> {
         [
-            &self.activity_run_started_at,
-            &self.latest_run_started_at,
-            &self.latest_run_requested_at,
+            self.activity_run_started_at.as_deref(),
+            self.latest_run_started_at.as_deref(),
+            self.latest_run_requested_at.as_deref(),
         ]
         .into_iter()
-        .find_map(|at| parse_iso8601_utc_secs(at.as_deref()?))
+        .find_map(|at| parse_iso8601_utc_secs(at?))
     }
 
     /// When the agent's own turn ended while background work continued.
@@ -1271,6 +1330,40 @@ impl ThreadShell {
     /// Asks something only the user can answer. A failure needs attention but asks nothing.
     pub fn is_waiting_on_user(&self) -> bool {
         self.pending_runtime_request.is_some() || self.waits_on_user_action()
+    }
+
+    /// When the thread last produced a result of its own: for a quiet scheduled check with no
+    /// reply, falls back to `last_result_at` so an earlier unread report isn't hidden.
+    pub fn latest_result_completed_at(&self) -> Option<&str> {
+        if self.latest_run_quiet == Some(true) {
+            self.last_result_at.as_deref()
+        } else {
+            self.latest_run_completed_at.as_deref()
+        }
+    }
+
+    /// The latest run ended on tool calls the provider blocked, and the user has not opened it since.
+    pub fn has_unseen_permission_denial(&self) -> bool {
+        if self.latest_run_permission_denied != Some(true) {
+            return false;
+        }
+        let Some(ended_ms) = self
+            .latest_run_completed_at
+            .as_deref()
+            .and_then(parse_iso8601_utc_ms)
+        else {
+            return true;
+        };
+        match self.last_visited_at.as_deref().and_then(parse_iso8601_utc_ms) {
+            Some(visited_ms) => visited_ms < ended_ms,
+            None => true,
+        }
+    }
+
+    /// Whether background work refused the latest failed run until the user stops it.
+    pub fn is_blocked_by_background_work(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "error")
+            && self.last_error_code.as_deref() == Some(ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE)
     }
 
     pub fn parent_thread_id(&self) -> Option<&str> {
@@ -1641,7 +1734,7 @@ impl ThreadShell {
             };
             (@one $target:ident, $obj:ident, opt_str $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key) {
-                    $target.$field = v.as_str().map(Box::<str>::from);
+                    $target.$field = v.as_str().map(Into::into);
                 }
             };
             (@one $target:ident, $obj:ident, opt_bool $key:literal => $field:ident) => {
@@ -1682,6 +1775,7 @@ impl ThreadShell {
             opt_str "branch" => branch,
             opt_str "worktreePath" => worktree_path,
             opt_str "lastError" => last_error,
+            opt_str "lastErrorCode" => last_error_code,
             opt_str "activeRunId" => active_run_id,
             opt_str "latestRunId" => latest_run_id,
             opt_str "pinnedAt" => pinned_at,
@@ -1690,8 +1784,10 @@ impl ThreadShell {
             opt_str "archivedAt" => archived_at,
             opt_str "deletedAt" => deleted_at,
             opt_str "snoozedUntil" => snoozed_until,
+            opt_str "lastResultAt" => last_result_at,
             opt_str "lastVisitedAt" => last_visited_at,
             opt_bool "latestRunQuiet" => latest_run_quiet,
+            opt_bool "latestRunPermissionDenied" => latest_run_permission_denied,
             opt_bool "latestRunStopRequested" => latest_run_stop_requested,
             opt_bool "latestRunBackgroundWake" => latest_run_background_wake,
             opt_str "latestRunRequestedAt" => latest_run_requested_at,
@@ -1938,6 +2034,9 @@ pub struct ThreadRunRecord {
     pub created_at: Option<String>,
     #[serde(default)]
     pub user_message_id: Option<String>,
+    /// The run ended on tool calls the provider blocked without asking the user.
+    #[serde(default)]
+    pub permission_denied: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -2039,6 +2138,15 @@ pub struct ExecutionNodeRecord {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeTaskRef {
+    #[serde(default)]
+    pub strength: Option<String>,
+    #[serde(default)]
+    pub native_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectedSubagent {
     #[serde(default)]
     pub id: String,
@@ -2074,6 +2182,26 @@ pub struct ProjectedSubagent {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub parked: Option<bool>,
+    #[serde(default)]
+    pub native_task_ref: Option<NativeTaskRef>,
+}
+
+impl ProjectedSubagent {
+    /// Matches upstream `canStopNativeSubagent` (`packages/contracts/src/orchestrationV2.ts`):
+    /// a provider-native subagent can be stopped individually without stopping the parent turn when
+    /// it belongs to a provider with native task stopping and has a strong `nativeTaskRef`.
+    pub fn can_stop_native(&self) -> bool {
+        self.origin.as_deref() == Some("provider_native")
+            && matches!(
+                self.driver.as_deref(),
+                Some("claudeAgent" | "githubCopilot")
+            )
+            && self.run_id.as_deref().is_some_and(|r| !r.is_empty())
+            && self.native_task_ref.as_ref().is_some_and(|r| {
+                r.strength.as_deref() == Some("strong")
+                    && r.native_id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -2279,11 +2407,18 @@ impl ThreadProjection {
             worktree_path: self.thread.worktree_path.as_deref().map(Box::<str>::from),
             lineage: self.thread.lineage.clone().map(Box::new),
             guest_share: self.thread.guest_share.clone().map(Box::new),
-            creation_source: self.thread.creation_source.as_deref().map(Box::<str>::from),
+            creation_source: self.thread.creation_source.as_deref().map(ThinStr::from),
             activity_run_status: activity_run_status.map(String::into_boxed_str),
             activity_run_started_at: activity_run_started_at.map(String::into_boxed_str),
             status,
             last_error: self.thread.last_error.as_deref().map(Box::<str>::from),
+            last_error_code: self.thread.last_error_code.as_deref().map(ThinStr::from),
+            last_result_at: self.thread.last_result_at.as_deref().map(ThinStr::from),
+            latest_run_permission_denied: self
+                .runs
+                .last()
+                .and_then(|r| r.permission_denied)
+                .filter(|&denied| denied),
             latest_run_started_at: self
                 .thread
                 .latest_run_started_at
@@ -2296,7 +2431,7 @@ impl ThreadProjection {
             created_at: self.thread.created_at.clone(),
             updated_at,
             archived_at: self.thread.archived_at.as_deref().map(Box::<str>::from),
-            deleted_at: self.thread.deleted_at.as_deref().map(Box::<str>::from),
+            deleted_at: self.thread.deleted_at.as_deref().map(ThinStr::from),
             ..ThreadShell::default()
         })
     }
@@ -2409,6 +2544,10 @@ pub struct ThreadRecord {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_result_at: Option<String>,
     #[serde(default)]
     pub activity_run_status: Option<String>,
     #[serde(default)]

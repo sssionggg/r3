@@ -55,9 +55,9 @@ use crate::ui::composer::{attach_composer_file_drop, composer, composer_popover}
 use crate::ui::theme::{
     Button, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
     ICON_COMPOSE, ICON_COPY, ICON_MIC, ICON_MONITOR, ICON_PAPERCLIP, ICON_QUOTE, ICON_SEARCH,
-    ICON_TERMINAL, centered_status, close_icon_btn, elevate_raised, hash_unordered, icon_tile,
-    is_dark, loading_spinner, meta_font, pr_look, project_hue, scroll_pane, small_button, v_rule,
-    voice_listening_pill,
+    ICON_TERMINAL, centered_status, close_icon_btn, elevate_raised, h_hairline, hash_unordered,
+    icon_tile, is_dark, loading_spinner, meta_font, pr_look, project_hue, scroll_pane,
+    small_button, v_rule, voice_listening_pill,
 };
 
 pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
@@ -332,6 +332,7 @@ pub(super) fn hash_str_set_xor<H: Hasher + Default>(
 /// `virtual_turns` instead of repeating linear thread/timeline scans for every mounted turn.
 pub(super) fn hash_timeline_global_interactive_state<H: Hasher + Default>(s: &AppState, h: &mut H) {
     s.persisted.compact_chat.hash(h);
+    s.persisted.fold_background_updates.hash(h);
     s.can("orchestration:operate").hash(h);
     s.can("access:write").hash(h);
     s.can("source-control:write").hash(h);
@@ -406,7 +407,8 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
             id.hash(h);
         }
         if has_expanded_wg {
-            // Work groups are keyed `wg-{first_item_id}` (or raw id, e.g. SystemNotice).
+            // Work groups are keyed `wg-{first_item_id}` (or raw id, e.g. SystemNotice);
+            // folded background updates are keyed `bgu-{first_item_id}`.
             if s.expanded_work_groups.contains(id) {
                 2u8.hash(h);
                 id.hash(h);
@@ -416,6 +418,14 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                     .any(|g| g.strip_prefix("wg-") == Some(id))
             {
                 3u8.hash(h);
+                id.hash(h);
+            }
+            if s.persisted.fold_background_updates
+                && s.expanded_work_groups
+                    .iter()
+                    .any(|g| g.strip_prefix("bgu-") == Some(id))
+            {
+                15u8.hash(h);
                 id.hash(h);
             }
         }
@@ -720,18 +730,276 @@ fn hash_live_subagent<H: Hasher>(
     crate::protocol::is_subagent_status_active(status)
 }
 
+/// Matches upstream `TURN_FOLD_CLASSIFICATION_TEXT_MAX_CHARS` (`packages/shared/src/turnFoldReplies.ts`).
+const BRIEF_BACKGROUND_UPDATE_MAX_CHARS: usize = 400;
+
+fn is_background_wake_source(source_kind: Option<&str>) -> bool {
+    matches!(
+        source_kind,
+        Some(
+            "monitor"
+                | "delegated_task"
+                | "subagent"
+                | "command"
+                | "background_command"
+                | "background_task"
+                | "pull_request"
+        )
+    )
+}
+
+fn contains_markdown_image(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            if let Some(close) = bytes[i + 2..].iter().position(|&b| b == b']') {
+                let _ = close;
+                return true;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_brief_background_update(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.chars().count() < BRIEF_BACKGROUND_UPDATE_MAX_CHARS && !contains_markdown_image(trimmed)
+}
+
+/// Identifies items in a completed turn slice that belong to brief background wake updates
+/// superseded by a later reply (mirroring upstream `selectSupersededTurnFoldUpdateIds`).
+pub(crate) fn select_folded_background_update_mask(slice: &[TimelineItem]) -> Vec<bool> {
+    let mut superseded_msgs = vec![false; slice.len()];
+    let mut answered = false;
+    let mut in_wake_run = false;
+    let mut replied = false;
+    let mut run_updates: Vec<usize> = Vec::new();
+    let mut earlier_updates: Vec<usize> = Vec::new();
+
+    let end_run = |replied: &mut bool,
+                   earlier_updates: &mut Vec<usize>,
+                   run_updates: &mut Vec<usize>,
+                   superseded_msgs: &mut [bool]| {
+        if !*replied {
+            return;
+        }
+        for &idx in earlier_updates.iter() {
+            superseded_msgs[idx] = true;
+        }
+        std::mem::swap(earlier_updates, run_updates);
+        run_updates.clear();
+        *replied = false;
+    };
+
+    for (idx, item) in slice.iter().enumerate() {
+        match item {
+            TimelineItem::Notice {
+                is_error: false,
+                source_kind,
+                ..
+            } if is_background_wake_source(source_kind.as_deref()) => {
+                end_run(
+                    &mut replied,
+                    &mut earlier_updates,
+                    &mut run_updates,
+                    &mut superseded_msgs,
+                );
+                in_wake_run = answered;
+            }
+            TimelineItem::UserMessage { .. } => {
+                answered = false;
+                in_wake_run = false;
+                replied = false;
+                run_updates.clear();
+                earlier_updates.clear();
+            }
+            TimelineItem::UserInputRequest {
+                status,
+                answered_map,
+                ..
+            } if !answered_map.is_empty() || status == "completed" => {
+                answered = false;
+                in_wake_run = false;
+                replied = false;
+                run_updates.clear();
+                earlier_updates.clear();
+            }
+            TimelineItem::AssistantMessage {
+                text,
+                streaming: false,
+                ..
+            } => {
+                answered = true;
+                replied = true;
+                if in_wake_run && is_brief_background_update(text) {
+                    run_updates.push(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    end_run(
+        &mut replied,
+        &mut earlier_updates,
+        &mut run_updates,
+        &mut superseded_msgs,
+    );
+
+    if !superseded_msgs.iter().any(|&v| v) {
+        return superseded_msgs;
+    }
+
+    // Fold each superseded brief update together with its immediately preceding wake notice and
+    // any work items belonging to that wake run.
+    let mut folded = superseded_msgs.clone();
+    for (idx, &is_superseded) in superseded_msgs.iter().enumerate() {
+        if !is_superseded {
+            continue;
+        }
+        let mut cursor = idx;
+        while cursor > 0 {
+            cursor -= 1;
+            if folded[cursor] {
+                break;
+            }
+            match &slice[cursor] {
+                it if it.is_work_item() => {
+                    folded[cursor] = true;
+                }
+                TimelineItem::Notice {
+                    is_error: false,
+                    source_kind,
+                    ..
+                } if is_background_wake_source(source_kind.as_deref()) => {
+                    folded[cursor] = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    folded
+}
+
+fn render_folded_background_updates(
+    s: &AppState,
+    feed: Feed<'_>,
+    group_slice: &[TimelineItem],
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let group_id = format!("bgu-{}", group_slice[0].id());
+    let has_match = group_slice
+        .iter()
+        .any(|item| command_output::holds_current_match(s, item));
+    let expanded = s.expanded_work_groups.contains(&group_id) || has_match;
+    let update_count = group_slice
+        .iter()
+        .filter(|it| matches!(it, TimelineItem::AssistantMessage { .. }))
+        .count()
+        .max(1);
+    let label = if update_count == 1 {
+        "1 background update".to_owned()
+    } else {
+        format!("{update_count} background updates")
+    };
+    let toggle_id = group_id.clone();
+    let header = row()
+        .key(format!("bg-update-toggle/{group_id}"))
+        .role("button")
+        .label(label.clone())
+        .w_full()
+        .px(4.0)
+        .py(4.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_01)
+        .on_press(move |s: &mut AppState| s.toggle_work_group(&toggle_id))
+        .child(text(label).font(k.ty.ui).color(c.text_muted))
+        .child(
+            icon(
+                if expanded {
+                    &ICON_CHEVRON_DOWN
+                } else {
+                    &ICON_CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(c.text_faint),
+        );
+
+    let mut section = col()
+        .key(format!("bg-updates/{group_id}"))
+        .w_full()
+        .gap(6.0)
+        .child(header);
+    if expanded {
+        section = section.child(h_hairline(k));
+        let body = append_completed_timeline_slice_inner(
+            col().w_full().gap(6.0).pt(2.0),
+            s,
+            feed,
+            group_slice,
+            false,
+            k,
+        );
+        section = section.child(body);
+    }
+    section
+}
+
 fn append_completed_timeline_slice(
-    mut container: El,
+    container: El,
     s: &AppState,
     feed: Feed<'_>,
     slice: &[TimelineItem],
     k: &Kit,
 ) -> El {
+    append_completed_timeline_slice_inner(
+        container,
+        s,
+        feed,
+        slice,
+        s.persisted.fold_background_updates,
+        k,
+    )
+}
+
+fn append_completed_timeline_slice_inner(
+    mut container: El,
+    s: &AppState,
+    feed: Feed<'_>,
+    slice: &[TimelineItem],
+    fold_background: bool,
+    k: &Kit,
+) -> El {
+    let folded_mask = fold_background.then(|| select_folded_background_update_mask(slice));
     let mut idx = 0usize;
     while idx < slice.len() {
-        if slice[idx].is_work_item() {
+        if let Some(mask) = folded_mask.as_deref()
+            && mask[idx]
+        {
             let start = idx;
-            while idx < slice.len() && slice[idx].is_work_item() {
+            while idx < slice.len() && mask[idx] {
+                idx += 1;
+            }
+            container = container.child(render_folded_background_updates(
+                s,
+                feed,
+                &slice[start..idx],
+                k,
+            ));
+        } else if slice[idx].is_work_item() {
+            let start = idx;
+            while idx < slice.len()
+                && slice[idx].is_work_item()
+                && folded_mask.as_deref().is_none_or(|m| !m[idx])
+            {
                 idx += 1;
             }
             let group_slice: Vec<&TimelineItem> = slice[start..idx].iter().collect();
@@ -1246,12 +1514,20 @@ fn render_turn_block(
         }
     };
     let dark = is_dark(k);
-    // A match inside a folded work group isn't rendered, so its turn carries the outline.
+    // A match inside a folded work group or folded background update isn't rendered until opened,
+    // so its turn carries the outline.
     let has_folded_match = s.thread_find_open
         && s.thread_find_active_item.as_deref().is_some_and(|id| {
             body_slice
                 .iter()
                 .any(|it| it.is_work_item() && it.id() == id)
+                || (s.persisted.fold_background_updates && {
+                    let mask = select_folded_background_update_mask(body_slice);
+                    body_slice
+                        .iter()
+                        .zip(mask)
+                        .any(|(it, folded)| folded && it.id() == id)
+                })
         });
     let apply_find_highlight = |el_block: El| -> El {
         if has_folded_match {

@@ -924,6 +924,11 @@ impl AppState {
                     server.live.available_editors = cfg.available_editors;
                 }
                 server.live.default_models = crate::protocol::DefaultModels::from_settings(&cfg.settings);
+                server.live.fast_worktree_checkout = cfg
+                    .settings
+                    .get("fastWorktreeCheckout")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 server.live.script_settings = crate::protocol::ScriptSettings::from_settings(&cfg.settings);
                 server.live.scratch_workspace_root = cfg.scratch_workspace_root;
                 server.live.new_projects_root = cfg.new_projects_root;
@@ -958,6 +963,29 @@ impl AppState {
             ClientEvent::PeerLinksFailed(err) => {
                 server.live.peer_links_loading = false;
                 server.live.peer_links_error = Some(err);
+                return;
+            }
+            ClientEvent::GuestSharesLoaded(result) => {
+                server.live.guest_shares_loading = false;
+                match result {
+                    Ok(shares) => {
+                        server.live.guest_shares = shares;
+                        server.live.guest_shares_error = None;
+                    }
+                    Err(err) => {
+                        server.live.guest_shares_error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                result: Ok((project_id, _)),
+                ..
+            } => {
+                if let Some(thr) = server.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.project_id = project_id;
+                }
                 return;
             }
             ClientEvent::PullRequestsLoaded { result: res, merge, .. } => {

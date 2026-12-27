@@ -962,6 +962,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             s.prompt_history_cursor = None;
             s.composer_menu_index = 0;
             s.ensure_active_workspace_snapshot(false);
+            s.maybe_prepare_worktree_ahead();
             if let Some(trigger) = s.detect_composer_trigger() {
                 tx.scroll_to_y("composer-command-list", 0.0);
                 if trigger.kind == crate::app::ComposerTriggerKind::Path {

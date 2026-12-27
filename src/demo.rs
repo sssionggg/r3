@@ -281,6 +281,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         sub_provider: None,
         is_default: Some(is_default),
         is_legacy: Some(is_legacy),
+        notice: None,
         badge: badge.map(str::to_owned),
         capabilities,
     };
@@ -296,6 +297,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         label: label.to_owned(),
         used_percent,
         resets_at: Some(iso8601_utc_from_epoch_secs(epoch_secs_now() + reset_in_secs)),
+        overage_allowed: None,
         window_duration_mins: Some(duration_mins),
     };
 
@@ -953,6 +955,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 expires_at: "2027-01-18T03:00:00Z".to_owned(),
                 connected: true,
                 current: true,
+                proof_key_thumbprint: None,
             },
             AuthClientSession {
                 session_id: "sess-iphone-17".to_owned(),
@@ -969,6 +972,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 expires_at: "2027-01-17T18:10:00Z".to_owned(),
                 connected: true,
                 current: false,
+                proof_key_thumbprint: None,
             },
         ],
         pairing_links: vec![AuthPairingLink {
@@ -1255,6 +1259,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             reasoning_tokens: reasoning,
         },
         cost_usd: cost,
+        t3_cost_usd: None,
         cache_savings_usd: savings,
         category_cost_usd: Some(UsageCategoryCost {
             input: cost * 0.28,

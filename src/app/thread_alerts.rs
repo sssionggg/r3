@@ -237,6 +237,10 @@ fn asks(thread: &ThreadShell) -> Option<(String, String)> {
         let ids: Vec<&str> = tasks.map(|t| t.task_id.as_str()).collect();
         return Some((format!("task/{}", ids.join(",")), request_name(None)));
     }
+    if thread.has_unseen_permission_denial() && !thread.is_busy() {
+        let run = thread.latest_run_id.as_deref().unwrap_or_default();
+        return Some((format!("permission-denied/{run}"), "Action blocked".to_owned()));
+    }
     if thread.needs_attention() && !thread.is_busy() {
         let run = thread.latest_run_id.as_deref().unwrap_or_default();
         return Some((format!("failed/{run}"), "Failed".to_owned()));
@@ -249,7 +253,9 @@ fn sight_of(thread: &ThreadShell, child: Option<&ThreadShell>) -> Sight {
         let child = child?;
         asks(child).map(|(name, _)| format!("{}/{name}", child.id))
     };
-    let asked = asks(thread).filter(|_| thread.is_waiting_on_user()).map(|(name, _)| name);
+    let asked = asks(thread)
+        .filter(|_| thread.is_waiting_on_user() || thread.has_unseen_permission_denial())
+        .map(|(name, _)| name);
     let asks = asked
         .or_else(child_asks)
         .or_else(|| asks(thread).map(|(name, _)| name))

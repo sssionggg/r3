@@ -5,10 +5,83 @@
 
 use super::AppState;
 use crate::client::ClientCommand;
-use crate::protocol::{ForceStopOutcome, RunStop, RunStops};
+use crate::protocol::{ForceStopOutcome, ProjectedSubagent, RunStop, RunStops, ThreadShell};
 
 impl AppState {
+    /// Whether `child_thread_id` (representing a subagent) can be stopped individually without
+    /// stopping its parent thread. Matches upstream `canStopNativeSubagent`.
+    pub fn can_stop_subagent_child(&self, child_thread_id: &str) -> bool {
+        let sub_shell = self.all_threads_iter().find(|t| t.id == child_thread_id);
+        let live_rec = self.subagent_record_for_child(child_thread_id);
+        let is_provider_native = sub_shell.is_some_and(ThreadShell::is_provider_native_subagent)
+            || live_rec.is_some_and(|r| r.origin.as_deref() == Some("provider_native"));
+        if is_provider_native {
+            live_rec.is_some_and(ProjectedSubagent::can_stop_native)
+        } else {
+            true
+        }
+    }
+
+    /// Stops one subagent. For stoppable provider-native subagents, dispatches `subagent.stop` on
+    /// the parent thread only (leaving the parent's turn running). For app-owned subagents, sends
+    /// best-effort `subagent.stop` on the parent and stops the child thread.
+    pub fn stop_subagent_child(&mut self, child_thread_id: &str) {
+        let live_rec = self.subagent_record_for_child(child_thread_id).cloned();
+        let is_provider_native = self
+            .all_threads_iter()
+            .find(|t| t.id == child_thread_id)
+            .is_some_and(ThreadShell::is_provider_native_subagent)
+            || live_rec
+                .as_ref()
+                .is_some_and(|r| r.origin.as_deref() == Some("provider_native"));
+
+        if is_provider_native {
+            let Some(rec) = live_rec.filter(ProjectedSubagent::can_stop_native) else {
+                return;
+            };
+            let Some(run_id) = rec.run_id.filter(|r| !r.is_empty()) else {
+                return;
+            };
+            if rec.thread_id.is_empty() || rec.id.is_empty() {
+                return;
+            }
+            if !self.connection.is_live() {
+                if let Some(subs) = self.thread_subagents.get_mut(&rec.thread_id)
+                    && let Some(entry) = subs.iter_mut().find(|s| s.id == rec.id)
+                {
+                    entry.status = "cancelled".to_owned();
+                }
+                return;
+            }
+            self.send_live(ClientCommand::StopSubagent {
+                thread_id: rec.thread_id,
+                run_id,
+                subagent_id: rec.id,
+                best_effort: false,
+            });
+            return;
+        }
+
+        if let Some(rec) = live_rec
+            && !rec.thread_id.is_empty()
+            && !rec.id.is_empty()
+            && let Some(run_id) = rec.run_id.filter(|r| !r.is_empty())
+            && self.connection.is_live()
+        {
+            self.send_live(ClientCommand::StopSubagent {
+                thread_id: rec.thread_id,
+                run_id,
+                subagent_id: rec.id,
+                best_effort: true,
+            });
+        }
+        self.stop_thread_by_id(child_thread_id);
+    }
+
     pub fn stop_thread_by_id(&mut self, thread_id: &str) {
+        if self.error_banner_stop_thread.as_deref() == Some(thread_id) {
+            self.clear_error_banner();
+        }
         if !self.connection.is_live() {
             if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                 thr.status = "idle".to_owned();

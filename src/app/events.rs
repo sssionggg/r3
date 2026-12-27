@@ -114,6 +114,7 @@ fn outlives_cancelled_connect(ev: &ClientEvent) -> bool {
             | ClientEvent::MessageDispatchFailed { .. }
             | ClientEvent::QueuedRunEditFailed { .. }
             | ClientEvent::QueueChangeFailed { .. }
+            | ClientEvent::BackgroundWorkRefusal { .. }
             | ClientEvent::ThreadForkFailed { .. }
             | ClientEvent::SideChatFailed { .. }
             | ClientEvent::AttachmentUploadFailed { .. }
@@ -967,6 +968,7 @@ impl AppState {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
                     self.send_live(ClientCommand::LoadPeerLinks);
                     self.send_live(ClientCommand::FetchHostCloudLinkState);
+                    self.refresh_guest_shares();
                 } else if !via_t3_connect && self.cloud_account().is_some() {
                     self.send_live(ClientCommand::FetchHostCloudLinkState);
                 }
@@ -1328,6 +1330,11 @@ impl AppState {
                 self.ghq_clone_layout = ghq_layout;
                 self.offered_source_control_providers = offered;
                 self.default_models = DefaultModels::from_settings(&cfg.settings);
+                self.fast_worktree_checkout = cfg
+                    .settings
+                    .get("fastWorktreeCheckout")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 self.script_settings = ScriptSettings::from_settings(&cfg.settings);
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
@@ -2075,6 +2082,11 @@ impl AppState {
                     self.put_queued_run_back(&thread_id, run);
                 }
                 self.set_error_banner(error);
+            }
+            ClientEvent::BackgroundWorkRefusal { thread_id } => {
+                if self.error_banner.is_some() {
+                    self.error_banner_stop_thread = Some(thread_id);
+                }
             }
             ClientEvent::ThreadForked {
                 source_thread_id,
@@ -3159,6 +3171,25 @@ impl AppState {
             }
             ClientEvent::GuestShareClosed { thread_id, result } => {
                 self.finish_guest_share_closed(&thread_id, result);
+            }
+            ClientEvent::GuestSharesLoaded(result) => {
+                self.guest_shares_loading = false;
+                match result {
+                    Ok(shares) => {
+                        self.guest_shares = shares;
+                        self.guest_shares_error = None;
+                    }
+                    Err(err) => {
+                        self.guest_shares_error = Some(self.humanize_server_error(&err));
+                    }
+                }
+            }
+            ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                destination_label,
+                result,
+            } => {
+                self.finish_thread_workspace_moved(&thread_id, &destination_label, result);
             }
             ClientEvent::PullRequestsLoaded {
                 result: res,

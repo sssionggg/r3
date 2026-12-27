@@ -276,6 +276,7 @@ pub(crate) struct PrGate {
     pub merge_pending: Option<&'static str>,
     pub is_draft: bool,
     pub conflicting: bool,
+    pub unresolved_threads_block_merge: bool,
     pub approved: bool,
     pub stack_position: Option<(usize, usize)>,
     pub stack_merge_count: Option<usize>,
@@ -411,6 +412,8 @@ impl PrGate {
         let is_draft = detail.is_some_and(|d| d.is_draft)
             || (detail.is_none() && list_entry.is_some_and(|e| e.is_draft));
         let conflicting = matches!(effective_mergeability.as_str(), "conflicting" | "dirty");
+        let unresolved_threads_block_merge =
+            detail.is_some_and(|d| d.unresolved_threads_block_merge == Some(true));
         let merge_queue = detail
             .map(|d| d.merge_queue.clone())
             .unwrap_or_else(|| list_entry.and_then(|e| e.merge_queue.as_deref().cloned()));
@@ -466,6 +469,7 @@ impl PrGate {
             merge_pending,
             is_draft,
             conflicting,
+            unresolved_threads_block_merge,
             approved: detail.is_some_and(|d| folded(d.review_decision.as_deref()) == "approved"),
             stack_position,
             stack_merge_count,
@@ -476,7 +480,11 @@ impl PrGate {
 
     /// Whether the merge button works right now.
     pub fn merge_ready(&self) -> bool {
-        self.can_merge && !self.is_draft && !self.conflicting && self.merge_pending.is_none()
+        self.can_merge
+            && !self.is_draft
+            && !self.conflicting
+            && !self.unresolved_threads_block_merge
+            && self.merge_pending.is_none()
     }
 }
 
@@ -665,6 +673,8 @@ pub(crate) fn merge_action_copy(
         )
     } else if gate.is_draft {
         "Mark PR ready for review before merging".to_owned()
+    } else if gate.unresolved_threads_block_merge {
+        "Resolve all threads before merging".to_owned()
     } else if let Some(count) = gate.stack_merge_count {
         let base = gate.stack_base.as_deref().unwrap_or("base");
         format!(
@@ -2308,9 +2318,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     let action_bar: Option<El> = if shows_actions || gate.can_reopen || pr_action_thr.is_some() {
         let busy = view.action_busy.is_some();
         let (is_draft, conflicting) = (gate.is_draft, gate.conflicting);
-        let can_merge_now = gate.can_merge
-            && !is_draft
-            && !conflicting
+        let can_merge_now = gate.merge_ready()
             && !busy
             && gate.stack_merge_blocked.is_none();
 

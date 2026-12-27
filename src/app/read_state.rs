@@ -12,10 +12,26 @@ fn time_of(at: &Option<Box<str>>) -> Option<i64> {
     at.as_deref().and_then(parse_iso8601_utc_ms)
 }
 
-/// Whether the latest run ended without anything to look at.
+/// Whether the latest run was stopped or cancelled and therefore has no completion of its own.
+fn is_stopped_or_cancelled(thread: &ThreadShell) -> bool {
+    matches!(thread.effective_runtime_status(), "interrupted" | "cancelled")
+}
+
+/// When the thread last produced a result of its own that can be read or marked unread.
+/// For a quiet scheduled check with no reply, falls back to `last_result_at` so an earlier
+/// unread report isn't hidden.
+fn result_completed_ms(thread: &ThreadShell) -> Option<i64> {
+    if is_stopped_or_cancelled(thread) {
+        return None;
+    }
+    thread
+        .latest_result_completed_at()
+        .and_then(parse_iso8601_utc_ms)
+}
+
+/// Whether the latest run ended without a result of its own to mark unread from menus.
 fn has_nothing_to_show(thread: &ThreadShell) -> bool {
-    thread.latest_run_quiet == Some(true)
-        || matches!(thread.effective_runtime_status(), "interrupted" | "cancelled")
+    thread.latest_run_quiet == Some(true) || is_stopped_or_cancelled(thread)
 }
 
 impl AppState {
@@ -33,7 +49,7 @@ impl AppState {
         match self.queued_change(&thread.id, true).map(|q| &q.change) {
             Some(ThreadChange::Visit { at, .. }) => on_server.max(parse_iso8601_utc_ms(at)),
             Some(ThreadChange::MarkUnread) => {
-                time_of(&thread.latest_run_completed_at).map(|at| at - 1).or(on_server)
+                result_completed_ms(thread).map(|at| at - 1).or(on_server)
             }
             _ => on_server,
         }
@@ -41,9 +57,9 @@ impl AppState {
 
     /// `None` when the thread never finished anything, or was never opened.
     pub(super) fn finished_after_last_visit(&self, thread: &ThreadShell) -> Option<bool> {
-        let finished = time_of(&thread.latest_run_completed_at)?;
+        let finished = result_completed_ms(thread)?;
         let seen = self.seen_until(thread)?;
-        Some(finished > seen && !has_nothing_to_show(thread))
+        Some(finished > seen)
     }
 
     /// The same for a thread of a server that isn't open.
@@ -52,13 +68,13 @@ impl AppState {
         server: &OtherServer,
         thread: &ThreadShell,
     ) -> Option<bool> {
-        let finished = time_of(&thread.latest_run_completed_at)?;
+        let finished = result_completed_ms(thread)?;
         let seen = if server.tracks_visits() {
             time_of(&thread.last_visited_at)?
         } else {
             parse_iso8601_utc_ms(self.persisted.thread_last_visited_at.get(&thread.id)?)?
         };
-        Some(finished > seen && !has_nothing_to_show(thread))
+        Some(finished > seen)
     }
 
     pub(super) fn completed_after_last_visit(&self, thread: &ThreadShell) -> bool {
@@ -127,7 +143,7 @@ impl AppState {
             || (!thread.is_working_or_waiting()
                 && !thread.is_archived()
                 && !self.draft_threads.contains(&thread.id)
-                && !has_nothing_to_show(thread)
+                && result_completed_ms(thread).is_some()
                 && (self.thread_completed_unseen.contains(&thread.id)
                     || (self.server_tracks_visits() && is_marked_unread(thread))))
     }
@@ -256,7 +272,7 @@ impl AppState {
                 self.thread_completed_unseen.remove(thread_id);
             }
             ThreadChange::MarkUnread => {
-                if let Some(finished) = time_of(&row.latest_run_completed_at) {
+                if let Some(finished) = result_completed_ms(row) {
                     row.last_visited_at = Some(iso8601_utc_from_epoch_ms(finished - 1).into_boxed_str());
                 }
                 self.thread_completed_unseen.insert(thread_id.to_owned());
@@ -359,9 +375,9 @@ impl AppState {
     }
 }
 
-/// The server marks a thread unread by putting the visit just before the end of its latest run.
+/// The server marks a thread unread by putting the visit just before the end of its latest result.
 fn is_marked_unread(thread: &ThreadShell) -> bool {
-    match (time_of(&thread.latest_run_completed_at), time_of(&thread.last_visited_at)) {
+    match (result_completed_ms(thread), time_of(&thread.last_visited_at)) {
         (Some(finished), Some(seen)) => finished - seen == 1,
         _ => false,
     }

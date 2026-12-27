@@ -287,6 +287,10 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub peer_links: Vec<PeerLinkSummary>,
     pub peer_links_loading: bool,
     pub peer_links_error: Option<String>,
+    /// Active guest shares reported by `guestShare.list` for Settings -> Access.
+    pub guest_shares: Vec<crate::protocol::GuestShareListEntry>,
+    pub guest_shares_loading: bool,
+    pub guest_shares_error: Option<String>,
     pub env_map: EnvMapState,
     pub peer_link_dialog: Option<LinkEnvironmentDialogState>,
     pub link_several_dialog: Option<LinkSeveralDialogState>,
@@ -297,6 +301,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub toolbar_env_menu_open: bool,
     pub providers: crate::tracked::TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
+    /// Server `settings.fastWorktreeCheckout` flag (gates `vcs.createWorktree` `ahead: true`).
+    pub fast_worktree_checkout: bool,
     pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub projects: crate::tracked::TrackedVec<ProjectShell>,
     pub threads: crate::tracked::TrackedVec<ThreadShell>,
@@ -961,6 +967,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
 
     // Banners & disclosure state
     pub error_banner: Option<String>,
+    /// Thread that can be stopped straight from the error banner (set on `background_work_running`).
+    pub error_banner_stop_thread: Option<String>,
     pub notice_banner: Option<String>,
     pub(super) pending_banner_wake: Cell<Option<Instant>>,
     pub notice_banner_expires_at: Option<Instant>,
@@ -2116,6 +2124,9 @@ impl AppState {
         self.peer_links.clear();
         self.peer_links_loading = false;
         self.peer_links_error = None;
+        self.guest_shares.clear();
+        self.guest_shares_loading = false;
+        self.guest_shares_error = None;
         self.direct_endpoints.clear();
         if !same_environment {
             self.active_route_id = None;
@@ -2162,6 +2173,11 @@ impl AppState {
 
     pub fn set_compact_chat(&mut self, compact: bool) {
         self.persisted.compact_chat = compact;
+        self.save_persisted();
+    }
+
+    pub fn toggle_fold_background_updates(&mut self) {
+        self.persisted.fold_background_updates = !self.persisted.fold_background_updates;
         self.save_persisted();
     }
 
@@ -2520,6 +2536,7 @@ impl AppState {
     pub fn set_error_banner(&mut self, raw: impl Into<String>) {
         let msg = crate::protocol::redact_sensitive_text(&self.humanize_server_error(&raw.into()));
         self.error_banner = Some(msg);
+        self.error_banner_stop_thread = None;
     }
 
     pub fn set_notice_banner(&mut self, msg: impl Into<String>) {
@@ -2545,6 +2562,7 @@ impl AppState {
 
     pub fn clear_error_banner(&mut self) {
         self.error_banner = None;
+        self.error_banner_stop_thread = None;
     }
 
     pub fn clear_notice_banner(&mut self) {
@@ -3501,7 +3519,7 @@ impl AppState {
             return;
         }
         if slot.creation_source.is_none() && sub.origin.as_deref() == Some("provider_native") {
-            slot.creation_source = Some(Box::<str>::from("provider"));
+            slot.creation_source = Some("provider".into());
         }
         apply_root_node_status(
             slot,
@@ -3553,7 +3571,9 @@ impl AppState {
             .iter()
             .filter(|t| {
                 t.is_in_inbox()
-                    && (t.is_waiting_on_user() || asks_map.contains_key(t.id.as_str()))
+                    && (t.is_waiting_on_user()
+                        || t.has_unseen_permission_denial()
+                        || asks_map.contains_key(t.id.as_str()))
             })
             .count();
         cache.child_asks_rev = t_rev;
