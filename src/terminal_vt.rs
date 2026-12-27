@@ -561,6 +561,13 @@ impl GhosttyTerminal {
         self.refresh_snapshot(false);
     }
 
+    /// Whether a full-screen program (such as `vim` or `less`) owns the alternate screen buffer.
+    pub fn is_alt_screen(&self) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|c| c.terminal.active_screen().is_ok_and(|s| s == Screen::Alternate))
+    }
+
     /// Turns the wheel by `lines` (positive reveals earlier output) with the pointer over `cell`,
     /// a column and row of the viewport.
     ///

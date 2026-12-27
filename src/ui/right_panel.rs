@@ -1102,7 +1102,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 .build(k),
             "rp-add-toggle",
             "Open something else",
-            None,
+            Some("⌘T"),
             Placement::Bottom,
         ))
     });
@@ -1162,7 +1162,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
             } else {
                 "Maximize right panel"
             },
-            None,
+            Some("⌥⌘E"),
             Placement::Bottom,
         ))
         .child(icon_tooltip(
@@ -1177,7 +1177,7 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 .build(k),
             "rp-close",
             "Close right panel",
-            Some("⌘\\"),
+            Some("⌥⌘B"),
             Placement::Bottom,
         ));
 

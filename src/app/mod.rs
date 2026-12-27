@@ -853,6 +853,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub popout_md_trigger: Option<char>,
     pub popout_composers: HashMap<String, TextEdit>,
     pub pending_popout_thread: Option<String>,
+    pub(super) pending_copy: Option<String>,
     // Multi-model fan-out & Subagents strip (#11)
     pub composer_fanout_models: Vec<ModelSelection>,
     // Native macOS Speech dictation & Screenshot annotation (#12)

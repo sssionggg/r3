@@ -414,6 +414,17 @@ impl AppState {
         true
     }
 
+    /// Closes the terminal currently on screen, asking first if it may still be running.
+    pub fn ask_close_active_terminal(&mut self) {
+        let Some(thread) = self.selected_thread.clone().filter(|_| self.can("terminal:operate"))
+        else {
+            self.hide_terminal();
+            return;
+        };
+        let id = self.terminal_to_show(&thread);
+        self.ask_close_terminal(&id);
+    }
+
     /// Closes a tab. A shell that runs something is only ended after asking, with what it shows
     /// on screen.
     pub fn ask_close_terminal(&mut self, id: &str) {

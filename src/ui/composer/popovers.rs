@@ -774,7 +774,7 @@ pub(super) fn render_queued_runs_strip(s: &AppState, can_operate: bool, k: &Kit)
                         .child(text("Steer").font(k.ty.small_medium).color(c.info.fg)),
                     format!("queued-run-steer/{}", q.run_id),
                     "Move this message into the active run",
-                    None,
+                    (idx == 0).then_some("⇧⌘↩"),
                     rune_kit::Placement::Top,
                 )
                 )
@@ -806,7 +806,7 @@ pub(super) fn render_queued_runs_strip(s: &AppState, can_operate: bool, k: &Kit)
                     }),
                     format!("queued-run-edit/{}", q.run_id),
                     "Edit this queued message",
-                    None,
+                    (idx + 1 == queued.len()).then_some("⌥↑"),
                     rune_kit::Placement::Top,
                 ))
                 .child(crate::ui::theme::icon_tooltip(

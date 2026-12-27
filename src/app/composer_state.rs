@@ -940,6 +940,33 @@ impl AppState {
         self.change_queue(tid, change);
     }
 
+    /// Sends or steers the first queued message in the active thread (`⇧⌘↩` / `⌃↩`).
+    pub fn steer_first_queued_run(&mut self) -> bool {
+        if !self.can("orchestration:operate") {
+            return false;
+        }
+        let Some(run_id) = self.active_queued_runs().first().map(|q| q.run_id.clone()) else {
+            return false;
+        };
+        self.promote_queued_run_to_steer(&run_id);
+        true
+    }
+
+    /// Opens the last queued message in the composer for editing (`⌥↑` at caret start).
+    pub fn edit_last_queued_run(&mut self) -> bool {
+        if !self.can("orchestration:operate")
+            || self.is_active_thread_draft_hero()
+            || self.editing_queued_run.is_some()
+        {
+            return false;
+        }
+        let Some(run_id) = self.active_queued_runs().last().map(|q| q.run_id.clone()) else {
+            return false;
+        };
+        self.begin_edit_queued_run(&run_id);
+        self.editing_queued_run.is_some()
+    }
+
     pub fn resume_queue(&mut self) {
         if let Some(tid) = self.selected_thread.clone()
             && !self.needs_server_to_send()

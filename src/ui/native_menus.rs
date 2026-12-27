@@ -815,11 +815,11 @@ fn panel_option_shortcut(option: PanelOption) -> Option<&'static str> {
         PanelOption::Diff => Some("mod+d"),
         PanelOption::Files => Some("mod+p"),
         PanelOption::Terminal => Some("mod+j"),
-        PanelOption::Details => Some("mod+shift+d"),
+        PanelOption::Browser => Some("mod+shift+j"),
+        PanelOption::Details => Some("mod+shift+b"),
         PanelOption::PullRequest
         | PanelOption::LinkedPullRequests
-        | PanelOption::SideChat
-        | PanelOption::Browser => None,
+        | PanelOption::SideChat => None,
     }
 }
 

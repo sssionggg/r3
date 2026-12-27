@@ -1016,10 +1016,13 @@ fn a_threads_right_panel_stays_off_other_pages() {
         assert!(rt.find("right-panel-root").is_some(), "it is where it was left");
         assert_eq!(rt.state.is_right_panel_maximized(), maximized);
 
-        // Asking for it from there goes to it.
+        // Asking for it from there goes to it (`⌥⌘B`, matching Electron `rightPanel.toggle`).
         rt.update(|s, _| s.switch_tab(WorkspaceTab::Usage));
         settle(&mut rt);
         command(&mut rt, '\\', false);
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Usage, "⌘\\ no longer toggles right panel");
+        rt.key(key_ev(Key::Command('b'), true, false, true));
+        settle(&mut rt);
         assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
         assert!(rt.state.is_right_panel_open());
     }

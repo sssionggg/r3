@@ -306,7 +306,7 @@ fn queue_takes_linked_threads_once_and_the_shortcut_saves_an_edit_in_place() {
     rt.frame(TICK);
     press(&mut rt, Key::Text("Please check the tests".into()));
     assert!(rt.find("composer-queue-btn").is_none());
-    rt.key(key_ev(Key::Enter, true, true, false));
+    rt.key(key_ev(Key::Enter, true, false, false));
     rt.frame(TICK);
     let queued = rt.state.active_queued_runs();
     assert_eq!(queued.len(), 1);

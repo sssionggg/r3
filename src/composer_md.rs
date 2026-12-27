@@ -407,28 +407,6 @@ pub fn handle_markdown_key(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
         edit.toggle_mark(Mark::Code);
         return true;
     }
-    // `⌘⇧X` toggles strikethrough.
-    if ev.is_command('x') && ev.mods.shift && !ev.mods.alt {
-        edit.toggle_mark(Mark::Strike);
-        return true;
-    }
-    // `⌘⇧7` numbered list, `⌘⇧8` bullet list, `⌘⇧9` blockquote, `⌘⌥C` code block.
-    if ev.is_command('7') && ev.mods.shift && !ev.mods.alt {
-        edit.toggle_block(Block::Numbered(0));
-        return true;
-    }
-    if ev.is_command('8') && ev.mods.shift && !ev.mods.alt {
-        edit.toggle_block(Block::Bullet(0));
-        return true;
-    }
-    if ev.is_command('9') && ev.mods.shift && !ev.mods.alt {
-        edit.toggle_block(Block::Quote);
-        return true;
-    }
-    if ev.is_command('c') && ev.mods.alt && !ev.mods.shift {
-        edit.toggle_block(Block::Code);
-        return true;
-    }
 
     // Surround non-empty selection on typing `` ` ``, `*`, `~` (matching Electron Tiptap).
     if !ev.mods.cmd

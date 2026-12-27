@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use rune_kit::shell::is_sidebar_toggle;
 
 use crate::client::ClientCommand;
 use crate::custom::spec::{Place, Slot};
@@ -109,6 +108,9 @@ impl<'a> PaletteCmdBuilder<'a> {
             | OpenRightPanelDiff
             | OpenRightPanelDetails
             | OpenRightPanelLinkedPrs => self.has_active,
+            ToggleBrowser => self.has_active && (self.app.is_browser_visible() || self.app.can_browse()),
+            CopyActiveReference => self.app.active_reference_copy().is_some(),
+            CopyPrNumber => self.app.active_pr_number_for_copy().is_some(),
             RefreshShell | Disconnect => self.app.connection.is_live(),
             AskForUiChange => self.writable && !self.app.needs_connection(),
             _ => true,
@@ -181,17 +183,128 @@ impl AppState {
             // At the end of the list too: it isn't for the text behind it.
             return true;
         }
-        let plain_b =
-            ev.is_command('b') && !ev.mods.shift && !ev.mods.alt && !self.is_terminal_focused();
-        if !is_sidebar_toggle(ev) && !plain_b {
+        // Matches Electron's `sidebar.toggle` (`mod+b`): on macOS `⌘B` works even from a terminal,
+        // while `Ctrl+B` stays with the terminal (e.g. tmux prefix). `⇧⌘B` is reserved for
+        // `threadPanel.toggle` (thread details card).
+        let plain_b = ev.is_command('b')
+            && !ev.mods.shift
+            && !ev.mods.alt
+            && !(cfg!(target_os = "macos") && ev.mods.ctrl)
+            && !(ev.mods.ctrl && self.is_terminal_focused());
+        if !plain_b {
             return false;
         }
         let selected = |edit: &TextEdit| edit.focused && edit.anchor != edit.focus;
-        if plain_b && (selected(&self.composer) || self.side_chat_composers.values().any(selected))
-        {
+        if selected(&self.composer) || self.side_chat_composers.values().any(selected) {
             return false;
         }
         self.toggle_thread_list();
+        true
+    }
+
+    fn active_reference_copy(&self) -> Option<(String, &'static str)> {
+        if self.active_tab == WorkspaceTab::PullRequests {
+            if self.pr_issues_subtab == 1 {
+                if let Some(view) = &self.issue_view {
+                    let url = view.entry.url.trim();
+                    if !url.is_empty() {
+                        return Some((url.to_owned(), "Copied issue link"));
+                    }
+                }
+                return None;
+            }
+            if self.pr_page_detail_open
+                && let Some(view) = &self.active_pr_view
+            {
+                let url = view.url.trim();
+                if !url.is_empty() {
+                    return Some((url.to_owned(), "Copied PR link"));
+                }
+            }
+            return None;
+        }
+        if let Some(surface) = self.visible_right_panel_kind() {
+            match surface {
+                RightPanelSurfaceKind::Browser => {
+                    if let Some(tab) = self.shown_browser_tab() {
+                        let url = tab.url.trim();
+                        if !url.is_empty() {
+                            return Some((url.to_owned(), "Copied browser URL"));
+                        }
+                    }
+                }
+                RightPanelSurfaceKind::PullRequest(pr) => {
+                    let url = self
+                        .active_pr_view
+                        .as_ref()
+                        .filter(|v| v.number == pr.number && !v.url.trim().is_empty())
+                        .map(|v| v.url.trim())
+                        .unwrap_or_else(|| pr.url.trim());
+                    if !url.is_empty() {
+                        return Some((url.to_owned(), "Copied PR link"));
+                    }
+                }
+                RightPanelSurfaceKind::Files => {
+                    if let Some(path) = self.selected_file.as_deref().filter(|p| !p.trim().is_empty()) {
+                        return Some((path.to_owned(), "Copied file path"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let thr = self.active_thread()?;
+        if let Some(pr) = thr
+            .active_pull_requests()
+            .into_iter()
+            .find(|pr| !pr.url.trim().is_empty())
+        {
+            return Some((pr.url, "Copied PR link"));
+        }
+        if !thr.id.is_empty() {
+            return Some((thr.id.clone(), "Copied thread ID"));
+        }
+        None
+    }
+
+    fn active_pr_number_for_copy(&self) -> Option<u64> {
+        if self.active_tab == WorkspaceTab::PullRequests {
+            return (self.pr_issues_subtab == 0 && self.pr_page_detail_open)
+                .then(|| self.active_pr_view.as_ref().map(|v| v.number))
+                .flatten();
+        }
+        if let Some(RightPanelSurfaceKind::PullRequest(pr)) = self.visible_right_panel_kind() {
+            return Some(pr.number);
+        }
+        self.active_thread()?
+            .active_pull_requests()
+            .first()
+            .map(|pr| pr.number)
+    }
+
+    pub fn copy_active_reference(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some((value, notice)) = self.active_reference_copy() else {
+            return false;
+        };
+        if let Some(tx) = tx {
+            tx.copy(value);
+        } else {
+            self.pending_copy = Some(value);
+        }
+        self.set_notice_banner(notice);
+        true
+    }
+
+    pub fn copy_active_pr_number(&mut self, tx: Option<&mut Tx>) -> bool {
+        let Some(number) = self.active_pr_number_for_copy() else {
+            return false;
+        };
+        let label = format!("#{number}");
+        if let Some(tx) = tx {
+            tx.copy(label.clone());
+        } else {
+            self.pending_copy = Some(label.clone());
+        }
+        self.set_notice_banner(format!("Copied {label}"));
         true
     }
 
@@ -492,13 +605,15 @@ impl AppState {
                 cmd("cmd-pin", pin_title, "Keep this thread pinned at the top of the sidebar", Some("⇧⌘P"), TogglePinThread),
                 cmd("cmd-popout-thread", "Pop out thread in new window", "Open this conversation in a live-synced secondary window", None, PopOutActiveThread),
                 cmd("cmd-regenerate-title", "Regenerate thread title", "Ask the server to generate a fresh title for this thread", None, RegenerateThreadTitle),
+                cmd("cmd-copy-reference", "Copy link or reference", "Copy the open PR, issue, browser URL, file path, or thread ID", Some("⇧⌘C"), CopyActiveReference),
+                cmd("cmd-copy-pr-number", "Copy pull request number", "Copy the active pull request's #number", Some("⇧⌘K"), CopyPrNumber),
                 cmd("cmd-fork", "Fork thread", "Branch a new conversation from this thread", None, ForkThread),
                 cmd("cmd-linked-prs", "Show linked pull requests", "Open linked PRs in the right panel", None, OpenRightPanelLinkedPrs),
                 cmd("cmd-guest-share", "Share with guest…", "Create a 24-hour guest link (watch and propose messages)", None, ShareGuestLink),
                 cmd("cmd-archive", archive_title, "Move thread to the Archived shelf", None, ToggleArchiveThread),
                 cmd("cmd-find-in-thread", "Find in thread", "Search messages and tool output in the current thread", Some("⌘F"), OpenThreadFind),
-                cmd("cmd-stash-draft", "Stash current draft", "Save composer draft to the draft stash for later", Some("⌥⌘S"), StashDraft),
-                cmd("cmd-voice-dictation", voice_title, "Dictate directly into the composer using macOS Speech", None, ToggleVoiceDictation),
+                cmd("cmd-stash-draft", "Stash current draft", "Save composer draft to the draft stash for later", Some("⌘S"), StashDraft),
+                cmd("cmd-voice-dictation", voice_title, "Dictate directly into the composer using macOS Speech", Some("⇧⌘D"), ToggleVoiceDictation),
             ]);
         }
 
@@ -514,12 +629,13 @@ impl AppState {
         let rp_title = if self.is_right_panel_open() { "Close right panel" } else { "Open right panel" };
         let rp_max_title = if self.is_right_panel_maximized() { "Restore split right panel" } else { "Maximize right panel" };
         b.push_group("Panels", &[
-            cmd("cmd-tab-diff", "Open diff", "Unified & Split diff viewer beside chat", Some("⌘5"), OpenRightPanelDiff),
+            cmd("cmd-tab-diff", "Open diff", "Unified & Split diff viewer beside chat", Some("⌘D"), OpenRightPanelDiff),
             cmd("cmd-tab-files", "Open files", "Browse, edit & search workspace files", Some("⌘6"), OpenRightPanelFiles),
-            cmd("cmd-right-panel", rp_title, "Diff, Files, Pull requests, and Terminal tabs", Some("⌥⌘I"), ToggleRightPanel),
-            cmd("cmd-right-panel-max", rp_max_title, "Expand or restore the right panel width", None, ToggleRightPanelMaximized),
+            cmd("cmd-tab-browser", "Toggle browser", "Open or close the in-app browser panel", Some("⇧⌘J"), ToggleBrowser),
+            cmd("cmd-right-panel", rp_title, "Diff, Files, Pull requests, Browser, and Terminal tabs", Some("⌥⌘B"), ToggleRightPanel),
+            cmd("cmd-right-panel-max", rp_max_title, "Expand or restore the right panel width", Some("⌥⌘E"), ToggleRightPanelMaximized),
             cmd("cmd-right-panel-details", "Open thread and Git details", "Environment, thread actions, branches & commits", None, OpenRightPanelDetails),
-            cmd("cmd-thread-card", "Toggle thread details", "Show or hide floating machine, branch & changes card", Some("⇧⌘D"), ToggleThreadWorkspaceCard),
+            cmd("cmd-thread-card", "Toggle thread details", "Show or hide floating machine, branch & changes card", Some("⇧⌘B"), ToggleThreadWorkspaceCard),
             cmd("cmd-terminal", "Toggle terminal", "Open or hide server-hosted PTY shell", Some("⌘J"), ToggleTerminal),
             cmd("cmd-new-terminal", "New terminal", "Open one more terminal for this thread", None, NewTerminal),
             cmd("cmd-sidebar", "Toggle thread list", "Show or hide the list of threads", Some("⌘B"), ToggleSidebar),
@@ -576,7 +692,7 @@ impl AppState {
         }
         b.push_group("Customize", &[
             cmd("cmd-ui-ask", "Change how r3 looks or works…", "Tell an agent what you want and watch this window change", None, AskForUiChange),
-            cmd("cmd-ui-settings", "Review customizations", "Everything changed about r3, its history, and the way back", None, OpenCustomize),
+            cmd("cmd-ui-settings", "Review customizations & themes", "Themes, everything changed about r3, its history, and the way back", Some("⌥⌘A"), OpenCustomize),
         ]);
         if !self.custom.doc.is_empty() {
             let toggle_title = if self.custom.off { "Turn customizations on" } else { "Turn customizations off" };
@@ -1059,6 +1175,7 @@ impl AppState {
             PaletteAction::SwitchTab(tab) => self.switch_tab(tab),
             PaletteAction::OpenRightPanelDiff => self.open_right_panel_diff(),
             PaletteAction::OpenRightPanelFiles => self.open_right_panel_files(),
+            PaletteAction::ToggleBrowser => self.toggle_right_panel_browser(),
             PaletteAction::OpenRightPanelLinkedPrs => self.open_right_panel_linked_prs(),
             PaletteAction::OpenRightPanelDetails => self.open_right_panel_details(),
             PaletteAction::ToggleRightPanel => {
@@ -1100,6 +1217,12 @@ impl AppState {
                 self.pending_popout_thread = self.selected_thread.clone();
             }
             PaletteAction::RegenerateThreadTitle => self.regenerate_active_thread_title(),
+            PaletteAction::CopyActiveReference => {
+                self.copy_active_reference(None);
+            }
+            PaletteAction::CopyPrNumber => {
+                self.copy_active_pr_number(None);
+            }
             PaletteAction::ForkThread => self.fork_active_thread(),
             PaletteAction::ShareGuestLink => self.ask_guest_share_for_active_thread(),
             PaletteAction::StopActiveThread => self.stop_active_thread(),
@@ -1552,6 +1675,17 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return handled;
     }
 
+    if (s.model_picker_open || s.side_chat_model_picker_thread.is_some())
+        && crate::ui::composer::handle_model_picker_shortcut(
+            s,
+            s.side_chat_model_picker_thread.clone().as_deref(),
+            ev,
+            tx,
+        )
+    {
+        return true;
+    }
+
     if ev.key == Key::Escape {
         if s.toolbar_env_menu_open || s.draft_hero_env_menu_open {
             s.toolbar_env_menu_open = false;
@@ -1644,6 +1778,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dismiss_composer_menu();
             return true;
         }
+        if s.speech_listening {
+            s.stop_dictation();
+            return true;
+        }
         if s.thread_card_popover && !s.thread_card_fits.get() {
             s.close_thread_card_popover();
             return true;
@@ -1669,12 +1807,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if ev.is_command('b') && ev.mods.alt && s.on_threads_page() {
+    if ev.is_command('b') && ev.mods.alt && !ev.mods.shift {
         s.toggle_right_panel();
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('e') && ev.mods.alt && s.on_threads_page() {
+    if ev.is_command('e') && ev.mods.alt && !ev.mods.shift && s.on_threads_page() {
         s.toggle_right_panel_maximized();
         s.apply_pending_layout_effects(tx);
         return true;
@@ -1687,8 +1825,18 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('d') && ev.mods.shift {
+    if ev.is_command('b') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         s.toggle_thread_workspace_card();
+        return true;
+    }
+    if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if cfg!(target_os = "macos")
+            && s.is_chat_composer_on_screen()
+            && s.can("orchestration:operate")
+            && !tx.key_repeat()
+        {
+            s.toggle_speech_dictation();
+        }
         return true;
     }
     if ev.is_command('d') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
@@ -1696,9 +1844,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if (ev.is_command('i') && ev.mods.alt) || ev.is_command('\\') {
-        s.toggle_right_panel();
-        s.apply_pending_layout_effects(tx);
+    if ev.is_command('j') && ev.mods.shift && !ev.mods.alt {
+        if !tx.key_repeat() {
+            s.toggle_right_panel_browser();
+            s.apply_pending_layout_effects(tx);
+        }
         return true;
     }
     // On macOS `webview::watch_quit_key` takes ⌘Q before it gets here.
@@ -1725,24 +1875,52 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if ev.is_command('w') && !ev.mods.shift && !ev.mods.alt && s.is_terminal_focused() {
-        s.hide_terminal();
-        s.apply_pending_layout_effects(tx);
-        return true;
-    }
-    if s.is_terminal_focused() && !ev.mods.alt {
-        let before = ev.is_command('[') && ev.mods.shift || ev.is_command('{');
-        let after = ev.is_command(']') && ev.mods.shift || ev.is_command('}');
-        let new = ev.is_command('t') && !ev.mods.shift;
-        if new {
-            s.new_terminal();
-        } else if before || after {
-            s.cycle_terminal(after);
+    if s.is_terminal_focused() {
+        if ev.is_command('w') && !ev.mods.shift && !ev.mods.alt {
+            if !tx.key_repeat() {
+                s.ask_close_active_terminal();
+                s.apply_pending_layout_effects(tx);
+            }
+            return true;
         }
-        if new || before || after {
+        if ev.is_command('n') && !ev.mods.shift && !ev.mods.alt {
+            if !tx.key_repeat() {
+                s.new_terminal();
+                s.apply_pending_layout_effects(tx);
+            }
+            return true;
+        }
+        let mac_cycle = cfg!(target_os = "macos") && !ev.mods.alt;
+        let non_mac_cycle = !cfg!(target_os = "macos")
+            && ev.mods.ctrl
+            && ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo;
+        let before = (mac_cycle && ((ev.is_command('[') && ev.mods.shift) || ev.is_command('{')))
+            || (non_mac_cycle
+                && (matches!(&ev.key, Key::Command('['))
+                    || matches!(&ev.key, Key::Text(t) if t == "[")));
+        let after = (mac_cycle && ((ev.is_command(']') && ev.mods.shift) || ev.is_command('}')))
+            || (non_mac_cycle
+                && (matches!(&ev.key, Key::Command(']'))
+                    || matches!(&ev.key, Key::Text(t) if t == "]")));
+        if before || after {
+            s.cycle_terminal(after);
             s.apply_pending_layout_effects(tx);
             return true;
         }
+    }
+    if ev.is_command('t')
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && !s.is_terminal_focused()
+        && s.on_threads_page()
+        && s.is_right_panel_open()
+    {
+        if !tx.key_repeat() && !s.right_panel_add_menu_open {
+            crate::ui::native_menus::open_right_panel_add_menu(s, tx);
+        }
+        return true;
     }
     if ev.is_command('w')
         && !ev.mods.shift
@@ -1758,11 +1936,23 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('k') {
+    if ev.is_command('k') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            s.copy_active_pr_number(Some(tx));
+        }
+        return true;
+    }
+    if ev.is_command('k') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         s.open_modal(ActiveModal::CommandPalette);
         return true;
     }
-    if ev.is_command('p') && ev.mods.shift && !s.is_terminal_focused() {
+    if ev.is_command('c') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            s.copy_active_reference(Some(tx));
+        }
+        return true;
+    }
+    if ev.is_command('p') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.on_threads_page() {
             s.toggle_pin_active_thread();
         }
@@ -1870,19 +2060,51 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.apply_pending_layout_effects(tx);
             return true;
         }
-    }
-    if ev.is_command('s') && ev.mods.alt && !ev.mods.shift && !s.is_terminal_focused()
-        && s.active_tab == WorkspaceTab::Chat
-            && s.can("orchestration:operate")
-        {
-            if !s.stash_current_composer_draft() && !s.composer_stashes.is_empty() {
-                s.toggle_composer_stash_menu();
+        if ev.mods.shift && !tx.key_repeat() {
+            if s.is_active_thread_draft_hero() {
+                if s.active_thread()
+                    .is_some_and(|t| s.draft_thread_uses_worktree(&t.id))
+                {
+                    s.toggle_draft_base_menu(tx);
+                    return true;
+                }
+            } else if s.is_chat_composer_on_screen()
+                && s.active_thread().is_some()
+                && (s.thread_workspace_card_open || s.thread_card_popover)
+            {
+                crate::ui::native_menus::open_workspace_card_menu(s, ThreadCardMenu::Branch, tx);
+                return true;
             }
-            return true;
         }
-    if ev.is_command('m') && ev.mods.shift && !s.is_terminal_focused() {
+    }
+    if ev.is_command('m') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.is_chat_composer_on_screen() {
             s.toggle_model_picker();
+        }
+        return true;
+    }
+    if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if s.is_chat_composer_on_screen() && !tx.key_repeat() {
+            s.toggle_model_picker();
+        }
+        return true;
+    }
+    if ev.is_command('h') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if s.is_chat_composer_on_screen() && !tx.key_repeat() {
+            s.open_modal(ActiveModal::Connect);
+        }
+        return true;
+    }
+    if ev.is_command('x') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if s.is_active_thread_draft_hero() && !tx.key_repeat() {
+            s.toggle_draft_thread_worktree();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ev.is_command('a') && ev.mods.alt && !ev.mods.shift && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            s.open_customize_settings();
         }
         return true;
     }
@@ -1906,13 +2128,26 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_in_editor(None);
         return true;
     }
-    if ((ev.is_command('[') && ev.mods.shift) || ev.is_command('{')) && !s.is_terminal_focused() {
+    if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+        let delta = if ev.mods.shift { -1 } else { 1 };
+        if s.select_adjacent_thread(delta) {
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ((ev.is_command('[') && ev.mods.shift) || ev.is_command('{'))
+        && !ev.mods.alt
+        && !s.is_terminal_focused()
+    {
         if s.select_adjacent_thread(-1) {
             s.apply_pending_layout_effects(tx);
         }
         return true;
     }
-    if ((ev.is_command(']') && ev.mods.shift) || ev.is_command('}')) && !s.is_terminal_focused() {
+    if ((ev.is_command(']') && ev.mods.shift) || ev.is_command('}'))
+        && !ev.mods.alt
+        && !s.is_terminal_focused()
+    {
         if s.select_adjacent_thread(1) {
             s.apply_pending_layout_effects(tx);
         }
@@ -1930,6 +2165,22 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if ev.key == Key::Enter
+        && !ev.mods.alt
+        && !s.is_terminal_focused()
+        && s.is_chat_composer_on_screen()
+        && ((ev.mods.cmd && ev.mods.shift)
+            || (ev.mods.ctrl
+                && !ev.mods.cmd
+                && !ev.mods.shift
+                && (cfg!(target_os = "macos") || !s.composer.focused || s.composer_is_empty())))
+        && !s.active_queued_runs().is_empty()
+    {
+        if !tx.key_repeat() && s.steer_first_queued_run() {
+            tx.scroll_to_bottom(s.active_timeline_scroll_key());
+        }
+        return true;
+    }
     if ev.mods.ctrl && ev.mods.shift && !ev.mods.cmd && !s.is_terminal_focused() {
         let delta = match &ev.key {
             Key::Command(',' | '<') => Some(-1),
@@ -1944,18 +2195,32 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if s.active_tab == WorkspaceTab::Usage && !s.search.focused && !s.composer.focused {
-        if ev.mods.alt && !ev.mods.shift {
-            for (key, window) in [
-                ('1', UsageWindow::Past24h),
-                ('2', UsageWindow::Days7),
-                ('3', UsageWindow::Days30),
-                ('4', UsageWindow::Days90),
-            ] {
-                if ev.is_command(key) {
-                    s.set_usage_window(window);
-                    return true;
-                }
+        let period = if ev.mods.shift && !ev.mods.alt {
+            if ev.is_command('1') || ev.is_command('!') {
+                Some(UsageWindow::Past24h)
+            } else if ev.is_command('2') || ev.is_command('@') {
+                Some(UsageWindow::Days7)
+            } else if !cfg!(target_os = "macos") && (ev.is_command('3') || ev.is_command('#')) {
+                Some(UsageWindow::Days30)
+            } else if !cfg!(target_os = "macos") && (ev.is_command('4') || ev.is_command('$')) {
+                Some(UsageWindow::Days90)
+            } else {
+                None
             }
+        } else if cfg!(target_os = "macos") && ev.mods.alt && !ev.mods.shift {
+            if ev.is_command('3') {
+                Some(UsageWindow::Days30)
+            } else if ev.is_command('4') {
+                Some(UsageWindow::Days90)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(window) = period {
+            s.set_usage_window(window);
+            return true;
         }
         if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt
             && let Key::Text(ref ch) = ev.key
@@ -1971,17 +2236,17 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
     }
-    if ev.is_command('n') && ev.mods.alt {
+    if ev.is_command('n') && ev.mods.alt && !ev.mods.shift && !s.is_terminal_focused() {
         s.start_new_draft_thread_for_project(None, true);
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('n') {
+    if ev.is_command('n') && !ev.mods.alt && !s.is_terminal_focused() {
         s.start_new_draft_thread();
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('j') && s.on_threads_page() {
+    if ev.is_command('j') && !ev.mods.shift && !ev.mods.alt && s.on_threads_page() {
         s.toggle_terminal();
         s.apply_pending_layout_effects(tx);
         return true;
@@ -2008,9 +2273,39 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply_pending_layout_effects(tx);
         return true;
     }
-    if ev.is_command('s') && s.is_files_visible() && s.file_editing && s.file_dirty {
-        s.save_editing_file();
-        return true;
+    if ev.is_command('s') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
+        if s.is_files_visible()
+            && s.file_editing
+            && (s.file_editor.focused || (s.file_dirty && !s.composer.focused))
+        {
+            if s.file_dirty {
+                s.save_editing_file();
+            }
+            return true;
+        }
+        let in_other_editable = s.search.focused
+            || s.file_search_query.focused
+            || s.file_editor.focused
+            || s.thread_find_query.focused
+            || s.files_find.query.focused
+            || s.diff_find.query.focused
+            || s.is_typing_diff_note()
+            || s.custom.is_typing()
+            || s.side_chat_composers.values().any(|e| e.focused)
+            || s.citation_editor.is_some()
+            || s.editing_queued_run.is_some();
+        if s.active_tab == WorkspaceTab::Chat
+            && s.can("orchestration:operate")
+            && !in_other_editable
+        {
+            if !tx.key_repeat()
+                && !s.stash_current_composer_draft()
+                && !s.composer_stashes.is_empty()
+            {
+                s.toggle_composer_stash_menu();
+            }
+            return true;
+        }
     }
     if s.panel_letters_active()
         && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt)

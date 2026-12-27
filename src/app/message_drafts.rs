@@ -110,7 +110,7 @@ pub(super) fn text_above(text: String, below: &str) -> String {
 }
 
 impl AppState {
-    pub(super) fn composer_is_empty(&self) -> bool {
+    pub(crate) fn composer_is_empty(&self) -> bool {
         self.composer.text.trim().is_empty()
             && self.composer_attachments.is_empty()
             && self.composer_context_threads.is_empty()

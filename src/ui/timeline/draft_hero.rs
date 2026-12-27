@@ -395,7 +395,7 @@ fn workspace_mode(worktree: bool, k: &Kit) -> El {
                 }),
             key,
             help,
-            None,
+            Some("⇧⌘X"),
             Placement::Bottom,
         )
     };
@@ -626,7 +626,7 @@ fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
                 .child(icon(&ICON_CHEVRON_DOWN, 12.0).color(c.icon_muted)),
             "draft-hero-base-branch-btn",
             format!("Base branch · {base}"),
-            None,
+            Some("⇧⌘G"),
             Placement::Bottom,
         ));
     }

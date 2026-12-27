@@ -503,13 +503,13 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
 
     let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
         // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
-        // Command Palette (⌘K) + Thread Details card (⇧⌘D) + Terminal drawer (⌘J) + Tabbed Right Panel (⌘\).
+        // Command Palette (⌘K) + Thread Details card (⇧⌘B) + Terminal drawer (⌘J) + Tabbed Right Panel (⌥⌘B).
         let card_toggle = has_card.then(|| {
             toolbar_icon_btn(
                 "thread-card-toggle",
                 &ICON_DOCK_CARD,
                 "Toggle thread details",
-                "⇧⌘D",
+                "⇧⌘B",
                 card_shown,
                 false,
                 |s: &mut AppState| s.toggle_thread_workspace_card(),
@@ -585,7 +585,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                     &theme::ICON_DIFF,
                     "Diff",
                     "toolbar-diff",
-                    "⌘5",
+                    "⌘D",
                     diff_selected,
                 ))
                 .child(action(
@@ -683,7 +683,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                         "inspector-toggle",
                         &INSPECTOR,
                         "Toggle right panel",
-                        "⌘\\",
+                        "⌥⌘B",
                         right_panel_open,
                         false,
                         |s: &mut AppState, tx: &mut Tx| {

@@ -170,45 +170,53 @@ cargo run -- --snap /tmp/r3-draft.png --size 940x620 --scale 1 --scene draft-nar
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘K` | Search commands, threads, pull requests, and issues. Start with `>` for commands only. |
+| `⌘K` | Search commands, threads, pull requests, and issues. Start with `>` for commands only. (Clears the terminal while one has the keyboard.) |
 | `⌘P` | Open a file by its name. `main.rs:12` goes to line 12. |
 | `Tab` / `⇧Tab` | Change filters in the command palette |
-| `⌘N` | Start a draft in the current project |
+| `⌘N` / `⇧⌘N` | Start a draft in the current project (`⌘N` opens a new terminal while one has the keyboard) |
 | `⇧⌘O` | Choose a project for a new thread. Search by name or folder path. |
 | `⌥⌘N` | Start a draft in the server’s scratch folder, when available |
 | `⇧⌘F` | Search threads and messages. Use `↑` / `↓` to select a result and `↩` to open it. |
 | `⌘F` | Search Settings, pull requests and issues, or focused or maximized Files or Diff. Otherwise find in the current thread. |
-| `⌘G` / `⇧⌘G` | Next / previous match in thread, file, or diff Find |
-| `⇧⌘M` | Choose a model and reasoning effort |
-| `Ctrl+Shift+,` / `Ctrl+Shift+.` | Step reasoning effort down / up |
+| `⌘G` / `⇧⌘G` | Next / previous match in thread, file, or diff Find (`⇧⌘G` opens the branch picker when Find isn’t open) |
+| `⇧⌘M` / `⇧⌘E` | Choose a model and reasoning effort (`⇧⌘↑` / `⇧⌘↓` switch providers, `⌘1`–`⌘9` jump to a model while open) |
+| `⌃⇧,` / `⌃⇧.` | Step reasoning effort down / up |
 | `#` | Mention a pull request in the composer |
 | `⇧⌘A` | Switch between Build and Plan |
-| `⇧⌘↩` | Queue a message after the current run |
+| `⌘↩` | Queue a message after the current run |
+| `⇧⌘↩` / `⌃↩` | Steer or start the first queued message |
+| `⌥↑` | Edit the last queued message from the start of the composer |
+| `⌘S` | Stash the current draft (or save open file edits while editing in Files) |
+| `⇧⌘D` | Start or stop voice dictation |
+| `⇧⌘X` | Switch a draft between Local and Worktree |
+| `⇧⌘H` | Switch environment |
+| `⇧⌘C` / `⇧⌘K` | Copy the active PR, issue, browser URL, file path, or thread ID / copy the active PR `#number` |
 | `⌘1` / `⌘2` / `⌘3` | Threads / Pull Requests and Issues / Automations |
-| `⌘4` / `⌘5` / `⌘6` | Usage / Diff / Files |
-| `⌥⌘1` / `⌥⌘2` / `⌥⌘3` / `⌥⌘4` | Usage range of 24 hours / 7 days / 30 days / 90 days |
+| `⌘4` (`⌘U`) / `⌘5` (`⌘D`) / `⌘6` | Usage / Diff / Files |
+| `⇧⌘1` / `⇧⌘2` / `⌥⌘3` / `⌥⌘4` | Usage range of 24 hours / 7 days / 30 days / 90 days |
 | `C` / `T` / `A` / `L` | Usage cost / tokens / activity / limits |
-| `⌘S` | Save open file edits |
-| `⌘J` | Toggle Terminal Drawer |
-| `⌘T` | New terminal, while one has the keyboard |
-| `⇧⌘[` / `⇧⌘]` | Previous / next terminal, while one has the keyboard. Otherwise the previous / next thread. |
+| `⌘J` / `⇧⌘J` | Toggle Terminal Drawer / Toggle Browser Panel |
+| `⌘N` / `⌘W` / `⌘K` | New / close / clear terminal, while one has the keyboard |
+| `⇧⌘[` / `⇧⌘]` (`⌃⇧Tab` / `⌃Tab`) | Previous / next terminal while one has the keyboard, otherwise previous / next thread |
 | `⌘`-click | Open the web address or file under the pointer in a terminal |
 | `⌘L` / `⌘R` / `⇧⌘R` | Go to the address / reload / reload without the cache, while the browser has the keyboard |
-| `⌘[` / `⌘]` | Back / forward in the browser |
-| `⌘T` / `⌘W` / `⇧⌘[` / `⇧⌘]` | New / close / previous / next browser tab, while the browser has the keyboard |
+| `⌘[` / `⌘]` | Back / forward in the browser (or between visited threads) |
+| `⌘T` / `⌘W` / `⇧⌘[` / `⇧⌘]` | New / close / previous / next browser tab, while the browser has the keyboard (`⌘T` opens the right-panel `+` menu when unfocused) |
 | `⇧Esc` | From a web page back to the composer |
-| `⌘B` | Toggle the thread list or bold selected text in the composer |
+| `⌘B` | Toggle the thread list or bold selected text in the composer (`⌘I` italic, `⌘E` inline code) |
+| `⌥⌘B` / `⌥⌘E` | Toggle / maximize the right panel |
+| `⇧⌘B` | Toggle thread details card |
+| `⇧⌘T` | Reopen the last closed right-panel tab |
+| `D` / `F` / `P` / `L` / `S` / `T` / `B` / `G` | Open a side panel while the panel list is showing |
 | `J` / `K` | Next / previous pull request |
 | `↩` | Write the agent's prompt for the open pull request, for you to send |
 | `⌘↩` | Start an agent on the open pull request in the background (when reviewing someone else’s PR, the prompt asks the agent to post review comments and submit a review on GitHub) |
-| `⌘\` / `⌥⌘I` | Toggle the right panel |
-| `D` / `F` / `P` / `L` / `S` / `T` / `B` / `G` | Open a side panel while the panel list is showing |
+| `⇧⌘P` / `⇧⌘S` / `⇧⌘U` | Pin / settle / mark the active thread unread or read |
 | `⌥⌘↑` / `⌥⌘↓` | Move the selected thread up or down in the sidebar |
-| `⇧⌘U` | Mark the active thread unread or read |
 | `⇧⌘I` | Open Approvals Inbox (everything waiting on you across threads) |
-| `⇧⌘,` | Connect / Switch Environment |
-| `⌘,` | Settings, Providers & Access Control |
+| `⇧⌘,` / `⌘,` | Connect / Switch Environment / Settings |
+| `⌥⌘A` / `⌥⇧⌘A` | Open Themes & Customizations / switch between light and dark |
 | `⌥⇧⌘U` | Turn your customizations off and on again |
-| `Esc` | Clear Settings search or close the active dialog or overlay |
+| `Esc` | Stop voice dictation, clear Settings search, or close the active dialog or overlay |
 | `Esc ×2` | Stop the current run with an empty composer |
 | `⌘Z` / `⌘↩` | Undo the last stroke / save the annotation in the image editor |

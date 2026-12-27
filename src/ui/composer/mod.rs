@@ -3,7 +3,7 @@
 mod model_picker;
 mod popovers;
 
-pub use model_picker::side_chat_model_picker_popover;
+pub use model_picker::{handle_model_picker_shortcut, side_chat_model_picker_popover};
 
 pub(super) use model_picker::*;
 use popovers::*;
@@ -1043,16 +1043,45 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                     _ => {}
                 }
             }
-            // ⇧⌘Enter queues behind the active run when busy.
-            if ev.key == Key::Enter && ev.mods.cmd && ev.mods.shift && !ev.mods.alt {
-                if s.queue_composer_message() {
+            // ⌥↑ at caret start edits the last queued message (`thread.editQueuedMessage`).
+            if ev.key == Key::Up
+                && ev.mods.alt
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.shift
+                && s.composer.anchor == 0
+                && s.composer.focus == 0
+                && !tx.key_repeat()
+                && s.edit_last_queued_run()
+            {
+                s.apply_pending_layout_effects(tx);
+                return true;
+            }
+            // ⇧⌘↩ and ⌃↩ steer or start the first queued message (`thread.steerQueuedMessage`).
+            if ev.key == Key::Enter
+                && !ev.mods.alt
+                && ((ev.mods.cmd && ev.mods.shift)
+                    || (ev.mods.ctrl
+                        && !ev.mods.cmd
+                        && !ev.mods.shift
+                        && (cfg!(target_os = "macos") || s.composer_is_empty())))
+            {
+                if !tx.key_repeat() && s.steer_first_queued_run() {
                     tx.scroll_to_bottom(s.active_timeline_scroll_key());
                 }
                 return true;
             }
-            // ⌘Enter sends immediately even from inside a list, quote, or code block.
+            // ⌘↩ queues behind the active run when busy (`composer.sendAlternate`), or sends
+            // immediately when idle (even from inside a list, quote, or code block).
             if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
-                if s.submit_composer() {
+                let queue_instead = s.active_thread().is_some_and(ThreadShell::is_busy)
+                    && s.editing_queued_run.is_none();
+                let sent = if queue_instead {
+                    s.queue_composer_message()
+                } else {
+                    s.submit_composer()
+                };
+                if sent {
                     tx.scroll_to_bottom(s.active_timeline_scroll_key());
                 }
                 return true;
@@ -1246,7 +1275,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                     .build(k),
                 "composer-mic-btn",
                 "Voice dictation (macOS Speech)",
-                None,
+                Some("⇧⌘D"),
                 Placement::Top,
             ));
         }
@@ -1256,14 +1285,14 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 IconButton::new(&ICON_STASH)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Large)
-                    .label("Stash draft (⌘⌥S)")
+                    .label("Stash draft (⌘S)")
                     .on_press(|s: &mut AppState| {
                         s.stash_current_composer_draft();
                     })
                     .build(k),
                 "composer-stash-btn",
                 "Stash draft",
-                Some("⌘⌥S"),
+                Some("⌘S"),
                 Placement::Top,
             ));
         }
@@ -1334,7 +1363,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                         .radius(k.radius.md),
                     "composer-queue-btn",
                     "Send after the current run",
-                    Some("⇧⌘↩"),
+                    Some("⌘↩"),
                     Placement::Top,
                 ));
             }
@@ -2129,7 +2158,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
             if s.handle_thread_list_key(ev) {
                 return true;
             }
-            if ev.mods.shift && !ev.mods.alt && ev.is_command('m') {
+            if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
                 s.toggle_side_chat_model_picker(&tid_key_prev);
                 return true;
             }

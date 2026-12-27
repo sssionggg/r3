@@ -235,30 +235,28 @@ fn annotation_shortcuts_undo_and_save_at_large_text_size() {
 }
 
 #[test]
-fn usage_range_needs_option_and_never_claims_screenshots() {
+fn usage_range_matches_electron_and_never_claims_macos_screenshots() {
     let mut rt = runtime(AppState::new_with_fixtures());
     command(&mut rt, '4', false);
-    for (key, expected) in [
-        ('1', UsageWindow::Past24h),
-        ('2', UsageWindow::Days7),
-        ('3', UsageWindow::Days30),
-        ('4', UsageWindow::Days90),
-    ] {
-        let before = rt.state.usage_window;
+    // ⇧⌘1 -> 24h, ⇧⌘2 -> 7d on every platform.
+    for (key, expected) in [('1', UsageWindow::Past24h), ('2', UsageWindow::Days7)] {
         command(&mut rt, key, true);
-        assert_eq!(rt.state.usage_window, before);
-        assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
-        let mods = rune::Mods {
-            cmd: true,
-            alt: true,
-            ..Default::default()
-        };
-        rt.key(KeyEvent {
-            key: Key::Command(key),
-            mods,
-        });
-        settle(&mut rt);
         assert_eq!(rt.state.usage_window, expected);
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
+    }
+    // On macOS, ⇧⌘3 / ⇧⌘4 stay free for system screenshots; ⌥⌘3 / ⌥⌘4 select 30d / 90d.
+    for (key, expected) in [('3', UsageWindow::Days30), ('4', UsageWindow::Days90)] {
+        if cfg!(target_os = "macos") {
+            let before = rt.state.usage_window;
+            command(&mut rt, key, true);
+            assert_eq!(rt.state.usage_window, before);
+            rt.key(key_ev(Key::Command(key), true, false, true));
+            settle(&mut rt);
+        } else {
+            command(&mut rt, key, true);
+        }
+        assert_eq!(rt.state.usage_window, expected);
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
     }
 }
 

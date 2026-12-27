@@ -165,7 +165,7 @@ fn new_terminals_get_a_free_number_and_keys_move_between_them() {
     assert_eq!(asked(&sent), ["attach term-2, restart"]);
     assert_eq!(tabs(&rt.state), ["term-1", "[term-2]", "term-3"]);
 
-    command(&mut rt, 't', false);
+    command(&mut rt, 'n', false);
     assert_eq!(asked(&sent), ["attach term-4, restart"]);
     command(&mut rt, ']', true);
     assert_eq!(tabs(&rt.state)[0], "[term-1]", "from the last to the first");

@@ -328,7 +328,7 @@ fn bench_heavy_workspace() {
     // D. Hover tooltip toggle (100 frames)
     bench_frames("D. Toolbar hover tooltip (100 frames)", &mut rt, &mut t, 100, |i, s, _| {
         if i % 2 == 0 {
-            s.show_tooltip("inspector-toggle", "Toggle right panel", Some("⌘\\"), Placement::Bottom);
+            s.show_tooltip("inspector-toggle", "Toggle right panel", Some("⌥⌘B"), Placement::Bottom);
         } else {
             s.hide_tooltip("inspector-toggle");
         }

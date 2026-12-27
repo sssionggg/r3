@@ -372,6 +372,10 @@ impl AppState {
             self.pop_out_thread(&tid, tx);
             dirty = true;
         }
+        if let Some(copied) = self.pending_copy.take() {
+            tx.copy(copied);
+            dirty = true;
+        }
         // A row can only be scrolled to while the tree is on screen, not under search results.
         let files_visible = self.is_files_visible();
         if !self.showing_file_search() && files_visible {
@@ -4930,6 +4934,47 @@ impl AppState {
     pub fn terminal_handle_key(&mut self, ev: &KeyEvent) -> bool {
         if self.active_modal != ActiveModal::None || !self.can("terminal:operate") {
             return false;
+        }
+        // Leave `⌃Tab` / `⌃⇧Tab` (thread switching) and non-Mac `⌃⌥[` / `⌃⌥]` (terminal cycling)
+        // to the window handler, matching Electron's `ThreadTerminalDrawer`.
+        if ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt {
+            return false;
+        }
+        if !cfg!(target_os = "macos")
+            && ev.mods.ctrl
+            && ev.mods.alt
+            && !ev.mods.shift
+            && !ev.mods.logo
+            && (matches!(&ev.key, Key::Command('[' | ']'))
+                || matches!(&ev.key, Key::Text(s) if matches!(s.as_str(), "[" | "]")))
+        {
+            return false;
+        }
+        if cfg!(target_os = "macos")
+            && ev.mods.cmd
+            && !ev.mods.ctrl
+            && !ev.mods.alt
+            && !ev.mods.shift
+        {
+            let special: Option<&[u8]> = if ev.is_command('k') {
+                Some(b"\x0c")
+            } else if ev.key == Key::Backspace {
+                Some(b"\x15")
+            } else if ev.key == Key::Left && !self.terminal_vt.is_alt_screen() {
+                Some(b"\x01")
+            } else if ev.key == Key::Right && !self.terminal_vt.is_alt_screen() {
+                Some(b"\x05")
+            } else {
+                None
+            };
+            if let Some(bytes) = special {
+                self.terminal_vt.clear_selection();
+                if self.terminal_vt.snapshot().scrollbar.is_scrolled_up() {
+                    self.terminal_vt.scroll_to_bottom();
+                }
+                self.terminal_write_bytes(bytes);
+                return true;
+            }
         }
         if ev.mods.cmd || ev.mods.logo {
             return false;

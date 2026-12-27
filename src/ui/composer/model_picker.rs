@@ -510,6 +510,143 @@ fn select_provider(s: &mut AppState, id: &str, prefix: &str, tx: &mut Tx) {
     tx.focus(format!("{prefix}model-picker-search"), false);
 }
 
+fn active_provider_rail<'a>(
+    s: &'a AppState,
+    usable_providers: &[&'a crate::protocol::ServerProvider],
+) -> &'a str {
+    if s.model_picker_provider.is_empty() {
+        usable_providers
+            .first()
+            .map(|p| p.instance_id.as_str())
+            .unwrap_or("favorites")
+    } else {
+        s.model_picker_provider.as_str()
+    }
+}
+
+fn visible_model_choices(s: &AppState) -> Vec<ModelSelection> {
+    let usable_providers: Vec<_> = s
+        .providers
+        .iter()
+        .filter(|p| p.is_usable() && !p.models.is_empty())
+        .collect();
+    let query = s.model_picker_search.text.trim().to_ascii_lowercase();
+    let query_terms: Vec<&str> = query.split_whitespace().collect();
+    let is_searching = !query_terms.is_empty();
+    let active_rail = active_provider_rail(s, &usable_providers);
+
+    let mut primary = Vec::new();
+    let mut legacy = Vec::new();
+    for prov in &usable_providers {
+        for m in &prov.models {
+            if is_searching {
+                let prov_label = prov.label();
+                if !query_terms.iter().all(|term| {
+                    crate::app::contains_ignore_ascii_case(&m.name, term)
+                        || crate::app::contains_ignore_ascii_case(&m.slug, term)
+                        || crate::app::contains_ignore_ascii_case(prov_label, term)
+                }) {
+                    continue;
+                }
+            } else if active_rail == "favorites" {
+                if !s.is_model_favorite(&prov.instance_id, &m.slug) {
+                    continue;
+                }
+            } else if prov.instance_id != active_rail {
+                continue;
+            }
+            let sel = ModelSelection::new(&prov.instance_id, &m.slug);
+            if m.is_legacy.unwrap_or(false) && !is_searching && active_rail != "favorites" {
+                legacy.push(sel);
+            } else {
+                primary.push(sel);
+            }
+        }
+    }
+    if s.model_picker_show_legacy {
+        primary.extend(legacy);
+    }
+    primary
+}
+
+fn apply_model_choice(
+    s: &mut AppState,
+    target_tid: Option<&str>,
+    choice: ModelSelection,
+    tx: &mut Tx,
+) {
+    let Some(id) = target_tid
+        .map(str::to_owned)
+        .or_else(|| s.selected_thread.clone())
+    else {
+        return;
+    };
+    s.set_thread_model(&id, choice.clone());
+    if s.thread_by_id(&id).is_some_and(|t| {
+        t.model_selection.model == choice.model
+            && t.model_selection.provider_label() == choice.provider_label()
+    }) {
+        s.close_model_picker(tx);
+    }
+}
+
+/// Handles Electron model-picker shortcuts while the picker is open:
+/// - `⇧⌘↑` / `⇧⌘↓`: previous / next provider in the left rail (`modelPicker.previousProvider` / `nextProvider`)
+/// - `⌘1`–`⌘9`: jump directly to the N-th visible model (`modelPicker.jump.1..9`)
+/// - `⇧⌘M` / `⇧⌘E`: close the picker
+pub fn handle_model_picker_shortcut(
+    s: &mut AppState,
+    target_tid: Option<&str>,
+    ev: &rune::KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    let kp = if target_tid.is_some() { "sc-" } else { "" };
+    if matches!(ev.key, Key::Up | Key::Down)
+        && ev.mods.cmd
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+    {
+        if !tx.key_repeat() {
+            let usable: Vec<_> = s
+                .providers
+                .iter()
+                .filter(|p| p.is_usable() && !p.models.is_empty())
+                .collect();
+            let mut rail_ids: Vec<String> = Vec::with_capacity(1 + usable.len());
+            rail_ids.push("favorites".to_owned());
+            for prov in &usable {
+                rail_ids.push(prov.instance_id.clone());
+            }
+            if !rail_ids.is_empty() {
+                let current_id = active_provider_rail(s, &usable);
+                let cur = rail_ids.iter().position(|id| id == current_id).unwrap_or(0);
+                let delta = if ev.key == Key::Up { -1 } else { 1 };
+                let next = crate::app::step_selection(cur, rail_ids.len(), delta);
+                select_provider(s, &rail_ids[next], kp, tx);
+            }
+        }
+        return true;
+    }
+    if !ev.mods.shift
+        && !ev.mods.alt
+        && !(cfg!(target_os = "macos") && ev.mods.ctrl)
+        && let Some(digit) = (1..=9).find(|&i| ev.is_command((b'0' + i) as char))
+    {
+        if !tx.key_repeat()
+            && let Some(choice) = visible_model_choices(s).into_iter().nth((digit - 1) as usize)
+        {
+            apply_model_choice(s, target_tid, choice, tx);
+        }
+        return true;
+    }
+    if (ev.is_command('m') || ev.is_command('e')) && ev.mods.shift && !ev.mods.alt {
+        s.close_model_picker(tx);
+        return true;
+    }
+    false
+}
+
 pub(super) fn render_model_picker_popover(
     s: &AppState,
     target_tid: Option<&str>,
@@ -1038,6 +1175,9 @@ pub(super) fn render_model_picker_popover(
                     tx.scroll_to_y(format!("{kp}model-picker-list"), 0.0);
                 })
                 .on_key_preview(move |s: &mut AppState, ev, tx| {
+                    if handle_model_picker_shortcut(s, target.as_deref(), ev, tx) {
+                        return true;
+                    }
                     match ev.key {
                         Key::Up | Key::Down if count != 0 => {
                             let delta = if ev.key == Key::Up { -1 } else { 1 };
@@ -1048,21 +1188,11 @@ pub(super) fn render_model_picker_popover(
                         Key::Enter => {
                             if !tx.key_repeat()
                                 && let Some(choice) = &enter_choice
-                                && let Some(id) =
-                                    target.clone().or_else(|| s.selected_thread.clone())
                             {
-                                s.set_thread_model(&id, choice.clone());
-                                if s.thread_by_id(&id).is_some_and(|t| {
-                                    t.model_selection.model == choice.model
-                                        && t.model_selection.provider_label()
-                                            == choice.provider_label()
-                                }) {
-                                    s.close_model_picker(tx);
-                                }
+                                apply_model_choice(s, target.as_deref(), choice.clone(), tx);
                             }
                         }
                         Key::Escape => s.close_model_picker(tx),
-                        _ if ev.mods.shift && ev.is_command('m') => s.close_model_picker(tx),
                         _ => return false,
                     }
                     true
