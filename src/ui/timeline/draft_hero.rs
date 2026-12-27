@@ -9,8 +9,7 @@ use crate::ui::sidebar::project_monogram_badge;
 use crate::ui::theme::{
     ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_MONITOR, ICON_SEARCH,
     CONTROL_H_LG, CONTROL_H_MD, ICON_SHIELD, SCROLL_FADE, close_icon_btn, h_rule, icon_tooltip,
-    menu_option_row, pill_segment,
-    pill_track, pr_look, selection_fill,
+    menu_option_row, pill_segment, pill_track, pr_look, selection_fill, status_dot,
 };
 
 type DraftBasePrRow = (u64, String, String, String, String, bool);
@@ -542,7 +541,22 @@ pub fn mount_draft_hero_env_popover(s: &AppState, k: &Kit, layer: &mut Vec<El>) 
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.switch_draft_environment(&eid);
                 s.apply_pending_layout_effects(tx);
-            }),
+            })
+            .child(status_dot(c.success.fg))
+            .child(
+                text(env.label)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(if active {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if active { c.text_strong } else { c.text_base })
+                    .truncate(),
+            )
+            .children(active.then(|| icon(&ICON_CHECK, 12.0).color(c.bg_accent))),
         );
     }
     Popover::new("draft-hero-env-popover")

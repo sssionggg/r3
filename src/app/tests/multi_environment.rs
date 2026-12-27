@@ -838,6 +838,11 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     assert!(shows(&rt, "draft-hero-env-label"));
     click(&mut rt, "draft-hero-env-label");
     assert!(shows(&rt, &format!("draft-hero-env-opt/{LOCAL_ID}")));
+    assert!(shows(&rt, &format!("draft-hero-env-opt/{STUDIO_ID}")));
+    assert!(
+        shows_text(&rt, "Dev MacBook Pro") && shows_text(&rt, "Build Mac Studio"),
+        "Run new thread on popover must render visible environment labels inside each row"
+    );
     click(&mut rt, &format!("draft-hero-env-opt/{LOCAL_ID}"));
     assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
     assert!(rt.state.is_active_thread_draft_hero());
