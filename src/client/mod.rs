@@ -19,6 +19,7 @@ pub(crate) use worker::build_launch_workspace_strategy;
 
 use std::collections::{HashMap, HashSet};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,16 +56,23 @@ pub struct ServerBridge {
 impl ServerBridge {
     /// A bridge for the server that is open in the app.
     pub fn spawn() -> Self {
-        Self::spawn_following(false)
+        Self::spawn_with_mode(false, false)
     }
 
-    /// A bridge that only follows a server's list of threads, for one that isn't open. It takes
-    /// changes to threads as well, and nothing else.
+    /// A full bridge for a simultaneously connected background environment: subscribes to config,
+    /// shell, PR refreshes, terminals, and browser, while skipping initial thread preload and using
+    /// a relaxed idle socket read timeout until focused.
+    #[cfg(not(test))]
+    pub fn spawn_background() -> Self {
+        Self::spawn_with_mode(false, true)
+    }
+
+    #[cfg(test)]
     pub fn follow_threads() -> Self {
-        Self::spawn_following(true)
+        Self::spawn_with_mode(true, false)
     }
 
-    fn spawn_following(only_threads: bool) -> Self {
+    fn spawn_with_mode(only_threads: bool, background: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCommand>();
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>();
         let (wake_tx, wake_rx) = socket_wake_pair();
@@ -72,7 +80,11 @@ impl ServerBridge {
         let waker: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let worker_waker = Arc::clone(&waker);
 
-        let sink = EventSink { only_threads, ..EventSink::new(event_tx, worker_waker) };
+        let sink = EventSink {
+            only_threads,
+            background,
+            ..EventSink::new(event_tx, worker_waker)
+        };
 
         let worker = thread::Builder::new()
             .name("t3-rune-net".to_owned())
@@ -285,6 +297,8 @@ pub(super) enum PendingRpc {
     GuestShareCreated { thread_id: String },
     CloseGuestShare { thread_id: String },
     PeerLinks,
+    LinkPeerEnvironment { request_id: u64 },
+    UnlinkPeerEnvironment { environment_id: String },
     PullRequests {
         state: String,
         project_id: Option<String>,
@@ -365,11 +379,19 @@ pub(super) struct Session {
     pub(super) base_url: String,
     pub(super) ws_base_url: Option<String>,
     pub(super) environment_id: String,
+    pub(super) peer_link_pairing_codes: bool,
+    pub(super) connection_method: &'static str,
+    pub(super) routes: Vec<ConnectRouteTarget>,
+    pub(super) active_route_id: Option<String>,
+    pub(super) refused_route_ids: Vec<String>,
+    pub(super) asset_download_gen: Arc<AtomicU64>,
     pub(super) auth: SessionAuth,
     pub(super) agent: ureq::Agent,
     pub(super) ws: Option<WebSocket<MaybeTlsStream<TcpStream>>>,
     /// Only the list of threads is followed.
     pub(super) only_threads: bool,
+    /// Full session currently running in the background (unfocused environment).
+    pub(super) background: bool,
     pub(super) next_req_id: u64,
     pub(super) config_sub_id: Option<String>,
     pub(super) config_sub_can_fallback_deltas: bool,
@@ -393,6 +415,7 @@ pub(super) struct Session {
     pub(super) watched_commands: HashMap<String, WatchedCommand>,
     pub(super) terminal_sub_id: Option<String>,
     pub(super) terminal_target: Option<(String, String)>,
+    pub(super) last_terminal_attach: Option<TerminalAttach>,
     /// The list of all threads' terminals.
     pub(super) terminals_sub_id: Option<String>,
     /// Whether the server runs a browser.
@@ -535,6 +558,8 @@ impl Session {
         self.last_activity_at = now;
         self.ws_read_timeout = if self.only_threads {
             Duration::from_millis(100)
+        } else if self.background {
+            Duration::from_millis(50)
         } else {
             Duration::from_millis(5)
         };
@@ -547,11 +572,29 @@ impl Session {
     pub(super) fn note_ws_activity(&mut self) {
         self.last_activity_at = Instant::now();
         if !self.only_threads
+            && !self.background
             && self.ws_read_timeout != Duration::from_millis(5)
             && let Some(ws) = self.ws.as_ref()
         {
             set_read_timeout(ws, Duration::from_millis(5));
             self.ws_read_timeout = Duration::from_millis(5);
+        }
+    }
+
+    pub(super) fn set_background_mode(&mut self, background: bool) {
+        self.background = background;
+        let desired = if self.only_threads {
+            Duration::from_millis(100)
+        } else if background {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(5)
+        };
+        if self.ws_read_timeout != desired
+            && let Some(ws) = self.ws.as_ref()
+        {
+            set_read_timeout(ws, desired);
+            self.ws_read_timeout = desired;
         }
     }
 
@@ -982,6 +1025,7 @@ impl Session {
         }
         self.replace_stream(SubSlot::Terminal, "term", "terminal.attach", payload)?;
         self.terminal_target = Some((terminal.thread_id.clone(), terminal.terminal_id.clone()));
+        self.last_terminal_attach = Some(terminal.clone());
         Ok(())
     }
 
@@ -993,6 +1037,7 @@ impl Session {
             .is_some_and(|(thread, terminal)| thread == thread_id && terminal == terminal_id);
         if is_attached {
             self.terminal_target = None;
+            self.last_terminal_attach = None;
             if let Some(old_id) = self.terminal_sub_id.take() {
                 self.interrupt_stream(old_id);
             }
@@ -1163,6 +1208,90 @@ impl Session {
         })
     }
 
+    /// Restores every active stream subscription and resends queued outbox commands onto `self.ws`
+    /// after a reconnect or in-place transport route upgrade/failover.
+    pub(super) fn resubscribe_all_streams(&mut self) {
+        let had_auth_access = self.auth_access_sub_id.take().is_some();
+        let had_workflows = self.workflows_sub_id.take().is_some();
+        let had_scheduled_tasks = self.scheduled_tasks_sub_id.take().is_some();
+        // Clear old-socket stream IDs so `replace_stream` never interrupts dead IDs on the new socket.
+        self.shell_sub_id = None;
+        self.thread_sub_id = None;
+        self.terminal_sub_id = None;
+        self.terminals_sub_id = None;
+        self.pr_refresh_sub_id = None;
+        self.worktree_setup_sub_id = None;
+
+        let _ = self.subscribe_server();
+        if let Some(tid) = self.subscribed_thread_id.clone() {
+            let after_seq = self.thread_sequences.get(&tid).copied();
+            let _ = self.subscribe_thread(&tid, after_seq);
+        }
+        let mut side_tids: Vec<String> = self.desired_side_threads.iter().cloned().collect();
+        for stid in self.side_thread_subs.values() {
+            if !side_tids.iter().any(|existing| existing == stid) {
+                side_tids.push(stid.clone());
+            }
+        }
+        self.side_thread_subs.clear();
+        for stid in side_tids {
+            let after_seq = self.thread_sequences.get(&stid).copied();
+            let _ = self.subscribe_side_thread(&stid, after_seq);
+        }
+        self.rewatch_commands();
+        self.rewatch_repo();
+        if let Some(term) = self.last_terminal_attach.clone() {
+            let _ = self.attach_terminal(&term);
+        }
+        if had_auth_access {
+            let _ = self.subscribe_auth_access();
+        }
+        if had_workflows {
+            let _ = self.subscribe_workflows();
+        }
+        if had_scheduled_tasks {
+            let _ = self.subscribe_scheduled_tasks();
+        }
+        if let Some(wt_tid) = self.worktree_setup_thread_id.clone() {
+            let _ = self.subscribe_worktree_setup(&wt_tid);
+        }
+        self.resend_outbox();
+    }
+
+    /// Seamlessly swaps this live session onto a newly verified transport route for the SAME
+    /// `environment_id` (e.g., Relay -> learned LAN upgrade or LAN -> Relay failover), keeping
+    /// outbox, subscriptions, terminal, browser stream, and user workspace intact!
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn swap_transport_in_place(
+        &mut self,
+        next_agent: ureq::Agent,
+        next_base_url: String,
+        next_ws_base_url: Option<String>,
+        next_auth: SessionAuth,
+        next_ws: WebSocket<MaybeTlsStream<TcpStream>>,
+        next_connection_method: &'static str,
+        next_route_id: String,
+    ) {
+        self.asset_download_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(mut old_ws) = self.ws.take() {
+            set_nonblocking(&old_ws, false);
+            let _ = old_ws.close(None);
+        }
+        self.agent = next_agent;
+        self.base_url = next_base_url;
+        self.ws_base_url = next_ws_base_url;
+        self.auth = next_auth;
+        self.connection_method = next_connection_method;
+        self.active_route_id = Some(next_route_id);
+        self.ws = Some(next_ws);
+        self.reconnect_at = None;
+        self.reconnect_attempts = 0;
+        self.reset_ws_transport_state();
+        self.set_background_mode(self.background);
+        self.renew_browser();
+        self.resubscribe_all_streams();
+    }
+
     pub(super) fn schedule_reconnect(&mut self) {
         // A closed socket cannot deliver an Exit. WsStatus(false) unlocks the cards and scans for retry.
         self.pending_rpcs.retain(|_, rpc| {
@@ -1194,6 +1323,8 @@ pub(super) struct EventSink {
     waker: Arc<Mutex<Option<WakeCallback>>>,
     /// The bridge only follows the list of threads. See [`ServerBridge::follow_threads`].
     pub(super) only_threads: bool,
+    /// Connected as a background environment in the simultaneous multi-environment pool.
+    pub(super) background: bool,
 }
 
 impl EventSink {
@@ -1201,7 +1332,7 @@ impl EventSink {
         tx: mpsc::Sender<ClientEvent>,
         waker: Arc<Mutex<Option<WakeCallback>>>,
     ) -> Self {
-        Self { tx, waker, only_threads: false }
+        Self { tx, waker, only_threads: false, background: false }
     }
 
     pub(super) fn emit(&self, ev: ClientEvent) {

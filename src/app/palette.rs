@@ -316,6 +316,8 @@ impl AppState {
             | ActiveModal::PreparingScratch
             | ActiveModal::ApprovalsInbox
             | ActiveModal::CustomSnooze
+            | ActiveModal::LinkEnvironment
+            | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
             ActiveModal::Settings => {
                 self.settings_search = TextEdit::new("");
@@ -323,7 +325,7 @@ impl AppState {
                 if self.can("access:read") {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
                 }
-                self.send_live(ClientCommand::LoadPeerLinks);
+                self.refresh_all_peer_links();
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
             }
         }
@@ -340,6 +342,10 @@ impl AppState {
         self.close_connect();
         self.settings_search.focused = false;
         self.confirming_revoke_others = false;
+        self.peer_link_dialog = None;
+        self.link_several_dialog = None;
+        self.toolbar_env_menu_open = false;
+        self.draft_hero_env_menu_open = false;
         self.add_project.input.focused = false;
         self.custom.deleted_theme = None;
         self.pending_scratch = None;
@@ -1352,6 +1358,13 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
             s.apply_pending_layout_effects(tx);
             return Some(true);
         }
+        ActiveModal::LinkEnvironment | ActiveModal::LinkSeveral => {
+            if escape {
+                s.close_peer_link_dialogs();
+                return Some(true);
+            }
+            return Some(claimed);
+        }
         ActiveModal::Settings
         | ActiveModal::Connect
         | ActiveModal::ReviewApproval
@@ -1540,6 +1553,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
+        if s.toolbar_env_menu_open || s.draft_hero_env_menu_open {
+            s.toolbar_env_menu_open = false;
+            s.draft_hero_env_menu_open = false;
+            return true;
+        }
         if s.citation_editor.is_some() {
             s.cancel_citation_editor(tx);
             s.apply_pending_layout_effects(tx);

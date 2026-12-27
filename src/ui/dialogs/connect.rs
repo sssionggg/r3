@@ -29,6 +29,13 @@ fn is_active_env(s: &AppState, id: &str) -> bool {
         && s.environment.environment_id == id
 }
 
+fn is_pooled_live_env(s: &AppState, id: &str) -> bool {
+    !id.is_empty()
+        && s.other_servers
+            .get(id)
+            .is_some_and(|o| o.reach == crate::app::Reach::Live)
+}
+
 fn info_card(k: &Kit) -> El {
     row()
         .w_full()
@@ -160,10 +167,10 @@ fn forget_button(key: String, forget: impl Fn(&mut AppState) + 'static, k: &Kit)
 
 /// How to sign in, and the token or code itself, to an SSH server or to one reached directly.
 fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
-    let (key, credential, auth_mode, submit): (_, _, _, fn(&mut AppState)) = if ssh {
-        ("ssh-cred-input", &s.ssh_credential, s.ssh_auth_mode, AppState::connect_ssh_environment)
+    let (key, credential, auth_mode) = if ssh {
+        ("ssh-cred-input", &s.ssh_credential, s.ssh_auth_mode)
     } else {
-        ("connect-cred-input", &s.credential, s.auth_mode, AppState::connect_to_server)
+        ("connect-cred-input", &s.credential, s.auth_mode)
     };
     let pairing = auth_mode == AuthMode::PairingCode;
     let mut input = TextInput::new(credential)
@@ -172,7 +179,7 @@ fn credential_fields(s: &AppState, ssh: bool, k: &Kit) -> El {
         .on_edit(move |s: &mut AppState| {
             if ssh { &mut s.ssh_credential } else { &mut s.credential }
         })
-        .on_submit(move |s: &mut AppState, _| submit(s));
+        .on_submit(|s: &mut AppState, _| s.submit_connect_modal());
     if !s.credential_visible {
         input = input.secure();
     }
@@ -553,12 +560,14 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 let env_id = env.environment_id.clone();
                 let env_label = env.label.clone();
                 let is_connected_here = is_active_env(s, &env.environment_id);
+                let is_pooled_here = is_pooled_live_env(s, &env.environment_id);
                 let ws_live_here = matches!(
                     s.connection,
                     ConnectionState::Connected { ws_live: true, .. }
                 );
-                let online =
-                    (is_connected_here && ws_live_here) || env.live_status.as_deref() == Some("online");
+                let online = (is_connected_here && ws_live_here)
+                    || is_pooled_here
+                    || env.live_status.as_deref() == Some("online");
                 let host_subtitle = if env.endpoint.http_base_url.trim().is_empty() {
                     "T3 Connect relay".to_owned()
                 } else {
@@ -572,17 +581,28 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                             .on_press(|s: &mut AppState| s.reconnect_now())
                             .build(k),
                     );
+                } else if is_pooled_here {
+                    let focus_id = env_id.clone();
+                    trailing.push(
+                        small_button(format!("cloud-focus-{idx}"), "Focus", ButtonVariant::Outline)
+                            .on_press(move |s: &mut AppState| {
+                                s.focus_environment(&focus_id, None);
+                                s.close_connect();
+                            })
+                            .build(k),
+                    );
                 } else if !is_connected_here {
                     let (label, color) = match env.live_status.as_deref() {
                         Some("online") => ("Online", c.success.fg),
                         Some("offline") => ("Offline", c.text_faint),
                         _ => ("Checking…", c.text_muted),
                     };
+                    let additive = s.connection.is_live();
                     trailing.push(status_label(label, color, k));
                     trailing.push(
                         small_button(
                             format!("cloud-connect-{idx}"),
-                            "Connect",
+                            if additive { "Add & connect" } else { "Connect" },
                             if online && s.pending_connect_approval.is_none() {
                                 ButtonVariant::Contrast
                             } else {
@@ -591,7 +611,15 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         )
                         .disabled(is_connecting || s.cloud_busy)
                         .on_press(move |s: &mut AppState| {
-                            s.connect_t3_connect_environment(env_id.clone(), env_label.clone());
+                            if s.connection.is_live() {
+                                s.add_t3_connect_environment_simultaneously(
+                                    env_id.clone(),
+                                    env_label.clone(),
+                                );
+                                s.close_connect();
+                            } else {
+                                s.connect_t3_connect_environment(env_id.clone(), env_label.clone());
+                            }
                         })
                         .build(k),
                     );
@@ -600,7 +628,7 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                     format!("cloud-env-{idx}"),
                     env.label.clone(),
                     host_subtitle,
-                    is_connected_here && ws_live_here,
+                    (is_connected_here && ws_live_here) || is_pooled_here,
                     trailing,
                     k,
                 );
@@ -1053,7 +1081,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                     .disabled(is_connecting)
                     .on_press(move |s: &mut AppState| {
                         s.prefill_ssh_host(&connect);
-                        s.connect_ssh_environment();
+                        s.submit_connect_modal();
                     })
                     .build(k),
             ],
@@ -1087,7 +1115,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                     .width(None)
                     .placeholder(placeholder)
                     .on_edit(on_edit)
-                    .on_submit(|s: &mut AppState, _| s.connect_ssh_environment())
+                    .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                     .build(k)
                     .key(key),
             )
@@ -1101,7 +1129,7 @@ fn build_ssh_tab(s: &AppState, k: &Kit, is_connecting: bool) -> El {
                     .width(None)
                     .placeholder("devbox, or alice@gpu.internal")
                     .on_edit(|s: &mut AppState| &mut s.ssh_host_input)
-                    .on_submit(|s: &mut AppState, _| s.connect_ssh_environment())
+                    .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                     .build(k)
                     .key("ssh-host-input"),
                 k,
@@ -1180,6 +1208,17 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
     // The dialog body clips at its top edge, which hides the control's top border.
     let mut body = col().w_full().pt(1.0).gap(12.0).child(mode_tabs);
+
+    if let Some(status) = s.pending_additive_status.as_ref() {
+        body = body.child(
+            Callout::new()
+                .variant(CalloutVariant::Info)
+                .title("Adding environment")
+                .description(status.clone())
+                .build(k)
+                .key("connect-additive-status"),
+        );
+    }
 
     if let Some(err) = s.connect_error.as_ref() {
         body = body.child(
@@ -1271,8 +1310,23 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 .map(|v| format!(" · v{v}"))
                 .unwrap_or_default();
             let is_connected_here = is_active_env(s, &srv.environment_id);
+            let is_pooled_here = is_pooled_live_env(s, &srv.environment_id);
+            let srv_id = srv.environment_id.clone();
             let trailing = if is_connected_here {
                 Vec::new()
+            } else if is_pooled_here {
+                vec![
+                    small_button(
+                        format!("focus-discovered-{idx}"),
+                        "Focus",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.focus_environment(&srv_id, None);
+                        s.close_connect();
+                    })
+                    .build(k),
+                ]
             } else {
                 vec![
                     small_button(
@@ -1286,12 +1340,16 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     .build(k),
                     small_button(
                         format!("attach-discovered-{idx}"),
-                        "Connect",
+                        if s.connection.is_live() { "Add" } else { "Connect" },
                         ButtonVariant::Neutral,
                     )
                     .disabled(is_connecting)
                     .on_press(move |s: &mut AppState| {
-                        s.attach_discovered_local_server(idx);
+                        if s.connection.is_live() {
+                            s.add_discovered_local_server(idx);
+                        } else {
+                            s.attach_discovered_local_server(idx);
+                        }
                     })
                     .build(k),
                 ]
@@ -1300,7 +1358,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 format!("discovered-local-{idx}"),
                 srv.label.clone(),
                 format!("{}{ver}", compact_host(&srv.origin)),
-                is_connected_here,
+                is_connected_here || is_pooled_here,
                 trailing,
                 k,
             ));
@@ -1321,17 +1379,36 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             let mut saved_rows = Vec::new();
             for (idx, env) in s.persisted.saved_environments.iter().enumerate() {
                 let env_connect = env.clone();
+                let env_focus_id = env.id.clone();
                 let env_remove = env.id.clone();
                 let is_connected_here = is_active_env(s, &env.id);
+                let is_pooled_here = is_pooled_live_env(s, &env.id);
                 let mut trailing = Vec::new();
                 if env.paired_over_https {
                     trailing.push(meta_text("HTTPS only", k));
                 }
-                if !is_connected_here {
+                if is_pooled_here {
+                    trailing.push(
+                        small_button(
+                            format!("saved-env-focus-{idx}"),
+                            "Focus",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState| {
+                            s.focus_environment(&env_focus_id, None);
+                            s.close_connect();
+                        })
+                        .build(k),
+                    );
+                } else if !is_connected_here {
                     trailing.push(
                         small_button(
                             format!("saved-env-connect-{idx}"),
-                            "Connect",
+                            if s.connect_additive_mode && s.connection.is_live() {
+                                "Add"
+                            } else {
+                                "Connect"
+                            },
                             ButtonVariant::Neutral,
                         )
                         .disabled(is_connecting)
@@ -1350,7 +1427,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     format!("saved-env-{idx}"),
                     env.label.clone(),
                     compact_host(&env.base_url).to_owned(),
-                    is_connected_here,
+                    is_connected_here || is_pooled_here,
                     trailing,
                     k,
                 ));
@@ -1376,7 +1453,7 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                         .width(None)
                         .placeholder("http://127.0.0.1:3773, or a pairing link")
                         .on_edit(|s: &mut AppState| &mut s.server_url)
-                        .on_submit(|s: &mut AppState, _| s.connect_to_server())
+                        .on_submit(|s: &mut AppState, _| s.submit_connect_modal())
                         .build(k)
                         .key("connect-url-input"),
                     k,
@@ -1435,27 +1512,35 @@ pub(super) fn mount_connect(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .build(k)
         .key("connect-cancel"),
     );
-    let submit_action = match s.connect_tab {
-        ConnectModalTab::Direct => Some(("connect-submit", AppState::connect_to_server as fn(&mut AppState))),
-        ConnectModalTab::Ssh => Some(("connect-ssh-submit", AppState::connect_ssh_environment as fn(&mut AppState))),
+    let additive = s.connect_additive_mode && s.connection.is_live();
+    let submit_key = match s.connect_tab {
+        ConnectModalTab::Direct => Some("connect-submit"),
+        ConnectModalTab::Ssh => Some("connect-ssh-submit"),
         ConnectModalTab::T3Connect => None,
     };
-    if let Some((key, action)) = submit_action {
+    if let Some(key) = submit_key {
         footer = footer.child(
             Button::new(if is_connecting {
                 "Connecting…"
+            } else if additive {
+                "Add environment"
             } else {
                 "Connect"
             })
             .variant(ButtonVariant::Contrast)
             .disabled(is_connecting)
-            .on_press(action)
+            .on_press(AppState::submit_connect_modal)
             .build(k)
             .key(key),
         );
     }
 
-    Dialog::new("connect", "Connect to T3 Code")
+    let dialog_title = if additive {
+        "Add environment"
+    } else {
+        "Connect to T3 Code"
+    };
+    Dialog::new("connect", dialog_title)
         .open(true)
         .width(600.0)
         .fit()

@@ -7,8 +7,7 @@ use rune_kit::{
 };
 
 use crate::app::{
-    ActiveModal, AppState, ConnectModalTab, ConnectionState, DeleteTarget, RefreshTarget,
-    SettingsTab,
+    ActiveModal, AppState, ConnectionState, DeleteTarget, RefreshTarget, SettingsTab,
 };
 use crate::protocol::ProviderHealth;
 use crate::ui::sidebar::project_monogram_badge;
@@ -152,6 +151,67 @@ fn card_list_row(
         .child(trailing.shrink_by(0.0))
 }
 
+/// Compact environment pill switcher shown at the top of per-host Settings pages
+/// (Providers, Projects, Access) when >1 environment is connected simultaneously.
+fn settings_env_switcher(s: &AppState, k: &Kit) -> Option<El> {
+    let live_envs: Vec<_> = s
+        .connected_environment_summaries()
+        .into_iter()
+        .filter(|e| e.reach == crate::app::Reach::Live)
+        .collect();
+    if live_envs.len() <= 1 {
+        return None;
+    }
+    let c = &k.c;
+    let mut pills = row()
+        .key("settings-env-switcher")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text("Environment")
+                .font(meta_medium_font(k))
+                .color(c.text_faint),
+        );
+    for env in live_envs {
+        let eid = env.environment_id.clone();
+        let active = env.is_focused;
+        pills = pills.child(
+            row()
+                .key(format!("settings-env-pick/{eid}"))
+                .role("button")
+                .label(env.label.clone())
+                .h(26.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(13.0)
+                .fill(if active { neutral_selection_fill(k) } else { c.layer_01 })
+                .border(
+                    1.0,
+                    if active {
+                        c.border_strong
+                    } else {
+                        c.border_weak
+                    },
+                )
+                .hover_fill(c.layer_02)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    s.focus_environment(&eid, None);
+                })
+                .child(status_dot(c.success.fg))
+                .child(
+                    text(env.label)
+                        .font(if active { k.ty.ui_medium } else { meta_font(k) })
+                        .color(if active { c.text_strong } else { c.text_muted }),
+                ),
+        );
+    }
+    Some(pills)
+}
+
 /// Sessions, pairing codes and devices for the connected server.
 fn access_tab(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -167,6 +227,9 @@ fn access_tab(s: &AppState, k: &Kit) -> El {
         )
     };
     let mut page = col().w_full().gap(22.0);
+    if let Some(switcher) = settings_env_switcher(s, k) {
+        page = page.child(switcher);
+    }
 
     // Devices asking to join come first: someone is waiting on them.
     let waiting: Vec<_> = s
@@ -688,6 +751,8 @@ fn setting_matches(s: &AppState) -> Vec<SettingMatch> {
         (Customize, "Files", "ui.json panels copy path open folder", "settings-section/Files"),
         (Providers, "Providers", "models claude codex cursor gemini opencode refresh", "settings-section/Providers"),
         (Projects, "Projects", "repositories folders workspace paths add remove", "settings-section/Projects"),
+        (Connections, "Local environment", "this computer local server toggle remote only", "settings-local-env-toggle"),
+        (Connections, "Environments", "map list routes failover peer links machines add", "settings-section/Environments"),
         (Connections, "Server", "host environment switch connect", "settings-open-connect"),
         (Connections, "T3 Connect", "relay cloud account sign in manage", "settings-cloud-account"),
         (Connections, "T3 Connect on this host", "enable link cloud", "settings-host-link"),
@@ -1054,13 +1119,17 @@ pub(super) fn mount_settings(
                 ));
             }
 
-            settings_section(
+            let section = settings_section(
                 "Providers",
                 Some("The agents this server can run, and their models."),
                 None,
                 settings_card(provider_rows, k),
                 k,
-            )
+            );
+            match settings_env_switcher(s, k) {
+                Some(switcher) => col().w_full().gap(16.0).child(switcher).child(section),
+                None => section,
+            }
         }
         SettingsTab::Projects => {
             let can_operate = s.can("orchestration:operate");
@@ -1106,147 +1175,19 @@ pub(super) fn mount_settings(
                 ));
             }
 
-            settings_section(
+            let section = settings_section(
                 "Projects",
                 Some("Folders on the server that threads can work in."),
                 None,
                 settings_card(proj_rows, k),
                 k,
-            )
-        }
-        SettingsTab::Connections => {
-            let (status_lbl, status_color, host_detail) = match &s.connection {
-                ConnectionState::Connected { base_url, ws_live } => (
-                    if *ws_live { "Connected" } else { "Reconnecting" },
-                    if *ws_live { c.success.fg } else { c.warning.fg },
-                    base_url.clone(),
-                ),
-                ConnectionState::Offline { label, .. } => (
-                    "Offline · Reconnecting",
-                    c.warning.fg,
-                    format!("Waiting for network to reconnect to {label}."),
-                ),
-                ConnectionState::Connecting(msg) => (
-                    "Connecting",
-                    c.warning.fg,
-                    msg.clone(),
-                ),
-                ConnectionState::Disconnected => (
-                    "Not connected",
-                    c.text_muted,
-                    "Connect to a T3 Code server to work with its projects.".to_owned(),
-                ),
-            };
-            let disconnected = matches!(s.connection, ConnectionState::Disconnected);
-            let mut env_rows = vec![
-                settings_row(
-                    if disconnected || s.environment.label.trim().is_empty() {
-                        "Server"
-                    } else {
-                        s.environment.label.as_str()
-                    },
-                    &host_detail,
-                    row()
-                        .gap(12.0)
-                        .center_y()
-                        .child(status_label(status_lbl, status_color, k))
-                        .child(
-                            small_button(
-                                "settings-open-connect",
-                                if disconnected { "Connect…" } else { "Switch…" },
-                                ButtonVariant::Outline,
-                            )
-                            .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
-                            .build(k),
-                        ),
-                    k,
-                ),
-                settings_row(
-                    "T3 Connect",
-                    s.persisted
-                        .cloud_account
-                        .as_ref()
-                        .map(|a| a.email.as_str())
-                        .unwrap_or("Sign in to reach your servers from anywhere."),
-                    small_button(
-                        "",
-                        if s.persisted.cloud_account.is_some() {
-                            "Manage…"
-                        } else {
-                            "Sign in…"
-                        },
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| {
-                        s.connect_tab = ConnectModalTab::T3Connect;
-                        s.open_modal(ActiveModal::Connect);
-                    })
-                    .build(k)
-                    .key("settings-cloud-account"),
-                    k,
-                ),
-            ];
-            if s.connection.is_live()
-                && let Some(link_st) = s.host_cloud_link_state.as_ref()
-            {
-                let (desc, ctrl) = if link_st.linked && link_st.link_revoked != Some(true) {
-                    let host_txt = link_st
-                        .tunnel_hostname
-                        .as_deref()
-                        .unwrap_or("This host is linked to T3 Connect.");
-                    (
-                        host_txt.to_owned(),
-                        status_label("Linked", c.success.fg, k),
-                    )
-                } else if link_st.linkable_here && s.cloud_account().is_some() {
-                    (
-                        "Expose this host over T3 Connect to reach it from your other devices."
-                            .to_owned(),
-                        small_button(
-                            "settings-enable-t3-connect",
-                            if s.host_cloud_link_busy {
-                                "Enabling…"
-                            } else {
-                                "Enable T3 Connect"
-                            },
-                            ButtonVariant::Contrast,
-                        )
-                        .disabled(s.host_cloud_link_busy)
-                        .on_press(|s: &mut AppState| s.link_current_host_to_t3_connect())
-                        .build(k),
-                    )
-                } else {
-                    (
-                        if s.cloud_account().is_none() {
-                            "Sign in to T3 Connect to link this host.".to_owned()
-                        } else {
-                            "Run `t3 connect` on this host to link it to T3 Connect.".to_owned()
-                        },
-                        status_label("Not linked", c.text_muted, k),
-                    )
-                };
-                env_rows.push(settings_row("T3 Connect on this host", &desc, ctrl, k)
-                    .key("settings-host-link"));
-            }
-            env_rows.push(
-                settings_row(
-                    "Publish T3 Connect activity",
-                    "Share live agent activity, notifications, and Live Activities through T3 Connect when linking a host.",
-                    toggle(
-                        "settings-t3-connect-activity",
-                        "Publish T3 Connect activity",
-                        s.persisted.t3_connect_publish_activity,
-                        AppState::toggle_t3_connect_publish_activity,
-                        k,
-                    ),
-                    k,
-                )
-                .key("settings-t3-connect-activity-row"),
             );
-            let env_card = settings_card(env_rows, k);
-
-            settings_section("Connection", None, None, env_card, k)
+            match settings_env_switcher(s, k) {
+                Some(switcher) => col().w_full().gap(16.0).child(switcher).child(section),
+                None => section,
+            }
         }
+        SettingsTab::Connections => crate::ui::environments_map::environments_settings_page(s, k),
         SettingsTab::Access => access_tab(s, k),
         SettingsTab::About => {
             let connected = !s.environment.server_version.trim().is_empty();
@@ -1296,6 +1237,7 @@ pub(super) fn mount_settings(
     let matches = setting_matches(s);
     let searching = !s.settings_search.text.trim().is_empty();
     let active_projects_count = s.projects.iter().filter(|p| p.archived_at.is_none()).count();
+    let live_env_count = s.live_environment_count();
     let nav_groups: &[SettingsNavGroup<'_>] = &[
         (
             "App",
@@ -1320,7 +1262,12 @@ pub(super) fn mount_settings(
         (
             "Server",
             &[
-                (SettingsTab::Connections, &ICON_SERVER, "Connections", None),
+                (
+                    SettingsTab::Connections,
+                    &ICON_SERVER,
+                    "Environments",
+                    (live_env_count > 1).then_some(live_env_count),
+                ),
                 (SettingsTab::Access, &ICON_SHIELD, "Access", None),
             ],
         ),
@@ -1493,10 +1440,17 @@ pub(super) fn mount_settings(
         ConnectionState::Connected { ws_live: false, .. }
         | ConnectionState::Offline { .. }
         | ConnectionState::Connecting(_) => c.warning.fg,
+        ConnectionState::Disconnected if live_env_count > 0 => c.success.fg,
         ConnectionState::Disconnected => c.text_faint,
     };
     let nav_footer_label = if !s.environment.label.trim().is_empty() {
-        s.environment.label.clone()
+        if live_env_count > 1 {
+            format!("{} · +{} live", s.environment.label, live_env_count - 1)
+        } else {
+            s.environment.label.clone()
+        }
+    } else if live_env_count > 0 {
+        format!("{live_env_count} live")
     } else {
         "Not connected".to_owned()
     };

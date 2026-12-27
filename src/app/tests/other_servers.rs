@@ -232,19 +232,17 @@ fn a_server_can_be_left_out_of_the_list() {
     let menu = rt.popup_menu().expect("the menu is open");
     assert!(popup_direct_item_ids(menu).ends_with(&["open-server", "server:env-build", "add-project"]));
     pick_popup(&mut rt, "server:env-build");
-    assert!(rt.state.other_servers.list().is_empty());
+    assert_eq!(rt.state.other_servers.list().len(), 1, "hiding from sidebar must keep live pool connection");
     assert!(!shows(&rt, &far_key("far-1")));
-    assert!(is_let_go(&rt, BUILD));
+    assert!(!is_let_go(&rt, BUILD));
     assert_eq!(rt.state.persisted.hidden_servers, [BUILD]);
 
     click(&mut rt, "project-scope-trigger");
     pick_popup(&mut rt, "server:env-build");
     assert!(rt.state.persisted.hidden_servers.is_empty());
-    assert!(matches!(&asked(&rt, BUILD)[..], [ClientCommand::Connect(_)]));
+    assert!(shows(&rt, &far_key("far-1")), "re-listing restores sidebar rows immediately without reconnect");
 
     // From one of its threads, too.
-    join(&mut rt, BUILD, "Build server");
-    say(&mut rt, BUILD, list_of(Vec::new(), far()));
     right_click(&mut rt, &far_key("far-1"));
     pick_popup(&mut rt, "hide");
     assert_eq!(rt.state.persisted.hidden_servers, [BUILD]);
@@ -574,46 +572,41 @@ fn a_server_that_isnt_there_is_tried_again() {
 #[test]
 fn picking_a_thread_opens_its_server_and_the_other_ones_stay_in_the_list() {
     let (mut rt, sent) = both();
+    forget(&rt.state.other_servers.wires[BUILD].0);
     click(&mut rt, &far_key("far-1"));
-    let went = commands(&sent);
-    assert!(went.iter().any(|cmd| matches!(cmd, ClientCommand::Connect(way) if *way == way_to(BUILD))));
-    assert!(rt.state.is_opening_thread(BUILD, "far-1"));
-    assert!(shows_text(&rt, "Opening…"));
 
-    let arrived = |rt: &mut Rt, server: &str, label: &str, list: ClientEvent| {
-        let (event, server) = (connected_to(server, label), server.to_owned());
-        rt.update(move |s, _| {
-            s.apply_event(event);
-            assert!(s.other_servers.get(&server).is_none(), "it is the open one now");
-        });
-        settle(rt);
-        rt.update(move |s, _| s.apply_event(list));
-        settle(rt);
-    };
-    let app = vec![project("p-app", "acme/app")];
-    arrived(&mut rt, BUILD, "Build server", list_of(app, far()));
+    // Live simultaneous pool: clicking a thread on a connected server hot-swaps instantaneously
+    // without reconnecting or dropping either WebSocket!
+    let went = commands(&sent);
+    assert!(
+        !went.iter().any(|cmd| matches!(cmd, ClientCommand::Connect(_))),
+        "live pooled server swaps focus without reconnecting"
+    );
+    assert!(
+        went.iter().any(|cmd| matches!(cmd, ClientCommand::SetBackgroundMode(true))),
+        "previous focused bridge switches cleanly to background mode"
+    );
     assert_eq!(rt.state.environment.environment_id, BUILD);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
     assert!(rt.state.pending_open_thread.is_none());
-    assert!(is_let_go(&rt, BUILD));
-    // Its threads are the open server's, and the ones before are listed without a gap.
+    assert!(rt.state.other_servers.get(BUILD).is_none(), "it is the open one now");
+    assert_eq!(reach(&rt, HOME), Reach::Live, "previous server stays live in the pool");
+    // Its threads are the open server's, and the ones before stay listed without a gap or reconnect.
     assert!(shows(&rt, "thread/far-1") && !shows(&rt, &far_key("far-1")));
     assert!(shows(&rt, "elsewhere/env-home/near-1"));
-    assert!(shows_text(&rt, "Home server · connecting"));
-    assert!(matches!(&asked(&rt, HOME)[..], [ClientCommand::Connect(way)] if *way == way_to(HOME)));
+    assert!(!shows_text(&rt, "Home server · connecting"));
 
-    // And back.
-    join(&mut rt, HOME, "Home server");
-    let site = || vec![project("p-site", "acme/site")];
-    say(&mut rt, HOME, list_of(site(), near()));
+    // And instantaneously back to HOME.
     click(&mut rt, "elsewhere/env-home/near-2");
-    arrived(&mut rt, HOME, "Home server", list_of(site(), near()));
+    assert_eq!(rt.state.environment.environment_id, HOME);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("near-2"));
     assert!(shows(&rt, &far_key("far-1")));
+    assert_eq!(reach(&rt, BUILD), Reach::Live);
 }
 
 #[test]
 fn a_thread_isnt_opened_after_the_user_changed_their_mind() {
+    // 1. Live pooled switch preserves unsaved work without asking "Discard & switch".
     let (mut rt, _sent) = both();
     rt.update(|s, _| {
         let key = ("pr".to_owned(), "comment".to_owned());
@@ -621,6 +614,29 @@ fn a_thread_isnt_opened_after_the_user_changed_their_mind() {
     });
     assert!(!rt.state.unsaved_work_items(true).is_empty());
     click(&mut rt, &far_key("far-1"));
+    assert!(!shows_text(&rt, "Discard & switch"));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
+    // Unsaved work on HOME is preserved when switching back.
+    click(&mut rt, "elsewhere/env-home/near-1");
+    assert_eq!(
+        rt.state
+            .pr_reply_drafts
+            .get(&("pr".to_owned(), "comment".to_owned()))
+            .map(|e| e.text.as_str()),
+        Some("reply")
+    );
+
+    // 2. Non-live reconnect path still prompts when unsaved work would be lost, and cancels cleanly.
+    let (mut rt, _sent) = both();
+    rt.update(|s, _| {
+        s.persisted.saved_environments.push(saved("env-cold", "Cold server"));
+        s.persisted.hidden_servers.push("env-cold".to_owned());
+        let key = ("pr".to_owned(), "comment".to_owned());
+        s.pr_reply_drafts.insert(key, rune::TextEdit::new("reply"));
+        s.open_thread_on_server("env-cold", "cold-1".to_owned());
+    });
+    settle(&mut rt);
     assert!(shows_text(&rt, "Discard & switch"));
     press(&mut rt, Key::Escape);
     assert!(rt.state.disconnect_prompt().is_none() && rt.state.pending_open_thread.is_none());
@@ -628,18 +644,24 @@ fn a_thread_isnt_opened_after_the_user_changed_their_mind() {
 
     // Another server answers than the one the thread is on.
     let (mut rt, _sent) = both();
-    click(&mut rt, &far_key("far-1"));
     rt.update(|s, _| {
+        s.persisted.saved_environments.push(saved("env-cold", "Cold server"));
+        s.persisted.hidden_servers.push("env-cold".to_owned());
+        s.open_thread_on_server("env-cold", "cold-1".to_owned());
         s.apply_event(connected_to("env-third", "Third server"));
         s.apply_event(list_of(Vec::new(), vec![thread("t-1", "", "Hello", 9)]));
     });
     assert!(rt.state.pending_open_thread.is_none());
-    assert_ne!(rt.state.selected_thread.as_deref(), Some("far-1"));
+    assert_ne!(rt.state.selected_thread.as_deref(), Some("cold-1"));
 
     // The attempt is called off.
     let (mut rt, _sent) = both();
-    click(&mut rt, &far_key("far-1"));
-    rt.update(|s, _| s.cancel_connecting());
+    rt.update(|s, _| {
+        s.persisted.saved_environments.push(saved("env-cold", "Cold server"));
+        s.persisted.hidden_servers.push("env-cold".to_owned());
+        s.open_thread_on_server("env-cold", "cold-1".to_owned());
+        s.cancel_connecting();
+    });
     assert!(rt.state.pending_open_thread.is_none());
 }
 
@@ -703,7 +725,8 @@ fn searches_find_threads_of_all_servers() {
     assert!(shows(&rt, "search-result/far-1"));
     assert!(shows_text(&rt, "acme/app · Build server"));
     press(&mut rt, Key::Enter);
-    assert!(rt.state.is_opening_thread(BUILD, "far-1"));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
 
     // By the server's name, with the arrow keys.
     let (mut rt, sent) = both();
@@ -711,14 +734,16 @@ fn searches_find_threads_of_all_servers() {
     assert_eq!(rt.state.sidebar_search_ids(), ["far-1", "far-2"]);
     press(&mut rt, Key::Down);
     press(&mut rt, Key::Enter);
-    assert!(rt.state.is_opening_thread(BUILD, "far-2"));
-    assert!(commands(&sent).iter().any(|cmd| matches!(cmd, ClientCommand::Connect(_))));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-2"));
+    assert!(!commands(&sent).iter().any(|cmd| matches!(cmd, ClientCommand::Connect(_))));
 
     // A click does as well.
     let (mut rt, _sent) = both();
     search(&mut rt, "launch");
     click(&mut rt, "search-result/far-1");
-    assert!(rt.state.is_opening_thread(BUILD, "far-1"));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
 
     let (mut rt, _sent) = both();
     command_palette(&mut rt);
@@ -728,7 +753,8 @@ fn searches_find_threads_of_all_servers() {
     let found = items.iter().find(|item| item.id == "jump-env-build/far-1").expect("it is found");
     assert_eq!(found.subtitle, "acme/app · on Build server");
     press(&mut rt, Key::Enter);
-    assert!(rt.state.is_opening_thread(BUILD, "far-1"));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
 }
 
 fn command_palette(rt: &mut Rt) {
@@ -759,7 +785,8 @@ fn the_classic_list_has_a_folder_for_each_project_of_theirs() {
     search(&mut rt, "crash");
     assert!(shows(&rt, "thread/far-1") && !shows(&rt, "thread/near-1"));
     click(&mut rt, "thread/far-1");
-    assert!(rt.state.is_opening_thread(BUILD, "far-1"));
+    assert_eq!(rt.state.environment.environment_id, BUILD);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("far-1"));
 }
 
 // What is told of them

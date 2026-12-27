@@ -1944,6 +1944,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(c.bg_deep)
+        .children(crate::ui::environments_map::hub_env_bar(s, k))
         .child(header)
         .child(Divider::horizontal().build(k))
         .child(scroll)

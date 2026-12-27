@@ -10,7 +10,7 @@ mod minimap;
 mod workspace_card;
 
 pub(crate) use density::{chat_kit, message_gap};
-pub use draft_hero::mount_draft_hero_base_popover;
+pub use draft_hero::{mount_draft_hero_base_popover, mount_draft_hero_env_popover};
 pub use minimap::mount_minimap_hover_card;
 pub(crate) use items::{
     append_timeline_items_plain, approval_title, spinner_rotate_shader, spinner_rotate_shader_spec,

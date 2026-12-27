@@ -547,6 +547,24 @@ fn handle_rpc_failure(
                 failed: true,
             });
         }
+        Some(PendingRpc::PeerLinks) => {
+            sink.emit(ClientEvent::PeerLinksFailed(failure_text(
+                exit,
+                "Could not load linked environments.",
+            )));
+        }
+        Some(PendingRpc::LinkPeerEnvironment { request_id }) => {
+            sink.emit(ClientEvent::PeerLinkCreated {
+                request_id,
+                result: Err(failure_text(exit, "Could not link environment.")),
+            });
+        }
+        Some(PendingRpc::UnlinkPeerEnvironment { environment_id }) => {
+            sink.emit(ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result: Err(failure_text(exit, "Could not unlink environment.")),
+            });
+        }
         Some(PendingRpc::CreateAssetUrl { cache_key }) => {
             sink.emit(ClientEvent::AssetImageFailed {
                 cache_key,
@@ -686,12 +704,6 @@ const ASSET_DOWNLOAD_WORKERS: usize = 4;
 const MAX_QUEUED_ASSET_DOWNLOADS: usize = 64;
 const MAX_PRIORITY_QUEUED_ASSET_DOWNLOADS: usize = MAX_QUEUED_ASSET_DOWNLOADS + 16;
 
-static ASSET_DOWNLOAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn cancel_pending_asset_downloads() {
-    ASSET_DOWNLOAD_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
 type AssetDownloadJob = Box<dyn FnOnce() + Send + 'static>;
 
 fn try_enqueue_asset_download_job(
@@ -763,12 +775,13 @@ fn spawn_asset_download(
     let agent = session.agent.clone();
     let auth = session.auth.clone();
     let sink_job = sink.clone();
-    let expected_gen = ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let gen_counter = Arc::clone(&session.asset_download_gen);
+    let expected_gen = gen_counter.load(std::sync::atomic::Ordering::Acquire);
     let mut on_result = Some(on_result);
     let queued = try_enqueue_asset_download_job(spec.priority, || {
         let on_result = on_result.take().expect("job builder runs once");
         Box::new(move || {
-            if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
                 return;
             }
             let fetched = (|| -> Result<Vec<u8>, String> {
@@ -789,7 +802,7 @@ fn spawn_asset_download(
                 }
                 Ok(buf)
             })();
-            if ASSET_DOWNLOAD_GEN.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
                 return;
             }
             sink_job.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
@@ -1300,9 +1313,39 @@ pub(super) fn handle_rpc_success(
             });
         }
         PendingRpc::PeerLinks => {
-            if let Ok(links) = serde_json::from_value::<Vec<PeerLinkSummary>>(val) {
-                sink.emit(ClientEvent::PeerLinksLoaded(links));
+            let parsed = val
+                .get("links")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PeerLinkSummary>>(v).ok())
+                .or_else(|| serde_json::from_value::<Vec<PeerLinkSummary>>(val).ok());
+            match parsed {
+                Some(links) => sink.emit(ClientEvent::PeerLinksLoaded(links)),
+                None => sink.emit(ClientEvent::PeerLinksFailed(
+                    "Invalid linked environments response.".to_owned(),
+                )),
             }
+        }
+        PendingRpc::LinkPeerEnvironment { request_id } => {
+            let result = serde_json::from_value::<PeerLinkSummary>(val)
+                .map(|mut summary| {
+                    if summary.status.is_empty() {
+                        summary.status = "reachable".to_owned();
+                    }
+                    Box::new(summary)
+                })
+                .map_err(|err| format!("Invalid peer link reply: {err}"));
+            sink.emit(ClientEvent::PeerLinkCreated { request_id, result });
+        }
+        PendingRpc::UnlinkPeerEnvironment { environment_id } => {
+            let removed = val.get("removed").and_then(Value::as_bool).unwrap_or(true);
+            let ended_there = val.get("endedThere").and_then(Value::as_bool).unwrap_or(true);
+            sink.emit(ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result: Ok(crate::protocol::PeerLinkUnlinkOutcome {
+                    removed,
+                    ended_there,
+                }),
+            });
         }
         PendingRpc::PullRequests {
             state,

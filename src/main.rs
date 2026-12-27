@@ -49,6 +49,10 @@ fn setup(s: &mut AppState, waker: Waker) {
     s.custom.panels.set_waker(waker.clone());
     let speech_waker = waker.clone();
     s.speech.set_waker(speech_waker);
+    if let Some(sys) = s.system_bridge.as_ref() {
+        let sys_waker = waker.clone();
+        sys.set_waker(move || sys_waker());
+    }
     if let Some(bridge) = s.bridge.as_ref() {
         let (keys_tx, keys_rx) = std::sync::mpsc::channel();
         webview::watch_quit_key(keys_tx, waker.clone());
@@ -59,7 +63,9 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
-    let mut dirty = s.poll_bridge();
+    let mut dirty = s.poll_system_bridge();
+    dirty |= s.poll_pending_additive_bridge();
+    dirty |= s.poll_bridge();
     dirty |= s.poll_other_servers(tx);
     dirty |= s.recaps.poll_share();
     dirty |= s.poll_scratch();

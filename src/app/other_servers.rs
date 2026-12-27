@@ -13,14 +13,198 @@ use std::time::{Duration, Instant};
 use rune::Tx;
 use uuid::Uuid;
 
+use super::env_catalog::{build_connect_route_targets, normalize_origin, route_label};
+use super::environments::EnvironmentSessionData;
+use super::file_edit::UnsavedFile;
+use super::message_drafts::{ComposerContent, text_above};
 use super::sidebar_index::child_asks_among;
 use super::types::contains_ignore_ascii_case;
-use super::{AppState, ConnectionState, PendingOpen, ThreadFilter};
-use crate::client::{AuthMode, ClientCommand, ClientEvent, ConnectConfig, ServerBridge};
-use crate::protocol::{
-    AuthSessionState, ParsedThreadLink, ProjectShell, ThreadChange, ThreadShell, is_loopback_host,
-    now_iso8601_utc, single_line_title,
+use super::{
+    AppState, ComposerAttachment, ComposerAttachmentStatus, ConnectionState, FeedState,
+    InFlightLaunch, PendingOpen, ThreadFilter, ThreadHistoryState,
 };
+use crate::client::{
+    AuthMode, ClientCommand, ClientEvent, ComposerKind, ConnectConfig, FileSaveFailure,
+    MessageDraft, ServerBridge,
+};
+use crate::protocol::{
+    AuthSessionState, ParsedThreadLink, ProjectShell, ThreadChange, ThreadShell, TimelineItem,
+    file_content_revision, is_loopback_host, now_iso8601_utc, single_line_title,
+};
+use crate::storage::{CatalogRoute, RouteAuth, RouteKind};
+
+/// Which bridge produced a rotated Clerk token so `cloud_token_rotated` forwards to every *other*
+/// live bridge without echoing back to the sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TokenRotationSource<'a> {
+    System,
+    Focused,
+    PendingAdditive,
+    Pooled(&'a str),
+}
+
+/// Shared `ShellLoaded` merge that preserves local draft threads and in-flight launches across both
+/// focused and pooled environments.
+pub(super) fn merge_shell_threads(
+    existing: &[ThreadShell],
+    mut incoming: Vec<ThreadShell>,
+    draft_threads: &mut HashSet<String>,
+    in_flight_launches: &HashMap<String, InFlightLaunch>,
+) -> Vec<ThreadShell> {
+    let preserved_drafts: Vec<ThreadShell> = existing
+        .iter()
+        .filter(|t| draft_threads.contains(&t.id) || in_flight_launches.contains_key(&t.id))
+        .cloned()
+        .collect();
+    for draft in preserved_drafts {
+        if let Some(slot) = incoming.iter_mut().find(|t| t.id == draft.id) {
+            draft_threads.remove(&draft.id);
+            if in_flight_launches.contains_key(&draft.id) {
+                if slot.pull_requests.is_empty() && !draft.pull_requests.is_empty() {
+                    slot.pull_requests = draft.pull_requests;
+                }
+                if slot.lineage.is_none() && draft.lineage.is_some() {
+                    slot.lineage = draft.lineage;
+                }
+            }
+        } else {
+            incoming.push(draft);
+        }
+    }
+    incoming
+}
+
+/// Checks whether a live/connecting pooled `Way::Catalog` worker can receive updated route targets
+/// in place via `ClientCommand::UpdateSessionRoutes` without tearing down and restarting its live
+/// connection.
+fn can_update_catalog_routes_in_place(
+    server: &OtherServer,
+    old_acct: &Option<String>,
+    old_routes: &[CatalogRoute],
+    new_acct: &Option<String>,
+    new_routes: &[CatalogRoute],
+) -> bool {
+    if server.bridge.is_none() || !matches!(server.reach, Reach::Live | Reach::Connecting) {
+        return false;
+    }
+    if let Some(active_id) = server.live.active_route_id.as_deref() {
+        let Some(new_r) = new_routes.iter().find(|r| r.id == active_id) else {
+            return false;
+        };
+        if let Some(old_r) = old_routes.iter().find(|r| r.id == active_id)
+            && (old_r.kind != new_r.kind
+                || old_r.base_url != new_r.base_url
+                || old_r.ssh_target != new_r.ssh_target
+                || old_r.auth != new_r.auth)
+        {
+            return false;
+        }
+        if (new_r.kind == RouteKind::Relay || matches!(new_r.auth, RouteAuth::T3Connect))
+            && old_acct != new_acct
+        {
+            return false;
+        }
+        return true;
+    }
+    if server.joined {
+        return old_acct == new_acct && !new_routes.is_empty();
+    }
+    // Still connecting without an active route yet: allow in-place updates when only learned
+    // endpoints changed and cloud account + manual routes stayed identical.
+    if old_acct != new_acct {
+        return false;
+    }
+    old_routes
+        .iter()
+        .filter(|r| !r.learned)
+        .eq(new_routes.iter().filter(|r| !r.learned))
+}
+
+fn pooled_draft_attachment_mut<'a>(
+    live: &'a mut EnvironmentSessionData,
+    local_id: &str,
+) -> Option<&'a mut ComposerAttachment> {
+    live.composer_content
+        .attachments
+        .iter_mut()
+        .chain(live.composer_stashes.iter_mut().flat_map(|s| &mut s.content.attachments))
+        .chain(live.composer_aside.iter_mut().flat_map(|c| &mut c.attachments))
+        .chain(live.returned_messages.values_mut().flat_map(|c| &mut c.attachments))
+        .chain(live.composer_drafts.values_mut().flat_map(|c| &mut c.attachments))
+        .find(|a| a.local_id == local_id)
+}
+
+fn give_back_message_to_live(
+    live: &mut EnvironmentSessionData,
+    thread_id: &str,
+    mut draft: MessageDraft,
+) {
+    let own_words = crate::custom::fences::strip_context(&draft.text).to_owned();
+    if own_words != draft.text {
+        let asked = crate::custom::guide::is_request(&draft.text);
+        draft.text = if asked { format!("/ui {own_words}") } else { own_words };
+    }
+    if draft.fresh_context {
+        live.fresh_session_armed_threads.insert(thread_id.to_owned());
+    }
+    let attachments: Vec<ComposerAttachment> = draft
+        .attachments
+        .iter()
+        .map(|a| ComposerAttachment {
+            local_id: a.id.clone(),
+            kind: a.kind.clone(),
+            name: a.name.clone(),
+            mime_type: a.mime_type.clone(),
+            size_bytes: a.size_bytes,
+            status: ComposerAttachmentStatus::Ready(a.id.clone()),
+            preview: None,
+            raw_bytes: None,
+        })
+        .collect();
+    match draft.composer {
+        ComposerKind::SideChat => {
+            let composer = live
+                .side_chat_composers
+                .entry(thread_id.to_owned())
+                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+            let below = crate::composer_md::to_markdown(composer);
+            let focused = composer.focused;
+            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            composer.focused = focused;
+        }
+        ComposerKind::Popout => {
+            let composer = live
+                .popout_composers
+                .entry(thread_id.to_owned())
+                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+            let below = crate::composer_md::to_markdown(composer);
+            let focused = composer.focused;
+            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            composer.focused = focused;
+            if !attachments.is_empty() {
+                live.composer_drafts
+                    .popouts
+                    .entry(thread_id.to_owned())
+                    .or_default()
+                    .attachments
+                    .splice(..0, attachments);
+            }
+        }
+        ComposerKind::Main => {
+            let (line_notes, markdown) = crate::protocol::split_line_notes(&draft.text);
+            let incoming = ComposerContent {
+                markdown,
+                attachments,
+                context_threads: Vec::new(),
+                line_notes,
+                fanout_models: Vec::new(),
+            };
+            let existing = live.returned_messages.remove(thread_id).unwrap_or_default();
+            live.returned_messages
+                .insert(thread_id.to_owned(), incoming.above(existing));
+        }
+    }
+}
 
 /// How long to leave a server alone that answered, but not as a T3 server does.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(60);
@@ -32,6 +216,11 @@ enum Way {
     Direct(ConnectConfig),
     /// Over T3 Connect, with the account that is signed in.
     Cloud { account_id: String },
+    /// Multi-route failover from `PersistedState::environment_catalog`.
+    Catalog {
+        account_id: Option<String>,
+        routes: Vec<CatalogRoute>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,13 +261,18 @@ pub struct OtherServer {
     pub reach: Reach,
     pub projects: Vec<ProjectShell>,
     pub threads: Vec<ThreadShell>,
-    tracks_visits: bool,
-    auth: AuthSessionState,
+    /// Full live per-environment session state (swapped in O(1) when focused).
+    pub(crate) live: Box<EnvironmentSessionData>,
+    pub(crate) tracks_visits: bool,
+    pub(crate) auth: AuthSessionState,
     /// What its bridge was started with. `None` until it is started, or when it should be again.
     way: Option<Way>,
-    bridge: Option<ServerBridge>,
+    /// True right after packing a live focused environment into the pool so `sync_other_servers`
+    /// adopts its `Way` without restarting its already-live `ServerBridge`.
+    synced_from_focus: bool,
+    pub(crate) bridge: Option<ServerBridge>,
     /// Its bridge got in, and keeps coming back when the connection drops.
-    joined: bool,
+    pub(crate) joined: bool,
     try_again_at: Option<Instant>,
     /// Changes on their way, by their command.
     sent: HashMap<String, (String, ThreadChange)>,
@@ -92,9 +286,11 @@ impl OtherServer {
             reach: Reach::Connecting,
             projects: Vec::new(),
             threads: Vec::new(),
+            live: Box::new(EnvironmentSessionData::default()),
             tracks_visits: false,
             auth: AuthSessionState::default(),
             way: None,
+            synced_from_focus: false,
             bridge: None,
             joined: false,
             try_again_at: None,
@@ -102,8 +298,23 @@ impl OtherServer {
         }
     }
 
+    pub(crate) fn mark_way_synced(&mut self) {
+        self.synced_from_focus = true;
+    }
+
+    pub(crate) fn direct_base_url(&self) -> Option<String> {
+        match &self.way {
+            Some(Way::Direct(cfg)) => Some(cfg.base_url.clone()),
+            Some(Way::Catalog { routes, .. }) => routes.iter().find_map(|r| r.base_url.clone()),
+            _ => None,
+        }
+    }
+
     pub fn thread(&self, id: &str) -> Option<&ThreadShell> {
-        self.threads.iter().find(|t| t.id == id)
+        self.threads
+            .iter()
+            .chain(self.live.thread_search_extra_threads.iter())
+            .find(|t| t.id == id)
     }
 
     pub fn project_title(&self, project_id: &str) -> &str {
@@ -182,6 +393,10 @@ impl OtherServers {
         self.list_mut().iter_mut().find(|o| o.id == id)
     }
 
+    pub(crate) fn get_mut_pub(&mut self, id: &str) -> Option<&mut OtherServer> {
+        self.get_mut(id)
+    }
+
     /// A thread of any of them, and its server.
     pub fn find_thread(&self, thread_id: &str) -> Option<(&OtherServer, &ThreadShell)> {
         self.list.iter().find_map(|o| Some((o, o.thread(thread_id)?)))
@@ -189,7 +404,7 @@ impl OtherServers {
 
     #[cfg(not(test))]
     fn start_bridge(&mut self, _id: &str) -> ServerBridge {
-        ServerBridge::follow_threads()
+        ServerBridge::spawn_background()
     }
 
     #[cfg(test)]
@@ -220,14 +435,25 @@ impl KnownServer {
     }
 
     /// Where it is, in short.
-    fn address(&self) -> &str {
-        let Way::Direct(cfg) = &self.way else { return "T3 Connect" };
-        let at = cfg.base_url.split_once("://").map_or(cfg.base_url.as_str(), |(_, at)| at);
-        let at = at.trim_end_matches('/');
-        match at.rfind(':') {
-            // On this computer only the port tells it from the others.
-            Some(port) if is_loopback_host(&at[..port]) => &at[port..],
-            _ => at,
+    fn address(&self) -> String {
+        match &self.way {
+            Way::Cloud { .. } => "T3 Connect".to_owned(),
+            Way::Direct(cfg) => {
+                let at = cfg
+                    .base_url
+                    .split_once("://")
+                    .map_or(cfg.base_url.as_str(), |(_, at)| at);
+                let at = at.trim_end_matches('/');
+                match at.rfind(':') {
+                    // On this computer only the port tells it from the others.
+                    Some(port) if is_loopback_host(&at[..port]) => at[port..].to_owned(),
+                    _ => at.to_owned(),
+                }
+            }
+            Way::Catalog { routes, .. } => routes
+                .first()
+                .map(route_label)
+                .unwrap_or_else(|| "Multi-route".to_owned()),
         }
     }
 }
@@ -274,8 +500,54 @@ impl AppState {
     fn known_other_servers(&self) -> Vec<KnownServer> {
         let open = self.environment.environment_id.as_str();
         let mut known: Vec<KnownServer> = Vec::new();
+        let mut disabled_catalog_ids: HashSet<&str> = HashSet::new();
+
+        // 1. Multi-route catalog environments (respecting `enabled` and `local_environment_enabled`).
+        for cat in &self.persisted.environment_catalog {
+            if cat.environment_id.is_empty() || cat.environment_id == open {
+                continue;
+            }
+            if !cat.enabled || (cat.is_local && !self.persisted.local_environment_enabled) {
+                disabled_catalog_ids.insert(cat.environment_id.as_str());
+                continue;
+            }
+            if cat.routes.is_empty() || known.iter().any(|k| k.id == cat.environment_id) {
+                continue;
+            }
+            // Skip managed local servers that aren't currently running.
+            let active_routes: Vec<CatalogRoute> = cat
+                .routes
+                .iter()
+                .filter(|r| {
+                    !r.managed_local
+                        || self.local_server_url.as_deref().and_then(normalize_origin)
+                            == r.base_url.as_deref().and_then(normalize_origin)
+                })
+                .cloned()
+                .collect();
+            if active_routes.is_empty() {
+                continue;
+            }
+            let has_non_cloud = active_routes
+                .iter()
+                .any(|r| r.kind != RouteKind::Relay && !matches!(r.auth, crate::storage::RouteAuth::T3Connect));
+            if !has_non_cloud && self.cloud_account().is_none() {
+                continue;
+            }
+            let way = Way::Catalog {
+                account_id: self.cloud_account().map(|a| a.account_id.clone()),
+                routes: active_routes,
+            };
+            known.push(KnownServer::new(&cat.environment_id, &cat.label, way));
+        }
+
+        // 2. Legacy `saved_environments` fallback (for environments not yet migrated to catalog).
         for saved in &self.persisted.saved_environments {
-            if saved.id.is_empty() || saved.id == open || known.iter().any(|k| k.id == saved.id) {
+            if saved.id.is_empty()
+                || saved.id == open
+                || disabled_catalog_ids.contains(saved.id.as_str())
+                || known.iter().any(|k| k.id == saved.id)
+            {
                 continue;
             }
             // r3's own local server is there while r3 runs it, and no longer.
@@ -291,7 +563,7 @@ impl AppState {
             });
             known.push(KnownServer::new(&saved.id, &saved.label, way));
         }
-        // Only those that were opened from here. The others may need approval first.
+        // 3. Legacy T3 Connect opened servers fallback.
         if let Some(account) = self.cloud_account() {
             let there = &self.cloud_environments;
             let mut cloud: Vec<(&String, &String)> = self
@@ -302,7 +574,11 @@ impl AppState {
                 .collect();
             cloud.sort_by_key(|(id, name)| (*name, *id));
             for (id, name) in cloud {
-                if id.is_empty() || id == open || known.iter().any(|k| k.id == *id) {
+                if id.is_empty()
+                    || id == open
+                    || disabled_catalog_ids.contains(id.as_str())
+                    || known.iter().any(|k| k.id == *id)
+                {
                     continue;
                 }
                 let way = Way::Cloud { account_id: account.account_id.clone() };
@@ -315,7 +591,8 @@ impl AppState {
             let is_shared = name == self.environment.label.trim()
                 || known.iter().enumerate().any(|(j, other)| j != i && other.name == name);
             if is_shared {
-                known[i].label = format!("{name} ({})", known[i].address());
+                let addr = known[i].address();
+                known[i].label = format!("{name} ({addr})");
             }
         }
         known
@@ -361,28 +638,23 @@ impl AppState {
         if !listed {
             self.persisted.hidden_servers.push(id.to_owned());
         }
+        // Visibility only filters sidebar rows — keep live pooled connections intact.
+        self.other_servers.rev += 1;
         self.save_persisted();
-        self.sync_other_servers();
     }
 
     /// Follows the servers that should be followed, and lets go of the rest.
     fn sync_other_servers(&mut self) -> bool {
         match self.connection {
             ConnectionState::Connected { .. } | ConnectionState::Offline { .. } => {}
-            // The server being opened comes first, and nothing changes until it is known which
-            // one that is.
-            ConnectionState::Connecting(_) => return false,
-            ConnectionState::Disconnected => {
-                let some = !self.other_servers.list.is_empty();
-                if some {
-                    self.other_servers.list_mut().clear();
-                }
-                return some;
-            }
+            // Never wipe pooled live environments when the focused slot is Connecting or
+            // Disconnected (e.g. during an error, SessionRevoked, IdentityMismatch, or
+            // `disconnect_focused_only`). Full pool teardown only happens in `disconnect_now()`.
+            ConnectionState::Connecting(_) | ConnectionState::Disconnected => return false,
         }
-        let known = self.known_other_servers();
-        let wanted: Vec<KnownServer> =
-            known.into_iter().filter(|k| !self.is_server_hidden(&k.id)).collect();
+        // Sidebar visibility (`hidden_servers`) only filters sidebar rows — it MUST NOT
+        // disconnect live pooled environments or discard their unsaved work.
+        let wanted = self.known_other_servers();
         let stays = |o: &OtherServer| wanted.iter().any(|w| w.id == o.id);
         let mut changed = !self.other_servers.list.iter().all(stays);
         if changed {
@@ -400,9 +672,66 @@ impl AppState {
                 }
             }
             let at = at.unwrap_or(self.other_servers.list.len() - 1);
-            let server = &mut self.other_servers.list[at];
-            server.try_again_at.take_if(|at| now >= *at).inspect(|_| server.way = None);
-            if server.way.as_ref() != Some(&known.way) {
+            let mut push_routes_in_place: Option<Vec<CatalogRoute>> = None;
+            let mut needs_start = false;
+            {
+                let server = &mut self.other_servers.list[at];
+                if server.synced_from_focus && server.bridge.is_some() {
+                    server.way = Some(known.way.clone());
+                    server.synced_from_focus = false;
+                    continue;
+                }
+                server.try_again_at.take_if(|at| now >= *at).inspect(|_| server.way = None);
+                if server.way.as_ref() != Some(&known.way) {
+                    if let (
+                        Some(Way::Catalog {
+                            account_id: old_acct,
+                            routes: old_routes,
+                        }),
+                        Way::Catalog {
+                            account_id: new_acct,
+                            routes: new_routes,
+                        },
+                    ) = (&server.way, &known.way)
+                        && can_update_catalog_routes_in_place(
+                            server,
+                            old_acct,
+                            old_routes,
+                            new_acct,
+                            new_routes,
+                        )
+                    {
+                        server.way = Some(known.way.clone());
+                        push_routes_in_place = Some(new_routes.clone());
+                    } else {
+                        needs_start = true;
+                    }
+                }
+            }
+            if let Some(routes) = push_routes_in_place {
+                let account = self.cloud_account().cloned();
+                let key = self.ensure_dpop_keypair();
+                let temp_cat = crate::storage::CatalogEnvironment {
+                    environment_id: known.id.clone(),
+                    label: known.name.clone(),
+                    routes,
+                    ..Default::default()
+                };
+                let targets = build_connect_route_targets(
+                    &temp_cat,
+                    account.as_ref(),
+                    key.as_ref(),
+                    &self.persisted.cached_connect_sessions,
+                );
+                if let Some(bridge) = self
+                    .other_servers
+                    .get(&known.id)
+                    .and_then(|s| s.bridge.as_ref())
+                {
+                    bridge.send(ClientCommand::UpdateSessionRoutes { routes: targets });
+                }
+                changed = true;
+            } else if needs_start {
                 self.start_following(known);
                 changed = true;
             }
@@ -411,8 +740,8 @@ impl AppState {
     }
 
     fn start_following(&mut self, KnownServer { id, name, way, .. }: KnownServer) {
-        let cloud = matches!(way, Way::Cloud { .. });
-        let (account, key) = if cloud {
+        let needs_cloud = matches!(way, Way::Cloud { .. } | Way::Catalog { .. });
+        let (account, key) = if needs_cloud {
             (self.cloud_account().cloned(), self.ensure_dpop_keypair())
         } else {
             (None, None)
@@ -423,14 +752,31 @@ impl AppState {
         if let Some(waker) = waker {
             bridge.set_waker(move || waker());
         }
+        let multi_targets = if let Way::Catalog { ref routes, .. } = way {
+            let temp_cat = crate::storage::CatalogEnvironment {
+                environment_id: id.clone(),
+                label: name.clone(),
+                routes: routes.clone(),
+                ..Default::default()
+            };
+            Some(build_connect_route_targets(
+                &temp_cat,
+                account.as_ref(),
+                key.as_ref(),
+                &self.persisted.cached_connect_sessions,
+            ))
+        } else {
+            None
+        };
         let Some(server) = self.other_servers.get_mut(&id) else { return };
         server.close();
         server.try_again_at = None;
         server.reach = Reach::Connecting;
+        server.live.connection = ConnectionState::Connecting(format!("Connecting to {name}…"));
         server.way = Some(way.clone());
-        match (way, account, key) {
+        match (way, account, key, multi_targets) {
             (Way::Direct(cfg), ..) => bridge.send(ClientCommand::Connect(cfg)),
-            (Way::Cloud { .. }, Some(account), Some(dpop_key)) => {
+            (Way::Cloud { .. }, Some(account), Some(dpop_key), _) => {
                 bridge.send(ClientCommand::ConnectT3ConnectEnvironment {
                     account: Box::new(account),
                     dpop_key,
@@ -444,16 +790,32 @@ impl AppState {
                 bridge.retire();
                 return;
             }
+            (Way::Catalog { .. }, _, _, Some(routes)) if !routes.is_empty() => {
+                bridge.send(ClientCommand::ConnectMultiRoute {
+                    label: name,
+                    routes,
+                    background: true,
+                });
+            }
+            (Way::Catalog { .. }, ..) => {
+                server.refuse(Refusal::SignIn);
+                bridge.retire();
+                return;
+            }
         }
         server.bridge = Some(bridge);
     }
 
     /// Hears what the followed servers say.
     pub fn poll_other_servers(&mut self, tx: &mut Tx) -> bool {
-        if self.bridge.is_none() {
+        if self.bridge.is_none() && self.other_servers.list.is_empty() {
             return false;
         }
-        let mut dirty = self.sync_other_servers();
+        let mut dirty = if self.bridge.is_some() {
+            self.sync_other_servers()
+        } else {
+            false
+        };
         let mut heard: Vec<(String, Vec<ClientEvent>)> = Vec::new();
         for server in &self.other_servers.list {
             if let Some(at) = server.try_again_at {
@@ -473,25 +835,569 @@ impl AppState {
         dirty
     }
 
-    fn hear_other_server(&mut self, id: &str, event: ClientEvent) {
+    pub(super) fn hear_other_server(&mut self, id: &str, event: ClientEvent) {
         match event {
             // These are r3's own business, whichever bridge they come from.
             ClientEvent::CloudAccountTokenRotated(token) => {
-                return self.cloud_token_rotated(Some(id), token);
+                return self.cloud_token_rotated(TokenRotationSource::Pooled(id), token);
             }
             ClientEvent::ConnectHostSessionCached(_) | ClientEvent::ConnectHostSessionCleared(_) => {
                 return self.apply_event(event);
             }
+            ClientEvent::PeerLinkPairingCodeMinted { request_id, result } => {
+                return self.handle_peer_link_code_minted(id, request_id, result);
+            }
+            ClientEvent::PeerLinkCreated { request_id, result } => {
+                return self.handle_peer_link_created(id, request_id, result);
+            }
+            ClientEvent::PeerLinkRemoved { environment_id, result } => {
+                return self.handle_peer_link_removed(id, environment_id, result);
+            }
             _ => {}
         }
+        let mut learned_endpoints: Option<Vec<crate::protocol::ServerDirectEndpoint>> = None;
+        let mut error_banner_msg: Option<String> = None;
+        let mut revoked_url_to_scrub: Option<Option<String>> = None;
+        let mut refresh_queued_change_err: Option<(String, Option<String>)> = None;
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
-            ClientEvent::Connected { descriptor, ws_live, .. } => {
+            ClientEvent::Connected {
+                base_url,
+                descriptor,
+                ws_live,
+                via_t3_connect,
+                ..
+            } => {
                 server.joined = true;
                 server.reach = if ws_live { Reach::Live } else { Reach::Offline };
                 server.tracks_visits = descriptor.capabilities.thread_visited_tracking == Some(true);
-                return self.remember_server_name(id, &descriptor.label);
+                server.live.connection = ConnectionState::Connected { base_url, ws_live };
+                server.live.connected_via_t3_connect = via_t3_connect;
+                let mk = descriptor.machine_kind().to_owned();
+                let label = descriptor.label.clone();
+                server.live.environment = *descriptor;
+                if let Some(cat) = self
+                    .persisted
+                    .environment_catalog
+                    .iter_mut()
+                    .find(|e| e.environment_id == id)
+                {
+                    cat.machine_kind = Some(mk);
+                }
+                return self.remember_server_name(id, &label);
+            }
+            ClientEvent::RouteUpgraded {
+                route_id,
+                base_url,
+                via_t3_connect,
+                ..
+            } => {
+                server.joined = true;
+                server.reach = Reach::Live;
+                server.live.connection = ConnectionState::Connected {
+                    base_url,
+                    ws_live: true,
+                };
+                server.live.active_route_id = Some(route_id);
+                server.live.connected_via_t3_connect = via_t3_connect;
+                server.live.refused_route_ids.clear();
+                return;
+            }
+            ClientEvent::RouteStatusUpdated {
+                active_route_id,
+                refused_route_ids,
+            } => {
+                server.live.active_route_id = active_route_id;
+                server.live.refused_route_ids = refused_route_ids;
+                return;
+            }
+            ClientEvent::ServerConfigLoaded(cfg) => {
+                let cfg = *cfg;
+                if !cfg.providers.is_empty() {
+                    server.live.providers = cfg.providers.into();
+                }
+                if !cfg.model_capability_profiles.is_empty() {
+                    server.live.model_capability_profiles = cfg.model_capability_profiles.into();
+                }
+                if !cfg.available_editors.is_empty() {
+                    server.live.available_editors = cfg.available_editors;
+                }
+                server.live.default_models = crate::protocol::DefaultModels::from_settings(&cfg.settings);
+                server.live.script_settings = crate::protocol::ScriptSettings::from_settings(&cfg.settings);
+                server.live.scratch_workspace_root = cfg.scratch_workspace_root;
+                server.live.new_projects_root = cfg.new_projects_root;
+                if let Some(endpoints) = cfg.direct_endpoints {
+                    server.live.direct_endpoints = endpoints.clone();
+                    learned_endpoints = Some(endpoints);
+                }
+                None
+            }
+            ClientEvent::HostPressureUpdated(pressure) => {
+                server.live.host_pressure = Some(pressure);
+                return;
+            }
+            ClientEvent::ServerClockOffsetUpdated(offset_ms) => {
+                server.live.server_clock_offset_ms = Some(offset_ms);
+                return;
+            }
+            ClientEvent::HostCloudLinkStateLoaded(st) => {
+                server.live.host_cloud_link_state = Some(st);
+                return;
+            }
+            ClientEvent::AuthAccessSnapshotLoaded(snap) => {
+                server.live.auth_access = snap;
+                return;
+            }
+            ClientEvent::PeerLinksLoaded(links) => {
+                server.live.peer_links = links;
+                server.live.peer_links_loading = false;
+                server.live.peer_links_error = None;
+                return;
+            }
+            ClientEvent::PeerLinksFailed(err) => {
+                server.live.peer_links_loading = false;
+                server.live.peer_links_error = Some(err);
+                return;
+            }
+            ClientEvent::PullRequestsLoaded { result: res, merge, .. } => {
+                for (host, viewer) in res.viewers {
+                    server.live.pr_viewers.insert(host, viewer);
+                }
+                if merge {
+                    for entry in res.entries {
+                        super::upsert_by(&mut *server.live.pull_requests, entry, |a, b| {
+                            a.number == b.number && a.repository.eq_ignore_ascii_case(&b.repository)
+                        });
+                    }
+                } else {
+                    server.live.pull_requests = res.entries.into();
+                }
+                return;
+            }
+            ClientEvent::IssuesLoaded { result: res, merge, .. } => {
+                if merge {
+                    for entry in res.entries {
+                        super::upsert_by(&mut *server.live.issues, entry, |a, b| {
+                            a.key == b.key && a.scope == b.scope
+                        });
+                    }
+                } else {
+                    server.live.issues = res.entries.into();
+                }
+                return;
+            }
+            ClientEvent::WorkflowsLoaded(snap) => {
+                server.live.workflows = snap;
+                server.live.workflows_feed = FeedState::Ready;
+                return;
+            }
+            ClientEvent::WorkflowsFailed(err) => {
+                server.live.workflows_feed = FeedState::Failed(err);
+                return;
+            }
+            ClientEvent::ScheduledTasksLoaded(res) => {
+                server.live.scheduled_tasks = res.tasks;
+                server.live.scheduled_tasks_zone = res.time_zone;
+                server.live.scheduled_tasks_feed = FeedState::Ready;
+                return;
+            }
+            ClientEvent::ScheduledTasksFailed(err) => {
+                server.live.scheduled_tasks_feed = FeedState::Failed(err);
+                return;
+            }
+            ClientEvent::UsageSummaryLoaded(summary) => {
+                server.live.usage_loading = false;
+                server.live.usage_error = None;
+                server.live.usage_summary = std::sync::Arc::new(*summary);
+                return;
+            }
+            ClientEvent::UsageSummaryFailed { error, .. } => {
+                server.live.usage_loading = false;
+                server.live.usage_error = Some(error);
+                return;
+            }
+            ClientEvent::ThreadSearchResults { query, matches, threads } => {
+                if self.search.text.trim() == query.trim() {
+                    server.live.thread_search_pending = false;
+                    server.live.thread_search_matches.clear();
+                    for m in matches {
+                        server.live.thread_search_matches.insert(m.thread_id.clone(), m);
+                    }
+                    server.live.thread_search_extra_threads = threads;
+                }
+                return;
+            }
+            ClientEvent::ThreadSearchFailed { .. } => {
+                server.live.thread_search_pending = false;
+                return;
+            }
+            ClientEvent::IdleThreadSnapshotCached { thread_id, page, .. } => {
+                let seq = page.snapshot_sequence;
+                server
+                    .live
+                    .thread_sequences
+                    .entry(thread_id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(seq))
+                    .or_insert(seq);
+                server.live.stale_timeline_threads.remove(&thread_id);
+                server.live.cached_thread_pages.insert(thread_id.clone(), page);
+                server.live.cached_thread_page_order.retain(|t| t != &thread_id);
+                server.live.cached_thread_page_order.push_back(thread_id);
+                return;
+            }
+            ClientEvent::ThreadTimelineLoaded {
+                thread_id,
+                items,
+                run_ids,
+                history_cursor,
+                has_more_history,
+            } => {
+                server.live.loading_threads.remove(&thread_id);
+                server.live.stale_timeline_threads.remove(&thread_id);
+                server
+                    .live
+                    .timelines
+                    .insert(thread_id.clone(), crate::tracked::TrackedVec::from(items));
+                server.live.timeline_run_ids.insert(thread_id.clone(), run_ids);
+                server.live.thread_history.insert(
+                    thread_id,
+                    ThreadHistoryState {
+                        has_more: has_more_history && history_cursor.is_some(),
+                        cursor: history_cursor,
+                        loading: false,
+                        error: None,
+                        loaded_earlier_pages: 0,
+                    },
+                );
+                return;
+            }
+            ClientEvent::ThreadSequenceUpdated { thread_id, .. } => {
+                // Never advance `thread_sequences` when deltas aren't applied to the cached
+                // timeline — mark the thread stale so focusing it reloads gap-free!
+                if server.live.timelines.contains_key(&thread_id)
+                    || server.live.cached_thread_pages.contains_key(&thread_id)
+                {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                }
+                return;
+            }
+            ClientEvent::ThreadItemUpserted { thread_id, .. }
+            | ClientEvent::ThreadItemRemoved { thread_id, .. }
+            | ClientEvent::ThreadRunRemoved { thread_id, .. }
+            | ClientEvent::ThreadMessageTextUpdated { thread_id, .. }
+            | ClientEvent::ThreadTextDelta { thread_id, .. }
+            | ClientEvent::ThreadCheckpointCaptured { thread_id, .. } => {
+                server.live.stale_timeline_threads.insert(thread_id);
+                return;
+            }
+            ClientEvent::RuntimeRequestUpdated {
+                thread_id,
+                request_id,
+                status,
+                response_mode,
+                answers,
+            } => {
+                if let Some(items) = server.live.timelines.get_mut(&thread_id) {
+                    for item in items.iter_mut() {
+                        match item {
+                            TimelineItem::UserInputRequest {
+                                request_id: rid,
+                                status: st,
+                                response_mode: rm,
+                                answered_map,
+                                ..
+                            } if rid == &request_id => {
+                                if response_mode.is_some() {
+                                    *rm = response_mode.clone();
+                                }
+                                match status.as_str() {
+                                    "resolved" => {
+                                        *st = "completed".to_owned();
+                                        if !answers.is_empty() {
+                                            *answered_map = answers.clone();
+                                        }
+                                    }
+                                    other if !other.is_empty() => *st = other.to_owned(),
+                                    _ => {}
+                                }
+                            }
+                            TimelineItem::ApprovalRequest(req) if req.request_id == request_id => {
+                                match status.as_str() {
+                                    "resolved" => req.status = "completed".to_owned(),
+                                    other if !other.is_empty() => req.status = other.to_owned(),
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    crate::protocol::collapse_answered_question_echo_messages(items);
+                } else {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                }
+                return;
+            }
+            ClientEvent::ThreadLaunched(tid) => {
+                server.live.draft_threads.remove(&tid);
+                server.live.draft_thread_worktree.remove(&tid);
+                server.live.draft_thread_base_ref.remove(&tid);
+                server.live.draft_thread_pr_links.remove(&tid);
+                server.live.forked_worktree_pending.remove(&tid);
+                server.live.in_flight_launches.remove(&tid);
+                server.live.background_launched_threads.remove(&tid);
+                return;
+            }
+            ClientEvent::ThreadLaunchFailed { thread_id, error } => {
+                if let Some(tid) = thread_id {
+                    server.live.background_launched_threads.remove(&tid);
+                    server.live.pending_worktree_base.remove(&tid);
+                    server.live.optimistic_running_threads.remove(&tid);
+                    if let Some(thr) = server.threads.iter_mut().find(|t| t.id == tid) {
+                        thr.clear_optimistic_runtime_status();
+                    }
+                    if let Some(items) = server.live.timelines.get_mut(&tid) {
+                        items.retain(|it| !it.id().starts_with("local-"));
+                    }
+                    if let Some(launch) = server.live.in_flight_launches.remove(&tid) {
+                        if let Some((previous, optimistic)) = launch.restore_title
+                            && let Some(thr) = server.threads.iter_mut().find(|t| t.id == tid)
+                            && thr.title == optimistic
+                        {
+                            thr.title = previous;
+                        }
+                        if launch.was_draft {
+                            server.live.draft_threads.insert(tid.clone());
+                            server
+                                .live
+                                .draft_thread_worktree
+                                .insert(tid.clone(), launch.use_worktree);
+                        } else if launch.was_forked_worktree {
+                            server.live.forked_worktree_pending.insert(tid.clone());
+                        }
+                        if let Some(base_ref) = launch.worktree_base_ref {
+                            server.live.draft_thread_base_ref.insert(tid.clone(), base_ref);
+                        }
+                        if let Some(pr) = launch.link_pr {
+                            server.live.draft_thread_pr_links.insert(tid.clone(), pr);
+                        }
+                        give_back_message_to_live(&mut server.live, &tid, launch.draft);
+                    }
+                }
+                error_banner_msg = Some(format!("{}: {error}", server.label));
+                None
+            }
+            ClientEvent::MessageDispatchFailed {
+                thread_id,
+                message_id,
+                draft,
+                error,
+            } => {
+                server.live.optimistic_running_threads.remove(&thread_id);
+                if let Some(thr) = server.threads.iter_mut().find(|t| t.id == thread_id)
+                    && thr.status == "starting"
+                {
+                    thr.clear_optimistic_runtime_status();
+                }
+                let local_id = format!("local-{message_id}");
+                let mut already_arrived = false;
+                if let Some(items) = server.live.timelines.get_mut(&thread_id) {
+                    items.retain(|it| it.id() != local_id);
+                    already_arrived = items.iter().any(|it| {
+                        matches!(it, TimelineItem::UserMessage { message_id: mid, .. } if *mid == message_id)
+                    });
+                }
+                if let Some(queue) = server.live.queued_runs.get_mut(&thread_id) {
+                    let pending_id = format!("pending-{message_id}");
+                    queue.retain(|q| q.run_id != pending_id);
+                }
+                if !already_arrived {
+                    give_back_message_to_live(&mut server.live, &thread_id, *draft);
+                    error_banner_msg = Some(format!("{}: {error}", server.label));
+                }
+                None
+            }
+            ClientEvent::QueuedRunEditFailed {
+                thread_id,
+                previous,
+                draft,
+                error,
+            } => {
+                if let Some(entry) = server
+                    .live
+                    .queued_runs
+                    .get_mut(&thread_id)
+                    .and_then(|queue| queue.iter_mut().find(|q| q.run_id == previous.run_id))
+                {
+                    *entry = *previous;
+                }
+                give_back_message_to_live(&mut server.live, &thread_id, *draft);
+                error_banner_msg = Some(format!("{}: {error}", server.label));
+                None
+            }
+            ClientEvent::QueueChangeFailed {
+                thread_id,
+                change,
+                error,
+            } => {
+                if let Some(run) = (*change).into_run() {
+                    let queue = server.live.queued_runs.entry(thread_id).or_default();
+                    if !queue.iter().any(|q| q.run_id == run.run_id) {
+                        queue.push(run);
+                    }
+                }
+                error_banner_msg = Some(format!("{}: {error}", server.label));
+                None
+            }
+            ClientEvent::AttachmentUploadReady {
+                local_id,
+                attachment_id,
+            } => {
+                if let Some(att) = pooled_draft_attachment_mut(&mut server.live, &local_id)
+                    && att.status == ComposerAttachmentStatus::Uploading
+                {
+                    att.status = ComposerAttachmentStatus::Ready(attachment_id);
+                }
+                return;
+            }
+            ClientEvent::AttachmentUploadFailed { local_id, error } => {
+                if let Some(att) = pooled_draft_attachment_mut(&mut server.live, &local_id)
+                    && att.status == ComposerAttachmentStatus::Uploading
+                {
+                    att.status = ComposerAttachmentStatus::Failed(error.clone());
+                    error_banner_msg =
+                        Some(format!("{}: Attachment upload failed: {error}", server.label));
+                }
+                None
+            }
+            ClientEvent::ProjectFileSaved(save) => {
+                let replaces = vec![file_content_revision(&save.contents)];
+                let key = (save.cwd, save.relative_path);
+                if let Some(unsaved) = server.live.unsaved_files.get_mut(&key) {
+                    if unsaved.text.as_str() == save.contents.as_ref() {
+                        server.live.unsaved_files.remove(&key);
+                    } else {
+                        unsaved.replaces = replaces;
+                    }
+                }
+                return;
+            }
+            ClientEvent::ProjectFileSaveFailed { save, failure } => {
+                let path = save.relative_path.clone();
+                let attempted = file_content_revision(&save.contents);
+                let key = (save.cwd, save.relative_path);
+                let unsaved = server
+                    .live
+                    .unsaved_files
+                    .entry(key)
+                    .or_insert_with(|| UnsavedFile {
+                        text: save.contents.as_ref().to_owned(),
+                        replaces: save.replaces.unwrap_or_default(),
+                    });
+                match failure {
+                    FileSaveFailure::ChangedOnDisk => {
+                        error_banner_msg = Some(format!(
+                            "{}: {path} changed on disk, so your edit wasn’t saved. Open it to choose which version to keep.",
+                            server.label
+                        ));
+                    }
+                    FileSaveFailure::Other(error) => {
+                        if !unsaved.replaces.contains(&attempted) {
+                            unsaved.replaces.push(attempted);
+                        }
+                        error_banner_msg = Some(format!(
+                            "{}: {path} wasn’t saved. {error}",
+                            server.label
+                        ));
+                    }
+                }
+                None
+            }
+            ClientEvent::SshTunnelUpdated(info) => {
+                server.live.active_ssh_tunnel = info;
+                return;
+            }
+            ClientEvent::ThreadQueuedRunsUpdated {
+                thread_id,
+                queued_runs,
+                active_run_id,
+            } => {
+                if queued_runs.is_empty() {
+                    server.live.queued_runs.remove(&thread_id);
+                } else {
+                    server.live.queued_runs.insert(thread_id.clone(), queued_runs);
+                }
+                if let Some(rid) = active_run_id {
+                    server.live.active_run_ids.insert(thread_id, rid);
+                } else {
+                    server.live.active_run_ids.remove(&thread_id);
+                }
+                return;
+            }
+            ClientEvent::ThreadRootNodeUpdated {
+                thread_id,
+                status,
+                started_at,
+                completed_at,
+            } => {
+                if let Some(slot) = server.threads.iter_mut().find(|t| t.id == thread_id) {
+                    super::apply_root_node_status(
+                        slot,
+                        &status,
+                        started_at.as_deref(),
+                        completed_at.as_deref(),
+                    );
+                }
+                return;
+            }
+            ClientEvent::ThreadProjectionMeta {
+                thread_id,
+                subagents,
+                ..
+            } => {
+                if !subagents.is_empty() {
+                    server.live.thread_subagents.insert(thread_id, subagents);
+                }
+                return;
+            }
+            ClientEvent::WorktreeSetupUpdated {
+                thread_id,
+                snapshot,
+            } => {
+                if let Some(ref snap) = snapshot
+                    && let Some(wt) = snap
+                        .worktree_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                {
+                    if let Some(thr) = server.threads.iter_mut().find(|t| t.id == thread_id) {
+                        if thr.worktree_path.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                            thr.worktree_path = Some(Box::<str>::from(wt));
+                        }
+                        if let Some(b) = snap
+                            .branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            && thr.branch.as_deref().is_none_or(|cur| cur.trim().is_empty())
+                        {
+                            thr.branch = Some(Box::<str>::from(b));
+                        }
+                    }
+                    server.live.pending_worktree_base.remove(&thread_id);
+                }
+                match snapshot {
+                    Some(snap) if matches!(snap.phase.as_str(), "running" | "failed") => {
+                        server.live.worktree_setups.insert(thread_id, *snap);
+                    }
+                    _ => {
+                        server.live.worktree_setups.remove(&thread_id);
+                        server.live.pending_worktree_base.remove(&thread_id);
+                        server.live.failed_launch_drafts.remove(&thread_id);
+                    }
+                }
+                return;
             }
             ClientEvent::SessionLoaded(auth) => {
                 server.auth = auth;
@@ -499,13 +1405,26 @@ impl AppState {
             }
             ClientEvent::WsStatus(live) => {
                 server.reach = if live { Reach::Live } else { Reach::Offline };
+                if let ConnectionState::Connected { ws_live, .. } = &mut server.live.connection {
+                    *ws_live = live;
+                }
                 return;
             }
-            ClientEvent::ConnectionOffline { .. } => {
+            ClientEvent::ConnectionOffline { label, detail } => {
                 server.reach = Reach::Offline;
+                server.live.connection = ConnectionState::Offline { label, detail };
                 return;
             }
-            ClientEvent::SessionRevoked(_) => return server.refuse(Refusal::SignIn),
+            ClientEvent::SessionRevoked(_) => {
+                let url = match &server.live.connection {
+                    ConnectionState::Connected { base_url, .. } => Some(base_url.clone()),
+                    ConnectionState::Connecting(url) => Some(url.clone()),
+                    _ => server.direct_base_url(),
+                };
+                server.refuse(Refusal::SignIn);
+                revoked_url_to_scrub = Some(url);
+                None
+            }
             ClientEvent::ConnectApprovalPending { .. } => return server.refuse(Refusal::Approval),
             ClientEvent::IdentityMismatch { .. } => return server.refuse(Refusal::Replaced),
             ClientEvent::Error(_) => {
@@ -519,8 +1438,14 @@ impl AppState {
             }
             ClientEvent::ShellLoaded(list) => {
                 server.projects = list.projects;
-                server.threads = list.threads;
-                server.threads.retain(|t| !t.is_archived() && t.deleted_at.is_none());
+                let mut incoming = list.threads;
+                incoming.retain(|t| !t.is_archived() && t.deleted_at.is_none());
+                server.threads = merge_shell_threads(
+                    &server.threads,
+                    incoming,
+                    &mut server.live.draft_threads,
+                    &server.live.in_flight_launches,
+                );
                 None
             }
             ClientEvent::ThreadUpdated(thread) => {
@@ -560,35 +1485,113 @@ impl AppState {
                 return;
             }
             ClientEvent::ThreadChangeFinished { command_id, result } => {
-                let Some((thread_id, change)) = server.sent.remove(&command_id) else { return };
-                let Err(error) = result else { return };
-                let name = match server.thread(&thread_id).map(|t| single_line_title(&t.title)) {
-                    Some(title) if !title.is_empty() => format!("“{title}”"),
-                    _ => "The thread".to_owned(),
-                };
-                let (how, label) = (change.participle(), server.label.clone());
-                // It is where the user put it, and not where the server has it.
-                if let Some(bridge) = &server.bridge {
-                    bridge.send(ClientCommand::RefreshShell);
+                server.live.thread_changes.remove_sent(&command_id);
+                if let Some((thread_id, change)) = server.sent.remove(&command_id) {
+                    let Err(error) = result else { return };
+                    let name = match server.thread(&thread_id).map(|t| single_line_title(&t.title)) {
+                        Some(title) if !title.is_empty() => format!("“{title}”"),
+                        _ => "The thread".to_owned(),
+                    };
+                    let (how, label) = (change.participle(), server.label.clone());
+                    // It is where the user put it, and not where the server has it.
+                    if let Some(bridge) = &server.bridge {
+                        bridge.send(ClientCommand::RefreshShell);
+                    }
+                    self.set_error_banner(format!("{name} on {label} couldn’t be {how}: {error}"));
+                    return;
                 }
-                self.set_error_banner(format!("{name} on {label} couldn’t be {how}: {error}"));
-                return;
+                refresh_queued_change_err = Some((command_id, result.err()));
+                None
             }
             _ => return,
         };
+        if let Some(revoked_url) = revoked_url_to_scrub {
+            self.scrub_revoked_catalog_tokens(id, revoked_url.as_deref());
+            self.save_persisted();
+            return;
+        }
+        if let Some((command_id, err)) = refresh_queued_change_err {
+            if let Some(at) = self
+                .persisted
+                .queued_thread_changes
+                .iter()
+                .position(|q| q.command_id == command_id)
+            {
+                let done = self.persisted.queued_thread_changes.remove(at);
+                self.save_persisted();
+                if let Some(error) = err
+                    && !done.change.is_about_reading()
+                {
+                    let label = self
+                        .other_servers
+                        .get(id)
+                        .map(|s| s.label.clone())
+                        .unwrap_or_else(|| id.to_owned());
+                    let name = self
+                        .other_servers
+                        .get(id)
+                        .and_then(|s| s.thread(&done.thread_id))
+                        .map(|t| single_line_title(&t.title))
+                        .filter(|t| !t.is_empty())
+                        .map(|t| format!("“{t}”"))
+                        .unwrap_or_else(|| "The thread".to_owned());
+                    if let Some(bridge) = self
+                        .other_servers
+                        .get(id)
+                        .and_then(|s| s.bridge.as_ref())
+                    {
+                        bridge.send(ClientCommand::RefreshShell);
+                    }
+                    self.set_error_banner(format!(
+                        "{name} on {label} couldn’t be {}: {error}",
+                        done.change.participle()
+                    ));
+                }
+            }
+            return;
+        }
+        if let Some(msg) = error_banner_msg {
+            self.set_error_banner(msg);
+            return;
+        }
+        if let Some(endpoints) = learned_endpoints {
+            self.handle_direct_endpoints_learned(id, &endpoints);
+            return;
+        }
         self.note_news_elsewhere(id, news.as_deref(), Instant::now());
     }
 
-    /// Keeps the new token of the T3 Connect account, which bridge `from` got, and tells the other
-    /// bridges.
-    pub(super) fn cloud_token_rotated(&mut self, from: Option<&str>, token: String) {
-        for server in self.other_servers.list.iter().filter(|o| Some(o.id.as_str()) != from) {
-            if let (Some(Way::Cloud { .. }), Some(bridge)) = (&server.way, &server.bridge) {
+    /// Keeps the new token of the T3 Connect account, which bridge `source` got, and tells every
+    /// other bridge (including focused, system, pending additive, and pooled bridges).
+    pub(super) fn cloud_token_rotated(&mut self, source: TokenRotationSource<'_>, token: String) {
+        let from_pooled = match source {
+            TokenRotationSource::Pooled(id) => Some(id),
+            _ => None,
+        };
+        for server in self
+            .other_servers
+            .list
+            .iter()
+            .filter(|o| Some(o.id.as_str()) != from_pooled)
+        {
+            if let (Some(Way::Cloud { .. } | Way::Catalog { .. }), Some(bridge)) =
+                (&server.way, &server.bridge)
+            {
                 bridge.send(ClientCommand::UseCloudToken(token.clone()));
             }
         }
-        if from.is_some()
+        if !matches!(source, TokenRotationSource::System)
+            && let Some(sys) = &self.system_bridge
+        {
+            sys.send(ClientCommand::UseCloudToken(token.clone()));
+        }
+        if !matches!(source, TokenRotationSource::Focused)
             && let Some(bridge) = &self.bridge
+        {
+            bridge.send(ClientCommand::UseCloudToken(token.clone()));
+        }
+        if !matches!(source, TokenRotationSource::PendingAdditive)
+            && let Some(bridge) = &self.pending_additive_bridge
         {
             bridge.send(ClientCommand::UseCloudToken(token.clone()));
         }
@@ -646,7 +1649,11 @@ impl AppState {
 
     /// Threads on other servers for the Dock badge, by the same rule as the open server's.
     pub(super) fn threads_to_look_at_elsewhere(&self) -> usize {
-        let servers = self.other_servers.list.iter();
+        let servers = self
+            .other_servers
+            .list
+            .iter()
+            .filter(|server| !self.is_server_hidden(&server.id));
         servers
             .map(|server| {
                 let asks = child_asks_among(&server.threads);
@@ -673,9 +1680,17 @@ impl AppState {
             return out;
         }
         for server in &self.other_servers.list {
+            if self.is_server_hidden(&server.id) {
+                continue;
+            }
             let asks = child_asks_among(&server.threads);
             let side_chats = super::sidebar_index::side_chats_among(&server.threads);
-            for thread in server.threads.iter().filter(|t| t.is_listed() && !t.is_archived()) {
+            for thread in server.threads.iter().filter(|t| {
+                t.is_listed()
+                    && !t.is_archived()
+                    && !server.live.draft_threads.contains(&t.id)
+                    && !server.live.in_flight_launches.contains_key(&t.id)
+            }) {
                 if keep(server, thread) {
                     out.push(ThreadElsewhere {
                         server,
@@ -727,8 +1742,9 @@ impl AppState {
         })
     }
 
-    /// The ones a search in the thread list finds, the latest first. Only their names are
-    /// searched, as the text of a conversation is on its server.
+    /// The ones a search in the thread list finds, the latest first (matching titles/projects/
+    /// server labels locally AND server-side message-body search matches returned by live pooled
+    /// environments).
     pub fn search_elsewhere(&self) -> Vec<ThreadElsewhere<'_>> {
         let query = self.search.text.trim().to_ascii_lowercase();
         if query.is_empty() {
@@ -737,12 +1753,37 @@ impl AppState {
         let mut found = self.elsewhere(|server, t| {
             let has = |text: &str| contains_ignore_ascii_case(text, &query);
             self.thread_by_id(&t.id).is_none()
-                && (has(&t.title)
+                && (server.live.thread_search_matches.contains_key(&t.id)
+                    || has(&t.title)
                     || has(server.project_title(&t.project_id))
                     || has(&server.label)
                     || t.branch.as_deref().is_some_and(has)
                     || t.group.as_ref().is_some_and(|g| has(&g.name)))
         });
+        // Include older/settled threads returned by server-side `orchestration.searchThreads` on
+        // pooled live environments.
+        if self.scoped_project_id.is_none() {
+            for server in &self.other_servers.list {
+                if self.is_server_hidden(&server.id) {
+                    continue;
+                }
+                for extra in &server.live.thread_search_extra_threads {
+                    if extra.deleted_at.is_some()
+                        || self.thread_by_id(&extra.id).is_some()
+                        || found.iter().any(|r| r.thread.id == extra.id)
+                    {
+                        continue;
+                    }
+                    found.push(ThreadElsewhere {
+                        server,
+                        thread: extra,
+                        ask: None,
+                        unseen: false,
+                        place: String::new(),
+                    });
+                }
+            }
+        }
         found.sort_by(|a, b| {
             let at = |row: &ThreadElsewhere<'_>| row.thread.display_activity_timestamp().to_owned();
             at(b).cmp(&at(a)).then_with(|| a.thread.id.cmp(&b.thread.id))
@@ -778,11 +1819,19 @@ impl AppState {
     }
 
     /// Opens a thread of another server, which becomes the open one.
+    /// When the target environment already has a live simultaneous connection in the pool,
+    /// swaps focus instantaneously with zero reconnect and zero unsaved-work loss!
     pub fn open_thread_elsewhere(&mut self, server_id: &str, thread_id: &str) {
         let Some(server) = self.other_servers.get(server_id) else { return };
         if server.reach == Reach::Offline {
             let label = server.label.clone();
             self.set_notice_banner(format!("{label} can’t be reached right now."));
+            return;
+        }
+        if server.reach == Reach::Live
+            && server.bridge.is_some()
+            && self.focus_environment(server_id, Some(thread_id.to_owned()))
+        {
             return;
         }
         let link = ParsedThreadLink {

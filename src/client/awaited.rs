@@ -25,6 +25,7 @@ impl PendingRpc {
                 | Self::UsageSummary { .. }
                 | Self::ProviderLimits
                 | Self::GetTurnItem { .. }
+                | Self::PeerLinks
         ) || self.changes_something()
     }
 
@@ -39,6 +40,8 @@ impl PendingRpc {
                 | Self::GuestShareCreated { .. }
                 | Self::CloseGuestShare { .. }
                 | Self::ForceStop { .. }
+                | Self::LinkPeerEnvironment { .. }
+                | Self::UnlinkPeerEnvironment { .. }
         )
     }
 
@@ -138,6 +141,23 @@ impl PendingRpc {
                     "Could not revoke guest link.",
                     "the guest link wasn’t revoked",
                     "the server confirmed revoking the guest link. Try revoking again to be sure",
+                )),
+            },
+            Self::PeerLinks => ClientEvent::PeerLinksFailed(could_not_load("Linked environments")),
+            Self::LinkPeerEnvironment { request_id } => ClientEvent::PeerLinkCreated {
+                request_id,
+                result: Err(failure.say(
+                    "Could not link environment.",
+                    "the environment wasn’t linked",
+                    "the server confirmed the link. Refresh linked environments before trying again",
+                )),
+            },
+            Self::UnlinkPeerEnvironment { environment_id } => ClientEvent::PeerLinkRemoved {
+                environment_id,
+                result: Err(failure.say(
+                    "Could not unlink environment.",
+                    "the environment link wasn’t removed",
+                    "the server confirmed removing the link. Refresh linked environments before trying again",
                 )),
             },
             _ => return None,

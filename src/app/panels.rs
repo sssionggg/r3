@@ -856,9 +856,11 @@ impl AppState {
 
     pub(super) fn is_nav_entry_valid(&self, entry: &NavEntry) -> bool {
         match entry {
-            NavEntry::Thread(tid) => self
-                .all_threads_iter()
-                .any(|t| t.id == *tid && t.deleted_at.is_none()),
+            NavEntry::Thread(tid) => {
+                self.all_threads_iter()
+                    .any(|t| t.id == *tid && t.deleted_at.is_none())
+                    || self.other_servers.find_thread(tid).is_some()
+            }
             NavEntry::PullRequests | NavEntry::Automations | NavEntry::Usage => true,
             NavEntry::Panel(id) => self.custom.look.spec.panels.contains_key(id),
         }
@@ -918,7 +920,18 @@ impl AppState {
     pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) {
         self.nav_suppress_record = true;
         match entry {
-            NavEntry::Thread(tid) => self.select_thread(tid),
+            NavEntry::Thread(tid) => {
+                if self.thread_by_id(&tid).is_none()
+                    && let Some(env_id) =
+                        self.other_servers.find_thread(&tid).map(|(s, _)| s.id.clone())
+                {
+                    if !self.focus_environment(&env_id, Some(tid.clone())) {
+                        self.open_thread_elsewhere(&env_id, &tid);
+                    }
+                } else {
+                    self.select_thread(tid);
+                }
+            }
             NavEntry::PullRequests => self.switch_tab(WorkspaceTab::PullRequests),
             NavEntry::Automations => self.switch_tab(WorkspaceTab::Automations),
             NavEntry::Usage => self.switch_tab(WorkspaceTab::Usage),

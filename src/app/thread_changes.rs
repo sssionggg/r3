@@ -33,6 +33,12 @@ pub struct ThreadChangeSync {
     pub(super) on_disk: Cell<bool>,
 }
 
+impl ThreadChangeSync {
+    pub(super) fn remove_sent(&mut self, command_id: &str) {
+        self.sent.remove(command_id);
+    }
+}
+
 enum Verdict {
     Send,
     /// The server has it, or it no longer means anything.

@@ -14,6 +14,7 @@ mod harness;
 mod integrity;
 mod item_details;
 mod memory;
+mod multi_environment;
 mod navigation;
 mod other_servers;
 mod overlays;

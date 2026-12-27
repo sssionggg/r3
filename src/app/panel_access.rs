@@ -150,6 +150,8 @@ struct PrJob {
     panel: String,
     /// The fingerprint of the code that asked.
     code: String,
+    /// Environment ID where this PR action was authorized; never runs under a different host.
+    environment_id: String,
     /// Whether the user said yes to this very one, rather than to all of its kind.
     answered: bool,
     key: String,
@@ -484,7 +486,18 @@ impl AppState {
             Asked::Act { action: Action::PullRequest { what, .. }, pr, done } => {
                 let key = pr.unwrap_or_default();
                 let since = Instant::now();
-                let job = PrJob { panel, code, answered, key, what, done, since, sent: false };
+                let environment_id = self.environment.environment_id.clone();
+                let job = PrJob {
+                    panel,
+                    code,
+                    environment_id,
+                    answered,
+                    key,
+                    what,
+                    done,
+                    since,
+                    sent: false,
+                };
                 self.panel_access.prs.push(job);
                 self.schedule_banner_wake(PR_WAIT);
                 self.run_panel_prs();
@@ -633,9 +646,13 @@ impl AppState {
                 PrAction::Merge => "merge-pull-requests",
                 PrAction::Approve => "approve-pull-requests",
             };
+            let same_env = self.environment.environment_id == job.environment_id;
             let same = self.panel_code(&job.panel) == Some(job.code.as_str());
             let may = same && (job.answered || self.panel_may(&job.panel, kind));
             let why = match self.pr_ready(&job.key, job.what) {
+                _ if !same_env => {
+                    "the active environment changed before the pull request action ran".to_owned()
+                }
                 _ if job.sent => {
                     self.panel_access.prs.push(job);
                     continue;

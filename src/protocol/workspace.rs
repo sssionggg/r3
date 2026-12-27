@@ -429,9 +429,134 @@ pub struct AuthPairingCredentialResult {
     pub label: Option<String>,
     #[serde(default)]
     pub expires_at: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub access: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// Outcome of `peerLinks.unlink`, reporting whether the local record was removed and whether
+/// the remote peer also revoked its token (`endedThere`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerLinkUnlinkOutcome {
+    pub removed: bool,
+    pub ended_there: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub enum PeerLinkAccess {
+    ReadOnly,
+    #[default]
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+}
+
+impl PeerLinkAccess {
+    pub const ALL: [Self; 5] = [
+        Self::ReadOnly,
+        Self::ApprovalRequired,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim() {
+            "read-only" => Self::ReadOnly,
+            "approval-required" => Self::ApprovalRequired,
+            "auto-accept-edits" => Self::AutoAcceptEdits,
+            "auto" => Self::Auto,
+            "full-access" => Self::FullAccess,
+            _ => Self::ApprovalRequired,
+        }
+    }
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::ApprovalRequired => "approval-required",
+            Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full-access",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read only",
+            Self::ApprovalRequired => "Approval required",
+            Self::AutoAcceptEdits => "Auto-accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read projects and threads. Cannot start, message, or change anything.",
+            Self::ApprovalRequired => "Ask before editing files or running shell commands.",
+            Self::AutoAcceptEdits => "Accept file edits automatically; ask before running commands.",
+            Self::Auto => "Edit files and run safe commands inside the workspace without asking.",
+            Self::FullAccess => "Unrestricted agent execution and delegation on this machine.",
+        }
+    }
+
+    /// 0..=4 ordinal level matching the 5-bar access meter.
+    pub fn level(self) -> usize {
+        match self {
+            Self::ReadOnly => 0,
+            Self::ApprovalRequired => 1,
+            Self::AutoAcceptEdits => 2,
+            Self::Auto => 3,
+            Self::FullAccess => 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerLinkHealth {
+    Reachable { expires_in_days: Option<i64> },
+    Unreachable { detail: Option<String> },
+    Failing { detail: String },
+    Expired,
+}
+
+impl PeerLinkHealth {
+    pub fn needs_attention(&self) -> bool {
+        !matches!(self, Self::Reachable { expires_in_days: None })
+    }
+
+    /// Worst first: expired(0) < failing(1) < unreachable(2) < expiring(3) < healthy(4).
+    pub fn trouble_rank(&self) -> u8 {
+        match self {
+            Self::Expired => 0,
+            Self::Failing { .. } => 1,
+            Self::Unreachable { .. } => 2,
+            Self::Reachable { expires_in_days: Some(_) } => 3,
+            Self::Reachable { expires_in_days: None } => 4,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Expired => "Expired".to_owned(),
+            Self::Failing { .. } => "Failing".to_owned(),
+            Self::Unreachable { .. } => "Not answering".to_owned(),
+            Self::Reachable { expires_in_days: Some(days) } => {
+                if *days <= 1 {
+                    "Expires in 1 day".to_owned()
+                } else {
+                    format!("Expires in {days} days")
+                }
+            }
+            Self::Reachable { expires_in_days: None } => "Reachable".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerLinkSummary {
     pub environment_id: String,
@@ -443,7 +568,45 @@ pub struct PeerLinkSummary {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
+    pub linked_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub last_reached_at: Option<String>,
+    #[serde(default)]
     pub last_error: Option<String>,
+}
+
+impl PeerLinkSummary {
+    pub fn access_level(&self) -> PeerLinkAccess {
+        PeerLinkAccess::from_wire(&self.access)
+    }
+
+    /// Computes health matching `peerLinkHealth()` in `packages/client-runtime/src/state/peerLinks.ts`.
+    pub fn health_at(&self, now_secs: i64) -> PeerLinkHealth {
+        const EXPIRY_WARNING_DAYS: i64 = 5;
+        let expires_secs = (!self.expires_at.trim().is_empty())
+            .then(|| self.expires_at.parse::<jiff::Timestamp>().ok())
+            .flatten()
+            .map(jiff::Timestamp::as_second);
+        if self.status == "expired" || expires_secs.is_some_and(|exp| exp <= now_secs) {
+            return PeerLinkHealth::Expired;
+        }
+        if self.status == "unreachable" {
+            return PeerLinkHealth::Unreachable {
+                detail: self.last_error.clone(),
+            };
+        }
+        if let Some(detail) = self.last_error.as_ref().filter(|e| !e.trim().is_empty()) {
+            return PeerLinkHealth::Failing { detail: detail.clone() };
+        }
+        let expires_in_days = expires_secs.and_then(|exp| {
+            let secs = exp.saturating_sub(now_secs);
+            let days = (secs + 86_399) / 86_400;
+            (days <= EXPIRY_WARNING_DAYS).then_some(days.max(1))
+        });
+        PeerLinkHealth::Reachable { expires_in_days }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

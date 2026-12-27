@@ -626,10 +626,28 @@ impl AppState {
         self.partition_lab_threads().active
     }
 
-    /// Threads in the inbox that wait on you, themselves or through a subagent or side chat.
+    /// Threads in the inbox that wait on you, themselves or through a subagent or side chat,
+    /// across the focused environment and all other simultaneously connected environments.
     pub fn threads_waiting_on_user(&self) -> usize {
         self.ensure_child_asks_cache();
-        self.entity_cache.borrow().waiting_on_user_count
+        let active = self.entity_cache.borrow().waiting_on_user_count;
+        let elsewhere: usize = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| o.reach == super::Reach::Live)
+            .map(|o| {
+                let asks = super::sidebar_index::child_asks_among(&o.threads);
+                o.threads
+                    .iter()
+                    .filter(|t| {
+                        t.is_in_inbox()
+                            && (t.needs_attention() || asks.contains_key(t.id.as_str()))
+                    })
+                    .count()
+            })
+            .sum();
+        active + elsewhere
     }
 
     pub fn on_threads_page(&self) -> bool {
@@ -775,7 +793,13 @@ impl AppState {
     }
 
     fn reset_thread_search_state(&mut self, count_dispatched: bool) -> bool {
-        let had = self.thread_search_pending
+        let pooled_had = self.other_servers.list().iter().any(|o| {
+            o.live.thread_search_pending
+                || !o.live.thread_search_matches.is_empty()
+                || !o.live.thread_search_extra_threads.is_empty()
+        });
+        let had = pooled_had
+            || self.thread_search_pending
             || self.thread_search_error.is_some()
             || (count_dispatched && !self.thread_search_last_dispatched.is_empty())
             || !self.thread_search_matches.is_empty()
@@ -785,6 +809,13 @@ impl AppState {
         self.thread_search_error = None;
         self.thread_search_matches.clear();
         self.thread_search_extra_threads.clear();
+        if pooled_had {
+            for other in self.other_servers.list_mut() {
+                other.live.thread_search_pending = false;
+                other.live.thread_search_matches.clear();
+                other.live.thread_search_extra_threads.clear();
+            }
+        }
         had
     }
 
@@ -807,8 +838,21 @@ impl AppState {
             && !extra
             && let Some((server, _)) = self.other_servers.find_thread(&id)
         {
+            let matched_msg_id = server
+                .live
+                .thread_search_matches
+                .get(&id)
+                .and_then(|m| m.message_id.clone())
+                .filter(|m| !m.is_empty());
             let server = server.id.clone();
             self.open_thread_elsewhere(&server, &id);
+            if let Some(message_id) = matched_msg_id {
+                self.pending_message_jump = Some(crate::app::MessageJump {
+                    thread_id: id,
+                    message_id,
+                    pages: 0,
+                });
+            }
             self.apply_pending_layout_effects(tx);
             return;
         }
@@ -1037,15 +1081,35 @@ impl AppState {
         let project_ids = self.scoped_project_id.clone().map(|id| vec![id]);
         let environment_label = (!self.environment.label.is_empty())
             .then(|| self.environment.label.clone());
+        let mut any_sent = false;
         if self.send_live(ClientCommand::SearchThreads {
-            query,
+            query: query.clone(),
             project_ids,
             environment_label,
         }) {
             self.thread_search_pending = true;
-            return true;
+            any_sent = true;
         }
-        false
+        // Also search messages on every other simultaneously connected environment when not
+        // scoped to a single local project.
+        if self.scoped_project_id.is_none() {
+            for other in self.other_servers.list_mut() {
+                if other.reach == super::Reach::Live
+                    && let Some(bridge) = other.bridge.as_ref()
+                {
+                    other.live.thread_search_matches.clear();
+                    other.live.thread_search_extra_threads.clear();
+                    other.live.thread_search_pending = true;
+                    bridge.send(ClientCommand::SearchThreads {
+                        query: query.clone(),
+                        project_ids: None,
+                        environment_label: Some(other.label.clone()),
+                    });
+                    any_sent = true;
+                }
+            }
+        }
+        any_sent
     }
 
     /// Combined local + server context search results for the active sidebar search query

@@ -78,32 +78,301 @@ impl AppState {
         self.save_drafts();
         self.draft_keeper.server = None;
         self.draft_keeper.uploaded_at.clear();
+        self.draft_keeper.due = None;
     }
 
-    /// Disconnects before quitting. A message on its way gets a moment to arrive, and becomes a
-    /// draft again if it doesn't.
-    pub(super) fn leave_server_for_good(&mut self) {
-        let is_sending = |s: &Self| s.keeps_drafts() && s.has_unconfirmed_messages();
-        let until = Instant::now() + CONFIRM_WAIT;
-        while is_sending(self) && self.socket_is_live() && Instant::now() < until {
-            self.poll_bridge();
-            std::thread::sleep(Duration::from_millis(10));
+    /// Flushes the currently focused environment's drafts to disk and returns its `DraftKeeper`
+    /// binding so it can be parked inside `EnvironmentSessionData` during an environment hot-swap.
+    pub(super) fn take_draft_keeper_binding(&mut self) -> (Option<String>, HashMap<String, i64>) {
+        self.save_drafts();
+        self.draft_keeper.due = None;
+        (
+            self.draft_keeper.server.take(),
+            std::mem::take(&mut self.draft_keeper.uploaded_at),
+        )
+    }
+
+    /// Rebinds `DraftKeeper` to the newly focused environment, hydrating its disk drafts once on
+    /// first focus and synchronizing `seen` so `poll_drafts` never cross-writes between environments.
+    pub(super) fn restore_draft_keeper_binding(
+        &mut self,
+        server: Option<String>,
+        uploaded_at: HashMap<String, i64>,
+        already_hydrated: bool,
+    ) {
+        self.draft_keeper.server = server;
+        self.draft_keeper.uploaded_at = uploaded_at;
+        self.draft_keeper.due = None;
+        if !already_hydrated || self.draft_keeper.server.is_none() {
+            self.restore_drafts();
+            self.upload_restored_files();
         }
-        let Some(bridge) = self.bridge.as_ref() else {
+        self.draft_keeper.seen = self.drafts_fingerprint();
+    }
+
+    /// Persists unsent drafts for every pooled background environment to disk under its own server key.
+    pub(super) fn save_pooled_drafts(&mut self) {
+        if !self.draft_keeper.files.keeps() {
             return;
-        };
-        bridge.send(ClientCommand::Disconnect);
-        let until = Instant::now() + HAND_BACK_WAIT;
-        while is_sending(self) && Instant::now() < until {
-            for event in self.bridge.as_ref().map(|b| b.drain()).unwrap_or_default() {
-                if matches!(event, ClientEvent::Disconnected) {
-                    // What was unconfirmed comes back before this.
-                    return;
+        }
+        let now = self.adjusted_epoch_ms();
+        let cloud_acct = self
+            .cloud_account()
+            .map(|a| a.account_id.clone())
+            .filter(|id| !id.is_empty());
+        let mut to_save: Vec<(String, ServerDrafts)> = Vec::new();
+        for server in self.other_servers.list_mut() {
+            if !server.live.drafts_hydrated && server.live.draft_server_key.is_none() {
+                // Only write disk state for environments whose drafts were hydrated or edited in
+                // memory, so an unvisited background environment never clobbers its on-disk drafts!
+                continue;
+            }
+            let key = server.live.draft_server_key.clone().unwrap_or_else(|| {
+                if server.live.connected_via_t3_connect {
+                    let acct = cloud_acct.as_deref().unwrap_or("unknown");
+                    format!("{}@connect:{acct}", server.id)
+                } else {
+                    server.id.clone()
                 }
-                self.apply_event(event);
+            });
+            if key.is_empty() {
+                continue;
+            }
+            let drafts = Self::unsent_for_pooled(server, now);
+            to_save.push((key, drafts));
+        }
+        for (key, drafts) in to_save {
+            self.draft_keeper.files.save(&key, drafts);
+        }
+    }
+
+    fn unsent_for_pooled(server: &mut super::other_servers::OtherServer, now: i64) -> ServerDrafts {
+        let live = server.live.as_mut();
+        let mut live_ready_ids = HashSet::new();
+        for attachment in live
+            .composer_content
+            .attachments
+            .iter()
+            .chain(live.composer_aside.iter().flat_map(|c| &c.attachments))
+            .chain(live.composer_drafts.values().flat_map(|c| &c.attachments))
+            .chain(live.returned_messages.values().flat_map(|c| &c.attachments))
+            .chain(live.composer_stashes.iter().flat_map(|s| &s.content.attachments))
+        {
+            if let ComposerAttachmentStatus::Ready(id) = &attachment.status {
+                live_ready_ids.insert(id.clone());
+                live.draft_uploaded_at.entry(id.clone()).or_insert(now);
+            }
+        }
+        live.draft_uploaded_at
+            .retain(|id, _| live_ready_ids.contains(id));
+
+        let save_content = |uploaded_at: &HashMap<String, i64>,
+                            content: &ComposerContent,
+                            citations: &[AssistantCitation]|
+         -> SavedDraft {
+            SavedDraft {
+                markdown: content.markdown.clone(),
+                attachments: content
+                    .attachments
+                    .iter()
+                    .map(|a| SavedAttachment {
+                        local_id: a.local_id.clone(),
+                        kind: a.kind.clone(),
+                        name: a.name.clone(),
+                        mime_type: a.mime_type.clone(),
+                        size_bytes: a.size_bytes,
+                        uploaded: match &a.status {
+                            ComposerAttachmentStatus::Ready(id) => {
+                                Some((id.clone(), *uploaded_at.get(id).unwrap_or(&0)))
+                            }
+                            _ => None,
+                        },
+                    })
+                    .collect(),
+                context_threads: content.context_threads.clone(),
+                line_notes: content.line_notes.clone(),
+                fanout_models: content.fanout_models.clone(),
+                citations: citations.to_vec(),
+            }
+        };
+
+        let mut unsent = ServerDrafts::default();
+        for (thread_id, content) in live.composer_drafts.main() {
+            unsent
+                .composers
+                .insert(thread_id.clone(), save_content(&live.draft_uploaded_at, content, &[]));
+        }
+        for (thread_id, citations) in &live.composer_citation_drafts {
+            unsent.composers.entry(thread_id.clone()).or_default().citations = citations.clone();
+        }
+        if let Some(thread_id) = &live.selected_thread {
+            let open = save_content(
+                &live.draft_uploaded_at,
+                &live.composer_content,
+                &live.composer_citations,
+            );
+            unsent.composers.insert(thread_id.clone(), open);
+        }
+        for (thread_id, returned) in &live.returned_messages {
+            let mut returned = save_content(&live.draft_uploaded_at, returned, &[]);
+            let below = unsent.composers.remove(thread_id).unwrap_or_default();
+            returned.markdown = super::message_drafts::text_above(returned.markdown, &below.markdown);
+            returned.attachments.extend(below.attachments);
+            returned.context_threads.extend(below.context_threads);
+            returned.line_notes.extend(below.line_notes);
+            returned.citations = below.citations;
+            unsent.composers.insert(thread_id.clone(), returned);
+        }
+        for (thread_id, content) in &live.composer_drafts.popouts {
+            unsent
+                .popouts
+                .insert(thread_id.clone(), save_content(&live.draft_uploaded_at, content, &[]));
+        }
+        for (thread_id, edit) in &live.popout_composers {
+            unsent.popouts.entry(thread_id.clone()).or_default().markdown = to_markdown(edit);
+        }
+        for (thread_id, edit) in &live.side_chat_composers {
+            unsent.side_chats.entry(thread_id.clone()).or_default().markdown = to_markdown(edit);
+        }
+        for (thread_id, citations) in &live.side_chat_citations {
+            unsent.side_chats.entry(thread_id.clone()).or_default().citations = citations.clone();
+        }
+        for drafts in [&mut unsent.composers, &mut unsent.popouts, &mut unsent.side_chats] {
+            drafts.retain(|_, draft| !draft.is_empty());
+        }
+        unsent.stashes = live
+            .composer_stashes
+            .iter()
+            .map(|stash| SavedStash {
+                id: stash.id.clone(),
+                preview: stash.preview.clone(),
+                draft: save_content(&live.draft_uploaded_at, &stash.content, &stash.citations),
+            })
+            .collect();
+        unsent.new_threads = server
+            .threads
+            .iter()
+            .filter(|t| live.draft_threads.contains(&t.id))
+            .filter(|t| {
+                unsent.composers.contains_key(&t.id)
+                    || unsent.popouts.contains_key(&t.id)
+                    || live.draft_thread_pr_links.contains_key(&t.id)
+            })
+            .map(|t| SavedNewThread {
+                thread: t.clone(),
+                use_worktree: live.draft_thread_worktree.get(&t.id).copied(),
+                base_ref: live.draft_thread_base_ref.get(&t.id).cloned(),
+                pull_request: live.draft_thread_pr_links.get(&t.id).cloned(),
+            })
+            .collect();
+        unsent
+    }
+
+    fn has_any_unconfirmed_messages(&self) -> bool {
+        if self.has_unconfirmed_messages() {
+            return true;
+        }
+        self.other_servers.list().iter().any(|s| {
+            s.live
+                .timelines
+                .values()
+                .flatten()
+                .any(|item| item.id().starts_with("local-"))
+                || s.live
+                    .queued_runs
+                    .values()
+                    .flatten()
+                    .any(|run| run.run_id.starts_with("pending-"))
+        })
+    }
+
+    /// Disconnects focused and pooled environments before quitting. Messages on their way get a
+    /// moment to arrive under one shared deadline, and become drafts again if unconfirmed.
+    pub(super) fn leave_server_for_good(&mut self) {
+        let keeps = self.draft_keeper.files.keeps();
+        let is_sending = |s: &Self| keeps && s.has_any_unconfirmed_messages();
+        let any_socket_live = |s: &Self| {
+            s.socket_is_live()
+                || s.other_servers
+                    .list()
+                    .iter()
+                    .any(|o| o.reach == super::other_servers::Reach::Live && o.bridge.is_some())
+        };
+        let until = Instant::now() + CONFIRM_WAIT;
+        while is_sending(self) && any_socket_live(self) && Instant::now() < until {
+            self.poll_bridge();
+            let pooled_events: Vec<(String, Vec<ClientEvent>)> = self
+                .other_servers
+                .list()
+                .iter()
+                .filter_map(|o| {
+                    let evs = o.bridge.as_ref()?.drain();
+                    (!evs.is_empty()).then(|| (o.id.clone(), evs))
+                })
+                .collect();
+            for (id, evs) in pooled_events {
+                for ev in evs {
+                    self.hear_other_server(&id, ev);
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+
+        let mut waiting_focused = self.bridge.is_some();
+        if let Some(bridge) = self.bridge.as_ref() {
+            bridge.send(ClientCommand::Disconnect);
+        }
+        let mut waiting_pooled: HashSet<String> = HashSet::new();
+        for other in self.other_servers.list() {
+            if let Some(bridge) = other.bridge.as_ref() {
+                bridge.send(ClientCommand::Disconnect);
+                waiting_pooled.insert(other.id.clone());
+            }
+        }
+        if let Some(bridge) = self.pending_additive_bridge.take() {
+            bridge.send(ClientCommand::CancelConnect);
+            bridge.retire();
+        }
+
+        let until = Instant::now() + HAND_BACK_WAIT;
+        while is_sending(self)
+            && (waiting_focused || !waiting_pooled.is_empty())
+            && Instant::now() < until
+        {
+            if waiting_focused {
+                for event in self.bridge.as_ref().map(|b| b.drain()).unwrap_or_default() {
+                    if matches!(event, ClientEvent::Disconnected) {
+                        waiting_focused = false;
+                        break;
+                    }
+                    self.apply_event(event);
+                }
+            }
+            if !waiting_pooled.is_empty() {
+                let pooled_events: Vec<(String, Vec<ClientEvent>)> = self
+                    .other_servers
+                    .list()
+                    .iter()
+                    .filter(|o| waiting_pooled.contains(&o.id))
+                    .filter_map(|o| {
+                        let evs = o.bridge.as_ref()?.drain();
+                        (!evs.is_empty()).then(|| (o.id.clone(), evs))
+                    })
+                    .collect();
+                for (id, evs) in pooled_events {
+                    for ev in evs {
+                        if matches!(ev, ClientEvent::Disconnected) {
+                            waiting_pooled.remove(&id);
+                            break;
+                        }
+                        self.hear_other_server(&id, ev);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.save_drafts();
+        self.save_pooled_drafts();
     }
 
     fn has_unconfirmed_messages(&self) -> bool {
@@ -325,7 +594,21 @@ impl AppState {
         if self.draft_keeper.server.as_ref() == Some(&server) {
             return;
         }
-        let kept = self.draft_keeper.files.of(&server);
+        let mut kept = self.draft_keeper.files.of(&server);
+        // Transparent one-time migration from pre-multi-route URL/SSH-scoped draft keys.
+        if kept.is_empty()
+            && let Some(legacy_key) = self.legacy_draft_server_key()
+            && legacy_key != server
+        {
+            let legacy = self.draft_keeper.files.of(&legacy_key);
+            if !legacy.is_empty() {
+                self.draft_keeper.files.save(&server, legacy.clone());
+                self.draft_keeper
+                    .files
+                    .forget_matching(|k| k == legacy_key);
+                kept = legacy;
+            }
+        }
         self.draft_keeper.server = Some(server);
         for new in kept.new_threads {
             let id = new.thread.id.clone();

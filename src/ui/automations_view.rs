@@ -1078,6 +1078,9 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     );
 
     let mut content = col().w_full().max_w(960.0).gap(28.0);
+    if let Some(bar) = crate::ui::environments_map::hub_env_bar(s, k) {
+        content = content.child(bar);
+    }
 
     // 1. Open Workflow Questions
     if !s.workflows.questions.is_empty() {

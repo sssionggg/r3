@@ -29,6 +29,9 @@ pub enum AttentionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttentionItem {
     pub kind: AttentionKind,
+    /// When `Some`, belongs to a pooled background environment (`other_servers`) rather than the
+    /// currently focused environment.
+    pub environment_id: Option<String>,
     /// The thread it is in, or the run of a workflow.
     pub thread_id: String,
     pub request_id: String,
@@ -43,7 +46,10 @@ pub struct AttentionItem {
 impl AttentionItem {
     /// Names its row and the buttons in it.
     pub fn key(&self) -> String {
-        format!("{}/{}", self.thread_id, self.request_id)
+        match self.environment_id.as_deref() {
+            Some(env_id) => format!("{env_id}/{}/{}", self.thread_id, self.request_id),
+            None => format!("{}/{}", self.thread_id, self.request_id),
+        }
     }
 
     pub fn runtime_key(&self) -> RuntimeKey {
@@ -141,6 +147,7 @@ impl AppState {
             let reply = self.workflow_replies.get(&(q.run_id.clone(), q.name.clone()));
             AttentionItem {
                 kind: AttentionKind::Workflow,
+                environment_id: None,
                 thread_id: q.run_id.clone(),
                 request_id: q.name.clone(),
                 what: "Workflow question".to_owned(),
@@ -148,6 +155,68 @@ impl AppState {
                 sending: reply.is_some_and(|r| r.sending.is_some()),
             }
         }));
+        // Also aggregate waiting items and workflow questions from all other connected environments.
+        for other in self.other_servers.list() {
+            if other.reach != super::Reach::Live {
+                continue;
+            }
+            let mut other_threads: Vec<&ThreadShell> = other
+                .threads
+                .iter()
+                .filter(|t| t.deleted_at.is_none() && !t.is_archived())
+                .collect();
+            other_threads.sort_by(|a, b| b.inbox_sort_timestamp().cmp(a.inbox_sort_timestamp()));
+            for thread in other_threads {
+                let (kind, what, summary) = if let Some(request) = &thread.pending_runtime_request {
+                    let what = request_name(request.request_kind.as_deref());
+                    (AttentionKind::Unloaded, what, "Open the thread to see what it asks.".to_owned())
+                } else if thread.waits_on_user_action() {
+                    (
+                        AttentionKind::Unloaded,
+                        "Waiting for you".to_owned(),
+                        "Something in it needs you before it can go on.".to_owned(),
+                    )
+                } else if thread.needs_attention() && thread.is_in_inbox() {
+                    let why = first_of([thread.last_error.as_deref()]);
+                    let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
+                    (AttentionKind::Failed, "Failed".to_owned(), why)
+                } else {
+                    continue;
+                };
+                let request_id = thread
+                    .pending_runtime_request
+                    .as_ref()
+                    .map(|r| r.request_id.clone())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| "thread".to_owned());
+                let entry = AttentionItem {
+                    kind,
+                    environment_id: Some(other.id.clone()),
+                    thread_id: thread.id.clone(),
+                    request_id,
+                    what,
+                    summary,
+                    sending: false,
+                };
+                if entry.kind == AttentionKind::Failed {
+                    failed.push(entry);
+                } else {
+                    items.push(entry);
+                }
+            }
+            items.extend(other.live.workflows.questions.iter().map(|q| {
+                let ask = q.ask();
+                AttentionItem {
+                    kind: AttentionKind::Workflow,
+                    environment_id: Some(other.id.clone()),
+                    thread_id: q.run_id.clone(),
+                    request_id: q.name.clone(),
+                    what: "Workflow question".to_owned(),
+                    summary: first_of([Some(ask.title.as_str()), ask.body.as_deref()]),
+                    sending: false,
+                }
+            }));
+        }
         items.extend(failed);
         items
     }
@@ -187,6 +256,7 @@ impl AppState {
             }
             items.push(AttentionItem {
                 kind,
+                environment_id: None,
                 sending: self.runtime_requests.sending.contains_key(&key),
                 thread_id: key.thread_id,
                 request_id: key.request_id,
@@ -221,6 +291,7 @@ impl AppState {
         let request_id = thread.pending_runtime_request.as_ref().map(|r| r.request_id.clone());
         Some(AttentionItem {
             kind,
+            environment_id: None,
             thread_id: thread.id.clone(),
             request_id: request_id.filter(|id| !id.is_empty()).unwrap_or_else(|| "thread".to_owned()),
             what,
@@ -231,6 +302,41 @@ impl AppState {
 
     /// The project and the thread, or the workflow, that asks.
     pub fn attention_source(&self, item: &AttentionItem) -> (String, String) {
+        if let Some(env_id) = item.environment_id.as_deref()
+            && env_id != self.environment.environment_id
+            && let Some(other) = self.other_servers.get(env_id)
+        {
+            if item.kind == AttentionKind::Workflow {
+                let run = other
+                    .live
+                    .workflows
+                    .runs
+                    .iter()
+                    .find(|r| r.run_id == item.thread_id);
+                let title = run.map_or("Workflow", |r| match r.title.trim() {
+                    "" => r.workflow.as_str(),
+                    title => title,
+                });
+                return (
+                    format!("Workflow · {}", other.label),
+                    single_line_title(title),
+                );
+            }
+            let Some(thread) = other.thread(&item.thread_id) else {
+                return (other.label.clone(), "Thread".to_owned());
+            };
+            let proj = single_line_title(other.project_title(&thread.project_id));
+            let source = if proj.is_empty() || proj == "No project" {
+                other.label.clone()
+            } else {
+                format!("{proj} · {}", other.label)
+            };
+            let title = match thread.title.trim() {
+                "" => "New thread".to_owned(),
+                title => single_line_title(title),
+            };
+            return (source, title);
+        }
         if item.kind == AttentionKind::Workflow {
             let run = self.workflows.runs.iter().find(|r| r.run_id == item.thread_id);
             let title = run.map_or("Workflow", |r| match r.title.trim() {
@@ -261,6 +367,23 @@ impl AppState {
 
     /// Goes to where a request is answered.
     pub fn open_attention_item(&mut self, item: &AttentionItem, tx: &mut Tx) {
+        if let Some(env_id) = item.environment_id.as_deref()
+            && env_id != self.environment.environment_id
+        {
+            self.close_modals();
+            if item.kind == AttentionKind::Workflow {
+                self.focus_environment(env_id, None);
+                self.switch_tab(WorkspaceTab::Automations);
+            } else if self.focus_environment(env_id, Some(item.thread_id.clone())) {
+                if !self.on_threads_page() {
+                    self.switch_tab(WorkspaceTab::Chat);
+                }
+            } else {
+                self.open_thread_elsewhere(env_id, &item.thread_id);
+            }
+            self.apply_pending_layout_effects(tx);
+            return;
+        }
         if item.kind == AttentionKind::Workflow {
             self.close_modals();
             self.switch_tab(WorkspaceTab::Automations);
@@ -274,6 +397,13 @@ impl AppState {
     /// disagrees with the cached request id, open the thread to refresh instead of reviewing stale data.
     pub fn review_attention_item(&mut self, item: &AttentionItem, tx: &mut Tx) {
         if item.kind != AttentionKind::Approval {
+            return;
+        }
+        if let Some(env_id) = item.environment_id.as_deref()
+            && env_id != self.environment.environment_id
+            && !self.focus_environment(env_id, Some(item.thread_id.clone()))
+        {
+            self.open_attention_item(item, tx);
             return;
         }
         let key = item.runtime_key();
