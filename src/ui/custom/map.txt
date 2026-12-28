@@ -161,8 +161,9 @@ rail-shell
           icon
          toolbar-nav-div
          toolbar-hub-title
-         toolbar-proj-icon
-         toolbar-proj-name
+         toolbar-proj-btn
+          toolbar-proj-icon
+          toolbar-proj-name
          toolbar-proj-sep
          toolbar-thread-title
          toolbar-thread-status
