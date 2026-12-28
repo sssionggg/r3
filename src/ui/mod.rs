@@ -1569,17 +1569,21 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s.attach_files_from_paths(&paths);
             s.composer.focused = true;
             tx.focus("composer-input", false);
-        } else if !s.is_any_text_input_focused() && !content.text().is_empty() {
-            if s.fill_pending_secret_paste(content.text(), tx) {
+        } else if !s.is_any_text_input_focused()
+            && (!content.text().is_empty()
+                || content.html().is_some_and(|h| !h.is_empty()))
+        {
+            if !content.text().is_empty() && s.fill_pending_secret_paste(content.text(), tx) {
                 return;
             }
-            if !crate::composer_md::try_paste_markdown(
+            if !crate::composer_md::try_paste_html_fallback(
                 &mut s.composer,
                 content.text(),
                 content.html(),
             ) {
-                s.composer.insert(content.text());
+                s.composer.paste(content.text());
             }
+            s.after_composer_text_edit(tx);
             s.composer.focused = true;
             tx.focus("composer-input", false);
         }

@@ -404,7 +404,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
 
     // Sidebar / Composer inputs
     pub search: TextEdit,
-    pub composer: TextEdit = crate::composer_md::new_rich_edit(""),
+    pub composer: TextEdit = crate::composer_md::new_edit(""),
     /// What the composers of threads that are not open hold.
     pub composer_drafts: message_drafts::ComposerDrafts,
     pub composer_citations: Vec<crate::protocol::AssistantCitation>,
@@ -728,8 +728,6 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_card_popover: bool,
     pub thread_card_expanded_pr_groups: HashSet<String>,
     pub last_working_tick_sec: i64 = epoch_secs_now(),
-    pub composer_md_trigger: Option<char>,
-    pub side_chat_md_trigger: Option<char>,
     pub last_window_title: String = "r3".to_owned(),
     pub electron_fonts_applied: bool,
     pub thread_card_menu: Option<ThreadCardMenu>,
@@ -926,7 +924,6 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub last_applied_dock_badge: Option<u32>,
     pub last_network_online: Option<bool>,
     pub popout_threads: HashMap<String, rune::WindowHandle>,
-    pub popout_md_trigger: Option<char>,
     pub popout_composers: HashMap<String, TextEdit>,
     pub pending_popout_thread: Option<String>,
     pub(super) pending_copy: Option<String>,

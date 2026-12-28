@@ -674,7 +674,7 @@ const GROUPS: [(&str, Shortcuts); 5] = [
             (&["⇧⌘X"], "Switch a draft between Local and Worktree"),
             (&["⇧⌘G"], "Choose a branch when Find isn't open"),
             (&["⇧⌘H"], "Switch environment"),
-            (&["⌘B", "⌘I", "⌘E"], "Bold, italic, or inline code in the composer"),
+            (&["⌘B", "⌘I", "⇧⌘X", "⌘E"], "Bold, italic, strikethrough, or inline code in the composer"),
             (&["/"], "Slash commands, such as /ui, /side, /fork and /clear"),
         ],
     ),

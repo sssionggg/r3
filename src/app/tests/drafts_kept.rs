@@ -8,7 +8,7 @@ use std::sync::mpsc::Receiver;
 use super::harness::{self, commands, write};
 use super::*;
 use crate::client::{ClientCommand, ServerBridge};
-use crate::composer_md::{new_rich_edit, to_markdown};
+use crate::composer_md::{new_edit, to_markdown};
 use crate::protocol::{AssistantCitation, EnvironmentDescriptor, LineNote, ShellSnapshot};
 use crate::saved_drafts::DraftFiles;
 
@@ -90,8 +90,8 @@ fn everything_unsent_is_back_after_a_restart() {
     state.composer_context_threads.push(("env".to_owned(), B.to_owned(), "Review".to_owned()));
     let note = LineNote { id: "note".to_owned(), text: "Why?".to_owned(), ..LineNote::default() };
     state.composer_line_notes.push(note.clone());
-    *state.popout_composer_mut(B) = new_rich_edit("In a window");
-    *state.side_chat_composer_mut("side") = new_rich_edit("On the side");
+    *state.popout_composer_mut(B) = new_edit("In a window");
+    *state.side_chat_composer_mut("side") = new_edit("On the side");
     let project = state.projects[0].clone();
     let model = ModelSelection::new("codex", "gpt-5.4");
     let new = state

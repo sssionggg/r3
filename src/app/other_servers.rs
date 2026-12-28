@@ -166,20 +166,20 @@ fn give_back_message_to_live(
             let composer = live
                 .side_chat_composers
                 .entry(thread_id.to_owned())
-                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+                .or_insert_with(|| crate::composer_md::new_edit(""));
             let below = crate::composer_md::to_markdown(composer);
             let focused = composer.focused;
-            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
             composer.focused = focused;
         }
         ComposerKind::Popout => {
             let composer = live
                 .popout_composers
                 .entry(thread_id.to_owned())
-                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+                .or_insert_with(|| crate::composer_md::new_edit(""));
             let below = crate::composer_md::to_markdown(composer);
             let focused = composer.focused;
-            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
             composer.focused = focused;
             if !attachments.is_empty() {
                 live.composer_drafts

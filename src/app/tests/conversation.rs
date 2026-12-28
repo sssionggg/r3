@@ -787,7 +787,7 @@ fn popout_send_on_local_draft_launches_thread_with_title_generation() {
     forget(&sent);
 
     *state.popout_composer_mut(&draft_id) =
-        crate::composer_md::new_rich_edit("Launch this draft from a popout window");
+        crate::composer_md::new_edit("Launch this draft from a popout window");
     state.send_popout_message(&draft_id);
 
     assert!(!state.draft_threads.contains(&draft_id));
