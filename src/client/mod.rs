@@ -186,6 +186,14 @@ pub(super) enum PendingRpc {
         requested_at_ms: i64,
     },
     ArchivedThreads,
+    OlderSettledThreads {
+        limit: usize,
+    },
+    SearchThread {
+        request_id: u64,
+        thread_id: String,
+        query: String,
+    },
     LaunchThread {
         requested_thread_id: Option<String>,
         link_pr: Option<Box<ResolvedThreadPr>>,
@@ -258,6 +266,11 @@ pub(super) enum PendingRpc {
     ListVcsRefs {
         cwd: String,
     },
+    CreateWorktreeAhead {
+        cwd: String,
+        ref_name: String,
+        start_from_origin: bool,
+    },
     BrowserTabs { thread_id: String },
     OpenBrowserTab { thread_id: String },
     VcsMutated {
@@ -297,6 +310,53 @@ pub(super) enum PendingRpc {
     },
     GuestShareCreated { thread_id: String },
     CloseGuestShare { thread_id: String },
+    ListGuestShares,
+    MoveThreadWorkspace {
+        thread_id: String,
+        destination_label: String,
+    },
+    ThreadHandoffOptions {
+        thread_id: String,
+    },
+    StartThreadHandoff {
+        thread_id: String,
+    },
+    CancelThreadHandoff {
+        thread_id: String,
+    },
+    AdoptThreadHandoff {
+        thread_id: String,
+    },
+    UpdateServerSettings {
+        notice: Option<String>,
+    },
+    UpdateProvider {
+        instance_id: String,
+    },
+    ProviderAuthStart {
+        instance_id: String,
+    },
+    ProviderAuthCancel {
+        instance_id: String,
+    },
+    ProviderAuthLogout {
+        instance_id: String,
+    },
+    CheckServerRelease {
+        spec: String,
+    },
+    UpdateServer {
+        target_version: String,
+    },
+    RunStorageCleanup,
+    DatabaseStorage,
+    ReclaimDatabaseSpace,
+    LoadAgentTools {
+        thread_id: String,
+    },
+    SetThreadToolOverrides {
+        thread_id: String,
+    },
     PeerLinks,
     LinkPeerEnvironment { request_id: u64 },
     UnlinkPeerEnvironment { environment_id: String },
@@ -323,23 +383,62 @@ pub(super) enum PendingRpc {
         /// The number of the pull request a merge is for. What came of it is in the answer.
         merges: Option<u64>,
     },
+    PullRequestFilesViewed {
+        key: String,
+        head_generation: u64,
+    },
+    SetPullRequestFilesViewed {
+        key: String,
+        head_generation: u64,
+        files: Vec<(String, bool)>,
+    },
+    PullRequestReviewGuide {
+        key: String,
+        head_generation: u64,
+    },
+    PullRequestArtifacts {
+        key: String,
+        page: u32,
+        head_generation: u64,
+    },
     SearchThreads { query: String },
     Issues {
         merge: bool,
         refresh_epoch: u64,
     },
     IssueDetail { key: String, generation: u64 },
+    IssueAction { key: String, notice: String },
+    IssueLinkedThreads { key: String },
+    ThreadIssueLink { thread_id: String, linked: bool },
     UsageSummary {
         recap_id: Option<uuid::Uuid>,
         bounds: Box<UsageWindowBounds>,
     },
     ProviderLimits,
+    WrappedHistory,
     SaveScheduledTask,
     RunScheduledTask {
         id: String,
     },
+    RotateScheduledTaskWebhookToken {
+        id: String,
+    },
+    ListScheduledTaskWebhookDeliveries {
+        id: String,
+    },
+    GetScheduledTaskWebhookDelivery {
+        id: String,
+        delivery_id: String,
+    },
     AnswerWorkflowQuestion {
         run_id: String,
+        name: String,
+    },
+    LoadWorkflowDefinitions,
+    SaveWorkflowDefinition {
+        name: String,
+    },
+    DeleteWorkflowDefinition {
         name: String,
     },
     CreateAttachmentUploadUrl {
@@ -353,6 +452,8 @@ pub(super) enum PendingRpc {
     CreateAssetHtmlUrl {
         attachment_id: String,
     },
+    /// Best-effort command whose failure (e.g. unsupported on an older server) is silently ignored.
+    SilentCommand,
     Toast(String),
 }
 
@@ -399,6 +500,7 @@ pub(super) struct Session {
     pub(super) config_received_initial: bool,
     pub(super) wire_config_json: Option<Value>,
     pub(super) shell_thread_families: bool,
+    pub(super) shell_older_settled: bool,
     pub(super) effective_ack_window: usize,
     pub(super) byte_windowed_reqs: HashSet<String>,
     pub(super) acked_chunks_by_req: HashMap<String, usize>,
@@ -433,6 +535,10 @@ pub(super) struct Session {
     pub(super) scheduled_tasks_sub_id: Option<String>,
     pub(super) worktree_setup_sub_id: Option<String>,
     pub(super) worktree_setup_thread_id: Option<String>,
+    pub(super) prompt_suggestion_sub_id: Option<String>,
+    pub(super) prompt_suggestion_thread_id: Option<String>,
+    /// Active `provider.auth.subscribe` streams keyed by provider `instance_id` -> stream `req_id`.
+    pub(super) provider_auth_subs: HashMap<String, String>,
     /// The repository on screen.
     pub(super) watched_repo: Option<WatchedRepo>,
     pub(super) pr_refresh_sub_id: Option<String>,
@@ -483,6 +589,7 @@ enum SubSlot {
     Workflows,
     ScheduledTasks,
     WorktreeSetup,
+    PromptSuggestion,
     PullRequestRefreshes,
 }
 
@@ -818,6 +925,7 @@ impl Session {
             SubSlot::Workflows => &mut self.workflows_sub_id,
             SubSlot::ScheduledTasks => &mut self.scheduled_tasks_sub_id,
             SubSlot::WorktreeSetup => &mut self.worktree_setup_sub_id,
+            SubSlot::PromptSuggestion => &mut self.prompt_suggestion_sub_id,
             SubSlot::PullRequestRefreshes => &mut self.pr_refresh_sub_id,
         }
     }
@@ -909,6 +1017,9 @@ impl Session {
         });
         if self.shell_thread_families {
             payload["omitIdleSubagents"] = Value::Bool(true);
+        }
+        if self.shell_older_settled {
+            payload["omitOlderSettled"] = Value::Bool(true);
         }
         self.replace_stream(SubSlot::Shell, "shell", "orchestration.subscribeShell", payload)
     }
@@ -1143,6 +1254,58 @@ impl Session {
         self.worktree_setup_thread_id = None;
     }
 
+    pub(super) fn subscribe_prompt_suggestion(&mut self, thread_id: &str) -> Result<(), String> {
+        if self.prompt_suggestion_thread_id.as_deref() == Some(thread_id)
+            && self.prompt_suggestion_sub_id.is_some()
+        {
+            return Ok(());
+        }
+        self.prompt_suggestion_thread_id = None;
+        self.replace_stream(
+            SubSlot::PromptSuggestion,
+            "prompt-sug",
+            "orchestration.subscribePromptSuggestion",
+            json!({ "threadId": thread_id }),
+        )?;
+        self.prompt_suggestion_thread_id = Some(thread_id.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn unsubscribe_prompt_suggestion(&mut self) {
+        if let Some(old_id) = self.prompt_suggestion_sub_id.take() {
+            self.interrupt_stream(old_id);
+        }
+        self.prompt_suggestion_thread_id = None;
+    }
+
+    pub(super) fn subscribe_provider_auth(&mut self, instance_id: &str) -> Result<(), String> {
+        if self.provider_auth_subs.contains_key(instance_id) {
+            return Ok(());
+        }
+        let req_id = self.call_rpc(
+            "prov-auth-sub",
+            "provider.auth.subscribe",
+            json!({ "instanceId": instance_id }),
+            None,
+        )?;
+        self.provider_auth_subs
+            .insert(instance_id.to_owned(), req_id);
+        Ok(())
+    }
+
+    pub(super) fn unsubscribe_provider_auth(&mut self, instance_id: &str) {
+        if let Some(old_id) = self.provider_auth_subs.remove(instance_id) {
+            self.interrupt_stream(old_id);
+        }
+    }
+
+    pub(super) fn provider_auth_instance_for_stream(&self, req_id: &str) -> Option<&str> {
+        self.provider_auth_subs
+            .iter()
+            .find(|(_, rid)| rid.as_str() == req_id)
+            .map(|(iid, _)| iid.as_str())
+    }
+
     /// Follows the Git status of `cwd` and of nothing else. Returns the status it already has.
     pub(super) fn watch_repo(&mut self, cwd: Option<String>) -> Option<VcsStatus> {
         let mut feed = VcsStatusFeed::default();
@@ -1194,6 +1357,18 @@ impl Session {
             watched.req_id = None;
             return true;
         }
+        if let Some(iid) = self
+            .provider_auth_instance_for_stream(req_id)
+            .map(str::to_owned)
+        {
+            self.provider_auth_subs.remove(&iid);
+            return true;
+        }
+        if self.prompt_suggestion_sub_id.as_deref() == Some(req_id) {
+            self.prompt_suggestion_sub_id = None;
+            self.prompt_suggestion_thread_id = None;
+            return true;
+        }
         let feeds = [
             &mut self.pr_refresh_sub_id,
             &mut self.terminals_sub_id,
@@ -1222,6 +1397,7 @@ impl Session {
         self.terminals_sub_id = None;
         self.pr_refresh_sub_id = None;
         self.worktree_setup_sub_id = None;
+        self.prompt_suggestion_sub_id = None;
 
         let _ = self.subscribe_server();
         if let Some(tid) = self.subscribed_thread_id.clone() {
@@ -1255,6 +1431,14 @@ impl Session {
         }
         if let Some(wt_tid) = self.worktree_setup_thread_id.clone() {
             let _ = self.subscribe_worktree_setup(&wt_tid);
+        }
+        if let Some(ps_tid) = self.prompt_suggestion_thread_id.clone() {
+            let _ = self.subscribe_prompt_suggestion(&ps_tid);
+        }
+        let auth_instances: Vec<String> = self.provider_auth_subs.keys().cloned().collect();
+        self.provider_auth_subs.clear();
+        for iid in auth_instances {
+            let _ = self.subscribe_provider_auth(&iid);
         }
         self.resend_outbox();
     }

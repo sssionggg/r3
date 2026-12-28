@@ -212,6 +212,8 @@ rail-shell
              label
             usage-metric-limits
              label
+           usage-open-wrapped
+            label
            usage-refresh
           usage-area
            usage-scroll
@@ -250,6 +252,8 @@ rail-shell
          automations-workspace
           automations-area
            automations-scroll
+            wf-defs-toggle
+             label
             automations-refresh
             wf-run-*
              label
@@ -473,6 +477,8 @@ rail-shell
               activity-details
                subagents-strip
                 subagent-row/*
+                subagent-row-stop/*
+                 icon
                background-work-banner
                 bg-task/*
                queued-runs-strip
@@ -569,6 +575,7 @@ rail-shell
                   label
                  inspector-delete
                   label
+               inspector-tools-refresh
                git-pull
                 label
                git-refresh

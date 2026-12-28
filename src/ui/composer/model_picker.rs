@@ -794,6 +794,7 @@ pub(super) fn render_model_picker_popover(
         slug: &'a str,
         name: &'a str,
         badge: Option<&'a str>,
+        notice: Option<&'a str>,
         is_legacy: bool,
         /// Why it can't run, in a word or two.
         blocked: Option<&'static str>,
@@ -835,6 +836,7 @@ pub(super) fn render_model_picker_popover(
                     &m.name
                 },
                 badge: m.badge.as_deref(),
+                notice: m.notice.as_deref().map(str::trim).filter(|n| !n.is_empty()),
                 is_legacy: m.is_legacy.unwrap_or(false),
                 blocked,
             };
@@ -917,6 +919,19 @@ pub(super) fn render_model_picker_popover(
                     .truncate(),
             );
 
+        if let Some(notice) = m.notice {
+            main_btn = main_btn.child(icon_tooltip(
+                row()
+                    .size(18.0, 18.0)
+                    .shrink_by(0.0)
+                    .center()
+                    .child(icon(&ICON_ALERT, 11.5).color(c.warning.fg)),
+                format!("{kp}model-notice/{}/{}", m.instance_id, m.slug),
+                notice.to_owned(),
+                None,
+                Placement::Top,
+            ));
+        }
         if let Some(badge) = m.badge
             && !badge.is_empty()
             && !compact

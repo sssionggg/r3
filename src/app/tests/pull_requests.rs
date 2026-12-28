@@ -615,6 +615,7 @@ fn wide_markdown_table_scrolls_horizontally_with_bottom_scrollbar() {
                 text: wide_md.to_owned(),
                 streaming: false,
                 timestamp: String::new(),
+                meta: None,
             },
         ],
     );
@@ -843,4 +844,41 @@ fn pr_project_filter_and_refresh_fetch_open_prs_separately_and_follow_cursors() 
     }
     let nums: Vec<u64> = state.pull_requests.iter().map(|p| p.number).collect();
     assert!(nums.contains(&3900) && nums.contains(&3750), "both open PR pages must survive settle: {nums:?}");
+}
+
+#[test]
+fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge() {
+    let (mut rt, sent) = drawer(may_all());
+    let mut loaded = detail(PR, may_all());
+    loaded.unresolved_threads_block_merge = Some(true);
+    loaded.mergeability = "mergeable".to_owned();
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: loaded });
+    rt.update(|s, _| {
+        if let Some(listed) = s.pull_requests.iter_mut().find(|p| p.number == 3795) {
+            listed.checks_state = Some("passing".to_owned());
+            listed.mergeability = "mergeable".to_owned();
+            listed.review_decision = Some("approved".to_owned());
+        }
+    });
+    settle(&mut rt);
+
+    let gate = rt.state.pr_gate(PR).expect("pr gate");
+    assert!(gate.unresolved_threads_block_merge);
+    assert!(!gate.merge_ready(), "unresolved threads block immediate merge");
+    assert!(disabled(&rt, "pr-view-merge"));
+    assert_eq!(tip(&mut rt, "pr-view-merge"), "Resolve all threads before merging");
+
+    // Clicking merge does not send a merge command while blocked.
+    commands(&sent);
+    rt.update(|s, _| s.confirm_or_merge_active_pr());
+    assert!(commands(&sent).is_empty());
+
+    // Once the host stops blocking on unresolved threads, immediate merge is re-enabled.
+    let mut cleared = detail(PR, may_all());
+    cleared.unresolved_threads_block_merge = Some(false);
+    cleared.mergeability = "mergeable".to_owned();
+    apply(&mut rt, ClientEvent::PullRequestDetailLoaded { key: PR.to_owned(), detail: cleared });
+    let gate = rt.state.pr_gate(PR).expect("pr gate");
+    assert!(gate.merge_ready());
+    assert!(!disabled(&rt, "pr-view-merge"));
 }

@@ -840,6 +840,7 @@ fn a_popout_keeps_copy_but_only_offers_run_for_its_selected_terminal_workspace()
             text: "```sh\npwd\n```".into(),
             streaming: false,
             timestamp: String::new(),
+            meta: None,
         }],
     );
     let mut rt = Runtime::new(

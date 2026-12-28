@@ -591,6 +591,79 @@ pub fn editor_display_label(editor_id: &str) -> &str {
     }
 }
 
+/// Returns `true` when `candidate` is strictly newer than `current` under SemVer 2.0.0 ordering
+/// (including `-nightly...` prerelease identifiers). Returns `false` if either string is malformed.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    struct ParsedSemver<'a> {
+        core: (u64, u64, u64),
+        pre: Option<&'a str>,
+    }
+
+    fn parse(raw: &str) -> Option<ParsedSemver<'_>> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p)),
+            Some(_) => return None,
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts.next()?.parse::<u64>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(ParsedSemver {
+            core: (major, minor, patch),
+            pre,
+        })
+    }
+
+    let (
+        Some(ParsedSemver {
+            core: cand_core,
+            pre: cand_pre,
+        }),
+        Some(ParsedSemver {
+            core: cur_core,
+            pre: cur_pre,
+        }),
+    ) = (parse(candidate), parse(current))
+    else {
+        return false;
+    };
+    if cand_core != cur_core {
+        return cand_core > cur_core;
+    }
+    match (cand_pre, cur_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) | (None, None) => false,
+        (Some(a), Some(b)) => {
+            let mut ai = a.split('.');
+            let mut bi = b.split('.');
+            loop {
+                match (ai.next(), bi.next()) {
+                    (Some(x), Some(y)) => {
+                        if x == y {
+                            continue;
+                        }
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Err(_)) => x.cmp(y),
+                        };
+                        return ord == std::cmp::Ordering::Greater;
+                    }
+                    (Some(_), None) => return true,
+                    (None, Some(_)) | (None, None) => return false,
+                }
+            }
+        }
+    }
+}
+
 /// Percent-encodes a single URL path segment using RFC 3986 unreserved bytes
 /// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) and uppercase `%XX` escapes.
 pub fn percent_encode_path_segment(segment: &str) -> String {

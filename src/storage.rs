@@ -453,12 +453,20 @@ pub struct PersistedState {
     /// Quit confirmation mode (`hold`, `double-click`, or `direct`), matching Electron's `QuitHold`.
     #[serde(default)]
     pub quit_confirmation_mode: QuitConfirmationMode,
+    /// When true, closing the main window hides r3 to the menu bar / tray instead of quitting,
+    /// matching upstream `keepRunningInTray`.
+    #[serde(default)]
+    pub keep_running_in_tray: bool,
     /// Recently used SSH tunnel targets for remote T3 Code servers.
     #[serde(default)]
     pub saved_ssh_targets: Vec<SavedSshTarget>,
     /// Sets conversations in smaller text with less space between lines and messages.
     #[serde(default)]
     pub compact_chat: bool,
+    /// Folds brief background wake updates (subagents, pull requests, monitors) once a newer reply
+    /// replaces them, matching upstream `foldBackgroundUpdates`.
+    #[serde(default)]
+    pub fold_background_updates: bool,
     /// Dedicated PR action thread per pull request (`"{repo_lower}#{number}"` -> `thread_id`) so
     /// subsequent review/fix rounds keep using the same forked PR thread instead of spawning a new
     /// one each time.
@@ -565,8 +573,10 @@ impl Default for PersistedState {
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
+            keep_running_in_tray: false,
             saved_ssh_targets: Vec::new(),
             compact_chat: false,
+            fold_background_updates: false,
             pr_thread_memory: HashMap::new(),
             pr_thread_memory_version: 2,
             new_thread_worktree: false,
@@ -1866,8 +1876,10 @@ mod tests {
             last_model_selection: None,
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
+            keep_running_in_tray: false,
             saved_ssh_targets: Vec::new(),
             compact_chat: true,
+            fold_background_updates: true,
             pr_thread_memory: HashMap::from([("acme/t3code#42".to_owned(), "thr-42".to_owned())]),
             pr_thread_memory_version: 2,
             new_thread_worktree: true,
@@ -1920,6 +1932,7 @@ mod tests {
             DpopKeyPair::from_pkcs8_b64(loaded.dpop_key_pkcs8.as_deref().unwrap()).unwrap();
         assert_eq!(restored_key.verification_code().len(), 9);
         assert!(loaded.compact_chat);
+        assert!(loaded.fold_background_updates);
         assert_eq!((loaded.alert_when, loaded.alert_sound), (AlertWhen::NeedsYou, true));
         assert!(loaded.panel_permissions.allow("weather", "c0de", "https://api.weather.gov"));
         assert!(!loaded.panel_permissions.full_access);

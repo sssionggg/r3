@@ -7,7 +7,9 @@ use std::time::Instant;
 use rune::{TextEdit, Tx};
 use uuid::Uuid;
 
-use crate::client::{ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft};
+use crate::client::{
+    ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft, ThreadMoveTarget,
+};
 use crate::protocol::{
     AuthPairingCredentialResult, ChatAttachmentSummary, ModelSelection, ProjectShell,
     PullRequestEntry, ResolvedThreadPr, ThreadGroup, ThreadLineage, ThreadShell, TimelineItem,
@@ -1067,6 +1069,7 @@ impl AppState {
                         text: format!("Created thread in **Demo mode** with prompt:\n\n> {prompt}"),
                         streaming: false,
                         timestamp: "now".to_owned(),
+                        meta: None,
                     },
                 ],
             );
@@ -1258,6 +1261,7 @@ impl AppState {
         self.prompt_history_saved_draft.clear();
         self.open_returned_message(&thread_id);
         self.thread_find_active_idx = 0;
+        self.reset_thread_find_server_state();
         self.activity_expanded = false;
         self.hovered_timeline_item = None;
         self.selected_assistant_quote = None;
@@ -1268,6 +1272,7 @@ impl AppState {
             self.recap_activity_at(jiff::Zoned::now());
         }
         self.sync_worktree_setup_subscription(&thread_id);
+        self.sync_prompt_suggestion_subscription();
         self.request_focus_composer();
         self.sync_right_panel_pane();
         self.item_details.clear_in_diff();
@@ -1406,6 +1411,480 @@ impl AppState {
 
     pub fn can_share_guest_link(&self) -> bool {
         self.can("access:write") && self.can("orchestration:read")
+    }
+
+    /// Lists valid destination projects (plus `None` for "No project" / scratch) that `thread`
+    /// can be moved to via `threads.moveWorkspace`.
+    pub fn move_thread_destinations(&self, thread: &ThreadShell) -> Vec<(Option<String>, String)> {
+        let mut out: Vec<(Option<String>, String)> = self
+            .projects
+            .iter()
+            .filter(|p| {
+                p.archived_at.is_none()
+                    && p.id != thread.project_id
+                    && !self.is_project_scratch(p)
+            })
+            .map(|p| {
+                let label = if p.title.trim().is_empty() {
+                    p.workspace_root.clone()
+                } else {
+                    p.title.clone()
+                };
+                (Some(p.id.clone()), label)
+            })
+            .collect();
+        let already_scratch = self
+            .project_for(&thread.project_id)
+            .is_some_and(|p| self.is_project_scratch(p));
+        if self.scratch_workspace_root.is_some() && !already_scratch {
+            out.push((None, "No project".to_owned()));
+        }
+        out
+    }
+
+    pub fn can_move_thread_workspace(&self, thread: &ThreadShell) -> bool {
+        self.can("orchestration:operate")
+            && !self.draft_threads.contains(&thread.id)
+            && !thread.is_archived()
+            && !thread.is_subagent()
+            && !thread.is_side_chat()
+            && !thread.is_busy()
+            && (!self.connection.is_live()
+                || self.environment.capabilities.thread_workspace_moves == Some(true))
+            && !self.move_thread_destinations(thread).is_empty()
+    }
+
+    pub fn move_thread_workspace(&mut self, thread_id: &str, project_id: Option<String>) {
+        self.close_thread_context_menu();
+        let Some(thread) = self.thread_by_id(thread_id).cloned() else {
+            return;
+        };
+        if !self.can_move_thread_workspace(&thread) {
+            return;
+        }
+        let destination_label = match project_id.as_deref() {
+            Some(pid) => self
+                .project_for(pid)
+                .map(|p| {
+                    if p.title.trim().is_empty() {
+                        p.workspace_root.clone()
+                    } else {
+                        p.title.clone()
+                    }
+                })
+                .unwrap_or_else(|| pid.to_owned()),
+            None => "No project".to_owned(),
+        };
+        if self.connection.is_live() {
+            let target = match project_id {
+                Some(pid) => ThreadMoveTarget::Project(pid),
+                None => ThreadMoveTarget::Scratch,
+            };
+            self.send_live(ClientCommand::MoveThreadWorkspace {
+                thread_id: thread_id.to_owned(),
+                target,
+                destination_label,
+            });
+        } else {
+            let new_pid = project_id.unwrap_or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|p| self.is_project_scratch(p))
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| "scratch".to_owned())
+            });
+            self.finish_thread_workspace_moved(
+                thread_id,
+                &destination_label,
+                Ok((new_pid, String::new())),
+            );
+        }
+    }
+
+    pub(super) fn finish_thread_workspace_moved(
+        &mut self,
+        thread_id: &str,
+        destination_label: &str,
+        result: Result<(String, String), String>,
+    ) {
+        match result {
+            Ok((project_id, _cwd)) => {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.project_id = project_id;
+                }
+                if self.selected_thread.as_deref() == Some(thread_id) {
+                    self.sync_active_workspace();
+                }
+                self.set_notice_banner(format!("Thread moved · {destination_label}"));
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                self.set_error_banner(msg);
+            }
+        }
+    }
+
+    pub fn can_handoff_thread(&self, thread: &ThreadShell) -> bool {
+        self.can("orchestration:operate")
+            && !self.draft_threads.contains(&thread.id)
+            && !thread.is_archived()
+            && !thread.is_subagent()
+            && !thread.is_side_chat()
+            && thread.handoff_blocked != Some(true)
+            && !thread.handoff_closes_composer()
+            && (!self.connection.is_live() || self.environment.capabilities.peer_links == Some(true))
+    }
+
+    pub fn open_thread_handoff_dialog(
+        &mut self,
+        thread_id: &str,
+        turn_item_id: Option<String>,
+    ) {
+        self.close_thread_context_menu();
+        self.clear_active_tooltip();
+        let Some(thread) = self.thread_by_id(thread_id).cloned() else {
+            return;
+        };
+        if turn_item_id.is_none() && !self.can_handoff_thread(&thread) {
+            return;
+        }
+        self.composer.focused = false;
+        self.pending_focus_composer = false;
+        let live = self.connection.is_live();
+        self.thread_handoff_dialog = Some(super::ThreadHandoffDialogState {
+            thread_id: thread_id.to_owned(),
+            turn_item_id,
+            loading: live,
+            submitting: false,
+            error: None,
+            options: if live {
+                Vec::new()
+            } else {
+                vec![crate::protocol::ThreadHandoffOption {
+                    environment_id: "env-demo-peer".to_owned(),
+                    label: "Studio (Demo)".to_owned(),
+                    project_id: Some(thread.project_id.clone()),
+                    reason: None,
+                    project_selection_required: Some(false),
+                    project_choices: Vec::new(),
+                }]
+            },
+            selected_env_id: (!live).then(|| "env-demo-peer".to_owned()),
+            selected_project_id: (!live).then_some(thread.project_id),
+        });
+        if live {
+            self.send_live(ClientCommand::LoadThreadHandoffOptions {
+                thread_id: thread_id.to_owned(),
+            });
+        }
+    }
+
+    pub fn close_thread_handoff_dialog(&mut self) {
+        self.thread_handoff_dialog = None;
+    }
+
+    pub fn select_handoff_environment(&mut self, env_id: &str) {
+        let Some(dialog) = self.thread_handoff_dialog.as_mut() else {
+            return;
+        };
+        let Some(opt) = dialog
+            .options
+            .iter()
+            .find(|o| o.environment_id == env_id && o.reason.is_none())
+            .cloned()
+        else {
+            return;
+        };
+        dialog.selected_env_id = Some(opt.environment_id);
+        dialog.selected_project_id = opt.project_id.or_else(|| {
+            (opt.project_selection_required != Some(true))
+                .then(|| opt.project_choices.first().map(|c| c.id.clone()))
+                .flatten()
+        });
+        dialog.error = None;
+    }
+
+    pub fn select_handoff_project(&mut self, project_id: &str) {
+        if let Some(dialog) = self.thread_handoff_dialog.as_mut() {
+            dialog.selected_project_id = Some(project_id.to_owned());
+            dialog.error = None;
+        }
+    }
+
+    pub fn confirm_thread_handoff(&mut self) {
+        let Some(dialog) = self.thread_handoff_dialog.as_mut() else {
+            return;
+        };
+        if dialog.loading || dialog.submitting {
+            return;
+        }
+        let Some(env_id) = dialog.selected_env_id.clone() else {
+            return;
+        };
+        let Some(opt) = dialog
+            .options
+            .iter()
+            .find(|o| o.environment_id == env_id && o.reason.is_none())
+            .cloned()
+        else {
+            return;
+        };
+        let project_id = dialog.selected_project_id.clone().or(opt.project_id);
+        if opt.project_selection_required == Some(true)
+            && project_id.as_deref().is_none_or(|p| p.trim().is_empty())
+        {
+            dialog.error = Some("Pick a destination project first.".to_owned());
+            return;
+        }
+        let thread_id = dialog.thread_id.clone();
+        let turn_item_id = dialog.turn_item_id.clone();
+        let target_label = opt.label.clone();
+        dialog.error = None;
+        if self.connection.is_live() {
+            dialog.submitting = true;
+            self.send_live(ClientCommand::StartThreadHandoff {
+                thread_id,
+                environment_id: env_id,
+                project_id,
+                turn_item_id,
+            });
+        } else {
+            self.finish_thread_handoff_started(
+                &thread_id,
+                Ok(crate::protocol::ThreadHandoff {
+                    state: Some("departing".to_owned()),
+                    handoff_id: Some(format!("ho-{}", Uuid::new_v4())),
+                    environment_id: Some(env_id),
+                    label: Some(target_label),
+                    project_id,
+                    thread_id: None,
+                    last_error: None,
+                }),
+            );
+        }
+    }
+
+    pub fn cancel_thread_handoff(&mut self, thread_id: &str, handoff_id: Option<String>) {
+        if !self.can("orchestration:operate") || self.cancelling_handoff_threads.contains(thread_id) {
+            return;
+        }
+        if self.connection.is_live() {
+            self.cancelling_handoff_threads.insert(thread_id.to_owned());
+            self.send_live(ClientCommand::CancelThreadHandoff {
+                thread_id: thread_id.to_owned(),
+                handoff_id,
+            });
+        } else {
+            self.finish_thread_handoff_cancelled(thread_id, Ok(()));
+        }
+    }
+
+    pub fn adopt_thread_handoff(&mut self, thread_id: &str) {
+        if !self.can("orchestration:operate") || self.adopting_handoff_threads.contains(thread_id) {
+            return;
+        }
+        if self.connection.is_live() {
+            self.adopting_handoff_threads.insert(thread_id.to_owned());
+            self.send_live(ClientCommand::AdoptThreadHandoff {
+                thread_id: thread_id.to_owned(),
+            });
+        } else {
+            self.finish_thread_handoff_adopted(thread_id, Ok(()));
+        }
+    }
+
+    pub fn open_departed_handoff_thread(&mut self, environment_id: &str, remote_thread_id: &str) {
+        if self.focus_environment(environment_id, Some(remote_thread_id.to_owned())) {
+            return;
+        }
+        self.pending_open_thread = Some(super::PendingOpen {
+            server: environment_id.to_owned(),
+            thread_id: remote_thread_id.to_owned(),
+        });
+        if let Some(saved) = self
+            .persisted
+            .saved_environments
+            .iter()
+            .find(|e| e.id == environment_id)
+            .cloned()
+        {
+            self.connect_saved_environment(saved);
+        } else {
+            self.set_notice_banner(format!(
+                "Connect to {environment_id} to open the continued thread"
+            ));
+        }
+    }
+
+    pub(super) fn finish_thread_handoff_options(
+        &mut self,
+        thread_id: &str,
+        result: Result<crate::protocol::ThreadHandoffOptionsResult, String>,
+    ) {
+        if self
+            .thread_handoff_dialog
+            .as_ref()
+            .is_none_or(|d| d.thread_id != thread_id)
+        {
+            return;
+        }
+        let humanized_err = result.as_ref().err().map(|e| self.humanize_server_error(e));
+        let Some(dialog) = self.thread_handoff_dialog.as_mut() else {
+            return;
+        };
+        dialog.loading = false;
+        match result {
+            Ok(res) => {
+                dialog.error = None;
+                dialog.options = res.options;
+                if let Some(first_ready) = dialog
+                    .options
+                    .iter()
+                    .find(|o| o.reason.is_none())
+                    .cloned()
+                {
+                    dialog.selected_env_id = Some(first_ready.environment_id);
+                    dialog.selected_project_id = first_ready.project_id.or_else(|| {
+                        (first_ready.project_selection_required != Some(true))
+                            .then(|| first_ready.project_choices.first().map(|c| c.id.clone()))
+                            .flatten()
+                    });
+                }
+            }
+            Err(_) => {
+                dialog.error = humanized_err;
+            }
+        }
+    }
+
+    pub(super) fn finish_thread_handoff_started(
+        &mut self,
+        thread_id: &str,
+        result: Result<crate::protocol::ThreadHandoff, String>,
+    ) {
+        match result {
+            Ok(handoff) => {
+                let target = handoff
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| "linked machine".to_owned());
+                let pending_wait = handoff.state.as_deref() == Some("pending");
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.handoff = Some(Box::new(handoff));
+                }
+                if self
+                    .thread_handoff_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.thread_id == thread_id)
+                {
+                    self.thread_handoff_dialog = None;
+                }
+                self.set_notice_banner(if pending_wait {
+                    format!("Will move to {target} when this turn ends")
+                } else {
+                    format!("Moving thread to {target}")
+                });
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                let in_dialog = self
+                    .thread_handoff_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.thread_id == thread_id);
+                if let Some(dialog) = self.thread_handoff_dialog.as_mut()
+                    && dialog.thread_id == thread_id
+                {
+                    dialog.submitting = false;
+                    dialog.error = Some(msg.clone());
+                }
+                if !in_dialog {
+                    self.set_error_banner(msg);
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish_thread_handoff_cancelled(
+        &mut self,
+        thread_id: &str,
+        result: Result<(), String>,
+    ) {
+        self.cancelling_handoff_threads.remove(thread_id);
+        match result {
+            Ok(()) => {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.handoff = None;
+                }
+                self.set_notice_banner("Thread move cancelled");
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                self.set_error_banner(msg);
+            }
+        }
+    }
+
+    pub(super) fn finish_thread_handoff_adopted(
+        &mut self,
+        thread_id: &str,
+        result: Result<(), String>,
+    ) {
+        self.adopting_handoff_threads.remove(thread_id);
+        match result {
+            Ok(()) => {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id)
+                    && let Some(origin) = thr.link_origin.as_deref_mut()
+                {
+                    origin.adopted = Some(true);
+                }
+                self.set_notice_banner("Thread is now a normal thread on this machine");
+            }
+            Err(err) => {
+                let msg = self.humanize_server_error(&err);
+                self.set_error_banner(msg);
+            }
+        }
+    }
+
+    pub fn refresh_guest_shares(&mut self) {
+        if !self.connection.is_live()
+            || self.environment.capabilities.guest_share_list != Some(true)
+        {
+            self.guest_shares_loading = false;
+            return;
+        }
+        self.guest_shares_loading = true;
+        self.guest_shares_error = None;
+        self.send_live(ClientCommand::ListGuestShares);
+    }
+
+    pub fn revoke_guest_share_entry(&mut self, thread_id: &str, share_id: &str) {
+        if !self.can_revoke_guest_link() || self.revoking_guest_shares.contains(thread_id) {
+            return;
+        }
+        let tid = thread_id.to_owned();
+        if self.connection.is_live() && !self.draft_threads.contains(&tid) {
+            self.revoking_guest_shares.insert(tid.clone());
+            let sent = self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.try_send(ClientCommand::CloseGuestShareById {
+                    thread_id: tid.clone(),
+                    share_id: share_id.to_owned(),
+                })
+            });
+            if !sent {
+                self.finish_guest_share_closed(
+                    &tid,
+                    Err("Could not reach the server to revoke the guest link.".to_owned()),
+                );
+            }
+        } else {
+            self.guest_shares.retain(|entry| entry.thread_id != tid);
+            self.guest_share_urls.remove(&tid);
+            if let Some(thr) = self.threads.iter_mut().find(|t| t.id == tid) {
+                thr.guest_share = None;
+            }
+            self.set_notice_banner("Guest share link revoked (Demo)");
+        }
     }
 
     pub fn can_revoke_guest_link(&self) -> bool {
@@ -1559,6 +2038,9 @@ impl AppState {
                     pending.error = None;
                 }
                 self.set_notice_banner("Guest share link created");
+                if self.active_modal == ActiveModal::Settings {
+                    self.refresh_guest_shares();
+                }
             }
             Err(err) => {
                 let msg = self.humanize_server_error(&err);
@@ -1588,6 +2070,7 @@ impl AppState {
         match result {
             Ok(()) => {
                 self.guest_share_urls.remove(thread_id);
+                self.guest_shares.retain(|entry| entry.thread_id != thread_id);
                 if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     thr.guest_share = None;
                 }
@@ -1599,6 +2082,9 @@ impl AppState {
                     self.pending_guest_share = None;
                 }
                 self.set_notice_banner("Guest share link revoked");
+                if self.active_modal == ActiveModal::Settings {
+                    self.refresh_guest_shares();
+                }
             }
             Err(err) => {
                 let msg = self.humanize_server_error(&err);

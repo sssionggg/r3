@@ -21,9 +21,12 @@ mod tracked;
 mod ui;
 mod webview;
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use rune::{App, AppSpec, Tx, Waker};
+use rune::{App, AppHandle, AppSpec, Tx, Waker};
+
+static MAIN_APP_HANDLE: OnceLock<AppHandle<AppState>> = OnceLock::new();
 
 use crate::app::{AppState, handle_key};
 use crate::ui::view;
@@ -49,6 +52,9 @@ fn setup(s: &mut AppState, waker: Waker) {
     s.custom.panels.set_waker(waker.clone());
     let speech_waker = waker.clone();
     s.speech.set_waker(speech_waker);
+    if let Some(handle) = MAIN_APP_HANDLE.get() {
+        s.set_app_handle(handle.clone());
+    }
     if let Some(sys) = s.system_bridge.as_ref() {
         let sys_waker = waker.clone();
         sys.set_waker(move || sys_waker());
@@ -121,8 +127,9 @@ fn main() {
         ..AppSpec::new("r3", (1360.0, 860.0), || AppState::new(true), view)
     };
 
-    App::new(spec)
+    let app = App::new(spec)
         .window_key("main")
+        .keep_running()
         .ambient_fps(60.0)
         .unfocused_fps(30.0)
         .release_gpu_when_minimized(std::time::Duration::from_secs(30))
@@ -134,16 +141,15 @@ fn main() {
         .on_memory_warning(AppState::handle_memory_warning)
         .on_power(|s, ev, _| s.handle_power_event(ev))
         .on_network_change(|s, status, _| s.handle_network_change(status))
-        .on_reopen(|s, _has_visible, tx| {
-            s.handle_reopen(tx);
-            true
-        })
+        .on_close_request(|s, tx| s.handle_close_request(tx))
+        .on_reopen(|s, has_visible, tx| s.handle_reopen(has_visible, tx))
         .on_open_url(|s, url, tx| s.handle_open_url(url, tx))
         .on_quit_request_with_reason(|s, reason, _| s.request_quit_with_guard(reason))
         .on_quit(|s, _| {
             s.on_app_quit();
             rune::release_instance();
         })
-        .chrome(crate::app::MAIN_WINDOW_CHROME)
-        .run();
+        .chrome(crate::app::MAIN_WINDOW_CHROME);
+    let _ = MAIN_APP_HANDLE.set(app.handle());
+    app.run();
 }

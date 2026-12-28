@@ -207,12 +207,130 @@ impl AppState {
         self.snoozed_shelf_open = !self.snoozed_shelf_open;
     }
 
+    /// Number of older settled threads still unloaded on the server for the current project scope.
+    pub fn unloaded_older_settled_count(&self) -> usize {
+        if self.older_settled_exhausted
+            && self.older_settled_cursor_scope == self.scoped_project_id
+        {
+            return 0;
+        }
+        let Some(summary) = self.older_settled.as_ref() else {
+            return 0;
+        };
+        let total_on_server: usize = summary
+            .counts
+            .iter()
+            .filter(|c| {
+                self.scoped_project_id
+                    .as_deref()
+                    .is_none_or(|scope| scope == c.project_id)
+            })
+            .map(|c| c.count)
+            .sum();
+        if total_on_server == 0 {
+            return 0;
+        }
+        let before_ms = parse_iso8601_utc_ms(&summary.before);
+        // Match upstream `ProjectionStore.ts:15245-15268`: only manually settled top-level threads
+        // (`settledOverride = 'settled'` and non-delegated) belong to the older-settled window.
+        let already_loaded = self
+            .threads
+            .iter()
+            .filter(|t| {
+                t.is_listed()
+                    && !t.is_archived()
+                    && t.settled_override.as_deref() == Some("settled")
+                    && !t.delegated_from
+                    && self
+                        .scoped_project_id
+                        .as_deref()
+                        .is_none_or(|scope| scope == t.project_id)
+                    && t.settled_at
+                        .as_deref()
+                        .and_then(parse_iso8601_utc_ms)
+                        .zip(before_ms)
+                        .is_some_and(|(settled_ms, cut_ms)| settled_ms < cut_ms)
+            })
+            .count();
+        total_on_server.saturating_sub(already_loaded)
+    }
+
+    pub fn load_older_settled_threads(&mut self) {
+        if self.older_settled_loading || !self.connection.is_live() {
+            return;
+        }
+        if self.older_settled_cursor_scope != self.scoped_project_id {
+            self.older_settled_cursor = None;
+            self.older_settled_exhausted = false;
+            self.older_settled_error = None;
+            self.older_settled_cursor_scope = self.scoped_project_id.clone();
+        }
+        if self.older_settled_exhausted {
+            return;
+        }
+        let Some(summary) = self.older_settled.as_ref() else {
+            return;
+        };
+        // Explicit paging frontier initialized from `summary.before` (with no thread ID) and
+        // advanced only by actual paged responses, matching upstream `olderSettledThreads.ts` so
+        // ancient pinned/snoozed/parent rows retained in the shell snapshot never skip history.
+        let (cursor_settled_at, cursor_thread_id) = self
+            .older_settled_cursor
+            .clone()
+            .unwrap_or_else(|| (summary.before.clone(), None));
+        let project_ids = self.scoped_project_id.clone().map(|p| vec![p]);
+        self.older_settled_loading = true;
+        self.older_settled_error = None;
+        self.send_live(ClientCommand::LoadOlderSettledThreads {
+            before_settled_at: cursor_settled_at,
+            before_thread_id: cursor_thread_id,
+            project_ids,
+            limit: 25,
+        });
+    }
+
     pub fn toggle_settled_shelf(&mut self) {
         self.settled_shelf_open = !self.settled_shelf_open;
+        if self.settled_shelf_open && self.unloaded_older_settled_count() > 0 {
+            let loaded_settled = self
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.is_listed()
+                        && !t.is_archived()
+                        && t.is_settled()
+                        && self
+                            .scoped_project_id
+                            .as_deref()
+                            .is_none_or(|scope| scope == t.project_id)
+                })
+                .count();
+            if loaded_settled < self.settled_visible_limit {
+                self.load_older_settled_threads();
+            }
+        }
     }
 
     pub fn show_more_settled(&mut self) {
         self.settled_visible_limit = self.settled_visible_limit.saturating_add(25);
+        if self.unloaded_older_settled_count() > 0 || self.older_settled_error.is_some() {
+            let loaded_settled = self
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.is_listed()
+                        && !t.is_archived()
+                        && t.is_settled()
+                        && self
+                            .scoped_project_id
+                            .as_deref()
+                            .is_none_or(|scope| scope == t.project_id)
+                })
+                .count();
+            if loaded_settled < self.settled_visible_limit || self.older_settled_error.is_some() {
+                self.load_older_settled_threads();
+            }
+        }
     }
 
     pub fn toggle_archived_shelf(&mut self) {
@@ -633,7 +751,9 @@ impl AppState {
         let mut active = self.entity_cache.borrow().waiting_on_user_count;
         if let Some(master) = self.master_thread()
             && master.is_in_inbox()
-            && (master.is_waiting_on_user() || self.child_ask_for(&master.id).is_some())
+            && (master.is_waiting_on_user()
+                || master.has_unseen_permission_denial()
+                || self.child_ask_for(&master.id).is_some())
         {
             active = active.saturating_sub(1);
         }
@@ -650,7 +770,9 @@ impl AppState {
                     .filter(|t| {
                         other_master != Some(t.id.as_str())
                             && t.is_in_inbox()
-                            && (t.needs_attention() || asks.contains_key(t.id.as_str()))
+                            && (t.needs_attention()
+                                || t.has_unseen_permission_denial()
+                                || asks.contains_key(t.id.as_str()))
                     })
                     .count()
             })
@@ -1089,11 +1211,13 @@ impl AppState {
         let project_ids = self.scoped_project_id.clone().map(|id| vec![id]);
         let environment_label = (!self.environment.label.is_empty())
             .then(|| self.environment.label.clone());
+        let older_settled_before = self.older_settled.as_ref().map(|s| s.before.clone());
         let mut any_sent = false;
         if self.send_live(ClientCommand::SearchThreads {
             query: query.clone(),
             project_ids,
             environment_label,
+            older_settled_before,
         }) {
             self.thread_search_pending = true;
             any_sent = true;
@@ -1108,10 +1232,12 @@ impl AppState {
                     other.live.thread_search_matches.clear();
                     other.live.thread_search_extra_threads.clear();
                     other.live.thread_search_pending = true;
+                    let other_before = other.live.older_settled.as_ref().map(|s| s.before.clone());
                     bridge.send(ClientCommand::SearchThreads {
                         query: query.clone(),
                         project_ids: None,
                         environment_label: Some(other.label.clone()),
+                        older_settled_before: other_before,
                     });
                     any_sent = true;
                 }
@@ -1436,19 +1562,25 @@ impl AppState {
                 }
             }
         }
-        if let Some(active_surface) = self.active_right_panel_surface().cloned()
-            && let RightPanelSurfaceKind::PullRequest(pr) = active_surface.kind
-        {
-            let key = pr.key();
-            if self.active_pr_view.as_ref().map(|v| v.key.as_str()) != Some(key.as_str()) {
-                if let Some(prev) = self.active_pr_view.take() {
-                    self.cache_pr_view(prev);
+        if let Some(active_surface) = self.active_right_panel_surface().cloned() {
+            match active_surface.kind {
+                RightPanelSurfaceKind::PullRequest(pr) => {
+                    let key = pr.key();
+                    if self.active_pr_view.as_ref().map(|v| v.key.as_str()) != Some(key.as_str()) {
+                        if let Some(prev) = self.active_pr_view.take() {
+                            self.cache_pr_view(prev);
+                        }
+                        if let Some(cached) = self.take_cached_pr_view(&key) {
+                            self.active_pr_view = Some(cached);
+                        } else {
+                            self.ensure_pr_view_loaded(self.selected_thread.clone(), *pr);
+                        }
+                    }
                 }
-                if let Some(cached) = self.take_cached_pr_view(&key) {
-                    self.active_pr_view = Some(cached);
-                } else {
-                    self.ensure_pr_view_loaded(self.selected_thread.clone(), *pr);
+                RightPanelSurfaceKind::Details => {
+                    self.ensure_active_thread_agent_tools_loaded();
                 }
+                _ => {}
             }
         } else if !self.is_right_panel_open() {
             self.right_panel_add_menu_open = false;

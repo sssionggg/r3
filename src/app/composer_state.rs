@@ -958,6 +958,104 @@ impl AppState {
         self.send_live(ClientCommand::CancelWorktreeSetup { thread_id: tid });
     }
 
+    /// Returns the live predicted next prompt for the active thread when the composer is empty
+    /// and the thread finished cleanly on the matching run.
+    pub fn active_prompt_suggestion(&self) -> Option<&crate::protocol::PromptSuggestion> {
+        if !self.server_settings.prompt_suggestions_enabled
+            || !self.composer.text.trim().is_empty()
+            || !self.can("orchestration:operate")
+        {
+            return None;
+        }
+        let tid = self.selected_thread.as_deref()?;
+        if self.draft_threads.contains(tid) {
+            return None;
+        }
+        let thread = self.thread_by_id(tid)?;
+        if thread.is_working_or_waiting()
+            || matches!(thread.status.as_str(), "failed" | "error")
+            || thread.last_error.is_some()
+            || thread.latest_run_stop_requested == Some(true)
+        {
+            return None;
+        }
+        let sug = self
+            .prompt_suggestions
+            .get(tid)
+            .filter(|s| !s.text.trim().is_empty())?;
+        if !sug.run_id.is_empty() {
+            if thread
+                .latest_run_id
+                .as_deref()
+                .is_some_and(|rid| rid != sug.run_id)
+            {
+                return None;
+            }
+            if self
+                .dismissed_prompt_suggestions
+                .get(tid)
+                .is_some_and(|dismissed| dismissed == &sug.run_id)
+            {
+                return None;
+            }
+        }
+        Some(sug)
+    }
+
+    /// Inserts the active prompt suggestion into the composer and focuses it.
+    pub fn accept_prompt_suggestion(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(tid) = self.selected_thread.clone() else {
+            return false;
+        };
+        let Some(sug) = self.active_prompt_suggestion().cloned() else {
+            return false;
+        };
+        if !sug.run_id.is_empty() {
+            self.dismissed_prompt_suggestions
+                .insert(tid.clone(), sug.run_id.clone());
+        }
+        self.prompt_suggestions.remove(&tid);
+        self.composer = crate::composer_md::new_rich_edit(&sug.text);
+        let end = self.composer.text.len();
+        self.composer.anchor = end;
+        self.composer.focus = end;
+        self.composer.focused = true;
+        self.composer_menu_dismissed_text = None;
+        tx.focus("composer-input", false);
+        true
+    }
+
+    /// Hides the current prompt suggestion for the active thread until a newer run produces one.
+    pub fn dismiss_prompt_suggestion(&mut self) {
+        if let Some(tid) = self.selected_thread.clone()
+            && let Some(sug) = self.prompt_suggestions.remove(&tid)
+            && !sug.run_id.is_empty()
+        {
+            self.dismissed_prompt_suggestions.insert(tid, sug.run_id);
+        }
+    }
+
+    /// Keeps `orchestration.subscribePromptSuggestion` synced to the selected non-draft thread.
+    pub fn sync_prompt_suggestion_subscription(&mut self) {
+        if !self.connection.is_live() {
+            self.prompt_suggestion_subscribed_thread = None;
+            return;
+        }
+        let desired = if self.server_settings.prompt_suggestions_enabled {
+            self.selected_thread
+                .as_ref()
+                .filter(|tid| !self.draft_threads.contains(tid.as_str()))
+                .cloned()
+        } else {
+            None
+        };
+        if self.prompt_suggestion_subscribed_thread == desired {
+            return;
+        }
+        self.prompt_suggestion_subscribed_thread = desired.clone();
+        self.send_live(ClientCommand::SubscribePromptSuggestion { thread_id: desired });
+    }
+
     pub fn start_queued_run(&mut self, run_id: &str) {
         if let Some((tid, run)) = self.take_queued_run(run_id) {
             self.change_queue(tid, QueueChange::Start(run));
@@ -1052,6 +1150,9 @@ impl AppState {
         }
         if self.needs_server_to_send() {
             return false;
+        }
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.prompt_suggestions.remove(tid);
         }
         let Some(tid) = self.selected_thread.clone() else {
             return self.submit_composer();
@@ -1543,6 +1644,17 @@ impl AppState {
                 && (self.pr_search_query.focused
                     || self.pr_reply.focused
                     || self.pr_reviews.is_typing()))
+            || self.pr_comment.focused
+            || self.issue_comment.focused
+            || self.workflow_defs.editor.focused
+            || self.workflow_defs.new_file_name.focused
+            || (self.new_task_form_open
+                && (self.new_task.title.focused
+                    || self.new_task.prompt.focused
+                    || self.new_task.minutes.focused
+                    || self.new_task.time.focused
+                    || self.new_task.run_at.focused
+                    || self.new_task.gate_script.focused))
             || self.workflow_replies.values().any(|r| r.reason.focused)
             || self.settings_search.focused
             || self.custom.is_typing()
@@ -1600,6 +1712,155 @@ impl AppState {
         out
     }
 
+    pub(super) fn reset_thread_find_server_state(&mut self) {
+        self.thread_find_server_seq = self.thread_find_server_seq.wrapping_add(1).max(1);
+        self.thread_find_server_query.clear();
+        self.thread_find_server_total = None;
+        self.thread_find_server_active_idx = 0;
+        self.thread_find_server_loading = false;
+        self.thread_find_pending_entry_id = None;
+        self.thread_find_history_hops = 0;
+    }
+
+    fn should_use_server_thread_find(&self) -> bool {
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return false;
+        };
+        self.connection.is_live()
+            && !self.draft_threads.contains(tid)
+            && self.active_thread_history().is_some_and(|h| h.has_more)
+    }
+
+    fn dispatch_server_thread_find(&mut self, index: Option<usize>, offset: Option<isize>) {
+        let query = self.thread_find_query.text.trim().to_owned();
+        if query.is_empty() || query.chars().count() > 200 || !self.should_use_server_thread_find() {
+            self.reset_thread_find_server_state();
+            return;
+        }
+        let Some(thread_id) = self.selected_thread.clone() else {
+            return;
+        };
+        self.thread_find_server_seq = self.thread_find_server_seq.wrapping_add(1).max(1);
+        let request_id = self.thread_find_server_seq;
+        self.thread_find_server_query = query.clone();
+        self.thread_find_server_loading = true;
+        let dark = self.is_dark_theme();
+        self.send_live(ClientCommand::SearchThread {
+            request_id,
+            thread_id,
+            query,
+            index,
+            offset,
+            dark,
+        });
+    }
+
+    pub(super) fn scroll_to_timeline_item_id(&mut self, item_id: &str) -> bool {
+        let items = self.active_timeline();
+        let mut current_turn_id = String::new();
+        let mut found: Option<(String, String)> = None;
+        for item in items {
+            if let TimelineItem::UserMessage { id, .. } = item {
+                current_turn_id = id.clone();
+            }
+            // Upstream `ThreadFind.ts:153-156` returns `messageId` as `entryId` for user/assistant
+            // messages and `item.id` for other turn items; match either and highlight by `item.id()`.
+            let matched = match item {
+                TimelineItem::UserMessage { id, message_id, .. }
+                | TimelineItem::AssistantMessage { id, message_id, .. } => {
+                    id == item_id || message_id == item_id
+                }
+                _ => item.id() == item_id,
+            };
+            if matched {
+                let row_key = if current_turn_id.is_empty() {
+                    "timeline-orphan-lead".to_owned()
+                } else {
+                    format!("turn/{current_turn_id}")
+                };
+                found = Some((row_key, item.id().to_owned()));
+                break;
+            }
+        }
+        let Some((row_key, canonical_item_id)) = found else {
+            return false;
+        };
+        self.thread_find_active_item = Some(canonical_item_id);
+        self.minimap_active_turn_id = None;
+        self.timeline_away_from_bottom = true;
+        self.pending_scroll_to_bottom = false;
+        self.pending_scroll_to_bottom_instant = false;
+        *self.scroll_restore_guard.borrow_mut() = None;
+        self.pending_scroll_to_key = Some((row_key, THREAD_FIND_MATCH_TOP));
+        self.pending_scroll_to_find_match = true;
+        true
+    }
+
+    pub(super) fn apply_thread_find_result(
+        &mut self,
+        request_id: u64,
+        thread_id: &str,
+        query: &str,
+        result: Result<crate::protocol::ThreadSearchInThreadResult, String>,
+    ) {
+        if !self.thread_find_open
+            || request_id != self.thread_find_server_seq
+            || self.selected_thread.as_deref() != Some(thread_id)
+            || self.thread_find_query.text.trim() != query.trim()
+        {
+            return;
+        }
+        self.thread_find_server_loading = false;
+        let Ok(res) = result else {
+            // Older servers without `orchestration.searchThread` fall back silently to local find.
+            self.thread_find_server_total = None;
+            self.thread_find_pending_entry_id = None;
+            return;
+        };
+        self.thread_find_server_total = Some(res.total_matches);
+        self.thread_find_server_active_idx = res.active_index;
+        self.thread_find_history_hops = 0;
+        let Some(hit) = res.r#match else {
+            self.thread_find_pending_entry_id = None;
+            return;
+        };
+        if self.scroll_to_timeline_item_id(&hit.entry_id) {
+            self.thread_find_pending_entry_id = None;
+        } else {
+            self.thread_find_pending_entry_id = Some(hit.entry_id);
+            self.continue_pending_thread_find_history();
+        }
+    }
+
+    pub(super) fn continue_pending_thread_find_history(&mut self) {
+        if !self.thread_find_open {
+            self.thread_find_pending_entry_id = None;
+            return;
+        }
+        let Some(target_id) = self.thread_find_pending_entry_id.clone() else {
+            return;
+        };
+        if self.scroll_to_timeline_item_id(&target_id) {
+            self.thread_find_pending_entry_id = None;
+            self.thread_find_history_hops = 0;
+            return;
+        }
+        const MAX_FIND_HISTORY_HOPS: u8 = 10;
+        if self.thread_find_history_hops >= MAX_FIND_HISTORY_HOPS {
+            self.thread_find_pending_entry_id = None;
+            return;
+        }
+        if self
+            .active_thread_history()
+            .is_some_and(|h| h.has_more && !h.loading && h.error.is_none())
+        {
+            self.thread_find_history_hops += 1;
+            self.load_earlier_messages();
+        } else if !self.active_thread_history().is_some_and(|h| h.loading) {
+            self.thread_find_pending_entry_id = None;
+        }
+    }
+
     pub fn open_thread_find(&mut self) {
         self.thread_find_open = true;
         self.thread_find_query.anchor = 0;
@@ -1608,20 +1869,44 @@ impl AppState {
         self.composer.focused = false;
         self.pending_focus_key = Some("thread-find-input".to_owned());
         self.thread_find_scroll_to_active();
+        if !self.thread_find_query.text.trim().is_empty() && self.should_use_server_thread_find() {
+            self.dispatch_server_thread_find(Some(0), None);
+        }
     }
 
     pub fn close_thread_find(&mut self) {
         self.thread_find_open = false;
         self.thread_find_query.focused = false;
+        self.reset_thread_find_server_state();
         self.request_focus_composer();
     }
 
     pub fn thread_find_on_query_change(&mut self) {
         self.thread_find_active_idx = 0;
+        self.reset_thread_find_server_state();
         self.thread_find_scroll_to_active();
+        if !self.thread_find_query.text.trim().is_empty() && self.should_use_server_thread_find() {
+            self.dispatch_server_thread_find(Some(0), None);
+        }
     }
 
     pub fn thread_find_step(&mut self, delta: isize) {
+        let query = self.thread_find_query.text.trim();
+        if !query.is_empty()
+            && self.should_use_server_thread_find()
+            && self.thread_find_server_query == query
+            && let Some(total) = self.thread_find_server_total
+        {
+            if total == 0 {
+                return;
+            }
+            let cur = self.thread_find_server_active_idx.min(total.saturating_sub(1));
+            // Upstream `ThreadFind.ts:246-249` ignores `offset` whenever `index` is supplied, so
+            // send the wrapped absolute next `index` with `offset: None`.
+            let next = (cur as isize + delta).rem_euclid(total as isize) as usize;
+            self.dispatch_server_thread_find(Some(next), None);
+            return;
+        }
         let matches = self.thread_find_matches();
         if matches.is_empty() {
             self.thread_find_active_idx = 0;
@@ -2378,6 +2663,7 @@ impl AppState {
                     text: format!("Started side chat for:\n\n> {p}"),
                     streaming: false,
                     timestamp: "now".to_owned(),
+                    meta: None,
                 });
                 side.item_count = 2;
             } else {
@@ -2487,6 +2773,67 @@ impl AppState {
             Some((picked, from_app)) if picked == name => *from_app,
             _ => !self.provider_offers_command(name),
         }
+    }
+
+    /// Pre-creates a worktree on the server while the user types a draft that will start in a new
+    /// worktree (`vcs.createWorktree` with `ahead: true`), matching `createWorktreeWhileTyping`.
+    pub fn maybe_prepare_worktree_ahead(&mut self) {
+        if !self.connection.is_live()
+            || !self.fast_worktree_checkout
+            || !self.can("source-control:write")
+            || self.environment.capabilities.create_worktree_ahead != Some(true)
+        {
+            return;
+        }
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return;
+        };
+        if !self.draft_threads.contains(tid) {
+            return;
+        }
+        let use_worktree = self
+            .draft_thread_worktree
+            .get(tid)
+            .copied()
+            .unwrap_or(self.new_thread_worktree);
+        if !use_worktree {
+            return;
+        }
+        let Some(thread) = self.thread_by_id(tid) else {
+            return;
+        };
+        if thread.worktree_path.is_some() {
+            return;
+        }
+        let project_id = thread.project_id.clone();
+        let Some(cwd) = self
+            .project_for(&project_id)
+            .map(|p| p.workspace_root.trim())
+            .filter(|root| !root.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if self.scratch_workspace_root.as_deref() == Some(cwd.as_str()) {
+            return;
+        }
+        let link_pr = self.draft_thread_pr_links.get(tid);
+        let ref_name = self
+            .draft_thread_base_ref
+            .get(tid)
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolve_worktree_base_ref(&project_id, Some(tid), link_pr));
+        if ref_name.is_empty() {
+            return;
+        }
+        let start_from_origin = !ref_name.eq_ignore_ascii_case("HEAD");
+        self.send_live(ClientCommand::CreateWorktreeAhead {
+            cwd,
+            ref_name,
+            start_from_origin,
+        });
     }
 
     /// Consumes pending local-draft or forked-worktree launch metadata for `thread_id`.
@@ -2813,6 +3160,9 @@ impl AppState {
         if self.needs_server_to_send() {
             return false;
         }
+        if let Some(tid) = self.selected_thread.as_deref() {
+            self.prompt_suggestions.remove(tid);
+        }
         let text = self.take_message_text(&raw_text);
         if self.editing_queued_run.is_none() && self.composer_fanout_models.len() >= 2 {
             let models = std::mem::take(&mut self.composer_fanout_models);
@@ -2989,6 +3339,7 @@ impl AppState {
                 text: reply_text,
                 streaming: false,
                 timestamp: "now".to_owned(),
+                meta: None,
             });
             if let Some(thr) = self.active_thread_mut() {
                 if was_draft

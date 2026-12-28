@@ -1766,3 +1766,217 @@ fn pr_prefill_stashes_existing_draft_and_merge_confirm_invalidates_on_head_chang
     let view = state.active_pr_view.as_ref().unwrap();
     assert!(!state.is_confirming_pr_merge(view, &gate));
 }
+
+#[test]
+fn settings_access_lists_shared_threads_and_stops_sharing() {
+    let (mut state, sent) = live();
+    state.environment.capabilities.guest_share_list = Some(true);
+    state.settings_tab = SettingsTab::Access;
+    let mut rt = runtime(state);
+    commands(&sent);
+
+    rt.update(|s, _| s.open_modal(ActiveModal::Settings));
+    settle(&mut rt);
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::ListGuestShares)),
+        "opening Settings must fetch guestShare.list when supported"
+    );
+
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::GuestSharesLoaded(Ok(vec![
+            crate::protocol::GuestShareListEntry {
+                thread_id: MAIN.to_owned(),
+                share_id: "share-1".to_owned(),
+                title: "Shared thread one".to_owned(),
+                guest_name: Some("Alex".to_owned()),
+            },
+            crate::protocol::GuestShareListEntry {
+                thread_id: "thr-relay-reconnect".to_owned(),
+                share_id: "share-2".to_owned(),
+                title: "Shared thread two".to_owned(),
+                guest_name: None,
+            },
+        ])));
+    });
+    settle(&mut rt);
+
+    assert!(rt.find(&format!("settings-shared-thread/{MAIN}")).is_some());
+    assert!(rt.find(&format!("settings-stop-sharing/{MAIN}")).is_some());
+
+    // Clicking "Stop sharing" dispatches CloseGuestShareById with the exact shareId.
+    click(&mut rt, &format!("settings-stop-sharing/{MAIN}"));
+    assert!(commands(&sent).iter().any(|c| matches!(
+        c,
+        ClientCommand::CloseGuestShareById { thread_id, share_id }
+            if thread_id == MAIN && share_id == "share-1"
+    )));
+
+    // Server ack removes the revoked entry from the list.
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::GuestShareClosed {
+            thread_id: MAIN.to_owned(),
+            result: Ok(()),
+        });
+    });
+    settle(&mut rt);
+    assert!(rt.find(&format!("settings-shared-thread/{MAIN}")).is_none());
+
+    // Clicking the remaining shared thread opens it and closes Settings.
+    click(&mut rt, "settings-shared-thread-open/thr-relay-reconnect");
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-relay-reconnect"));
+}
+
+#[test]
+fn move_thread_workspace_and_worktree_ahead_and_branding() {
+    let (mut state, sent) = live();
+    state.environment.capabilities.thread_workspace_moves = Some(true);
+    state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
+    let dest_project = state
+        .projects
+        .iter()
+        .find(|p| p.id != state.thread_by_id(MAIN).unwrap().project_id && p.archived_at.is_none())
+        .unwrap()
+        .clone();
+
+    let busy_thr = state.thread_by_id(MAIN).unwrap().clone();
+    assert!(!state.can_move_thread_workspace(&busy_thr), "busy thread cannot be moved");
+    if let Some(t) = state.thread_by_id_mut(MAIN) {
+        t.status = "completed".to_owned();
+        t.active_run_id = None;
+    }
+    let thr = state.thread_by_id(MAIN).unwrap().clone();
+    assert!(state.can_move_thread_workspace(&thr));
+    let dests = state.move_thread_destinations(&thr);
+    assert!(dests.iter().any(|(id, _)| id.as_deref() == Some(dest_project.id.as_str())));
+    assert!(dests.iter().any(|(id, label)| id.is_none() && label == "No project"));
+
+    commands(&sent);
+    state.move_thread_workspace(MAIN, Some(dest_project.id.clone()));
+    assert!(commands(&sent).iter().any(|c| matches!(
+        c,
+        ClientCommand::MoveThreadWorkspace {
+            thread_id,
+            target: crate::client::ThreadMoveTarget::Project(pid),
+            ..
+        } if thread_id == MAIN && pid == &dest_project.id
+    )));
+
+    state.apply_event(ClientEvent::ThreadWorkspaceMoved {
+        thread_id: MAIN.to_owned(),
+        destination_label: dest_project.title.clone(),
+        result: Ok((dest_project.id.clone(), dest_project.workspace_root.clone())),
+    });
+    assert_eq!(state.thread_by_id(MAIN).unwrap().project_id, dest_project.id);
+    assert!(
+        state
+            .notice_banner
+            .as_deref()
+            .is_some_and(|m| m.contains("Thread moved"))
+    );
+
+    // createWorktreeAhead fires when typing on a draft thread with fastWorktreeCheckout + capability.
+    state.environment.capabilities.create_worktree_ahead = Some(true);
+    state.fast_worktree_checkout = true;
+    state.new_thread_worktree = true;
+    state.start_new_draft_thread_for_project(Some(dest_project.id.clone()), false);
+    commands(&sent);
+    state.composer = crate::composer_md::new_rich_edit("Start building");
+    state.maybe_prepare_worktree_ahead();
+    assert!(
+        commands(&sent).iter().any(|c| matches!(
+            c,
+            ClientCommand::CreateWorktreeAhead { cwd, .. } if cwd == &dest_project.workspace_root
+        )),
+        "typing in a worktree draft must trigger CreateWorktreeAhead"
+    );
+
+    // Disabled when fast_worktree_checkout is false.
+    state.fast_worktree_checkout = false;
+    commands(&sent);
+    state.maybe_prepare_worktree_ahead();
+    assert!(commands(&sent).is_empty());
+
+    // Upstream provider/editor display branding sync.
+    assert_eq!(crate::ui::theme::provider_display_name("githubCopilot"), "GitHub Copilot");
+    assert_eq!(crate::ui::theme::provider_display_name("cursor"), "Grok Build");
+    assert_eq!(crate::protocol::editor_display_label("cursor"), "Cursor");
+}
+
+#[test]
+fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
+    let (mut state, _sent) = live();
+    let turn = vec![
+        TimelineItem::UserMessage {
+            id: "u1".into(),
+            message_id: "m-u1".into(),
+            text: "Watch the subagents".into(),
+            attachments: Vec::new(),
+            timestamp: "2026-12-26T10:00:00Z".into(),
+            automation: None,
+        },
+        TimelineItem::AssistantMessage {
+            id: "a0".into(),
+            message_id: "m-a0".into(),
+            text: "Launched two subagents and waiting for both.".into(),
+            streaming: false,
+            timestamp: "2026-12-26T10:00:05Z".into(),
+            meta: None,
+        },
+        TimelineItem::Notice {
+            id: "n1".into(),
+            title: "Subagent 1 completed".into(),
+            body: String::new(),
+            is_error: false,
+            is_subtle: true,
+            source_kind: Some("subagent".into()),
+        },
+        TimelineItem::AssistantMessage {
+            id: "a1".into(),
+            message_id: "m-a1".into(),
+            text: "Subagent 1 finished, still waiting on subagent 2.".into(),
+            streaming: false,
+            timestamp: "2026-12-26T10:01:00Z".into(),
+            meta: None,
+        },
+        TimelineItem::Notice {
+            id: "n2".into(),
+            title: "Subagent 2 completed".into(),
+            body: String::new(),
+            is_error: false,
+            is_subtle: true,
+            source_kind: Some("subagent".into()),
+        },
+        TimelineItem::AssistantMessage {
+            id: "a2".into(),
+            message_id: "m-a2".into(),
+            text: "Both subagents finished and all checks pass.".into(),
+            streaming: false,
+            timestamp: "2026-12-26T10:02:00Z".into(),
+            meta: None,
+        },
+    ];
+    let mask = crate::ui::timeline::select_folded_background_update_mask(&turn[1..]);
+    assert_eq!(mask, vec![false, true, true, false, false]);
+
+    if let Some(t) = state.thread_by_id_mut(MAIN) {
+        t.status = "completed".to_owned();
+        t.active_run_id = None;
+        t.pending_background_tasks.clear();
+    }
+    state.timelines.insert(MAIN.to_owned(), turn);
+    state.select_thread(MAIN.to_owned());
+    let mut rt = runtime(state);
+    assert!(rt.find("bg-update-toggle/bgu-n1").is_none(), "off by default");
+
+    // Enabling fold_background_updates folds the superseded update and passes memo verification.
+    rt.update(|s, _| s.toggle_fold_background_updates());
+    settle(&mut rt);
+    assert!(rt.find("bg-update-toggle/bgu-n1").is_some());
+
+    // Clicking the disclosure expands the folded background update inline.
+    click(&mut rt, "bg-update-toggle/bgu-n1");
+    assert!(rt.state.expanded_work_groups.contains("bgu-n1"));
+}

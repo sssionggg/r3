@@ -941,6 +941,10 @@ impl AppState {
                     server.live.available_editors = cfg.available_editors;
                 }
                 server.live.default_models = crate::protocol::DefaultModels::from_settings(&cfg.settings);
+                let parsed = crate::protocol::ServerRuntimeSettings::from_settings(&cfg.settings);
+                server.live.fast_worktree_checkout = parsed.fast_worktree_checkout;
+                server.live.confirmed_server_settings = Some(parsed.clone());
+                server.live.server_settings = parsed;
                 server.live.script_settings = crate::protocol::ScriptSettings::from_settings(&cfg.settings);
                 server.live.scratch_workspace_root = cfg.scratch_workspace_root;
                 server.live.new_projects_root = cfg.new_projects_root;
@@ -975,6 +979,489 @@ impl AppState {
             ClientEvent::PeerLinksFailed(err) => {
                 server.live.peer_links_loading = false;
                 server.live.peer_links_error = Some(err);
+                return;
+            }
+            ClientEvent::GuestSharesLoaded(result) => {
+                server.live.guest_shares_loading = false;
+                match result {
+                    Ok(shares) => {
+                        server.live.guest_shares = shares;
+                        server.live.guest_shares_error = None;
+                    }
+                    Err(err) => {
+                        server.live.guest_shares_error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                result: Ok((project_id, _)),
+                ..
+            } => {
+                if let Some(thr) = server.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.project_id = project_id;
+                }
+                return;
+            }
+            ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+                if !server.live.older_settled_loading {
+                    return;
+                }
+                server.live.older_settled_loading = false;
+                server.live.older_settled_error = None;
+                if let Some(last) = threads.last()
+                    && let Some(sat) = last.settled_at.as_deref()
+                {
+                    server.live.older_settled_cursor = Some((sat.to_owned(), Some(last.id.clone())));
+                }
+                if exhausted {
+                    server.live.older_settled_exhausted = true;
+                }
+                let existing: HashSet<String> =
+                    server.threads.iter().map(|t| t.id.clone()).collect();
+                for thr in threads {
+                    if !existing.contains(&thr.id) {
+                        server.threads.push(thr);
+                    }
+                }
+                return;
+            }
+            ClientEvent::OlderSettledThreadsFailed(err) => {
+                if !server.live.older_settled_loading {
+                    return;
+                }
+                server.live.older_settled_loading = false;
+                server.live.older_settled_error = Some(err);
+                return;
+            }
+            ClientEvent::ServerSettingsUpdated { result } => {
+                if result.is_err() {
+                    if let Some(confirmed) = server.live.confirmed_server_settings.clone() {
+                        server.live.fast_worktree_checkout = confirmed.fast_worktree_checkout;
+                        server.live.server_settings = confirmed;
+                    }
+                    if let Some(bridge) = server.bridge.as_ref() {
+                        bridge.send(ClientCommand::RefreshServerConfig);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ProviderUpdateFinished { instance_id, result } => {
+                server.live.updating_providers.remove(&instance_id);
+                if let Ok(Some(providers)) = result
+                    && !providers.is_empty()
+                {
+                    server.live.providers = providers.into();
+                }
+                return;
+            }
+            ClientEvent::ProviderAuthStateLoaded { instance_id, result } => {
+                match result {
+                    Ok(state) => {
+                        let phase = state.phase.clone();
+                        if state.is_active() {
+                            server.live.provider_auth_busy.insert(instance_id.clone());
+                        } else {
+                            server.live.provider_auth_busy.remove(&instance_id);
+                            if let Some(bridge) = server.bridge.as_ref() {
+                                bridge.send(ClientCommand::ProviderAuthUnsubscribe {
+                                    instance_id: instance_id.clone(),
+                                });
+                                if phase == "succeeded" || phase == "idle" {
+                                    bridge.send(ClientCommand::RefreshProviders);
+                                }
+                            }
+                        }
+                        server.live.provider_auth_states.insert(instance_id, *state);
+                    }
+                    Err(_) => {
+                        server.live.provider_auth_busy.remove(&instance_id);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ServerReleaseChecked { result, .. } => {
+                server.live.server_release_checking = false;
+                if let Ok(release) = result {
+                    server.live.latest_server_release = release;
+                }
+                return;
+            }
+            ClientEvent::ServerSelfUpdateStarted { .. } => {
+                server.live.server_updating = false;
+                return;
+            }
+            ClientEvent::StorageCleanupFinished(result) => {
+                server.live.storage_cleanup_running = false;
+                if let Ok(report) = result {
+                    server.live.last_storage_cleanup = Some(*report);
+                }
+                return;
+            }
+            ClientEvent::DatabaseStorageLoaded(result) => {
+                server.live.db_storage_loading = false;
+                if let Ok(status) = result {
+                    server.live.db_storage = status.map(|b| *b);
+                }
+                return;
+            }
+            ClientEvent::DatabaseSpaceReclaimed(_) => {
+                server.live.db_reclaiming = false;
+                return;
+            }
+            ClientEvent::AgentToolsLoaded { thread_id, result } => {
+                server.live.thread_agent_tools_loading.remove(&thread_id);
+                if let Ok(list) = result {
+                    server.live.thread_agent_tools.insert(thread_id.clone(), *list);
+                }
+                if server.live.thread_agent_tools_reload_pending.remove(&thread_id)
+                    && let Some(bridge) = server.bridge.as_ref()
+                {
+                    server.live.thread_agent_tools_loading.insert(thread_id.clone());
+                    bridge.send(ClientCommand::LoadAgentTools { thread_id });
+                }
+                return;
+            }
+            ClientEvent::ThreadToolOverridesUpdated { thread_id, .. } => {
+                server.live.thread_tool_overrides_saving.remove(&thread_id);
+                if server.live.thread_agent_tools_loading.contains(&thread_id) {
+                    server.live.thread_agent_tools_reload_pending.insert(thread_id);
+                } else if let Some(bridge) = server.bridge.as_ref() {
+                    server.live.thread_agent_tools_loading.insert(thread_id.clone());
+                    bridge.send(ClientCommand::LoadAgentTools { thread_id });
+                }
+                return;
+            }
+            ClientEvent::PromptSuggestionUpdated {
+                thread_id,
+                suggestion,
+            } => {
+                match suggestion {
+                    Some(sug) if !sug.text.trim().is_empty() => {
+                        server.live.prompt_suggestions.insert(thread_id, sug);
+                    }
+                    _ => {
+                        server.live.prompt_suggestions.remove(&thread_id);
+                    }
+                }
+                return;
+            }
+            ClientEvent::PromptSuggestionStreamEnded { .. } => {
+                return;
+            }
+            ClientEvent::WorkflowDefinitionsLoaded(result) => {
+                server.live.workflow_defs.loading = false;
+                match result {
+                    Ok(defs) => {
+                        let was_dirty = server.live.workflow_defs.is_dirty();
+                        let prev_selected = server.live.workflow_defs.selected_file.clone();
+                        let next_selected = if was_dirty && prev_selected.is_some() {
+                            prev_selected
+                        } else {
+                            prev_selected
+                                .filter(|name| defs.files.iter().any(|f| &f.name == name))
+                                .or_else(|| defs.files.first().map(|f| f.name.clone()))
+                        };
+                        if !was_dirty {
+                            if let Some(ref sel) = next_selected
+                                && let Some(file) = defs.files.iter().find(|f| &f.name == sel)
+                            {
+                                server.live.workflow_defs.editor =
+                                    rune::TextEdit::new(file.source.clone());
+                            } else if next_selected.is_none() {
+                                server.live.workflow_defs.editor = rune::TextEdit::new("");
+                            }
+                        }
+                        server.live.workflow_defs.selected_file = next_selected;
+                        server.live.workflow_defs.data = Some(*defs);
+                        server.live.workflow_defs.error = None;
+                    }
+                    Err(err) => {
+                        server.live.workflow_defs.error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::WorkflowDefinitionSaved { name, result } => {
+                server.live.workflow_defs.saving = false;
+                let saved_source = server
+                    .live
+                    .workflow_defs
+                    .pending_save_source
+                    .take()
+                    .filter(|(n, _)| n == &name)
+                    .map(|(_, src)| src);
+                match result {
+                    Ok(res) if res.changed => {
+                        server.live.workflow_defs.save_problems = res.problems.clone();
+                        server.live.workflow_defs.error = None;
+                        if let Some(defs) = server.live.workflow_defs.data.as_mut()
+                            && let Some(source) = saved_source
+                        {
+                            if let Some(file) = defs.files.iter_mut().find(|f| f.name == name) {
+                                file.source = source;
+                            } else {
+                                defs.files.push(crate::protocol::WorkflowDefinitionFile {
+                                    name,
+                                    source,
+                                    workflows: Vec::new(),
+                                    problems: res.problems,
+                                });
+                            }
+                        }
+                        if let Some(bridge) = server.bridge.as_ref() {
+                            server.live.workflow_defs.loading = true;
+                            bridge.send(ClientCommand::LoadWorkflowDefinitions);
+                        }
+                    }
+                    Ok(res) => {
+                        server.live.workflow_defs.save_problems = res.problems;
+                        server.live.workflow_defs.error =
+                            Some(format!("The server didn’t save {name}."));
+                    }
+                    Err(err) => {
+                        server.live.workflow_defs.error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::WorkflowDefinitionDeleted { name, result } => {
+                server.live.workflow_defs.deleting = false;
+                match result {
+                    Ok(res) if res.changed => {
+                        server.live.workflow_defs.save_problems = res.problems;
+                        server.live.workflow_defs.error = None;
+                        if let Some(defs) = server.live.workflow_defs.data.as_mut() {
+                            defs.files.retain(|f| f.name != name);
+                            if server.live.workflow_defs.selected_file.as_deref()
+                                == Some(name.as_str())
+                            {
+                                let next = defs
+                                    .files
+                                    .first()
+                                    .map(|f| (f.name.clone(), f.source.clone()));
+                                if let Some((next_name, next_src)) = next {
+                                    server.live.workflow_defs.selected_file = Some(next_name);
+                                    server.live.workflow_defs.editor =
+                                        rune::TextEdit::new(next_src);
+                                } else {
+                                    server.live.workflow_defs.selected_file = None;
+                                    server.live.workflow_defs.editor =
+                                        rune::TextEdit::new("");
+                                }
+                            }
+                        }
+                        if let Some(bridge) = server.bridge.as_ref() {
+                            server.live.workflow_defs.loading = true;
+                            bridge.send(ClientCommand::LoadWorkflowDefinitions);
+                        }
+                    }
+                    Ok(res) => {
+                        server.live.workflow_defs.save_problems = res.problems;
+                        server.live.workflow_defs.error =
+                            Some(format!("The server didn’t delete {name}."));
+                    }
+                    Err(err) => {
+                        server.live.workflow_defs.error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ScheduledTaskWebhookTokenRotated { id, .. } => {
+                server.live.rotating_webhook_tasks.remove(&id);
+                return;
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result } => {
+                if server.live.webhook_deliveries_task.as_deref() == Some(id.as_str()) {
+                    server.live.webhook_deliveries_loading = false;
+                    match result {
+                        Ok(list) => {
+                            server.live.webhook_deliveries = list;
+                            server.live.webhook_deliveries_error = None;
+                        }
+                        Err(err) => {
+                            server.live.webhook_deliveries_error = Some(err);
+                        }
+                    }
+                }
+                return;
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveryLoaded {
+                id,
+                delivery_id,
+                result,
+            } => {
+                if server.live.webhook_deliveries_task.as_deref() == Some(id.as_str())
+                    && server.live.selected_webhook_delivery_id.as_deref()
+                        == Some(delivery_id.as_str())
+                {
+                    server.live.selected_webhook_delivery_loading = false;
+                    if let Ok(dlv) = result {
+                        server.live.selected_webhook_delivery = Some(*dlv);
+                    }
+                }
+                return;
+            }
+            ClientEvent::WrappedHistoryLoaded(result) => {
+                server.live.wrapped_loading = false;
+                match result {
+                    Ok(history) => {
+                        server.live.wrapped_history = Some(history);
+                        server.live.wrapped_error = None;
+                    }
+                    Err(err) => {
+                        server.live.wrapped_error = Some(err);
+                    }
+                }
+                return;
+            }
+            ClientEvent::IssueActionDone { .. } | ClientEvent::IssueActionFailed { .. } => {
+                server.live.issue_action_busy = None;
+                return;
+            }
+            ClientEvent::IssueLinkedThreadsLoaded { key, result } => {
+                server.live.issue_linked_threads_loading.remove(&key);
+                if let Ok(threads) = result {
+                    server.live.issue_linked_threads.insert(key, threads);
+                }
+                return;
+            }
+            ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                let view = server
+                    .live
+                    .active_pr_view
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
+                if let Some(view) = view
+                    && view.head_generation == head_generation
+                    && let Ok(res) = result
+                {
+                    view.viewed_files.clear();
+                    for f in res.files {
+                        if f.state == "viewed" {
+                            view.viewed_files.insert(f.path);
+                        }
+                    }
+                    for (path, viewed) in &view.pending_viewed_overrides {
+                        if *viewed {
+                            view.viewed_files.insert(path.clone());
+                        } else {
+                            view.viewed_files.remove(path);
+                        }
+                    }
+                }
+                return;
+            }
+            ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result,
+            } => {
+                let view = server
+                    .live
+                    .active_pr_view
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
+                if let Some(view) = view
+                    && view.head_generation == head_generation
+                {
+                    for (path, viewed) in &files {
+                        if view.pending_viewed_overrides.get(path) == Some(viewed) {
+                            view.pending_viewed_overrides.remove(path);
+                        }
+                    }
+                    if result.is_err() {
+                        view.files_viewed_requested = false;
+                    }
+                }
+                return;
+            }
+            ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                let view = server
+                    .live
+                    .active_pr_view
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
+                if let Some(view) = view
+                    && view.head_generation == head_generation
+                {
+                    view.review_guide_loading = false;
+                    match result {
+                        Ok(res) => {
+                            let still_running = matches!(
+                                res.run,
+                                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+                            );
+                            view.review_guide = Some(*res);
+                            view.review_guide_error = None;
+                            if still_running {
+                                view.review_guide_next_poll = Some(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                            } else {
+                                view.review_guide_next_poll = None;
+                                view.review_guide_poll_attempts = 0;
+                            }
+                        }
+                        Err(err) => {
+                            view.review_guide_error = Some(err);
+                            view.review_guide_next_poll = None;
+                        }
+                    }
+                }
+                return;
+            }
+            ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            } => {
+                let view = server
+                    .live
+                    .active_pr_view
+                    .as_mut()
+                    .filter(|v| v.key == key)
+                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
+                if let Some(view) = view
+                    && view.head_generation == head_generation
+                {
+                    view.artifacts_loading = false;
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            view.artifacts_page = page;
+                            view.artifacts_error = None;
+                            if page <= 1 {
+                                view.artifacts = Some(res);
+                            } else if let Some(existing) = view.artifacts.as_mut() {
+                                existing.items.extend(res.items);
+                                existing.has_next_page = res.has_next_page;
+                                if res.html.is_some() {
+                                    existing.html = res.html;
+                                }
+                            } else {
+                                view.artifacts = Some(res);
+                            }
+                        }
+                        Err(err) => {
+                            view.artifacts_error = Some(err);
+                        }
+                    }
+                }
                 return;
             }
             ClientEvent::PullRequestsLoaded { result: res, merge, .. } => {
@@ -1523,6 +2010,12 @@ impl AppState {
                     &mut server.live.draft_threads,
                     &server.live.in_flight_launches,
                 );
+                server.live.older_settled = list.older_settled;
+                server.live.older_settled_loading = false;
+                server.live.older_settled_exhausted = false;
+                server.live.older_settled_error = None;
+                server.live.older_settled_cursor = None;
+                server.live.older_settled_cursor_scope = None;
                 None
             }
             ClientEvent::ThreadUpdated(thread) => {

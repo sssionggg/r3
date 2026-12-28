@@ -608,6 +608,8 @@ pub fn provider_color(provider: &str, dark: bool) -> Color {
         hex("#5b9bbd").unwrap_or(Color::WHITE)
     } else if lower == "pi" || lower.starts_with("pi-") {
         hex("#4d9f8a").unwrap_or(Color::WHITE)
+    } else if lower.contains("copilot") {
+        hex("#be62bb").unwrap_or(Color::WHITE)
     } else if lower.contains("muse") {
         hex("#0866ff").unwrap_or(Color::WHITE)
     } else if lower.contains("cursor") {
@@ -651,12 +653,14 @@ pub fn provider_display_name(provider: &str) -> &str {
         "OpenCode"
     } else if lower == "pi" {
         "Pi"
+    } else if lower.contains("copilot") {
+        "GitHub Copilot"
     } else if lower.contains("muse") {
         "Muse Code"
     } else if lower.contains("grok") {
-        "Grok"
+        "Grok Build (legacy ACP)"
     } else if lower.contains("cursor") {
-        "Cursor"
+        "Grok Build"
     } else {
         provider
     }
@@ -690,12 +694,12 @@ pub fn provider_badge_mark(provider: &str, size: f32, dark: bool, k: &Kit) -> El
         "OC"
     } else if lower == "pi" || lower.starts_with("pi-") {
         "π"
+    } else if lower.contains("copilot") {
+        "CP"
     } else if lower.contains("muse") {
         "M"
-    } else if lower.contains("grok") {
+    } else if lower.contains("grok") || lower.contains("cursor") {
         "G"
-    } else if lower.contains("cursor") {
-        "Cu"
     } else {
         initial.as_str()
     };
@@ -778,7 +782,9 @@ pub fn thread_attention(
             _ => ("Approval", c.warning.fg),
         });
     }
-    if thread.waits_on_user_action() {
+    if thread.waits_on_user_action()
+        || (!thread.is_busy() && !thread.is_waiting() && thread.has_unseen_permission_denial())
+    {
         Some(("Needs you", c.info.fg))
     } else if matches!(thread.status.as_str(), "error" | "failed") || thread.last_error.is_some() {
         Some(("Failed", c.danger.fg))

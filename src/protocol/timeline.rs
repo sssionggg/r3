@@ -335,6 +335,26 @@ pub fn resolve_automation_prompt(
     (text, None)
 }
 
+/// Optional wire metadata for an assistant message (`phase` / `delivery`), matching
+/// `OrchestrationV2TurnItem` (`assistant_message`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+pub struct AssistantMessageMeta {
+    #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
+    pub delivery: Option<String>,
+}
+
+impl AssistantMessageMeta {
+    pub fn is_commentary(&self) -> bool {
+        self.phase.as_deref() == Some("commentary")
+    }
+
+    pub fn is_async(&self) -> bool {
+        self.delivery.as_deref() == Some("async")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum TimelineItem {
     UserMessage {
@@ -352,6 +372,8 @@ pub enum TimelineItem {
         text: String,
         streaming: bool,
         timestamp: String,
+        #[serde(default)]
+        meta: Option<Box<AssistantMessageMeta>>,
     },
     Reasoning {
         id: String,
@@ -625,12 +647,17 @@ impl TimelineItem {
                     text = msg.text.clone();
                 }
                 let streaming = bool_opt(obj, "streaming").unwrap_or(status == "in_progress");
+                let phase = str_opt(obj, "phase");
+                let delivery = str_opt(obj, "delivery");
+                let meta = (phase.is_some() || delivery.is_some())
+                    .then(|| Box::new(AssistantMessageMeta { phase, delivery }));
                 Some(Self::AssistantMessage {
                     id,
                     message_id,
                     text,
                     streaming,
                     timestamp,
+                    meta,
                 })
             }
             "reasoning" => {
@@ -1451,6 +1478,7 @@ pub fn extract_timeline_with_runs(
                         text: msg.text.clone(),
                         streaming: false,
                         timestamp: msg.updated_at.clone(),
+                        meta: None,
                     }
                 }
             })

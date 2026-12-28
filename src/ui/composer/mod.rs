@@ -916,13 +916,18 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         || active.is_some_and(|t| {
             t.pending_background_tasks.iter().any(|b| b.needs_user_action == Some(true))
         });
+    let handoff = active.and_then(|t| render_thread_handoff_banner(s, t, k));
     let stopping = active.and_then(|t| render_run_stop(s, &t.id, k));
-    let parts = [approvals, stopping, render_activity(s, can_operate, k)]
+    let parts = [approvals, handoff, stopping, render_activity(s, can_operate, k)]
         .into_iter()
         .flatten()
         .collect();
     if let Some(stack) = composer_status_stack(parts, needs_you, k) {
         shell = shell.child(stack);
+    }
+
+    if active.is_some_and(ThreadShell::handoff_closes_composer) {
+        return frame.child(shell);
     }
 
     if !can_operate {
@@ -975,6 +980,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             s.prompt_history_cursor = None;
             s.composer_menu_index = 0;
             s.ensure_active_workspace_snapshot(false);
+            s.maybe_prepare_worktree_ahead();
             if let Some(trigger) = s.detect_composer_trigger() {
                 tx.scroll_to_y("composer-command-list", 0.0);
                 if trigger.kind == crate::app::ComposerTriggerKind::Path {
@@ -1025,6 +1031,17 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 && s.handle_sidebar_group_undo_key(ev, tx)
             {
                 return true;
+            }
+            if ev.key == Key::Tab
+                && !ev.mods.shift
+                && !ev.mods.cmd
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && s.composer.text.is_empty()
+                && s.composer.preedit().is_none()
+                && s.active_prompt_suggestion().is_some()
+            {
+                return s.accept_prompt_suggestion(tx);
             }
             if !s.model_picker_open
                 && let Some((_, items)) = s.composer_menu_items()
@@ -1448,6 +1465,65 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
 
     if let Some(tid) = s.selected_thread.as_ref().filter(|tid| s.custom.is_linked(tid)) {
         shell = shell.child(crate::ui::custom::card::linked_banner(tid, k));
+    }
+
+    if let Some(sug) = s.active_prompt_suggestion() {
+        let suggestion_text = sug.text.clone();
+        shell = shell.child(
+            row()
+                .key("composer-prompt-suggestion")
+                .w_full()
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .radius(10.0)
+                .center_y()
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .key("composer-prompt-suggestion-accept")
+                        .role("button")
+                        .label(format!("Use suggested prompt: {suggestion_text}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .center_y()
+                        .cursor(Cursor::Pointer)
+                        .tab_stop(k)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.accept_prompt_suggestion(tx);
+                        })
+                        .child(icon(&ICON_SPARK, 12.0).color(c.bg_accent).shrink_by(0.0))
+                        .child(
+                            text(suggestion_text.clone())
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.small)
+                                .color(c.text_base)
+                                .truncate()
+                                .help_when_truncated(suggestion_text),
+                        )
+                        .child(
+                            row()
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(c.layer_02)
+                                .border(1.0, c.border_weak)
+                                .shrink_by(0.0)
+                                .child(text("Tab").font(meta_font(k)).color(c.text_faint)),
+                        ),
+                )
+                .child(
+                    close_icon_btn(18.0, "Dismiss prompt suggestion", k)
+                        .key("composer-prompt-suggestion-dismiss")
+                        .hover_fill(c.layer_02)
+                        .on_press(|s: &mut AppState| s.dismiss_prompt_suggestion()),
+                ),
+        );
     }
 
     let has_keyboard = s.composer.focused

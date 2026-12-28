@@ -10,7 +10,7 @@ use std::time::Instant;
 use rune::TextEdit;
 
 use super::active_workspace::{ActiveWorkspace, GitDraft, VcsAction};
-use super::automations::{TaskForm, WorkflowReply};
+use super::automations::{TaskForm, WorkflowDefinitionsState, WorkflowReply};
 use super::browser::Browser;
 use super::env_catalog::{
     build_connect_route_targets, clear_catalog_tokens_for_env, find_matching_route_id,
@@ -34,7 +34,8 @@ use super::{
 use crate::client::{ClientCommand, MessageDraft, ServerBridge};
 use crate::protocol::{
     AssistantCitation, AuthAccessSnapshot, CachedThreadPage, DefaultModels, EnvironmentDescriptor,
-    HostPressure, IssueDetail, IssueEntry, PeerLinkAccess, PeerLinkSummary, ProjectedSubagent,
+    GuestShareListEntry, HostPressure, IssueDetail, IssueEntry, OlderSettledSummary,
+    PeerLinkAccess, PeerLinkSummary, ProjectedSubagent,
     ProviderOptionDescriptor, PullRequestEntry, QueuedRunItem, ResolvedThreadPr, RunStops,
     ScheduledTaskSummary, ScriptSettings, ServerDirectEndpoint, ServerProvider, ThreadSearchMatch,
     ThreadShell, TimelineItem, UsageSummary, VcsRef, VcsStatus, WorkflowRunsSnapshot,
@@ -61,11 +62,39 @@ pub struct EnvironmentSessionData {
     pub peer_links: Vec<PeerLinkSummary>,
     pub peer_links_loading: bool,
     pub peer_links_error: Option<String>,
+    pub guest_shares: Vec<GuestShareListEntry>,
+    pub guest_shares_loading: bool,
+    pub guest_shares_error: Option<String>,
     pub host_cloud_link_state: Option<HostCloudLinkState>,
     pub providers: TrackedVec<ServerProvider>,
     pub default_models: DefaultModels,
+    pub fast_worktree_checkout: bool,
+    pub server_settings: crate::protocol::ServerRuntimeSettings,
+    pub confirmed_server_settings: Option<crate::protocol::ServerRuntimeSettings>,
+    pub updating_providers: HashSet<String>,
+    pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
+    pub provider_auth_busy: HashSet<String>,
+    pub opened_provider_auth_flows: HashSet<String>,
+    pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
+    pub server_release_checking: bool,
+    pub server_updating: bool,
+    pub storage_cleanup_running: bool,
+    pub last_storage_cleanup: Option<crate::protocol::StorageCleanupReport>,
+    pub db_storage: Option<crate::protocol::DatabaseStorageStatus>,
+    pub db_storage_loading: bool,
+    pub db_reclaiming: bool,
+    pub thread_agent_tools: HashMap<String, crate::protocol::AgentToolsList>,
+    pub thread_agent_tools_loading: HashSet<String>,
+    pub thread_agent_tools_reload_pending: HashSet<String>,
+    pub thread_tool_overrides_saving: HashSet<String>,
     pub model_capability_profiles: TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub archived_threads: TrackedVec<ThreadShell>,
+    pub older_settled: Option<OlderSettledSummary>,
+    pub older_settled_loading: bool,
+    pub older_settled_exhausted: bool,
+    pub older_settled_error: Option<String>,
+    pub older_settled_cursor: Option<(String, Option<String>)>,
+    pub older_settled_cursor_scope: Option<String>,
     pub timelines: TrackedMap<String, TrackedVec<TimelineItem>>,
     pub timeline_lru: VecDeque<String>,
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
@@ -102,12 +131,15 @@ pub struct EnvironmentSessionData {
     pub run_stops: HashMap<String, RunStops>,
     pub force_stopping: HashSet<String>,
     pub worktree_setups: HashMap<String, WorktreeSetupSnapshot>,
+    pub prompt_suggestions: HashMap<String, crate::protocol::PromptSuggestion>,
+    pub dismissed_prompt_suggestions: HashMap<String, String>,
     pub runtime_requests: RuntimeRequests,
     pub secret_inputs: HashMap<String, TextEdit>,
     pub secret_field_inputs: HashMap<(String, String), TextEdit>,
     pub pull_requests: TrackedVec<PullRequestEntry>,
     pub pr_viewers: HashMap<String, String>,
     pub pr_reply: TextEdit,
+    pub pr_comment: TextEdit,
     pub pr_reply_drafts: HashMap<(String, String), TextEdit>,
     pub pr_reviews: PrReviews,
     pub pr_quick_fix_threads: HashMap<(String, u64), String>,
@@ -117,16 +149,28 @@ pub struct EnvironmentSessionData {
     pub workflows: WorkflowRunsSnapshot,
     pub workflows_feed: FeedState,
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
+    pub workflow_defs: WorkflowDefinitionsState,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
     pub scheduled_tasks_subscribed: bool,
     pub scheduled_tasks_zone: Option<String>,
     pub starting_tasks: HashSet<String>,
+    pub rotating_webhook_tasks: HashSet<String>,
+    pub webhook_deliveries_task: Option<String>,
+    pub webhook_deliveries: Vec<crate::protocol::ScheduledTaskWebhookDeliverySummary>,
+    pub webhook_deliveries_loading: bool,
+    pub webhook_deliveries_error: Option<String>,
+    pub selected_webhook_delivery_id: Option<String>,
+    pub selected_webhook_delivery: Option<crate::protocol::ScheduledTaskWebhookDelivery>,
+    pub selected_webhook_delivery_loading: bool,
     pub task_drafts: HashMap<Option<String>, TaskForm>,
     pub usage_summary: Arc<UsageSummary>,
     pub usage_cache: HashMap<UsageWindow, Arc<UsageSummary>>,
     pub usage_loading: bool,
     pub usage_error: Option<String>,
+    pub wrapped_history: Option<Box<crate::protocol::WrappedHistory>>,
+    pub wrapped_loading: bool,
+    pub wrapped_error: Option<String>,
     pub host_pressure: Option<HostPressure>,
     pub server_clock_offset_ms: Option<i64>,
     pub available_editors: Vec<String>,
@@ -165,6 +209,10 @@ pub struct EnvironmentSessionData {
     pub cached_pr_view_order: VecDeque<String>,
     pub pr_page_key: Option<String>,
     pub issue_view: Option<IssueView>,
+    pub issue_comment: TextEdit,
+    pub issue_action_busy: Option<String>,
+    pub issue_linked_threads: HashMap<String, Vec<crate::protocol::IssueLinkedThread>>,
+    pub issue_linked_threads_loading: HashSet<String>,
     pub draft_server_key: Option<String>,
     pub draft_uploaded_at: HashMap<String, i64>,
     pub drafts_hydrated: bool,
@@ -189,11 +237,39 @@ impl Default for EnvironmentSessionData {
             peer_links: Vec::new(),
             peer_links_loading: false,
             peer_links_error: None,
+            guest_shares: Vec::new(),
+            guest_shares_loading: false,
+            guest_shares_error: None,
             host_cloud_link_state: None,
             providers: TrackedVec::default(),
             default_models: DefaultModels::default(),
+            fast_worktree_checkout: false,
+            server_settings: crate::protocol::ServerRuntimeSettings::default(),
+            confirmed_server_settings: None,
+            updating_providers: HashSet::new(),
+            provider_auth_states: HashMap::new(),
+            provider_auth_busy: HashSet::new(),
+            opened_provider_auth_flows: HashSet::new(),
+            latest_server_release: None,
+            server_release_checking: false,
+            server_updating: false,
+            storage_cleanup_running: false,
+            last_storage_cleanup: None,
+            db_storage: None,
+            db_storage_loading: false,
+            db_reclaiming: false,
+            thread_agent_tools: HashMap::new(),
+            thread_agent_tools_loading: HashSet::new(),
+            thread_agent_tools_reload_pending: HashSet::new(),
+            thread_tool_overrides_saving: HashSet::new(),
             model_capability_profiles: TrackedMap::default(),
             archived_threads: TrackedVec::default(),
+            older_settled: None,
+            older_settled_loading: false,
+            older_settled_exhausted: false,
+            older_settled_error: None,
+            older_settled_cursor: None,
+            older_settled_cursor_scope: None,
             timelines: TrackedMap::default(),
             timeline_lru: VecDeque::new(),
             timeline_run_ids: HashMap::new(),
@@ -230,12 +306,15 @@ impl Default for EnvironmentSessionData {
             run_stops: HashMap::new(),
             force_stopping: HashSet::new(),
             worktree_setups: HashMap::new(),
+            prompt_suggestions: HashMap::new(),
+            dismissed_prompt_suggestions: HashMap::new(),
             runtime_requests: RuntimeRequests::default(),
             secret_inputs: HashMap::new(),
             secret_field_inputs: HashMap::new(),
             pull_requests: TrackedVec::default(),
             pr_viewers: HashMap::new(),
             pr_reply: TextEdit::default(),
+            pr_comment: TextEdit::default(),
             pr_reply_drafts: HashMap::new(),
             pr_reviews: PrReviews::default(),
             pr_quick_fix_threads: HashMap::new(),
@@ -245,16 +324,28 @@ impl Default for EnvironmentSessionData {
             workflows: WorkflowRunsSnapshot::default(),
             workflows_feed: FeedState::default(),
             workflow_replies: HashMap::new(),
+            workflow_defs: WorkflowDefinitionsState::default(),
             scheduled_tasks: Vec::new(),
             scheduled_tasks_feed: FeedState::default(),
             scheduled_tasks_subscribed: false,
             scheduled_tasks_zone: None,
             starting_tasks: HashSet::new(),
+            rotating_webhook_tasks: HashSet::new(),
+            webhook_deliveries_task: None,
+            webhook_deliveries: Vec::new(),
+            webhook_deliveries_loading: false,
+            webhook_deliveries_error: None,
+            selected_webhook_delivery_id: None,
+            selected_webhook_delivery: None,
+            selected_webhook_delivery_loading: false,
             task_drafts: HashMap::new(),
             usage_summary: Arc::new(UsageSummary::default()),
             usage_cache: HashMap::new(),
             usage_loading: false,
             usage_error: None,
+            wrapped_history: None,
+            wrapped_loading: false,
+            wrapped_error: None,
             host_pressure: None,
             server_clock_offset_ms: None,
             available_editors: Vec::new(),
@@ -293,6 +384,10 @@ impl Default for EnvironmentSessionData {
             cached_pr_view_order: VecDeque::new(),
             pr_page_key: None,
             issue_view: None,
+            issue_comment: TextEdit::default(),
+            issue_action_busy: None,
+            issue_linked_threads: HashMap::new(),
+            issue_linked_threads_loading: HashSet::new(),
             draft_server_key: None,
             draft_uploaded_at: HashMap::new(),
             drafts_hydrated: false,
@@ -338,9 +433,13 @@ impl EnvironmentSessionData {
             losses.push("unsent Master Thread message".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
+            || !self.pr_comment.text.trim().is_empty()
             || self.pr_reply_drafts.values().any(|e| !e.text.trim().is_empty())
         {
             losses.push("unsent pull request replies".to_owned());
+        }
+        if !self.issue_comment.text.trim().is_empty() {
+            losses.push("an unsent issue comment".to_owned());
         }
         if self.pr_reviews.has_unsent() {
             losses.push("an unsent pull request review".to_owned());
@@ -364,10 +463,11 @@ impl EnvironmentSessionData {
         if has_partial {
             losses.push("unsubmitted answers".to_owned());
         }
-        if self
-            .task_drafts
-            .iter()
-            .any(|(id, form)| id.is_some() && form.is_changed())
+        if self.workflow_defs.is_dirty()
+            || self
+                .task_drafts
+                .iter()
+                .any(|(id, form)| id.is_some() && form.is_changed())
         {
             losses.push("unsaved automation changes".to_owned());
         }
@@ -739,6 +839,13 @@ impl AppState {
         self.confirming_revoke_others = false;
         self.pending_delete = None;
         self.pending_rollback = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.error_banner_stop_thread = None;
+        self.confirming_db_reclaim = false;
+        self.mermaid_source_blocks.clear();
+        self.reset_thread_find_server_state();
         self.new_task_form_open = false;
         self.pending_open_scheduled_task = None;
         self.expanded_automation_messages.clear();
@@ -790,8 +897,13 @@ impl AppState {
         server.joined = self.connection.is_live();
 
         if let Some(bridge) = self.bridge.take() {
+            if self.prompt_suggestion_subscribed_thread.take().is_some() {
+                bridge.send(ClientCommand::SubscribePromptSuggestion { thread_id: None });
+            }
             bridge.send(ClientCommand::SetBackgroundMode(true));
             server.bridge = Some(bridge);
+        } else {
+            self.prompt_suggestion_subscribed_thread = None;
         }
 
         let live = server.live.as_mut();
@@ -810,11 +922,40 @@ impl AppState {
         live.peer_links = std::mem::take(&mut self.peer_links);
         live.peer_links_loading = std::mem::take(&mut self.peer_links_loading);
         live.peer_links_error = self.peer_links_error.take();
+        live.guest_shares = std::mem::take(&mut self.guest_shares);
+        live.guest_shares_loading = std::mem::take(&mut self.guest_shares_loading);
+        live.guest_shares_error = self.guest_shares_error.take();
         live.host_cloud_link_state = self.host_cloud_link_state.take();
         live.providers = std::mem::take(&mut self.providers);
         live.default_models = std::mem::take(&mut self.default_models);
+        live.fast_worktree_checkout = std::mem::take(&mut self.fast_worktree_checkout);
+        live.server_settings = std::mem::take(&mut self.server_settings);
+        live.confirmed_server_settings = self.confirmed_server_settings.take();
+        live.updating_providers = std::mem::take(&mut self.updating_providers);
+        live.provider_auth_states = std::mem::take(&mut self.provider_auth_states);
+        live.provider_auth_busy = std::mem::take(&mut self.provider_auth_busy);
+        live.opened_provider_auth_flows = std::mem::take(&mut self.opened_provider_auth_flows);
+        live.latest_server_release = self.latest_server_release.take();
+        live.server_release_checking = std::mem::take(&mut self.server_release_checking);
+        live.server_updating = std::mem::take(&mut self.server_updating);
+        live.storage_cleanup_running = std::mem::take(&mut self.storage_cleanup_running);
+        live.last_storage_cleanup = self.last_storage_cleanup.take();
+        live.db_storage = self.db_storage.take();
+        live.db_storage_loading = std::mem::take(&mut self.db_storage_loading);
+        live.db_reclaiming = std::mem::take(&mut self.db_reclaiming);
+        live.thread_agent_tools = std::mem::take(&mut self.thread_agent_tools);
+        live.thread_agent_tools_loading = std::mem::take(&mut self.thread_agent_tools_loading);
+        live.thread_agent_tools_reload_pending =
+            std::mem::take(&mut self.thread_agent_tools_reload_pending);
+        live.thread_tool_overrides_saving = std::mem::take(&mut self.thread_tool_overrides_saving);
         live.model_capability_profiles = std::mem::take(&mut self.model_capability_profiles);
         live.archived_threads = std::mem::take(&mut self.archived_threads);
+        live.older_settled = self.older_settled.take();
+        live.older_settled_loading = std::mem::take(&mut self.older_settled_loading);
+        live.older_settled_exhausted = std::mem::take(&mut self.older_settled_exhausted);
+        live.older_settled_error = self.older_settled_error.take();
+        live.older_settled_cursor = self.older_settled_cursor.take();
+        live.older_settled_cursor_scope = self.older_settled_cursor_scope.take();
         live.timelines = std::mem::take(&mut self.timelines);
         live.timeline_lru = std::mem::take(&mut self.timeline_lru);
         live.timeline_run_ids = std::mem::take(&mut self.timeline_run_ids);
@@ -851,12 +992,16 @@ impl AppState {
         live.run_stops = std::mem::take(&mut self.run_stops);
         live.force_stopping = std::mem::take(&mut self.force_stopping);
         live.worktree_setups = std::mem::take(&mut self.worktree_setups);
+        live.prompt_suggestions = std::mem::take(&mut self.prompt_suggestions);
+        live.dismissed_prompt_suggestions =
+            std::mem::take(&mut self.dismissed_prompt_suggestions);
         live.runtime_requests = std::mem::take(&mut self.runtime_requests);
         live.secret_inputs = std::mem::take(&mut self.secret_inputs);
         live.secret_field_inputs = std::mem::take(&mut self.secret_field_inputs);
         live.pull_requests = std::mem::take(&mut self.pull_requests);
         live.pr_viewers = std::mem::take(&mut self.pr_viewers);
         live.pr_reply = std::mem::take(&mut self.pr_reply);
+        live.pr_comment = std::mem::take(&mut self.pr_comment);
         live.pr_reply_drafts = std::mem::take(&mut self.pr_reply_drafts);
         live.pr_reviews = std::mem::take(&mut self.pr_reviews);
         live.pr_quick_fix_threads = std::mem::take(&mut self.pr_quick_fix_threads);
@@ -866,17 +1011,30 @@ impl AppState {
         live.workflows = std::mem::take(&mut self.workflows);
         live.workflows_feed = std::mem::take(&mut self.workflows_feed);
         live.workflow_replies = std::mem::take(&mut self.workflow_replies);
+        live.workflow_defs = std::mem::take(&mut self.workflow_defs);
         live.scheduled_tasks = std::mem::take(&mut self.scheduled_tasks);
         live.scheduled_tasks_feed = std::mem::take(&mut self.scheduled_tasks_feed);
         live.scheduled_tasks_subscribed = std::mem::take(&mut self.scheduled_tasks_subscribed);
         live.scheduled_tasks_zone = self.scheduled_tasks_zone.take();
         live.starting_tasks = std::mem::take(&mut self.starting_tasks);
+        live.rotating_webhook_tasks = std::mem::take(&mut self.rotating_webhook_tasks);
+        live.webhook_deliveries_task = self.webhook_deliveries_task.take();
+        live.webhook_deliveries = std::mem::take(&mut self.webhook_deliveries);
+        live.webhook_deliveries_loading = std::mem::take(&mut self.webhook_deliveries_loading);
+        live.webhook_deliveries_error = self.webhook_deliveries_error.take();
+        live.selected_webhook_delivery_id = self.selected_webhook_delivery_id.take();
+        live.selected_webhook_delivery = self.selected_webhook_delivery.take();
+        live.selected_webhook_delivery_loading =
+            std::mem::take(&mut self.selected_webhook_delivery_loading);
         live.task_drafts = std::mem::take(&mut self.task_drafts);
         live.new_task = std::mem::take(&mut self.new_task);
         live.usage_summary = std::mem::replace(&mut self.usage_summary, Arc::new(UsageSummary::default()));
         live.usage_cache = std::mem::take(&mut self.usage_cache);
         live.usage_loading = std::mem::take(&mut self.usage_loading);
         live.usage_error = self.usage_error.take();
+        live.wrapped_history = self.wrapped_history.take();
+        live.wrapped_loading = std::mem::take(&mut self.wrapped_loading);
+        live.wrapped_error = self.wrapped_error.take();
         live.host_pressure = self.host_pressure.take();
         live.server_clock_offset_ms = self.server_clock_offset_ms.take();
         live.available_editors = std::mem::take(&mut self.available_editors);
@@ -918,6 +1076,10 @@ impl AppState {
         live.cached_pr_view_order = std::mem::take(&mut self.cached_pr_view_order);
         live.pr_page_key = self.pr_page_key.take();
         live.issue_view = self.issue_view.take();
+        live.issue_comment = std::mem::take(&mut self.issue_comment);
+        live.issue_action_busy = self.issue_action_busy.take();
+        live.issue_linked_threads = std::mem::take(&mut self.issue_linked_threads);
+        live.issue_linked_threads_loading = std::mem::take(&mut self.issue_linked_threads_loading);
         live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
         live.thread_changes = std::mem::take(&mut self.thread_changes);
         self.master.resizing = false;
@@ -959,6 +1121,13 @@ impl AppState {
         self.confirming_revoke_others = false;
         self.pending_delete = None;
         self.pending_rollback = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.error_banner_stop_thread = None;
+        self.confirming_db_reclaim = false;
+        self.mermaid_source_blocks.clear();
+        self.reset_thread_find_server_state();
         self.new_task_form_open = false;
         self.pending_open_scheduled_task = None;
         self.expanded_automation_messages.clear();
@@ -982,13 +1151,42 @@ impl AppState {
         self.peer_links = live.peer_links;
         self.peer_links_loading = live.peer_links_loading;
         self.peer_links_error = live.peer_links_error;
+        self.guest_shares = live.guest_shares;
+        self.guest_shares_loading = live.guest_shares_loading;
+        self.guest_shares_error = live.guest_shares_error;
         self.host_cloud_link_state = live.host_cloud_link_state;
         self.providers = live.providers;
         self.default_models = live.default_models;
+        self.fast_worktree_checkout = live.fast_worktree_checkout;
+        self.server_settings = live.server_settings;
+        self.confirmed_server_settings = live.confirmed_server_settings;
+        self.updating_providers = live.updating_providers;
+        self.provider_auth_states = live.provider_auth_states;
+        self.provider_auth_busy = live.provider_auth_busy;
+        self.opened_provider_auth_flows = live.opened_provider_auth_flows;
+        self.latest_server_release = live.latest_server_release;
+        self.server_release_checking = live.server_release_checking;
+        self.server_updating = live.server_updating;
+        self.storage_cleanup_running = live.storage_cleanup_running;
+        self.last_storage_cleanup = live.last_storage_cleanup;
+        self.db_storage = live.db_storage;
+        self.db_storage_loading = live.db_storage_loading;
+        self.confirming_db_reclaim = false;
+        self.db_reclaiming = live.db_reclaiming;
+        self.thread_agent_tools = live.thread_agent_tools;
+        self.thread_agent_tools_loading = live.thread_agent_tools_loading;
+        self.thread_agent_tools_reload_pending = live.thread_agent_tools_reload_pending;
+        self.thread_tool_overrides_saving = live.thread_tool_overrides_saving;
         self.model_capability_profiles = live.model_capability_profiles;
         self.projects = std::mem::take(&mut server.projects).into();
         self.threads = std::mem::take(&mut server.threads).into();
         self.archived_threads = live.archived_threads;
+        self.older_settled = live.older_settled;
+        self.older_settled_loading = live.older_settled_loading;
+        self.older_settled_exhausted = live.older_settled_exhausted;
+        self.older_settled_error = live.older_settled_error;
+        self.older_settled_cursor = live.older_settled_cursor;
+        self.older_settled_cursor_scope = live.older_settled_cursor_scope;
         self.timelines = live.timelines;
         self.timeline_lru = live.timeline_lru;
         self.timeline_run_ids = live.timeline_run_ids;
@@ -1033,12 +1231,16 @@ impl AppState {
         self.run_stops = live.run_stops;
         self.force_stopping = live.force_stopping;
         self.worktree_setups = live.worktree_setups;
+        self.prompt_suggestions = live.prompt_suggestions;
+        self.dismissed_prompt_suggestions = live.dismissed_prompt_suggestions;
+        self.prompt_suggestion_subscribed_thread = None;
         self.runtime_requests = live.runtime_requests;
         self.secret_inputs = live.secret_inputs;
         self.secret_field_inputs = live.secret_field_inputs;
         self.pull_requests = live.pull_requests;
         self.pr_viewers = live.pr_viewers;
         self.pr_reply = live.pr_reply;
+        self.pr_comment = live.pr_comment;
         self.pr_reply_drafts = live.pr_reply_drafts;
         self.pr_reviews = live.pr_reviews;
         self.pr_quick_fix_threads = live.pr_quick_fix_threads;
@@ -1048,17 +1250,29 @@ impl AppState {
         self.workflows = live.workflows;
         self.workflows_feed = live.workflows_feed;
         self.workflow_replies = live.workflow_replies;
+        self.workflow_defs = live.workflow_defs;
         self.scheduled_tasks = live.scheduled_tasks;
         self.scheduled_tasks_feed = live.scheduled_tasks_feed;
         self.scheduled_tasks_subscribed = live.scheduled_tasks_subscribed;
         self.scheduled_tasks_zone = live.scheduled_tasks_zone;
         self.starting_tasks = live.starting_tasks;
+        self.rotating_webhook_tasks = live.rotating_webhook_tasks;
+        self.webhook_deliveries_task = live.webhook_deliveries_task;
+        self.webhook_deliveries = live.webhook_deliveries;
+        self.webhook_deliveries_loading = live.webhook_deliveries_loading;
+        self.webhook_deliveries_error = live.webhook_deliveries_error;
+        self.selected_webhook_delivery_id = live.selected_webhook_delivery_id;
+        self.selected_webhook_delivery = live.selected_webhook_delivery;
+        self.selected_webhook_delivery_loading = live.selected_webhook_delivery_loading;
         self.task_drafts = live.task_drafts;
         self.new_task = live.new_task;
         self.usage_summary = live.usage_summary;
         self.usage_cache = live.usage_cache;
         self.usage_loading = live.usage_loading;
         self.usage_error = live.usage_error;
+        self.wrapped_history = live.wrapped_history;
+        self.wrapped_loading = live.wrapped_loading;
+        self.wrapped_error = live.wrapped_error;
         self.host_pressure = live.host_pressure;
         self.server_clock_offset_ms = live.server_clock_offset_ms;
         self.available_editors = live.available_editors;
@@ -1097,6 +1311,10 @@ impl AppState {
         self.cached_pr_view_order = live.cached_pr_view_order;
         self.pr_page_key = live.pr_page_key;
         self.issue_view = live.issue_view;
+        self.issue_comment = live.issue_comment;
+        self.issue_action_busy = live.issue_action_busy;
+        self.issue_linked_threads = live.issue_linked_threads;
+        self.issue_linked_threads_loading = live.issue_linked_threads_loading;
         self.guest_share_urls = live.guest_share_urls;
         self.thread_changes = live.thread_changes;
         self.master = live.master;
@@ -1198,6 +1416,7 @@ impl AppState {
                 }
                 self.send_live(ClientCommand::LoadPeerLinks);
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
+                self.refresh_guest_shares();
             }
             match self.active_tab {
                 WorkspaceTab::PullRequests if self.pull_requests.is_empty() => {

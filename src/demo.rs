@@ -281,6 +281,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         sub_provider: None,
         is_default: Some(is_default),
         is_legacy: Some(is_legacy),
+        notice: None,
         badge: badge.map(str::to_owned),
         capabilities,
     };
@@ -296,6 +297,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
         label: label.to_owned(),
         used_percent,
         resets_at: Some(iso8601_utc_from_epoch_secs(epoch_secs_now() + reset_in_secs)),
+        overage_allowed: None,
         window_duration_mins: Some(duration_mins),
     };
 
@@ -615,6 +617,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 .to_owned(),
                 streaming: false,
                 timestamp: "03:35".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -636,6 +639,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Confirmed: `orchestration.subscribeThread` and `terminal.attach` enforce an output window and wait for `{\"_tag\":\"Ack\",\"requestId\":...}` frames on each chunk.".to_owned(),
                 streaming: false,
                 timestamp: "02:39".to_owned(),
+                meta: None,
             },
             TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
                 id: "w-app".to_owned(),
@@ -713,6 +717,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "`rune_kit::diff::DiffView` virtualizes visible lines and folds unchanged context hunks automatically, keeping layout work proportional to the viewport.".to_owned(),
                 streaming: false,
                 timestamp: "23:18".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -734,6 +739,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Implemented a fast probe on system wake that keeps healthy sockets alive and only opens a replacement session when the probe times out.".to_owned(),
                 streaming: false,
                 timestamp: "19:45".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -923,7 +929,9 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             "orchestration:operate".to_owned(),
             "settings:write".to_owned(),
             "providers:manage".to_owned(),
+            "environment:maintain".to_owned(),
             "preview:operate".to_owned(),
+            "diagnostics:read".to_owned(),
             "terminal:read".to_owned(),
             "terminal:operate".to_owned(),
             "source-control:write".to_owned(),
@@ -953,6 +961,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 expires_at: "2027-01-18T03:00:00Z".to_owned(),
                 connected: true,
                 current: true,
+                proof_key_thumbprint: None,
             },
             AuthClientSession {
                 session_id: "sess-iphone-17".to_owned(),
@@ -969,6 +978,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 expires_at: "2027-01-17T18:10:00Z".to_owned(),
                 connected: true,
                 current: false,
+                proof_key_thumbprint: None,
             },
         ],
         pairing_links: vec![AuthPairingLink {
@@ -1255,6 +1265,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             reasoning_tokens: reasoning,
         },
         cost_usd: cost,
+        t3_cost_usd: None,
         cache_savings_usd: savings,
         category_cost_usd: Some(UsageCategoryCost {
             input: cost * 0.28,

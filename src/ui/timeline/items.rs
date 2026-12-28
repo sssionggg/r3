@@ -1178,6 +1178,7 @@ pub(super) fn render_timeline_item_content(
             text: body,
             streaming,
             timestamp,
+            ..
         } => {
             // Real T3 Code assistant message: borderless Markdown prose + interactive fenced code blocks,
             // plus selectable text quote-toolbar and hover timestamp / Copy / Quote / Side Chat actions.
@@ -2118,15 +2119,26 @@ pub(super) fn render_timeline_item_content(
                 card = card.child(text(p.to_owned()).font(k.ty.small).color(c.text_muted).wrap());
             }
             if pending {
-                card = card
-                    .child(
-                        text("Accept in T3 Code to move this thread, or decline it here.")
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .wrap(),
-                    )
-                    .child(
-                        row().gap(8.0).child(
+                let accept_tid = request.thread_id.clone();
+                let accept_item = id.clone();
+                card = card.child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Move thread…")
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Contrast)
+                                .disabled(!enabled)
+                                .on_press(move |s: &mut AppState| {
+                                    s.open_thread_handoff_dialog(
+                                        &accept_tid,
+                                        Some(accept_item.clone()),
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("handoff-accept/{id}")),
+                        )
+                        .child(
                             Button::new("Decline")
                                 .control_size(ControlSize::Small)
                                 .variant(ButtonVariant::Outline)
@@ -2137,7 +2149,7 @@ pub(super) fn render_timeline_item_content(
                                 .build(k)
                                 .key(format!("handoff-decline/{id}")),
                         ),
-                    );
+                );
             }
             card
         }

@@ -214,6 +214,12 @@ fn schedule_field(s: &AppState, k: &Kit) -> El {
         ("daily", "Daily", TaskRepeat::Daily),
         ("weekly", "Weekly", TaskRepeat::Weekly),
     ];
+    if s.environment.capabilities.one_time_schedules == Some(true)
+        || form.repeats == TaskRepeat::Once
+        || !s.connection.is_live()
+    {
+        kinds.push(("once", "Once", TaskRepeat::Once));
+    }
     let kept = form.editing.as_deref().filter(|task| {
         // Only what the form can't write is offered as it is.
         TaskForm::for_task(task).repeats == TaskRepeat::Kept
@@ -247,6 +253,7 @@ fn schedule_field(s: &AppState, k: &Kit) -> El {
     };
     let when = match form.repeats {
         TaskRepeat::Interval => vec![line()
+            .key("sched-when-interval")
             .child(word("Every"))
             .child(
                 TextInput::new(&form.minutes)
@@ -261,17 +268,40 @@ fn schedule_field(s: &AppState, k: &Kit) -> El {
             )
             .child(word("minutes"))],
         TaskRepeat::Daily => {
-            vec![line().child(word("Every day at")).child(time()), zone()]
+            vec![
+                line().key("sched-when-daily").child(word("Every day at")).child(time()),
+                zone().key("sched-when-zone"),
+            ]
         }
         TaskRepeat::Weekly => vec![
             row()
                 .key("sched-new-days")
                 .gap(4.0)
                 .children((0..DAYS.len()).map(|day| day_pill(s, day, k))),
-            line().child(word("at")).child(time()),
-            zone(),
+            line().key("sched-when-weekly").child(word("at")).child(time()),
+            zone().key("sched-when-zone"),
         ],
-        TaskRepeat::Kept => kept.map(|task| word(&task.schedule_label())).into_iter().collect(),
+        TaskRepeat::Once => vec![
+            line()
+                .key("sched-when-once")
+                .child(word("At"))
+                .child(
+                    TextInput::new(&form.run_at)
+                        .width(Some(230.0))
+                        .label("Run at (ISO-8601 with offset)")
+                        .placeholder("2026-12-31T09:00:00Z")
+                        .disabled(form.saving)
+                        .on_edit(|s: &mut AppState| &mut s.new_task.run_at)
+                        .on_submit(|s: &mut AppState, _| s.save_scheduled_task())
+                        .build(&fk)
+                        .key("sched-new-run-at"),
+                ),
+            meta_text("ISO-8601 with Z or ±HH:MM offset", k).key("sched-when-once-hint"),
+        ],
+        TaskRepeat::Kept => kept
+            .map(|task| word(&task.schedule_label()).key("sched-when-kept"))
+            .into_iter()
+            .collect(),
     };
     let picker = choices(
         "sched-repeat",
@@ -521,6 +551,184 @@ fn access_field(s: &AppState, k: &Kit) -> El {
     .w_full()
 }
 
+fn thread_and_send_mode_field(s: &AppState, k: &Kit) -> Option<El> {
+    let form = &s.new_task;
+    let can_pick_thread_mode = !s.connection.is_live()
+        || s.environment.capabilities.scheduled_task_thread_modes == Some(true)
+        || form
+            .editing
+            .as_deref()
+            .is_some_and(|t| t.thread_mode.is_some());
+    let has_legacy_bound_thread = !can_pick_thread_mode
+        && form.editing.as_deref().is_some_and(|t| t.thread_id.is_some());
+    let show_thread_mode = can_pick_thread_mode || has_legacy_bound_thread;
+    let show_send_mode = s.new_task_thread_mode() == "continue"
+        && (s.environment.capabilities.scheduled_task_send_mode == Some(true)
+            || form.send_mode.is_some()
+            || form.editing.as_deref().is_some_and(|t| t.send_mode.is_some())
+            || !s.connection.is_live());
+    if !show_thread_mode && !show_send_mode {
+        return None;
+    }
+
+    let mut group = row().w_full().gap(16.0).items_start().flex_wrap();
+    if can_pick_thread_mode {
+        let picked = match s.new_task_thread_mode() {
+            "continue" => "continue",
+            "fresh_session" => "fresh_session",
+            _ => "new_thread",
+        };
+        let thread_opts = [
+            ("new_thread", "New thread", "new_thread"),
+            ("continue", "Continue", "continue"),
+            ("fresh_session", "Fresh session", "fresh_session"),
+        ];
+        let mut picker_row = row().gap(8.0).center_y().flex_wrap().child(choices(
+            "sched-thread-mode",
+            "Thread mode",
+            &thread_opts,
+            picked,
+            form.saving,
+            |s, mode| s.pick_task_thread_mode(mode),
+            k,
+        ));
+        if s.edited_task_bound_thread_id().is_some() {
+            picker_row = picker_row.child(
+                small_button("sched-unbind-thread", "Unbind thread", ButtonVariant::Outline)
+                    .disabled(form.saving)
+                    .on_press(|s: &mut AppState| s.new_task.unbind_thread = true)
+                    .build(k),
+            );
+        }
+        let desc = match picked {
+            "continue" => "Keeps running in one thread and continues its conversation.",
+            "fresh_session" => {
+                "Keeps one thread, starting a fresh provider session on each later run."
+            }
+            _ => "Starts a brand-new thread on every run.",
+        };
+        group = group.child(
+            labelled("Thread mode", col().gap(5.0).child(picker_row).child(note(desc, k)), k)
+                .shrink(),
+        );
+    } else if has_legacy_bound_thread {
+        let mut legacy_row = row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(meta_text("Continues bound thread", k));
+        if s.edited_task_bound_thread_id().is_some() {
+            legacy_row = legacy_row.child(
+                small_button("sched-unbind-thread", "Unbind thread", ButtonVariant::Outline)
+                    .disabled(form.saving)
+                    .on_press(|s: &mut AppState| s.new_task.unbind_thread = true)
+                    .build(k),
+            );
+        }
+        group = group.child(
+            labelled(
+                "Thread mode",
+                col()
+                    .gap(5.0)
+                    .child(legacy_row)
+                    .child(note("This server continues the bound thread on each run.", k)),
+                k,
+            )
+            .shrink(),
+        );
+    }
+
+    if show_send_mode {
+        let picked = if s.new_task_send_mode() == "auto" { "auto" } else { "queue" };
+        let send_opts = [("queue", "Queue", "queue"), ("auto", "Auto", "auto")];
+        let desc = if picked == "auto" {
+            "Joins an active turn if one is running, otherwise starts immediately."
+        } else {
+            "Queues the scheduled prompt behind any active turn."
+        };
+        group = group.child(
+            labelled(
+                "Send mode",
+                col()
+                    .gap(5.0)
+                    .child(choices(
+                        "sched-send-mode",
+                        "Send mode",
+                        &send_opts,
+                        picked,
+                        form.saving,
+                        |s, mode| s.pick_task_send_mode(mode),
+                        k,
+                    ))
+                    .child(note(desc, k)),
+                k,
+            )
+            .shrink(),
+        );
+    }
+
+    Some(group)
+}
+
+fn gate_script_field(s: &AppState, k: &Kit) -> Option<El> {
+    let k = &solid(k);
+    let fk = field_kit(k);
+    let form = &s.new_task;
+    let show = s.environment.capabilities.scheduled_task_gate_scripts == Some(true)
+        || !form.gate_script.text.is_empty()
+        || form.editing.as_deref().is_some_and(|t| t.gate_script.is_some())
+        || !s.connection.is_live();
+    if !show {
+        return None;
+    }
+    Some(
+        labelled(
+            "Gate script",
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    TextInput::new(&form.gate_script)
+                        .width(None)
+                        .label("Gate script")
+                        .placeholder("Optional shell command (task runs only if exit code is 0)")
+                        .disabled(form.saving)
+                        .on_edit(|s: &mut AppState| &mut s.new_task.gate_script)
+                        .build(&fk)
+                        .key("sched-new-gate-script")
+                        .w_full(),
+                )
+                .child(note(
+                    "Runs on the server before each scheduled run; non-zero exit skips the run.",
+                    k,
+                )),
+            k,
+        )
+        .w_full(),
+    )
+}
+
+fn advanced_options_section(s: &AppState, k: &Kit) -> Option<El> {
+    let thread_send = thread_and_send_mode_field(s, k);
+    let gate = gate_script_field(s, k);
+    if thread_send.is_none() && gate.is_none() {
+        return None;
+    }
+    let open = s.new_task.advanced_open;
+    let label = if open { "Hide advanced options" } else { "Advanced options (thread mode, gate script)" };
+    let mut section = col().w_full().gap(10.0).child(
+        row().w_full().child(
+            small_button("sched-advanced-toggle", label, ButtonVariant::Ghost)
+                .on_press(|s: &mut AppState| s.new_task.advanced_open = !s.new_task.advanced_open)
+                .build(k),
+        ),
+    );
+    if open {
+        section = section.children(thread_send).children(gate);
+    }
+    Some(section)
+}
+
 /// The form for a new task, or for one that is being changed. It keeps what was written when it
 /// closes, and nothing in it can change while the server takes it.
 fn task_form(s: &AppState, in_card: bool, k: &Kit) -> El {
@@ -624,6 +832,7 @@ fn task_form(s: &AppState, in_card: bool, k: &Kit) -> El {
                 .child(workspace_field(s, k)),
         )
         .child(access_field(s, k))
+        .children(advanced_options_section(s, k))
         .child(
             row()
                 .w_full()
@@ -805,6 +1014,14 @@ fn task_row(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
                     n => count(n, "run", "runs"),
                 },
             ]);
+            match task.effective_thread_mode() {
+                "continue" => about.push("Continue thread".to_owned()),
+                "fresh_session" => about.push("Fresh session".to_owned()),
+                _ => {}
+            }
+            if task.gate_script.as_deref().is_some_and(|g| !g.trim().is_empty()) {
+                about.push("Gate script".to_owned());
+            }
             about.extend(
                 task.next_run_at
                     .as_deref()
@@ -828,7 +1045,246 @@ fn task_row(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
             status_text(format!("Blocked by policy: {blocked}"), c.danger.fg, k).shrink().wrap(),
         );
     }
+    if task.is_webhook() {
+        item = item.child(webhook_section(s, task, k));
+    }
     item
+}
+
+/// Webhook endpoint controls (copy URL, rotate token) and expandable deliveries viewer.
+fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
+    let k = &solid(k);
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let rotating = s.rotating_webhook_tasks.contains(&task.id);
+    let expanded = s.webhook_deliveries_task.as_deref() == Some(task.id.as_str());
+
+    let mut bar = row()
+        .key(format!("sched-webhook-bar/{}", task.id))
+        .w_full()
+        .pt(4.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+
+    if let Some(wh) = &task.webhook {
+        let display_endpoint = wh.url.as_deref().unwrap_or(wh.path.as_str()).to_owned();
+        let copy_url = display_endpoint.clone();
+        bar = bar
+            .child(
+                text(if wh.url.is_some() { "Webhook URL ready" } else { "Webhook path ready" })
+                    .font(meta_font(k))
+                    .color(c.text_muted),
+            )
+            .children(wh.has_secret.then(|| status_label("Signed", c.success.fg, k)))
+            .child(
+                small_button(
+                    format!("sched-webhook-copy/{}", task.id),
+                    "Copy URL",
+                    ButtonVariant::Outline,
+                )
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.copy(copy_url.clone());
+                    s.set_notice_banner("Webhook URL copied");
+                })
+                .build(k),
+            );
+    }
+
+    let tid_rot = task.id.clone();
+    let tid_dlv = task.id.clone();
+    bar = bar
+        .child(
+            small_button(
+                format!("sched-webhook-rotate/{}", task.id),
+                if rotating { "Rotating…" } else { "Rotate token" },
+                ButtonVariant::Outline,
+            )
+            .disabled(!can_operate || rotating)
+            .on_press(move |s: &mut AppState| {
+                s.rotate_scheduled_task_webhook_token(tid_rot.clone())
+            })
+            .build(k),
+        )
+        .child(
+            small_button(
+                format!("sched-webhook-deliveries/{}", task.id),
+                if expanded { "Hide deliveries" } else { "Deliveries" },
+                ButtonVariant::Ghost,
+            )
+            .on_press(move |s: &mut AppState| s.toggle_webhook_deliveries(tid_dlv.clone()))
+            .build(k),
+        );
+
+    let mut container = col().w_full().gap(8.0).child(bar);
+    if !expanded {
+        return container;
+    }
+
+    let solid_k = solid(k);
+    let sc = &solid_k.c;
+    let tid_ref = task.id.clone();
+    let mut panel = col()
+        .key(format!("sched-deliveries/{}", task.id))
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(solid_k.radius.md)
+        .fill(sc.layer_02.alpha(0.5))
+        .border(1.0, sc.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Recent webhook deliveries")
+                        .font(solid_k.ty.small_medium)
+                        .color(sc.text_strong),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    small_button(
+                        format!("sched-deliveries-refresh/{}", task.id),
+                        if s.webhook_deliveries_loading { "Refreshing…" } else { "Refresh" },
+                        ButtonVariant::Ghost,
+                    )
+                    .disabled(s.webhook_deliveries_loading)
+                    .on_press(move |s: &mut AppState| s.refresh_webhook_deliveries(tid_ref.clone()))
+                    .build(&solid_k),
+                ),
+        );
+
+    if let Some(err) = &s.webhook_deliveries_error {
+        panel = panel.child(text(err.clone()).font(k.ty.small).color(c.danger.fg).wrap());
+    } else if s.webhook_deliveries_loading && s.webhook_deliveries.is_empty() {
+        panel = panel.child(meta_text("Loading deliveries…", k));
+    } else if s.webhook_deliveries.is_empty() {
+        panel = panel.child(meta_text("No webhook requests received yet.", k));
+    } else {
+        for dlv in &s.webhook_deliveries {
+            let outcome_color = match dlv.outcome.as_str() {
+                "accepted" => c.success.fg,
+                "coalesced" | "duplicate" | "filtered" | "disabled" => c.warning.fg,
+                _ => c.danger.fg,
+            };
+            let is_selected = s.selected_webhook_delivery_id.as_deref() == Some(dlv.id.as_str());
+            let tid_sel = task.id.clone();
+            let did_sel = dlv.id.clone();
+            let mut row_el = row()
+                .key(format!("sched-delivery/{}", dlv.id))
+                .role("button")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if is_selected { c.layer_02 } else { c.bg_base.alpha(0.0) })
+                .hover_fill(c.layer_02)
+                .cursor(Cursor::Pointer)
+                .tab_stop(k)
+                .on_press(move |s: &mut AppState| {
+                    s.select_webhook_delivery(tid_sel.clone(), did_sel.clone())
+                })
+                .child(text(dlv.method.clone()).font(k.ty.mono).color(c.text_strong))
+                .child(status_label(sentence_case(&dlv.outcome.replace('_', " ")), outcome_color, k))
+                .child(
+                    num(format!("{} B", dlv.body_bytes), meta_font(k), c.text_faint),
+                );
+            if dlv.signature_verified {
+                row_el = row_el.child(status_label("Verified", c.success.fg, k));
+            }
+            row_el = row_el.child(el().grow(1.0)).child(
+                text(dlv.received_at.clone()).font(meta_font(k)).color(c.text_faint),
+            );
+            panel = panel.child(row_el);
+
+            if is_selected {
+                let mut detail = col()
+                    .key(format!("sched-delivery-detail/{}", dlv.id))
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak);
+                if s.selected_webhook_delivery_loading {
+                    detail = detail.child(meta_text("Loading delivery payload…", k));
+                } else if let Some(full) =
+                    s.selected_webhook_delivery.as_ref().filter(|d| d.summary.id == dlv.id)
+                {
+                    if let Some(err) = full.summary.error.as_deref().filter(|e| !e.is_empty()) {
+                        detail = detail.child(
+                            text(format!("Error: {err}"))
+                                .font(k.ty.small)
+                                .color(c.danger.fg)
+                                .wrap(),
+                        );
+                    }
+                    if !full.query.is_empty() {
+                        detail = detail.child(
+                            text(format!("Query: {}", full.query))
+                                .font(k.ty.mono)
+                                .color(c.text_muted)
+                                .wrap(),
+                        );
+                    }
+                    if !full.headers.is_empty() {
+                        let hdr_text = full
+                            .headers
+                            .iter()
+                            .map(|(k, v)| format!("{k}: {v}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        detail = detail.child(
+                            labelled(
+                                "Headers",
+                                text(hdr_text).font(k.ty.mono).color(c.text_muted).wrap(),
+                                k,
+                            )
+                            .w_full(),
+                        );
+                    }
+                    if !full.body.is_empty() {
+                        let label = if full.body_truncated { "Body (truncated)" } else { "Body" };
+                        detail = detail.child(
+                            labelled(
+                                label,
+                                text(full.body.clone())
+                                    .font(k.ty.mono)
+                                    .color(c.text_base)
+                                    .wrap(),
+                                k,
+                            )
+                            .w_full(),
+                        );
+                    }
+                    if let Some(prompt) =
+                        full.rendered_prompt.as_deref().filter(|p| !p.is_empty())
+                    {
+                        detail = detail.child(
+                            labelled(
+                                "Rendered prompt",
+                                text(prompt.to_owned())
+                                    .font(k.ty.small)
+                                    .color(c.text_base)
+                                    .wrap(),
+                                k,
+                            )
+                            .w_full(),
+                        );
+                    }
+                }
+                panel = panel.child(detail);
+            }
+        }
+    }
+
+    container = container.child(panel);
+    container
 }
 
 /// A workflow's question: what it asks, what it links to, and its choices. A choice that needs a
@@ -1064,6 +1520,239 @@ fn feed_note(s: &AppState, feed: &FeedState, loading: &str, offline: &str, empty
     text(line).font(k.ty.small).color(color).wrap()
 }
 
+/// Inline editor panel for workflow definition files (`workflows.getDefinition` / save / delete).
+fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
+    let solid_k = solid(k);
+    let c = &solid_k.c;
+    let fk = field_kit(&solid_k);
+    let defs_state = &s.workflow_defs;
+    let can_read = !s.connection.is_live() || s.can("filesystem:read");
+    let can_edit = s.can("terminal:operate");
+    let busy = defs_state.saving || defs_state.deleting;
+
+    let mut panel = col()
+        .key("wf-defs-panel")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(solid_k.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base);
+
+    let mut hdr = row()
+        .key("wf-def-header")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text("Workflow definitions")
+                .font(solid_k.ty.ui_medium)
+                .color(c.text_strong),
+        );
+    if let Some(defs) = &defs_state.data
+        && !defs.directory.is_empty()
+    {
+        hdr = hdr.child(
+            text(defs.directory.clone())
+                .font(solid_k.ty.mono)
+                .color(c.text_faint)
+                .shrink()
+                .truncate(),
+        );
+    }
+    hdr = hdr.child(el().grow(1.0)).child(
+        small_button(
+            "wf-def-reload",
+            if defs_state.loading { "Loading…" } else { "Reload" },
+            ButtonVariant::Ghost,
+        )
+        .disabled(!can_read || defs_state.loading || busy)
+        .on_press(|s: &mut AppState| s.load_workflow_definitions())
+        .build(&solid_k),
+    );
+    panel = panel.child(hdr);
+
+    if let Some(err) = &defs_state.error {
+        panel = panel.child(
+            text(err.clone())
+                .key("wf-def-error")
+                .font(solid_k.ty.small)
+                .color(c.danger.fg)
+                .wrap(),
+        );
+    }
+
+    if defs_state.loading && defs_state.data.is_none() {
+        return panel.child(meta_text("Loading workflow definitions…", &solid_k).key("wf-def-loading"));
+    }
+
+    let Some(defs) = &defs_state.data else {
+        return panel.child(
+            meta_text("No workflow definition folder is configured on this server.", &solid_k)
+                .key("wf-def-unconfigured"),
+        );
+    };
+
+    if let Some(prob) = defs.problem.as_deref().filter(|p| !p.is_empty()) {
+        panel = panel.child(
+            text(prob.to_owned())
+                .key("wf-def-global-problem")
+                .font(solid_k.ty.small)
+                .color(c.warning.fg)
+                .wrap(),
+        );
+    }
+
+    let mut file_bar = row().key("wf-def-files").w_full().gap(6.0).center_y().flex_wrap();
+    for file in &defs.files {
+        let is_selected = defs_state.selected_file.as_deref() == Some(file.name.as_str());
+        let fname = file.name.clone();
+        let label = if file.problems.is_empty() {
+            file.name.clone()
+        } else {
+            format!("{} ({})", file.name, file.problems.len())
+        };
+        file_bar = file_bar.child(
+            small_button(
+                format!("wf-def-file/{}", file.name),
+                label,
+                if is_selected { ButtonVariant::Contrast } else { ButtonVariant::Outline },
+            )
+            .disabled(busy)
+            .on_press(move |s: &mut AppState| s.select_workflow_definition_file(fname.clone()))
+            .build(&solid_k),
+        );
+    }
+    if let Some(sel) = defs_state.selected_file.as_deref()
+        && !defs.files.iter().any(|f| f.name == sel)
+    {
+        file_bar = file_bar.child(
+            small_button(format!("wf-def-file/{sel}"), format!("{sel} (new)"), ButtonVariant::Contrast)
+                .build(&solid_k),
+        );
+    }
+    if !defs.single {
+        file_bar = file_bar
+            .child(
+                TextInput::new(&defs_state.new_file_name)
+                    .width(Some(150.0))
+                    .label("New definition file name")
+                    .placeholder("triage.ts")
+                    .disabled(!can_edit || busy)
+                    .on_edit(|s: &mut AppState| &mut s.workflow_defs.new_file_name)
+                    .on_submit(|s: &mut AppState, _| s.create_workflow_definition_file())
+                    .build(&fk)
+                    .key("wf-def-new-name"),
+            )
+            .child(
+                small_button("wf-def-create", "New file", ButtonVariant::Outline)
+                    .disabled(!can_edit || busy)
+                    .on_press(|s: &mut AppState| s.create_workflow_definition_file())
+                    .build(&solid_k),
+            );
+    }
+    panel = panel.child(file_bar);
+
+    if let Some(sel_name) = defs_state.selected_file.clone() {
+        let entry = defs_state.selected_file_entry();
+        if let Some(entry) = entry
+            && !entry.workflows.is_empty()
+        {
+            panel = panel.child(
+                meta_text(format!("Defines: {}", entry.workflows.join(", ")), &solid_k)
+                    .key("wf-def-defines"),
+            );
+        }
+
+        panel = panel.child(
+            TextArea::new(&defs_state.editor)
+                .width(None)
+                .label(format!("Workflow definition {sel_name}"))
+                .placeholder("Write workflow definition code…")
+                .auto_grow(8, 22)
+                .return_inserts_newline(true)
+                .disabled(!can_edit || busy)
+                .on_edit(|s: &mut AppState| &mut s.workflow_defs.editor)
+                .build(&fk)
+                .key("wf-def-editor")
+                .w_full(),
+        );
+
+        let all_problems: Vec<_> = if !defs_state.save_problems.is_empty() {
+            defs_state.save_problems.iter().collect()
+        } else {
+            entry
+                .map(|e| e.problems.iter().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        if !all_problems.is_empty() {
+            let mut probs = col()
+                .key("wf-def-problems")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(solid_k.radius.sm)
+                .fill(c.danger.fg.alpha(0.08))
+                .border(1.0, c.danger.fg.alpha(0.3));
+            for p in all_problems {
+                let prefix = match (&p.file, p.line) {
+                    (Some(f), Some(l)) => format!("{f}:{l}: "),
+                    (None, Some(l)) => format!("Line {l}: "),
+                    (Some(f), None) => format!("{f}: "),
+                    (None, None) => String::new(),
+                };
+                probs = probs.child(
+                    text(format!("{prefix}{}", p.message))
+                        .font(solid_k.ty.small)
+                        .color(c.danger.fg)
+                        .wrap(),
+                );
+            }
+            panel = panel.child(probs);
+        }
+
+        let exists_on_server = entry.is_some();
+        let del_name = sel_name.clone();
+        let mut actions = row().key("wf-def-actions").w_full().gap(8.0).center_y();
+        if defs_state.is_dirty() && !busy {
+            actions = actions.child(meta_text("Unsaved changes", &solid_k));
+        }
+        actions = actions.child(el().grow(1.0));
+        if !defs.single && exists_on_server {
+            actions = actions.child(
+                small_button(
+                    "wf-def-delete",
+                    if defs_state.deleting { "Deleting…" } else { "Delete file" },
+                    ButtonVariant::Outline,
+                )
+                .disabled(!can_edit || busy)
+                .on_press(move |s: &mut AppState| s.delete_workflow_definition(del_name.clone()))
+                .build(&solid_k),
+            );
+        }
+        actions = actions.child(
+            small_button(
+                "wf-def-save",
+                if defs_state.saving { "Saving…" } else { "Save definition" },
+                ButtonVariant::Contrast,
+            )
+            .disabled(!can_edit || busy)
+            .on_press(|s: &mut AppState| s.save_workflow_definition())
+            .build(&solid_k),
+        );
+        panel = panel.child(actions);
+    } else {
+        panel = panel.child(
+            meta_text("No workflow definition files yet. Create one above to begin.", &solid_k)
+                .key("wf-def-empty"),
+        );
+    }
+
+    panel
+}
+
 pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
@@ -1111,8 +1800,20 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
                     c.text_faint,
                 )
             }))
+            .child(
+                small_button(
+                    "wf-defs-toggle",
+                    if s.workflow_defs.open { "Hide definitions" } else { "Definitions" },
+                    ButtonVariant::Outline,
+                )
+                .on_press(|s: &mut AppState| s.toggle_workflow_definitions())
+                .build(k),
+            )
             .child(refresh),
     );
+    if s.workflow_defs.open {
+        wf_col = wf_col.child(workflow_definitions_panel(s, k));
+    }
 
     if s.workflows.runs.is_empty() || matches!(s.workflows_feed, FeedState::Failed(_)) {
         wf_col = wf_col.child(feed_note(
