@@ -11,7 +11,7 @@ use rune_kit::{
     ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Popover,
 };
 
-use crate::app::{AppState, OpenPullRequestView, PrReviews, PrViewTab, open_external_url};
+use crate::app::{AppState, EnvPr, OpenPullRequestView, PrReviews, PrViewTab, open_external_url};
 use crate::protocol::{CheckOutcome, PullRequestEntry, ThreadShell, format_relative_time};
 use crate::ui::pr_detail_view::{
     PrGate, launch_pr_agent, merge_action_copy, merge_cancel_button, pr_approve_button,
@@ -21,9 +21,9 @@ use crate::ui::pr_detail_view::{
 };
 use crate::ui::pr_review::{line_comment_card, more_button, reopen_button, review_button};
 use crate::ui::prs_issues_view::{
-    PrFacts, PrLane, PrSectionKind, classify_pr_lane, done_prs, folded, make_resolved_pr_link,
-    open_pr_sections, page_head, pr_done_shown, pr_row_key, remembered_scroll,
-    resolve_pr_smart_action,
+    PrFacts, PrLane, PrSectionKind, classify_pr_lane_in_env, done_env_prs, folded,
+    make_resolved_pr_link, open_env_pr_sections, page_head, pr_done_shown, pr_row_key,
+    remembered_scroll, resolve_pr_smart_action,
 };
 use crate::ui::sidebar::{format_elapsed_since, project_monogram_badge};
 use crate::ui::theme::{
@@ -145,17 +145,23 @@ fn provider_mark(t: &ThreadShell, size: f32, k: &Kit) -> El {
 
 fn queue_row(
     s: &AppState,
-    pr: &PullRequestEntry,
+    item: EnvPr<'_>,
     lane: PrLane,
     linked_thread: Option<&ThreadShell>,
     k: &Kit,
 ) -> El {
-    let selected = s.pr_page_key.as_deref() == Some(pr.key().as_str());
-    let (_, project, _) = s.resolved_pr_project(pr);
+    let pr = item.pr;
+    let env_id = item.env_id;
+    let selected = s.pr_page_key.as_deref() == Some(pr.key().as_str())
+        && s.active_pr_view
+            .as_ref()
+            .is_none_or(|v| v.key != pr.key() || s.same_view_env(v.environment_id.as_deref(), Some(env_id)));
+    let (_, project, _) = s.resolved_pr_project_in_env(env_id, pr);
     let rel = format_relative_time(&pr.updated_at);
     let now = s.clock_now_secs();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.pull_requests.rev().hash(&mut h);
+    s.pr_list_rev().hash(&mut h);
+    env_id.hash(&mut h);
     pr.key().hash(&mut h);
     is_dark(k).hash(&mut h);
     selected.hash(&mut h);
@@ -201,7 +207,9 @@ fn queue_row(
                 .children(agent_state(t, now, k))
                 .child(provider_mark(t, 14.0, k));
         }
+        let hover_env = env_id.to_owned();
         let hover_key = pr.key();
+        let open_env = hover_env.clone();
         let open_key = hover_key.clone();
         pressable(row(), selected, k)
             .role("button")
@@ -214,16 +222,19 @@ fn queue_row(
             .on_hover_change(move |s: &mut AppState, over, tx| {
                 if over {
                     tx.defer_hover_enter(std::time::Duration::from_millis(120));
-                    if let Some(entry) =
-                        s.pull_requests.iter().find(|p| p.key() == hover_key).cloned()
-                    {
-                        s.prefetch_pull_request_entry(&entry);
+                    let env_opt = (!hover_env.is_empty()).then_some(hover_env.as_str());
+                    if let Some(entry) = s.find_env_pr_in(env_opt, &hover_key) {
+                        s.prefetch_pull_request_entry_in_env(
+                            env_opt.map(str::to_owned),
+                            &entry,
+                        );
                     }
                 }
             })
             .on_press(move |s: &mut AppState| {
-                if let Some(entry) = s.pull_requests.iter().find(|p| p.key() == open_key).cloned() {
-                    s.open_pull_request_entry(&entry);
+                let env_opt = (!open_env.is_empty()).then_some(open_env.as_str());
+                if let Some(entry) = s.find_env_pr_in(env_opt, &open_key) {
+                    s.open_pull_request_entry_in_env(env_opt.map(str::to_owned), &entry);
                 }
             })
             .child(row().pt(1.0).child(project_monogram_badge(&project, 16.0, k)))
@@ -262,12 +273,14 @@ fn queue_row(
 fn queue_empty(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let filtered = !s.pr_search_query.text.trim().is_empty() || s.active_pr_filter_count() > 0;
-    let is_loading = s.connection.is_live()
-        && s.pull_requests.is_empty()
+    let has_any = s.any_env_has_prs();
+    let is_live = s.any_pr_env_is_live();
+    let is_loading = is_live
+        && !has_any
         && !filtered
         && (s.pull_requests_loading() || s.is_pr_page_refreshing());
     let mut failed = false;
-    let (title, hint) = if !s.pull_requests.is_empty() {
+    let (title, hint) = if has_any {
         if filtered {
             ("Nothing matches", "Try another search, or clear your filters.")
         } else {
@@ -275,11 +288,11 @@ fn queue_empty(s: &AppState, k: &Kit) -> El {
         }
     } else if filtered {
         ("Nothing matches", "Try another search, or clear your filters.")
-    } else if !s.connection.is_live() {
+    } else if !is_live {
         ("No pull requests", "Connect to a server to see them.")
     } else if is_loading {
         ("Loading pull requests…", "")
-    } else if let Some(error) = s.pr_refresh_error.as_deref() {
+    } else if let Some(error) = s.any_pr_refresh_error() {
         failed = true;
         ("Couldn’t load the pull requests", error)
     } else {
@@ -461,7 +474,17 @@ impl PrThreadLookup {
         }
     }
 
-    fn best_for<'a>(&self, s: &'a AppState, pr: &PullRequestEntry) -> Option<&'a ThreadShell> {
+    fn best_for<'a>(
+        &self,
+        s: &'a AppState,
+        env_id: &str,
+        pr: &PullRequestEntry,
+    ) -> Option<&'a ThreadShell> {
+        if !s.is_focused_env(Some(env_id)) {
+            return s
+                .remembered_thread_for_pr_in_env(Some(env_id), pr)
+                .or_else(|| s.threads_linked_to_pr_in_env(Some(env_id), pr).into_iter().next());
+        }
         let repo_lower = pr.repository.to_ascii_lowercase();
         if s.persisted.pr_thread_memory_version >= 2
             && let Some(tid) = s.pr_quick_fix_threads.get(&(repo_lower.clone(), pr.number))
@@ -524,7 +547,7 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
     let thread_lookup_cell = std::cell::OnceCell::new();
     let thread_lookup = || thread_lookup_cell.get_or_init(|| PrThreadLookup::cached(s));
     let mut list = col().w_full().px(8.0).pb(8.0).gap(1.0);
-    let sections = open_pr_sections(s);
+    let sections = open_env_pr_sections(s);
     if sections.is_empty() {
         list = list.child(queue_empty(s, k));
     }
@@ -545,8 +568,14 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                         .child(text(lane.title()).font(k.ty.small_medium).color(c.text_muted))
                         .child(text(prs.len().to_string()).font(k.ty.small).color(c.text_faint)),
                 );
-                for pr in prs {
-                    list = list.child(queue_row(s, pr, lane, lookup.best_for(s, pr), k));
+                for item in prs {
+                    list = list.child(queue_row(
+                        s,
+                        item,
+                        lane,
+                        lookup.best_for(s, item.env_id, item.pr),
+                        k,
+                    ));
                 }
             }
             PrSectionKind::Project { id, title } => {
@@ -563,23 +592,23 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                         .child(text(title).font(k.ty.small_medium).color(c.text_muted))
                         .child(text(prs.len().to_string()).font(k.ty.small).color(c.text_faint)),
                 );
-                for pr in prs {
+                for item in prs {
                     list = list.child(queue_row(
                         s,
-                        pr,
-                        classify_pr_lane(s, pr),
-                        lookup.best_for(s, pr),
+                        item,
+                        classify_pr_lane_in_env(s, item.env_id, item.pr),
+                        lookup.best_for(s, item.env_id, item.pr),
                         k,
                     ));
                 }
             }
             PrSectionKind::Flat => {
-                for pr in prs {
+                for item in prs {
                     list = list.child(queue_row(
                         s,
-                        pr,
-                        classify_pr_lane(s, pr),
-                        lookup.best_for(s, pr),
+                        item,
+                        classify_pr_lane_in_env(s, item.env_id, item.pr),
+                        lookup.best_for(s, item.env_id, item.pr),
                         k,
                     ));
                 }
@@ -587,10 +616,13 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
         }
     }
 
-    let done = done_prs(s);
+    let done = done_env_prs(s);
     if !done.is_empty() {
         let shown = pr_done_shown(s);
-        let merged = done.iter().filter(|p| classify_pr_lane(s, p) == PrLane::Merged).count();
+        let merged = done
+            .iter()
+            .filter(|p| classify_pr_lane_in_env(s, p.env_id, p.pr) == PrLane::Merged)
+            .count();
         let counts = [(merged, "merged"), (done.len() - merged, "closed")]
             .iter()
             .filter(|(n, _)| *n > 0)
@@ -619,12 +651,12 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
         );
         if shown {
             let lookup = thread_lookup();
-            for pr in done {
+            for item in done {
                 list = list.child(queue_row(
                     s,
-                    pr,
-                    classify_pr_lane(s, pr),
-                    lookup.best_for(s, pr),
+                    item,
+                    classify_pr_lane_in_env(s, item.env_id, item.pr),
+                    lookup.best_for(s, item.env_id, item.pr),
                     k,
                 ));
             }
@@ -740,11 +772,12 @@ fn names(list: &[&str]) -> String {
 }
 
 /// The dedicated PR action thread whose agent is actively working or waiting on the user.
-fn thread_to_open(s: &AppState, pr: &PullRequestEntry) -> Option<String> {
-    if classify_pr_lane(s, pr) != PrLane::FixAndShip {
+fn thread_to_open(s: &AppState, env_id: Option<&str>, pr: &PullRequestEntry) -> Option<String> {
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    if classify_pr_lane_in_env(s, eid, pr) != PrLane::FixAndShip {
         return None;
     }
-    if let Some(thr) = s.pr_action_thread_for_pr(pr)
+    if let Some(thr) = s.pr_action_thread_for_pr_in_env(env_id, pr)
         && (thr.is_working_or_waiting() || needs_the_user(thr))
     {
         return Some(thr.id.clone());
@@ -760,7 +793,9 @@ fn status_card(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let lane = classify_pr_lane(s, pr);
+    let env_id = view.environment_id.as_deref();
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    let lane = classify_pr_lane_in_env(s, eid, pr);
     let facts = PrFacts::of(pr);
     let detail = view.detail.as_ref();
     let mut blocked: Vec<El> = Vec::new();
@@ -1042,10 +1077,10 @@ fn status_card(
     }
 
     let now_secs = s.clock_now_secs();
-    let header_has_open_cta = header_open_thread_id(s, pr).is_some();
+    let header_has_open_cta = header_open_thread_id(s, env_id, pr).is_some();
     let mut active_threads = Vec::new();
     let mut idle_threads = Vec::new();
-    for t in s.threads_linked_to_pr(pr).into_iter().take(3) {
+    for t in s.threads_linked_to_pr_in_env(env_id, pr).into_iter().take(3) {
         let state = agent_state(t, now_secs, k);
         let active = state.is_some();
         let title = if t.title.trim().is_empty() {
@@ -1210,7 +1245,8 @@ fn merge_buttons(s: &AppState, view: &OpenPullRequestView, main: bool, gate: &Pr
 /// Whether the merge-method menu can be shown for `view` (shared with `AppState::is_pr_merge_menu_open`).
 pub(crate) fn can_show_pr_merge_menu(s: &AppState, view: &OpenPullRequestView) -> bool {
     let gate = PrGate::of(s, view);
-    gate.merge_methods.len() >= 2 && shows_merge_buttons(s, &view_entry(s, view), &gate)
+    gate.merge_methods.len() >= 2
+        && shows_merge_buttons(s, view.environment_id.as_deref(), &view_entry(s, view), &gate)
 }
 
 /// Every way the open pull request may be merged, under the button that lists them.
@@ -1255,27 +1291,30 @@ pub fn mount_merge_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// The remembered or linked thread for `pr` (if any non-deleted, non-archived thread exists).
-fn existing_thread_id(s: &AppState, pr: &PullRequestEntry) -> Option<String> {
-    if let Some(thr) = s.remembered_thread_for_pr(pr) {
+fn existing_thread_id(s: &AppState, env_id: Option<&str>, pr: &PullRequestEntry) -> Option<String> {
+    if let Some(thr) = s.remembered_thread_for_pr_in_env(env_id, pr) {
         return Some(thr.id.clone());
     }
-    s.threads_linked_to_pr(pr).first().map(|t| t.id.clone())
+    s.threads_linked_to_pr_in_env(env_id, pr)
+        .first()
+        .map(|t| t.id.clone())
 }
 
 /// The explicit agent task button for `pr` (always named after a concrete task like
 /// `Resolve conflicts`, `Rebase & fix`, `Fix CI`, `Address feedback`, or `Re-review`),
 /// and whether it's the primary action. Pure thread navigation lives separately on `Open thread`.
-fn agent_button(s: &AppState, pr: &PullRequestEntry) -> Option<(&'static str, bool)> {
-    let remembered = s.remembered_thread_for_pr(pr);
-    let linked = s.threads_linked_to_pr(pr);
+fn agent_button(s: &AppState, env_id: Option<&str>, pr: &PullRequestEntry) -> Option<(&'static str, bool)> {
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    let remembered = s.remembered_thread_for_pr_in_env(env_id, pr);
+    let linked = s.threads_linked_to_pr_in_env(env_id, pr);
     let has_existing = remembered.is_some();
     let any_busy = remembered.is_some_and(ThreadShell::is_working_or_waiting)
         || linked.iter().any(|t| t.is_working_or_waiting());
-    let authored_by_other = s.is_pr_authored_by_other_user(pr);
+    let authored_by_other = s.is_pr_authored_by_other_user_in_env(eid, pr);
     let smart = resolve_pr_smart_action(pr, has_existing, authored_by_other);
-    match classify_pr_lane(s, pr) {
+    match classify_pr_lane_in_env(s, eid, pr) {
         PrLane::Merged | PrLane::Closed | PrLane::ReadyToMerge => None,
-        PrLane::FixAndShip => thread_to_open(s, pr).is_none().then_some((
+        PrLane::FixAndShip => thread_to_open(s, env_id, pr).is_none().then_some((
             smart.map_or("Fix with agent", |a| a.label),
             true,
         )),
@@ -1287,7 +1326,18 @@ fn agent_button(s: &AppState, pr: &PullRequestEntry) -> Option<(&'static str, bo
     }
 }
 
-fn start_agent(s: &mut AppState, tx: &mut Tx, pr: &PullRequestEntry, background: bool) {
+fn start_agent(
+    s: &mut AppState,
+    tx: &mut Tx,
+    env_id: Option<String>,
+    pr: &PullRequestEntry,
+    background: bool,
+) {
+    if !s.is_focused_env(env_id.as_deref())
+        && !s.ensure_pr_env_focused_for_thread_action(env_id.as_deref(), None, background)
+    {
+        return;
+    }
     let existing = s.pr_action_thread_for_pr(pr).map(|t| t.id.clone());
     let fork_parent = s
         .threads_linked_to_pr(pr)
@@ -1317,40 +1367,42 @@ fn start_agent(s: &mut AppState, tx: &mut Tx, pr: &PullRequestEntry, background:
 }
 
 fn pr_key_in_filtered_list(s: &AppState, key: &str) -> bool {
-    let in_open = open_pr_sections(s)
+    let in_open = open_env_pr_sections(s)
         .into_iter()
         .flat_map(|(_, prs)| prs)
-        .any(|pr| pr.key() == key);
+        .any(|item| item.pr.key() == key);
     if in_open {
         return true;
     }
-    let done = done_prs(s);
-    pr_done_shown(s) && done.iter().any(|pr| pr.key() == key)
+    let done = done_env_prs(s);
+    pr_done_shown(s) && done.iter().any(|item| item.pr.key() == key)
 }
 
 /// The active pull request on the page, only when its row is currently visible in the filtered
 /// list or its detail pane is actually open on screen.
-fn visible_page_pr(s: &AppState) -> Option<PullRequestEntry> {
+fn visible_page_pr(s: &AppState) -> Option<(Option<String>, PullRequestEntry)> {
     let view = page_view(s)?;
     if s.pr_page_shows_only_list() && !pr_key_in_filtered_list(s, &view.key) {
         return None;
     }
-    Some(view_entry(s, view))
+    Some((view.environment_id.clone(), view_entry(s, view)))
 }
 
 /// Presses the open pull request's agent button from the keyboard: writes its prompt in the chat for
 /// the user to send, or opens the thread that is on it when no button offers one. A list with no
 /// room for the pull request beside it opens the pull request first.
 pub(crate) fn open_page_pr(s: &mut AppState, tx: &mut Tx) -> bool {
-    let Some(pr) = visible_page_pr(s) else {
+    let Some((env_id, pr)) = visible_page_pr(s) else {
         return false;
     };
     if s.pr_page_shows_only_list() {
         s.pr_page_detail_open = true;
         return true;
     }
-    if s.can("orchestration:operate") && agent_button(s, &pr).is_some() {
-        start_agent(s, tx, &pr, false);
+    if s.env_can(env_id.as_deref(), "orchestration:operate")
+        && agent_button(s, env_id.as_deref(), &pr).is_some()
+    {
+        start_agent(s, tx, env_id, &pr, false);
         return true;
     }
     open_active_pr_thread(s, tx)
@@ -1358,12 +1410,11 @@ pub(crate) fn open_page_pr(s: &mut AppState, tx: &mut Tx) -> bool {
 
 /// Runs the open pull request's agent from the keyboard, without leaving the page.
 pub(crate) fn try_start_agent_in_background(s: &mut AppState, tx: &mut Tx) -> bool {
-    let pr = visible_page_pr(s);
-    if let Some(pr) = pr
-        && s.can("orchestration:operate")
-        && agent_button(s, &pr).is_some()
+    if let Some((env_id, pr)) = visible_page_pr(s)
+        && s.env_can(env_id.as_deref(), "orchestration:operate")
+        && agent_button(s, env_id.as_deref(), &pr).is_some()
     {
-        start_agent(s, tx, &pr, true);
+        start_agent(s, tx, env_id, &pr, true);
         return true;
     }
     false
@@ -1378,10 +1429,12 @@ pub(crate) fn start_agent_in_background(s: &mut AppState, tx: &mut Tx) {
 /// Opens the open pull request's linked thread from the keyboard (`O`), preferring its active or
 /// dedicated PR thread and leaving the composer untouched.
 pub(crate) fn open_active_pr_thread(s: &mut AppState, tx: &mut Tx) -> bool {
-    let Some(pr) = visible_page_pr(s) else {
+    let Some((env_id, pr)) = visible_page_pr(s) else {
         return false;
     };
-    let Some(tid) = thread_to_open(s, &pr).or_else(|| existing_thread_id(s, &pr)) else {
+    let Some(tid) = thread_to_open(s, env_id.as_deref(), &pr)
+        .or_else(|| existing_thread_id(s, env_id.as_deref(), &pr))
+    else {
         return false;
     };
     s.open_thread_with_prefill(tid, None, tx);
@@ -1389,23 +1442,28 @@ pub(crate) fn open_active_pr_thread(s: &mut AppState, tx: &mut Tx) -> bool {
 }
 
 /// The thread opened by the PR header's `Open thread` button, if `main_actions` renders one.
-fn header_open_thread_id(s: &AppState, pr: &PullRequestEntry) -> Option<String> {
-    let lane = classify_pr_lane(s, pr);
-    let pr_action = s.pr_action_thread_for_pr(pr);
+fn header_open_thread_id(
+    s: &AppState,
+    env_id: Option<&str>,
+    pr: &PullRequestEntry,
+) -> Option<String> {
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    let lane = classify_pr_lane_in_env(s, eid, pr);
+    let pr_action = s.pr_action_thread_for_pr_in_env(env_id, pr);
     if matches!(lane, PrLane::Merged | PrLane::Closed) {
         return if pr_action.is_some() {
             None
         } else {
-            existing_thread_id(s, pr)
+            existing_thread_id(s, env_id, pr)
         };
     }
-    if let Some(tid) = thread_to_open(s, pr) {
+    if let Some(tid) = thread_to_open(s, env_id, pr) {
         return Some(tid);
     }
-    let existing_tid = existing_thread_id(s, pr)?;
-    let agent_btn = agent_button(s, pr);
+    let existing_tid = existing_thread_id(s, env_id, pr)?;
+    let agent_btn = agent_button(s, env_id, pr);
     (matches!(lane, PrLane::FixAndShip | PrLane::ReadyToMerge | PrLane::Waiting | PrLane::Draft)
-        && !s.is_pr_authored_by_other_user(pr)
+        && !s.is_pr_authored_by_other_user_in_env(eid, pr)
         && (agent_btn.is_some() || pr_action.is_none_or(|a| a.id != existing_tid)))
     .then_some(existing_tid)
 }
@@ -1433,11 +1491,13 @@ fn open_thread_button(tid: String, primary: bool, k: &Kit) -> El {
 
 /// What to do next, and a menu of what else can be done.
 fn actions(s: &AppState, view: &OpenPullRequestView, pr: &PullRequestEntry, k: &Kit) -> El {
+    let env_id = view.environment_id.as_deref();
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
     let gate = PrGate::of(s, view);
     let reviews = matches!(
-        classify_pr_lane(s, pr),
+        classify_pr_lane_in_env(s, eid, pr),
         PrLane::ReviewQueue | PrLane::Waiting | PrLane::Draft
-    ) && s.is_pr_authored_by_other_user(pr);
+    ) && s.is_pr_authored_by_other_user_in_env(eid, pr);
     let started = s.pr_reviews.is_started(&view.key);
     main_actions(s, view, pr, &gate, k)
         .children((reviews || started).then(|| review_button(s, view, &gate, k)).flatten())
@@ -1453,8 +1513,10 @@ fn main_actions(
     gate: &PrGate,
     k: &Kit,
 ) -> El {
-    let lane = classify_pr_lane(s, pr);
-    let pr_action = s.pr_action_thread_for_pr(pr);
+    let env_id = view.environment_id.as_deref();
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    let lane = classify_pr_lane_in_env(s, eid, pr);
+    let pr_action = s.pr_action_thread_for_pr_in_env(env_id, pr);
     let mut out = row().gap(8.0).center_y().shrink_by(0.0);
     if matches!(lane, PrLane::Merged | PrLane::Closed) {
         if let Some(pr_thr) = pr_action {
@@ -1466,22 +1528,22 @@ fn main_actions(
                 Some("O"),
                 k,
             ));
-        } else if let Some(tid) = existing_thread_id(s, pr) {
+        } else if let Some(tid) = existing_thread_id(s, env_id, pr) {
             out = out.child(open_thread_button(tid, false, k));
         }
         return out;
     }
     let busy = view.action_busy.is_some();
-    let existing_tid = existing_thread_id(s, pr);
-    let active_open_tid = thread_to_open(s, pr);
-    let agent_btn = agent_button(s, pr);
+    let existing_tid = existing_thread_id(s, env_id, pr);
+    let active_open_tid = thread_to_open(s, env_id, pr);
+    let agent_btn = agent_button(s, env_id, pr);
 
     // Pure navigation (`Open thread`, untouched composer) stays separate from agent actions.
     if let Some(tid) = active_open_tid.clone() {
         out = out.child(open_thread_button(tid, true, k));
     } else if let Some(tid) = existing_tid.clone()
         && matches!(lane, PrLane::FixAndShip | PrLane::ReadyToMerge | PrLane::Waiting | PrLane::Draft)
-        && !s.is_pr_authored_by_other_user(pr)
+        && !s.is_pr_authored_by_other_user_in_env(eid, pr)
         && (agent_btn.is_some() || pr_action.is_none_or(|a| a.id != tid))
     {
         out = out.child(open_thread_button(tid, false, k));
@@ -1499,14 +1561,15 @@ fn main_actions(
             )
         };
         let pr = pr.clone();
+        let start_env = view.environment_id.clone();
         out = out.child(icon_tooltip(
             Button::new(label)
                 .icon(&ICON_SPARK)
                 .variant(if main { ButtonVariant::Contrast } else { ButtonVariant::Outline })
-                .disabled(!s.can("orchestration:operate"))
+                .disabled(!s.env_can(env_id, "orchestration:operate"))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     let mods = tx.mods();
-                    start_agent(s, tx, &pr, mods.cmd || mods.ctrl);
+                    start_agent(s, tx, start_env.clone(), &pr, mods.cmd || mods.ctrl);
                 })
                 .build(k),
             "pr-page/agent",
@@ -1528,7 +1591,7 @@ fn main_actions(
 
     if !pr.is_draft && gate.is_auto_merge_armed() {
         if matches!(lane, PrLane::ReviewQueue | PrLane::Waiting)
-            && s.is_pr_authored_by_other_user(pr)
+            && s.is_pr_authored_by_other_user_in_env(eid, pr)
             && gate.can_approve
             && !gate.approved
         {
@@ -1553,12 +1616,12 @@ fn main_actions(
         return out;
     }
 
-    if shows_merge_buttons(s, pr, gate) {
+    if shows_merge_buttons(s, env_id, pr, gate) {
         return out.child(merge_buttons(s, view, lane == PrLane::ReadyToMerge, gate, k));
     }
     match lane {
         PrLane::ReviewQueue | PrLane::Waiting | PrLane::Draft
-            if s.is_pr_authored_by_other_user(pr) =>
+            if s.is_pr_authored_by_other_user_in_env(eid, pr) =>
         {
             out = out.child(pr_approve_button(
                 view,
@@ -1591,18 +1654,28 @@ fn main_actions(
 
 /// Whether merging is among what can be done next: not for a pull request that is done, is merging
 /// by itself, needs fixing first, or is someone else's to review.
-fn shows_merge_buttons(s: &AppState, pr: &PullRequestEntry, gate: &PrGate) -> bool {
-    match classify_pr_lane(s, pr) {
+fn shows_merge_buttons(
+    s: &AppState,
+    env_id: Option<&str>,
+    pr: &PullRequestEntry,
+    gate: &PrGate,
+) -> bool {
+    let eid = env_id.unwrap_or(&s.environment.environment_id);
+    match classify_pr_lane_in_env(s, eid, pr) {
         PrLane::Merged | PrLane::Closed | PrLane::FixAndShip => false,
         _ if !pr.is_draft && gate.is_auto_merge_armed() => false,
         PrLane::ReadyToMerge => true,
-        _ => !pr.is_draft && !s.is_pr_authored_by_other_user(pr),
+        _ => !pr.is_draft && !s.is_pr_authored_by_other_user_in_env(eid, pr),
     }
 }
 
 fn header(s: &AppState, view: &OpenPullRequestView, pr: &PullRequestEntry, w: f32, k: &Kit) -> El {
     let c = &k.c;
-    let (_, project, _) = s.resolved_pr_project(pr);
+    let eid = view
+        .environment_id
+        .as_deref()
+        .unwrap_or(&s.environment.environment_id);
+    let (_, project, _) = s.resolved_pr_project_in_env(eid, pr);
     let name = format!("{project} #{}", pr.number);
     let link = make_resolved_pr_link(pr).url;
     let mut meta = row().w_full().gap(8.0).center_y();
@@ -1777,7 +1850,7 @@ fn files_body(s: &AppState, view: &OpenPullRequestView, pad: f32, k: &Kit) -> El
         .min_h(0.0);
     }
     let Some(diff) = view.diff.as_ref() else {
-        if s.connection.is_live() {
+        if s.env_is_live(view.environment_id.as_deref()) {
             return centered_status(
                 Some(loading_spinner(14.0, c.text_muted)),
                 "Loading changed files…",
@@ -1932,8 +2005,8 @@ pub(crate) fn detail(s: &AppState, w: f32, h: f32, k: &Kit) -> El {
         .h_full()
         .min_h(0.0);
     let Some(view) = page_view(s) else {
-        return if open_pr_sections(s).is_empty() {
-            if !s.connection.is_live() {
+        return if open_env_pr_sections(s).is_empty() {
+            if !s.any_pr_env_is_live() {
                 pane.child(
                     centered_status(
                         None,

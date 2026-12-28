@@ -30,6 +30,7 @@ mod panel_access;
 mod palette;
 mod panels;
 mod pr_follow;
+mod pr_multi_env;
 mod pr_review;
 mod quit_hold;
 mod read_state;
@@ -92,6 +93,7 @@ pub use open_file::{FileNameSearch, name_and_line};
 pub use other_servers::{OtherServer, OtherServers, Reach, ThreadElsewhere};
 pub use palette::handle_key;
 pub use panels::TERMINAL_DRAWER_H;
+pub use pr_multi_env::{EnvIssue, EnvPr};
 pub use pr_review::{
     LINE_COMMENT_FIELD, LineComment, PrReviews, REVIEW_SUMMARY_FIELD, ReviewPlan,
 };
@@ -563,6 +565,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     // Pull Requests & Issues
     pub pr_issues_subtab: usize,
     pub pr_filter_state: String = "all".to_owned(),
+    pub pr_filter_env_id: Option<String>,
     pub pr_filter_project_ids: HashSet<String>,
     pub pr_filter_author: PrAuthorFilter,
     pub pr_filter_status: PrStatusFilter,
@@ -2376,6 +2379,7 @@ impl AppState {
                     || self.pr_page_detail_refresh_key.is_some()
                     || (self.pr_refresh_expected_batches > 0
                         && self.pr_refresh_received_batches < self.pr_refresh_expected_batches)
+                    || self.pooled_pull_requests_loading()
             }
             RefreshTarget::PrDetail => {
                 self.pr_detail_invalidating

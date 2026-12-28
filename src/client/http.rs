@@ -48,6 +48,126 @@ use super::{
 const MAX_DESCRIPTOR_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_HTTP_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Reads a JSON response body, distinguishing retryable transport/IO read errors (`Err((true, ..))`)
+/// from non-retryable payload-size or JSON decode errors (`Err((false, ..))`).
+fn read_json_response<T: DeserializeOwned>(
+    resp: ureq::Response,
+    max_bytes: Option<u64>,
+    label: &str,
+) -> Result<T, (bool, String)> {
+    let mut bytes = Vec::new();
+    let read_res = match max_bytes {
+        Some(limit) => resp
+            .into_reader()
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes),
+        None => resp.into_reader().read_to_end(&mut bytes),
+    };
+    if let Err(e) = read_res {
+        return Err((true, format!("Network error reading {label}: {e}")));
+    }
+    if let Some(limit) = max_bytes
+        && bytes.len() as u64 > limit
+    {
+        return Err((false, format!("JSON response exceeded {limit} bytes")));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| (false, format!("Invalid {label}: {e}")))
+}
+
+enum IdempotentHttpError {
+    Status { code: u16, err: HttpCallError },
+    Other(HttpCallError),
+}
+
+impl IdempotentHttpError {
+    fn into_http_call_error(self) -> HttpCallError {
+        match self {
+            Self::Status { err, .. } | Self::Other(err) => err,
+        }
+    }
+
+    fn into_message(self) -> String {
+        self.into_http_call_error().message()
+    }
+}
+
+/// Executes an idempotent HTTP request with stale-keepalive recovery.
+///
+/// `ureq` 2.x fails immediately without retrying when a pooled idle socket has been closed or
+/// reset by the server (`ECONNRESET`/`BrokenPipe`/`UnexpectedEof`, e.g. after Node's 5s keep-alive
+/// timeout or LAN/relay idle drops). Attempt 0 uses `agent`; attempt 1 immediately redials on a
+/// fresh non-pooled agent (`max_idle_connections(0)`); attempt 2 retries once more after 250ms.
+/// Auth headers (including single-use DPoP proofs) are freshly signed on every attempt.
+fn call_idempotent_http<T>(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    auth: &SessionAuth,
+    read_secs: u64,
+    configure: impl Fn(ureq::Request) -> ureq::Request,
+    read_body: impl Fn(ureq::Response) -> Result<T, (bool, String)>,
+) -> Result<T, IdempotentHttpError> {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF_MS: u64 = 250;
+
+    let mut last_err: Option<IdempotentHttpError> = None;
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt >= 2 {
+            thread::sleep(Duration::from_millis(RETRY_BACKOFF_MS));
+        }
+        let fresh_agent;
+        let active_agent = if attempt == 0 {
+            agent
+        } else {
+            fresh_agent = build_fresh_http_agent(8, read_secs);
+            &fresh_agent
+        };
+        let req = configure(active_agent.request(method, url).timeout(Duration::from_secs(read_secs)));
+        let authed = apply_http_auth(req, method, url, auth).map_err(IdempotentHttpError::Other)?;
+        match authed.call() {
+            Ok(resp) => match read_body(resp) {
+                Ok(val) => return Ok(val),
+                Err((true, msg)) if attempt + 1 < MAX_ATTEMPTS => {
+                    last_err = Some(IdempotentHttpError::Other(HttpCallError::Other(
+                        redact_sensitive_text(&msg),
+                    )));
+                    continue;
+                }
+                Err((_, msg)) => {
+                    return Err(IdempotentHttpError::Other(HttpCallError::Other(
+                        redact_sensitive_text(&msg),
+                    )));
+                }
+            },
+            Err(err) => {
+                let (retryable, status_code) = match &err {
+                    ureq::Error::Transport(_) => (true, None),
+                    ureq::Error::Status(code, _) => (
+                        matches!(*code, 408 | 500 | 502 | 503 | 504),
+                        Some(*code),
+                    ),
+                };
+                let classified = classify_http_error(err);
+                let wrapped = match status_code {
+                    Some(code) => IdempotentHttpError::Status {
+                        code,
+                        err: classified,
+                    },
+                    None => IdempotentHttpError::Other(classified),
+                };
+                if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    last_err = Some(wrapped);
+                    continue;
+                }
+                return Err(wrapped);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        IdempotentHttpError::Other(HttpCallError::Other("Network error".to_owned()))
+    }))
+}
+
 fn read_json_bounded<T: DeserializeOwned>(
     resp: ureq::Response,
     max_bytes: u64,
@@ -316,18 +436,23 @@ pub(super) fn classify_http_error(resp: ureq::Error) -> HttpCallError {
 }
 
 /// Formats a `ureq::Transport` error without prefixing the full request URL (which can carry a
-/// long signed `/api/assets/<token>` path that crowds out or leaks behind the actual reason).
+/// long signed `/api/assets/<token>` path that crowds out or leaks behind the actual reason) and
+/// without duplicating `"Network Error"` after our outer `"Network error: "` prefix.
 fn format_transport_error(t: &ureq::Transport) -> String {
-    let mut out = t.kind().to_string();
-    if let Some(msg) = t.message().filter(|m| !m.trim().is_empty()) {
-        out.push_str(": ");
-        out.push_str(msg.trim());
+    let kind = t.kind().to_string();
+    let msg = t.message().map(str::trim).filter(|m| !m.is_empty());
+    let src = std::error::Error::source(t).map(|e| e.to_string());
+    let mut parts: Vec<&str> = Vec::new();
+    if !kind.eq_ignore_ascii_case("network error") || (msg.is_none() && src.is_none()) {
+        parts.push(&kind);
     }
-    if let Some(src) = std::error::Error::source(t) {
-        out.push_str(": ");
-        out.push_str(&src.to_string());
+    if let Some(m) = msg {
+        parts.push(m);
     }
-    out
+    if let Some(s) = src.as_deref() {
+        parts.push(s);
+    }
+    parts.join(": ")
 }
 
 pub(super) fn read_http_error(resp: ureq::Error) -> String {
@@ -364,10 +489,16 @@ pub(super) fn fetch_auth_session(
     auth: &SessionAuth,
 ) -> Result<AuthSessionState, String> {
     let url = format!("{base_url}/api/auth/session");
-    let req = apply_http_auth(agent.get(&url), "GET", &url, auth).map_err(|e| e.message())?;
-    let resp = req.call().map_err(read_http_error)?;
-    read_json_bounded::<AuthSessionState>(resp, MAX_DESCRIPTOR_JSON_BYTES)
-        .map_err(|e| format!("Invalid auth session response: {e}"))
+    call_idempotent_http(
+        agent,
+        "GET",
+        &url,
+        auth,
+        15,
+        |req| req,
+        |resp| read_json_response(resp, Some(MAX_DESCRIPTOR_JSON_BYTES), "auth session response"),
+    )
+    .map_err(IdempotentHttpError::into_message)
 }
 
 pub(super) fn post_auth_json(
@@ -508,10 +639,16 @@ pub(super) fn fetch_host_cloud_link_state(
     auth: &SessionAuth,
 ) -> Result<HostCloudLinkState, String> {
     let url = format!("{base_url}/api/connect/link-state");
-    let req = apply_http_auth(agent.get(&url), "GET", &url, auth).map_err(|e| e.message())?;
-    let resp = req.call().map_err(read_http_error)?;
-    resp.into_json::<HostCloudLinkState>()
-        .map_err(|e| format!("Invalid cloud link state response: {e}"))
+    call_idempotent_http(
+        agent,
+        "GET",
+        &url,
+        auth,
+        15,
+        |req| req,
+        |resp| read_json_response(resp, Some(MAX_DESCRIPTOR_JSON_BYTES), "cloud link state response"),
+    )
+    .map_err(IdempotentHttpError::into_message)
 }
 
 /// Links the currently connected host directly to the signed-in T3 Connect account using the
@@ -648,14 +785,16 @@ pub(super) fn fetch_shell(
     let url = format!(
         "{base_url}/api/orchestration/shell?compactShell=1&compactIds=1&omitIdleSubagents=1"
     );
-    let req = agent
-        .get(&url)
-        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
-    let req = apply_http_auth(req, "GET", &url, auth)?;
-    let resp = req.call().map_err(classify_http_error)?;
-    let mut raw = resp
-        .into_json::<Value>()
-        .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
+    let mut raw = call_idempotent_http(
+        agent,
+        "GET",
+        &url,
+        auth,
+        30,
+        |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
+        |resp| read_json_response::<Value>(resp, None, "shell snapshot"),
+    )
+    .map_err(IdempotentHttpError::into_http_call_error)?;
     expand_shell_wire_ids_only(&mut raw);
     let mut snap = serde_json::from_value::<ShellSnapshot>(raw)
         .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
@@ -668,21 +807,28 @@ pub(super) fn fetch_thread_at(
     url: &str,
     auth: &SessionAuth,
 ) -> Result<ThreadDetailSnapshot, Result<u16, String>> {
-    let req = agent
-        .get(url)
-        .timeout(Duration::from_secs(8))
-        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
-    let req = apply_http_auth(req, "GET", url, auth).map_err(|e| Err(e.message()))?;
-    match req.call() {
-        Ok(resp) => resp
-            .into_json::<ThreadDetailSnapshot>()
-            .map(|mut detail| {
-                detail.projection.restore_deduped_bodies();
-                detail
-            })
-            .map_err(|e| Err(format!("Invalid thread snapshot: {e}"))),
-        Err(ureq::Error::Status(code @ (400 | 404), _)) => Err(Ok(code)),
-        Err(err) => Err(Err(read_http_error(err))),
+    match call_idempotent_http(
+        agent,
+        "GET",
+        url,
+        auth,
+        15,
+        |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
+        |resp| {
+            read_json_response::<ThreadDetailSnapshot>(resp, None, "thread snapshot").map(
+                |mut detail| {
+                    detail.projection.restore_deduped_bodies();
+                    detail
+                },
+            )
+        },
+    ) {
+        Ok(detail) => Ok(detail),
+        Err(IdempotentHttpError::Status {
+            code: code @ (400 | 404),
+            ..
+        }) => Err(Ok(code)),
+        Err(err) => Err(Err(err.into_message())),
     }
 }
 
@@ -723,16 +869,18 @@ pub(super) fn fetch_thread_history_page_once(
     let encoded_id = crate::protocol::percent_encode_path_segment(thread_id);
     let encoded_cursor = crate::protocol::percent_encode_path_segment(cursor);
     let url = format!("{base_url}/api/orchestration/threads/{encoded_id}/history?cursor={encoded_cursor}");
-    let req = agent
-        .get(&url)
-        .set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION);
-    let req = apply_http_auth(req, "GET", &url, auth).map_err(|e| e.message())?;
-    match req.call() {
-        Ok(resp) => resp
-            .into_json::<ThreadHistoryPage>()
-            .map_err(|e| format!("Invalid thread history page: {e}")),
-        Err(err) => Err(read_http_error(err)),
-    }
+    // Match Electron's 60s history-page deadline and recover transparently from stale pooled
+    // keep-alive sockets (`Connection reset by peer`) or mid-body resets via fresh non-pooled retries.
+    call_idempotent_http(
+        agent,
+        "GET",
+        &url,
+        auth,
+        60,
+        |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
+        |resp| read_json_response::<ThreadHistoryPage>(resp, None, "thread history page"),
+    )
+    .map_err(IdempotentHttpError::into_message)
 }
 
 pub(super) type HistoryPageFetchResult =
@@ -801,13 +949,25 @@ pub(super) fn mint_ws_ticket_at(
     url: &str,
     auth: &SessionAuth,
 ) -> Result<String, Result<u16, HttpCallError>> {
-    let req = apply_http_auth(agent.post(url), "POST", url, auth).map_err(Err)?;
-    match req.call() {
-        Ok(resp) => read_json_bounded::<WebSocketTicketResponse>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+    match call_idempotent_http(
+        agent,
+        "POST",
+        url,
+        auth,
+        15,
+        |req| req,
+        |resp| {
+            read_json_response::<WebSocketTicketResponse>(
+                resp,
+                Some(MAX_DESCRIPTOR_JSON_BYTES),
+                "wsTicket response",
+            )
             .map(|r| r.ticket)
-            .map_err(|e| Err(HttpCallError::Other(format!("Invalid wsTicket response: {e}")))),
-        Err(ureq::Error::Status(404, _)) => Err(Ok(404)),
-        Err(err) => Err(Err(classify_http_error(err))),
+        },
+    ) {
+        Ok(ticket) => Ok(ticket),
+        Err(IdempotentHttpError::Status { code: 404, .. }) => Err(Ok(404)),
+        Err(err) => Err(Err(err.into_http_call_error())),
     }
 }
 

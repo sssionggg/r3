@@ -850,13 +850,16 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     assert!(rt.state.is_active_thread_draft_hero());
     assert_eq!(to_markdown(&rt.state.composer), "Check GPU shader cache");
 
-    // 4. Hub environment switcher bar renders across PRs & Issues, Automations, and Usage, and
-    //    switches focus without reordering the pills under the user's cursor.
-    for tab in [
-        WorkspaceTab::PullRequests,
-        WorkspaceTab::Automations,
-        WorkspaceTab::Usage,
-    ] {
+    // 4. Hub environment switcher bar renders on host-scoped Automations and Usage, while
+    //    Pull Requests & Issues unifies all connected servers without a top environment bar
+    //    (matching Electron). Switching focus must not reorder the pills under the user's cursor.
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    assert!(
+        !shows(&rt, "hub-env-bar"),
+        "Pull Requests & Issues should unify all environments without a top hub-env-bar"
+    );
+    for tab in [WorkspaceTab::Automations, WorkspaceTab::Usage] {
         rt.update(move |s, _| s.switch_tab(tab));
         settle(&mut rt);
         assert!(shows(&rt, "hub-env-bar"), "hub env bar should show on {tab:?}");
@@ -1511,12 +1514,20 @@ fn background_events_preserve_drafts_prevent_sequence_gaps_and_reattach_workspac
 fn hub_tab_preservation_access_clearing_frozen_peer_link_trouble_rank_and_pr_job_binding() {
     let (mut rt, _local_sent) = two_live_environments();
 
-    // 1. Hub switcher preserves PullRequests, Automations, and Usage tabs across env switches!
-    for tab in [
-        WorkspaceTab::PullRequests,
-        WorkspaceTab::Automations,
-        WorkspaceTab::Usage,
-    ] {
+    // 1. Hub switcher preserves Automations and Usage tabs across env switches; PullRequests
+    //    unifies all live servers without a hub env bar and still preserves the tab on focus swap.
+    rt.update(|s, _| {
+        s.switch_tab(WorkspaceTab::PullRequests);
+        assert!(s.focus_environment(LOCAL_ID, None));
+    });
+    settle(&mut rt);
+    assert!(!shows(&rt, "hub-env-bar"));
+    rt.update(|s, _| assert!(s.focus_environment(STUDIO_ID, None)));
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+
+    for tab in [WorkspaceTab::Automations, WorkspaceTab::Usage] {
         rt.update(move |s, _| {
             s.switch_tab(tab);
             assert!(s.focus_environment(LOCAL_ID, None));
@@ -1819,4 +1830,298 @@ fn hot_swap_clears_handoff_unsubscribes_suggestions_and_routes_background_tier2_
     assert!(!rt.state.wrapped_loading);
     assert!(!rt.state.workflow_defs.saving);
     assert!(!rt.state.thread_agent_tools_loading.contains("studio-1"));
+}
+
+#[test]
+fn unified_prs_and_issues_merge_dedup_filter_by_server_and_route_rpcs() {
+    use crate::protocol::{
+        IssueEntry, IssueListResult, IssueState, PullRequestActor, PullRequestDetail,
+        PullRequestEntry, PullRequestListResult,
+    };
+
+    let (mut rt, local_sent) = two_live_environments();
+
+    let make_pr = |project_id: &str,
+                   project_title: &str,
+                   repo: &str,
+                   number: u64,
+                   title: &str,
+                   author: &str| PullRequestEntry {
+        project_id: project_id.to_owned(),
+        project_title: project_title.to_owned(),
+        host: "github.com".to_owned(),
+        repository: repo.to_owned(),
+        number,
+        title: title.to_owned(),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        state: "open".to_owned(),
+        author: Some(Box::new(PullRequestActor {
+            login: author.to_owned(),
+            name: None,
+        })),
+        head_branch: format!("feat/{number}"),
+        base_branch: "main".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        mergeability: "clean".to_owned(),
+        created_at: format!("2026-12-28T0{}:00:00Z", number % 10),
+        updated_at: format!("2026-12-28T0{}:00:00Z", number % 10),
+        ..Default::default()
+    };
+
+    let make_issue = |project_id: &str,
+                      project_title: &str,
+                      scope: &str,
+                      key: &str,
+                      title: &str| IssueEntry {
+        project_id: project_id.to_owned(),
+        project_title: project_title.to_owned(),
+        tracker: "github".to_owned(),
+        scope: scope.to_owned(),
+        key: key.to_owned(),
+        display_key: format!("#{key}"),
+        title: title.to_owned(),
+        url: format!("https://github.com/{scope}/issues/{key}"),
+        state: IssueState {
+            category: "open".to_owned(),
+            name: "Open".to_owned(),
+        },
+        ..Default::default()
+    };
+
+    // Add a duplicate-titled project "r3" on STUDIO to verify `Title · Server` disambiguation.
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::ShellLoaded(ShellSnapshot {
+            projects: vec![
+                project("p-studio", "studio-bench"),
+                project("p-studio-r3", "r3"),
+            ],
+            threads: vec![
+                thread("studio-1", "p-studio", "Benchmark metal kernels", 11),
+                thread("studio-2", "p-studio", "Build release artifacts", 9),
+            ],
+            ..Default::default()
+        }))
+        .expect("studio shell wire alive");
+    settle(&mut rt);
+
+    // Feed PRs and Issues to LOCAL (focused) and STUDIO (pooled live), including a shared PR #200
+    // for the same repository (`acme/r3`) checked out on both servers.
+    let local_pr = make_pr("p-r3", "r3", "acme/r3", 100, "Local unique PR", "siong");
+    let shared_pr_local = make_pr("p-r3", "r3", "acme/r3", 200, "Shared PR", "siong");
+    let shared_pr_studio = make_pr("p-studio-r3", "r3", "acme/r3", 200, "Shared PR", "siong");
+    let studio_pr = make_pr(
+        "p-studio",
+        "studio-bench",
+        "acme/studio",
+        300,
+        "Studio unique PR",
+        "siong",
+    );
+
+    let local_issue = make_issue("p-r3", "r3", "acme/r3", "11", "Local unique issue");
+    let studio_issue = make_issue("p-studio", "studio-bench", "acme/studio", "22", "Studio unique issue");
+
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::PullRequestsLoaded {
+            result: PullRequestListResult {
+                entries: vec![local_pr.clone(), shared_pr_local.clone()],
+                viewers: std::collections::HashMap::from([(
+                    "github.com".to_owned(),
+                    "siong".to_owned(),
+                )]),
+                ..Default::default()
+            },
+            merge: false,
+            refresh_epoch: 0,
+            next_page: None,
+        });
+        s.apply_event(ClientEvent::IssuesLoaded {
+            result: IssueListResult {
+                entries: vec![local_issue.clone()],
+            },
+            merge: false,
+            refresh_epoch: 0,
+        });
+    });
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::PullRequestsLoaded {
+            result: PullRequestListResult {
+                entries: vec![shared_pr_studio.clone(), studio_pr.clone()],
+                viewers: std::collections::HashMap::from([(
+                    "github.com".to_owned(),
+                    "siong".to_owned(),
+                )]),
+                ..Default::default()
+            },
+            merge: false,
+            refresh_epoch: 0,
+            next_page: None,
+        })
+        .expect("studio pr wire alive");
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::IssuesLoaded {
+            result: IssueListResult {
+                entries: vec![studio_issue.clone()],
+            },
+            merge: false,
+            refresh_epoch: 0,
+        })
+        .expect("studio issue wire alive");
+    settle(&mut rt);
+
+    // Switch to Pull requests & issues: no top hub-env-bar, all 3 deduplicated PRs visible.
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+
+    assert!(!shows(&rt, "hub-env-bar"));
+    assert!(shows(&rt, "pr-row/acme/r3-100"));
+    assert!(shows(&rt, "pr-row/acme/r3-200"));
+    assert!(shows(&rt, "pr-row/acme/studio-300"));
+    assert_eq!(rt.state.active_pr_filter_count(), 0);
+
+    // Open Filters popover: Server filter shows All servers + both live machines, and duplicate
+    // project names ("r3") are disambiguated with ` · <Server>`.
+    click(&mut rt, "pr-proj-dropdown-btn");
+    assert!(shows(&rt, "pr-proj-dropdown-menu"));
+    assert!(shows(&rt, "pr-env-filter-all"));
+    assert!(shows(&rt, &format!("pr-env-filter/{LOCAL_ID}")));
+    assert!(shows(&rt, &format!("pr-env-filter/{STUDIO_ID}")));
+    assert!(
+        shows_text(&rt, "r3 · Dev MacBook Pro") && shows_text(&rt, "r3 · Build Mac Studio"),
+        "duplicate project titles across servers must be disambiguated with server name"
+    );
+
+    // Filter to Build Mac Studio only: hides LOCAL's #100, keeps STUDIO's #200 and #300.
+    click(&mut rt, &format!("pr-env-filter/{STUDIO_ID}"));
+    assert_eq!(rt.state.pr_filter_env_id.as_deref(), Some(STUDIO_ID));
+    assert_eq!(rt.state.active_pr_filter_count(), 1);
+    assert!(!shows(&rt, "pr-row/acme/r3-100"));
+    assert!(shows(&rt, "pr-row/acme/r3-200"));
+    assert!(shows(&rt, "pr-row/acme/studio-300"));
+    assert!(shows_text(&rt, "Build Mac Studio"));
+
+    // Close Filters popover, then click Clear in the Filtered strip to restore All servers.
+    click(&mut rt, "pr-proj-dropdown-close");
+    click(&mut rt, "pr-filter-clear");
+    assert_eq!(rt.state.pr_filter_env_id, None);
+    assert!(shows(&rt, "pr-row/acme/r3-100"));
+    assert!(shows(&rt, "pr-row/acme/studio-300"));
+
+    // Selecting STUDIO's unique PR #300 routes detail + comment RPCs straight to STUDIO's bridge
+    // WITHOUT changing the focused environment (still LOCAL_ID).
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    click(&mut rt, "pr-row/acme/studio-300");
+    rt.update(|s, tx| {
+        s.poll_pr_page(10.0, tx);
+        s.poll_pr_page(20.0, tx);
+    });
+    settle(&mut rt);
+
+    assert_eq!(
+        rt.state.environment.environment_id, LOCAL_ID,
+        "inspecting a pooled PR must not hijack focused environment"
+    );
+    assert_eq!(
+        rt.state
+            .active_pr_view
+            .as_ref()
+            .and_then(|v| v.environment_id.as_deref()),
+        Some(STUDIO_ID)
+    );
+    let studio_cmds = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+    let local_cmds = commands(&local_sent);
+    assert!(
+        studio_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::LoadPullRequestDetail { number: 300, .. }
+        )),
+        "LoadPullRequestDetail for pooled PR #300 must route to STUDIO wire: studio={studio_cmds:?} local={local_cmds:?}"
+    );
+    assert!(
+        !local_cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::LoadPullRequestDetail { number: 300, .. }
+        )),
+        "LOCAL bridge must not receive detail RPC for STUDIO PR #300"
+    );
+
+    // Deliver detail from STUDIO wire, then comment: CommentPullRequest routes to STUDIO only.
+    let studio_detail = PullRequestDetail {
+        project_id: "p-studio".to_owned(),
+        repository: "acme/studio".to_owned(),
+        number: 300,
+        title: "Studio unique PR".to_owned(),
+        state: "open".to_owned(),
+        url: "https://github.com/acme/studio/pull/300".to_owned(),
+        ..Default::default()
+    };
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::PullRequestDetailLoaded {
+            key: studio_pr.key(),
+            detail: Box::new(studio_detail),
+        })
+        .expect("studio detail wire alive");
+    settle(&mut rt);
+
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    rt.update(|s, _| {
+        s.pr_comment.text = "LGTM from unified view".to_owned();
+        s.send_pr_comment();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert!(
+        commands(&rt.state.other_servers.wires[STUDIO_ID].0)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CommentOnPullRequest { number: 300, .. })),
+        "PR comment on pooled PR must route to STUDIO wire"
+    );
+    assert!(
+        !commands(&local_sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::CommentOnPullRequest { .. })),
+        "LOCAL bridge must not receive comment for STUDIO PR"
+    );
+
+    // Switch to Issues subtab: both LOCAL #11 and STUDIO #22 appear; clicking STUDIO #22 routes
+    // LoadIssueDetail to STUDIO without changing focused env, while starting a thread focuses STUDIO.
+    rt.update(|s, _| s.set_pr_issues_subtab(1));
+    settle(&mut rt);
+    assert!(shows(&rt, "issue-row/acme/r3-11"));
+    assert!(shows(&rt, "issue-row/acme/studio-22"));
+
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    click(&mut rt, "issue-row/acme/studio-22");
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+    assert!(
+        commands(&rt.state.other_servers.wires[STUDIO_ID].0)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadIssueDetail { issue_key, .. } if issue_key == "22")),
+        "LoadIssueDetail for pooled issue #22 must route to STUDIO wire"
+    );
+    assert!(
+        !commands(&local_sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadIssueDetail { .. })),
+        "LOCAL bridge must not receive LoadIssueDetail for STUDIO issue"
+    );
+
+    // Starting a thread on STUDIO's issue cleanly focuses STUDIO.
+    rt.update(|s, tx| {
+        s.start_issue_thread_in_env(Some(STUDIO_ID.to_owned()), &studio_issue, tx);
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.environment.environment_id, STUDIO_ID,
+        "starting a thread from a pooled issue should focus its owning environment"
+    );
 }

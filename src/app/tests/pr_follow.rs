@@ -180,3 +180,198 @@ fn a_pull_request_from_before_a_new_connection_is_read_again() {
     apply(&mut rt, refresh(other));
     assert_eq!(asked(&mut rt, &sent, 10.0), ["lists"]);
 }
+
+#[test]
+fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
+    use super::harness::{live, runtime, settle, shows_text, test_pr_link, test_thread};
+    use crate::protocol::{
+        ProjectShell, PullRequestEntry, PullRequestListResult, ThreadPullRequestSnapshot,
+    };
+
+    let (mut state, sent) = live();
+    state.window_focused = true;
+    state.projects = vec![ProjectShell {
+        id: "p1".to_owned(),
+        title: "jupiter".to_owned(),
+        ..Default::default()
+    }]
+    .into();
+
+    let make_link = |num: u64, pr_state: &str, title: &str| {
+        let mut link = test_pr_link("acme/jupiter", num);
+        link.snapshot = Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some(pr_state.to_owned()),
+            title: Some(title.to_owned()),
+            head_branch: Some(format!("feat/{num}")),
+            base_branch: Some("main".to_owned()),
+            is_draft: Some(false),
+            ..Default::default()
+        }));
+        link
+    };
+
+    let mut thr = test_thread("t1", "p1", "Perf improvements");
+    thr.pull_requests = vec![
+        make_link(553, "open", "perf(http): trim hot middleware"),
+        make_link(550, "open", "perf(rtse): coalesce concurrent"),
+        make_link(101, "merged", "already merged PR"),
+    ];
+    state.threads = vec![thr].into();
+    state.select_thread("t1".to_owned());
+    state.thread_workspace_card_open = true;
+
+    let mut rt = runtime(state);
+    settle(&mut rt);
+
+    assert!(
+        shows_text(&rt, "2 open · 1 merged"),
+        "initial workspace card should show stale 2 open · 1 merged counts"
+    );
+
+    // Selecting the active thread immediately polls non-merged linked PRs via
+    // `LoadPullRequestSummary` while skipping already-merged PR #101.
+    let polled_first: Vec<u64> = commands(&sent)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::LoadPullRequestSummary { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        polled_first.contains(&553) && polled_first.contains(&550),
+        "active thread must poll non-merged linked PRs via LoadPullRequestSummary: {polled_first:?}"
+    );
+    assert!(
+        !polled_first.contains(&101),
+        "already-merged linked PR #101 must not be polled: {polled_first:?}"
+    );
+
+    let t0 = Instant::now();
+
+    // Before the 60s cadence, no duplicate summary poll fires.
+    rt.update(|s, tx| {
+        s.poll_pull_requests(t0 + Duration::from_secs(30), tx);
+    });
+    let polled_early: Vec<u64> = commands(&sent)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::LoadPullRequestSummary { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        polled_early.is_empty(),
+        "linked PR summary poll must respect 60s cadence: {polled_early:?}"
+    );
+
+    // After 60s, non-merged linked PRs are polled again.
+    rt.update(|s, tx| {
+        s.poll_pull_requests(t0 + Duration::from_secs(61), tx);
+    });
+    let polled_next: Vec<u64> = commands(&sent)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::LoadPullRequestSummary { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        polled_next.contains(&553) && polled_next.contains(&550),
+        "linked PR summary poll should repeat after 60s: {polled_next:?}"
+    );
+
+    // Fresh summary reports #553 is now merged: updates thread snapshot + workspace card counts.
+    let merged_553 = PullRequestEntry {
+        project_id: "p1".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/jupiter".to_owned(),
+        number: 553,
+        title: "perf(http): trim hot middleware".to_owned(),
+        url: "https://github.com/acme/jupiter/pull/553".to_owned(),
+        state: "merged".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        ..Default::default()
+    };
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestSummaryLoaded {
+            key: merged_553.key(),
+            summary: Box::new(merged_553),
+        },
+    );
+    settle(&mut rt);
+
+    let snap_553 = rt
+        .state
+        .thread_by_id("t1")
+        .unwrap()
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 553)
+        .unwrap()
+        .snapshot
+        .as_ref()
+        .unwrap();
+    assert_eq!(snap_553.state.as_deref(), Some("merged"));
+    assert!(
+        shows_text(&rt, "1 open · 2 merged"),
+        "workspace card must reflect merged #553 immediately without memo staleness"
+    );
+
+    // List refresh closes #550 AND carries a stale "open" record for #553: #550 becomes closed,
+    // while already-merged #553 must NOT regress back to open.
+    let closed_550 = PullRequestEntry {
+        project_id: "p1".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/jupiter".to_owned(),
+        number: 550,
+        title: "perf(rtse): coalesce concurrent".to_owned(),
+        url: "https://github.com/acme/jupiter/pull/550".to_owned(),
+        state: "closed".to_owned(),
+        ..Default::default()
+    };
+    let stale_open_553 = PullRequestEntry {
+        project_id: "p1".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/jupiter".to_owned(),
+        number: 553,
+        title: "perf(http): trim hot middleware".to_owned(),
+        url: "https://github.com/acme/jupiter/pull/553".to_owned(),
+        state: "open".to_owned(),
+        ..Default::default()
+    };
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestsLoaded {
+            result: PullRequestListResult {
+                entries: vec![closed_550, stale_open_553],
+                ..Default::default()
+            },
+            merge: false,
+            refresh_epoch: 0,
+            next_page: None,
+        },
+    );
+    settle(&mut rt);
+
+    assert!(
+        shows_text(&rt, "2 merged · 1 closed"),
+        "workspace card must move #550 to closed and protect merged #553 from stale regression"
+    );
+
+    // Once merged, #553 is no longer polled on subsequent ticks.
+    rt.update(|s, tx| {
+        s.poll_pull_requests(t0 + Duration::from_secs(180), tx);
+    });
+    let polled_after: Vec<u64> = commands(&sent)
+        .into_iter()
+        .filter_map(|cmd| match cmd {
+            ClientCommand::LoadPullRequestSummary { number, .. } => Some(number),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !polled_after.contains(&553) && !polled_after.contains(&101),
+        "merged PRs #553 and #101 must stop being polled: {polled_after:?}"
+    );
+}

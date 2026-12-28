@@ -202,9 +202,10 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     }
 
     let active = s.active_thread();
-    let project_name = active
+    let project_info = active
         .and_then(|t| s.project_for(&t.project_id))
-        .map(|p| p.title.as_str());
+        .map(|p| (p.id.as_str(), p.title.as_str()));
+    let can_operate = s.can("orchestration:operate");
     let title = active
         .map(|t| crate::protocol::single_line_title(&t.title))
         .or_else(|| {
@@ -249,7 +250,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         Some(_) if show_script_name => 180.0,
         Some(_) => 45.0,
     };
-    let proj_max_w = project_name
+    let proj_max_w = project_info
         .and_then(|_| breadcrumb_project_w(width, script_w, parent_thread.is_some()));
     let parent_max_w = parent_thread.as_ref().map(|_| (width * 0.18).min(180.0));
     let active_status = active.map(|thr| {
@@ -269,7 +270,8 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
             (1u8, hub.as_str(), trunc).hash(&mut lh);
         } else {
             0u8.hash(&mut lh);
-            project_name.hash(&mut lh);
+            project_info.hash(&mut lh);
+            can_operate.hash(&mut lh);
             proj_max_w.map(f32::to_bits).hash(&mut lh);
             if let Some((pid, ref ptitle)) = parent_thread {
                 (1u8, pid, ptitle.as_str(), parent_max_w.map(f32::to_bits)).hash(&mut lh);
@@ -351,31 +353,63 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
             }
             leading_group = leading_group.child(label);
         } else {
-            if let Some(proj) = project_name {
-                leading_group = leading_group.child(
-                    sidebar::project_monogram_badge(proj, 16.0, k).key("toolbar-proj-icon"),
-                );
+            if let Some((proj_id, proj)) = project_info {
+                let mut proj_el = row()
+                    .gap(6.0)
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(
+                        sidebar::project_monogram_badge(proj, 16.0, k).key("toolbar-proj-icon"),
+                    );
                 // The monogram already names the project, so in a tight toolbar its name makes way
                 // for the title. Where there is room for it, the title is what shortens.
                 if let Some(max_w) = proj_max_w {
-                    leading_group = leading_group
-                        .child(
-                            text(proj.to_owned())
-                                .key("toolbar-proj-name")
-                                .max_w(max_w)
-                                .font(k.ty.ui)
-                                .color(c.text_muted)
-                                .truncate()
-                                // After `truncate`, which lets the text shrink.
-                                .shrink_by(0.0),
-                        )
-                        .child(
-                            text("/")
-                                .key("toolbar-proj-sep")
-                                .shrink_by(0.0)
-                                .font(k.ty.ui)
-                                .color(c.text_faint),
-                        );
+                    proj_el = proj_el.child(
+                        text(proj.to_owned())
+                            .key("toolbar-proj-name")
+                            .max_w(max_w)
+                            .font(k.ty.ui)
+                            .color(c.text_muted)
+                            .truncate()
+                            // After `truncate`, which lets the text shrink.
+                            .shrink_by(0.0),
+                    );
+                }
+                let proj_item = if can_operate {
+                    let pid = proj_id.to_owned();
+                    let label = format!("New thread in {proj}");
+                    icon_tooltip(
+                        proj_el
+                            .role("button")
+                            .label(label.clone())
+                            .tab_stop(k)
+                            .cursor(Cursor::Pointer)
+                            .hover_fill(c.layer_02)
+                            .press_fill(c.layer_03)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.start_new_draft_thread_for_project(Some(pid.clone()), false);
+                                s.apply_pending_layout_effects(tx);
+                            }),
+                        "toolbar-proj-btn",
+                        label,
+                        None,
+                        Placement::Bottom,
+                    )
+                } else {
+                    proj_el.key("toolbar-proj-btn")
+                };
+                leading_group = leading_group.child(proj_item);
+                if proj_max_w.is_some() {
+                    leading_group = leading_group.child(
+                        text("/")
+                            .key("toolbar-proj-sep")
+                            .shrink_by(0.0)
+                            .font(k.ty.ui)
+                            .color(c.text_faint),
+                    );
                 }
             }
             if let Some((parent_id, parent_title)) = parent_thread {

@@ -869,6 +869,389 @@ impl AppState {
             ClientEvent::PeerLinkRemoved { environment_id, result } => {
                 return self.handle_peer_link_removed(id, environment_id, result);
             }
+            // Pull Request & Issue events from pooled environments feed both the unified PRs &
+            // Issues hub and any currently open cross-environment PR/issue detail view.
+            ClientEvent::PullRequestsLoaded {
+                result: res,
+                merge,
+                refresh_epoch,
+                next_page,
+            } => {
+                let mut follow_next: Option<Box<ClientCommand>> = None;
+                let mut batch_error: Option<String> = None;
+                let mut list_non_empty = false;
+                if let Some(server) = self.other_servers.get_mut(id) {
+                    for (host, viewer) in res.viewers {
+                        server.live.pr_viewers.insert(host, viewer);
+                    }
+                    let epoch_matches =
+                        refresh_epoch == 0 || refresh_epoch == server.live.pr_refresh_epoch;
+                    if epoch_matches && let Some(next) = next_page {
+                        if refresh_epoch > 0 {
+                            server.live.pr_refresh_expected_batches =
+                                server.live.pr_refresh_expected_batches.saturating_add(1);
+                        }
+                        follow_next = Some(next);
+                    }
+                    let in_active_epoch =
+                        refresh_epoch > 0 && refresh_epoch == server.live.pr_refresh_epoch;
+                    if !merge && refresh_epoch == 0 {
+                        let mut deduped = Vec::with_capacity(res.entries.len());
+                        let mut seen: HashSet<(String, u64, String)> = HashSet::new();
+                        for incoming in res.entries {
+                            let key = (
+                                incoming.repository.to_ascii_lowercase(),
+                                incoming.number,
+                                incoming.project_id.clone(),
+                            );
+                            if seen.insert(key) {
+                                super::events::sync_pr_entry_to_threads(
+                                    &mut server.threads,
+                                    &mut server.live.archived_threads,
+                                    &incoming,
+                                );
+                                deduped.push(incoming);
+                            }
+                        }
+                        server.live.pull_requests = deduped.into();
+                    } else {
+                        for incoming in res.entries {
+                            if in_active_epoch {
+                                server.live.pr_refresh_seen_keys.insert((
+                                    incoming.repository.to_ascii_lowercase(),
+                                    incoming.number,
+                                ));
+                            }
+                            super::events::sync_pr_entry_to_threads(
+                                &mut server.threads,
+                                &mut server.live.archived_threads,
+                                &incoming,
+                            );
+                            super::upsert_by(&mut *server.live.pull_requests, incoming, |a, b| {
+                                a.number == b.number
+                                    && a.repository.eq_ignore_ascii_case(&b.repository)
+                                    && (a.project_id == b.project_id
+                                        || a.project_id.is_empty()
+                                        || b.project_id.is_empty())
+                            });
+                        }
+                        if in_active_epoch
+                            && server.live.pr_refresh_received_batches
+                                < server.live.pr_refresh_expected_batches
+                        {
+                            server.live.pr_refresh_received_batches += 1;
+                            if server.live.pr_refresh_received_batches
+                                >= server.live.pr_refresh_expected_batches
+                            {
+                                if let Some(err) = server.live.pr_refresh_error.clone() {
+                                    batch_error = Some(err);
+                                } else {
+                                    let seen = &server.live.pr_refresh_seen_keys;
+                                    server.live.pull_requests.retain(|pr| {
+                                        seen.contains(&(pr.repository.to_ascii_lowercase(), pr.number))
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    server.live.pull_requests.sort_by(|a, b| {
+                        match (a.created_at.is_empty(), b.created_at.is_empty()) {
+                            (false, false) => b.created_at.cmp(&a.created_at),
+                            (false, true) => std::cmp::Ordering::Less,
+                            (true, false) => std::cmp::Ordering::Greater,
+                            (true, true) => std::cmp::Ordering::Equal,
+                        }
+                        .then_with(|| b.number.cmp(&a.number))
+                        .then_with(|| a.repository.cmp(&b.repository))
+                    });
+                    list_non_empty = !server.live.pull_requests.is_empty();
+                    if let Some(next) = follow_next
+                        && let Some(bridge) = server.bridge.as_ref()
+                    {
+                        bridge.send(*next);
+                    }
+                }
+                if let Some(err) = batch_error
+                    && (list_non_empty || self.any_env_has_prs())
+                    && self.active_tab == super::WorkspaceTab::PullRequests
+                    && self.pr_issues_subtab == 0
+                {
+                    self.set_error_banner(err);
+                }
+                if self.pr_page_key.is_none() {
+                    self.sync_pr_page();
+                }
+                return;
+            }
+            ClientEvent::PullRequestsFailed { refresh_epoch, error } => {
+                let mut report_error: Option<String> = None;
+                if let Some(server) = self.other_servers.get_mut(id)
+                    && refresh_epoch > 0
+                    && refresh_epoch == server.live.pr_refresh_epoch
+                {
+                    server.live.pr_refresh_error.get_or_insert(error);
+                    if server.live.pr_refresh_received_batches
+                        < server.live.pr_refresh_expected_batches
+                    {
+                        server.live.pr_refresh_received_batches += 1;
+                        if server.live.pr_refresh_received_batches
+                            >= server.live.pr_refresh_expected_batches
+                        {
+                            report_error = server.live.pr_refresh_error.clone();
+                        }
+                    }
+                }
+                if let Some(err) = report_error
+                    && self.any_env_has_prs()
+                    && self.active_tab == super::WorkspaceTab::PullRequests
+                    && self.pr_issues_subtab == 0
+                {
+                    self.set_error_banner(err);
+                }
+                return;
+            }
+            ClientEvent::PullRequestsInvalidated { detail_only_key } => {
+                if let Some(key) = detail_only_key {
+                    self.pr_detail_invalidating = false;
+                    if self.active_pr_view.as_ref().is_some_and(|v| {
+                        v.key == key && v.environment_id.as_deref() == Some(id)
+                    }) {
+                        self.reload_active_pr_detail_fresh();
+                    }
+                } else {
+                    self.refresh_pooled_pull_requests(id);
+                    if self.pr_issues_subtab == 1
+                        || self
+                            .other_servers
+                            .get(id)
+                            .is_some_and(|o| o.live.issues.is_empty())
+                    {
+                        self.refresh_pooled_issues(id);
+                    }
+                    if self.pr_issues_subtab == 0
+                        && self
+                            .active_pr_view
+                            .as_ref()
+                            .is_some_and(|v| v.environment_id.as_deref() == Some(id))
+                    {
+                        self.reload_active_pr_detail_fresh();
+                    }
+                }
+                return;
+            }
+            ClientEvent::PullRequestsChanged(refresh) => {
+                self.pull_requests_changed_in_env(Some(id), &refresh);
+                return;
+            }
+            ClientEvent::PullRequestDetailLoaded { key, detail } => {
+                self.handle_pr_detail_loaded(Some(id), key, *detail);
+                return;
+            }
+            ClientEvent::PullRequestDetailFailed { key, error } => {
+                self.handle_pr_detail_failed(Some(id), key, error);
+                return;
+            }
+            ClientEvent::PullRequestSummaryLoaded { key, summary } => {
+                self.handle_pr_summary_loaded(Some(id), key, *summary);
+                return;
+            }
+            ClientEvent::PullRequestChecksLoaded { key, checks } => {
+                self.show_pr_checks_in_env(Some(id), &key, checks);
+                return;
+            }
+            ClientEvent::PullRequestStackLoaded { key, stack } => {
+                self.handle_pr_stack_loaded(Some(id), key, stack);
+                return;
+            }
+            ClientEvent::PullRequestStackFailed { key, error } => {
+                self.handle_pr_stack_failed(Some(id), key, error);
+                return;
+            }
+            ClientEvent::PullRequestActivityLoaded { key, activity } => {
+                self.handle_pr_activity_loaded(Some(id), key, activity);
+                return;
+            }
+            ClientEvent::PullRequestActivityFailed { key, error } => {
+                self.handle_pr_activity_failed(Some(id), key, error);
+                return;
+            }
+            ClientEvent::PullRequestDiffLoaded { key, diff } => {
+                self.handle_pr_diff_loaded(Some(id), key, diff);
+                return;
+            }
+            ClientEvent::PullRequestDiffFailed { key, error } => {
+                self.handle_pr_diff_failed(Some(id), key, error);
+                return;
+            }
+            ClientEvent::PullRequestActionDone {
+                key,
+                message,
+                summary,
+                merge,
+            } => {
+                self.handle_pr_action_done(Some(id), key, message, summary, merge);
+                return;
+            }
+            ClientEvent::PullRequestActionFailed { key, error } => {
+                self.handle_pr_action_failed(Some(id), key, error);
+                return;
+            }
+            ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                self.handle_pr_files_viewed_loaded(Some(id), key, head_generation, result);
+                return;
+            }
+            ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result,
+            } => {
+                self.handle_pr_files_viewed_saved(Some(id), key, head_generation, files, result);
+                return;
+            }
+            ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                self.handle_pr_review_guide_loaded(Some(id), key, head_generation, result);
+                return;
+            }
+            ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            } => {
+                self.handle_pr_artifacts_loaded(Some(id), key, page, head_generation, result);
+                return;
+            }
+            ClientEvent::IssuesLoaded {
+                result: res,
+                merge,
+                refresh_epoch,
+            } => {
+                if let Some(server) = self.other_servers.get_mut(id) {
+                    let replace_first_of_epoch = refresh_epoch > 0
+                        && refresh_epoch == server.live.issue_refresh_epoch
+                        && server.live.issue_refresh_epoch_started != refresh_epoch;
+                    if !merge || replace_first_of_epoch {
+                        if refresh_epoch > 0 {
+                            server.live.issue_refresh_epoch_started = refresh_epoch;
+                        }
+                        server.live.issues = res.entries.into();
+                    } else {
+                        for incoming in res.entries {
+                            let incoming_id = super::issue_detail::issue_identity(&incoming);
+                            super::upsert_by(&mut *server.live.issues, incoming, |a, b| {
+                                super::issue_detail::issue_identity(a) == incoming_id
+                                    && a.project_id == b.project_id
+                            });
+                        }
+                    }
+                    server
+                        .live
+                        .issues
+                        .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                    if refresh_epoch == server.live.issue_refresh_epoch {
+                        server.live.issue_refresh_settled = refresh_epoch;
+                    }
+                }
+                return;
+            }
+            ClientEvent::IssuesFailed { refresh_epoch, error } => {
+                let mut report = false;
+                if let Some(server) = self.other_servers.get_mut(id)
+                    && refresh_epoch > 0
+                    && refresh_epoch == server.live.issue_refresh_epoch
+                {
+                    server.live.issue_refresh_settled = refresh_epoch;
+                    server.live.issue_refresh_error = Some(error.clone());
+                    report = true;
+                }
+                if report
+                    && self.any_env_has_issues()
+                    && self.active_tab == super::WorkspaceTab::PullRequests
+                    && self.pr_issues_subtab == 1
+                {
+                    self.set_error_banner(error);
+                }
+                return;
+            }
+            ClientEvent::IssueDetailLoaded {
+                key,
+                generation,
+                detail,
+            } => {
+                self.issue_detail_loaded_in_env(Some(id), key, generation, *detail);
+                return;
+            }
+            ClientEvent::IssueDetailFailed {
+                key,
+                generation,
+                error,
+            } => {
+                let error = self.humanize_server_error(&error);
+                self.issue_detail_failed_in_env(Some(id), &key, generation, error);
+                return;
+            }
+            ClientEvent::IssueActionDone { key, notice } => {
+                if self
+                    .issue_view
+                    .as_ref()
+                    .is_some_and(|v| v.key == key && v.environment_id.as_deref() == Some(id))
+                {
+                    self.finish_issue_action_done(&key, notice);
+                } else if let Some(server) = self.other_servers.get_mut(id) {
+                    server.live.issue_action_busy = None;
+                }
+                return;
+            }
+            ClientEvent::IssueActionFailed { key, error } => {
+                if self
+                    .issue_view
+                    .as_ref()
+                    .is_some_and(|v| v.key == key && v.environment_id.as_deref() == Some(id))
+                {
+                    self.finish_issue_action_failed(&key, error);
+                } else if let Some(server) = self.other_servers.get_mut(id) {
+                    server.live.issue_action_busy = None;
+                }
+                return;
+            }
+            ClientEvent::IssueLinkedThreadsLoaded { key, result } => {
+                if self
+                    .issue_view
+                    .as_ref()
+                    .is_some_and(|v| v.key == key && v.environment_id.as_deref() == Some(id))
+                {
+                    self.finish_issue_linked_threads(&key, result);
+                } else if let Some(server) = self.other_servers.get_mut(id) {
+                    server.live.issue_linked_threads_loading.remove(&key);
+                    if let Ok(threads) = result {
+                        server.live.issue_linked_threads.insert(key, threads);
+                    }
+                }
+                return;
+            }
+            ClientEvent::ThreadIssueLinkFinished {
+                thread_id,
+                linked,
+                result,
+            } => {
+                if self
+                    .issue_view
+                    .as_ref()
+                    .is_some_and(|v| v.environment_id.as_deref() == Some(id))
+                {
+                    self.finish_thread_issue_link(&thread_id, linked, result);
+                }
+                return;
+            }
             _ => {}
         }
         let mut learned_endpoints: Option<Vec<crate::protocol::ServerDirectEndpoint>> = None;
@@ -876,6 +1259,7 @@ impl AppState {
         let mut revoked_url_to_scrub: Option<Option<String>> = None;
         let mut refresh_queued_change_err: Option<(String, Option<String>)> = None;
         let mut unbind_master: Option<(String, String)> = None;
+        let mut prime_prs = false;
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -902,7 +1286,11 @@ impl AppState {
                 {
                     cat.machine_kind = Some(mk);
                 }
-                return self.remember_server_name(id, &label);
+                self.remember_server_name(id, &label);
+                if ws_live {
+                    self.prime_pooled_prs_and_issues(id);
+                }
+                return;
             }
             ClientEvent::RouteUpgraded {
                 route_id,
@@ -1313,181 +1701,6 @@ impl AppState {
                     Err(err) => {
                         server.live.wrapped_error = Some(err);
                     }
-                }
-                return;
-            }
-            ClientEvent::IssueActionDone { .. } | ClientEvent::IssueActionFailed { .. } => {
-                server.live.issue_action_busy = None;
-                return;
-            }
-            ClientEvent::IssueLinkedThreadsLoaded { key, result } => {
-                server.live.issue_linked_threads_loading.remove(&key);
-                if let Ok(threads) = result {
-                    server.live.issue_linked_threads.insert(key, threads);
-                }
-                return;
-            }
-            ClientEvent::PullRequestFilesViewedLoaded {
-                key,
-                head_generation,
-                result,
-            } => {
-                let view = server
-                    .live
-                    .active_pr_view
-                    .as_mut()
-                    .filter(|v| v.key == key)
-                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
-                if let Some(view) = view
-                    && view.head_generation == head_generation
-                    && let Ok(res) = result
-                {
-                    view.viewed_files.clear();
-                    for f in res.files {
-                        if f.state == "viewed" {
-                            view.viewed_files.insert(f.path);
-                        }
-                    }
-                    for (path, viewed) in &view.pending_viewed_overrides {
-                        if *viewed {
-                            view.viewed_files.insert(path.clone());
-                        } else {
-                            view.viewed_files.remove(path);
-                        }
-                    }
-                }
-                return;
-            }
-            ClientEvent::PullRequestFilesViewedSaved {
-                key,
-                head_generation,
-                files,
-                result,
-            } => {
-                let view = server
-                    .live
-                    .active_pr_view
-                    .as_mut()
-                    .filter(|v| v.key == key)
-                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
-                if let Some(view) = view
-                    && view.head_generation == head_generation
-                {
-                    for (path, viewed) in &files {
-                        if view.pending_viewed_overrides.get(path) == Some(viewed) {
-                            view.pending_viewed_overrides.remove(path);
-                        }
-                    }
-                    if result.is_err() {
-                        view.files_viewed_requested = false;
-                    }
-                }
-                return;
-            }
-            ClientEvent::PullRequestReviewGuideLoaded {
-                key,
-                head_generation,
-                result,
-            } => {
-                let view = server
-                    .live
-                    .active_pr_view
-                    .as_mut()
-                    .filter(|v| v.key == key)
-                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
-                if let Some(view) = view
-                    && view.head_generation == head_generation
-                {
-                    view.review_guide_loading = false;
-                    match result {
-                        Ok(res) => {
-                            let still_running = matches!(
-                                res.run,
-                                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
-                            );
-                            view.review_guide = Some(*res);
-                            view.review_guide_error = None;
-                            if still_running {
-                                view.review_guide_next_poll = Some(
-                                    Instant::now() + std::time::Duration::from_secs(2),
-                                );
-                            } else {
-                                view.review_guide_next_poll = None;
-                                view.review_guide_poll_attempts = 0;
-                            }
-                        }
-                        Err(err) => {
-                            view.review_guide_error = Some(err);
-                            view.review_guide_next_poll = None;
-                        }
-                    }
-                }
-                return;
-            }
-            ClientEvent::PullRequestArtifactsLoaded {
-                key,
-                page,
-                head_generation,
-                result,
-            } => {
-                let view = server
-                    .live
-                    .active_pr_view
-                    .as_mut()
-                    .filter(|v| v.key == key)
-                    .or_else(|| server.live.cached_pr_views.get_mut(&key));
-                if let Some(view) = view
-                    && view.head_generation == head_generation
-                {
-                    view.artifacts_loading = false;
-                    match result {
-                        Ok(res) => {
-                            let res = *res;
-                            view.artifacts_page = page;
-                            view.artifacts_error = None;
-                            if page <= 1 {
-                                view.artifacts = Some(res);
-                            } else if let Some(existing) = view.artifacts.as_mut() {
-                                existing.items.extend(res.items);
-                                existing.has_next_page = res.has_next_page;
-                                if res.html.is_some() {
-                                    existing.html = res.html;
-                                }
-                            } else {
-                                view.artifacts = Some(res);
-                            }
-                        }
-                        Err(err) => {
-                            view.artifacts_error = Some(err);
-                        }
-                    }
-                }
-                return;
-            }
-            ClientEvent::PullRequestsLoaded { result: res, merge, .. } => {
-                for (host, viewer) in res.viewers {
-                    server.live.pr_viewers.insert(host, viewer);
-                }
-                if merge {
-                    for entry in res.entries {
-                        super::upsert_by(&mut *server.live.pull_requests, entry, |a, b| {
-                            a.number == b.number && a.repository.eq_ignore_ascii_case(&b.repository)
-                        });
-                    }
-                } else {
-                    server.live.pull_requests = res.entries.into();
-                }
-                return;
-            }
-            ClientEvent::IssuesLoaded { result: res, merge, .. } => {
-                if merge {
-                    for entry in res.entries {
-                        super::upsert_by(&mut *server.live.issues, entry, |a, b| {
-                            a.key == b.key && a.scope == b.scope
-                        });
-                    }
-                } else {
-                    server.live.issues = res.entries.into();
                 }
                 return;
             }
@@ -2016,6 +2229,7 @@ impl AppState {
                 server.live.older_settled_error = None;
                 server.live.older_settled_cursor = None;
                 server.live.older_settled_cursor_scope = None;
+                prime_prs = server.reach == Reach::Live && server.live.pull_requests.is_empty();
                 None
             }
             ClientEvent::ThreadUpdated(thread) => {
@@ -2142,6 +2356,9 @@ impl AppState {
         if let Some(endpoints) = learned_endpoints {
             self.handle_direct_endpoints_learned(id, &endpoints);
             return;
+        }
+        if prime_prs {
+            self.prime_pooled_prs_and_issues(id);
         }
         self.note_news_elsewhere(id, news.as_deref(), Instant::now());
     }

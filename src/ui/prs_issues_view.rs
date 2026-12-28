@@ -8,7 +8,9 @@ use rune_kit::{
     TextInput,
 };
 
-use crate::app::{AppState, PrAuthorFilter, PrStatusFilter, WorkspaceTab, open_external_url};
+use crate::app::{
+    AppState, EnvIssue, EnvPr, PrAuthorFilter, PrStatusFilter, WorkspaceTab, open_external_url,
+};
 use crate::protocol::{IssueEntry, PullRequestEntry, format_relative_time, safe_external_url};
 use crate::storage::PrSortOrder;
 use crate::ui::pr_detail_view::{pr_tab_button, view_entry};
@@ -148,6 +150,14 @@ impl PrLane {
 }
 
 pub(crate) fn classify_pr_lane(s: &AppState, pr: &PullRequestEntry) -> PrLane {
+    classify_pr_lane_in_env(s, &s.environment.environment_id, pr)
+}
+
+pub(crate) fn classify_pr_lane_in_env(
+    s: &AppState,
+    env_id: &str,
+    pr: &PullRequestEntry,
+) -> PrLane {
     if eq_folded(Some(&pr.state), "merged") {
         return PrLane::Merged;
     }
@@ -161,7 +171,7 @@ pub(crate) fn classify_pr_lane(s: &AppState, pr: &PullRequestEntry) -> PrLane {
         || (f.behind && !f.merge_queued)
         || f.merge_queue_unmergeable;
     let held = f.review_required || f.checks_pending || f.blocked || f.merge_queued;
-    if s.is_pr_authored_by_other_user(pr) {
+    if s.is_pr_authored_by_other_user_in_env(env_id, pr) {
         if pr.viewer_review_requested {
             PrLane::ReviewQueue
         } else if pr.is_draft {
@@ -198,76 +208,83 @@ pub(crate) fn search_terms(s: &AppState) -> Vec<String> {
         .collect()
 }
 
-/// The pull requests the author, status, and search filters leave (before project scoping).
-/// When `r3` is tracking workspace projects, PRs from untracked external repos (e.g. from an
-/// umbrella/catch-all folder) are excluded so the PR queue and `"All projects"` only reflect
-/// tracked projects.
-fn found_prs(s: &AppState) -> impl Iterator<Item = &PullRequestEntry> {
-    let terms = search_terms(s);
-    let tracked_only = s.has_tracked_pr_projects();
-    s.pull_requests.iter().filter(move |pr| {
-        if tracked_only && !s.resolved_pr_project(pr).2 {
-            return false;
-        }
-        let by_other = s.is_pr_authored_by_other_user(pr);
-        match s.pr_filter_author {
-            PrAuthorFilter::All => {}
-            PrAuthorFilter::Mine if by_other => return false,
-            PrAuthorFilter::Reviewing if !pr.viewer_review_requested => return false,
-            PrAuthorFilter::Others if !by_other => return false,
-            _ => {}
-        }
-        match s.pr_filter_status {
-            PrStatusFilter::Any => {}
-            PrStatusFilter::NeedsFixing => {
-                if classify_pr_lane(s, pr) != PrLane::FixAndShip {
-                    return false;
-                }
-            }
-            PrStatusFilter::ChecksFailing => {
-                if !PrFacts::of(pr).checks_failing {
-                    return false;
-                }
-            }
-            PrStatusFilter::Conflicts => {
-                let f = PrFacts::of(pr);
-                if !(f.conflicting || f.behind) {
-                    return false;
-                }
-            }
-            PrStatusFilter::Approved => {
-                let f = PrFacts::of(pr);
-                if !(f.approved || classify_pr_lane(s, pr) == PrLane::ReadyToMerge) {
-                    return false;
-                }
-            }
-            PrStatusFilter::Drafts => {
-                if !pr.is_draft {
-                    return false;
-                }
-            }
-        }
-        pr_matches_query(s, pr, &terms)
-    })
-}
-
-/// The pull requests the project, author, status, and search filters leave, once each.
-fn shown_prs(s: &AppState) -> impl Iterator<Item = &PullRequestEntry> {
-    let mut seen: HashSet<(String, u64)> = HashSet::new();
-    found_prs(s).filter(move |pr| {
-        if !s.pr_filter_project_ids.is_empty() {
-            let (fkey, _, _) = s.resolved_pr_project(pr);
-            if !s.pr_filter_project_ids.contains(&fkey) {
+fn pr_matches_filters_in_env(s: &AppState, env_id: &str, pr: &PullRequestEntry, terms: &[String]) -> bool {
+    if s.has_tracked_pr_projects_in_env(env_id) && !s.resolved_pr_project_in_env(env_id, pr).2 {
+        return false;
+    }
+    let by_other = s.is_pr_authored_by_other_user_in_env(env_id, pr);
+    match s.pr_filter_author {
+        PrAuthorFilter::All => {}
+        PrAuthorFilter::Mine if by_other => return false,
+        PrAuthorFilter::Reviewing if !pr.viewer_review_requested => return false,
+        PrAuthorFilter::Others if !by_other => return false,
+        _ => {}
+    }
+    match s.pr_filter_status {
+        PrStatusFilter::Any => {}
+        PrStatusFilter::NeedsFixing => {
+            if classify_pr_lane_in_env(s, env_id, pr) != PrLane::FixAndShip {
                 return false;
             }
         }
-        seen.insert((pr.repository.to_ascii_lowercase(), pr.number))
-    })
+        PrStatusFilter::ChecksFailing => {
+            if !PrFacts::of(pr).checks_failing {
+                return false;
+            }
+        }
+        PrStatusFilter::Conflicts => {
+            let f = PrFacts::of(pr);
+            if !(f.conflicting || f.behind) {
+                return false;
+            }
+        }
+        PrStatusFilter::Approved => {
+            let f = PrFacts::of(pr);
+            if !(f.approved || classify_pr_lane_in_env(s, env_id, pr) == PrLane::ReadyToMerge) {
+                return false;
+            }
+        }
+        PrStatusFilter::Drafts => {
+            if !pr.is_draft {
+                return false;
+            }
+        }
+    }
+    pr_matches_query_in_env(s, env_id, pr, terms)
+}
+
+/// The pull requests the server, author, status, and search filters leave (before project scoping).
+/// When `r3` is tracking workspace projects in an environment, PRs from untracked external repos
+/// (e.g. from an umbrella/catch-all folder) are excluded so the PR queue and `"All projects"` only
+/// reflect tracked projects.
+fn found_env_prs(s: &AppState) -> Vec<EnvPr<'_>> {
+    let terms = search_terms(s);
+    s.all_env_prs()
+        .into_iter()
+        .filter(|item| pr_matches_filters_in_env(s, item.env_id, item.pr, &terms))
+        .collect()
+}
+
+/// The pull requests the server, project, author, status, and search filters leave, once each.
+fn shown_env_prs(s: &AppState) -> Vec<EnvPr<'_>> {
+    let mut seen: HashSet<String> = HashSet::new();
+    found_env_prs(s)
+        .into_iter()
+        .filter(|item| {
+            if !s.pr_filter_project_ids.is_empty() {
+                let (fkey, _, _) = s.resolved_pr_project_in_env(item.env_id, item.pr);
+                if !s.matches_pr_project_filter(item.env_id, &fkey) {
+                    return false;
+                }
+            }
+            seen.insert(item.pr.key().to_ascii_lowercase())
+        })
+        .collect()
 }
 
 /// Whether the pull request belongs in the queue, and not under "Done".
-fn is_queued(s: &AppState, pr: &PullRequestEntry) -> bool {
-    !matches!(classify_pr_lane(s, pr), PrLane::Merged | PrLane::Closed)
+fn is_queued_in_env(s: &AppState, env_id: &str, pr: &PullRequestEntry) -> bool {
+    !matches!(classify_pr_lane_in_env(s, env_id, pr), PrLane::Merged | PrLane::Closed)
 }
 
 /// How a section of open pull requests is headed in the PR list.
@@ -287,22 +304,22 @@ pub(crate) enum PrSectionKind {
 ///   never shuffle rows.
 /// - When `by_updated` is `true`: sorts by `updated_at DESC`, tie-broken by `#number DESC`,
 ///   `repository ASC`.
-fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_number_fallback: bool) {
+fn sort_pr_slice(prs: &mut Vec<EnvPr<'_>>, by_updated: bool, prefer_number_fallback: bool) {
     if prs.len() < 2 {
         return;
     }
     if by_updated {
         prs.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
-                .then_with(|| b.number.cmp(&a.number))
-                .then_with(|| a.repository.cmp(&b.repository))
+            b.pr.updated_at
+                .cmp(&a.pr.updated_at)
+                .then_with(|| b.pr.number.cmp(&a.pr.number))
+                .then_with(|| a.pr.repository.cmp(&b.pr.repository))
         });
         return;
     }
     // Preserve input order when no entry has an immutable creation timestamp and caller did not
     // request numeric fallback (e.g. minimal test fixtures without `created_at`).
-    if !prefer_number_fallback && prs.iter().all(|pr| pr.created_at.is_empty()) {
+    if !prefer_number_fallback && prs.iter().all(|item| item.pr.created_at.is_empty()) {
         return;
     }
 
@@ -313,7 +330,8 @@ fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_numb
         (st.number > 0 && st.size > 1).then(|| (pr.repository.to_ascii_lowercase(), st.number))
     };
     let mut stack_anchor: HashMap<(String, u64), (&str, u64)> = HashMap::new();
-    for pr in prs.iter() {
+    for item in prs.iter() {
+        let pr = item.pr;
         if let Some(sk) = stack_key(pr) {
             let entry = stack_anchor
                 .entry(sk)
@@ -327,7 +345,8 @@ fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_numb
     }
 
     // Pure total-order sort key so `sort_by_cached_key` computes lowercased repo once per PR.
-    prs.sort_by_cached_key(|pr| {
+    prs.sort_by_cached_key(|item| {
+        let pr = item.pr;
         let repo_lower = pr.repository.to_ascii_lowercase();
         let sk = stack_key(pr);
         let (anchor_created, anchor_num) = sk
@@ -353,20 +372,23 @@ fn sort_pr_slice(prs: &mut Vec<&PullRequestEntry>, by_updated: bool, prefer_numb
     });
 }
 
-/// Open pull requests grouped & ordered according to `s.pr_sort_order`.
-pub(crate) fn open_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<&PullRequestEntry>)> {
-    let open: Vec<&PullRequestEntry> = shown_prs(s).filter(|pr| is_queued(s, pr)).collect();
+/// Open pull requests grouped & ordered according to `s.pr_sort_order`, paired with owning env IDs.
+pub(crate) fn open_env_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<EnvPr<'_>>)> {
+    let open: Vec<EnvPr<'_>> = shown_env_prs(s)
+        .into_iter()
+        .filter(|item| is_queued_in_env(s, item.env_id, item.pr))
+        .collect();
     if open.is_empty() {
         return Vec::new();
     }
     match s.pr_sort_order {
         PrSortOrder::Status => {
-            let mut lanes: Vec<(PrLane, Vec<&PullRequestEntry>)> =
+            let mut lanes: Vec<(PrLane, Vec<EnvPr<'_>>)> =
                 PrLane::OPEN.into_iter().map(|lane| (lane, Vec::new())).collect();
-            for pr in open {
-                let lane = classify_pr_lane(s, pr);
+            for item in open {
+                let lane = classify_pr_lane_in_env(s, item.env_id, item.pr);
                 if let Some((_, prs)) = lanes.iter_mut().find(|(l, _)| *l == lane) {
-                    prs.push(pr);
+                    prs.push(item);
                 }
             }
             lanes
@@ -381,13 +403,14 @@ pub(crate) fn open_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<&PullReq
                 .collect()
         }
         PrSortOrder::Project => {
-            let mut groups: Vec<(String, String, Vec<&PullRequestEntry>)> = Vec::new();
-            for pr in open {
-                let (pid, title, _) = s.resolved_pr_project(pr);
-                if let Some((_, _, prs)) = groups.iter_mut().find(|(k, _, _)| *k == pid) {
-                    prs.push(pr);
+            let mut groups: Vec<(String, String, Vec<EnvPr<'_>>)> = Vec::new();
+            for item in open {
+                let (pid, title, _) = s.resolved_pr_project_in_env(item.env_id, item.pr);
+                let gkey = s.pr_project_filter_key(item.env_id, &pid);
+                if let Some((_, _, prs)) = groups.iter_mut().find(|(k, _, _)| *k == gkey) {
+                    prs.push(item);
                 } else {
-                    groups.push((pid, title, vec![pr]));
+                    groups.push((gkey, title, vec![item]));
                 }
             }
             groups.sort_by_key(|a| a.1.to_ascii_lowercase());
@@ -414,10 +437,24 @@ pub(crate) fn open_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<&PullReq
     }
 }
 
-pub(crate) fn done_prs(s: &AppState) -> Vec<&PullRequestEntry> {
-    shown_prs(s)
-        .filter(|pr| !is_queued(s, pr))
+/// Open pull requests grouped & ordered according to `s.pr_sort_order`.
+pub(crate) fn open_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<&PullRequestEntry>)> {
+    open_env_pr_sections(s)
+        .into_iter()
+        .map(|(kind, items)| (kind, items.into_iter().map(|i| i.pr).collect()))
         .collect()
+}
+
+pub(crate) fn done_env_prs(s: &AppState) -> Vec<EnvPr<'_>> {
+    shown_env_prs(s)
+        .into_iter()
+        .filter(|item| !is_queued_in_env(s, item.env_id, item.pr))
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn done_prs(s: &AppState) -> Vec<&PullRequestEntry> {
+    done_env_prs(s).into_iter().map(|i| i.pr).collect()
 }
 
 /// A search looks through finished pull requests too, so its matches always show.
@@ -434,19 +471,77 @@ pub(crate) fn project_filter_key(project_id: &str, fallback_repo: &str) -> Strin
     }
 }
 
-/// Projects to filter by, each with how many rows of the list picking it shows.
-/// Only shows active workspace projects that `r3` is tracking (non-archived, non-umbrella/scratch,
-/// non-catch-all). Untracked external repos or archived projects never appear here.
+/// Projects to filter by across all participating live environments, each with how many rows of
+/// the list picking it shows. Duplicate titles across servers are distinguished as
+/// `Title · Server` (matching Electron's `pullRequestFilterProjects`).
 pub(crate) fn collect_pr_projects(s: &AppState) -> Vec<(String, String, usize)> {
-    let mut entries: Vec<(String, String, usize)> = s
-        .projects
+    let mut env_ids: Vec<(String, String)> = Vec::new();
+    let focused_id = s.environment.environment_id.clone();
+    if s.pr_filter_env_id
+        .as_deref()
+        .is_none_or(|eid| s.is_focused_env(Some(eid)))
+    {
+        env_ids.push((focused_id.clone(), s.pr_env_label(&focused_id)));
+    }
+    let mut pooled: Vec<(String, String)> = s
+        .other_servers
+        .list()
         .iter()
-        .filter(|p| {
-            p.archived_at.is_none()
-                && !s.is_umbrella_or_scratch_project(p)
-                && (s.pr_issues_subtab != 0 || !s.is_pr_catch_all_project_id(&p.id))
+        .filter(|o| {
+            o.reach == crate::app::Reach::Live
+                && s.pr_filter_env_id
+                    .as_deref()
+                    .is_none_or(|eid| eid == o.id)
         })
-        .map(|p| (p.id.clone(), p.title.clone(), 0usize))
+        .map(|o| (o.id.clone(), o.label.clone()))
+        .collect();
+    pooled.sort_by(|a, b| {
+        a.1.to_ascii_lowercase()
+            .cmp(&b.1.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    env_ids.extend(pooled);
+
+    // Collect `(filter_key, env_id, env_label, raw_title, count)` per tracked project.
+    let mut raw_entries: Vec<(String, String, String, String, usize)> = Vec::new();
+    for (eid, env_label) in &env_ids {
+        for p in s.projects_for_env(Some(eid.as_str())) {
+            if p.archived_at.is_none()
+                && !s.is_umbrella_or_scratch_project_in_env(eid, p)
+                && (s.pr_issues_subtab != 0 || !s.is_pr_catch_all_project_id_in_env(eid, &p.id))
+            {
+                let fkey = s.pr_project_filter_key(eid, &p.id);
+                raw_entries.push((
+                    fkey,
+                    eid.clone(),
+                    env_label.clone(),
+                    p.title.clone(),
+                    0usize,
+                ));
+            }
+        }
+    }
+
+    // Disambiguate identical project titles across distinct environments (`Title · Server`).
+    let mut title_counts: HashMap<String, usize> = HashMap::new();
+    for (_, _, _, title, _) in &raw_entries {
+        *title_counts.entry(title.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    let mut entries: Vec<(String, String, usize)> = raw_entries
+        .into_iter()
+        .map(|(fkey, _, env_label, title, count)| {
+            let dup = title_counts
+                .get(&title.to_ascii_lowercase())
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let label = if dup && !env_label.trim().is_empty() {
+                format!("{title} · {env_label}")
+            } else {
+                title
+            };
+            (fkey, label, count)
+        })
         .collect();
 
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
@@ -458,17 +553,23 @@ pub(crate) fn collect_pr_projects(s: &AppState) -> Vec<(String, String, usize)> 
     };
 
     if s.pr_issues_subtab == 0 {
-        for pr in found_prs(s) {
-            let (key, _, _) = s.resolved_pr_project(pr);
-            bump(key, (&pr.host, pr.key().to_ascii_lowercase()), is_queued(s, pr));
+        for item in found_env_prs(s) {
+            let (raw_key, _, _) = s.resolved_pr_project_in_env(item.env_id, item.pr);
+            let fkey = s.pr_project_filter_key(item.env_id, &raw_key);
+            bump(
+                fkey,
+                (&item.pr.host, item.pr.key().to_ascii_lowercase()),
+                is_queued_in_env(s, item.env_id, item.pr),
+            );
         }
     } else {
-        for issue in found_issues(s) {
-            let (key, _) = s.resolved_issue_project(issue);
-            let id = crate::app::issue_identity(issue);
+        for item in found_env_issues(s) {
+            let (raw_key, _) = s.resolved_issue_project_in_env(item.env_id, item.issue);
+            let fkey = s.pr_project_filter_key(item.env_id, &raw_key);
+            let id = crate::app::issue_identity(item.issue);
             bump(
-                key,
-                (&issue.host, format!("{}|{}|{}", id.0, id.2, id.3)),
+                fkey,
+                (&item.issue.host, format!("{}|{}|{}", id.0, id.2, id.3)),
                 true,
             );
         }
@@ -658,7 +759,12 @@ pub(crate) fn resolve_pr_smart_action(
     })
 }
 
-fn pr_matches_query(s: &AppState, pr: &PullRequestEntry, terms: &[String]) -> bool {
+fn pr_matches_query_in_env(
+    s: &AppState,
+    env_id: &str,
+    pr: &PullRequestEntry,
+    terms: &[String],
+) -> bool {
     if terms.is_empty() {
         return true;
     }
@@ -668,7 +774,7 @@ fn pr_matches_query(s: &AppState, pr: &PullRequestEntry, terms: &[String]) -> bo
         .map(|a| a.login.to_ascii_lowercase())
         .unwrap_or_default();
     let repo_l = pr.repository.to_ascii_lowercase();
-    let project_l = s.resolved_pr_project(pr).1.to_ascii_lowercase();
+    let project_l = s.resolved_pr_project_in_env(env_id, pr).1.to_ascii_lowercase();
     let head_l = pr.head_branch.to_ascii_lowercase();
     let base_l = pr.base_branch.to_ascii_lowercase();
     let state_l = folded(Some(&pr.state));
@@ -730,13 +836,13 @@ fn pr_matches_query(s: &AppState, pr: &PullRequestEntry, terms: &[String]) -> bo
                 "passing" | "passed" => facts.checks_passing,
                 "pending" => facts.checks_pending,
                 "approved" | "ready" => {
-                    facts.approved || classify_pr_lane(s, pr) == PrLane::ReadyToMerge
+                    facts.approved || classify_pr_lane_in_env(s, env_id, pr) == PrLane::ReadyToMerge
                 }
                 "changes" => facts.changes_requested,
                 "conflict" | "conflicts" => facts.conflicting,
                 "behind" => facts.behind,
-                "mine" => !s.is_pr_authored_by_other_user(pr),
-                "review" | "reviewing" => s.is_pr_authored_by_other_user(pr),
+                "mine" => !s.is_pr_authored_by_other_user_in_env(env_id, pr),
+                "review" | "reviewing" => s.is_pr_authored_by_other_user_in_env(env_id, pr),
                 _ => hay.contains(term.as_str()),
             };
         }
@@ -858,43 +964,61 @@ pub(crate) fn is_closed(issue: &IssueEntry) -> bool {
     issue.state.category.eq_ignore_ascii_case("closed")
 }
 
-/// The issues that the search and the Open and Closed buttons leave. The list on hand can hold
-/// others until the server answers for the button just pressed.
-fn found_issues(s: &AppState) -> impl Iterator<Item = &IssueEntry> {
-    let terms = search_terms(s);
+fn issue_matches_filters_in_env(
+    s: &AppState,
+    env_id: &str,
+    issue: &IssueEntry,
+    terms: &[String],
+) -> bool {
     let tracked_only = s
-        .projects
+        .projects_for_env(Some(env_id))
         .iter()
-        .any(|p| p.archived_at.is_none() && !s.is_umbrella_or_scratch_project(p));
-    s.issues.iter().filter(move |issue| {
-        let (key, label) = s.resolved_issue_project(issue);
-        if tracked_only
-            && (key.starts_with("repo:")
-                || !s
-                    .project_for(&key)
-                    .is_some_and(|p| p.archived_at.is_none() && !s.is_umbrella_or_scratch_project(p)))
-        {
-            return false;
+        .any(|p| p.archived_at.is_none() && !s.is_umbrella_or_scratch_project_in_env(env_id, p));
+    let (key, label) = s.resolved_issue_project_in_env(env_id, issue);
+    if tracked_only
+        && (key.starts_with("repo:")
+            || !s.project_for_in_env(Some(env_id), &key).is_some_and(|p| {
+                p.archived_at.is_none() && !s.is_umbrella_or_scratch_project_in_env(env_id, p)
+            }))
+    {
+        return false;
+    }
+    let project_l = label.to_ascii_lowercase();
+    issue_matches_query(issue, &project_l, terms)
+        && match s.pr_filter_state.as_str() {
+            "open" => !is_closed(issue),
+            "closed" => is_closed(issue),
+            _ => true,
         }
-        let project_l = label.to_ascii_lowercase();
-        issue_matches_query(issue, &project_l, &terms)
-            && match s.pr_filter_state.as_str() {
-                "open" => !is_closed(issue),
-                "closed" => is_closed(issue),
-                _ => true,
-            }
-    })
 }
 
-pub(crate) fn shown_issues(s: &AppState) -> Vec<&IssueEntry> {
-    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
-    found_issues(s)
-        .filter(|issue| {
-            let (fkey, _) = s.resolved_issue_project(issue);
-            (s.pr_filter_project_ids.is_empty() || s.pr_filter_project_ids.contains(&fkey))
-                && seen.insert(crate::app::issue_identity(issue))
-        })
+/// The issues that the server, search, and Open/Closed buttons leave across participating
+/// environments.
+fn found_env_issues(s: &AppState) -> Vec<EnvIssue<'_>> {
+    let terms = search_terms(s);
+    s.all_env_issues()
+        .into_iter()
+        .filter(|item| issue_matches_filters_in_env(s, item.env_id, item.issue, &terms))
         .collect()
+}
+
+pub(crate) fn shown_env_issues(s: &AppState) -> Vec<EnvIssue<'_>> {
+    let mut seen: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut out: Vec<EnvIssue<'_>> = found_env_issues(s)
+        .into_iter()
+        .filter(|item| {
+            let (fkey, _) = s.resolved_issue_project_in_env(item.env_id, item.issue);
+            s.matches_pr_project_filter(item.env_id, &fkey)
+                && seen.insert(crate::app::issue_identity(item.issue))
+        })
+        .collect();
+    out.sort_by(|a, b| b.issue.updated_at.cmp(&a.issue.updated_at));
+    out
+}
+
+#[allow(dead_code)]
+pub(crate) fn shown_issues(s: &AppState) -> Vec<&IssueEntry> {
+    shown_env_issues(s).into_iter().map(|i| i.issue).collect()
 }
 
 /// The page's tabs, search and project filter. Pull requests and issues share it, so nothing
@@ -909,7 +1033,10 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
                 s.apply_pending_layout_effects(tx);
             })
     };
-    let open_prs = shown_prs(s).filter(|pr| is_queued(s, pr)).count();
+    let open_prs = shown_env_prs(s)
+        .into_iter()
+        .filter(|item| is_queued_in_env(s, item.env_id, item.pr))
+        .count();
     let tabs = col()
         .w_full()
         .child(
@@ -918,7 +1045,7 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
                 .gap(4.0)
                 .center_y()
                 .child(tab(0, "pr-subtab-prs", "Pull requests", open_prs))
-                .child(tab(1, "pr-subtab-issues", "Issues", shown_issues(s).len()))
+                .child(tab(1, "pr-subtab-issues", "Issues", shown_env_issues(s).len()))
                 .child(el().grow(1.0))
                 .child(refresh_icon_button(
                     "pr-page/refresh",
@@ -1192,6 +1319,9 @@ pub(crate) fn page_head(s: &AppState, w: f32, k: &Kit) -> El {
 
     if active_filter_count > 0 {
         let mut parts: Vec<String> = Vec::new();
+        if let Some(eid) = s.pr_filter_env_id.as_deref() {
+            parts.push(s.pr_env_label(eid));
+        }
         if !selected_project_names.is_empty() {
             parts.push(selected_project_names.join(", "));
         }
@@ -1239,14 +1369,16 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
     let projects = collect_pr_projects(s);
     // One that two projects share counts for both of them, but once here.
     let total_all = if s.pr_issues_subtab == 0 {
-        let open: HashSet<_> = found_prs(s)
-            .filter(|pr| is_queued(s, pr))
-            .map(|pr| pr.key().to_ascii_lowercase())
+        let open: HashSet<_> = found_env_prs(s)
+            .into_iter()
+            .filter(|item| is_queued_in_env(s, item.env_id, item.pr))
+            .map(|item| item.pr.key().to_ascii_lowercase())
             .collect();
         open.len()
     } else {
-        let issues: HashSet<_> = found_issues(s)
-            .map(crate::app::issue_identity)
+        let issues: HashSet<_> = found_env_issues(s)
+            .into_iter()
+            .map(|item| crate::app::issue_identity(item.issue))
             .collect();
         issues.len()
     };
@@ -1426,6 +1558,107 @@ fn project_menu(s: &AppState, w: f32, k: &Kit) -> El {
             .child(h_hairline(k));
     }
 
+    // Server filter inside Filters (matching Electron's `PullRequestListFilters` `All servers`
+    // submenu): shown whenever >1 live environment is connected or a server filter is active.
+    let mut live_envs = s.pr_filter_environments();
+    if let Some(selected_eid) = s.pr_filter_env_id.as_deref()
+        && !live_envs.iter().any(|(id, _)| id == selected_eid)
+    {
+        live_envs.push((selected_eid.to_owned(), s.pr_env_label(selected_eid)));
+    }
+    if live_envs.len() > 1 || s.pr_filter_env_id.is_some() {
+        let terms = search_terms(s);
+        let (all_servers_count, per_env_counts): (usize, HashMap<String, usize>) =
+            if s.pr_issues_subtab == 0 {
+                let mut all_seen: HashSet<String> = HashSet::new();
+                let mut per_seen: HashMap<String, HashSet<String>> = HashMap::new();
+                for item in s.all_live_env_prs() {
+                    if pr_matches_filters_in_env(s, item.env_id, item.pr, &terms)
+                        && is_queued_in_env(s, item.env_id, item.pr)
+                    {
+                        let key = item.pr.key().to_ascii_lowercase();
+                        all_seen.insert(key.clone());
+                        per_seen
+                            .entry(item.env_id.to_owned())
+                            .or_default()
+                            .insert(key);
+                    }
+                }
+                (
+                    all_seen.len(),
+                    per_seen.into_iter().map(|(k, v)| (k, v.len())).collect(),
+                )
+            } else {
+                let mut all_seen: HashSet<(String, String, String, String)> = HashSet::new();
+                let mut per_seen: HashMap<String, HashSet<(String, String, String, String)>> =
+                    HashMap::new();
+                for item in s.all_live_env_issues() {
+                    if issue_matches_filters_in_env(s, item.env_id, item.issue, &terms) {
+                        let id = crate::app::issue_identity(item.issue);
+                        all_seen.insert(id.clone());
+                        per_seen
+                            .entry(item.env_id.to_owned())
+                            .or_default()
+                            .insert(id);
+                    }
+                }
+                (
+                    all_seen.len(),
+                    per_seen.into_iter().map(|(k, v)| (k, v.len())).collect(),
+                )
+            };
+        let all_servers_active = s.pr_filter_env_id.is_none();
+        let mut server_list = col().w_full().gap(2.0).child(
+            menu_row(
+                "pr-env-filter-all".to_owned(),
+                "All servers".to_owned(),
+                "All servers".to_owned(),
+                all_servers_count,
+                all_servers_active,
+                if all_servers_active {
+                    icon(&ICON_CHECK, 11.5).color(c.info.fg)
+                } else {
+                    el()
+                },
+            )
+            .on_press(|s: &mut AppState| s.set_pr_filter_env(None)),
+        );
+        for (eid, label) in live_envs {
+            let active = s.pr_filter_env_id.as_deref() == Some(eid.as_str());
+            let count = per_env_counts.get(&eid).copied().unwrap_or(0);
+            let click_eid = eid.clone();
+            server_list = server_list.child(
+                menu_row(
+                    format!("pr-env-filter/{eid}"),
+                    format!("Filter by server {label}"),
+                    label,
+                    count,
+                    active,
+                    if active {
+                        icon(&ICON_CHECK, 11.5).color(c.info.fg)
+                    } else {
+                        status_dot(c.success.fg)
+                    },
+                )
+                .on_press(move |s: &mut AppState| s.set_pr_filter_env(Some(click_eid.clone()))),
+            );
+        }
+        popover = popover
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text("Server")
+                            .px(4.0)
+                            .font(k.ty.small)
+                            .color(c.text_faint),
+                    )
+                    .child(server_list),
+            )
+            .child(h_hairline(k));
+    }
+
     popover = popover
         .child(
             text("Projects")
@@ -1490,15 +1723,7 @@ pub fn prs_issues_workspace(s: &AppState, stage_w: f32, stage_h: f32, k: &Kit) -
     if s.pr_project_menu_open {
         page = page.child(project_menu(s, list_w, k));
     }
-    match crate::ui::environments_map::hub_env_bar(s, k) {
-        Some(bar) => col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(bar)
-            .child(page),
-        None => page,
-    }
+    page
 }
 
 /// Scrolls `list` and remembers where it was, so coming back to the page lands there.
@@ -1525,17 +1750,18 @@ pub(crate) fn remembered_scroll(s: &AppState, list: El, k: &Kit) -> El {
 /// Why there are no issues to list, with a way on when loading them failed.
 fn issues_empty(s: &AppState, k: &Kit) -> El {
     let mut failed = false;
-    let (title, hint) = if s.issues.is_empty() && !s.connection.is_live() {
+    let has_any = s.any_env_has_issues();
+    let (title, hint) = if !has_any && !s.any_pr_env_is_live() {
         ("No issues", "Connect to a server to see them.")
     } else if s.issues_loading() {
         ("Loading issues…", "")
-    } else if let Some(error) = s.issue_refresh_error.as_deref().filter(|_| s.issues.is_empty()) {
+    } else if let Some(error) = s.any_issue_refresh_error().filter(|_| !has_any) {
         failed = true;
         ("Couldn’t load the issues", error)
     } else if !s.pr_search_query.text.trim().is_empty() {
         ("Nothing matches", "Try another search.")
-    } else if !s.pr_filter_project_ids.is_empty() {
-        ("No issues in the projects you picked", "Show all projects to see the others.")
+    } else if !s.pr_filter_project_ids.is_empty() || s.pr_filter_env_id.is_some() {
+        ("No issues in the filters you picked", "Clear filters to see the others.")
     } else {
         match s.pr_filter_state.as_str() {
             "open" => ("No open issues", "New ones show up here."),
@@ -1555,14 +1781,18 @@ fn issues_empty(s: &AppState, k: &Kit) -> El {
         .py(18.0)
 }
 
-fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El {
+fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
+    let issue = item.issue;
+    let env_id = item.env_id;
+    let can_operate = s.env_can(Some(env_id), "orchestration:operate");
     let c = &k.c;
-    let open = s.is_issue_open(issue);
-    let (_, project) = s.resolved_issue_project(issue);
+    let open = s.is_issue_open_in_env(env_id, issue);
+    let (_, project) = s.resolved_issue_project_in_env(env_id, issue);
     let rel = format_relative_time(&issue.updated_at);
     let dark = crate::ui::theme::is_dark(k);
     let ver = (
-        s.issues.rev(),
+        s.issue_list_rev(),
+        env_id,
         &issue.scope,
         &issue.key,
         dark,
@@ -1572,8 +1802,10 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
         &rel,
     );
     crate::ui::custom::memo(issue_row_key(issue), ver, || {
+        let pick_env = env_id.to_owned();
         let pick_scope = issue.scope.clone();
         let pick_key = issue.key.clone();
+        let start_env = env_id.to_owned();
         let start_scope = issue.scope.clone();
         let start_key = issue.key.clone();
         let mut facts = vec![issue.display_key.clone(), project.clone()];
@@ -1610,18 +1842,17 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
             .gap(9.0)
             .radius(8.0)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                let Some(entry) = s
-                    .issues
-                    .iter()
-                    .find(|i| i.scope == pick_scope && i.key == pick_key)
-                    .cloned()
-                else {
+                let Some((eid, entry)) = s.find_env_issue(
+                    (!pick_env.is_empty()).then_some(pick_env.as_str()),
+                    &pick_scope,
+                    &pick_key,
+                ) else {
                     return;
                 };
                 let mods = tx.mods();
                 match safe_external_url(&entry.url) {
                     Some(url) if mods.cmd || mods.ctrl => open_external_url(&url),
-                    _ => s.open_issue(&entry),
+                    _ => s.open_issue_in_env((!eid.is_empty()).then_some(eid), &entry),
                 }
             })
             .child(row().pt(5.0).child(status_dot(if is_closed(issue) {
@@ -1665,13 +1896,16 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
                     .variant(IconButtonVariant::GhostMuted)
                     .disabled(!can_operate)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Some(entry) = s
-                            .issues
-                            .iter()
-                            .find(|i| i.scope == start_scope && i.key == start_key)
-                            .cloned()
-                        {
-                            s.start_issue_thread(&entry, tx);
+                        if let Some((eid, entry)) = s.find_env_issue(
+                            (!start_env.is_empty()).then_some(start_env.as_str()),
+                            &start_scope,
+                            &start_key,
+                        ) {
+                            s.start_issue_thread_in_env(
+                                (!eid.is_empty()).then_some(eid),
+                                &entry,
+                                tx,
+                            );
                         }
                     })
                     .build(k)
@@ -1686,8 +1920,7 @@ fn issue_row(s: &AppState, issue: &IssueEntry, can_operate: bool, k: &Kit) -> El
 
 fn issues_list(s: &AppState, w: f32, k: &Kit) -> El {
     let c = &k.c;
-    let can_operate = s.can("orchestration:operate");
-    let issues = shown_issues(s);
+    let issues = shown_env_issues(s);
     let filter_btn = |state: &'static str, label: &'static str| {
         small_button(
             format!("pr-filter-{state}"),
@@ -1714,7 +1947,7 @@ fn issues_list(s: &AppState, w: f32, k: &Kit) -> El {
     list = if issues.is_empty() {
         list.child(issues_empty(s, k))
     } else {
-        list.children(issues.into_iter().map(|issue| issue_row(s, issue, can_operate, k)))
+        list.children(issues.into_iter().map(|issue| issue_row(s, issue, k)))
     };
     col()
         .key("issue-list")

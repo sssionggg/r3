@@ -529,6 +529,7 @@ fn handle_rpc_failure(
         Some(PendingRpc::PullRequestPreview { key }) => {
             sink.emit(ClientEvent::PullRequestPreviewFailed { key });
         }
+        Some(PendingRpc::PullRequestSummary { .. }) => {}
         Some(PendingRpc::RefreshVcsStatus { cwd }) => {
             sink.emit(ClientEvent::VcsStatusFailed {
                 cwd,
@@ -1782,6 +1783,16 @@ pub(super) fn handle_rpc_success(
                 Err(_) => ClientEvent::PullRequestPreviewFailed { key },
             };
             sink.emit(event);
+        }
+        PendingRpc::PullRequestSummary { key } => {
+            if let Ok(summary) = serde_json::from_value::<PullRequestEntry>(val)
+                && summary.number > 0
+            {
+                sink.emit(ClientEvent::PullRequestSummaryLoaded {
+                    key,
+                    summary: Box::new(summary),
+                });
+            }
         }
         PendingRpc::PullRequestActivity { key } => {
             let event = match serde_json::from_value::<PullRequestActivity>(val) {

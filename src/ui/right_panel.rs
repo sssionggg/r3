@@ -818,7 +818,11 @@ fn render_linked_pull_requests_surface(s: &AppState, k: &Kit) -> El {
         .min_h(0.0);
     };
 
-    let mut prs: Vec<ResolvedThreadPr> = thr.active_pull_requests();
+    let mut prs: Vec<ResolvedThreadPr> = thr
+        .active_pull_requests()
+        .into_iter()
+        .map(|pr| s.resolved_live_thread_pr(Some(thr), &pr))
+        .collect();
     prs.sort_by(|a, b| {
         pr_state_rank(a)
             .cmp(&pr_state_rank(b))

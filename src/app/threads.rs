@@ -1278,6 +1278,7 @@ impl AppState {
         self.item_details.clear_in_diff();
         self.mark_diff_dirty();
         self.ensure_active_workspace_snapshot(false);
+        self.refresh_active_thread_linked_prs(Instant::now());
         let is_local_draft = self.draft_threads.contains(&thread_id);
         let cached_seq = if !is_local_draft {
             self.try_hydrate_thread_from_cache(&thread_id).or_else(|| {
@@ -2351,7 +2352,18 @@ impl AppState {
         prefill: Option<String>,
         tx: &mut Tx,
     ) {
-        self.select_thread(thread_id);
+        if self.thread_by_id(&thread_id).is_none()
+            && let Some(env_id) = self
+                .other_servers
+                .find_thread(&thread_id)
+                .filter(|(o, _)| o.reach == super::Reach::Live)
+                .map(|(o, _)| o.id.clone())
+        {
+            self.focus_environment(&env_id, Some(thread_id.clone()));
+            self.active_tab = WorkspaceTab::Chat;
+        } else {
+            self.select_thread(thread_id);
+        }
         if let Some(prompt) = prefill {
             self.prefill_composer(prompt);
         } else {

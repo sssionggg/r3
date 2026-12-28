@@ -48,11 +48,17 @@ pub(crate) fn pr_health_visual(
 ) -> (&'static rune::Icon, Color, &'static str) {
     let c = &k.c;
     let detail = if s.active_pr_view.is_some() || !s.cached_pr_views.is_empty() {
-        let key = format!("{}#{}", pr.repository, pr.number);
+        let key = pr.key();
         s.active_pr_view
             .as_ref()
             .filter(|v| v.key.eq_ignore_ascii_case(&key))
-            .or_else(|| s.cached_pr_views.get(&key))
+            .or_else(|| {
+                s.cached_pr_views.get(&key).or_else(|| {
+                    s.cached_pr_views
+                        .values()
+                        .find(|v| v.key.eq_ignore_ascii_case(&key))
+                })
+            })
             .and_then(|v| v.detail.as_ref())
     } else {
         None
@@ -318,7 +324,11 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
             .unwrap_or("No branch")
     });
     let (changes_base_label, ins, del) = s.resolved_vcs_changes();
-    let linked_prs = thr.active_pull_requests();
+    let linked_prs: Vec<ResolvedThreadPr> = thr
+        .active_pull_requests()
+        .into_iter()
+        .map(|pr| s.resolved_live_thread_pr(Some(thr), &pr))
+        .collect();
     let branch_pr = s.vcs_pull_request();
     let mut vh = FastHasher::new();
     is_dark(k).hash(&mut vh);
@@ -357,6 +367,9 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         (
             pr.number,
             pr.repository.as_str(),
+            pr.state.as_deref(),
+            pr.is_draft,
+            pr.title.as_deref(),
             ic.name,
             col.r.to_bits(),
             col.g.to_bits(),
@@ -609,7 +622,11 @@ fn build_thread_workspace_card(
                 || b.repository.is_empty()
                 || a.repository.eq_ignore_ascii_case(&b.repository))
     };
-    let linked_prs = thr.active_pull_requests();
+    let linked_prs: Vec<ResolvedThreadPr> = thr
+        .active_pull_requests()
+        .into_iter()
+        .map(|pr| s.resolved_live_thread_pr(Some(thr), &pr))
+        .collect();
     let branch_pr = s.vcs_pull_request();
     let branch_pr_apart = !linked_prs.is_empty()
         && branch_pr.as_ref().is_some_and(|pr| !linked_prs.iter().any(|p| same_pr(p, pr)));

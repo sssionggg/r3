@@ -543,6 +543,7 @@ impl AppState {
         self.sync_dock_badge();
         if is_selected {
             self.ensure_active_workspace_snapshot(false);
+            self.refresh_active_thread_linked_prs(Instant::now());
         }
     }
 
@@ -1301,6 +1302,8 @@ impl AppState {
                     self.upload_restored_files();
                     self.reload_item_details();
                     self.resume_open_issue();
+                    self.pr_follow.clear_linked_reads();
+                    self.refresh_active_thread_linked_prs(Instant::now());
                     if self.cloud_account().is_some() && self.cloud_environments_error.is_some() {
                         self.cloud_refresh_environments();
                     }
@@ -1786,6 +1789,7 @@ impl AppState {
                 self.note_thread_news(None, Instant::now());
                 self.sync_dock_badge();
                 self.ensure_active_workspace_snapshot(false);
+                self.refresh_active_thread_linked_prs(Instant::now());
                 self.on_recap_shell_loaded(jiff::Zoned::now());
                 self.try_complete_pending_added_project();
                 self.pending_title_regenerations.retain(|tid, _| {
@@ -3396,6 +3400,11 @@ impl AppState {
                                         || incoming.project_id.is_empty())
                             });
                             self.reconcile_incoming_pr_list_entry(existing, &mut incoming);
+                            sync_pr_entry_to_threads(
+                                &mut self.threads,
+                                &mut self.archived_threads,
+                                &incoming,
+                            );
                             deduped.push(incoming);
                         }
                     }
@@ -3425,6 +3434,11 @@ impl AppState {
                             existing_clone.as_ref(),
                             &mut incoming,
                         );
+                        sync_pr_entry_to_threads(
+                            &mut self.threads,
+                            &mut self.archived_threads,
+                            &incoming,
+                        );
                         if let Some(idx) = existing_idx {
                             self.pull_requests[idx] = incoming;
                         } else {
@@ -3448,7 +3462,7 @@ impl AppState {
                     .then_with(|| b.number.cmp(&a.number))
                     .then_with(|| a.repository.cmp(&b.repository))
                 });
-                if !self.pull_requests_loading() {
+                if !self.focused_pull_requests_loading() {
                     self.persist_warm_cache();
                 }
                 if self.pr_page_key.is_none() {
@@ -3476,198 +3490,20 @@ impl AppState {
                 }
             }
             ClientEvent::PullRequestDetailLoaded { key, detail } => {
-                if self.pr_page_detail_refresh_key.as_deref() == Some(key.as_str()) {
-                    self.pr_page_detail_refresh_key = None;
-                }
-                let detail = *detail;
-                let fresh_checks_state =
-                    PullRequestCheck::overall(&detail.checks).map(str::to_owned);
-                // Sync fresh PR detail back into `self.pull_requests` and every linked thread PR
-                // snapshot so badges, list rows, and PR magic buttons immediately reflect fresh
-                // mergeability / review decision / checks (never staying stuck on stale Conflicts).
-                for entry in &mut self.pull_requests {
-                    if entry.number == detail.number
-                        && entry.repository.eq_ignore_ascii_case(&detail.repository)
-                    {
-                        if is_stale_pr_update(
-                            &entry.state,
-                            &entry.updated_at,
-                            &detail.state,
-                            &detail.updated_at,
-                        ) {
-                            continue;
-                        }
-                        if !detail.title.is_empty() {
-                            entry.title = detail.title.clone();
-                        }
-                        if !detail.url.is_empty() {
-                            entry.url = detail.url.clone();
-                        }
-                        if !detail.state.is_empty() {
-                            entry.state = detail.state.clone();
-                        }
-                        entry.is_draft = detail.is_draft;
-                        if detail.author.is_some() {
-                            entry.author = detail.author.clone().map(Box::new);
-                        }
-                        if !detail.head_branch.is_empty() {
-                            entry.head_branch = detail.head_branch.clone();
-                        }
-                        if !detail.base_branch.is_empty() {
-                            entry.base_branch = detail.base_branch.clone();
-                        }
-                        if fresh_checks_state.is_some() {
-                            entry.checks_state = fresh_checks_state.clone();
-                        }
-                        entry.review_decision = detail.review_decision.clone();
-                        if !detail.mergeability.is_empty()
-                            && (!detail.mergeability.eq_ignore_ascii_case("unknown")
-                                || entry.mergeability.is_empty())
-                        {
-                            entry.mergeability = detail.mergeability.clone();
-                        }
-                        if entry.created_at.is_empty() && !detail.created_at.is_empty() {
-                            entry.created_at = detail.created_at.clone();
-                        }
-                        entry.rebase_required = detail.rebase_required;
-                        if detail.stack.is_some() {
-                            entry.stack = detail.stack.clone().map(Box::new);
-                        }
-                        entry.additions = detail.additions as u32;
-                        entry.deletions = detail.deletions as u32;
-                        if detail.state.eq_ignore_ascii_case("open") {
-                            if detail.auto_merge_enabled.is_some() {
-                                entry.auto_merge_enabled = detail.auto_merge_enabled;
-                            }
-                            entry.auto_merge_method = detail.auto_merge_method.clone();
-                            entry.merge_queue = detail.merge_queue.clone().map(Box::new);
-                        } else {
-                            entry.auto_merge_enabled = Some(false);
-                            entry.auto_merge_method = None;
-                            entry.merge_queue = None;
-                        }
-                        if !detail.updated_at.is_empty() {
-                            entry.updated_at = detail.updated_at.clone();
-                        }
-                    }
-                }
-                for thr in self.threads.iter_mut().chain(self.archived_threads.iter_mut()) {
-                    for link in &mut thr.pull_requests {
-                        if link.number == detail.number
-                            && link.repository.eq_ignore_ascii_case(&detail.repository)
-                        {
-                            let snap = link.snapshot.get_or_insert_with(Default::default);
-                            if !detail.state.is_empty() {
-                                snap.state = Some(detail.state.clone());
-                            }
-                            if !detail.title.is_empty() {
-                                snap.title = Some(detail.title.clone());
-                            }
-                            if !detail.head_branch.is_empty() {
-                                snap.head_branch = Some(detail.head_branch.clone());
-                            }
-                            if !detail.base_branch.is_empty() {
-                                snap.base_branch = Some(detail.base_branch.clone());
-                            }
-                            snap.is_draft = Some(detail.is_draft);
-                            snap.additions = Some(detail.additions);
-                            snap.deletions = Some(detail.deletions);
-                            snap.changed_files = Some(detail.changed_files);
-                            snap.review_decision = detail.review_decision.clone();
-                            if fresh_checks_state.is_some() {
-                                snap.checks_state = fresh_checks_state.clone();
-                            }
-                            if !detail.mergeability.is_empty() {
-                                snap.mergeability = Some(detail.mergeability.clone());
-                            }
-                        }
-                    }
-                }
-                let preview_seed = super::panels::pr_preview_from_detail(&detail);
-                self.cache_pr_link_preview(key.clone(), preview_seed);
-                self.pr_link_preview_in_flight.remove(&key);
-                self.pr_link_preview_failed.remove(&key);
-                let mut fetch_stack: Option<ClientCommand> = None;
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.loading = false;
-                    view.error = None;
-                    let stale_for_view = view.detail.as_ref().is_some_and(|old| {
-                        is_stale_pr_update(&old.state, &old.updated_at, &detail.state, &detail.updated_at)
-                    });
-                    if !stale_for_view {
-                        if !detail.url.is_empty() {
-                            view.url = detail.url.clone();
-                        }
-                        let pushed = view
-                            .detail
-                            .as_ref()
-                            .is_some_and(|old| old.head_sha.is_some() && old.head_sha != detail.head_sha);
-                        let supports_stacks = detail
-                            .capabilities
-                            .as_ref()
-                            .is_some_and(|c| c.stacks == Some(true));
-                        let armed_method = detail.auto_merge_method.clone();
-                        view.detail = Some(detail);
-                        if let Some(method) = armed_method
-                            && view.allowed_merge_methods().iter().any(|m| m == &method)
-                        {
-                            view.merge_method = method;
-                        }
-                        if supports_stacks && (pushed || !view.stack_requested) {
-                            view.stack_requested = true;
-                            if pushed {
-                                view.stack_loaded = false;
-                                view.stack_error = None;
-                            }
-                            if !view.project_id.is_empty() && !view.repository.is_empty() {
-                                fetch_stack = Some(ClientCommand::LoadPullRequestStack {
-                                    project_id: view.project_id.clone(),
-                                    host: view.host.clone(),
-                                    repository: view.repository.clone(),
-                                    number: view.number,
-                                });
-                            }
-                        }
-                        if pushed {
-                            view.bump_head_generation();
-                        }
-                        if pushed && view.diff.is_some() {
-                            view.drop_diff();
-                            if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
-                                self.ensure_active_pr_diff_loaded();
-                            }
-                        }
-                    }
-                }
-                if let Some(cmd) = fetch_stack {
-                    self.send_live(cmd);
-                }
-                if self.server_settings.review_guides_enabled
-                    && self.active_pr_view.as_ref().is_some_and(|v| v.key == key)
-                {
-                    self.ensure_active_pr_review_guide_loaded();
-                }
-                self.reconcile_pr_merge_ui();
+                self.handle_pr_detail_loaded(None, key, *detail);
+            }
+            ClientEvent::PullRequestSummaryLoaded { key, summary } => {
+                self.handle_pr_summary_loaded(None, key, *summary);
             }
             ClientEvent::PullRequestsChanged(refresh) => self.pull_requests_changed(&refresh),
             ClientEvent::PullRequestChecksLoaded { key, checks } => {
                 self.show_pr_checks(&key, checks);
             }
             ClientEvent::PullRequestStackLoaded { key, stack } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.stack_requested = true;
-                    view.stack_loaded = true;
-                    view.stack_error = None;
-                    view.stack = stack;
-                }
-                self.reconcile_pr_merge_ui();
+                self.handle_pr_stack_loaded(None, key, stack);
             }
             ClientEvent::PullRequestStackFailed { key, error } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.stack_requested = false;
-                    view.stack_loaded = false;
-                    view.stack_error = Some(error);
-                }
+                self.handle_pr_stack_failed(None, key, error);
             }
             ClientEvent::PullRequestPreviewLoaded { key, preview } => {
                 self.pr_link_preview_in_flight.remove(&key);
@@ -3679,54 +3515,19 @@ impl AppState {
                 self.note_pr_link_preview_failed(key);
             }
             ClientEvent::PullRequestActivityLoaded { key, activity } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.activity = Some(activity);
-                    view.activity_requested = true;
-                    view.activity_error = None;
-                }
-                self.place_pr_comments(&key);
+                self.handle_pr_activity_loaded(None, key, activity);
             }
             ClientEvent::PullRequestActivityFailed { key, error } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.activity_requested = false;
-                    view.activity_error = Some(error);
-                }
+                self.handle_pr_activity_failed(None, key, error);
             }
             ClientEvent::PullRequestDiffLoaded { key, diff } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    let mut parsed = parse_diff(&diff.patch);
-                    crate::ui::diff_view::trim_diff_word_changes(&mut parsed);
-                    let mut next = DiffState::new(parsed);
-                    for i in 0..next.files().len() {
-                        next.set_collapsed(i, true);
-                    }
-                    let valid_paths: HashSet<String> =
-                        next.files().iter().map(|f| f.path().to_owned()).collect();
-                    view.viewed_files.retain(|p| valid_paths.contains(p));
-                    view.diff_state = next;
-                    view.diff = Some(PrDiffMeta {
-                        truncated: diff.truncated,
-                        has_more: diff.next_cursor.is_some(),
-                    });
-                    view.diff_error = None;
-                }
-                self.check_line_comments(&key);
-                self.place_pr_comments(&key);
+                self.handle_pr_diff_loaded(None, key, diff);
             }
             ClientEvent::PullRequestDiffFailed { key, error } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.diff_requested = false;
-                    view.diff_error = Some(error);
-                }
+                self.handle_pr_diff_failed(None, key, error);
             }
             ClientEvent::PullRequestDetailFailed { key, error } => {
-                if self.pr_page_detail_refresh_key.as_deref() == Some(key.as_str()) {
-                    self.pr_page_detail_refresh_key = None;
-                }
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.loading = false;
-                    view.error = Some(error);
-                }
+                self.handle_pr_detail_failed(None, key, error);
             }
             ClientEvent::PullRequestActionDone {
                 key,
@@ -3734,152 +3535,17 @@ impl AppState {
                 summary,
                 merge,
             } => {
-                let was_in_queue = self
-                    .pr_view_mut(&key)
-                    .and_then(|v| v.detail.as_ref())
-                    .is_some_and(|d| d.merge_queue.is_some())
-                    || self
-                        .pull_requests
-                        .iter()
-                        .any(|p| p.key() == key && p.merge_queue.is_some());
-                let pr_number = self
-                    .pr_view_mut(&key)
-                    .map(|v| v.number)
-                    .or_else(|| summary.as_deref().map(|s| s.number));
-                let done = self.pr_view_mut(&key).and_then(|v| v.action_busy.take());
-                self.pr_review_answered(&key, None);
-                let mut notice = message;
-                let non_merged_outcome = merge.filter(|o| *o != MergeOutcome::Merged);
-                let enqueued_on_merge = (done.as_deref() == Some("merge")
-                    && summary
-                        .as_deref()
-                        .is_some_and(|s| s.state.eq_ignore_ascii_case("open")))
-                    || non_merged_outcome.is_some();
-                if enqueued_on_merge {
-                    if let Some(outcome) = non_merged_outcome {
-                        self.note_merge_requested(&key, outcome);
-                    } else {
-                        self.pr_after_merge = None;
-                    }
-                    if let Some(sum) = summary.as_deref() {
-                        self.apply_pr_action_summary(&key, sum);
-                        notice = if let Some(mq) = sum.merge_queue.as_ref() {
-                            merge_queue_added_notice(sum.number, mq.position)
-                        } else if sum.auto_merge_enabled == Some(true) {
-                            format!("Enabled auto-merge on PR #{}", sum.number)
-                        } else {
-                            format!("Merge requested for PR #{}", sum.number)
-                        };
-                    }
-                } else {
-                    if let Some(action) = done.as_deref() {
-                        self.finish_pr_action(&key, action);
-                    }
-                    if let Some(sum) = summary.as_deref() {
-                        self.apply_pr_action_summary(&key, sum);
-                        if done.as_deref() == Some("enable-auto-merge")
-                            && let Some(mq) = sum.merge_queue.as_ref()
-                        {
-                            notice = merge_queue_added_notice(sum.number, mq.position);
-                        }
-                    }
-                    if done.as_deref() == Some("disable-auto-merge")
-                        && was_in_queue
-                        && let Some(num) = pr_number
-                    {
-                        notice = format!("Removed PR #{num} from merge queue");
-                    }
-                }
-                self.set_notice_banner(notice);
-                self.note_pr_action_ended(&key, true);
-                let reload = self.pr_view_mut(&key).map(|view| {
-                    if matches!(
-                        done.as_deref(),
-                        Some("merge" | "enable-auto-merge" | "disable-auto-merge")
-                    ) {
-                        view.stack_requested = false;
-                        view.stack_loaded = false;
-                        view.stack_error = None;
-                    }
-                    ClientCommand::LoadPullRequestDetail {
-                        project_id: view.project_id.clone(),
-                        host: view.host.clone(),
-                        repository: view.repository.clone(),
-                        number: view.number,
-                        include_activity: true,
-                        fresh: true,
-                    }
-                });
-                if let Some(reload) = reload {
-                    self.send_live(reload);
-                }
-                if !done.is_some_and(|action| action.contains(':')) {
-                    let project_ids = self.tracked_pr_project_ids();
-                    self.send_live(ClientCommand::LoadPullRequests {
-                        state: "open".to_owned(),
-                        project_id: None,
-                        project_ids,
-                        limit: 99,
-                        cursors: HashMap::new(),
-                        page: 0,
-                        merge: true,
-                        refresh_epoch: 0,
-                    });
-                }
+                self.handle_pr_action_done(None, key, message, summary, merge);
             }
             ClientEvent::PullRequestActionFailed { key, error } => {
-                if let Some(view) = self.pr_view_mut(&key) {
-                    view.action_busy = None;
-                }
-                if self.pr_after_merge.as_ref().is_some_and(|(k, _)| k == &key) {
-                    self.pr_after_merge = None;
-                }
-                self.note_pr_action_ended(&key, false);
-                let (was_review, unsaid) = self.pr_review_answered(&key, Some(&error));
-                if let Some(error) = unsaid {
-                    self.set_error_banner(error);
-                }
-                if was_review {
-                    // It may have failed because of a push that isn't shown yet.
-                    self.recheck_open_pr(&key);
-                }
+                self.handle_pr_action_failed(None, key, error);
             }
             ClientEvent::PullRequestFilesViewedLoaded {
                 key,
                 head_generation,
                 result,
             } => {
-                if let Some(view) = self.pr_view_mut(&key)
-                    && view.head_generation == head_generation
-                {
-                    match result {
-                        Ok(res) => {
-                            let res = *res;
-                            view.viewed_files.clear();
-                            for f in res.files {
-                                if f.state == "viewed" {
-                                    view.viewed_files.insert(f.path);
-                                }
-                            }
-                            // Re-apply any in-flight optimistic user toggles on top of the server read.
-                            for (path, viewed) in &view.pending_viewed_overrides {
-                                if *viewed {
-                                    view.viewed_files.insert(path.clone());
-                                } else {
-                                    view.viewed_files.remove(path);
-                                }
-                            }
-                            for idx in 0..view.diff_state.files().len() {
-                                if view.is_file_viewed(idx) {
-                                    view.diff_state.set_collapsed(idx, true);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            // Older servers without `pullRequests.filesViewed` simply keep local viewed state.
-                        }
-                    }
-                }
+                self.handle_pr_files_viewed_loaded(None, key, head_generation, result);
             }
             ClientEvent::PullRequestFilesViewedSaved {
                 key,
@@ -3887,65 +3553,14 @@ impl AppState {
                 files,
                 result,
             } => {
-                let mut refetch = false;
-                if let Some(view) = self.pr_view_mut(&key)
-                    && view.head_generation == head_generation
-                {
-                    for (path, viewed) in &files {
-                        if view.pending_viewed_overrides.get(path) == Some(viewed) {
-                            view.pending_viewed_overrides.remove(path);
-                        }
-                    }
-                    if result.is_err() {
-                        view.files_viewed_requested = false;
-                        refetch = self.active_pr_view.as_ref().is_some_and(|v| v.key == key);
-                    }
-                }
-                if let Err(err) = result {
-                    let msg = self.humanize_server_error(&err);
-                    self.set_error_banner(msg);
-                    if refetch {
-                        self.ensure_active_pr_files_viewed_loaded();
-                    }
-                }
+                self.handle_pr_files_viewed_saved(None, key, head_generation, files, result);
             }
             ClientEvent::PullRequestReviewGuideLoaded {
                 key,
                 head_generation,
                 result,
             } => {
-                if let Some(view) = self.pr_view_mut(&key)
-                    && view.head_generation == head_generation
-                {
-                    view.review_guide_loading = false;
-                    match result {
-                        Ok(res) => {
-                            let still_running = matches!(
-                                res.run,
-                                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
-                            );
-                            view.review_guide = Some(*res);
-                            view.review_guide_error = None;
-                            if still_running {
-                                let delay_secs = if view.review_guide_poll_attempts < 5 {
-                                    2
-                                } else {
-                                    4
-                                };
-                                view.review_guide_next_poll = Some(
-                                    Instant::now() + std::time::Duration::from_secs(delay_secs),
-                                );
-                            } else {
-                                view.review_guide_next_poll = None;
-                                view.review_guide_poll_attempts = 0;
-                            }
-                        }
-                        Err(err) => {
-                            view.review_guide_error = Some(err);
-                            view.review_guide_next_poll = None;
-                        }
-                    }
-                }
+                self.handle_pr_review_guide_loaded(None, key, head_generation, result);
             }
             ClientEvent::PullRequestArtifactsLoaded {
                 key,
@@ -3953,32 +3568,7 @@ impl AppState {
                 head_generation,
                 result,
             } => {
-                if let Some(view) = self.pr_view_mut(&key)
-                    && view.head_generation == head_generation
-                {
-                    view.artifacts_loading = false;
-                    match result {
-                        Ok(res) => {
-                            let res = *res;
-                            view.artifacts_page = page;
-                            view.artifacts_error = None;
-                            if page <= 1 {
-                                view.artifacts = Some(res);
-                            } else if let Some(existing) = view.artifacts.as_mut() {
-                                existing.items.extend(res.items);
-                                existing.has_next_page = res.has_next_page;
-                                if res.html.is_some() {
-                                    existing.html = res.html;
-                                }
-                            } else {
-                                view.artifacts = Some(res);
-                            }
-                        }
-                        Err(err) => {
-                            view.artifacts_error = Some(err);
-                        }
-                    }
-                }
+                self.handle_pr_artifacts_loaded(None, key, page, head_generation, result);
             }
             ClientEvent::IssuesLoaded {
                 result: res,
@@ -4317,6 +3907,772 @@ impl AppState {
             && prev.updated_at == incoming.updated_at
         {
             incoming.checks_state = prev.checks_state.clone();
+        }
+    }
+
+    pub(super) fn handle_pr_summary_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        summary: PullRequestEntry,
+    ) {
+        let apply_to_list = |list: &mut crate::tracked::TrackedVec<PullRequestEntry>| {
+            for entry in list.iter_mut() {
+                if entry.number == summary.number
+                    && entry.repository.eq_ignore_ascii_case(&summary.repository)
+                {
+                    if is_stale_pr_update(
+                        &entry.state,
+                        &entry.updated_at,
+                        &summary.state,
+                        &summary.updated_at,
+                    ) {
+                        continue;
+                    }
+                    if !summary.title.is_empty() {
+                        entry.title = summary.title.clone();
+                    }
+                    if !summary.url.is_empty() {
+                        entry.url = summary.url.clone();
+                    }
+                    if !summary.state.is_empty() {
+                        entry.state = summary.state.clone();
+                    }
+                    entry.is_draft = summary.is_draft;
+                    if summary.author.is_some() {
+                        entry.author = summary.author.clone();
+                    }
+                    if !summary.head_branch.is_empty() {
+                        entry.head_branch = summary.head_branch.clone();
+                    }
+                    if !summary.base_branch.is_empty() {
+                        entry.base_branch = summary.base_branch.clone();
+                    }
+                    if summary.checks_state.is_some() {
+                        entry.checks_state = summary.checks_state.clone();
+                    }
+                    entry.review_decision = summary.review_decision.clone();
+                    if !summary.mergeability.is_empty()
+                        && (!summary.mergeability.eq_ignore_ascii_case("unknown")
+                            || entry.mergeability.is_empty())
+                    {
+                        entry.mergeability = summary.mergeability.clone();
+                    }
+                    if summary.rebase_required.is_some() {
+                        entry.rebase_required = summary.rebase_required;
+                    }
+                    if summary.stack.is_some() {
+                        entry.stack = summary.stack.clone();
+                    }
+                    if summary.additions > 0 || summary.deletions > 0 {
+                        entry.additions = summary.additions;
+                        entry.deletions = summary.deletions;
+                    }
+                    if summary.state.eq_ignore_ascii_case("open") {
+                        if summary.auto_merge_enabled.is_some() {
+                            entry.auto_merge_enabled = summary.auto_merge_enabled;
+                        }
+                        if summary.auto_merge_method.is_some() {
+                            entry.auto_merge_method = summary.auto_merge_method.clone();
+                        }
+                        entry.merge_queue = summary.merge_queue.clone();
+                    } else {
+                        entry.auto_merge_enabled = Some(false);
+                        entry.auto_merge_method = None;
+                        entry.merge_queue = None;
+                    }
+                    if !summary.updated_at.is_empty() {
+                        entry.updated_at = summary.updated_at.clone();
+                    }
+                }
+            }
+        };
+        if self.is_focused_env(env_id) {
+            apply_to_list(&mut self.pull_requests);
+            sync_pr_entry_to_threads(&mut self.threads, &mut self.archived_threads, &summary);
+        } else if let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+        {
+            apply_to_list(&mut server.live.pull_requests);
+            sync_pr_entry_to_threads(
+                &mut server.threads,
+                &mut server.live.archived_threads,
+                &summary,
+            );
+        }
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
+            && !summary.state.is_empty()
+        {
+            let stale = view.detail.as_ref().is_some_and(|old| {
+                is_stale_pr_update(&old.state, &old.updated_at, &summary.state, &summary.updated_at)
+            });
+            if !stale {
+                view.fallback_state = Some(summary.state.clone());
+                if !summary.title.is_empty() {
+                    view.fallback_title = Some(summary.title.clone());
+                }
+                if let Some(d) = view.detail.as_mut() {
+                    d.state = summary.state.clone();
+                    d.is_draft = summary.is_draft;
+                    if !summary.title.is_empty() {
+                        d.title = summary.title.clone();
+                    }
+                    d.review_decision = summary.review_decision.clone();
+                    if !summary.mergeability.is_empty()
+                        && (!summary.mergeability.eq_ignore_ascii_case("unknown")
+                            || d.mergeability.is_empty())
+                    {
+                        d.mergeability = summary.mergeability.clone();
+                    }
+                    if summary.state.eq_ignore_ascii_case("open") {
+                        if summary.auto_merge_enabled.is_some() {
+                            d.auto_merge_enabled = summary.auto_merge_enabled;
+                        }
+                        if summary.auto_merge_method.is_some() {
+                            d.auto_merge_method = summary.auto_merge_method.clone();
+                        }
+                        d.merge_queue = summary.merge_queue.as_deref().cloned();
+                    } else {
+                        d.auto_merge_enabled = Some(false);
+                        d.auto_merge_method = None;
+                        d.merge_queue = None;
+                    }
+                    if !summary.updated_at.is_empty() {
+                        d.updated_at = summary.updated_at.clone();
+                    }
+                }
+            }
+        }
+        if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
+            self.reconcile_pr_merge_ui();
+        }
+    }
+
+    pub(super) fn handle_pr_detail_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        detail: crate::protocol::PullRequestDetail,
+    ) {
+        if self.pr_page_detail_refresh_key.as_deref() == Some(key.as_str()) {
+            self.pr_page_detail_refresh_key = None;
+        }
+        let fresh_checks_state = PullRequestCheck::overall(&detail.checks).map(str::to_owned);
+        let apply_detail_to_env = |prs: &mut crate::tracked::TrackedVec<PullRequestEntry>,
+                                   threads: &mut [ThreadShell],
+                                   archived: &mut [ThreadShell]| {
+            for entry in prs.iter_mut() {
+                if entry.number == detail.number
+                    && entry.repository.eq_ignore_ascii_case(&detail.repository)
+                {
+                    if is_stale_pr_update(
+                        &entry.state,
+                        &entry.updated_at,
+                        &detail.state,
+                        &detail.updated_at,
+                    ) {
+                        continue;
+                    }
+                    if !detail.title.is_empty() {
+                        entry.title = detail.title.clone();
+                    }
+                    if !detail.url.is_empty() {
+                        entry.url = detail.url.clone();
+                    }
+                    if !detail.state.is_empty() {
+                        entry.state = detail.state.clone();
+                    }
+                    entry.is_draft = detail.is_draft;
+                    if detail.author.is_some() {
+                        entry.author = detail.author.clone().map(Box::new);
+                    }
+                    if !detail.head_branch.is_empty() {
+                        entry.head_branch = detail.head_branch.clone();
+                    }
+                    if !detail.base_branch.is_empty() {
+                        entry.base_branch = detail.base_branch.clone();
+                    }
+                    if fresh_checks_state.is_some() {
+                        entry.checks_state = fresh_checks_state.clone();
+                    }
+                    entry.review_decision = detail.review_decision.clone();
+                    if !detail.mergeability.is_empty()
+                        && (!detail.mergeability.eq_ignore_ascii_case("unknown")
+                            || entry.mergeability.is_empty())
+                    {
+                        entry.mergeability = detail.mergeability.clone();
+                    }
+                    if entry.created_at.is_empty() && !detail.created_at.is_empty() {
+                        entry.created_at = detail.created_at.clone();
+                    }
+                    entry.rebase_required = detail.rebase_required;
+                    if detail.stack.is_some() {
+                        entry.stack = detail.stack.clone().map(Box::new);
+                    }
+                    entry.additions = detail.additions as u32;
+                    entry.deletions = detail.deletions as u32;
+                    if detail.state.eq_ignore_ascii_case("open") {
+                        if detail.auto_merge_enabled.is_some() {
+                            entry.auto_merge_enabled = detail.auto_merge_enabled;
+                        }
+                        entry.auto_merge_method = detail.auto_merge_method.clone();
+                        entry.merge_queue = detail.merge_queue.clone().map(Box::new);
+                    } else {
+                        entry.auto_merge_enabled = Some(false);
+                        entry.auto_merge_method = None;
+                        entry.merge_queue = None;
+                    }
+                    if !detail.updated_at.is_empty() {
+                        entry.updated_at = detail.updated_at.clone();
+                    }
+                }
+            }
+            for thr in threads.iter_mut().chain(archived.iter_mut()) {
+                for link in &mut thr.pull_requests {
+                    if link.number == detail.number
+                        && link.repository.eq_ignore_ascii_case(&detail.repository)
+                    {
+                        let snap = link.snapshot.get_or_insert_with(Default::default);
+                        if !detail.state.is_empty() {
+                            snap.state = Some(detail.state.clone());
+                        }
+                        if !detail.title.is_empty() {
+                            snap.title = Some(detail.title.clone());
+                        }
+                        if !detail.head_branch.is_empty() {
+                            snap.head_branch = Some(detail.head_branch.clone());
+                        }
+                        if !detail.base_branch.is_empty() {
+                            snap.base_branch = Some(detail.base_branch.clone());
+                        }
+                        snap.is_draft = Some(detail.is_draft);
+                        snap.additions = Some(detail.additions);
+                        snap.deletions = Some(detail.deletions);
+                        snap.changed_files = Some(detail.changed_files);
+                        snap.review_decision = detail.review_decision.clone();
+                        if fresh_checks_state.is_some() {
+                            snap.checks_state = fresh_checks_state.clone();
+                        }
+                        if !detail.mergeability.is_empty() {
+                            snap.mergeability = Some(detail.mergeability.clone());
+                        }
+                    }
+                }
+            }
+        };
+        if self.is_focused_env(env_id) {
+            apply_detail_to_env(
+                &mut self.pull_requests,
+                &mut self.threads,
+                &mut self.archived_threads,
+            );
+        } else if let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+        {
+            apply_detail_to_env(
+                &mut server.live.pull_requests,
+                &mut server.threads,
+                &mut server.live.archived_threads,
+            );
+        }
+        let preview_seed = super::panels::pr_preview_from_detail(&detail);
+        self.cache_pr_link_preview(key.clone(), preview_seed);
+        self.pr_link_preview_in_flight.remove(&key);
+        self.pr_link_preview_failed.remove(&key);
+        let mut fetch_stack: Option<ClientCommand> = None;
+        let mut reload_diff_for_active = false;
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.loading = false;
+            view.error = None;
+            let stale_for_view = view.detail.as_ref().is_some_and(|old| {
+                is_stale_pr_update(&old.state, &old.updated_at, &detail.state, &detail.updated_at)
+            });
+            if !stale_for_view {
+                if !detail.url.is_empty() {
+                    view.url = detail.url.clone();
+                }
+                let pushed = view
+                    .detail
+                    .as_ref()
+                    .is_some_and(|old| old.head_sha.is_some() && old.head_sha != detail.head_sha);
+                let supports_stacks = detail
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|c| c.stacks == Some(true));
+                let armed_method = detail.auto_merge_method.clone();
+                view.detail = Some(detail);
+                if let Some(method) = armed_method
+                    && view.allowed_merge_methods().iter().any(|m| m == &method)
+                {
+                    view.merge_method = method;
+                }
+                if supports_stacks && (pushed || !view.stack_requested) {
+                    view.stack_requested = true;
+                    if pushed {
+                        view.stack_loaded = false;
+                        view.stack_error = None;
+                    }
+                    if !view.project_id.is_empty() && !view.repository.is_empty() {
+                        fetch_stack = Some(ClientCommand::LoadPullRequestStack {
+                            project_id: view.project_id.clone(),
+                            host: view.host.clone(),
+                            repository: view.repository.clone(),
+                            number: view.number,
+                        });
+                    }
+                }
+                if pushed {
+                    view.bump_head_generation();
+                }
+                if pushed && view.diff.is_some() {
+                    view.drop_diff();
+                    reload_diff_for_active = true;
+                }
+            }
+        }
+        if reload_diff_for_active
+            && self
+                .active_pr_view
+                .as_ref()
+                .is_some_and(|v| v.key == key && self.same_view_env(v.environment_id.as_deref(), env_id))
+        {
+            self.ensure_active_pr_diff_loaded();
+        }
+        if let Some(cmd) = fetch_stack {
+            self.send_to_pr_env(env_id, cmd);
+        }
+        if self.env_review_guides_enabled(env_id)
+            && self
+                .active_pr_view
+                .as_ref()
+                .is_some_and(|v| v.key == key && self.same_view_env(v.environment_id.as_deref(), env_id))
+        {
+            self.ensure_active_pr_review_guide_loaded();
+        }
+        self.reconcile_pr_merge_ui();
+    }
+
+    pub(super) fn handle_pr_detail_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        if self.pr_page_detail_refresh_key.as_deref() == Some(key.as_str()) {
+            self.pr_page_detail_refresh_key = None;
+        }
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.loading = false;
+            view.error = Some(error);
+        }
+    }
+
+    pub(super) fn handle_pr_stack_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        stack: Option<crate::protocol::PullRequestStack>,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.stack_requested = true;
+            view.stack_loaded = true;
+            view.stack_error = None;
+            view.stack = stack;
+        }
+        self.reconcile_pr_merge_ui();
+    }
+
+    pub(super) fn handle_pr_stack_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.stack_requested = false;
+            view.stack_loaded = false;
+            view.stack_error = Some(error);
+        }
+    }
+
+    pub(super) fn handle_pr_activity_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        activity: crate::protocol::PullRequestActivity,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.activity = Some(activity);
+            view.activity_requested = true;
+            view.activity_error = None;
+        }
+        self.place_pr_comments(&key);
+    }
+
+    pub(super) fn handle_pr_activity_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.activity_requested = false;
+            view.activity_error = Some(error);
+        }
+    }
+
+    pub(super) fn handle_pr_diff_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        diff: crate::protocol::PullRequestDiffResult,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            let mut parsed = parse_diff(&diff.patch);
+            crate::ui::diff_view::trim_diff_word_changes(&mut parsed);
+            let mut next = DiffState::new(parsed);
+            for i in 0..next.files().len() {
+                next.set_collapsed(i, true);
+            }
+            let valid_paths: HashSet<String> =
+                next.files().iter().map(|f| f.path().to_owned()).collect();
+            view.viewed_files.retain(|p| valid_paths.contains(p));
+            view.diff_state = next;
+            view.diff = Some(PrDiffMeta {
+                truncated: diff.truncated,
+                has_more: diff.next_cursor.is_some(),
+            });
+            view.diff_error = None;
+        }
+        self.check_line_comments(&key);
+        self.place_pr_comments(&key);
+    }
+
+    pub(super) fn handle_pr_diff_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.diff_requested = false;
+            view.diff_error = Some(error);
+        }
+    }
+
+    pub(super) fn handle_pr_action_done(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        message: String,
+        summary: Option<Box<PullRequestEntry>>,
+        merge: Option<MergeOutcome>,
+    ) {
+        let was_in_queue = self
+            .pr_view_for_env_mut(env_id, &key)
+            .and_then(|v| v.detail.as_ref())
+            .is_some_and(|d| d.merge_queue.is_some())
+            || self
+                .pull_requests_for_env(env_id)
+                .iter()
+                .any(|p| p.key() == key && p.merge_queue.is_some());
+        let pr_number = self
+            .pr_view_for_env_mut(env_id, &key)
+            .map(|v| v.number)
+            .or_else(|| summary.as_deref().map(|s| s.number));
+        let done = self
+            .pr_view_for_env_mut(env_id, &key)
+            .and_then(|v| v.action_busy.take());
+        self.pr_review_answered(&key, None);
+        let mut notice = message;
+        let non_merged_outcome = merge.filter(|o| *o != MergeOutcome::Merged);
+        let enqueued_on_merge = (done.as_deref() == Some("merge")
+            && summary
+                .as_deref()
+                .is_some_and(|s| s.state.eq_ignore_ascii_case("open")))
+            || non_merged_outcome.is_some();
+        if enqueued_on_merge {
+            if let Some(outcome) = non_merged_outcome {
+                self.note_merge_requested(&key, outcome);
+            } else {
+                self.pr_after_merge = None;
+            }
+            if let Some(sum) = summary.as_deref() {
+                self.apply_pr_action_summary(&key, sum);
+                notice = if let Some(mq) = sum.merge_queue.as_ref() {
+                    merge_queue_added_notice(sum.number, mq.position)
+                } else if sum.auto_merge_enabled == Some(true) {
+                    format!("Enabled auto-merge on PR #{}", sum.number)
+                } else {
+                    format!("Merge requested for PR #{}", sum.number)
+                };
+            }
+        } else {
+            if let Some(action) = done.as_deref() {
+                self.finish_pr_action(&key, action);
+            }
+            if let Some(sum) = summary.as_deref() {
+                self.apply_pr_action_summary(&key, sum);
+                if done.as_deref() == Some("enable-auto-merge")
+                    && let Some(mq) = sum.merge_queue.as_ref()
+                {
+                    notice = merge_queue_added_notice(sum.number, mq.position);
+                }
+            }
+            if done.as_deref() == Some("disable-auto-merge")
+                && was_in_queue
+                && let Some(num) = pr_number
+            {
+                notice = format!("Removed PR #{num} from merge queue");
+            }
+        }
+        self.set_notice_banner(notice);
+        self.note_pr_action_ended(&key, true);
+        let reload = self.pr_view_for_env_mut(env_id, &key).map(|view| {
+            if matches!(
+                done.as_deref(),
+                Some("merge" | "enable-auto-merge" | "disable-auto-merge")
+            ) {
+                view.stack_requested = false;
+                view.stack_loaded = false;
+                view.stack_error = None;
+            }
+            ClientCommand::LoadPullRequestDetail {
+                project_id: view.project_id.clone(),
+                host: view.host.clone(),
+                repository: view.repository.clone(),
+                number: view.number,
+                include_activity: true,
+                fresh: true,
+            }
+        });
+        if let Some(reload) = reload {
+            self.send_to_pr_env(env_id, reload);
+        }
+        if !done.is_some_and(|action| action.contains(':')) {
+            let project_ids = match env_id {
+                Some(eid) if !self.is_focused_env(Some(eid)) => self.tracked_pr_project_ids_in_env(eid),
+                _ => self.tracked_pr_project_ids(),
+            };
+            self.send_to_pr_env(
+                env_id,
+                ClientCommand::LoadPullRequests {
+                    state: "open".to_owned(),
+                    project_id: None,
+                    project_ids,
+                    limit: 99,
+                    cursors: HashMap::new(),
+                    page: 0,
+                    merge: true,
+                    refresh_epoch: 0,
+                },
+            );
+        }
+    }
+
+    pub(super) fn handle_pr_action_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
+            view.action_busy = None;
+        }
+        if self.pr_after_merge.as_ref().is_some_and(|(k, _)| k == &key) {
+            self.pr_after_merge = None;
+        }
+        self.note_pr_action_ended(&key, false);
+        let (was_review, unsaid) = self.pr_review_answered(&key, Some(&error));
+        if let Some(error) = unsaid {
+            self.set_error_banner(error);
+        }
+        if was_review {
+            // It may have failed because of a push that isn't shown yet.
+            self.recheck_open_pr(&key);
+        }
+    }
+
+    pub(super) fn handle_pr_files_viewed_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        head_generation: u64,
+        result: Result<Box<crate::protocol::PullRequestFilesViewedResult>, String>,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
+            && view.head_generation == head_generation
+        {
+            match result {
+                Ok(res) => {
+                    let res = *res;
+                    view.viewed_files.clear();
+                    for f in res.files {
+                        if f.state == "viewed" {
+                            view.viewed_files.insert(f.path);
+                        }
+                    }
+                    // Re-apply any in-flight optimistic user toggles on top of the server read.
+                    for (path, viewed) in &view.pending_viewed_overrides {
+                        if *viewed {
+                            view.viewed_files.insert(path.clone());
+                        } else {
+                            view.viewed_files.remove(path);
+                        }
+                    }
+                    for idx in 0..view.diff_state.files().len() {
+                        if view.is_file_viewed(idx) {
+                            view.diff_state.set_collapsed(idx, true);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Older servers without `pullRequests.filesViewed` simply keep local viewed state.
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_pr_files_viewed_saved(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        head_generation: u64,
+        files: Vec<(String, bool)>,
+        result: Result<(), String>,
+    ) {
+        let mut refetch = false;
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
+            && view.head_generation == head_generation
+        {
+            for (path, viewed) in &files {
+                if view.pending_viewed_overrides.get(path) == Some(viewed) {
+                    view.pending_viewed_overrides.remove(path);
+                }
+            }
+            if result.is_err() {
+                view.files_viewed_requested = false;
+                refetch = self.active_pr_view.as_ref().is_some_and(|v| v.key == key);
+            }
+        }
+        if let Err(err) = result {
+            let msg = self.humanize_server_error(&err);
+            self.set_error_banner(msg);
+            if refetch {
+                self.ensure_active_pr_files_viewed_loaded();
+            }
+        }
+    }
+
+    pub(super) fn handle_pr_review_guide_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        head_generation: u64,
+        result: Result<Box<crate::protocol::PullRequestReviewGuideResult>, String>,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
+            && view.head_generation == head_generation
+        {
+            view.review_guide_loading = false;
+            match result {
+                Ok(res) => {
+                    let still_running = matches!(
+                        res.run,
+                        Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+                    );
+                    view.review_guide = Some(*res);
+                    view.review_guide_error = None;
+                    if still_running {
+                        let delay_secs = if view.review_guide_poll_attempts < 5 {
+                            2
+                        } else {
+                            4
+                        };
+                        view.review_guide_next_poll = Some(
+                            Instant::now() + std::time::Duration::from_secs(delay_secs),
+                        );
+                    } else {
+                        view.review_guide_next_poll = None;
+                        view.review_guide_poll_attempts = 0;
+                    }
+                }
+                Err(err) => {
+                    view.review_guide_error = Some(err);
+                    view.review_guide_next_poll = None;
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_pr_artifacts_loaded(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        page: u32,
+        head_generation: u64,
+        result: Result<Box<crate::protocol::PullRequestArtifacts>, String>,
+    ) {
+        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
+            && view.head_generation == head_generation
+        {
+            view.artifacts_loading = false;
+            match result {
+                Ok(res) => {
+                    let res = *res;
+                    view.artifacts_page = page;
+                    view.artifacts_error = None;
+                    if page <= 1 {
+                        view.artifacts = Some(res);
+                    } else if let Some(existing) = view.artifacts.as_mut() {
+                        existing.items.extend(res.items);
+                        existing.has_next_page = res.has_next_page;
+                        if res.html.is_some() {
+                            existing.html = res.html;
+                        }
+                    } else {
+                        view.artifacts = Some(res);
+                    }
+                }
+                Err(err) => {
+                    view.artifacts_error = Some(err);
+                }
+            }
+        }
+    }
+}
+
+/// Syncs a fresh `PullRequestEntry` (from `pullRequests.list` or `pullRequests.summary`) into every
+/// matching thread link snapshot so the Thread Workspace Card, Linked Pull Requests panel, and
+/// sidebar PR badges never stay stuck on stale open/failing snapshots after a PR merges or updates.
+pub(super) fn sync_pr_entry_to_threads(
+    threads: &mut [ThreadShell],
+    archived: &mut [ThreadShell],
+    entry: &PullRequestEntry,
+) {
+    if entry.number == 0 || entry.repository.is_empty() {
+        return;
+    }
+    for thr in threads.iter_mut().chain(archived.iter_mut()) {
+        for link in &mut thr.pull_requests {
+            if link.number == entry.number
+                && link.repository.eq_ignore_ascii_case(&entry.repository)
+            {
+                let snap = link.snapshot.get_or_insert_with(Default::default);
+                // Never regress a merged snapshot back to open/closed.
+                if snap
+                    .state
+                    .as_deref()
+                    .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                    && !entry.state.eq_ignore_ascii_case("merged")
+                {
+                    continue;
+                }
+                if !entry.state.is_empty() {
+                    snap.state = Some(entry.state.clone());
+                }
+                if !entry.title.is_empty() {
+                    snap.title = Some(entry.title.clone());
+                }
+                if !entry.head_branch.is_empty() {
+                    snap.head_branch = Some(entry.head_branch.clone());
+                }
+                if !entry.base_branch.is_empty() {
+                    snap.base_branch = Some(entry.base_branch.clone());
+                }
+                snap.is_draft = Some(entry.is_draft);
+                if entry.additions > 0 || entry.deletions > 0 {
+                    snap.additions = Some(entry.additions as usize);
+                    snap.deletions = Some(entry.deletions as usize);
+                }
+                if entry.review_decision.is_some() || !entry.state.eq_ignore_ascii_case("open") {
+                    snap.review_decision = entry.review_decision.clone();
+                }
+                if entry.checks_state.is_some() {
+                    snap.checks_state = entry.checks_state.clone();
+                }
+                if !entry.mergeability.is_empty()
+                    && (!entry.mergeability.eq_ignore_ascii_case("unknown")
+                        || snap.mergeability.is_none())
+                {
+                    snap.mergeability = Some(entry.mergeability.clone());
+                }
+            }
         }
     }
 }

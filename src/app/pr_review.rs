@@ -580,6 +580,7 @@ impl AppState {
                 body: comment.body.text.trim().to_owned(),
             })
             .collect();
+        let env_id = view.environment_id.clone();
         let review = ClientCommand::SubmitPullRequestReview {
             project_id: view.project_id.clone(),
             host: view.host.clone(),
@@ -593,12 +594,12 @@ impl AppState {
         if let Some(dialog) = self.pr_reviews.dialog.as_mut() {
             dialog.error = None;
         }
-        if self.send_live(review) {
+        if self.send_to_pr_env(env_id.as_deref(), review) {
             self.pr_reviews.sending.insert(plan.key.clone());
             if let Some(view) = self.pr_view_mut(&plan.key) {
                 view.action_busy = Some(BUSY.to_owned());
             }
-        } else if !self.connection.is_live() {
+        } else if !self.env_is_live(env_id.as_deref()) {
             let decision = match plan.verdict {
                 ReviewVerdict::Approve => Some("approved"),
                 ReviewVerdict::RequestChanges => Some("changes-requested"),
@@ -702,7 +703,8 @@ impl AppState {
     }
 
     fn set_pr_open(&mut self, key: &str, open: bool) {
-        let live = self.connection.is_live();
+        let env_id = self.pr_view(key).and_then(|v| v.environment_id.clone());
+        let live = self.env_is_live(env_id.as_deref());
         let Some(view) = self.pr_view_mut(key).filter(|view| view.action_busy.is_none()) else {
             return;
         };
@@ -727,6 +729,6 @@ impl AppState {
             stack_number: None,
             expected_stack_heads: None,
         };
-        self.send_live(command);
+        self.send_to_pr_env(env_id.as_deref(), command);
     }
 }

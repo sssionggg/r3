@@ -375,3 +375,29 @@ fn the_model_pickers_columns_line_up() {
     let rows = ["model-picker-providers", "model-picker-list", "model-picker-effort-list"].map(first_row);
     assert!(rows.iter().all(|row| *row == rows[0]), "{rows:?}");
 }
+
+#[test]
+fn clicking_toolbar_project_breadcrumb_starts_new_draft_thread_in_project() {
+    let mut rt = runtime(AppState::new_with_fixtures());
+    let original_tid = rt.state.selected_thread.clone().expect("active thread");
+    let expected_pid = rt
+        .state
+        .active_thread()
+        .expect("active thread shell")
+        .project_id
+        .clone();
+
+    assert!(rt.find("toolbar-proj-btn").is_some());
+    rt.click("toolbar-proj-name");
+    settle(&mut rt);
+
+    let new_tid = rt.state.selected_thread.clone().expect("draft thread selected");
+    assert_ne!(new_tid, original_tid, "clicking project breadcrumb must open a new thread");
+    assert!(rt.state.draft_threads.contains(&new_tid), "new thread is a draft");
+    assert_eq!(
+        rt.state.active_thread().map(|t| t.project_id.as_str()),
+        Some(expected_pid.as_str()),
+        "new draft thread must belong to the clicked breadcrumb project"
+    );
+    assert!(rt.state.composer.focused, "composer should be focused for the new thread");
+}

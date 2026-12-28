@@ -200,7 +200,8 @@ fn actions(s: &AppState, issue: &IssueEntry, view: &IssueView, can_operate: bool
         .is_some_and(|b| b == format!("state:{}", view.key));
     let any_busy = s.issue_action_busy.is_some();
     let linked = s.issue_linked_threads.get(&view.key);
-    let can_link_active = s.connection.is_live()
+    let can_link_active = s.is_focused_env(view.environment_id.as_deref())
+        && s.connection.is_live()
         && can_operate
         && !issue.host.trim().is_empty()
         && s.selected_thread
@@ -324,7 +325,11 @@ fn header(s: &AppState, view: &IssueView, issue: &IssueEntry, w: f32, k: &Kit) -
                 .truncate(),
         );
 
-    let (_, project) = s.resolved_issue_project(issue);
+    let eid = view
+        .environment_id
+        .as_deref()
+        .unwrap_or(&s.environment.environment_id);
+    let (_, project) = s.resolved_issue_project_in_env(eid, issue);
     let mut place = vec![project];
     place.push(tracker_name(&issue.tracker));
     if !place[0].eq_ignore_ascii_case(&issue.scope) {
@@ -356,8 +361,9 @@ fn header(s: &AppState, view: &IssueView, issue: &IssueEntry, w: f32, k: &Kit) -
             k,
         ));
     }
+    let env_id = view.environment_id.as_deref();
     if let Some(threads) = s.issue_linked_threads.get(&view.key).filter(|t| !t.is_empty()) {
-        let can_operate = s.can("orchestration:operate");
+        let can_operate = s.env_can(env_id, "orchestration:operate");
         let pills = threads.iter().map(|t| linked_thread_pill(t, can_operate, k));
         facts = facts.child(fact(
             "Threads",
@@ -366,7 +372,7 @@ fn header(s: &AppState, view: &IssueView, issue: &IssueEntry, w: f32, k: &Kit) -
         ));
     }
 
-    let buttons = actions(s, issue, view, s.can("orchestration:operate"), k);
+    let buttons = actions(s, issue, view, s.env_can(env_id, "orchestration:operate"), k);
     let top = if w < STACKED_HEADER_W {
         col().w_full().gap(8.0).child(title.w_full()).child(meta).child(buttons.w_full().flex_wrap())
     } else {
@@ -595,7 +601,7 @@ pub(crate) fn pane(s: &AppState, w: f32, k: &Kit) -> El {
     let c = &k.c;
     let pane = col().key("issue-detail").grow(1.0).shrink().min_w(0.0).h_full().min_h(0.0);
     let (Some(view), Some(issue)) = (s.issue_view.as_ref(), s.open_issue_entry()) else {
-        return if s.issues.is_empty() {
+        return if !s.any_env_has_issues() {
             pane
         } else {
             pane.center().child(
