@@ -2980,3 +2980,95 @@ fn fetch_asset_commands_emit_failure_when_worker_disconnected() {
         "FetchAssetImage while disconnected must emit AssetImageFailed instead of dropping silently"
     );
 }
+
+#[test]
+fn asset_download_retries_after_dropped_connection_and_formats_errors_without_leaking_tokens() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. First TCP connection closes immediately without a response (simulating a stale
+    // keep-alive socket reset); the second attempt on a fresh non-pooled socket must succeed.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test asset listener");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let n = hits_server.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut req_buf);
+            if n == 0 {
+                // Drop connection immediately with no HTTP response.
+                drop(stream);
+            } else {
+                let body = b"<!doctype html><h1>Latency Report</h1>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        }
+    });
+
+    let agent = super::http::build_http_agent(2, 5);
+    let spec = super::dispatch::AssetDownloadSpec {
+        timeout_secs: 5,
+        max_bytes: 1024 * 1024,
+        invalid_url_err: "bad url",
+        empty_err: "empty",
+        too_large_err: "too large",
+        priority: true,
+    };
+    let url = format!("http://{addr}/api/assets/eyJ2ZXJzaW9uIjoxfQ.sig123/report.html");
+    let bytes = super::dispatch::fetch_asset_bytes(&agent, &SessionAuth::None, &url, spec, &|| false)
+        .expect("asset download must recover from first-attempt connection drop");
+    assert_eq!(bytes, b"<!doctype html><h1>Latency Report</h1>");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let _ = server.join();
+
+    // 2. Non-retryable HTTP 404 fails cleanly without echoing the signed `/api/assets/<token>` URL.
+    let listener_404 = TcpListener::bind("127.0.0.1:0").expect("bind 404 listener");
+    let addr_404 = listener_404.local_addr().expect("404 addr");
+    let hits_404 = Arc::new(AtomicUsize::new(0));
+    let hits_404_srv = Arc::clone(&hits_404);
+    let server_404 = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_404.accept() {
+            hits_404_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
+            );
+        }
+    });
+    let spec_404 = super::dispatch::AssetDownloadSpec {
+        timeout_secs: 5,
+        max_bytes: 1024 * 1024,
+        invalid_url_err: "bad url",
+        empty_err: "empty",
+        too_large_err: "too large",
+        priority: true,
+    };
+    let url_404 = format!("http://{addr_404}/api/assets/eyJ2ZXJzaW9uIjoxfQ.secretSig/report.html");
+    let err = super::dispatch::fetch_asset_bytes(
+        &agent,
+        &SessionAuth::None,
+        &url_404,
+        spec_404,
+        &|| false,
+    )
+    .expect_err("404 must return error");
+    assert_eq!(hits_404.load(Ordering::SeqCst), 1, "404 must not be retried");
+    assert!(err.contains("HTTP 404"), "expected concise HTTP status, got: {err}");
+    assert!(!err.contains("eyJ2ZXJzaW9u"), "signed asset token leaked: {err}");
+    assert!(!err.contains("secretSig"), "signed asset signature leaked: {err}");
+    let _ = server_404.join();
+}

@@ -30,7 +30,10 @@ use crate::protocol::{
 };
 use crate::storage::save_cached_server_config;
 
-use super::http::{apply_http_auth, fetch_shell, fetch_thread, now_epoch_ms, read_http_error};
+use super::http::{
+    apply_http_auth, build_fresh_http_agent, fetch_shell, fetch_thread, now_epoch_ms,
+    read_http_error,
+};
 use super::outbox::SendFailure;
 use super::worker::load_and_subscribe_thread;
 use super::{
@@ -691,13 +694,13 @@ fn extract_filesystem_browse_error(exit: &Value) -> FilesystemBrowseErrorInfo {
     }
 }
 
-struct AssetDownloadSpec {
-    timeout_secs: u64,
-    max_bytes: u64,
-    invalid_url_err: &'static str,
-    empty_err: &'static str,
-    too_large_err: &'static str,
-    priority: bool,
+pub(super) struct AssetDownloadSpec {
+    pub(super) timeout_secs: u64,
+    pub(super) max_bytes: u64,
+    pub(super) invalid_url_err: &'static str,
+    pub(super) empty_err: &'static str,
+    pub(super) too_large_err: &'static str,
+    pub(super) priority: bool,
 }
 
 const ASSET_DOWNLOAD_WORKERS: usize = 4;
@@ -781,28 +784,14 @@ fn spawn_asset_download(
     let queued = try_enqueue_asset_download_job(spec.priority, || {
         let on_result = on_result.take().expect("job builder runs once");
         Box::new(move || {
-            if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            let stale = || {
+                gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen
+            };
+            if stale() {
                 return;
             }
-            let fetched = (|| -> Result<Vec<u8>, String> {
-                let req = agent
-                    .get(&url)
-                    .timeout(Duration::from_secs(spec.timeout_secs));
-                let authed =
-                    apply_http_auth(req, "GET", &url, &auth).map_err(|e| e.message())?;
-                let resp = authed.call().map_err(|e| e.to_string())?;
-                let mut buf = Vec::new();
-                let mut reader = std::io::Read::take(resp.into_reader(), spec.max_bytes + 1);
-                std::io::Read::read_to_end(&mut reader, &mut buf).map_err(|e| e.to_string())?;
-                if buf.is_empty() {
-                    return Err(spec.empty_err.to_owned());
-                }
-                if (buf.len() as u64) > spec.max_bytes {
-                    return Err(spec.too_large_err.to_owned());
-                }
-                Ok(buf)
-            })();
-            if gen_counter.load(std::sync::atomic::Ordering::Acquire) != expected_gen {
+            let fetched = fetch_asset_bytes(&agent, &auth, &url, spec, &stale);
+            if stale() {
                 return;
             }
             sink_job.emit(on_result(fetched.map_err(|e| redact_sensitive_text(&e))));
@@ -815,6 +804,84 @@ fn spawn_asset_download(
             "Too many asset downloads in flight.".to_owned(),
         )));
     }
+}
+
+pub(super) fn fetch_asset_bytes(
+    session_agent: &ureq::Agent,
+    auth: &super::SessionAuth,
+    url: &str,
+    spec: AssetDownloadSpec,
+    stale: &impl Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    // `ureq` 2.x fails immediately without retrying when a pooled idle socket has been reset
+    // (`server_closed()?` propagates `ECONNRESET`/`ETIMEDOUT` or `BrokenPipe`/`UnexpectedEof`).
+    // Attempt 0 reuses the session agent; attempt 1 immediately redials on a fresh non-pooled
+    // agent; attempt 2 retries once more after a short backoff for transient LAN/server hiccups.
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF_MS: u64 = 250;
+
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        if stale() {
+            return Err("Download cancelled.".to_owned());
+        }
+        if attempt >= 2 {
+            thread::sleep(Duration::from_millis(RETRY_BACKOFF_MS));
+            if stale() {
+                return Err("Download cancelled.".to_owned());
+            }
+        }
+
+        let fresh_agent;
+        let active_agent = if attempt == 0 {
+            session_agent
+        } else {
+            fresh_agent = build_fresh_http_agent(8, spec.timeout_secs);
+            &fresh_agent
+        };
+        let req = active_agent
+            .get(url)
+            .timeout(Duration::from_secs(spec.timeout_secs));
+        let authed = apply_http_auth(req, "GET", url, auth).map_err(|e| e.message())?;
+        match authed.call() {
+            Ok(resp) => {
+                let mut buf = Vec::new();
+                let mut reader = std::io::Read::take(resp.into_reader(), spec.max_bytes + 1);
+                match std::io::Read::read_to_end(&mut reader, &mut buf) {
+                    Ok(_) => {
+                        if buf.is_empty() {
+                            return Err(spec.empty_err.to_owned());
+                        }
+                        if (buf.len() as u64) > spec.max_bytes {
+                            return Err(spec.too_large_err.to_owned());
+                        }
+                        return Ok(buf);
+                    }
+                    Err(io_err) => {
+                        last_err = format!("Network error reading asset: {io_err}");
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            continue;
+                        }
+                        return Err(last_err);
+                    }
+                }
+            }
+            Err(err) => {
+                let retryable = match &err {
+                    ureq::Error::Transport(_) => true,
+                    ureq::Error::Status(code, _) => {
+                        matches!(*code, 408 | 429 | 500 | 502 | 503 | 504)
+                    }
+                };
+                last_err = read_http_error(err);
+                if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 pub(super) fn handle_rpc_success(
