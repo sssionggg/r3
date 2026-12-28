@@ -9,8 +9,8 @@ use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
 use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
-    ICON_CHART, ICON_GEAR, ICON_PR, ICON_SERVER, ICON_THREADS, ICON_ZAP, TabStop as _,
-    icon_tooltip, neutral_selection_fill, num,
+    ICON_CHART, ICON_GEAR, ICON_PR, ICON_THREADS, ICON_ZAP, TabStop as _, icon_tooltip,
+    neutral_selection_fill, num,
 };
 
 pub const RAIL_W: f32 = 52.0;
@@ -88,16 +88,7 @@ fn attention_badge(s: &AppState, beside: Placement, k: &Kit) -> Option<El> {
     ))
 }
 
-/// A small dot on the corner of a tile's icon.
-fn status_dot(color: Color, k: &Kit) -> El {
-    el().absolute(22.0, 21.0)
-        .size(9.0, 9.0)
-        .radius(4.5)
-        .fill(color)
-        .border(1.5, k.c.bg_base)
-}
-
-/// Shared connection-status short label and indicator color for the rail and inspector.
+/// Shared connection-status short label and indicator color for the inspector.
 pub(crate) fn connection_status_look(conn: &ConnectionState, k: &Kit) -> (&'static str, Color) {
     let c = &k.c;
     match conn {
@@ -108,29 +99,6 @@ pub(crate) fn connection_status_look(conn: &ConnectionState, k: &Kit) -> (&'stat
         }
         ConnectionState::Connected { ws_live: true, .. } => ("Connected", c.success.fg),
     }
-}
-
-fn connection_status(s: &AppState, k: &Kit) -> (Color, String) {
-    let (_, color) = connection_status_look(&s.connection, k);
-    let name = match s.environment.label.trim() {
-        "" => "server",
-        label => label,
-    };
-    let live_count = s.live_environment_count();
-    let tooltip = match &s.connection {
-        ConnectionState::Disconnected => "Connect to server".to_owned(),
-        ConnectionState::Connecting(_) => "Connecting to server".to_owned(),
-        ConnectionState::Offline { label, .. } => {
-            let target = if label.trim().is_empty() { name } else { label.as_str() };
-            format!("Offline · Reconnecting to {target}")
-        }
-        ConnectionState::Connected { ws_live: true, .. } if live_count > 1 => {
-            format!("Connected to {live_count} environments ({name} active)")
-        }
-        ConnectionState::Connected { ws_live: true, .. } => format!("Connected to {name}"),
-        ConnectionState::Connected { .. } => format!("Reconnecting to {name}"),
-    };
-    (color, tooltip)
 }
 
 /// How much of the window's left and right edge the rail takes: it is on one of them, or hidden.
@@ -162,15 +130,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
     s.is_thread_list_visible().hash(&mut vh);
     waiting_threads.hash(&mut vh);
     waiting_prs.hash(&mut vh);
-    std::mem::discriminant(&s.connection).hash(&mut vh);
-    match &s.connection {
-        ConnectionState::Offline { label, .. } => label.hash(&mut vh),
-        ConnectionState::Connected { ws_live, .. } => ws_live.hash(&mut vh),
-        ConnectionState::Disconnected | ConnectionState::Connecting(_) => {}
-    }
-    s.environment.label.hash(&mut vh);
-    s.live_environment_count().hash(&mut vh);
-    s.other_servers.rev().hash(&mut vh);
     s.custom.page.hash(&mut vh);
     let ver = vh.finish();
 
@@ -242,21 +201,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
         );
         let prs = with_count(prs, count_badge(waiting_prs, false, k));
 
-        let (dot, connection) = connection_status(s, k);
-        let live_envs = s.live_environment_count();
-        let server_tile = with_count(
-            tile(&ICON_SERVER, &connection, false, k)
-                .child(status_dot(dot, k))
-                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect)),
-            (live_envs > 1).then(|| count_badge(live_envs, false, k)).flatten(),
-        );
-        let server = icon_tooltip(
-            server_tile,
-            "rail-server",
-            connection,
-            Some("⇧⌘,"),
-            beside,
-        );
         let settings = icon_tooltip(
             tile(&ICON_GEAR, "Settings", false, k)
                 .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Settings)),
@@ -286,7 +230,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             .child(page("rail-usage", &ICON_CHART, "Usage", "⌘4", WorkspaceTab::Usage))
             .children(custom::place::page_tiles(s, k))
             .child(el().key("rail-spacer-drag").w_full().grow(1.0).window_drag())
-            .child(server)
             .child(settings)
     })
 }

@@ -8,7 +8,6 @@ rail-shell
    rail-automations
    rail-usage
    rail-spacer-drag
-   rail-server
    rail-settings
   rail-div
   rail-content
