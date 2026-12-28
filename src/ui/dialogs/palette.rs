@@ -37,6 +37,8 @@ fn command_icon(action: &PaletteAction) -> &'static Icon {
         SnoozeThreadPreset(_) | SnoozeThreadCustom => &ICON_ALARM_CLOCK,
         MoveThread { up: true } => &ICON_ARROW_UP,
         MoveThread { up: false } => &ICON_ARROW_DOWN,
+        MoveThreadToProject { .. } => &ICON_FOLDER,
+        HandoffThread => &ICON_SERVER,
         StopActiveThread => &ICON_STOP,
         RegenerateThreadTitle => &ICON_SPARK,
         ForkThread => &ICON_BRANCH,

@@ -1499,6 +1499,65 @@ pub(super) fn worker_loop(
                     json!({}),
                     Some(PendingRpc::ArchivedThreads),
                 ),
+                ClientCommand::LoadOlderSettledThreads {
+                    before_settled_at,
+                    before_thread_id,
+                    project_ids,
+                    limit,
+                } => {
+                    let limit = limit.clamp(1, 50);
+                    let mut before = json!({ "settledAt": before_settled_at });
+                    if let Some(tid) = before_thread_id.filter(|s| !s.is_empty()) {
+                        before["threadId"] = json!(tid);
+                    }
+                    let mut payload = json!({
+                        "before": before,
+                        "limit": limit,
+                        "compactShell": true,
+                        "compactIds": true,
+                    });
+                    if let Some(pids) = project_ids.filter(|v| !v.is_empty()) {
+                        payload["projectIds"] = json!(pids);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("settled", "orchestration.getOlderSettledThreads"),
+                        payload,
+                        PendingRpc::OlderSettledThreads { limit },
+                        &sink,
+                    );
+                }
+                ClientCommand::SearchThread {
+                    request_id,
+                    thread_id,
+                    query,
+                    index,
+                    offset,
+                    dark,
+                } => {
+                    let mut payload = json!({
+                        "threadId": thread_id,
+                        "query": query,
+                        "theme": if dark { "dark" } else { "light" },
+                    });
+                    if let Some(i) = index {
+                        payload["index"] = json!(i);
+                    }
+                    if let Some(off) = offset {
+                        payload["offset"] = json!(off);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("find", "orchestration.searchThread"),
+                        payload,
+                        PendingRpc::SearchThread {
+                            request_id,
+                            thread_id,
+                            query,
+                        },
+                        &sink,
+                    );
+                }
                 ClientCommand::RefreshProviders => {
                     if let Some(s) = session.as_mut() {
                         let _ = s.call_rpc(
@@ -1515,6 +1574,16 @@ pub(super) fn worker_loop(
                                 Some(PendingRpc::ServerGetConfig),
                             );
                         }
+                    }
+                }
+                ClientCommand::RefreshServerConfig => {
+                    if let Some(s) = session.as_mut() {
+                        let _ = s.call_rpc(
+                            "cfg",
+                            "server.getConfig",
+                            json!({}),
+                            Some(PendingRpc::ServerGetConfig),
+                        );
                     }
                 }
                 ClientCommand::RefreshProviderWorkspaceSnapshot {
@@ -1859,6 +1928,16 @@ pub(super) fn worker_loop(
                         s.unsubscribe_worktree_setup();
                     }
                 }
+                ClientCommand::SubscribePromptSuggestion { thread_id } => {
+                    if let Some(s) = session.as_mut() {
+                        match thread_id {
+                            Some(tid) => {
+                                let _ = s.subscribe_prompt_suggestion(&tid);
+                            }
+                            None => s.unsubscribe_prompt_suggestion(),
+                        }
+                    }
+                }
                 ClientCommand::CancelWorktreeSetup { thread_id } => call_session_rpc(
                     &mut session,
                     ("wt-cancel", "worktreeSetup.cancel"),
@@ -2001,6 +2080,31 @@ pub(super) fn worker_loop(
                         PendingRpc::ForceStop { thread_id },
                         &sink,
                     );
+                }
+                ClientCommand::StopSubagent {
+                    thread_id,
+                    run_id,
+                    subagent_id,
+                    best_effort,
+                } => {
+                    if let Some(s) = session.as_mut() {
+                        let cmd = json!({
+                            "type": "subagent.stop",
+                            "commandId": Uuid::new_v4().to_string(),
+                            "threadId": thread_id,
+                            "runId": run_id,
+                            "subagentId": subagent_id,
+                        });
+                        if let Err(err) = s.call_rpc(
+                            "cmd",
+                            "orchestration.dispatchCommand",
+                            cmd,
+                            best_effort.then_some(PendingRpc::SilentCommand),
+                        ) && !best_effort
+                        {
+                            sink.emit(ClientEvent::Error(err));
+                        }
+                    }
                 }
                 ClientCommand::SetThreadModel {
                     thread_id,
@@ -2666,6 +2770,42 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::CreateWorktreeAhead {
+                    cwd,
+                    ref_name,
+                    start_from_origin,
+                } => {
+                    if let Some(s) = session.as_mut() {
+                        let in_flight = s.pending_rpcs.values().any(|p| {
+                            matches!(
+                                p,
+                                PendingRpc::CreateWorktreeAhead {
+                                    cwd: c,
+                                    ref_name: r,
+                                    start_from_origin: o,
+                                } if c == &cwd && r == &ref_name && *o == start_from_origin
+                            )
+                        });
+                        if !in_flight {
+                            let _ = s.call_rpc(
+                                "wt-ahead",
+                                "vcs.createWorktree",
+                                json!({
+                                    "cwd": cwd,
+                                    "refName": ref_name,
+                                    "startFromOrigin": start_from_origin,
+                                    "path": null,
+                                    "ahead": true,
+                                }),
+                                Some(PendingRpc::CreateWorktreeAhead {
+                                    cwd,
+                                    ref_name,
+                                    start_from_origin,
+                                }),
+                            );
+                        }
+                    }
+                }
                 ClientCommand::PullVcs { cwd } => send_vcs_action(
                     session.as_mut(),
                     ("pull", "vcs.pull"),
@@ -2891,6 +3031,223 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::LoadThreadHandoffOptions { thread_id } => {
+                    request(
+                        session.as_mut(),
+                        ("ho-opt", "threadHandoff.options"),
+                        json!({ "threadId": thread_id }),
+                        PendingRpc::ThreadHandoffOptions { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::StartThreadHandoff {
+                    thread_id,
+                    environment_id,
+                    project_id,
+                    turn_item_id,
+                } => {
+                    let mut payload = json!({
+                        "threadId": thread_id,
+                        "environmentId": environment_id,
+                    });
+                    if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
+                        payload["projectId"] = json!(pid);
+                    }
+                    if let Some(item_id) = turn_item_id.filter(|s| !s.is_empty()) {
+                        payload["turnItemId"] = json!(item_id);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("ho-start", "threadHandoff.start"),
+                        payload,
+                        PendingRpc::StartThreadHandoff { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::CancelThreadHandoff {
+                    thread_id,
+                    handoff_id,
+                } => {
+                    let mut payload = json!({ "threadId": thread_id });
+                    if let Some(hid) = handoff_id.filter(|s| !s.is_empty()) {
+                        payload["handoffId"] = json!(hid);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("ho-cancel", "threadHandoff.cancel"),
+                        payload,
+                        PendingRpc::CancelThreadHandoff { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::AdoptThreadHandoff { thread_id } => {
+                    request(
+                        session.as_mut(),
+                        ("ho-adopt", "threadHandoff.adopt"),
+                        json!({ "threadId": thread_id }),
+                        PendingRpc::AdoptThreadHandoff { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::UpdateServerSettings { patch, notice } => {
+                    request(
+                        session.as_mut(),
+                        ("cfg-set", "server.updateSettings"),
+                        json!({ "patch": *patch }),
+                        PendingRpc::UpdateServerSettings { notice },
+                        &sink,
+                    );
+                }
+                ClientCommand::UpdateProvider {
+                    provider,
+                    instance_id,
+                    target_version,
+                } => {
+                    let mut payload = json!({
+                        "provider": provider,
+                        "instanceId": instance_id,
+                    });
+                    if let Some(ver) = target_version.filter(|v| !v.trim().is_empty()) {
+                        payload["targetVersion"] = json!(ver);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("prov-upd", "server.updateProvider"),
+                        payload,
+                        PendingRpc::UpdateProvider { instance_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ProviderAuthStart { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        let _ = s.subscribe_provider_auth(&instance_id);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("prov-auth", "provider.auth.start"),
+                        json!({ "instanceId": instance_id }),
+                        PendingRpc::ProviderAuthStart { instance_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ProviderAuthCancel {
+                    instance_id,
+                    flow_id,
+                } => {
+                    request(
+                        session.as_mut(),
+                        ("prov-auth-cancel", "provider.auth.cancel"),
+                        json!({
+                            "instanceId": instance_id,
+                            "flowId": flow_id,
+                        }),
+                        PendingRpc::ProviderAuthCancel { instance_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ProviderAuthUnsubscribe { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        s.unsubscribe_provider_auth(&instance_id);
+                    }
+                }
+                ClientCommand::ProviderAuthLogout { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        s.unsubscribe_provider_auth(&instance_id);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("prov-out", "provider.auth.logout"),
+                        json!({ "instanceId": instance_id }),
+                        PendingRpc::ProviderAuthLogout { instance_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::CheckServerRelease { spec } => {
+                    request(
+                        session.as_mut(),
+                        ("srv-rel", "server.getNpmRelease"),
+                        json!({ "spec": spec }),
+                        PendingRpc::CheckServerRelease { spec },
+                        &sink,
+                    );
+                }
+                ClientCommand::UpdateServer {
+                    target_version,
+                    target_database_migration,
+                } => {
+                    let mut payload = json!({ "targetVersion": target_version });
+                    if let Some(mig) = target_database_migration {
+                        payload["targetDatabaseMigration"] = json!(mig);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("srv-upd", "server.updateServer"),
+                        payload,
+                        PendingRpc::UpdateServer { target_version },
+                        &sink,
+                    );
+                }
+                ClientCommand::RunStorageCleanup => {
+                    request(
+                        session.as_mut(),
+                        ("storage-clean", "server.runStorageCleanup"),
+                        json!({}),
+                        PendingRpc::RunStorageCleanup,
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadDatabaseStorage => {
+                    request(
+                        session.as_mut(),
+                        ("db-storage", "server.getDatabaseStorage"),
+                        json!({}),
+                        PendingRpc::DatabaseStorage,
+                        &sink,
+                    );
+                }
+                ClientCommand::ReclaimDatabaseSpace => {
+                    request(
+                        session.as_mut(),
+                        ("db-reclaim", "server.reclaimDatabaseSpace"),
+                        json!({}),
+                        PendingRpc::ReclaimDatabaseSpace,
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadAgentTools { thread_id } => {
+                    request(
+                        session.as_mut(),
+                        ("tools", "tools.list"),
+                        json!({ "threadId": thread_id }),
+                        PendingRpc::LoadAgentTools { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::SetThreadToolOverrides {
+                    thread_id,
+                    mcp_servers,
+                    skills,
+                } => {
+                    let mut overrides = serde_json::Map::new();
+                    if !mcp_servers.is_empty() {
+                        overrides.insert("mcpServers".to_owned(), json!(mcp_servers));
+                    }
+                    if !skills.is_empty() {
+                        overrides.insert("skills".to_owned(), json!(skills));
+                    }
+                    request(
+                        session.as_mut(),
+                        ("tool-ovr", "orchestration.dispatchCommand"),
+                        json!({
+                            "type": "thread.tool-overrides.set",
+                            "commandId": format!("cmd-{}", Uuid::new_v4()),
+                            "threadId": thread_id,
+                            "toolOverrides": Value::Object(overrides),
+                        }),
+                        PendingRpc::SetThreadToolOverrides { thread_id },
+                        &sink,
+                    );
+                }
                 ClientCommand::CreateGuestShare(thread_id) => {
                     request(
                         session.as_mut(),
@@ -2911,6 +3268,55 @@ pub(super) fn worker_loop(
                         ("cmd", "orchestration.dispatchCommand"),
                         command,
                         PendingRpc::CloseGuestShare { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::CloseGuestShareById {
+                    thread_id,
+                    share_id,
+                } => {
+                    let command = json!({
+                        "type": "thread.guest-share.close",
+                        "commandId": Uuid::new_v4().to_string(),
+                        "threadId": thread_id,
+                        "shareId": share_id,
+                    });
+                    request(
+                        session.as_mut(),
+                        ("cmd", "orchestration.dispatchCommand"),
+                        command,
+                        PendingRpc::CloseGuestShare { thread_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ListGuestShares => {
+                    request(
+                        session.as_mut(),
+                        ("guest-list", "guestShare.list"),
+                        json!({}),
+                        PendingRpc::ListGuestShares,
+                        &sink,
+                    );
+                }
+                ClientCommand::MoveThreadWorkspace {
+                    thread_id,
+                    target,
+                    destination_label,
+                } => {
+                    let target_json = match target {
+                        super::ThreadMoveTarget::Project(project_id) => {
+                            json!({ "type": "project", "projectId": project_id })
+                        }
+                        super::ThreadMoveTarget::Scratch => json!({ "type": "scratch" }),
+                    };
+                    request(
+                        session.as_mut(),
+                        ("move-ws", "threads.moveWorkspace"),
+                        json!({ "threadId": thread_id, "target": target_json }),
+                        PendingRpc::MoveThreadWorkspace {
+                            thread_id,
+                            destination_label,
+                        },
                         &sink,
                     );
                 }
@@ -3629,6 +4035,140 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::LoadPullRequestFilesViewed {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    head_generation,
+                } => {
+                    let (key, payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    request(
+                        session.as_mut(),
+                        ("pr-viewed", "pullRequests.filesViewed"),
+                        payload,
+                        PendingRpc::PullRequestFilesViewed {
+                            key,
+                            head_generation,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::SetPullRequestFilesViewed {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    head_generation,
+                    files,
+                } => {
+                    let (key, mut payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    let list: Vec<Value> = files
+                        .iter()
+                        .map(|(path, viewed)| json!({ "path": path, "viewed": viewed }))
+                        .collect();
+                    payload["files"] = Value::Array(list);
+                    request(
+                        session.as_mut(),
+                        ("pr-set-viewed", "pullRequests.setFilesViewed"),
+                        payload,
+                        PendingRpc::SetPullRequestFilesViewed {
+                            key,
+                            head_generation,
+                            files,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::CommentOnPullRequest {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    body,
+                } => {
+                    let (key, mut payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    payload["body"] = json!(body);
+                    request(
+                        session.as_mut(),
+                        ("pr-comment", "pullRequests.comment"),
+                        payload,
+                        PendingRpc::PullRequestAction {
+                            key,
+                            message: "Comment posted".to_owned(),
+                            merges: None,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadPullRequestReviewGuide {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    head_generation,
+                } => {
+                    let (key, payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    request(
+                        session.as_mut(),
+                        ("pr-guide", "pullRequests.reviewGuide"),
+                        payload,
+                        PendingRpc::PullRequestReviewGuide {
+                            key,
+                            head_generation,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::GeneratePullRequestReviewGuide {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    head_generation,
+                } => {
+                    let (key, payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    request(
+                        session.as_mut(),
+                        ("pr-guide-gen", "pullRequests.generateReviewGuide"),
+                        payload,
+                        PendingRpc::PullRequestReviewGuide {
+                            key,
+                            head_generation,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadPullRequestArtifacts {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                    page,
+                    head_sha,
+                    head_generation,
+                } => {
+                    let (key, mut payload) =
+                        pr_ref_payload(project_id, host, repository, number, false);
+                    payload["page"] = json!(page.max(1));
+                    insert_non_empty_str(&mut payload, "headSha", head_sha);
+                    request(
+                        session.as_mut(),
+                        ("pr-artifacts", "pullRequests.artifacts"),
+                        payload,
+                        PendingRpc::PullRequestArtifacts {
+                            key,
+                            page: page.max(1),
+                            head_generation,
+                        },
+                        &sink,
+                    );
+                }
                 ClientCommand::LoadThreadHistoryPage { thread_id, cursor } => {
                     if let Some(s) = session.as_ref() {
                         let environment = s.environment_id.clone();
@@ -3666,6 +4206,7 @@ pub(super) fn worker_loop(
                     query,
                     project_ids,
                     environment_label,
+                    older_settled_before,
                 } => {
                     let trimmed = query.trim();
                     if trimmed.chars().count() >= 2 {
@@ -3679,6 +4220,9 @@ pub(super) fn worker_loop(
                         }
                         if let Some(lbl) = environment_label.filter(|l| !l.is_empty()) {
                             payload["environmentLabel"] = Value::String(lbl);
+                        }
+                        if let Some(before) = older_settled_before.filter(|b| !b.is_empty()) {
+                            payload["olderSettledBefore"] = Value::String(before);
                         }
                         call_session_rpc(
                             &mut session,
@@ -3742,6 +4286,124 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::CommentOnIssue(cmd) => {
+                    let cmd = *cmd;
+                    let mut payload = json!({
+                        "projectId": cmd.project_id,
+                        "tracker": cmd.tracker,
+                        "scope": cmd.scope,
+                        "key": cmd.issue_key,
+                        "body": cmd.body,
+                    });
+                    if !cmd.host.trim().is_empty() {
+                        payload["host"] = Value::String(cmd.host);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("issue-comment", "issues.comment"),
+                        payload,
+                        PendingRpc::IssueAction {
+                            key: cmd.key,
+                            notice: "Comment posted".to_owned(),
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::SetIssueState(cmd) => {
+                    let cmd = *cmd;
+                    let mut payload = json!({
+                        "projectId": cmd.project_id,
+                        "tracker": cmd.tracker,
+                        "scope": cmd.scope,
+                        "key": cmd.issue_key,
+                        "state": cmd.state,
+                    });
+                    if !cmd.host.trim().is_empty() {
+                        payload["host"] = Value::String(cmd.host);
+                    }
+                    request(
+                        session.as_mut(),
+                        ("issue-state", "issues.setState"),
+                        payload,
+                        PendingRpc::IssueAction {
+                            key: cmd.key,
+                            notice: format!("Updated issue state to {}", cmd.state),
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadIssueLinkedThreads {
+                    key,
+                    tracker,
+                    host,
+                    scope,
+                    issue_key,
+                } => {
+                    request(
+                        session.as_mut(),
+                        ("issue-threads", "issues.linkedThreads"),
+                        json!({
+                            "tracker": tracker,
+                            "host": host,
+                            "scope": scope,
+                            "key": issue_key,
+                        }),
+                        PendingRpc::IssueLinkedThreads { key },
+                        &sink,
+                    );
+                }
+                ClientCommand::LinkThreadIssue(cmd) => {
+                    let cmd = *cmd;
+                    request(
+                        session.as_mut(),
+                        ("issue-link", "orchestration.dispatchCommand"),
+                        json!({
+                            "type": "thread.issue.link",
+                            "commandId": format!("cmd-{}", Uuid::new_v4()),
+                            "threadId": cmd.thread_id,
+                            "projectId": cmd.project_id,
+                            "tracker": cmd.tracker,
+                            "host": cmd.host,
+                            "scope": cmd.scope,
+                            "key": cmd.issue_key,
+                            "url": cmd.url,
+                            "displayKey": cmd.display_key,
+                            "title": cmd.title,
+                            "source": cmd.source,
+                        }),
+                        PendingRpc::ThreadIssueLink {
+                            thread_id: cmd.thread_id,
+                            linked: true,
+                        },
+                        &sink,
+                    );
+                }
+                ClientCommand::UnlinkThreadIssue {
+                    thread_id,
+                    tracker,
+                    host,
+                    scope,
+                    issue_key,
+                } => {
+                    request(
+                        session.as_mut(),
+                        ("issue-unlink", "orchestration.dispatchCommand"),
+                        json!({
+                            "type": "thread.issue.unlink",
+                            "commandId": format!("cmd-{}", Uuid::new_v4()),
+                            "threadId": thread_id,
+                            "tracker": tracker,
+                            "host": host,
+                            "scope": scope,
+                            "key": issue_key,
+                        }),
+                        PendingRpc::ThreadIssueLink {
+                            thread_id,
+                            linked: false,
+                        },
+                        &sink,
+                    );
+                }
                 ClientCommand::SubscribeWorkflows => {
                     if let Some(s) = session.as_mut() {
                         let _ = s.subscribe_workflows();
@@ -3781,6 +4443,33 @@ pub(super) fn worker_loop(
                     json!({ "runId": run_id }),
                     Some(PendingRpc::Toast("Workflow cancelled".to_owned())),
                 ),
+                ClientCommand::LoadWorkflowDefinitions => {
+                    request(
+                        session.as_mut(),
+                        ("wfdef", "workflows.getDefinition"),
+                        json!({}),
+                        PendingRpc::LoadWorkflowDefinitions,
+                        &sink,
+                    );
+                }
+                ClientCommand::SaveWorkflowDefinition { name, source } => {
+                    request(
+                        session.as_mut(),
+                        ("wfdefsave", "workflows.saveDefinition"),
+                        json!({ "name": name, "source": source }),
+                        PendingRpc::SaveWorkflowDefinition { name },
+                        &sink,
+                    );
+                }
+                ClientCommand::DeleteWorkflowDefinition { name } => {
+                    request(
+                        session.as_mut(),
+                        ("wfdefdel", "workflows.deleteDefinition"),
+                        json!({ "name": name }),
+                        PendingRpc::DeleteWorkflowDefinition { name },
+                        &sink,
+                    );
+                }
                 ClientCommand::SubscribeScheduledTasks => {
                     if let Some(s) = session.as_mut() {
                         let _ = s.subscribe_scheduled_tasks();
@@ -3805,6 +4494,21 @@ pub(super) fn worker_loop(
                         payload["id"] = Value::String(id);
                         // One that was deleted meanwhile stays deleted.
                         payload["requireExisting"] = Value::Bool(true);
+                    }
+                    if let Some(thread_mode) = task.thread_mode {
+                        payload["threadMode"] = Value::String(thread_mode);
+                    }
+                    if let Some(send_mode) = task.send_mode {
+                        payload["sendMode"] = Value::String(send_mode);
+                    }
+                    if let Some(gate_script) = task.gate_script {
+                        payload["gateScript"] = match gate_script {
+                            Some(cmd) => Value::String(cmd),
+                            None => Value::Null,
+                        };
+                    }
+                    if task.unbind_thread {
+                        payload["unbindThread"] = Value::Bool(true);
                     }
                     request(
                         session.as_mut(),
@@ -3842,6 +4546,33 @@ pub(super) fn worker_loop(
                     json!({ "id": id }),
                     Some(PendingRpc::Toast("Scheduled task deleted".to_owned())),
                 ),
+                ClientCommand::RotateScheduledTaskWebhookToken(id) => {
+                    request(
+                        session.as_mut(),
+                        ("schedrot", "scheduledTasks.rotateWebhookToken"),
+                        json!({ "id": id }),
+                        PendingRpc::RotateScheduledTaskWebhookToken { id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ListScheduledTaskWebhookDeliveries(id) => {
+                    request(
+                        session.as_mut(),
+                        ("scheddlv", "scheduledTasks.listWebhookDeliveries"),
+                        json!({ "id": id, "acceptAnyOutcome": true }),
+                        PendingRpc::ListScheduledTaskWebhookDeliveries { id },
+                        &sink,
+                    );
+                }
+                ClientCommand::GetScheduledTaskWebhookDelivery { id, delivery_id } => {
+                    request(
+                        session.as_mut(),
+                        ("scheddlvget", "scheduledTasks.getWebhookDelivery"),
+                        json!({ "id": id, "deliveryId": delivery_id, "acceptAnyOutcome": true }),
+                        PendingRpc::GetScheduledTaskWebhookDelivery { id, delivery_id },
+                        &sink,
+                    );
+                }
                 ClientCommand::LoadUsageSummary {
                     bounds,
                     await_refresh,
@@ -3891,6 +4622,15 @@ pub(super) fn worker_loop(
                             Some(PendingRpc::ServerGetConfig),
                         );
                     }
+                }
+                ClientCommand::LoadWrappedHistory => {
+                    request(
+                        session.as_mut(),
+                        ("wrapped", "server.getWrappedHistory"),
+                        json!({}),
+                        PendingRpc::WrappedHistory,
+                        &sink,
+                    );
                 }
                 ClientCommand::OpenInEditor { cwd, editor } => {
                     let label = crate::protocol::editor_display_label(&editor).to_owned();

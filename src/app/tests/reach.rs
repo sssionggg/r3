@@ -119,6 +119,7 @@ fn agent(id: &str, text: &str) -> TimelineItem {
         text: text.to_owned(),
         streaming: false,
         timestamp: AT.to_owned(),
+        meta: None,
     }
 }
 

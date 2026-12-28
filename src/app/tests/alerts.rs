@@ -334,3 +334,88 @@ fn settings_say_what_macos_makes_of_it() {
     assert!(rt.find("settings-alert-sound").is_none());
     assert!(!says(&rt, "Only in the app"));
 }
+
+#[test]
+fn quiet_scheduled_run_preserves_unread_from_last_result_at() {
+    let mut state = away();
+    // Quiet scheduled run with no earlier result stays quiet and cannot be marked unread.
+    patch(
+        &mut state,
+        B,
+        json!({
+            "status": "completed",
+            "latestRunCompletedAt": "2026-12-25T10:00:00Z",
+            "latestRunQuiet": true,
+            "lastResultAt": null,
+            "lastVisitedAt": "2026-12-24T00:00:00Z"
+        }),
+    );
+    let thr = state.thread_by_id(B).unwrap();
+    assert!(!state.is_thread_unread(thr));
+    assert!(!state.can_toggle_thread_unread(thr));
+
+    // When an earlier result arrived after the last visit, a subsequent quiet check keeps it unread.
+    patch(
+        &mut state,
+        B,
+        json!({
+            "latestRunCompletedAt": "2026-12-26T10:00:00Z",
+            "latestRunQuiet": true,
+            "lastResultAt": "2026-12-25T10:00:00Z",
+            "lastVisitedAt": "2026-12-24T00:00:00Z"
+        }),
+    );
+    let thr = state.thread_by_id(B).unwrap();
+    assert!(state.is_thread_unread(thr), "lastResultAt must preserve earlier unread report");
+    assert!(state.can_toggle_thread_unread(thr), "unread thread can still be marked read");
+    assert!(!state.can_mark_unread(thr), "Mark unread stays hidden after quiet runs");
+
+    // Visiting after lastResultAt clears unread state, and Mark unread remains hidden.
+    patch(
+        &mut state,
+        B,
+        json!({ "lastVisitedAt": "2026-12-25T12:00:00Z" }),
+    );
+    let thr = state.thread_by_id(B).unwrap();
+    assert!(!state.is_thread_unread(thr));
+    assert!(!state.can_toggle_thread_unread(thr));
+}
+
+#[test]
+fn permission_denied_run_surfaces_as_needing_attention_until_visited() {
+    let mut state = away();
+    state.set_alert_when(AlertWhen::NeedsYou);
+    patch(
+        &mut state,
+        B,
+        json!({
+            "status": "completed",
+            "latestRunId": "run-perm-1",
+            "latestRunCompletedAt": "2026-12-25T10:00:00Z",
+            "latestRunPermissionDenied": true,
+            "lastVisitedAt": "2026-12-24T00:00:00Z"
+        }),
+    );
+    let thr = state.thread_by_id(B).unwrap();
+    assert!(thr.has_unseen_permission_denial());
+    assert!(
+        state.attention_items().iter().any(|item| item.thread_id == B),
+        "permission-denied run must appear in approvals inbox"
+    );
+    assert!(state.threads_waiting_on_user() >= 1);
+    assert!(
+        state.alerts.posted.iter().any(|a| a.title == "Action blocked"),
+        "permission-denied run must trigger Action blocked alert: {:?}",
+        state.alerts.posted
+    );
+
+    // Visiting the thread clears the unseen permission denial.
+    patch(
+        &mut state,
+        B,
+        json!({ "lastVisitedAt": "2026-12-25T10:05:00Z" }),
+    );
+    let thr = state.thread_by_id(B).unwrap();
+    assert!(!thr.has_unseen_permission_denial());
+    assert!(!state.attention_items().iter().any(|item| item.thread_id == B));
+}

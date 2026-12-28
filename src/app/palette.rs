@@ -73,6 +73,8 @@ impl<'a> PaletteCmdBuilder<'a> {
             | SnoozeThreadPreset(_)
             | SnoozeThreadCustom
             | MoveThread { .. }
+            | MoveThreadToProject { .. }
+            | HandoffThread
             | ForkThread => self.writable && self.in_chat && !self.draft,
             RegenerateThreadTitle => {
                 self.in_chat
@@ -432,6 +434,9 @@ impl AppState {
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
+            ActiveModal::Wrapped => {
+                self.ensure_wrapped_history_loaded();
+            }
             ActiveModal::Settings => {
                 self.settings_search = TextEdit::new("");
                 self.settings_search.focused = true;
@@ -440,6 +445,7 @@ impl AppState {
                 }
                 self.refresh_all_peer_links();
                 self.send_live(ClientCommand::FetchHostCloudLinkState);
+                self.refresh_guest_shares();
             }
         }
     }
@@ -465,6 +471,7 @@ impl AppState {
         self.active_modal = ActiveModal::None;
         self.runtime_requests.review = None;
         self.pending_guest_share = None;
+        self.thread_handoff_dialog = None;
         self.model_picker_open = false;
         self.model_picker_permissions_open = false;
         self.composer_stash_menu_open = false;
@@ -614,6 +621,32 @@ impl AppState {
                 cmd("cmd-stash-draft", "Stash current draft", "Save composer draft to the draft stash for later", Some("⌘S"), StashDraft),
                 cmd("cmd-voice-dictation", voice_title, "Dictate directly into the composer using macOS Speech", Some("⇧⌘D"), ToggleVoiceDictation),
             ]);
+            if self.can_move_thread_workspace(thr) {
+                for (pid, label) in self.move_thread_destinations(thr) {
+                    let id = format!(
+                        "cmd-move-project-{}",
+                        pid.as_deref().unwrap_or("scratch")
+                    );
+                    b.push_cmd(
+                        &id,
+                        "Current thread",
+                        format!("Move thread to {label}"),
+                        "Files don't move",
+                        None,
+                        MoveThreadToProject { project_id: pid },
+                    );
+                }
+            }
+            if self.can_handoff_thread(thr) {
+                b.push_cmd(
+                    "cmd-handoff-thread",
+                    "Current thread",
+                    "Move thread to another machine…",
+                    "Hand off this thread to a linked environment",
+                    None,
+                    HandoffThread,
+                );
+            }
         }
 
         let scope = self.right_panel_scope_key();
@@ -657,6 +690,7 @@ impl AppState {
             cmd("cmd-approvals-inbox", "Open approvals inbox", "Approvals, questions and secrets that wait on you, in every thread", Some("⇧⌘I"), OpenModal(ActiveModal::ApprovalsInbox)),
             cmd("cmd-daily-recap", "Daily update", "Recap yesterday and see what's ahead", None, OpenModal(ActiveModal::Recap(RecapKind::Daily))),
             cmd("cmd-weekly-recap", "Weekly recap", "See last week's activity, token usage and costs, or share a recap", None, OpenModal(ActiveModal::Recap(RecapKind::Weekly))),
+            cmd("cmd-wrapped", "Year in review (Wrapped)", "Annual summary of prompts, threads, top models, and spend", None, OpenModal(ActiveModal::Wrapped)),
         ]);
         for (id, panel) in &self.custom.look.spec.panels {
             if panel.place == Place::Slot(Slot::Page) {
@@ -1211,6 +1245,16 @@ impl AppState {
             PaletteAction::MoveThread { up: false } => {
                 self.move_selected_thread_down();
             }
+            PaletteAction::MoveThreadToProject { project_id } => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.move_thread_workspace(&tid, project_id);
+                }
+            }
+            PaletteAction::HandoffThread => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.open_thread_handoff_dialog(&tid, None);
+                }
+            }
             PaletteAction::TogglePinThread => self.toggle_pin_active_thread(),
             PaletteAction::PopOutActiveThread => {
                 self.pending_popout_thread = self.selected_thread.clone();
@@ -1387,6 +1431,12 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         }
         return Some(escape || claimed);
     }
+    if s.thread_handoff_dialog.is_some() {
+        if escape {
+            s.close_thread_handoff_dialog();
+        }
+        return Some(escape || claimed);
+    }
     if s.pending_delete.is_some() || s.asks_rollback_in_main() {
         if escape {
             s.cancel_delete();
@@ -1492,6 +1542,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::ReviewApproval
         | ActiveModal::ApprovalsInbox
         | ActiveModal::CustomSnooze
+        | ActiveModal::Wrapped
         | ActiveModal::Recap(_) => {}
     }
     if escape {

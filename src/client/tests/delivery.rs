@@ -20,18 +20,53 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "pullRequests.activity",
     "pullRequests.runAction",
     "pullRequests.submitReview",
+    "pullRequests.filesViewed",
+    "pullRequests.setFilesViewed",
+    "pullRequests.comment",
+    "pullRequests.reviewGuide",
+    "pullRequests.generateReviewGuide",
+    "pullRequests.artifacts",
     "git.runStackedAction",
     "issues.list",
     "issues.detail",
+    "issues.comment",
+    "issues.setState",
+    "issues.linkedThreads",
+    "orchestration.getOlderSettledThreads",
+    "orchestration.searchThread",
+    "threadHandoff.options",
+    "threadHandoff.start",
+    "threadHandoff.cancel",
+    "threadHandoff.adopt",
+    "server.updateSettings",
+    "server.updateProvider",
+    "provider.auth.start",
+    "provider.auth.logout",
+    "server.getNpmRelease",
+    "server.updateServer",
+    "server.runStorageCleanup",
+    "server.reclaimDatabaseSpace",
+    "tools.list",
     "workflows.answer",
+    "workflows.getDefinition",
+    "workflows.saveDefinition",
+    "workflows.deleteDefinition",
     "scheduledTasks.upsert",
     "scheduledTasks.runNow",
+    "scheduledTasks.rotateWebhookToken",
+    "scheduledTasks.listWebhookDeliveries",
+    "scheduledTasks.getWebhookDelivery",
+    "orchestration.subscribePromptSuggestion",
+    "server.getWrappedHistory",
     "getUsageSummary",
     "getTurnItem",
     "forceStopThread",
     "subscribeCommandOutput",
     "subscribeVcsStatus",
     "vcs.listRefs",
+    "vcs.createWorktree",
+    "threads.moveWorkspace",
+    "guestShare.list",
     "terminal.attach",
     "terminal.close",
     "preview.list",
@@ -979,4 +1014,683 @@ fn the_server_says_when_a_repository_or_a_pull_request_changes() {
     assert_eq!(changes.count(), 1, "the server says its last one again on a new connection");
     let errors = client.passed.iter().filter(|ev| matches!(ev, ClientEvent::Error(_)));
     assert_eq!(errors.count(), 0, "an older server is no news");
+}
+
+#[test]
+fn tier1_rpcs_round_trip_worktree_ahead_subagent_stop_move_guest_list_and_bg_refusal() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "vcs.createWorktree" => Answer::Silence,
+        "threads.moveWorkspace" => Answer::Succeed(json!({
+            "projectId": "proj-dest",
+            "cwd": "/work/dest"
+        })),
+        "guestShare.list" => Answer::Succeed(json!({
+            "shares": [{
+                "threadId": "thr-1",
+                "shareId": "share-9",
+                "title": "Shared work",
+                "guestName": "Sam"
+            }]
+        })),
+        "orchestration.dispatchCommand" if payload["type"] != "subagent.stop" => Answer::Fail(json!({
+            "code": "background_work_running",
+            "message": "Background work is still running"
+        })),
+        _ => Answer::Succeed(json!({})),
+    });
+
+    // Duplicate CreateWorktreeAhead requests deduplicate while one is in flight.
+    let ahead_cmd = || ClientCommand::CreateWorktreeAhead {
+        cwd: "/work/repo".to_owned(),
+        ref_name: "origin/main".to_owned(),
+        start_from_origin: true,
+    };
+    client.send(ahead_cmd());
+    client.send(ahead_cmd());
+
+    // StopSubagent dispatches exact subagent.stop command payload.
+    client.send(ClientCommand::StopSubagent {
+        thread_id: "thr-parent".to_owned(),
+        run_id: "run-1".to_owned(),
+        subagent_id: "sub-1".to_owned(),
+        best_effort: false,
+    });
+
+    // MoveThreadWorkspace round-trips threads.moveWorkspace.
+    client.send(ClientCommand::MoveThreadWorkspace {
+        thread_id: "thr-1".to_owned(),
+        target: ThreadMoveTarget::Project("proj-dest".to_owned()),
+        destination_label: "Dest".to_owned(),
+    });
+    let moved = client.wait(|ev| match ev {
+        ClientEvent::ThreadWorkspaceMoved { thread_id, destination_label, result } => {
+            Some((thread_id.clone(), destination_label.clone(), result.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!(
+        moved,
+        ("thr-1".to_owned(), "Dest".to_owned(), Ok(("proj-dest".to_owned(), "/work/dest".to_owned())))
+    );
+
+    // ListGuestShares round-trips guestShare.list.
+    client.send(ClientCommand::ListGuestShares);
+    let shares = client.wait(|ev| match ev {
+        ClientEvent::GuestSharesLoaded(Ok(list)) => Some(list.clone()),
+        _ => None,
+    });
+    assert_eq!(shares.len(), 1);
+    assert_eq!(shares[0].share_id, "share-9");
+    assert_eq!(shares[0].guest_name.as_deref(), Some("Sam"));
+
+    // A background_work_running RPC refusal emits BackgroundWorkRefusal for the thread.
+    client.send(ClientCommand::SendMessage {
+        thread_id: "thr-bg".to_owned(),
+        message_id: "msg-bg".to_owned(),
+        draft: Box::new(MessageDraft::text_only(ComposerKind::Main, "hello".to_owned())),
+        model_selection: None,
+        title_seed: None,
+        dispatch_mode: None,
+        target_run_id: None,
+    });
+    let refused_tid = client.wait(|ev| match ev {
+        ClientEvent::BackgroundWorkRefusal { thread_id } => Some(thread_id.clone()),
+        _ => None,
+    });
+    assert_eq!(refused_tid, "thr-bg");
+
+    let rpcs = client.rpcs();
+    assert_eq!(
+        rpcs.iter().filter(|(m, _)| m == "vcs.createWorktree").count(),
+        1,
+        "in-flight CreateWorktreeAhead must deduplicate"
+    );
+    let ahead_payload = &rpcs.iter().find(|(m, _)| m == "vcs.createWorktree").unwrap().1;
+    assert_eq!(ahead_payload["ahead"], json!(true));
+    assert_eq!(ahead_payload["refName"], json!("origin/main"));
+
+    let sub_stop = &rpcs
+        .iter()
+        .find(|(m, p)| m == "orchestration.dispatchCommand" && p["type"] == "subagent.stop")
+        .expect("subagent.stop RPC")
+        .1;
+    assert_eq!(sub_stop["threadId"], json!("thr-parent"));
+    assert_eq!(sub_stop["runId"], json!("run-1"));
+    assert_eq!(sub_stop["subagentId"], json!("sub-1"));
+}
+
+#[test]
+fn tier2_upstream_rpcs_round_trip() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "orchestration.getOlderSettledThreads" => Answer::Succeed(json!({
+            "threads": [{
+                "id": "thr-old-1",
+                "projectId": "proj-1",
+                "title": "Archived work",
+                "createdAt": "2026-12-01T00:00:00Z",
+                "updatedAt": "2026-12-01T00:00:00Z",
+                "settledAt": "2026-12-02T00:00:00Z",
+                "modelSelection": { "provider": "codex", "model": "gpt-5.4" }
+            }]
+        })),
+        "orchestration.searchThread" => Answer::Succeed(json!({
+            "complete": true,
+            "snapshotSequence": 5,
+            "totalMatches": 2,
+            "activeIndex": 0,
+            "match": {
+                "entryId": "entry-9",
+                "runId": null,
+                "occurrence": 0
+            }
+        })),
+        "threadHandoff.options" => Answer::Succeed(json!({
+            "options": [{
+                "environmentId": "env-2",
+                "label": "Remote",
+                "projectId": "proj-r",
+                "reason": null
+            }],
+            "scratch": false
+        })),
+        "threadHandoff.start" => Answer::Succeed(json!({
+            "state": "pending",
+            "handoffId": "ho-1",
+            "environmentId": "env-2",
+            "label": "Remote",
+            "projectId": "proj-r"
+        })),
+        "server.updateSettings" => Answer::Succeed(json!({
+            "fastWorktreeCheckout": true,
+            "reviewGuidesEnabled": true
+        })),
+        "server.updateProvider" => Answer::Succeed(json!({ "providers": [] })),
+        "provider.auth.start" => Answer::Succeed(json!({
+            "instanceId": "codex",
+            "phase": "waiting",
+            "flowId": "flow-1",
+            "authorizationUrl": null,
+            "expiresAt": null,
+            "message": "Check browser"
+        })),
+        "server.getNpmRelease" => Answer::Succeed(json!({
+            "version": "0.5.0",
+            "databaseMigration": 12
+        })),
+        "server.updateServer" => Answer::Succeed(json!({
+            "targetVersion": "0.5.0",
+            "method": "npm"
+        })),
+        "server.runStorageCleanup" => Answer::Succeed(json!({
+            "trigger": "manual",
+            "startedAt": "2026-12-27T00:00:00Z",
+            "finishedAt": "2026-12-27T00:00:01Z",
+            "entries": [],
+            "counts": { "removed": 3, "kept": 1, "failed": 0 },
+            "omittedCount": 0,
+            "bytesFreed": 4096
+        })),
+        "tools.list" => Answer::Succeed(json!({
+            "mcpServers": [{
+                "name": "linear",
+                "summary": "https://mcp.linear.app",
+                "definedBy": "settings",
+                "settingsEnabled": true,
+                "enabled": false
+            }],
+            "skills": []
+        })),
+        "pullRequests.filesViewed" => Answer::Succeed(json!({
+            "files": [{ "path": "src/main.rs", "state": "viewed" }],
+            "truncated": false
+        })),
+        "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => Answer::Succeed(json!({
+            "guide": {
+                "headSha": "deadbeef",
+                "generatedAt": "2026-12-27T00:00:00Z",
+                "stops": []
+            },
+            "run": null,
+            "currentHeadSha": "deadbeef"
+        })),
+        "pullRequests.artifacts" => Answer::Succeed(json!({
+            "items": [{
+                "number": 1,
+                "name": "test-log",
+                "author": "ci",
+                "commitSha": "deadbeef",
+                "markdown": "All passed"
+            }],
+            "hasNextPage": false
+        })),
+        "issues.linkedThreads" => Answer::Succeed(json!({
+            "threads": [{
+                "id": "thr-linked",
+                "projectId": "proj-1",
+                "title": "Fix bug",
+                "archivedAt": null,
+                "settled": false
+            }]
+        })),
+        "orchestration.dispatchCommand" => {
+            assert!(matches!(
+                payload["type"].as_str(),
+                Some("thread.tool-overrides.set" | "thread.issue.link" | "thread.issue.unlink")
+            ));
+            Answer::Succeed(json!({}))
+        }
+        _ => Answer::Succeed(json!({})),
+    });
+
+    // Pillar 1: Older settled + server Find in Thread
+    client.send(ClientCommand::LoadOlderSettledThreads {
+        before_settled_at: "2026-12-10T00:00:00Z".to_owned(),
+        before_thread_id: None,
+        project_ids: None,
+        limit: 10,
+    });
+    let (older, exhausted) = client.wait(|ev| match ev {
+        ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+            Some((threads.len(), *exhausted))
+        }
+        _ => None,
+    });
+    assert_eq!((older, exhausted), (1, true));
+
+    client.send(ClientCommand::SearchThread {
+        request_id: 7,
+        thread_id: "thr-1".to_owned(),
+        query: "needle".to_owned(),
+        index: Some(0),
+        offset: None,
+        dark: true,
+    });
+    let found_total = client.wait(|ev| match ev {
+        ClientEvent::ThreadInFindResult { request_id: 7, result: Ok(r), .. } => Some(r.total_matches),
+        _ => None,
+    });
+    assert_eq!(found_total, 2);
+
+    // Pillar 2: Handoff options/start/cancel/adopt
+    client.send(ClientCommand::LoadThreadHandoffOptions { thread_id: "thr-1".to_owned() });
+    let opts = client.wait(|ev| match ev {
+        ClientEvent::ThreadHandoffOptionsLoaded { result: Ok(r), .. } => Some(r.options.len()),
+        _ => None,
+    });
+    assert_eq!(opts, 1);
+
+    client.send(ClientCommand::StartThreadHandoff {
+        thread_id: "thr-1".to_owned(),
+        environment_id: "env-2".to_owned(),
+        project_id: Some("proj-r".to_owned()),
+        turn_item_id: None,
+    });
+    let ho_status = client.wait(|ev| match ev {
+        ClientEvent::ThreadHandoffStarted { result: Ok(h), .. } => h.state.clone(),
+        _ => None,
+    });
+    assert_eq!(ho_status, "pending");
+
+    client.send(ClientCommand::CancelThreadHandoff {
+        thread_id: "thr-1".to_owned(),
+        handoff_id: Some("ho-1".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadHandoffCancelled { result: Ok(()), .. }).then_some(()));
+
+    client.send(ClientCommand::AdoptThreadHandoff { thread_id: "thr-1".to_owned() });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadHandoffAdopted { result: Ok(()), .. }).then_some(()));
+
+    // Pillar 3: Settings, provider update/auth, server update, storage cleanup, DB reclaim, tools
+    client.send(ClientCommand::UpdateServerSettings {
+        patch: Box::new(json!({ "fastWorktreeCheckout": true })),
+        notice: Some("Saved".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ServerSettingsUpdated { result: Ok(_) }).then_some(()));
+
+    client.send(ClientCommand::UpdateProvider {
+        provider: "codex".to_owned(),
+        instance_id: "codex".to_owned(),
+        target_version: Some("1.2.0".to_owned()),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ProviderUpdateFinished { result: Ok(_), .. }).then_some(()));
+
+    client.send(ClientCommand::ProviderAuthStart { instance_id: "codex".to_owned() });
+    let phase = client.wait(|ev| match ev {
+        ClientEvent::ProviderAuthStateLoaded { result: Ok(st), .. } => Some(st.phase.clone()),
+        _ => None,
+    });
+    assert_eq!(phase, "waiting");
+
+    client.send(ClientCommand::CheckServerRelease { spec: "latest".to_owned() });
+    let ver = client.wait(|ev| match ev {
+        ClientEvent::ServerReleaseChecked { result: Ok(Some(r)), .. } => Some(r.version.clone()),
+        _ => None,
+    });
+    assert_eq!(ver, "0.5.0");
+
+    client.send(ClientCommand::UpdateServer {
+        target_version: "0.5.0".to_owned(),
+        target_database_migration: Some(12),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ServerSelfUpdateStarted { result: Ok(_) }).then_some(()));
+
+    client.send(ClientCommand::RunStorageCleanup);
+    let freed = client.wait(|ev| match ev {
+        ClientEvent::StorageCleanupFinished(Ok(r)) => Some(r.bytes_freed),
+        _ => None,
+    });
+    assert_eq!(freed, 4096);
+
+    client.send(ClientCommand::ReclaimDatabaseSpace);
+    client.wait(|ev| matches!(ev, ClientEvent::DatabaseSpaceReclaimed(Ok(()))).then_some(()));
+
+    client.send(ClientCommand::LoadAgentTools { thread_id: "thr-1".to_owned() });
+    let mcp_count = client.wait(|ev| match ev {
+        ClientEvent::AgentToolsLoaded { result: Ok(l), .. } => Some(l.mcp_servers.len()),
+        _ => None,
+    });
+    assert_eq!(mcp_count, 1);
+
+    let mut mcp_ovr = std::collections::BTreeMap::new();
+    mcp_ovr.insert("linear".to_owned(), false);
+    client.send(ClientCommand::SetThreadToolOverrides {
+        thread_id: "thr-1".to_owned(),
+        mcp_servers: mcp_ovr,
+        skills: std::collections::BTreeMap::new(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadToolOverridesUpdated { result: Ok(()), .. }).then_some(()));
+
+    // Pillar 4: PR viewed files, comment, review guide, artifacts
+    client.send(ClientCommand::LoadPullRequestFilesViewed {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        head_generation: 1,
+    });
+    let viewed = client.wait(|ev| match ev {
+        ClientEvent::PullRequestFilesViewedLoaded { result: Ok(r), .. } => Some(r.files.len()),
+        _ => None,
+    });
+    assert_eq!(viewed, 1);
+
+    client.send(ClientCommand::SetPullRequestFilesViewed {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        head_generation: 1,
+        files: vec![("src/main.rs".to_owned(), true)],
+    });
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::PullRequestFilesViewedSaved { result: Ok(()), .. }).then_some(())
+    });
+
+    client.send(ClientCommand::CommentOnPullRequest {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        body: "LGTM".to_owned(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::PullRequestActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::GeneratePullRequestReviewGuide {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        head_generation: 1,
+    });
+    let guide_sha = client.wait(|ev| match ev {
+        ClientEvent::PullRequestReviewGuideLoaded { result: Ok(r), .. } => {
+            r.guide.as_ref().map(|g| g.head_sha.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(guide_sha, "deadbeef");
+
+    client.send(ClientCommand::LoadPullRequestArtifacts {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/r3".to_owned(),
+        number: 9,
+        page: 1,
+        head_sha: Some("deadbeef".to_owned()),
+        head_generation: 1,
+    });
+    let art_count = client.wait(|ev| match ev {
+        ClientEvent::PullRequestArtifactsLoaded { result: Ok(a), .. } => Some(a.items.len()),
+        _ => None,
+    });
+    assert_eq!(art_count, 1);
+
+    // Pillar 5: Issue comment, state, linked threads, thread.issue.link/unlink
+    client.send(ClientCommand::CommentOnIssue(Box::new(IssueCommentCommand {
+        key: "k1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        body: "Working on it".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::IssueActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::SetIssueState(Box::new(IssueSetStateCommand {
+        key: "k1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        state: "closed".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::IssueActionDone { .. }).then_some(()));
+
+    client.send(ClientCommand::LoadIssueLinkedThreads {
+        key: "k1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+    });
+    let linked_count = client.wait(|ev| match ev {
+        ClientEvent::IssueLinkedThreadsLoaded { result: Ok(t), .. } => Some(t.len()),
+        _ => None,
+    });
+    assert_eq!(linked_count, 1);
+
+    client.send(ClientCommand::LinkThreadIssue(Box::new(ThreadIssueLinkCommand {
+        thread_id: "thr-1".to_owned(),
+        project_id: "proj-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+        url: "https://github.com/acme/r3/issues/77".to_owned(),
+        display_key: "#77".to_owned(),
+        title: "Bug".to_owned(),
+        source: "manual".to_owned(),
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadIssueLinkFinished { linked: true, result: Ok(()), .. }).then_some(()));
+
+    client.send(ClientCommand::UnlinkThreadIssue {
+        thread_id: "thr-1".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/r3".to_owned(),
+        issue_key: "77".to_owned(),
+    });
+    client.wait(|ev| matches!(ev, ClientEvent::ThreadIssueLinkFinished { linked: false, result: Ok(()), .. }).then_some(()));
+}
+
+#[test]
+fn tier3_upstream_rpcs_round_trip() {
+    let mut client = Client::serve(|method, payload, _| match method {
+        "scheduledTasks.upsert" => {
+            assert_eq!(payload["schedule"]["type"], "once");
+            assert_eq!(payload["threadMode"], "continue");
+            assert_eq!(payload["sendMode"], "auto");
+            assert_eq!(payload["gateScript"], "test -f READY");
+            assert_eq!(payload["unbindThread"], true);
+            Answer::Succeed(json!({ "task": { "id": "task-1", "title": "Once" } }))
+        }
+        "scheduledTasks.rotateWebhookToken" => {
+            assert_eq!(payload["id"], "task-1");
+            Answer::Succeed(json!({
+                "task": {
+                    "id": "task-1",
+                    "title": "Hook",
+                    "schedule": { "type": "webhook", "signature": null },
+                    "webhook": {
+                        "path": "/api/webhooks/rotated",
+                        "url": "https://host/api/webhooks/rotated",
+                        "hasSecret": true
+                    }
+                }
+            }))
+        }
+        "scheduledTasks.listWebhookDeliveries" => {
+            assert_eq!(payload["id"], "task-1");
+            assert_eq!(payload["acceptAnyOutcome"], true);
+            Answer::Succeed(json!({
+                "deliveries": [{
+                    "id": "dlv-9",
+                    "taskId": "task-1",
+                    "receivedAt": "2026-12-27T12:00:00Z",
+                    "method": "POST",
+                    "contentType": "application/json",
+                    "bodyBytes": 16,
+                    "outcome": "accepted",
+                    "signatureVerified": true,
+                    "missingFields": [],
+                    "error": null
+                }]
+            }))
+        }
+        "scheduledTasks.getWebhookDelivery" => {
+            assert_eq!(payload["id"], "task-1");
+            assert_eq!(payload["deliveryId"], "dlv-9");
+            assert_eq!(payload["acceptAnyOutcome"], true);
+            Answer::Succeed(json!({
+                "delivery": {
+                    "id": "dlv-9",
+                    "taskId": "task-1",
+                    "receivedAt": "2026-12-27T12:00:00Z",
+                    "method": "POST",
+                    "contentType": "application/json",
+                    "bodyBytes": 16,
+                    "outcome": "accepted",
+                    "signatureVerified": true,
+                    "missingFields": [],
+                    "error": null,
+                    "query": "v=1",
+                    "headers": { "x-test": "ok" },
+                    "body": "{\"ok\":true}",
+                    "bodyTruncated": false,
+                    "renderedPrompt": "Run hook"
+                }
+            }))
+        }
+        "workflows.getDefinition" => Answer::Succeed(json!({
+            "directory": "/srv/workflows",
+            "single": false,
+            "files": [{
+                "name": "ci.ts",
+                "source": "export default {};",
+                "workflows": ["ci@1"],
+                "problems": []
+            }],
+            "problems": [],
+            "revision": 7,
+            "problem": null
+        })),
+        "workflows.saveDefinition" => {
+            assert_eq!(payload["name"], "ci.ts");
+            assert_eq!(payload["source"], "export default { v: 2 };");
+            Answer::Succeed(json!({ "changed": true, "problems": [] }))
+        }
+        "workflows.deleteDefinition" => {
+            assert_eq!(payload["name"], "ci.ts");
+            Answer::Succeed(json!({ "changed": true, "problems": [] }))
+        }
+        "orchestration.subscribePromptSuggestion" => {
+            assert_eq!(payload["threadId"], "thr-ps");
+            Answer::Stream(json!([
+                { "runId": "run-1", "text": "Summarize the diff" },
+                null,
+            ]))
+        }
+        "server.getWrappedHistory" => Answer::Succeed(json!({
+            "threads": ["t1"],
+            "models": [{ "name": "claude-opus-5-6", "family": "claude" }],
+            "prompts": [{ "t": 0, "at": 1796083200000u64, "f": "claude", "m": 0 }],
+            "settled": [[0, 1796083260000u64]],
+            "turns": [[0, 1796083200000u64, 1796083260000u64]],
+            "tasks": [],
+            "spend": { "since": 1796083200000u64, "items": [{ "t": 0, "m": 0, "usd": 3.5 }] }
+        })),
+        other => panic!("unexpected RPC {other}"),
+    });
+
+    // 1. Scheduled task upsert + webhook token rotation + deliveries
+    client.send(ClientCommand::SaveScheduledTask(Box::new(ScheduledTaskInput {
+        id: Some("task-1".to_owned()),
+        title: "Once".to_owned(),
+        prompt: "Check".to_owned(),
+        enabled: true,
+        schedule: json!({ "type": "once", "runAt": "2026-12-31T09:00:00Z" }),
+        project_id: "proj-1".to_owned(),
+        workspace_strategy: json!({ "type": "root" }),
+        model_selection: ModelSelection::new("claude", "claude-opus-5-6"),
+        runtime_mode: "auto".to_owned(),
+        interaction_mode: "default".to_owned(),
+        thread_mode: Some("continue".to_owned()),
+        send_mode: Some("auto".to_owned()),
+        gate_script: Some(Some("test -f READY".to_owned())),
+        unbind_thread: true,
+    })));
+    client.wait(|ev| matches!(ev, ClientEvent::ScheduledTaskSaved(Ok(()))).then_some(()));
+
+    client.send(ClientCommand::RotateScheduledTaskWebhookToken("task-1".to_owned()));
+    let rotated_url = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookTokenRotated { id, result: Ok(task) } if id == "task-1" => {
+            task.webhook.as_ref().and_then(|w| w.url.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(rotated_url, "https://host/api/webhooks/rotated");
+
+    client.send(ClientCommand::ListScheduledTaskWebhookDeliveries("task-1".to_owned()));
+    let dlv_len = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result: Ok(list) } if id == "task-1" => {
+            Some(list.len())
+        }
+        _ => None,
+    });
+    assert_eq!(dlv_len, 1);
+
+    client.send(ClientCommand::GetScheduledTaskWebhookDelivery {
+        id: "task-1".to_owned(),
+        delivery_id: "dlv-9".to_owned(),
+    });
+    let rendered = client.wait(|ev| match ev {
+        ClientEvent::ScheduledTaskWebhookDeliveryLoaded { id, delivery_id, result: Ok(d) }
+            if id == "task-1" && delivery_id == "dlv-9" =>
+        {
+            d.rendered_prompt.clone()
+        }
+        _ => None,
+    });
+    assert_eq!(rendered, "Run hook");
+
+    // 2. Workflow definitions get / save / delete
+    client.send(ClientCommand::LoadWorkflowDefinitions);
+    let rev = client.wait(|ev| match ev {
+        ClientEvent::WorkflowDefinitionsLoaded(Ok(defs)) => Some(defs.revision),
+        _ => None,
+    });
+    assert_eq!(rev, 7);
+
+    client.send(ClientCommand::SaveWorkflowDefinition {
+        name: "ci.ts".to_owned(),
+        source: "export default { v: 2 };".to_owned(),
+    });
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::WorkflowDefinitionSaved { name, result: Ok(r) } if name == "ci.ts" && r.changed)
+            .then_some(())
+    });
+
+    client.send(ClientCommand::DeleteWorkflowDefinition {
+        name: "ci.ts".to_owned(),
+    });
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::WorkflowDefinitionDeleted { name, result: Ok(r) } if name == "ci.ts" && r.changed)
+            .then_some(())
+    });
+
+    // 3. Prompt suggestion stream (value then null clear)
+    client.send(ClientCommand::SubscribePromptSuggestion {
+        thread_id: Some("thr-ps".to_owned()),
+    });
+    let suggested = client.wait(|ev| match ev {
+        ClientEvent::PromptSuggestionUpdated { thread_id, suggestion: Some(s) } if thread_id == "thr-ps" => {
+            Some(s.text.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(suggested, "Summarize the diff");
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::PromptSuggestionUpdated { thread_id, suggestion: None } if thread_id == "thr-ps")
+            .then_some(())
+    });
+
+    // 4. Wrapped history
+    client.send(ClientCommand::LoadWrappedHistory);
+    let wrapped_prompts = client.wait(|ev| match ev {
+        ClientEvent::WrappedHistoryLoaded(Ok(h)) => Some(h.prompts.len()),
+        _ => None,
+    });
+    assert_eq!(wrapped_prompts, 1);
 }

@@ -257,6 +257,36 @@ pub fn open_thread_context_menu(
                     .enabled(can_operate),
             );
         }
+
+        if s.can_move_thread_workspace(&thread) {
+            let mut move_sub = PopupMenu::new();
+            for (pid, label) in s.move_thread_destinations(&thread) {
+                match pid {
+                    Some(pid) => {
+                        move_sub = move_sub.item(
+                            PopupItem::new(format!("move-project:{pid}"), label).symbol("folder"),
+                        );
+                    }
+                    None => {
+                        move_sub = move_sub.item(
+                            PopupItem::new("move-project:scratch", label).symbol("tray"),
+                        );
+                    }
+                }
+            }
+            move_sub = move_sub
+                .separator()
+                .item(PopupItem::new("move-project-note", "Files don't move").enabled(false));
+            menu = menu.submenu_enabled("Move to project", move_sub, can_operate);
+        }
+
+        if s.can_handoff_thread(&thread) {
+            menu = menu.item(
+                PopupItem::new("handoff", "Move to another machine…")
+                    .symbol("laptopcomputer.and.arrow.down")
+                    .enabled(can_operate),
+            );
+        }
     }
 
     menu = menu.separator();
@@ -337,6 +367,7 @@ pub fn open_thread_context_menu(
                 s.blur_for_sidebar_action(tx);
             }
             "share" => s.ask_guest_share_for_thread(&tid),
+            "handoff" => s.open_thread_handoff_dialog(&tid, None),
             "copy-id" => {
                 tx.copy(tid);
                 s.set_notice_banner("Copied thread ID");
@@ -370,6 +401,12 @@ pub fn open_thread_context_menu(
             other => {
                 if let Some(preset) = other.strip_prefix("snooze:") {
                     s.snooze_thread_preset(&tid, preset);
+                } else if other == "move-project:scratch" {
+                    s.move_thread_workspace(&tid, None);
+                    s.blur_for_sidebar_action(tx);
+                } else if let Some(pid) = other.strip_prefix("move-project:") {
+                    s.move_thread_workspace(&tid, Some(pid.to_owned()));
+                    s.blur_for_sidebar_action(tx);
                 } else if let Some(grp) = groups_by_id.get(other) {
                     s.set_thread_group_by_id(&tid, Some(grp.clone()));
                     s.blur_for_sidebar_action(tx);

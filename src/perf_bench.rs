@@ -145,6 +145,7 @@ Verified cleanly with `cargo test --release`."
             ),
             streaming: false,
             timestamp: format!("2026-12-18T14:{:02}:30Z", t % 60),
+            meta: None,
         });
     }
     items
@@ -303,6 +304,7 @@ fn bench_heavy_workspace() {
                 text: "Streaming analysis:\n\n```rust\n".to_owned(),
                 streaming: true,
                 timestamp: "now".to_owned(),
+                meta: None,
             }),
             run_id: None,
         });

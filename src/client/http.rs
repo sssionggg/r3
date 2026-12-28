@@ -2118,6 +2118,12 @@ pub(super) fn commit_connected_session(
         .and_then(|c| c.get("shellThreadFamilies"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let shell_older_settled = descriptor.capabilities.shell_older_settled == Some(true)
+        || cached_cfg
+            .as_ref()
+            .and_then(|c| c.get("shellOlderSettled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let effective_ack_window = resolve_ack_window(descriptor.capabilities.ws_ack_window);
     let has_browser = descriptor.capabilities.server_browser == Some(true);
     let peer_link_pairing_codes = descriptor.capabilities.peer_link_pairing_codes == Some(true);
@@ -2143,6 +2149,7 @@ pub(super) fn commit_connected_session(
         config_received_initial: false,
         wire_config_json: cached_cfg,
         shell_thread_families: cached_shell_thread_families,
+        shell_older_settled,
         effective_ack_window,
         byte_windowed_reqs: HashSet::new(),
         acked_chunks_by_req: HashMap::new(),
@@ -2168,6 +2175,9 @@ pub(super) fn commit_connected_session(
         scheduled_tasks_sub_id: None,
         worktree_setup_sub_id: None,
         worktree_setup_thread_id: None,
+        prompt_suggestion_sub_id: None,
+        prompt_suggestion_thread_id: None,
+        provider_auth_subs: HashMap::new(),
         watched_repo: None,
         pr_refresh_sub_id: None,
         last_pr_refresh: None,

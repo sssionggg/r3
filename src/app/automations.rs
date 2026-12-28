@@ -7,7 +7,31 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::client::{ClientCommand, ScheduledTaskInput, build_launch_workspace_strategy};
-use crate::protocol::{ScheduledTaskListResult, ServerProviderModel, WorkflowChoice};
+use crate::protocol::{
+    ScheduledTaskListResult, ServerProviderModel, WorkflowChoice, WorkflowDefinitionChangeResult,
+    WorkflowDefinitionFile, WorkflowDefinitionFiles, WorkflowDefinitionProblem,
+};
+
+/// Validates a workflow definition filename against upstream
+/// `DEFINITION_FILE = /^[A-Za-z0-9_][\w.-]*\.(ts|mts|js|mjs)$/`.
+pub fn is_valid_workflow_definition_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".ts")
+        .or_else(|| name.strip_suffix(".mts"))
+        .or_else(|| name.strip_suffix(".js"))
+        .or_else(|| name.strip_suffix(".mjs"))
+    else {
+        return false;
+    };
+    let mut bytes = stem.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
 
 /// The longest a task can wait between runs: a year.
 const MAX_INTERVAL_MINUTES: u64 = 365 * 24 * 60;
@@ -50,6 +74,91 @@ pub fn parse_time_of_day(text: &str) -> Result<String, &'static str> {
     Ok(format!("{hours:02}:{minutes:02}"))
 }
 
+/// Reads an ISO-8601 date and time with an explicit UTC or `±HH:MM` offset, matching
+/// `isIsoWithOffset` in `packages/contracts/src/scheduledTask.ts`.
+pub fn parse_iso_with_offset(text: &str) -> Result<String, &'static str> {
+    const WRONG: &str =
+        "Enter an ISO date and time with an offset, like 2026-12-31T09:00:00Z or 2026-12-31T09:00:00+08:00.";
+    let s = text.trim();
+    let (date, rest) = s.split_once('T').ok_or(WRONG)?;
+    let mut dparts = date.split('-');
+    let (Some(y_str), Some(m_str), Some(d_str), None) =
+        (dparts.next(), dparts.next(), dparts.next(), dparts.next())
+    else {
+        return Err(WRONG);
+    };
+    if y_str.len() != 4 || m_str.len() != 2 || d_str.len() != 2 {
+        return Err(WRONG);
+    }
+    if ![y_str, m_str, d_str].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(WRONG);
+    }
+    let year: u32 = y_str.parse().map_err(|_| WRONG)?;
+    let month: u32 = m_str.parse().map_err(|_| WRONG)?;
+    let day: u32 = d_str.parse().map_err(|_| WRONG)?;
+    if !(1..=12).contains(&month) {
+        return Err(WRONG);
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return Err(WRONG),
+    };
+    if day < 1 || day > max_day {
+        return Err(WRONG);
+    }
+    // Split time and offset (`Z` or `[+-]HH:MM`).
+    let (time_part, offset_part) = if let Some(t) = rest.strip_suffix('Z') {
+        (t, "Z")
+    } else if let Some(idx) = rest.rfind(['+', '-']) {
+        let (t, off) = rest.split_at(idx);
+        let body = &off[1..];
+        let (oh, om) = body.split_once(':').ok_or(WRONG)?;
+        if oh.len() != 2
+            || om.len() != 2
+            || !oh.bytes().all(|b| b.is_ascii_digit())
+            || !om.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(WRONG);
+        }
+        let oh_n: u8 = oh.parse().map_err(|_| WRONG)?;
+        let om_n: u8 = om.parse().map_err(|_| WRONG)?;
+        if oh_n > 23 || om_n > 59 {
+            return Err(WRONG);
+        }
+        (t, off)
+    } else {
+        return Err(WRONG);
+    };
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(WRONG);
+            }
+            (h, Some(f))
+        }
+        None => (time_part, None),
+    };
+    let tparts: Vec<&str> = hms.split(':').collect();
+    if !(tparts.len() == 2 || tparts.len() == 3)
+        || (frac.is_some() && tparts.len() != 3)
+        || !tparts.iter().all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(WRONG);
+    }
+    let hh: u8 = tparts[0].parse().map_err(|_| WRONG)?;
+    let mm: u8 = tparts[1].parse().map_err(|_| WRONG)?;
+    let ss: u8 = if tparts.len() == 3 { tparts[2].parse().map_err(|_| WRONG)? } else { 0 };
+    if hh > 23 || mm > 59 || ss > 59 {
+        return Err(WRONG);
+    }
+    let _ = offset_part;
+    Ok(s.to_owned())
+}
+
 /// When a task runs, as the form asks for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TaskRepeat {
@@ -57,6 +166,7 @@ pub enum TaskRepeat {
     Interval,
     Daily,
     Weekly,
+    Once,
     /// As it is now: a schedule the form can't write, such as a webhook.
     Kept,
 }
@@ -95,12 +205,24 @@ pub struct TaskForm {
     pub time: TextEdit,
     /// The days of a weekly task, from Sunday.
     pub weekdays: [bool; 7],
+    /// ISO-8601 timestamp with offset, for a one-time (`type: "once"`) task.
+    pub run_at: TextEdit,
     pub project_id: Option<String>,
     pub model: Option<ModelSelection>,
     pub project_menu_open: bool,
     pub model_menu_open: bool,
     pub workspace: TaskWorkspace,
     pub access: Option<String>,
+    /// Where runs go (`new_thread` | `continue` | `fresh_session`). `None` keeps stored/default.
+    pub thread_mode: Option<String>,
+    /// How runs send in a continuing thread (`queue` | `auto`). `None` keeps stored/default.
+    pub send_mode: Option<String>,
+    /// Optional shell command run before each run; only starts if it exits 0.
+    pub gate_script: TextEdit,
+    /// When true on an edited bound task, sends `unbindThread: true` on save.
+    pub unbind_thread: bool,
+    /// Whether the advanced options section (thread mode, send mode, gate script) is expanded.
+    pub advanced_open: bool,
     pub enabled: Option<bool>,
     /// Waiting for the server to take the task.
     pub saving: bool,
@@ -119,12 +241,18 @@ impl Default for TaskForm {
             time: TextEdit::new("09:00"),
             // Mondays.
             weekdays: std::array::from_fn(|day| day == 1),
+            run_at: TextEdit::new(""),
             project_id: None,
             model: None,
             project_menu_open: false,
             model_menu_open: false,
             workspace: TaskWorkspace::default(),
             access: None,
+            thread_mode: None,
+            send_mode: None,
+            gate_script: TextEdit::new(""),
+            unbind_thread: false,
+            advanced_open: false,
             enabled: None,
             saving: false,
             error: None,
@@ -143,6 +271,41 @@ pub struct WorkflowReply {
     pub error: Option<String>,
 }
 
+/// Interactive editor state for workflow definition files (`workflows.getDefinition` / save / delete).
+#[derive(Clone, Default)]
+pub struct WorkflowDefinitionsState {
+    pub open: bool,
+    pub loading: bool,
+    pub saving: bool,
+    pub deleting: bool,
+    pub data: Option<WorkflowDefinitionFiles>,
+    pub error: Option<String>,
+    pub selected_file: Option<String>,
+    pub editor: TextEdit,
+    pub new_file_name: TextEdit,
+    pub save_problems: Vec<WorkflowDefinitionProblem>,
+    /// Exact `(name, source)` submitted by the in-flight `workflows.saveDefinition` RPC so a
+    /// concurrent file switch cannot corrupt cached baselines on completion.
+    pub pending_save_source: Option<(String, String)>,
+}
+
+impl WorkflowDefinitionsState {
+    pub fn is_dirty(&self) -> bool {
+        let Some(sel) = self.selected_file.as_deref() else {
+            return false;
+        };
+        match self.data.as_ref().and_then(|d| d.files.iter().find(|f| f.name == sel)) {
+            Some(file) => self.editor.text != file.source,
+            None => !self.editor.text.is_empty(),
+        }
+    }
+
+    pub fn selected_file_entry(&self) -> Option<&WorkflowDefinitionFile> {
+        let sel = self.selected_file.as_deref()?;
+        self.data.as_ref()?.files.iter().find(|f| f.name == sel)
+    }
+}
+
 impl TaskForm {
     /// The form filled in with what `task` is now.
     pub fn for_task(task: &ScheduledTaskSummary) -> Self {
@@ -152,6 +315,10 @@ impl TaskForm {
             repeats: TaskRepeat::Kept,
             project_id: Some(task.project_id.clone()),
             workspace: TaskWorkspace::of(&task.workspace_strategy),
+            gate_script: TextEdit::new(task.gate_script.clone().unwrap_or_default()),
+            advanced_open: task.effective_thread_mode() != "new_thread"
+                || task.effective_send_mode() != "queue"
+                || task.gate_script.as_deref().is_some_and(|g| !g.trim().is_empty()),
             editing: Some(Box::new(task.clone())),
             ..Self::default()
         };
@@ -180,6 +347,12 @@ impl TaskForm {
                     }
                 }
             }
+            Some("once") => {
+                if let Some(run_at) = schedule.get("runAt").and_then(Value::as_str) {
+                    form.repeats = TaskRepeat::Once;
+                    form.run_at = TextEdit::new(run_at.to_owned());
+                }
+            }
             _ => {}
         }
         form
@@ -201,10 +374,15 @@ impl TaskForm {
             || self.minutes.text != was.minutes.text
             || self.time.text != was.time.text
             || self.weekdays != was.weekdays
+            || self.run_at.text != was.run_at.text
             || self.project_id != was.project_id
             || self.workspace != was.workspace
             || self.model.is_some()
             || self.access.is_some()
+            || self.thread_mode.is_some()
+            || self.send_mode.is_some()
+            || self.gate_script.text.trim() != was.gate_script.text.trim()
+            || self.unbind_thread
             || self.enabled.is_some()
     }
 
@@ -234,6 +412,10 @@ impl TaskForm {
                     7 => Ok(json!({ "type": "fixed_time", "timeOfDay": time })),
                     _ => Ok(json!({ "type": "fixed_time", "timeOfDay": time, "weekdays": days })),
                 }
+            }
+            TaskRepeat::Once => {
+                let run_at = parse_iso_with_offset(&self.run_at.text)?;
+                Ok(json!({ "type": "once", "runAt": run_at }))
             }
             TaskRepeat::Kept => {
                 Ok(self.editing.as_deref().map(|task| task.schedule.clone()).unwrap_or_default())
@@ -325,13 +507,60 @@ impl AppState {
     }
 
     /// The existing thread this edited task stays bound to when saved (moving a task to another
-    /// project unbinds it on the server, matching `ScheduledTaskService.ts`).
+    /// project, switching to `new_thread`, or unbinding clears it on the server).
     pub fn edited_task_bound_thread_id(&self) -> Option<&str> {
         let task = self.new_task.editing.as_deref()?;
-        if self.new_task.project_id.as_deref() != Some(task.project_id.as_str()) {
+        if self.new_task.unbind_thread
+            || self.new_task.project_id.as_deref() != Some(task.project_id.as_str())
+            || self.new_task_thread_mode() == "new_thread"
+        {
             return None;
         }
         task.bound_thread_id()
+    }
+
+    /// Where runs go (`new_thread` | `continue` | `fresh_session`).
+    pub fn new_task_thread_mode(&self) -> &str {
+        self.new_task.thread_mode.as_deref().unwrap_or_else(|| {
+            self.new_task
+                .editing
+                .as_deref()
+                .map(|t| t.effective_thread_mode())
+                .unwrap_or("new_thread")
+        })
+    }
+
+    pub fn pick_task_thread_mode(&mut self, mode: &str) {
+        let default_mode = self
+            .new_task
+            .editing
+            .as_deref()
+            .map(|t| t.effective_thread_mode())
+            .unwrap_or("new_thread");
+        self.new_task.thread_mode = (mode != default_mode).then(|| mode.to_owned());
+    }
+
+    /// How runs send when continuing a thread (`queue` | `auto`).
+    pub fn new_task_send_mode(&self) -> &str {
+        self.new_task.send_mode.as_deref().unwrap_or_else(|| {
+            self.new_task
+                .editing
+                .as_deref()
+                .and_then(|t| t.send_mode.as_deref())
+                .filter(|m| !m.is_empty())
+                .unwrap_or("queue")
+        })
+    }
+
+    pub fn pick_task_send_mode(&mut self, mode: &str) {
+        let default_mode = self
+            .new_task
+            .editing
+            .as_deref()
+            .and_then(|t| t.send_mode.as_deref())
+            .filter(|m| !m.is_empty())
+            .unwrap_or("queue");
+        self.new_task.send_mode = (mode != default_mode).then(|| mode.to_owned());
     }
 
     /// The bound thread shell for the edited task, if it is loaded in memory.
@@ -563,6 +792,28 @@ impl AppState {
             return;
         };
         let edited = self.new_task.editing.as_deref();
+        let trimmed_gate = self.new_task.gate_script.text.trim();
+        let prev_gate = edited.and_then(|t| t.gate_script.as_deref()).unwrap_or("").trim();
+        let gate_script = if trimmed_gate == prev_gate {
+            None
+        } else if trimmed_gate.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(trimmed_gate.to_owned()))
+        };
+        let thread_modes_supported = !self.connection.is_live()
+            || self.environment.capabilities.scheduled_task_thread_modes == Some(true)
+            || edited.is_some_and(|t| t.thread_mode.is_some());
+        let thread_mode = if thread_modes_supported {
+            self.new_task.thread_mode.clone()
+        } else {
+            None
+        };
+        let send_mode = if self.new_task_thread_mode() == "continue" {
+            self.new_task.send_mode.clone()
+        } else {
+            None
+        };
         let task = ScheduledTaskInput {
             id: edited.map(|task| task.id.clone()),
             title,
@@ -577,6 +828,10 @@ impl AppState {
                 .map(|task| task.interaction_mode.clone())
                 .filter(|mode| !mode.is_empty())
                 .unwrap_or_else(|| "default".to_owned()),
+            thread_mode,
+            send_mode,
+            gate_script,
+            unbind_thread: self.new_task.unbind_thread,
         };
         if self.connection.is_live() {
             self.new_task.close_menus();
@@ -607,12 +862,25 @@ impl AppState {
                 ..Default::default()
             }
         });
+        let thread_id = if input.unbind_thread || input.thread_mode.as_deref() == Some("new_thread") {
+            None
+        } else {
+            before.thread_id
+        };
+        let gate_script = match input.gate_script {
+            Some(next) => next,
+            None => before.gate_script,
+        };
         let saved = ScheduledTaskSummary {
             title: input.title,
             prompt: input.prompt,
             enabled: input.enabled,
             schedule: input.schedule,
             project_id: input.project_id,
+            thread_id,
+            thread_mode: input.thread_mode.or(before.thread_mode),
+            send_mode: input.send_mode.or(before.send_mode),
+            gate_script,
             workspace_strategy: input.workspace_strategy,
             model_selection: Some(input.model_selection),
             runtime_mode: input.runtime_mode,
@@ -807,17 +1075,515 @@ impl AppState {
         }
     }
 
+    pub fn rotate_scheduled_task_webhook_token(&mut self, id: String) {
+        if !self.can("orchestration:operate") {
+            return;
+        }
+        if self.connection.is_live() {
+            if self.rotating_webhook_tasks.insert(id.clone()) {
+                let sent = self.bridge.as_ref().is_some_and(|bridge| {
+                    bridge.try_send(ClientCommand::RotateScheduledTaskWebhookToken(id.clone()))
+                });
+                if !sent {
+                    self.rotating_webhook_tasks.remove(&id);
+                    self.set_error_banner(
+                        "Not connected to the server. Try rotating the webhook token again.",
+                    );
+                }
+            }
+        } else if let Some(task) = self.scheduled_tasks.iter_mut().find(|t| t.id == id) {
+            if let Some(wh) = task.webhook.as_mut() {
+                let suffix = Uuid::new_v4().simple().to_string();
+                let short = &suffix[..12];
+                wh.path = format!("/api/webhooks/{short}");
+                wh.url = Some(format!("https://demo.t3.local/api/webhooks/{short}"));
+            }
+            self.set_notice_banner("Webhook token rotated (Demo)");
+        }
+    }
+
+    pub(super) fn finish_rotate_webhook_token(
+        &mut self,
+        id: &str,
+        result: Result<Box<ScheduledTaskSummary>, String>,
+    ) {
+        self.rotating_webhook_tasks.remove(id);
+        match result {
+            Ok(task) => {
+                if let Some(slot) = self.scheduled_tasks.iter_mut().find(|t| t.id == task.id) {
+                    *slot = *task;
+                }
+                self.set_notice_banner("Webhook token rotated");
+            }
+            Err(error) => self.set_error_banner(error),
+        }
+    }
+
+    pub fn toggle_webhook_deliveries(&mut self, id: String) {
+        if self.webhook_deliveries_task.as_deref() == Some(id.as_str()) {
+            self.webhook_deliveries_task = None;
+            self.webhook_deliveries.clear();
+            self.webhook_deliveries_loading = false;
+            self.webhook_deliveries_error = None;
+            self.selected_webhook_delivery_id = None;
+            self.selected_webhook_delivery = None;
+            self.selected_webhook_delivery_loading = false;
+            return;
+        }
+        self.webhook_deliveries_task = Some(id.clone());
+        self.webhook_deliveries.clear();
+        self.webhook_deliveries_error = None;
+        self.selected_webhook_delivery_id = None;
+        self.selected_webhook_delivery = None;
+        self.selected_webhook_delivery_loading = false;
+        self.refresh_webhook_deliveries(id);
+    }
+
+    pub fn refresh_webhook_deliveries(&mut self, id: String) {
+        if self.connection.is_live() {
+            self.webhook_deliveries_loading = true;
+            self.webhook_deliveries_error = None;
+            let sent = self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.try_send(ClientCommand::ListScheduledTaskWebhookDeliveries(id))
+            });
+            if !sent {
+                self.webhook_deliveries_loading = false;
+                self.webhook_deliveries_error =
+                    Some("Not connected to the server.".to_owned());
+            }
+        } else {
+            self.webhook_deliveries_loading = false;
+            self.webhook_deliveries_error = None;
+        }
+    }
+
+    pub fn select_webhook_delivery(&mut self, task_id: String, delivery_id: String) {
+        if self.selected_webhook_delivery_id.as_deref() == Some(delivery_id.as_str()) {
+            self.selected_webhook_delivery_id = None;
+            self.selected_webhook_delivery = None;
+            self.selected_webhook_delivery_loading = false;
+            return;
+        }
+        self.selected_webhook_delivery_id = Some(delivery_id.clone());
+        self.selected_webhook_delivery = None;
+        if self.connection.is_live() {
+            self.selected_webhook_delivery_loading = true;
+            let sent = self.bridge.as_ref().is_some_and(|bridge| {
+                bridge.try_send(ClientCommand::GetScheduledTaskWebhookDelivery {
+                    id: task_id,
+                    delivery_id,
+                })
+            });
+            if !sent {
+                self.selected_webhook_delivery_loading = false;
+                self.set_error_banner("Not connected to the server.");
+            }
+        } else {
+            self.selected_webhook_delivery_loading = false;
+        }
+    }
+
+    pub(super) fn finish_webhook_deliveries_loaded(
+        &mut self,
+        id: &str,
+        result: Result<Vec<crate::protocol::ScheduledTaskWebhookDeliverySummary>, String>,
+    ) {
+        if self.webhook_deliveries_task.as_deref() != Some(id) {
+            return;
+        }
+        self.webhook_deliveries_loading = false;
+        match result {
+            Ok(deliveries) => {
+                self.webhook_deliveries = deliveries;
+                self.webhook_deliveries_error = None;
+            }
+            Err(error) => {
+                self.webhook_deliveries_error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn finish_webhook_delivery_loaded(
+        &mut self,
+        id: &str,
+        delivery_id: &str,
+        result: Result<Box<crate::protocol::ScheduledTaskWebhookDelivery>, String>,
+    ) {
+        if self.webhook_deliveries_task.as_deref() != Some(id)
+            || self.selected_webhook_delivery_id.as_deref() != Some(delivery_id)
+        {
+            return;
+        }
+        self.selected_webhook_delivery_loading = false;
+        match result {
+            Ok(delivery) => {
+                self.selected_webhook_delivery = Some(*delivery);
+            }
+            Err(error) => {
+                self.set_error_banner(error);
+            }
+        }
+    }
+
+    pub fn toggle_workflow_definitions(&mut self) {
+        self.workflow_defs.open = !self.workflow_defs.open;
+        if self.workflow_defs.open && self.workflow_defs.data.is_none() && !self.workflow_defs.loading
+        {
+            self.load_workflow_definitions();
+        }
+    }
+
+    pub fn load_workflow_definitions(&mut self) {
+        if self.connection.is_live() {
+            if !self.can("filesystem:read") {
+                self.workflow_defs.loading = false;
+                self.workflow_defs.error = Some(
+                    "Your permissions on this server don’t allow reading workflow definitions."
+                        .to_owned(),
+                );
+                return;
+            }
+            self.workflow_defs.loading = true;
+            self.workflow_defs.error = None;
+            let sent = self
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.try_send(ClientCommand::LoadWorkflowDefinitions));
+            if !sent {
+                self.workflow_defs.loading = false;
+                self.workflow_defs.error = Some("Not connected to the server.".to_owned());
+            }
+        } else if self.bridge.is_none() {
+            let demo = WorkflowDefinitionFiles {
+                directory: "~/.t3/workflows".to_owned(),
+                single: false,
+                files: vec![WorkflowDefinitionFile {
+                    name: "release-gate.ts".to_owned(),
+                    source: "// Demo workflow definition\nexport default defineWorkflow({\n  name: \"release-gate\",\n  version: 1,\n});\n".to_owned(),
+                    workflows: vec!["release-gate@1".to_owned()],
+                    problems: Vec::new(),
+                }],
+                problems: Vec::new(),
+                revision: 1,
+                problem: None,
+            };
+            self.finish_workflow_definitions_loaded(Ok(Box::new(demo)));
+        } else {
+            self.workflow_defs.loading = false;
+            self.workflow_defs.error = Some("Not connected to the server.".to_owned());
+        }
+    }
+
+    pub fn select_workflow_definition_file(&mut self, name: String) {
+        if self.workflow_defs.selected_file.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        let source = self
+            .workflow_defs
+            .data
+            .as_ref()
+            .and_then(|d| d.files.iter().find(|f| f.name == name))
+            .map(|f| f.source.clone())
+            .unwrap_or_default();
+        self.workflow_defs.selected_file = Some(name);
+        self.workflow_defs.editor = TextEdit::new(source);
+        self.workflow_defs.save_problems.clear();
+        self.workflow_defs.error = None;
+    }
+
+    pub fn create_workflow_definition_file(&mut self) {
+        if self.workflow_defs.data.as_ref().is_some_and(|d| d.single) {
+            self.workflow_defs.error =
+                Some("This server uses a single workflow definition file.".to_owned());
+            return;
+        }
+        let name = self.workflow_defs.new_file_name.text.trim().to_owned();
+        if name.is_empty() {
+            self.workflow_defs.error = Some("Enter a file name, like triage.ts.".to_owned());
+            return;
+        }
+        // Mirror upstream `DEFINITION_FILE = /^[A-Za-z0-9_][\w.-]*\.(ts|mts|js|mjs)$/`
+        // (`apps/server/src/workflows/WorkflowRuntime.ts:55`).
+        if !is_valid_workflow_definition_filename(&name) {
+            self.workflow_defs.error = Some(
+                "Use a file name like triage.ts (letters, digits, _, ., - ending in .ts, .mts, .js, or .mjs)."
+                    .to_owned(),
+            );
+            return;
+        }
+        self.workflow_defs.new_file_name = TextEdit::new("");
+        self.workflow_defs.selected_file = Some(name.clone());
+        let existing = self
+            .workflow_defs
+            .data
+            .as_ref()
+            .and_then(|d| d.files.iter().find(|f| f.name == name))
+            .map(|f| f.source.clone());
+        self.workflow_defs.editor = TextEdit::new(existing.unwrap_or_default());
+        self.workflow_defs.save_problems.clear();
+        self.workflow_defs.error = None;
+    }
+
+    pub fn save_workflow_definition(&mut self) {
+        if !self.can("terminal:operate")
+            || self.workflow_defs.saving
+            || self.workflow_defs.deleting
+        {
+            return;
+        }
+        let Some(name) = self.workflow_defs.selected_file.clone() else {
+            return;
+        };
+        let source = self.workflow_defs.editor.text.clone();
+        if self.connection.is_live() {
+            self.workflow_defs.saving = true;
+            self.workflow_defs.pending_save_source = Some((name.clone(), source.clone()));
+            self.workflow_defs.error = None;
+            let sent = self.bridge.as_ref().is_some_and(|b| {
+                b.try_send(ClientCommand::SaveWorkflowDefinition {
+                    name: name.clone(),
+                    source: source.clone(),
+                })
+            });
+            if !sent {
+                self.workflow_defs.saving = false;
+                self.workflow_defs.pending_save_source = None;
+                self.workflow_defs.error =
+                    Some("Not connected to the server. Try saving again.".to_owned());
+            }
+        } else if self.bridge.is_none() {
+            if let Some(defs) = self.workflow_defs.data.as_mut() {
+                if let Some(file) = defs.files.iter_mut().find(|f| f.name == name) {
+                    file.source = source;
+                } else {
+                    defs.files.push(WorkflowDefinitionFile {
+                        name: name.clone(),
+                        source,
+                        workflows: Vec::new(),
+                        problems: Vec::new(),
+                    });
+                }
+                defs.revision += 1;
+            }
+            self.workflow_defs.save_problems.clear();
+            self.set_notice_banner(format!("Saved {name} (Demo)"));
+        } else {
+            self.workflow_defs.error =
+                Some("Not connected to the server. Try saving again.".to_owned());
+        }
+    }
+
+    pub fn delete_workflow_definition(&mut self, name: String) {
+        if !self.can("terminal:operate")
+            || self.workflow_defs.saving
+            || self.workflow_defs.deleting
+        {
+            return;
+        }
+        if self.workflow_defs.data.as_ref().is_some_and(|d| d.single) {
+            return;
+        }
+        if self.connection.is_live() {
+            self.workflow_defs.deleting = true;
+            self.workflow_defs.error = None;
+            let sent = self
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.try_send(ClientCommand::DeleteWorkflowDefinition { name }));
+            if !sent {
+                self.workflow_defs.deleting = false;
+                self.workflow_defs.error =
+                    Some("Not connected to the server. Try deleting again.".to_owned());
+            }
+        } else if self.bridge.is_none() {
+            if let Some(defs) = self.workflow_defs.data.as_mut() {
+                defs.files.retain(|f| f.name != name);
+                defs.revision += 1;
+                let next = defs.files.first().map(|f| (f.name.clone(), f.source.clone()));
+                if let Some((next_name, next_src)) = next {
+                    self.workflow_defs.selected_file = Some(next_name);
+                    self.workflow_defs.editor = TextEdit::new(next_src);
+                } else {
+                    self.workflow_defs.selected_file = None;
+                    self.workflow_defs.editor = TextEdit::new("");
+                }
+            }
+            self.set_notice_banner(format!("Deleted {name} (Demo)"));
+        } else {
+            self.workflow_defs.error =
+                Some("Not connected to the server. Try deleting again.".to_owned());
+        }
+    }
+
+    pub(super) fn finish_workflow_definitions_loaded(
+        &mut self,
+        result: Result<Box<WorkflowDefinitionFiles>, String>,
+    ) {
+        self.workflow_defs.loading = false;
+        match result {
+            Ok(defs) => {
+                let was_dirty = self.workflow_defs.is_dirty();
+                let prev_selected = self.workflow_defs.selected_file.clone();
+                // Keep `prev_selected` while the editor has unsaved changes — even when it is a
+                // newly created file not yet on the server — so reloading never re-points Save at
+                // another file.
+                let next_selected = if was_dirty && prev_selected.is_some() {
+                    prev_selected
+                } else {
+                    prev_selected
+                        .filter(|name| defs.files.iter().any(|f| &f.name == name))
+                        .or_else(|| defs.files.first().map(|f| f.name.clone()))
+                };
+                if !was_dirty {
+                    if let Some(ref sel) = next_selected
+                        && let Some(file) = defs.files.iter().find(|f| &f.name == sel)
+                    {
+                        self.workflow_defs.editor = TextEdit::new(file.source.clone());
+                    } else if next_selected.is_none() {
+                        self.workflow_defs.editor = TextEdit::new("");
+                    }
+                }
+                self.workflow_defs.selected_file = next_selected;
+                self.workflow_defs.data = Some(*defs);
+                self.workflow_defs.error = None;
+            }
+            Err(error) => {
+                self.workflow_defs.error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn finish_workflow_definition_saved(
+        &mut self,
+        name: String,
+        result: Result<WorkflowDefinitionChangeResult, String>,
+    ) {
+        self.workflow_defs.saving = false;
+        let saved_source = self
+            .workflow_defs
+            .pending_save_source
+            .take()
+            .filter(|(n, _)| n == &name)
+            .map(|(_, src)| src);
+        match result {
+            Ok(res) if !res.changed => {
+                self.workflow_defs.save_problems = res.problems.clone();
+                let detail = res
+                    .problems
+                    .first()
+                    .map(|p| p.message.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| format!("The server refused to save {name}."));
+                self.workflow_defs.error = Some(detail);
+            }
+            Ok(res) => {
+                self.workflow_defs.save_problems = res.problems.clone();
+                self.workflow_defs.error = None;
+                if let Some(defs) = self.workflow_defs.data.as_mut()
+                    && let Some(source) = saved_source
+                {
+                    if let Some(file) = defs.files.iter_mut().find(|f| f.name == name) {
+                        file.source = source;
+                    } else {
+                        defs.files.push(WorkflowDefinitionFile {
+                            name: name.clone(),
+                            source,
+                            workflows: Vec::new(),
+                            problems: res.problems.clone(),
+                        });
+                    }
+                }
+                if res.problems.is_empty() {
+                    self.set_notice_banner(format!("Saved workflow definition {name}"));
+                } else {
+                    self.set_notice_banner(format!(
+                        "Saved {name} with {} problem{}",
+                        res.problems.len(),
+                        if res.problems.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                if self.connection.is_live() {
+                    self.load_workflow_definitions();
+                }
+            }
+            Err(error) => {
+                self.workflow_defs.error = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn finish_workflow_definition_deleted(
+        &mut self,
+        name: String,
+        result: Result<WorkflowDefinitionChangeResult, String>,
+    ) {
+        self.workflow_defs.deleting = false;
+        match result {
+            Ok(res) if !res.changed => {
+                self.workflow_defs.save_problems = res.problems.clone();
+                let detail = res
+                    .problems
+                    .first()
+                    .map(|p| p.message.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| format!("The server refused to delete {name}."));
+                self.workflow_defs.error = Some(detail);
+            }
+            Ok(res) => {
+                self.workflow_defs.save_problems = res.problems;
+                self.workflow_defs.error = None;
+                if let Some(defs) = self.workflow_defs.data.as_mut() {
+                    defs.files.retain(|f| f.name != name);
+                    if self.workflow_defs.selected_file.as_deref() == Some(name.as_str()) {
+                        let next = defs.files.first().map(|f| (f.name.clone(), f.source.clone()));
+                        if let Some((next_name, next_src)) = next {
+                            self.workflow_defs.selected_file = Some(next_name);
+                            self.workflow_defs.editor = TextEdit::new(next_src);
+                        } else {
+                            self.workflow_defs.selected_file = None;
+                            self.workflow_defs.editor = TextEdit::new("");
+                        }
+                    }
+                }
+                self.set_notice_banner(format!("Deleted workflow definition {name}"));
+                if self.connection.is_live() {
+                    self.load_workflow_definitions();
+                }
+            }
+            Err(error) => {
+                self.workflow_defs.error = Some(error);
+            }
+        }
+    }
+
     /// Forgets the workflows and tasks that a server listed. What is written in the form stays.
-    pub(super) fn reset_automations(&mut self) {
+    pub(super) fn reset_automations(&mut self, preserve_dirty_workflow_defs: bool) {
         self.workflows = WorkflowRunsSnapshot::default();
         self.workflows_feed = FeedState::Loading;
         self.workflow_replies.clear();
+        if preserve_dirty_workflow_defs && self.workflow_defs.is_dirty() {
+            self.workflow_defs.loading = false;
+            self.workflow_defs.saving = false;
+            self.workflow_defs.deleting = false;
+            self.workflow_defs.pending_save_source = None;
+            self.workflow_defs.error = None;
+        } else {
+            self.workflow_defs = WorkflowDefinitionsState::default();
+        }
         self.scheduled_tasks.clear();
         self.scheduled_tasks_feed = FeedState::Loading;
         self.scheduled_tasks_subscribed = false;
         self.scheduled_tasks_zone = None;
         self.pending_open_scheduled_task = None;
         self.starting_tasks.clear();
+        self.rotating_webhook_tasks.clear();
+        self.webhook_deliveries_task = None;
+        self.webhook_deliveries.clear();
+        self.webhook_deliveries_loading = false;
+        self.webhook_deliveries_error = None;
+        self.selected_webhook_delivery_id = None;
+        self.selected_webhook_delivery = None;
+        self.selected_webhook_delivery_loading = false;
     }
 
     /// Drops the changes to tasks of a server that was left. A new task that was being written

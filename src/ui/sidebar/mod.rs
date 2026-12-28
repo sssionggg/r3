@@ -1000,14 +1000,19 @@ pub(super) fn build_lab_sidebar(
         // `Snoozed`, `Settled`, `Archived`) stays permanently pinned and never scrolls out of view,
         // while only each expanded shelf's item list scrolls inside its own bounded viewport.
         let total_working_count = working.len();
+        let unloaded_settled = s.unloaded_older_settled_count();
+        let total_settled = settled.len() + unloaded_settled;
         let has_any_shelf = total_working_count > 0
             || !snoozed.is_empty()
-            || !settled.is_empty()
+            || total_settled > 0
             || !archived.is_empty();
 
         if has_any_shelf {
             let settled_visible = settled.len().min(s.settled_visible_limit);
-            let settled_more = settled.len() > settled_visible;
+            let settled_more = settled.len() > settled_visible
+                || unloaded_settled > 0
+                || s.older_settled_loading
+                || s.older_settled_error.is_some();
             let open_h = |open: bool, n: usize, row_h: f32| {
                 if open { n as f32 * row_h } else { 0.0 }
             };
@@ -1018,10 +1023,15 @@ pub(super) fn build_lab_sidebar(
                     + open_h(s.settled_shelf_open && settled_more, 1, SLIM_ROW_H),
                 open_h(s.archived_shelf_open, archived.len(), SLIM_ROW_H),
             ];
-            let headers = [working, snoozed, settled, archived]
-                .iter()
-                .filter(|threads| !threads.is_empty())
-                .count() as f32;
+            let headers = [
+                !working.is_empty(),
+                !snoozed.is_empty(),
+                total_settled > 0,
+                !archived.is_empty(),
+            ]
+            .into_iter()
+            .filter(|&shown| shown)
+            .count() as f32;
             let kept_working_row = !s.working_shelf_open
                 && s.selected_thread
                     .as_deref()
@@ -1210,13 +1220,26 @@ pub(super) fn build_lab_sidebar(
             );
 
             let settled_more_btn = settled_more.then(|| {
-                let remaining = (settled.len() - settled_visible).min(25);
+                let remaining = total_settled.saturating_sub(settled_visible).min(25);
+                let label = if s.older_settled_loading {
+                    "Loading older settled…".to_owned()
+                } else if s.older_settled_error.is_some() {
+                    "Retry loading older settled".to_owned()
+                } else if remaining > 0 {
+                    format!("Show {remaining} more")
+                } else {
+                    "Show more".to_owned()
+                };
                 row()
                     .key("settled-show-more")
                     .role("button")
                     .label("Show more settled threads")
                     .tab_stop(k)
-                    .cursor(Cursor::Pointer)
+                    .cursor(if s.older_settled_loading {
+                        Cursor::Default
+                    } else {
+                        Cursor::Pointer
+                    })
                     .hover_fill(c.layer_02)
                     .w_full()
                     .h(28.0)
@@ -1227,17 +1250,13 @@ pub(super) fn build_lab_sidebar(
                     .center_y()
                     .on_press(|s: &mut AppState| s.show_more_settled())
                     .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_faint))
-                    .child(
-                        text(format!("Show {remaining} more"))
-                            .font(k.ty.small)
-                            .color(c.text_muted),
-                    )
+                    .child(text(label).font(k.ty.small).color(c.text_muted))
             });
             shelf_rows = slim_shelf(
                 shelf_rows,
                 ("shelf-settled", "shelf-settled-area", "shelf-settled-list"),
                 "Settled",
-                settled.len(),
+                total_settled,
                 &settled[..settled_visible],
                 s.settled_shelf_open,
                 AppState::toggle_settled_shelf,
@@ -1930,6 +1949,9 @@ pub(super) fn sidebar_memo_version_with_data(
         || s.archived_shelf_open;
     shelf_open.then_some(win_h.to_bits()).hash(&mut h);
     s.settled_visible_limit.hash(&mut h);
+    s.unloaded_older_settled_count().hash(&mut h);
+    s.older_settled_loading.hash(&mut h);
+    s.older_settled_error.is_some().hash(&mut h);
     std::mem::discriminant(&s.thread_filter).hash(&mut h);
     s.persisted.recent_searches.hash(&mut h);
     hash_unordered(

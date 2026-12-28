@@ -114,6 +114,7 @@ fn outlives_cancelled_connect(ev: &ClientEvent) -> bool {
             | ClientEvent::MessageDispatchFailed { .. }
             | ClientEvent::QueuedRunEditFailed { .. }
             | ClientEvent::QueueChangeFailed { .. }
+            | ClientEvent::BackgroundWorkRefusal { .. }
             | ClientEvent::ThreadForkFailed { .. }
             | ClientEvent::SideChatFailed { .. }
             | ClientEvent::AttachmentUploadFailed { .. }
@@ -387,7 +388,8 @@ impl AppState {
         // Rebuild once on the next Activity render, even when an entire batch arrives.
         if matches!(&ev,
             ClientEvent::RecapActivity { .. } | ClientEvent::ShellLoaded(_)
-            | ClientEvent::ArchivedThreadsLoaded(_) | ClientEvent::ThreadUpdated(_)
+            | ClientEvent::ArchivedThreadsLoaded(_) | ClientEvent::OlderSettledThreadsLoaded { .. }
+            | ClientEvent::ThreadUpdated(_)
             | ClientEvent::ThreadPatched { .. } | ClientEvent::ThreadRemoved(_)
         ) {
             self.usage_activity.take();
@@ -967,6 +969,7 @@ impl AppState {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
                     self.send_live(ClientCommand::LoadPeerLinks);
                     self.send_live(ClientCommand::FetchHostCloudLinkState);
+                    self.refresh_guest_shares();
                 } else if !via_t3_connect && self.cloud_account().is_some() {
                     self.send_live(ClientCommand::FetchHostCloudLinkState);
                 }
@@ -1328,7 +1331,13 @@ impl AppState {
                 self.ghq_clone_layout = ghq_layout;
                 self.offered_source_control_providers = offered;
                 self.default_models = DefaultModels::from_settings(&cfg.settings);
+                self.apply_server_settings_json(&cfg.settings);
                 self.script_settings = ScriptSettings::from_settings(&cfg.settings);
+                if self.db_storage.is_none()
+                    && self.environment.capabilities.database_storage == Some(true)
+                {
+                    self.load_database_storage();
+                }
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
                     self.apply_fetched_workspace_snapshots();
@@ -1700,6 +1709,12 @@ impl AppState {
                 if !snap.archived_threads.is_empty() {
                     self.archived_threads = snap.archived_threads.into();
                 }
+                self.older_settled = snap.older_settled;
+                self.older_settled_loading = false;
+                self.older_settled_exhausted = false;
+                self.older_settled_error = None;
+                self.older_settled_cursor = None;
+                self.older_settled_cursor_scope = None;
                 self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 let still_exists = self
                     .selected_thread
@@ -1726,6 +1741,7 @@ impl AppState {
                 // before `Connected` / `ShellLoaded` arrived, make sure both fetch live now.
                 if self.connection.is_live() {
                     self.subscribe_missing_visible_timelines(true);
+                    self.sync_prompt_suggestion_subscription();
                 }
                 self.last_working_tick_sec = self.adjusted_epoch_ms().div_euclid(1000);
                 self.mark_diff_dirty();
@@ -1759,6 +1775,51 @@ impl AppState {
             ClientEvent::ArchivedThreadsLoaded(mut archived) => {
                 archived.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 self.archived_threads = archived.into();
+            }
+            ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+                if !self.older_settled_loading {
+                    return;
+                }
+                self.older_settled_loading = false;
+                self.older_settled_error = None;
+                let same_scope = self.older_settled_cursor_scope == self.scoped_project_id;
+                if same_scope {
+                    if let Some(last) = threads.last()
+                        && let Some(sat) = last.settled_at.as_deref()
+                    {
+                        self.older_settled_cursor = Some((sat.to_owned(), Some(last.id.clone())));
+                    }
+                    if exhausted {
+                        self.older_settled_exhausted = true;
+                    }
+                }
+                let existing: HashSet<String> =
+                    self.threads.iter().map(|t| t.id.clone()).collect();
+                let mut added = false;
+                for thr in threads {
+                    if !existing.contains(&thr.id) {
+                        self.threads.push(thr);
+                        added = true;
+                    }
+                }
+                if added {
+                    self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                }
+            }
+            ClientEvent::OlderSettledThreadsFailed(err) => {
+                if !self.older_settled_loading {
+                    return;
+                }
+                self.older_settled_loading = false;
+                self.older_settled_error = Some(self.humanize_server_error(&err));
+            }
+            ClientEvent::ThreadInFindResult {
+                request_id,
+                thread_id,
+                query,
+                result,
+            } => {
+                self.apply_thread_find_result(request_id, &thread_id, &query, result);
             }
             ClientEvent::ProjectUpdated(project) => {
                 upsert_by(&mut self.projects, *project, |a, b| a.id == b.id);
@@ -1952,6 +2013,7 @@ impl AppState {
                     self.prefill_composer(prefill);
                 }
                 self.sync_worktree_setup_subscription(&tid);
+                self.sync_prompt_suggestion_subscription();
                 self.request_focus_composer();
             }
             ClientEvent::ThreadLaunchFailed { thread_id, error } => {
@@ -2075,6 +2137,11 @@ impl AppState {
                     self.put_queued_run_back(&thread_id, run);
                 }
                 self.set_error_banner(error);
+            }
+            ClientEvent::BackgroundWorkRefusal { thread_id } => {
+                if self.error_banner.is_some() {
+                    self.error_banner_stop_thread = Some(thread_id);
+                }
             }
             ClientEvent::ThreadForked {
                 source_thread_id,
@@ -2262,6 +2329,23 @@ impl AppState {
                         self.pending_worktree_base.remove(&thread_id);
                         self.failed_launch_drafts.remove(&thread_id);
                     }
+                }
+            }
+            ClientEvent::PromptSuggestionUpdated {
+                thread_id,
+                suggestion,
+            } => match suggestion {
+                Some(sug) if !sug.text.trim().is_empty() => {
+                    self.prompt_suggestions.insert(thread_id, sug);
+                }
+                _ => {
+                    self.prompt_suggestions.remove(&thread_id);
+                }
+            },
+            ClientEvent::PromptSuggestionStreamEnded { thread_id } => {
+                if self.prompt_suggestion_subscribed_thread.as_deref() == Some(thread_id.as_str())
+                {
+                    self.prompt_suggestion_subscribed_thread = None;
                 }
             }
             ClientEvent::ThreadProjectionMeta {
@@ -2490,6 +2574,9 @@ impl AppState {
                 if added_any && self.is_conversation_open(&thread_id) {
                     self.prefetch_media_in_range(&thread_id, 0..added_count);
                     self.ensure_scheduled_tasks_for_timeline(&thread_id);
+                }
+                if is_active {
+                    self.continue_pending_thread_find_history();
                 }
             }
             ClientEvent::ThreadHistoryPageFailed { thread_id, error } => {
@@ -2803,6 +2890,7 @@ impl AppState {
                         text: chunk,
                         streaming: !done,
                         timestamp: "streaming".to_owned(),
+                        meta: None,
                     });
                     Some(idx)
                 } else {
@@ -3160,6 +3248,73 @@ impl AppState {
             ClientEvent::GuestShareClosed { thread_id, result } => {
                 self.finish_guest_share_closed(&thread_id, result);
             }
+            ClientEvent::GuestSharesLoaded(result) => {
+                self.guest_shares_loading = false;
+                match result {
+                    Ok(shares) => {
+                        self.guest_shares = shares;
+                        self.guest_shares_error = None;
+                    }
+                    Err(err) => {
+                        self.guest_shares_error = Some(self.humanize_server_error(&err));
+                    }
+                }
+            }
+            ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                destination_label,
+                result,
+            } => {
+                self.finish_thread_workspace_moved(&thread_id, &destination_label, result);
+            }
+            ClientEvent::ThreadHandoffOptionsLoaded { thread_id, result } => {
+                self.finish_thread_handoff_options(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffStarted { thread_id, result } => {
+                self.finish_thread_handoff_started(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffCancelled { thread_id, result } => {
+                self.finish_thread_handoff_cancelled(&thread_id, result);
+            }
+            ClientEvent::ThreadHandoffAdopted { thread_id, result } => {
+                self.finish_thread_handoff_adopted(&thread_id, result);
+            }
+            ClientEvent::ServerSettingsUpdated { result } => {
+                self.finish_server_settings_updated(result);
+            }
+            ClientEvent::ProviderUpdateFinished {
+                instance_id,
+                result,
+            } => {
+                self.finish_provider_update(&instance_id, result);
+            }
+            ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result,
+            } => {
+                self.finish_provider_auth_state(&instance_id, result);
+            }
+            ClientEvent::ServerReleaseChecked { spec, result } => {
+                self.finish_server_release_checked(&spec, result);
+            }
+            ClientEvent::ServerSelfUpdateStarted { result } => {
+                self.finish_server_self_update(result);
+            }
+            ClientEvent::StorageCleanupFinished(result) => {
+                self.finish_storage_cleanup(result);
+            }
+            ClientEvent::DatabaseStorageLoaded(result) => {
+                self.finish_database_storage_loaded(result);
+            }
+            ClientEvent::DatabaseSpaceReclaimed(result) => {
+                self.finish_database_reclaim(result);
+            }
+            ClientEvent::AgentToolsLoaded { thread_id, result } => {
+                self.finish_agent_tools_loaded(&thread_id, result);
+            }
+            ClientEvent::ThreadToolOverridesUpdated { thread_id, result } => {
+                self.finish_thread_tool_overrides_updated(&thread_id, result);
+            }
             ClientEvent::PullRequestsLoaded {
                 result: res,
                 merge,
@@ -3432,6 +3587,9 @@ impl AppState {
                                 });
                             }
                         }
+                        if pushed {
+                            view.bump_head_generation();
+                        }
                         if pushed && view.diff.is_some() {
                             view.drop_diff();
                             if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
@@ -3442,6 +3600,11 @@ impl AppState {
                 }
                 if let Some(cmd) = fetch_stack {
                     self.send_live(cmd);
+                }
+                if self.server_settings.review_guides_enabled
+                    && self.active_pr_view.as_ref().is_some_and(|v| v.key == key)
+                {
+                    self.ensure_active_pr_review_guide_loaded();
                 }
                 self.reconcile_pr_merge_ui();
             }
@@ -3640,6 +3803,142 @@ impl AppState {
                     self.recheck_open_pr(&key);
                 }
             }
+            ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            view.viewed_files.clear();
+                            for f in res.files {
+                                if f.state == "viewed" {
+                                    view.viewed_files.insert(f.path);
+                                }
+                            }
+                            // Re-apply any in-flight optimistic user toggles on top of the server read.
+                            for (path, viewed) in &view.pending_viewed_overrides {
+                                if *viewed {
+                                    view.viewed_files.insert(path.clone());
+                                } else {
+                                    view.viewed_files.remove(path);
+                                }
+                            }
+                            for idx in 0..view.diff_state.files().len() {
+                                if view.is_file_viewed(idx) {
+                                    view.diff_state.set_collapsed(idx, true);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Older servers without `pullRequests.filesViewed` simply keep local viewed state.
+                        }
+                    }
+                }
+            }
+            ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result,
+            } => {
+                let mut refetch = false;
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
+                    for (path, viewed) in &files {
+                        if view.pending_viewed_overrides.get(path) == Some(viewed) {
+                            view.pending_viewed_overrides.remove(path);
+                        }
+                    }
+                    if result.is_err() {
+                        view.files_viewed_requested = false;
+                        refetch = self.active_pr_view.as_ref().is_some_and(|v| v.key == key);
+                    }
+                }
+                if let Err(err) = result {
+                    let msg = self.humanize_server_error(&err);
+                    self.set_error_banner(msg);
+                    if refetch {
+                        self.ensure_active_pr_files_viewed_loaded();
+                    }
+                }
+            }
+            ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
+                    view.review_guide_loading = false;
+                    match result {
+                        Ok(res) => {
+                            let still_running = matches!(
+                                res.run,
+                                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+                            );
+                            view.review_guide = Some(*res);
+                            view.review_guide_error = None;
+                            if still_running {
+                                let delay_secs = if view.review_guide_poll_attempts < 5 {
+                                    2
+                                } else {
+                                    4
+                                };
+                                view.review_guide_next_poll = Some(
+                                    Instant::now() + std::time::Duration::from_secs(delay_secs),
+                                );
+                            } else {
+                                view.review_guide_next_poll = None;
+                                view.review_guide_poll_attempts = 0;
+                            }
+                        }
+                        Err(err) => {
+                            view.review_guide_error = Some(err);
+                            view.review_guide_next_poll = None;
+                        }
+                    }
+                }
+            }
+            ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
+                    view.artifacts_loading = false;
+                    match result {
+                        Ok(res) => {
+                            let res = *res;
+                            view.artifacts_page = page;
+                            view.artifacts_error = None;
+                            if page <= 1 {
+                                view.artifacts = Some(res);
+                            } else if let Some(existing) = view.artifacts.as_mut() {
+                                existing.items.extend(res.items);
+                                existing.has_next_page = res.has_next_page;
+                                if res.html.is_some() {
+                                    existing.html = res.html;
+                                }
+                            } else {
+                                view.artifacts = Some(res);
+                            }
+                        }
+                        Err(err) => {
+                            view.artifacts_error = Some(err);
+                        }
+                    }
+                }
+            }
             ClientEvent::IssuesLoaded {
                 result: res,
                 merge,
@@ -3675,6 +3974,22 @@ impl AppState {
                 let error = self.humanize_server_error(&error);
                 self.issue_detail_failed(&key, generation, error);
             }
+            ClientEvent::IssueActionDone { key, notice } => {
+                self.finish_issue_action_done(&key, notice);
+            }
+            ClientEvent::IssueActionFailed { key, error } => {
+                self.finish_issue_action_failed(&key, error);
+            }
+            ClientEvent::IssueLinkedThreadsLoaded { key, result } => {
+                self.finish_issue_linked_threads(&key, result);
+            }
+            ClientEvent::ThreadIssueLinkFinished {
+                thread_id,
+                linked,
+                result,
+            } => {
+                self.finish_thread_issue_link(&thread_id, linked, result);
+            }
             ClientEvent::IssuesFailed { refresh_epoch, error } => {
                 if refresh_epoch > 0 && refresh_epoch == self.issue_refresh_epoch {
                     self.issue_refresh_settled = refresh_epoch;
@@ -3700,6 +4015,15 @@ impl AppState {
             ClientEvent::WorkflowQuestionAnswered { run_id, name, result } => {
                 self.finish_workflow_answer(run_id, name, result);
             }
+            ClientEvent::WorkflowDefinitionsLoaded(result) => {
+                self.finish_workflow_definitions_loaded(result);
+            }
+            ClientEvent::WorkflowDefinitionSaved { name, result } => {
+                self.finish_workflow_definition_saved(name, result);
+            }
+            ClientEvent::WorkflowDefinitionDeleted { name, result } => {
+                self.finish_workflow_definition_deleted(name, result);
+            }
             ClientEvent::ScheduledTasksLoaded(res) => {
                 self.finish_refresh_spin(RefreshTarget::Automations);
                 self.show_scheduled_tasks(res);
@@ -3711,8 +4035,20 @@ impl AppState {
             ClientEvent::ScheduledTaskStarted { id, result } => {
                 self.finish_starting_task(&id, result);
             }
+            ClientEvent::ScheduledTaskWebhookTokenRotated { id, result } => {
+                self.finish_rotate_webhook_token(&id, result);
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result } => {
+                self.finish_webhook_deliveries_loaded(&id, result);
+            }
+            ClientEvent::ScheduledTaskWebhookDeliveryLoaded { id, delivery_id, result } => {
+                self.finish_webhook_delivery_loaded(&id, &delivery_id, result);
+            }
             ClientEvent::RecapUsageLoaded { id, summary } => {
                 self.recaps.finish_usage(id, summary.map(|s| *s));
+            }
+            ClientEvent::WrappedHistoryLoaded(result) => {
+                self.finish_wrapped_history_loaded(result);
             }
             ClientEvent::UsageSummaryLoaded(summary) => {
                 let summary = std::sync::Arc::new(*summary);

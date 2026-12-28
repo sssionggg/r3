@@ -44,6 +44,8 @@ use serde_json::Value;
 
 pub const ORCHESTRATION_PROTOCOL_HEADER: &str = "x-t3-orchestration-protocol";
 pub const ORCHESTRATION_PROTOCOL_VERSION: &str = "2";
+/// On a failed run or a rejected command: background work blocks it until the user presses Stop.
+pub const ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE: &str = "background_work_running";
 pub const TOKEN_EXCHANGE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
 pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_token";
 pub const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
@@ -96,6 +98,44 @@ pub struct EnvironmentCapabilities {
     pub provider_workspace_snapshots_on_demand: Option<bool>,
     #[serde(default)]
     pub server_browser: Option<bool>,
+    #[serde(default)]
+    pub fast_worktree_checkout: Option<bool>,
+    #[serde(default)]
+    pub create_worktree_ahead: Option<bool>,
+    #[serde(default)]
+    pub thread_workspace_moves: Option<bool>,
+    #[serde(default)]
+    pub guest_share_list: Option<bool>,
+    #[serde(default)]
+    pub base64_file_transfer: Option<bool>,
+    #[serde(default)]
+    pub shell_older_settled: Option<bool>,
+    #[serde(default)]
+    pub thread_import: Option<bool>,
+    #[serde(default)]
+    pub issue_linked_threads: Option<bool>,
+    #[serde(default)]
+    pub server_self_update: Option<String>,
+    #[serde(default)]
+    pub server_self_update_progress: Option<bool>,
+    #[serde(default)]
+    pub database_storage: Option<bool>,
+    #[serde(default)]
+    pub storage_cleanup: Option<bool>,
+    #[serde(default)]
+    pub storage_cleanup_run: Option<bool>,
+    #[serde(default)]
+    pub agent_mcp_server_updates: Option<bool>,
+    #[serde(default)]
+    pub one_time_schedules: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_thread_modes: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_send_mode: Option<bool>,
+    #[serde(default)]
+    pub scheduled_task_gate_scripts: Option<bool>,
+    #[serde(default)]
+    pub wrapped_history: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -263,6 +303,9 @@ pub struct ServerProviderModel {
     pub is_default: Option<bool>,
     #[serde(default)]
     pub is_legacy: Option<bool>,
+    /// What the provider wants users to know before they pick this model, in plain text.
+    #[serde(default)]
+    pub notice: Option<String>,
     #[serde(default)]
     pub badge: Option<String>,
     #[serde(default)]
@@ -281,6 +324,9 @@ pub struct ServerProviderUsageWindow {
     pub used_percent: f64,
     #[serde(default)]
     pub resets_at: Option<String>,
+    /// The account keeps working past this limit, at extra cost.
+    #[serde(default)]
+    pub overage_allowed: Option<bool>,
     #[serde(default)]
     pub window_duration_mins: Option<u64>,
 }
@@ -385,6 +431,682 @@ impl ServerProviderWorkspaceSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderSetup {
+    #[serde(default)]
+    pub can_authenticate: bool,
+    #[serde(default)]
+    pub can_install: bool,
+    #[serde(default)]
+    pub documentation_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderVersionAdvisory {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub current_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_command: Option<String>,
+    #[serde(default)]
+    pub can_update: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerProviderUpdateState {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthCredentialField {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProviderAuthInteraction {
+    #[serde(rename_all = "camelCase")]
+    Browser {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        requires_consent: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    DeviceCode {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        user_code: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        output: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Credentials {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        fields: Vec<ProviderAuthCredentialField>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PlaintextStorage {
+        #[serde(default)]
+        id: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthState {
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub flow_id: Option<String>,
+    #[serde(default)]
+    pub authorization_url: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub interaction: Option<ProviderAuthInteraction>,
+}
+
+impl ProviderAuthState {
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase.as_str(), "starting" | "waiting" | "verifying")
+    }
+
+    pub fn effective_url(&self) -> Option<&str> {
+        self.authorization_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .or_else(|| match self.interaction.as_ref() {
+                Some(ProviderAuthInteraction::Browser { url, .. })
+                | Some(ProviderAuthInteraction::DeviceCode { url, .. }) => {
+                    let u = url.trim();
+                    (!u.is_empty()).then_some(u)
+                }
+                _ => None,
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseStorageStatus {
+    #[serde(default)]
+    pub database_bytes: u64,
+    #[serde(default)]
+    pub reclaimable_bytes: u64,
+    #[serde(default)]
+    pub incremental_vacuum_enabled: bool,
+    #[serde(default)]
+    pub compact_command: String,
+    #[serde(default)]
+    pub can_reclaim: Option<bool>,
+    #[serde(default)]
+    pub can_reclaim_incremental: Option<bool>,
+    #[serde(default)]
+    pub reclaim_failure: Option<String>,
+}
+
+impl DatabaseStorageStatus {
+    /// Matches `canReclaimDatabase` in `packages/contracts/src/settings.ts`.
+    pub fn can_reclaim(&self) -> bool {
+        if self.incremental_vacuum_enabled {
+            self.can_reclaim_incremental == Some(true)
+        } else {
+            self.can_reclaim == Some(true)
+        }
+    }
+
+    /// Matches `databaseReclaimMinutes` in `packages/contracts/src/settings.ts`.
+    pub fn reclaim_minutes(&self) -> u64 {
+        let live_bytes = self.database_bytes.saturating_sub(self.reclaimable_bytes);
+        let live_gib = live_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        (live_gib / 2.0).ceil().max(1.0) as u64
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadToolOverrides {
+    #[serde(default)]
+    pub mcp_servers: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    pub skills: std::collections::BTreeMap<String, bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerNpmRelease {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub database_migration: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerSelfUpdateResult {
+    #[serde(default)]
+    pub target_version: String,
+    #[serde(default)]
+    pub method: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupCounts {
+    #[serde(default)]
+    pub removed: u64,
+    #[serde(default)]
+    pub kept: u64,
+    #[serde(default)]
+    pub failed: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageCleanupReport {
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: String,
+    #[serde(default)]
+    pub counts: StorageCleanupCounts,
+    #[serde(default)]
+    pub bytes_freed: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsMcpServer {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub defined_by: String,
+    #[serde(default)]
+    pub settings_enabled: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsSkill {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub settings_enabled: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolsList {
+    #[serde(default)]
+    pub mcp_servers: Vec<AgentToolsMcpServer>,
+    #[serde(default)]
+    pub skills: Vec<AgentToolsSkill>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfiguredMcpServer {
+    pub name: String,
+    pub enabled: bool,
+    pub summary: String,
+    /// Full server config JSON kept verbatim so toggling `enabled` preserves redacted secrets and transport.
+    pub raw_config: Value,
+}
+
+/// Unpersisted predicted next prompt emitted by `orchestration.subscribePromptSuggestion`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSuggestion {
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedModel {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub family: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedPrompt {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub f: String,
+    #[serde(default)]
+    pub m: Option<usize>,
+    #[serde(default)]
+    pub phone: Option<u8>,
+    #[serde(default)]
+    pub untyped: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedTask {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub from: Option<usize>,
+    #[serde(default)]
+    pub to: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedSpendItem {
+    #[serde(default)]
+    pub t: usize,
+    #[serde(default)]
+    pub m: Option<usize>,
+    #[serde(default)]
+    pub d: Option<String>,
+    #[serde(default)]
+    pub usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedSpend {
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub items: Vec<WrappedSpendItem>,
+    #[serde(default)]
+    pub by_day: Option<Vec<(usize, u64, f64)>>,
+}
+
+/// Annual activity history returned by `server.getWrappedHistory` (`packages/contracts/src/wrapped.ts`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WrappedHistory {
+    #[serde(default)]
+    pub threads: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<WrappedModel>,
+    #[serde(default)]
+    pub prompts: Vec<WrappedPrompt>,
+    #[serde(default)]
+    pub settled: Vec<(usize, u64)>,
+    #[serde(default)]
+    pub turns: Vec<(usize, u64, u64)>,
+    #[serde(default)]
+    pub tasks: Vec<WrappedTask>,
+    #[serde(default)]
+    pub spend: Option<WrappedSpend>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedModelStat {
+    pub name: String,
+    pub family: String,
+    pub prompts: usize,
+    pub spend_usd: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedFamilyStat {
+    pub family: String,
+    pub prompts: usize,
+    pub share: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WrappedSummary {
+    pub typed_prompts: usize,
+    pub total_prompts: usize,
+    pub phone_prompts: usize,
+    pub unique_threads: usize,
+    pub settled_threads: usize,
+    pub delegated_tasks: usize,
+    pub active_days: usize,
+    pub total_agent_ms: u64,
+    pub total_spend_usd: Option<f64>,
+    pub peak_spend_day: Option<(String, f64)>,
+    pub busiest_day: Option<(String, usize)>,
+    pub top_models: Vec<WrappedModelStat>,
+    pub top_families: Vec<WrappedFamilyStat>,
+}
+
+impl WrappedSummary {
+    pub fn from_history(h: &WrappedHistory) -> Self {
+        Self::from_history_with_tz(h, &jiff::tz::TimeZone::system())
+    }
+
+    pub fn from_history_with_tz(h: &WrappedHistory, tz: &jiff::tz::TimeZone) -> Self {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        const DAY_MS: u64 = 86_400_000;
+        const DEDUPE_MS: u64 = 2_000;
+
+        // Upstream `wrappedReport.ts` starts each local day at 06:00 so late-night prompts belong
+        // to the evening before.
+        let local_day_from_ms = |ms: u64| -> Option<String> {
+            if ms == 0 {
+                return None;
+            }
+            let ts = jiff::Timestamp::from_millisecond(ms as i64).ok()?;
+            let zoned = ts.to_zoned(tz.clone());
+            let mut date = zoned.date();
+            if zoned.hour() < 6 {
+                date = date.yesterday().unwrap_or(date);
+            }
+            Some(date.to_string())
+        };
+
+        // Construct ONE filtered & deduplicated typed-prompt series for all user-facing prompt
+        // totals, matching `wrappedReport.ts:871-885`.
+        let mut sorted_prompts: Vec<&WrappedPrompt> = h.prompts.iter().collect();
+        sorted_prompts.sort_by_key(|p| p.at);
+
+        let mut last_sent_by_thread: HashMap<usize, u64> = HashMap::new();
+        let mut typed_prompts = 0usize;
+        let mut phone_prompts = 0usize;
+        let mut active_day_set: HashSet<String> = HashSet::new();
+        let mut day_prompt_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut model_prompts: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut family_prompts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut own_threads: HashSet<usize> = HashSet::new();
+        let mut active_threads: HashSet<usize> = HashSet::new();
+
+        for p in sorted_prompts {
+            if p.at == 0 {
+                continue;
+            }
+            active_threads.insert(p.t);
+            if p.untyped == Some(1) {
+                continue;
+            }
+            if let Some(&prev_at) = last_sent_by_thread.get(&p.t)
+                && p.at.saturating_sub(prev_at) < DEDUPE_MS
+            {
+                last_sent_by_thread.insert(p.t, p.at);
+                continue;
+            }
+            last_sent_by_thread.insert(p.t, p.at);
+
+            typed_prompts += 1;
+            own_threads.insert(p.t);
+            if let Some(day) = local_day_from_ms(p.at) {
+                active_day_set.insert(day.clone());
+                *day_prompt_counts.entry(day).or_insert(0) += 1;
+            }
+            if p.phone == Some(1) {
+                phone_prompts += 1;
+            }
+            if let Some(mi) = p.m {
+                *model_prompts.entry(mi).or_insert(0) += 1;
+            }
+            let fam = if p.f.is_empty() { "other".to_owned() } else { p.f.clone() };
+            *family_prompts.entry(fam).or_insert(0) += 1;
+        }
+
+        let mut total_agent_ms = 0u64;
+        for &(t, start, end) in &h.turns {
+            active_threads.insert(t);
+            if let Some(day) = local_day_from_ms(start) {
+                active_day_set.insert(day);
+            }
+            if end > start {
+                total_agent_ms = total_agent_ms.saturating_add((end - start).min(DAY_MS));
+            }
+        }
+        for &(t, at) in &h.settled {
+            active_threads.insert(t);
+            if let Some(day) = local_day_from_ms(at) {
+                active_day_set.insert(day);
+            }
+        }
+
+        let mut model_spend: BTreeMap<usize, f64> = BTreeMap::new();
+        let (total_spend_usd, peak_spend_day) = match &h.spend {
+            Some(spend) => {
+                let mut total = 0.0f64;
+                for item in &spend.items {
+                    if item.usd.is_finite() && item.usd >= 0.0 {
+                        total += item.usd;
+                        if let Some(mi) = item.m {
+                            *model_spend.entry(mi).or_insert(0.0) += item.usd;
+                        }
+                    }
+                }
+                let mut by_day_totals: BTreeMap<String, f64> = BTreeMap::new();
+                if let Some(by_day) = &spend.by_day {
+                    for &(_, day_ms, usd) in by_day {
+                        if usd.is_finite()
+                            && usd > 0.0
+                            && let Some(day) = local_day_from_ms(day_ms)
+                        {
+                            *by_day_totals.entry(day).or_insert(0.0) += usd;
+                        }
+                    }
+                }
+                let peak = by_day_totals
+                    .into_iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                (Some(total), peak)
+            }
+            None => (None, None),
+        };
+
+        let mut top_models: Vec<WrappedModelStat> = h
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                let prompts = model_prompts.get(&i).copied().unwrap_or(0);
+                let spend_usd = model_spend.get(&i).copied().unwrap_or(0.0);
+                (prompts > 0 || spend_usd > 0.0).then(|| WrappedModelStat {
+                    name: m.name.clone(),
+                    family: m.family.clone(),
+                    prompts,
+                    spend_usd,
+                })
+            })
+            .collect();
+        top_models.sort_by(|a, b| {
+            b.prompts
+                .cmp(&a.prompts)
+                .then_with(|| b.spend_usd.total_cmp(&a.spend_usd))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        top_models.truncate(6);
+
+        let total_prompts = typed_prompts;
+        let denom = typed_prompts.max(1) as f64;
+        let mut top_families: Vec<WrappedFamilyStat> = family_prompts
+            .into_iter()
+            .map(|(family, prompts)| WrappedFamilyStat {
+                family,
+                prompts,
+                share: prompts as f64 / denom,
+            })
+            .collect();
+        top_families.sort_by(|a, b| b.prompts.cmp(&a.prompts).then_with(|| a.family.cmp(&b.family)));
+
+        let busiest_day = day_prompt_counts
+            .into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+
+        let unique_threads = h.threads.len().max(active_threads.len());
+        let settled_set: HashSet<usize> = h
+            .settled
+            .iter()
+            .map(|&(t, _)| t)
+            .filter(|t| own_threads.is_empty() || own_threads.contains(t))
+            .collect();
+
+        Self {
+            typed_prompts,
+            total_prompts,
+            phone_prompts,
+            unique_threads,
+            settled_threads: settled_set.len(),
+            delegated_tasks: h.tasks.len(),
+            active_days: active_day_set.len(),
+            total_agent_ms,
+            total_spend_usd,
+            peak_spend_day,
+            busiest_day,
+            top_models,
+            top_families,
+        }
+    }
+}
+
+/// Core host settings read out of `ServerConfigSnapshot.settings` and edited via `server.updateSettings`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerRuntimeSettings {
+    pub fast_worktree_checkout: bool,
+    pub keep_awake_while_agents_work: bool,
+    pub enable_agent_browser_access: bool,
+    pub guest_sharing_enabled: bool,
+    pub review_guides_enabled: bool,
+    pub prompt_suggestions_enabled: bool,
+    pub enable_provider_update_checks: bool,
+    pub auto_update_providers: bool,
+    pub mcp_servers: Vec<ConfiguredMcpServer>,
+}
+
+impl Default for ServerRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            fast_worktree_checkout: false,
+            keep_awake_while_agents_work: true,
+            enable_agent_browser_access: true,
+            guest_sharing_enabled: false,
+            review_guides_enabled: false,
+            prompt_suggestions_enabled: false,
+            enable_provider_update_checks: true,
+            auto_update_providers: false,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+impl ServerRuntimeSettings {
+    pub fn from_settings(settings: &Value) -> Self {
+        let bool_or = |key: &str, default: bool| {
+            settings
+                .get(key)
+                .and_then(Value::as_bool)
+                .unwrap_or(default)
+        };
+        let mut mcp_servers: Vec<ConfiguredMcpServer> = settings
+            .get("mcpServers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, cfg)| {
+                let obj = cfg.as_object()?;
+                let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                let summary = obj
+                    .get("transport")
+                    .and_then(Value::as_object)
+                    .map(|t| {
+                        if t.get("type").and_then(Value::as_str) == Some("stdio") {
+                            let cmd = t.get("command").and_then(Value::as_str).unwrap_or("");
+                            let args: Vec<&str> = t
+                                .get("args")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect();
+                            if args.is_empty() {
+                                cmd.to_owned()
+                            } else {
+                                format!("{cmd} {}", args.join(" "))
+                            }
+                        } else {
+                            t.get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned()
+                        }
+                    })
+                    .unwrap_or_default();
+                Some(ConfiguredMcpServer {
+                    name: name.clone(),
+                    enabled,
+                    summary,
+                    raw_config: cfg.clone(),
+                })
+            })
+            .collect();
+        mcp_servers.sort_by(|a, b| a.name.cmp(&b.name));
+        Self {
+            fast_worktree_checkout: bool_or("fastWorktreeCheckout", false),
+            keep_awake_while_agents_work: bool_or("keepAwakeWhileAgentsWork", true),
+            enable_agent_browser_access: bool_or("enableAgentBrowserAccess", true),
+            guest_sharing_enabled: bool_or("guestSharingEnabled", false),
+            review_guides_enabled: bool_or("reviewGuidesEnabled", false),
+            prompt_suggestions_enabled: bool_or("promptSuggestionsEnabled", false),
+            enable_provider_update_checks: bool_or("enableProviderUpdateChecks", true),
+            auto_update_providers: bool_or("autoUpdateProviders", false),
+            mcp_servers,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerProvider {
@@ -399,6 +1121,16 @@ pub struct ServerProvider {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub installed: Option<bool>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub setup: Option<ServerProviderSetup>,
+    #[serde(default)]
+    pub version_advisory: Option<ServerProviderVersionAdvisory>,
+    #[serde(default)]
+    pub update_state: Option<ServerProviderUpdateState>,
     #[serde(default)]
     pub auth: Option<ServerProviderAuth>,
     /// What the server's last check has to say, such as how to sign in.
@@ -443,6 +1175,19 @@ impl ServerProvider {
 
     pub fn is_signed_out(&self) -> bool {
         self.auth.as_ref().is_some_and(|a| a.status == "unauthenticated")
+    }
+
+    pub fn effective_version(&self) -> Option<&str> {
+        self.installed_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| self.version.as_deref().filter(|v| !v.trim().is_empty()))
+    }
+
+    pub fn can_update_cli(&self) -> bool {
+        self.version_advisory
+            .as_ref()
+            .is_some_and(|adv| adv.can_update && adv.status == "behind_latest")
     }
 
     pub fn workspace_snapshot_for_cwd(&self, cwd: &str) -> Option<&ServerProviderWorkspaceSnapshot> {
@@ -520,6 +1265,8 @@ pub struct ServerConfigSnapshot {
     pub direct_endpoints: Option<Vec<ServerDirectEndpoint>>,
     #[serde(default)]
     pub shell_thread_families: Option<bool>,
+    #[serde(default)]
+    pub shell_older_settled: Option<bool>,
     #[serde(default)]
     pub settings: Value,
 }
@@ -880,11 +1627,79 @@ impl ThreadLineage {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadLinkOrigin {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub adopted: Option<bool>,
+}
+
+impl ThreadLinkOrigin {
+    pub fn is_fenced(&self) -> bool {
+        self.access.as_deref() != Some("full-access") && self.adopted != Some(true)
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadHandoff {
     #[serde(default)]
     pub state: Option<String>,
+    #[serde(default)]
+    pub handoff_id: Option<String>,
+    #[serde(default)]
+    pub environment_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffProjectChoice {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub workspace_root: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffOption {
+    #[serde(default)]
+    pub environment_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub project_selection_required: Option<bool>,
+    #[serde(default)]
+    pub project_choices: Vec<ThreadHandoffProjectChoice>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadHandoffOptionsResult {
+    #[serde(default)]
+    pub options: Vec<ThreadHandoffOption>,
+    #[serde(default)]
+    pub scratch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -1043,6 +1858,38 @@ pub struct ThreadGuestShareSummary {
     pub guest_name: Option<String>,
 }
 
+/// Heap-allocated string behind a thin pointer (`8 B` for `Option<ThinStr>` vs `16 B` for
+/// `Option<Box<str>>`), keeping cold `ThreadShell` fields compact while dereferencing to `str`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+#[allow(clippy::box_collection)]
+pub struct ThinStr(Box<String>);
+
+impl std::ops::Deref for ThinStr {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<&str> for ThinStr {
+    fn from(s: &str) -> Self {
+        Self(Box::new(s.to_owned()))
+    }
+}
+
+impl From<String> for ThinStr {
+    fn from(s: String) -> Self {
+        Self(Box::new(s))
+    }
+}
+
+impl AsRef<str> for ThinStr {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadShell {
@@ -1064,7 +1911,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub guest_share: Option<Box<ThreadGuestShareSummary>>,
     #[serde(default)]
-    pub creation_source: Option<Box<str>>,
+    pub creation_source: Option<ThinStr>,
     #[serde(
         default,
         deserialize_with = "deserialize_delegated_from_bool",
@@ -1073,6 +1920,8 @@ pub struct ThreadShell {
     pub delegated_from: bool,
     #[serde(default)]
     pub handoff: Option<Box<ThreadHandoff>>,
+    #[serde(default)]
+    pub link_origin: Option<Box<ThreadLinkOrigin>>,
     #[serde(default)]
     pub group: Option<Box<ThreadGroup>>,
     #[serde(default)]
@@ -1097,6 +1946,9 @@ pub struct ThreadShell {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<Box<str>>,
+    /// Machine-readable code for `last_error` (e.g. `background_work_running`).
+    #[serde(default)]
+    pub last_error_code: Option<ThinStr>,
     #[serde(default)]
     pub pending_runtime_request: Option<Box<PendingRuntimeRequestSummary>>,
     #[serde(default)]
@@ -1104,7 +1956,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub latest_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub latest_run_requested_at: Option<Box<str>>,
+    pub latest_run_requested_at: Option<ThinStr>,
     #[serde(default)]
     pub latest_run_started_at: Option<Box<str>>,
     #[serde(default)]
@@ -1112,7 +1964,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub latest_user_message_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_user_authored_message_at: Option<Box<str>>,
+    pub latest_user_authored_message_at: Option<ThinStr>,
     #[serde(default)]
     pub unsettled_at: Option<Box<str>>,
     #[serde(default)]
@@ -1142,13 +1994,19 @@ pub struct ThreadShell {
     #[serde(default)]
     pub active_run_id: Option<Box<str>>,
     #[serde(default)]
-    pub deleted_at: Option<Box<str>>,
+    pub deleted_at: Option<ThinStr>,
+    /// When the last result before the latest quiet scheduled runs came in. Read only while `latest_run_quiet`.
+    #[serde(default)]
+    pub last_result_at: Option<ThinStr>,
     /// Up to when the user has seen this thread, on any device. Absent from older servers.
     #[serde(default)]
     pub last_visited_at: Option<Box<str>>,
     /// The latest run was a scheduled check that had nothing to say.
     #[serde(default)]
     pub latest_run_quiet: Option<bool>,
+    /// The latest run ended on tool calls the provider blocked itself. Absent from older servers.
+    #[serde(default)]
+    pub latest_run_permission_denied: Option<bool>,
     /// The user stopped the latest run.
     #[serde(default)]
     pub latest_run_stop_requested: Option<bool>,
@@ -1158,6 +2016,9 @@ pub struct ThreadShell {
     /// Active server-side title generation request, while the title is being generated.
     #[serde(default)]
     pub title_regeneration: Option<Box<ThreadTitleRegeneration>>,
+    /// Per-thread MCP server / skill enable overrides (`toolOverrides` on `ThreadShell`).
+    #[serde(default)]
+    pub tool_overrides: Option<Box<ThreadToolOverrides>>,
 }
 
 fn default_runtime_mode() -> String {
@@ -1240,12 +2101,12 @@ impl ThreadShell {
     /// Every "Working" label counts from here so the sidebar and chat agree.
     pub fn working_started_secs(&self) -> Option<i64> {
         [
-            &self.activity_run_started_at,
-            &self.latest_run_started_at,
-            &self.latest_run_requested_at,
+            self.activity_run_started_at.as_deref(),
+            self.latest_run_started_at.as_deref(),
+            self.latest_run_requested_at.as_deref(),
         ]
         .into_iter()
-        .find_map(|at| parse_iso8601_utc_secs(at.as_deref()?))
+        .find_map(|at| parse_iso8601_utc_secs(at?))
     }
 
     /// When the agent's own turn ended while background work continued.
@@ -1271,6 +2132,55 @@ impl ThreadShell {
     /// Asks something only the user can answer. A failure needs attention but asks nothing.
     pub fn is_waiting_on_user(&self) -> bool {
         self.pending_runtime_request.is_some() || self.waits_on_user_action()
+    }
+
+    /// When the thread last produced a result of its own: for a quiet scheduled check with no
+    /// reply, falls back to `last_result_at` so an earlier unread report isn't hidden.
+    pub fn latest_result_completed_at(&self) -> Option<&str> {
+        if self.latest_run_quiet == Some(true) {
+            self.last_result_at.as_deref()
+        } else {
+            self.latest_run_completed_at.as_deref()
+        }
+    }
+
+    /// The latest run ended on tool calls the provider blocked, and the user has not opened it since.
+    pub fn has_unseen_permission_denial(&self) -> bool {
+        if self.latest_run_permission_denied != Some(true) {
+            return false;
+        }
+        let Some(ended_ms) = self
+            .latest_run_completed_at
+            .as_deref()
+            .and_then(parse_iso8601_utc_ms)
+        else {
+            return true;
+        };
+        match self.last_visited_at.as_deref().and_then(parse_iso8601_utc_ms) {
+            Some(visited_ms) => visited_ms < ended_ms,
+            None => true,
+        }
+    }
+
+    /// Whether background work refused the latest failed run until the user stops it.
+    pub fn is_blocked_by_background_work(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "error")
+            && self.last_error_code.as_deref() == Some(ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE)
+    }
+
+    /// True when this thread arrived via a move over a limited link and awaits local adoption.
+    pub fn awaits_handoff_adoption(&self) -> bool {
+        self.id.starts_with("thread:import:")
+            && self.handoff.is_none()
+            && self.link_origin.as_deref().is_some_and(ThreadLinkOrigin::is_fenced)
+    }
+
+    /// True while a thread handoff is departing or already departed, so sends stay closed here.
+    pub fn handoff_closes_composer(&self) -> bool {
+        matches!(
+            self.handoff.as_deref().and_then(|h| h.state.as_deref()),
+            Some("departing" | "departed")
+        )
     }
 
     pub fn parent_thread_id(&self) -> Option<&str> {
@@ -1641,7 +2551,7 @@ impl ThreadShell {
             };
             (@one $target:ident, $obj:ident, opt_str $key:literal => $field:ident) => {
                 if let Some(v) = $obj.get($key) {
-                    $target.$field = v.as_str().map(Box::<str>::from);
+                    $target.$field = v.as_str().map(Into::into);
                 }
             };
             (@one $target:ident, $obj:ident, opt_bool $key:literal => $field:ident) => {
@@ -1682,6 +2592,7 @@ impl ThreadShell {
             opt_str "branch" => branch,
             opt_str "worktreePath" => worktree_path,
             opt_str "lastError" => last_error,
+            opt_str "lastErrorCode" => last_error_code,
             opt_str "activeRunId" => active_run_id,
             opt_str "latestRunId" => latest_run_id,
             opt_str "pinnedAt" => pinned_at,
@@ -1690,8 +2601,10 @@ impl ThreadShell {
             opt_str "archivedAt" => archived_at,
             opt_str "deletedAt" => deleted_at,
             opt_str "snoozedUntil" => snoozed_until,
+            opt_str "lastResultAt" => last_result_at,
             opt_str "lastVisitedAt" => last_visited_at,
             opt_bool "latestRunQuiet" => latest_run_quiet,
+            opt_bool "latestRunPermissionDenied" => latest_run_permission_denied,
             opt_bool "latestRunStopRequested" => latest_run_stop_requested,
             opt_bool "latestRunBackgroundWake" => latest_run_background_wake,
             opt_str "latestRunRequestedAt" => latest_run_requested_at,
@@ -1707,18 +2620,20 @@ impl ThreadShell {
             opt_str "pinOrderKey" => pin_order_key,
             opt_bool "handoffBlocked" => handoff_blocked,
             opt_bool "blockedOnThreadWait" => blocked_on_thread_wait,
+            opt_json "handoff" => handoff,
+            opt_json "linkOrigin" => link_origin,
             opt_usize "runningSubagentCount" => running_subagent_count,
             json "pullRequests" => pull_requests,
             json "pendingBackgroundTasks" => pending_background_tasks,
             json "modelSelection" => model_selection,
             opt_json "lineage" => lineage,
-            opt_json "handoff" => handoff,
             opt_json "group" => group,
             opt_json "linkedPullRequest" => linked_pull_request,
             opt_json "branchPullRequest" => branch_pull_request,
             opt_json "pendingRuntimeRequest" => pending_runtime_request,
             opt_json "latestVisibleMessage" => latest_visible_message,
             opt_json "titleRegeneration" => title_regeneration,
+            opt_json "toolOverrides" => tool_overrides,
         );
     }
 }
@@ -1754,6 +2669,63 @@ pub struct ArchivedShellSnapshot {
     pub threads: Vec<ThreadShell>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledCount {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledSummary {
+    #[serde(default)]
+    pub before: String,
+    #[serde(default)]
+    pub as_of_sequence: u64,
+    #[serde(default)]
+    pub counts: Vec<OlderSettledCount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OlderSettledThreadsPage {
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub threads: Vec<ThreadShell>,
+    #[serde(default)]
+    pub counts: Vec<OlderSettledCount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadServerFindMatch {
+    #[serde(default)]
+    pub entry_id: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub occurrence: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSearchInThreadResult {
+    #[serde(default)]
+    pub complete: Option<bool>,
+    #[serde(default)]
+    pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub total_matches: usize,
+    #[serde(default)]
+    pub active_index: usize,
+    #[serde(default)]
+    pub r#match: Option<ThreadServerFindMatch>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShellSnapshot {
@@ -1765,6 +2737,8 @@ pub struct ShellSnapshot {
     pub threads: Vec<ThreadShell>,
     #[serde(default)]
     pub archived_threads: Vec<ThreadShell>,
+    #[serde(default)]
+    pub older_settled: Option<OlderSettledSummary>,
 }
 
 impl ShellSnapshot {
@@ -1938,6 +2912,9 @@ pub struct ThreadRunRecord {
     pub created_at: Option<String>,
     #[serde(default)]
     pub user_message_id: Option<String>,
+    /// The run ended on tool calls the provider blocked without asking the user.
+    #[serde(default)]
+    pub permission_denied: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -2039,6 +3016,15 @@ pub struct ExecutionNodeRecord {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct NativeTaskRef {
+    #[serde(default)]
+    pub strength: Option<String>,
+    #[serde(default)]
+    pub native_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectedSubagent {
     #[serde(default)]
     pub id: String,
@@ -2074,6 +3060,26 @@ pub struct ProjectedSubagent {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub parked: Option<bool>,
+    #[serde(default)]
+    pub native_task_ref: Option<NativeTaskRef>,
+}
+
+impl ProjectedSubagent {
+    /// Matches upstream `canStopNativeSubagent` (`packages/contracts/src/orchestrationV2.ts`):
+    /// a provider-native subagent can be stopped individually without stopping the parent turn when
+    /// it belongs to a provider with native task stopping and has a strong `nativeTaskRef`.
+    pub fn can_stop_native(&self) -> bool {
+        self.origin.as_deref() == Some("provider_native")
+            && matches!(
+                self.driver.as_deref(),
+                Some("claudeAgent" | "githubCopilot")
+            )
+            && self.run_id.as_deref().is_some_and(|r| !r.is_empty())
+            && self.native_task_ref.as_ref().is_some_and(|r| {
+                r.strength.as_deref() == Some("strong")
+                    && r.native_id.as_deref().is_some_and(|id| !id.is_empty())
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -2279,11 +3285,18 @@ impl ThreadProjection {
             worktree_path: self.thread.worktree_path.as_deref().map(Box::<str>::from),
             lineage: self.thread.lineage.clone().map(Box::new),
             guest_share: self.thread.guest_share.clone().map(Box::new),
-            creation_source: self.thread.creation_source.as_deref().map(Box::<str>::from),
+            creation_source: self.thread.creation_source.as_deref().map(ThinStr::from),
             activity_run_status: activity_run_status.map(String::into_boxed_str),
             activity_run_started_at: activity_run_started_at.map(String::into_boxed_str),
             status,
             last_error: self.thread.last_error.as_deref().map(Box::<str>::from),
+            last_error_code: self.thread.last_error_code.as_deref().map(ThinStr::from),
+            last_result_at: self.thread.last_result_at.as_deref().map(ThinStr::from),
+            latest_run_permission_denied: self
+                .runs
+                .last()
+                .and_then(|r| r.permission_denied)
+                .filter(|&denied| denied),
             latest_run_started_at: self
                 .thread
                 .latest_run_started_at
@@ -2296,7 +3309,7 @@ impl ThreadProjection {
             created_at: self.thread.created_at.clone(),
             updated_at,
             archived_at: self.thread.archived_at.as_deref().map(Box::<str>::from),
-            deleted_at: self.thread.deleted_at.as_deref().map(Box::<str>::from),
+            deleted_at: self.thread.deleted_at.as_deref().map(ThinStr::from),
             ..ThreadShell::default()
         })
     }
@@ -2409,6 +3422,10 @@ pub struct ThreadRecord {
     pub status: String,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_result_at: Option<String>,
     #[serde(default)]
     pub activity_run_status: Option<String>,
     #[serde(default)]

@@ -521,6 +521,7 @@ fn assistant_msg(
         text: text.into(),
         streaming: false,
         timestamp: timestamp.to_owned(),
+        meta: None,
     }
 }
 

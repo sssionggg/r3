@@ -1032,7 +1032,7 @@ fn a_choice_that_needs_a_reason_is_sent_with_one() {
 #[test]
 fn workflows_are_loading_until_the_server_says_there_are_none() {
     let (mut state, _sent) = live();
-    state.reset_automations();
+    state.reset_automations(false);
     state.switch_tab(WorkspaceTab::Automations);
     let mut rt = runtime(state);
     let none = "No workflow has run on this server yet.";

@@ -5,7 +5,7 @@ use rune::{
     Color, Cursor, El, PointerButton, PointerEvent, ScrollSpec, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
-    ButtonVariant, ControlSize, Kit,
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
 };
 
 use crate::app::{
@@ -19,9 +19,9 @@ use crate::protocol::{
 use crate::ui::theme::{
     Button, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_DOT_DASHED,
     ICON_CIRCLE_STOP, ICON_CPU, ICON_FILE,
-    ICON_PEN, ICON_PLAY, ICON_PR, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STASHED, ICON_TERMINAL,
-    ICON_TRASH, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn, group_label, h_rule,
-    icon_tile, is_dark, small_button, thread_state,
+    ICON_PEN, ICON_PLAY, ICON_PR, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STASHED, ICON_STOP,
+    ICON_TERMINAL, ICON_TRASH, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn, group_label,
+    h_rule, icon_tile, is_dark, small_button, thread_state,
 };
 
 
@@ -273,10 +273,263 @@ fn match_background_command_item<'a>(
     None
 }
 
-/// A Stop that the agent has not finished, with Force stop once it doesn't answer.
-pub(super) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
-    let stop = s.run_stop(thread_id)?;
+/// Notice for a thread moving to or arriving from a linked machine (`threadHandoff.*`).
+pub(super) fn render_thread_handoff_banner(
+    s: &AppState,
+    thread: &ThreadShell,
+    k: &Kit,
+) -> Option<El> {
     let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let tid = thread.id.clone();
+
+    if thread.awaits_handoff_adoption() {
+        let origin = thread
+            .link_origin
+            .as_deref()
+            .map(|o| o.label.as_str())
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or("a linked machine");
+        let adopting = s.adopting_handoff_threads.contains(&thread.id);
+        let mut bar = row()
+            .key(format!("handoff-banner/{}", thread.id))
+            .w_full()
+            .min_h(30.0)
+            .px(12.0)
+            .py(5.0)
+            .center_y()
+            .gap(8.0)
+            .child(icon(&ICON_SHIELD, 13.0).color(c.info.fg))
+            .child(
+                text(format!(
+                    "Moved here over a limited link from {origin}. Make it a normal thread for full access."
+                ))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .wrap(),
+            );
+        if can_operate {
+            bar = bar.child(
+                small_button(
+                    format!("handoff-adopt/{}", thread.id),
+                    if adopting { "Updating…" } else { "Make it a normal thread" },
+                    ButtonVariant::Outline,
+                )
+                .disabled(adopting)
+                .on_press(move |s: &mut AppState| s.adopt_thread_handoff(&tid))
+                .build(k),
+            );
+        }
+        return Some(bar);
+    }
+
+    let handoff = thread.handoff.as_deref()?;
+    let state = handoff.state.as_deref()?;
+    let machine = handoff
+        .label
+        .as_deref()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or("linked machine");
+    let cancelling = s.cancelling_handoff_threads.contains(&thread.id);
+    let hid = handoff.handoff_id.clone();
+
+    match state {
+        "pending" => {
+            let mut bar = row()
+                .key(format!("handoff-banner/{}", thread.id))
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(5.0)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
+                .child(
+                    text(format!(
+                        "Moving to {machine} when this turn ends · Sending a message keeps it here."
+                    ))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_base)
+                    .truncate(),
+                );
+            if can_operate {
+                bar = bar.child(
+                    small_button(
+                        format!("handoff-cancel/{}", thread.id),
+                        if cancelling { "Cancelling…" } else { "Cancel" },
+                        ButtonVariant::Outline,
+                    )
+                    .disabled(cancelling)
+                    .on_press(move |s: &mut AppState| s.cancel_thread_handoff(&tid, hid.clone()))
+                    .build(k),
+                );
+            }
+            Some(bar)
+        }
+        "departing" => Some(
+            row()
+                .key(format!("handoff-banner/{}", thread.id))
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(5.0)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
+                .child(
+                    text(format!("Moving to {machine}…"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+        ),
+        "departed" => {
+            let mut bar = row()
+                .key(format!("handoff-banner/{}", thread.id))
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(5.0)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
+                .child(
+                    text(format!("Continues on {machine}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                );
+            if let (Some(env_id), Some(remote_tid)) = (
+                handoff.environment_id.clone().filter(|v| !v.is_empty()),
+                handoff.thread_id.clone().filter(|v| !v.is_empty()),
+            ) {
+                bar = bar.child(
+                    small_button(
+                        format!("handoff-open/{}", thread.id),
+                        format!("Open on {machine}"),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.open_departed_handoff_thread(&env_id, &remote_tid);
+                    })
+                    .build(k),
+                );
+            }
+            Some(bar)
+        }
+        "failed" => {
+            let err = handoff
+                .last_error
+                .as_deref()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or("The move did not complete.");
+            let tid_retry = tid.clone();
+            let mut bar = row()
+                .key(format!("handoff-banner/{}", thread.id))
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(5.0)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ICON_ALERT, 13.0).color(c.danger.fg))
+                .child(
+                    text(format!("Move to {machine} failed · {err}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .truncate(),
+                );
+            if can_operate {
+                bar = bar
+                    .child(
+                        small_button(
+                            format!("handoff-retry/{}", thread.id),
+                            "Retry",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState| {
+                            s.open_thread_handoff_dialog(&tid_retry, None);
+                        })
+                        .build(k),
+                    )
+                    .child(
+                        small_button(
+                            format!("handoff-cancel/{}", thread.id),
+                            if cancelling { "Dismissing…" } else { "Dismiss" },
+                            ButtonVariant::Outline,
+                        )
+                        .disabled(cancelling)
+                        .on_press(move |s: &mut AppState| {
+                            s.cancel_thread_handoff(&tid, hid.clone());
+                        })
+                        .build(k),
+                    );
+            }
+            Some(bar)
+        }
+        _ => None,
+    }
+}
+
+/// A Stop that the agent has not finished, with Force stop once it doesn't answer,
+/// or a Stop prompt when background work refused the latest message/run.
+pub(super) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let Some(stop) = s.run_stop(thread_id) else {
+        let blocked = s
+            .thread_by_id(thread_id)
+            .is_some_and(ThreadShell::is_blocked_by_background_work);
+        if !blocked || !s.can("orchestration:operate") {
+            return None;
+        }
+        let tid = thread_id.to_owned();
+        return Some(
+            row()
+                .key(format!("bg-work-stop/{thread_id}"))
+                .w_full()
+                .min_h(30.0)
+                .px(12.0)
+                .py(4.0)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ICON_ALERT, 13.0).color(c.warning.fg))
+                .child(
+                    text("Background work is still running")
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    text("Stop it before sending a new message.")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    small_button(format!("bg-work-stop-btn/{thread_id}"), "Stop", ButtonVariant::Danger)
+                        .on_press(move |s: &mut AppState| s.stop_thread_by_id(&tid))
+                        .build(k),
+                ),
+        );
+    };
     let elapsed = stop
         .requested_at
         .as_deref()
@@ -492,6 +745,7 @@ pub(super) fn render_activity(s: &AppState, can_operate: bool, k: &Kit) -> Optio
         .px(10.0)
         .pb(8.0);
     if !subs.is_empty() {
+        let can_operate = s.can("orchestration:operate");
         let mut list = col().key("subagents-strip").w_full().gap(4.0);
         for sub in subs {
             let sid = sub.id.clone();
@@ -503,41 +757,65 @@ pub(super) fn render_activity(s: &AppState, can_operate: bool, k: &Kit) -> Optio
             let title_open = title.clone();
             let driver_open = Some(sub.model_selection.provider_label().to_owned());
             let (st_label, st_color) = thread_state(sub, k);
-            list = list.child(
+            let can_stop_sub = can_operate
+                && (sub.is_busy() || sub.is_waiting() || s.is_thread_effectively_busy(&sub.id))
+                && s.can_stop_subagent_child(&sub.id);
+            let open_btn = row()
+                .key(format!("subagent-row/{}", sub.id))
+                .role("button")
+                .label(format!("Inspect subagent: {title}"))
+                .tab_stop(k)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_03)
+                .fill(c.layer_02.alpha(0.5))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_subagent_thread(
+                        sid.clone(),
+                        title_open.clone(),
+                        driver_open.clone(),
+                        false,
+                    );
+                    s.apply_pending_layout_effects(tx);
+                })
+                .child(icon(&ICON_CPU, 11.5).color(st_color))
+                .child(
+                    text(title)
+                        .grow(1.0)
+                        .shrink()
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(text(st_label).font(k.ty.small_medium).color(st_color));
+            let item_row = if can_stop_sub {
+                let stop_id = sub.id.clone();
                 row()
-                    .key(format!("subagent-row/{}", sub.id))
-                    .role("button")
-                    .label(format!("Inspect subagent: {title}"))
-                    .tab_stop(k)
                     .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(8.0)
-                    .radius(6.0)
+                    .gap(4.0)
                     .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_03)
-                    .fill(c.layer_02.alpha(0.5))
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_subagent_thread(
-                            sid.clone(),
-                            title_open.clone(),
-                            driver_open.clone(),
-                            false,
-                        );
-                        s.apply_pending_layout_effects(tx);
-                    })
-                    .child(icon(&ICON_CPU, 11.5).color(st_color))
+                    .child(open_btn)
                     .child(
-                        text(title)
-                            .grow(1.0)
-                            .shrink()
-                            .font(k.ty.small)
-                            .color(c.text_base)
-                            .truncate(),
+                        IconButton::new(&ICON_STOP)
+                            .label("Stop subagent")
+                            .control_size(ControlSize::Small)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .on_press(move |s: &mut AppState| s.stop_subagent_child(&stop_id))
+                            .build(k)
+                            .key(format!("subagent-row-stop/{}", sub.id))
+                            .shrink_by(0.0),
                     )
-                    .child(text(st_label).font(k.ty.small_medium).color(st_color)),
-            );
+            } else {
+                open_btn.w_full()
+            };
+            list = list.child(item_row);
         }
         details = details.child(list);
     }

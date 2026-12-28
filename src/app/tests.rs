@@ -34,6 +34,8 @@ mod browser;
 mod terminals;
 mod themes;
 mod thread_sync;
+mod tier2_sync;
+mod tier3_sync;
 mod unsaved_work;
 mod wave3;
 mod workspace;
@@ -973,6 +975,7 @@ fn deleted_cancelled_and_rolled_back_messages_disappear_immediately() {
             text: "Reply to roll back".to_owned(),
             streaming: false,
             timestamp: "now".to_owned(),
+            meta: None,
         }),
         run_id: Some("run-2".to_owned()),
     });
@@ -8573,6 +8576,7 @@ fn subagent_inline_rows_side_pane_hydration_and_live_updates() {
                 text: "Refactoring test_adapters harness cleanly.".to_owned(),
                 streaming: true,
                 timestamp: "15:02".to_owned(),
+                meta: None,
             }],
             run_ids: std::collections::HashMap::new(),
             history_cursor: None,

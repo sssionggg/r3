@@ -213,6 +213,7 @@ impl AppState {
         self.active_modal != ActiveModal::None
             || self.pending_delete.is_some()
             || self.pending_guest_share.is_some()
+            || self.thread_handoff_dialog.is_some()
             || self.pending_disconnect_confirm.is_some()
             || self.panel_access.is_asking()
             || self.asks_rollback_in_main()
@@ -1302,6 +1303,7 @@ impl AppState {
                 text: format!("Side chat reply (demo) for:\n\n> {text}"),
                 streaming: false,
                 timestamp: "now".to_owned(),
+                meta: None,
             });
             if let Some(thr) = self.threads.iter_mut().find(|t| t.id == side_thread_id) {
                 if is_first_user_msg && thr.title == "Side chat" {
@@ -1583,6 +1585,7 @@ impl AppState {
         }
         // Neither belongs to the pull request that comes into view.
         self.close_pr_reply();
+        self.pr_comment = TextEdit::default();
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;
         if let Some(prev) = self.active_pr_view.take() {
@@ -1664,6 +1667,7 @@ impl AppState {
             view.stack_requested = false;
             view.stack_loaded = false;
             view.stack_error = None;
+            view.bump_head_generation();
             if view
                 .detail
                 .as_ref()
@@ -1795,8 +1799,10 @@ impl AppState {
     pub fn set_pr_page_tab(&mut self, tab: PrViewTab) {
         self.pr_page_tab = tab;
         self.close_pr_reply();
-        if tab == PrViewTab::Files {
-            self.ensure_active_pr_diff_loaded();
+        match tab {
+            PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
+            PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
+            _ => {}
         }
     }
 
@@ -2004,6 +2010,212 @@ impl AppState {
         self.send_live(resolve);
     }
 
+    pub fn toggle_active_pr_file_viewed(&mut self, file_idx: usize) {
+        if self.connection.is_live() && !self.can("source-control:write") {
+            return;
+        }
+        let changed = self
+            .active_pr_view
+            .as_mut()
+            .and_then(|v| {
+                let (path, viewed) = v.toggle_file_viewed(file_idx)?;
+                v.pending_viewed_overrides.insert(path.clone(), viewed);
+                Some((path, viewed))
+            });
+        let Some((path, viewed)) = changed else {
+            return;
+        };
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_ref().filter(|v| v.can_load()) else {
+            return;
+        };
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(
+            view,
+            SetPullRequestFilesViewed,
+            head_generation,
+            files: vec![(path, viewed)],
+        );
+        self.send_live(cmd);
+    }
+
+    pub fn send_pr_comment(&mut self) {
+        let body = self.pr_comment.text.trim().to_owned();
+        if body.is_empty() || !self.can("source-control:write") {
+            return;
+        }
+        let live = self.connection.is_live();
+        let Some(view) = self.active_pr_view.as_mut() else {
+            return;
+        };
+        if view.action_busy.is_some() {
+            return;
+        }
+        if !live {
+            if self.bridge.is_some() {
+                self.set_error_banner(NOT_CONNECTED);
+                return;
+            }
+            let key = view.key.clone();
+            if let Some(act) = view.activity.as_mut() {
+                act.comments.push(crate::protocol::PullRequestComment {
+                    body,
+                    author: Some(crate::protocol::PullRequestActor {
+                        login: "you".to_owned(),
+                        name: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            self.finish_pr_action(&key, "comment:pr");
+            return;
+        }
+        view.action_busy = Some("comment:pr".to_owned());
+        let cmd = pr_cmd!(view, CommentOnPullRequest, body);
+        self.send_live(cmd);
+    }
+
+    pub fn ensure_active_pr_files_viewed_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.files_viewed_requested)
+        else {
+            return;
+        };
+        view.files_viewed_requested = true;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestFilesViewed, head_generation);
+        self.send_live(cmd);
+    }
+
+    pub fn ensure_active_pr_review_guide_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.review_guide_requested)
+        else {
+            return;
+        };
+        view.review_guide_requested = true;
+        view.review_guide_loading = true;
+        view.review_guide_error = None;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide, head_generation);
+        self.send_live(cmd);
+    }
+
+    pub fn generate_active_pr_review_guide(&mut self) {
+        if !self.connection.is_live() || !self.can("orchestration:operate") {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_mut().filter(|v| v.can_load()) else {
+            return;
+        };
+        if view.review_guide_loading {
+            return;
+        }
+        view.review_guide_requested = true;
+        view.review_guide_loading = true;
+        view.review_guide_error = None;
+        view.review_guide_next_poll = None;
+        view.review_guide_poll_attempts = 0;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, GeneratePullRequestReviewGuide, head_generation);
+        self.send_live(cmd);
+    }
+
+    /// Bounded periodic poll for a running PR review guide (`pullRequests.reviewGuide`).
+    pub(super) fn poll_active_pr_review_guide(&mut self, tx: &mut rune::Tx) -> bool {
+        const MAX_POLL_ATTEMPTS: u8 = 60;
+        if !self.connection.is_live() {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(view) = self.active_pr_view.as_mut() else {
+            return false;
+        };
+        let is_running = view.review_guide.as_ref().is_some_and(|rg| {
+            matches!(
+                rg.run,
+                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+            )
+        });
+        if !is_running || !view.can_load() {
+            view.review_guide_next_poll = None;
+            return false;
+        }
+        if view.review_guide_loading {
+            return false;
+        }
+        if view.review_guide_poll_attempts >= MAX_POLL_ATTEMPTS {
+            view.review_guide_next_poll = None;
+            return false;
+        }
+        let Some(due) = view.review_guide_next_poll else {
+            return false;
+        };
+        if now < due {
+            tx.wake_after(due.saturating_duration_since(now));
+            return false;
+        }
+        view.review_guide_poll_attempts = view.review_guide_poll_attempts.saturating_add(1);
+        view.review_guide_next_poll = None;
+        view.review_guide_loading = true;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide, head_generation);
+        self.send_live(cmd);
+        true
+    }
+
+    pub fn ensure_active_pr_artifacts_loaded(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self
+            .active_pr_view
+            .as_mut()
+            .filter(|v| v.can_load() && !v.artifacts_requested)
+        else {
+            return;
+        };
+        view.artifacts_requested = true;
+        view.artifacts_loading = true;
+        view.artifacts_error = None;
+        let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: 1, head_sha, head_generation);
+        self.send_live(cmd);
+    }
+
+    pub fn load_more_active_pr_artifacts(&mut self) {
+        if !self.connection.is_live() {
+            return;
+        }
+        let Some(view) = self.active_pr_view.as_mut().filter(|v| v.can_load()) else {
+            return;
+        };
+        if view.artifacts_loading {
+            return;
+        }
+        let next_page = view.artifacts_page.saturating_add(1).max(1);
+        view.artifacts_requested = true;
+        view.artifacts_loading = true;
+        view.artifacts_error = None;
+        let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: next_page, head_sha, head_generation);
+        self.send_live(cmd);
+    }
+
     /// Shows what a finished action changed straight away; the reload that follows confirms it.
     pub(super) fn finish_pr_action(&mut self, key: &str, action: &str) {
         let (verb, thread_id) = action.split_once(':').unwrap_or((action, ""));
@@ -2097,6 +2309,11 @@ impl AppState {
                 self.pr_reply_drafts.remove(&sent);
                 if self.pr_reply_target.as_ref() == Some(&sent) {
                     self.discard_pr_reply();
+                }
+            }
+            "comment" => {
+                if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
+                    self.pr_comment = TextEdit::default();
                 }
             }
             "resolve" | "reopen" => {
@@ -2316,6 +2533,7 @@ impl AppState {
         if self.active_pr_view.as_ref().is_some_and(|v| v.diff.is_none()) {
             self.request_active_pr_diff(false);
         }
+        self.ensure_active_pr_files_viewed_loaded();
     }
 
     fn request_active_pr_diff(&mut self, fresh: bool) {
@@ -2817,7 +3035,7 @@ impl AppState {
         match tab {
             PrViewTab::Files => self.ensure_active_pr_diff_loaded(),
             PrViewTab::Commits | PrViewTab::Conversation => self.ensure_active_pr_activity_loaded(),
-            PrViewTab::Checks => {}
+            PrViewTab::Checks => self.ensure_active_pr_artifacts_loaded(),
         }
     }
 
@@ -3034,6 +3252,15 @@ impl AppState {
         let Some(gate) = self.pr_gate(&key) else {
             return;
         };
+        let allowed = if action == "enable-auto-merge" {
+            gate.can_enable_auto_merge && !gate.is_draft && !gate.conflicting
+        } else {
+            gate.merge_ready()
+        };
+        if !allowed {
+            self.pr_confirm_merge = None;
+            return;
+        }
         let Some(snapshot) = self
             .active_pr_view
             .as_ref()
@@ -4328,6 +4555,54 @@ impl AppState {
         self.usage_chart_hover_idx = None;
     }
 
+    pub fn open_wrapped_modal(&mut self) {
+        self.open_modal(ActiveModal::Wrapped);
+    }
+
+    pub fn ensure_wrapped_history_loaded(&mut self) {
+        if self.wrapped_history.is_none() && !self.wrapped_loading {
+            self.load_wrapped_history();
+        }
+    }
+
+    pub fn load_wrapped_history(&mut self) {
+        if self.connection.is_live() {
+            self.wrapped_loading = true;
+            self.wrapped_error = None;
+            let sent = self
+                .bridge
+                .as_ref()
+                .is_some_and(|b| b.try_send(ClientCommand::LoadWrappedHistory));
+            if !sent {
+                self.wrapped_loading = false;
+                self.wrapped_error = Some(NOT_CONNECTED.to_owned());
+            }
+        } else if self.bridge.is_none() {
+            self.wrapped_loading = false;
+            self.wrapped_error = None;
+            self.wrapped_history = Some(Box::new(demo_wrapped_history()));
+        } else {
+            self.wrapped_loading = false;
+            self.wrapped_error = Some(NOT_CONNECTED.to_owned());
+        }
+    }
+
+    pub(super) fn finish_wrapped_history_loaded(
+        &mut self,
+        result: Result<Box<crate::protocol::WrappedHistory>, String>,
+    ) {
+        self.wrapped_loading = false;
+        match result {
+            Ok(history) => {
+                self.wrapped_history = Some(history);
+                self.wrapped_error = None;
+            }
+            Err(error) => {
+                self.wrapped_error = Some(error);
+            }
+        }
+    }
+
     pub(super) fn load_usage_summary_inner(&mut self, await_refresh: bool) {
         let bounds = usage_window_bounds(self.usage_window.days(), self.usage_window.is_hourly());
         self.usage_bounds = bounds.clone();
@@ -5087,6 +5362,16 @@ impl AppState {
         let next = !self.is_code_block_wrapped(block_id);
         self.code_block_wrap_overrides
             .insert(block_id.to_owned(), next);
+    }
+
+    pub fn is_mermaid_showing_source(&self, block_id: &str) -> bool {
+        self.mermaid_source_blocks.contains(block_id)
+    }
+
+    pub fn toggle_mermaid_source(&mut self, block_id: &str) {
+        if !self.mermaid_source_blocks.remove(block_id) {
+            self.mermaid_source_blocks.insert(block_id.to_owned());
+        }
     }
 
     pub fn mark_code_block_copied(&mut self, block_id: String) {
@@ -6128,4 +6413,61 @@ fn count_patch_line_totals(raw_patch: &str) -> (usize, usize) {
         }
     }
     (ins, del)
+}
+
+fn demo_wrapped_history() -> crate::protocol::WrappedHistory {
+    use crate::protocol::{
+        WrappedHistory, WrappedModel, WrappedPrompt, WrappedSpend, WrappedSpendItem, WrappedTask,
+    };
+    let day0 = 1_796_083_200_000u64; // 2026-12-01T00:00:00Z
+    let day_ms = 86_400_000u64;
+    WrappedHistory {
+        threads: vec!["t1".into(), "t2".into(), "t3".into(), "t4".into()],
+        models: vec![
+            WrappedModel {
+                name: "claude-opus-5-6".into(),
+                family: "claude".into(),
+            },
+            WrappedModel {
+                name: "gpt-6.3-astra".into(),
+                family: "codex".into(),
+            },
+            WrappedModel {
+                name: "gemini-4-neon".into(),
+                family: "gemini".into(),
+            },
+        ],
+        prompts: vec![
+            WrappedPrompt { t: 0, at: day0 + 3_600_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            WrappedPrompt { t: 0, at: day0 + 7_200_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            WrappedPrompt { t: 1, at: day0 + day_ms + 3_600_000, f: "codex".into(), m: Some(1), phone: Some(1), untyped: None },
+            WrappedPrompt { t: 2, at: day0 + 2 * day_ms + 3_600_000, f: "gemini".into(), m: Some(2), phone: None, untyped: None },
+            WrappedPrompt { t: 3, at: day0 + 2 * day_ms + 9_000_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+        ],
+        settled: vec![(0, day0 + 10_000_000), (1, day0 + day_ms + 10_000_000)],
+        turns: vec![
+            (0, day0 + 3_600_000, day0 + 3_600_000 + 240_000),
+            (1, day0 + day_ms + 3_600_000, day0 + day_ms + 3_600_000 + 510_000),
+            (2, day0 + 2 * day_ms + 3_600_000, day0 + 2 * day_ms + 3_600_000 + 420_000),
+        ],
+        tasks: vec![WrappedTask {
+            t: 0,
+            at: day0 + 5_000_000,
+            from: Some(0),
+            to: Some(1),
+        }],
+        spend: Some(WrappedSpend {
+            since: day0,
+            items: vec![
+                WrappedSpendItem { t: 0, m: Some(0), d: Some("claude".into()), usd: 14.25 },
+                WrappedSpendItem { t: 1, m: Some(1), d: Some("codex".into()), usd: 9.80 },
+                WrappedSpendItem { t: 2, m: Some(2), d: Some("gemini".into()), usd: 6.40 },
+            ],
+            by_day: Some(vec![
+                (0, day0, 14.25),
+                (1, day0 + day_ms, 9.80),
+                (2, day0 + 2 * day_ms, 6.40),
+            ]),
+        }),
+    }
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use rune::Image;
 use rune_kit::diff::{Annotation, DiffMode, DiffState, LineRef, Side};
@@ -430,7 +431,22 @@ pub struct OpenPullRequestView {
     pub diff: Option<PrDiffMeta>,
     pub diff_error: Option<String>,
     pub diff_state: DiffState,
+    /// Monotonic counter bumped whenever the PR head SHA changes or a manual refresh reloads head-scoped data.
+    pub head_generation: u64,
     pub viewed_files: HashSet<String>,
+    pub pending_viewed_overrides: HashMap<String, bool>,
+    pub files_viewed_requested: bool,
+    pub review_guide_requested: bool,
+    pub review_guide_loading: bool,
+    pub review_guide: Option<crate::protocol::PullRequestReviewGuideResult>,
+    pub review_guide_error: Option<String>,
+    pub review_guide_next_poll: Option<Instant>,
+    pub review_guide_poll_attempts: u8,
+    pub artifacts_requested: bool,
+    pub artifacts_loading: bool,
+    pub artifacts_page: u32,
+    pub artifacts: Option<crate::protocol::PullRequestArtifacts>,
+    pub artifacts_error: Option<String>,
     pub tab: PrViewTab,
     pub merge_method: String,
     pub action_busy: Option<String>,
@@ -473,7 +489,21 @@ impl OpenPullRequestView {
             diff: None,
             diff_error: None,
             diff_state: DiffState::new(Vec::new()),
+            head_generation: 0,
             viewed_files: HashSet::new(),
+            pending_viewed_overrides: HashMap::new(),
+            files_viewed_requested: false,
+            review_guide_requested: false,
+            review_guide_loading: false,
+            review_guide: None,
+            review_guide_error: None,
+            review_guide_next_poll: None,
+            review_guide_poll_attempts: 0,
+            artifacts_requested: false,
+            artifacts_loading: false,
+            artifacts_page: 0,
+            artifacts: None,
+            artifacts_error: None,
             tab: PrViewTab::Conversation,
             merge_method: "squash".to_owned(),
             action_busy: None,
@@ -524,6 +554,25 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.pending_viewed_overrides.clear();
+        self.files_viewed_requested = false;
+    }
+
+    pub(super) fn bump_head_generation(&mut self) {
+        self.head_generation = self.head_generation.wrapping_add(1);
+        self.pending_viewed_overrides.clear();
+        self.files_viewed_requested = false;
+        self.review_guide_requested = false;
+        self.review_guide_loading = false;
+        self.review_guide = None;
+        self.review_guide_error = None;
+        self.review_guide_next_poll = None;
+        self.review_guide_poll_attempts = 0;
+        self.artifacts_requested = false;
+        self.artifacts_loading = false;
+        self.artifacts_page = 0;
+        self.artifacts = None;
+        self.artifacts_error = None;
     }
 
     /// Drops parsed diff and activity buffers from an older background cached PR view while
@@ -534,6 +583,19 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.pending_viewed_overrides.clear();
+        self.files_viewed_requested = false;
+        self.review_guide = None;
+        self.review_guide_requested = false;
+        self.review_guide_loading = false;
+        self.review_guide_error = None;
+        self.review_guide_next_poll = None;
+        self.review_guide_poll_attempts = 0;
+        self.artifacts = None;
+        self.artifacts_requested = false;
+        self.artifacts_loading = false;
+        self.artifacts_page = 0;
+        self.artifacts_error = None;
         self.activity = None;
         self.activity_requested = false;
         self.activity_error = None;
@@ -569,15 +631,14 @@ impl OpenPullRequestView {
             .count()
     }
 
-    pub fn toggle_file_viewed(&mut self, file_idx: usize) {
-        let Some(path) = self.diff_state.files().get(file_idx).map(|f| f.path().to_owned()) else {
-            return;
-        };
+    pub fn toggle_file_viewed(&mut self, file_idx: usize) -> Option<(String, bool)> {
+        let path = self.diff_state.files().get(file_idx).map(|f| f.path().to_owned())?;
         if self.viewed_files.remove(&path) {
-            return;
+            return Some((path, false));
         }
-        self.viewed_files.insert(path);
+        self.viewed_files.insert(path.clone());
         self.diff_state.set_collapsed(file_idx, true);
+        Some((path, true))
     }
 
     pub fn supports_stack_actions(&self) -> bool {
@@ -1221,6 +1282,18 @@ pub struct PendingGuestShare {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadHandoffDialogState {
+    pub thread_id: String,
+    pub turn_item_id: Option<String>,
+    pub loading: bool,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub options: Vec<crate::protocol::ThreadHandoffOption>,
+    pub selected_env_id: Option<String>,
+    pub selected_project_id: Option<String>,
+}
+
 /// Exact pull request merge operation awaiting a second confirmation click.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrConfirmMerge {
@@ -1251,6 +1324,8 @@ pub enum ActiveModal {
     LinkEnvironment,
     /// Linking several environments together in a mesh (`Link several…`).
     LinkSeveral,
+    /// Annual T3 Code Wrapped summary (`server.getWrappedHistory`).
+    Wrapped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1505,6 +1580,10 @@ pub enum PaletteAction {
     MoveThread {
         up: bool,
     },
+    MoveThreadToProject {
+        project_id: Option<String>,
+    },
+    HandoffThread,
     TogglePinThread,
     PopOutActiveThread,
     RegenerateThreadTitle,

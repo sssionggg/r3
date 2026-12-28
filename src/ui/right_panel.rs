@@ -695,14 +695,14 @@ fn render_subagent_surface(
     }
     subheader = subheader.child(status_row);
 
-    if can_operate && active && !is_provider_native {
+    if can_operate && active && s.can_stop_subagent_child(thread_id) {
         let tid_stop = thread_id.to_owned();
         subheader = subheader.child(icon_tooltip(
             IconButton::new(&ICON_STOP)
                 .label("Stop subagent")
                 .control_size(ControlSize::Small)
                 .variant(IconButtonVariant::GhostMuted)
-                .on_press(move |s: &mut AppState| s.stop_thread_by_id(&tid_stop))
+                .on_press(move |s: &mut AppState| s.stop_subagent_child(&tid_stop))
                 .build(k),
             format!("subagent-stop/{thread_id}"),
             "Stop subagent",

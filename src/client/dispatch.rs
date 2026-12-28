@@ -10,20 +10,27 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::protocol::{
-    ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink, BrowserNews,
-    BrowserTab, BrowserTabList,
-    CommandOutputFrame, DiffScope, FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome,
-    GitActionEnd, GuestShareResult, HostPressure,
-    IssueDetail, IssueListResult, LocalSite, MergeOutcome, PeerLinkSummary, ProjectCloneStartResult,
+    AgentToolsList, ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink,
+    BrowserNews, BrowserTab, BrowserTabList, CommandOutputFrame, DatabaseStorageStatus, DiffScope,
+    FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GitActionEnd,
+    GuestShareListResult, GuestShareResult, HostPressure, IssueDetail, IssueLinkedThreadsResult,
+    IssueListResult, LocalSite,
+    MergeOutcome, OlderSettledThreadsPage, PeerLinkSummary, ProjectCloneStartResult,
     ProjectCreateNewResult, ProjectEntriesResult, ProjectFileReadResult,
-    ProjectSearchContentsResult, ProjectShell, PullRequestActionSummary, PullRequestActivity,
-    PullRequestChecks, PullRequestDetail, PullRequestEntry, PullRequestListResult,
-    PullRequestPreview, PullRequestRefresh, PullRequestStack, RpcAckEnvelope, RunStopChange, ScheduledTaskListResult, SearchThreadsResult,
-    ServerConfigSnapshot, ShellSnapshot, SourceControlDiscoveryResult,
-    SourceControlRepositoryInfo, TerminalListNews, ThreadDetailSnapshot, ThreadDiffResponse,
-    ThreadProjection,
-    ThreadShell, TimelineItem, TurnItemDetail, UsageSummary, VcsListRefsResult, VcsStatus, WorkflowRunsSnapshot,
-    WorktreeSetupSnapshot, apply_discovery_update_json, apply_server_provider_check_stamps_json,
+    ProjectSearchContentsResult, ProjectShell, PromptSuggestion, ProviderAuthState,
+    PullRequestActionSummary,
+    PullRequestActivity, PullRequestArtifacts, PullRequestChecks, PullRequestDetail,
+    PullRequestEntry, PullRequestFilesViewedResult, PullRequestListResult, PullRequestPreview,
+    PullRequestRefresh, PullRequestReviewGuideResult, PullRequestStack,
+    RpcAckEnvelope, RunStopChange, ScheduledTaskGetWebhookDeliveryResult,
+    ScheduledTaskListResult, ScheduledTaskListWebhookDeliveriesResult, SearchThreadsResult,
+    ServerConfigSnapshot, ServerNpmRelease, ServerProvider, ServerSelfUpdateResult, ShellSnapshot,
+    SourceControlDiscoveryResult, SourceControlRepositoryInfo, StorageCleanupReport,
+    TerminalListNews, ThreadDetailSnapshot, ThreadDiffResponse, ThreadHandoff,
+    ThreadHandoffOptionsResult, ThreadProjection, ThreadSearchInThreadResult, ThreadShell,
+    TimelineItem, TurnItemDetail, UsageSummary, VcsListRefsResult, VcsStatus,
+    WorkflowDefinitionChangeResult, WorkflowDefinitionFiles, WorkflowRunsSnapshot,
+    WorktreeSetupSnapshot, WrappedHistory, apply_discovery_update_json, apply_server_provider_check_stamps_json,
     apply_server_provider_deltas_json, expand_compact_server_config, expand_shell_wire_value,
     expand_snapshot_unchanged_config_json, parse_iso8601_utc_ms, redact_sensitive_text,
     resolve_ack_window,
@@ -186,6 +193,41 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                             });
                         }
                     }
+                } else if session.prompt_suggestion_sub_id.as_deref() == Some(req_id.as_str())
+                    && let Some(ps_tid) = session.prompt_suggestion_thread_id.clone()
+                {
+                    for val in values {
+                        let suggestion = if val.is_null() {
+                            None
+                        } else {
+                            serde_json::from_value::<PromptSuggestion>(val)
+                                .ok()
+                                .filter(|s| !s.text.trim().is_empty())
+                        };
+                        sink.emit(ClientEvent::PromptSuggestionUpdated {
+                            thread_id: ps_tid.clone(),
+                            suggestion,
+                        });
+                    }
+                } else if let Some(auth_iid) = session
+                    .provider_auth_instance_for_stream(&req_id)
+                    .map(str::to_owned)
+                {
+                    let mut should_unsub = false;
+                    for val in values {
+                        if let Ok(state) = serde_json::from_value::<ProviderAuthState>(val) {
+                            if !state.is_active() {
+                                should_unsub = true;
+                            }
+                            sink.emit(ClientEvent::ProviderAuthStateLoaded {
+                                instance_id: auth_iid.clone(),
+                                result: Ok(Box::new(state)),
+                            });
+                        }
+                    }
+                    if should_unsub {
+                        session.unsubscribe_provider_auth(&auth_iid);
+                    }
                 }
             }
             "Exit" => {
@@ -204,6 +246,16 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 let watched_item = session.watched_item(&req_id);
                 if let Some(item_id) = &watched_item {
                     session.watched_commands.remove(item_id);
+                }
+                if session.prompt_suggestion_sub_id.as_deref() == Some(req_id.as_str()) {
+                    session.prompt_suggestion_sub_id = None;
+                    let ended_tid = session.prompt_suggestion_thread_id.take();
+                    if !was_interrupted
+                        && let Some(thread_id) = ended_tid
+                    {
+                        sink.emit(ClientEvent::PromptSuggestionStreamEnded { thread_id });
+                    }
+                    continue;
                 }
                 if session.end_quiet_feed(&req_id) {
                     continue;
@@ -577,14 +629,35 @@ fn handle_rpc_failure(
                 error: failure_text(exit, "Could not fetch HTML artifact URL."),
             });
         }
-        // The checks shown stay as they are until the next read.
-        Some(PendingRpc::ListVcsRefs { .. } | PendingRpc::PullRequestChecks { .. }) => {}
+        // The checks shown stay as they are until the next read; pre-created worktrees and
+        // best-effort compatibility commands fail silently.
+        Some(
+            PendingRpc::ListVcsRefs { .. }
+                | PendingRpc::PullRequestChecks { .. }
+                | PendingRpc::CreateWorktreeAhead { .. }
+                | PendingRpc::SilentCommand,
+        ) => {}
         other => {
             if let Some(ref p) = other
                 && let Some(event) =
                     p.send_failure(SendFailure::Rejected(extract_rpc_failure_detail(exit)))
             {
+                let refused_thread = (extract_rpc_failure_code(exit).as_deref()
+                    == Some(crate::protocol::ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE))
+                .then(|| match p {
+                    PendingRpc::SendMessage { thread_id, .. }
+                    | PendingRpc::EditQueuedRun { thread_id, .. }
+                    | PendingRpc::ChangeQueue { thread_id, .. } => Some(thread_id.clone()),
+                    PendingRpc::LaunchThread { requested_thread_id, .. } => {
+                        requested_thread_id.clone()
+                    }
+                    _ => None,
+                })
+                .flatten();
                 sink.emit(event);
+                if let Some(thread_id) = refused_thread {
+                    sink.emit(ClientEvent::BackgroundWorkRefusal { thread_id });
+                }
                 if let PendingRpc::ChangeQueue { thread_id, .. } = p {
                     // The refusal can mean that the message already left the queue.
                     spawn_thread_snapshot_refresh(session, thread_id, sink);
@@ -655,6 +728,32 @@ pub(super) fn extract_rpc_failure_detail(exit: &Value) -> Option<String> {
     }
 
     Some("RPC request failed".to_owned())
+}
+
+/// Extracts the machine-readable `code` from an Effect RPC `Exit.Failure` payload, if any
+/// (e.g. `OrchestrationV2DispatchCommandError.code == "background_work_running"`).
+pub(super) fn extract_rpc_failure_code(exit: &Value) -> Option<String> {
+    let cause = exit.get("cause")?;
+    let reasons: Vec<&Value> = if let Some(arr) = cause.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = cause.get("reasons").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else if cause.is_object() {
+        vec![cause]
+    } else {
+        Vec::new()
+    };
+    for reason in reasons {
+        if let Some(code) = reason
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(code.to_owned());
+        }
+    }
+    None
 }
 
 fn extract_filesystem_browse_error(exit: &Value) -> FilesystemBrowseErrorInfo {
@@ -871,6 +970,41 @@ pub(super) fn handle_rpc_success(
             if let Ok(snap) = serde_json::from_value::<ArchivedShellSnapshot>(val) {
                 sink.emit(ClientEvent::ArchivedThreadsLoaded(snap.threads));
             }
+        }
+        PendingRpc::OlderSettledThreads { limit } => {
+            let mut val = val;
+            expand_shell_wire_value(&mut val);
+            match serde_json::from_value::<OlderSettledThreadsPage>(val) {
+                Ok(mut page) => {
+                    for thr in &mut page.threads {
+                        thr.normalize_compact();
+                    }
+                    let exhausted = limit > 0 && page.threads.len() < limit;
+                    sink.emit(ClientEvent::OlderSettledThreadsLoaded {
+                        threads: page.threads,
+                        exhausted,
+                    });
+                }
+                Err(err) => {
+                    sink.emit(ClientEvent::OlderSettledThreadsFailed(format!(
+                        "Invalid older settled threads reply: {err}"
+                    )));
+                }
+            }
+        }
+        PendingRpc::SearchThread {
+            request_id,
+            thread_id,
+            query,
+        } => {
+            let result = serde_json::from_value::<ThreadSearchInThreadResult>(val)
+                .map_err(|err| format!("Invalid thread search reply: {err}"));
+            sink.emit(ClientEvent::ThreadInFindResult {
+                request_id,
+                thread_id,
+                query,
+                result,
+            });
         }
         PendingRpc::LaunchThread {
             requested_thread_id,
@@ -1210,6 +1344,7 @@ pub(super) fn handle_rpc_success(
                 });
             }
         }
+        PendingRpc::CreateWorktreeAhead { .. } | PendingRpc::SilentCommand => {}
         PendingRpc::VcsMutated { cwd, message, .. } => {
             session.refresh_vcs(&cwd);
             sink.emit(ClientEvent::VcsActionFinished {
@@ -1308,6 +1443,155 @@ pub(super) fn handle_rpc_success(
         }
         PendingRpc::CloseGuestShare { thread_id } => {
             sink.emit(ClientEvent::GuestShareClosed {
+                thread_id,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::ListGuestShares => {
+            let result = serde_json::from_value::<GuestShareListResult>(val)
+                .map(|r| r.shares)
+                .map_err(|err| format!("Invalid shared threads reply: {err}"));
+            sink.emit(ClientEvent::GuestSharesLoaded(result));
+        }
+        PendingRpc::MoveThreadWorkspace {
+            thread_id,
+            destination_label,
+        } => {
+            let project_id = val
+                .get("projectId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let cwd = val
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let result = if project_id.is_empty() {
+                Err("Server did not return a destination project ID.".to_owned())
+            } else {
+                Ok((project_id, cwd))
+            };
+            sink.emit(ClientEvent::ThreadWorkspaceMoved {
+                thread_id,
+                destination_label,
+                result,
+            });
+        }
+        PendingRpc::ThreadHandoffOptions { thread_id } => {
+            let result = serde_json::from_value::<ThreadHandoffOptionsResult>(val)
+                .map_err(|err| format!("Invalid handoff options reply: {err}"));
+            sink.emit(ClientEvent::ThreadHandoffOptionsLoaded { thread_id, result });
+        }
+        PendingRpc::StartThreadHandoff { thread_id } => {
+            let result = serde_json::from_value::<ThreadHandoff>(val)
+                .map_err(|err| format!("Invalid handoff start reply: {err}"));
+            sink.emit(ClientEvent::ThreadHandoffStarted { thread_id, result });
+        }
+        PendingRpc::CancelThreadHandoff { thread_id } => {
+            sink.emit(ClientEvent::ThreadHandoffCancelled {
+                thread_id,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::AdoptThreadHandoff { thread_id } => {
+            sink.emit(ClientEvent::ThreadHandoffAdopted {
+                thread_id,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::UpdateServerSettings { notice } => {
+            let settings_val = if val.get("_tag").and_then(Value::as_str)
+                == Some("SparseServerSettings")
+            {
+                val.get("settings").cloned()
+            } else if val.is_object() {
+                Some(val)
+            } else {
+                None
+            };
+            if let Some(settings) = settings_val {
+                update_and_emit_config_field(session, "settings", settings, sink);
+            }
+            sink.emit(ClientEvent::ServerSettingsUpdated {
+                result: Ok(notice),
+            });
+        }
+        PendingRpc::UpdateProvider { instance_id } => {
+            let providers = val
+                .get("providers")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<ServerProvider>>(v).ok());
+            if let Some(raw_providers) = val.get("providers").filter(|v| v.is_array()).cloned() {
+                update_and_emit_config_field(session, "providers", raw_providers, sink);
+            }
+            sink.emit(ClientEvent::ProviderUpdateFinished {
+                instance_id,
+                result: Ok(providers),
+            });
+        }
+        PendingRpc::ProviderAuthStart { instance_id }
+        | PendingRpc::ProviderAuthCancel { instance_id }
+        | PendingRpc::ProviderAuthLogout { instance_id } => {
+            let result = serde_json::from_value::<ProviderAuthState>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid provider auth reply: {err}"));
+            if let Ok(st) = &result
+                && !st.is_active()
+            {
+                session.unsubscribe_provider_auth(&instance_id);
+            }
+            sink.emit(ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result,
+            });
+        }
+        PendingRpc::CheckServerRelease { spec } => {
+            let result = if val.is_null() {
+                Ok(None)
+            } else {
+                serde_json::from_value::<ServerNpmRelease>(val)
+                    .map(Some)
+                    .map_err(|err| format!("Invalid server release reply: {err}"))
+            };
+            sink.emit(ClientEvent::ServerReleaseChecked { spec, result });
+        }
+        PendingRpc::UpdateServer { target_version } => {
+            let result = serde_json::from_value::<ServerSelfUpdateResult>(val).or_else(|_| {
+                Ok(ServerSelfUpdateResult {
+                    target_version,
+                    method: String::new(),
+                })
+            });
+            sink.emit(ClientEvent::ServerSelfUpdateStarted { result });
+        }
+        PendingRpc::RunStorageCleanup => {
+            let result = serde_json::from_value::<StorageCleanupReport>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid storage cleanup reply: {err}"));
+            sink.emit(ClientEvent::StorageCleanupFinished(result));
+        }
+        PendingRpc::DatabaseStorage => {
+            let result = if val.is_null() {
+                Ok(None)
+            } else {
+                serde_json::from_value::<DatabaseStorageStatus>(val)
+                    .map(|s| Some(Box::new(s)))
+                    .map_err(|err| format!("Invalid database storage reply: {err}"))
+            };
+            sink.emit(ClientEvent::DatabaseStorageLoaded(result));
+        }
+        PendingRpc::ReclaimDatabaseSpace => {
+            sink.emit(ClientEvent::DatabaseSpaceReclaimed(Ok(())));
+        }
+        PendingRpc::LoadAgentTools { thread_id } => {
+            let result = serde_json::from_value::<AgentToolsList>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid agent tools reply: {err}"));
+            sink.emit(ClientEvent::AgentToolsLoaded { thread_id, result });
+        }
+        PendingRpc::SetThreadToolOverrides { thread_id } => {
+            sink.emit(ClientEvent::ThreadToolOverridesUpdated {
                 thread_id,
                 result: Ok(()),
             });
@@ -1462,6 +1746,59 @@ pub(super) fn handle_rpc_success(
                 merge,
             });
         }
+        PendingRpc::PullRequestFilesViewed {
+            key,
+            head_generation,
+        } => {
+            let result = serde_json::from_value::<PullRequestFilesViewedResult>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid viewed files reply: {err}"));
+            sink.emit(ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            });
+        }
+        PendingRpc::SetPullRequestFilesViewed {
+            key,
+            head_generation,
+            files,
+        } => {
+            sink.emit(ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result: Ok(()),
+            });
+        }
+        PendingRpc::PullRequestReviewGuide {
+            key,
+            head_generation,
+        } => {
+            let result = serde_json::from_value::<PullRequestReviewGuideResult>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid review guide reply: {err}"));
+            sink.emit(ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            });
+        }
+        PendingRpc::PullRequestArtifacts {
+            key,
+            page,
+            head_generation,
+        } => {
+            let result = serde_json::from_value::<PullRequestArtifacts>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid pull request artifacts reply: {err}"));
+            sink.emit(ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            });
+        }
         PendingRpc::SearchThreads { query } => {
             let event = match serde_json::from_value::<SearchThreadsResult>(val) {
                 Ok(res) => ClientEvent::ThreadSearchResults {
@@ -1505,6 +1842,22 @@ pub(super) fn handle_rpc_success(
             };
             sink.emit(event);
         }
+        PendingRpc::IssueAction { key, notice } => {
+            sink.emit(ClientEvent::IssueActionDone { key, notice });
+        }
+        PendingRpc::IssueLinkedThreads { key } => {
+            let result = serde_json::from_value::<IssueLinkedThreadsResult>(val)
+                .map(|r| r.threads)
+                .map_err(|err| format!("Invalid linked threads reply: {err}"));
+            sink.emit(ClientEvent::IssueLinkedThreadsLoaded { key, result });
+        }
+        PendingRpc::ThreadIssueLink { thread_id, linked } => {
+            sink.emit(ClientEvent::ThreadIssueLinkFinished {
+                thread_id,
+                linked,
+                result: Ok(()),
+            });
+        }
         PendingRpc::UsageSummary { recap_id, bounds } => {
             let summary = serde_json::from_value::<UsageSummary>(val);
             let event = match (recap_id, summary) {
@@ -1523,16 +1876,46 @@ pub(super) fn handle_rpc_success(
         PendingRpc::ProviderLimits => {
             sink.emit(ClientEvent::ProviderLimitsRefreshed(Ok(())));
         }
+        PendingRpc::WrappedHistory => {
+            let result = serde_json::from_value::<WrappedHistory>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid Wrapped history: {err}"));
+            sink.emit(ClientEvent::WrappedHistoryLoaded(result));
+        }
         PendingRpc::SaveScheduledTask => {
             sink.emit(ClientEvent::ScheduledTaskSaved(Ok(())));
         }
         PendingRpc::RunScheduledTask { id } => {
-            let task = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(val)
+            let task_val = val.get("task").cloned().unwrap_or(val);
+            let task = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(task_val)
                 .ok()
                 .map(Box::new);
             sink.emit(ClientEvent::ScheduledTaskStarted {
                 id,
                 result: Ok(task),
+            });
+        }
+        PendingRpc::RotateScheduledTaskWebhookToken { id } => {
+            let task_val = val.get("task").cloned().unwrap_or(val);
+            let result = serde_json::from_value::<crate::protocol::ScheduledTaskSummary>(task_val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid rotated scheduled task: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookTokenRotated { id, result });
+        }
+        PendingRpc::ListScheduledTaskWebhookDeliveries { id } => {
+            let result = serde_json::from_value::<ScheduledTaskListWebhookDeliveriesResult>(val)
+                .map(|r| r.deliveries)
+                .map_err(|err| format!("Invalid webhook deliveries list: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookDeliveriesLoaded { id, result });
+        }
+        PendingRpc::GetScheduledTaskWebhookDelivery { id, delivery_id } => {
+            let result = serde_json::from_value::<ScheduledTaskGetWebhookDeliveryResult>(val)
+                .map(|r| Box::new(r.delivery))
+                .map_err(|err| format!("Invalid webhook delivery detail: {err}"));
+            sink.emit(ClientEvent::ScheduledTaskWebhookDeliveryLoaded {
+                id,
+                delivery_id,
+                result,
             });
         }
         PendingRpc::AnswerWorkflowQuestion { run_id, name } => {
@@ -1541,6 +1924,22 @@ pub(super) fn handle_rpc_success(
                 name,
                 result: Ok(()),
             });
+        }
+        PendingRpc::LoadWorkflowDefinitions => {
+            let result = serde_json::from_value::<WorkflowDefinitionFiles>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid workflow definitions: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionsLoaded(result));
+        }
+        PendingRpc::SaveWorkflowDefinition { name } => {
+            let result = serde_json::from_value::<WorkflowDefinitionChangeResult>(val)
+                .map_err(|err| format!("Invalid workflow save result: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionSaved { name, result });
+        }
+        PendingRpc::DeleteWorkflowDefinition { name } => {
+            let result = serde_json::from_value::<WorkflowDefinitionChangeResult>(val)
+                .map_err(|err| format!("Invalid workflow delete result: {err}"));
+            sink.emit(ClientEvent::WorkflowDefinitionDeleted { name, result });
         }
         PendingRpc::CreateAttachmentUploadUrl {
             local_id,
@@ -1784,6 +2183,9 @@ fn emit_server_config_snapshot(
         }
         if let Some(stf) = cfg.shell_thread_families {
             session.shell_thread_families = stf;
+        }
+        if let Some(sos) = cfg.shell_older_settled {
+            session.shell_older_settled = sos;
         }
         sink.emit(ClientEvent::ServerConfigLoaded(Box::new(cfg)));
     }

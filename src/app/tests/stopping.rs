@@ -120,3 +120,138 @@ fn a_stop_of_an_earlier_run_says_nothing_about_the_next() {
     rt.state.thread_by_id_mut(A).unwrap().pending_background_tasks = vec![Default::default()];
     assert!(rt.state.run_stop(A).is_some());
 }
+
+#[test]
+fn background_work_running_refusal_offers_stop_button_in_banner_and_composer() {
+    let (mut rt, sent) = working();
+    rt.update(|s, _| {
+        let thr = s.thread_by_id_mut(A).unwrap();
+        thr.status = "error".to_owned();
+        thr.active_run_id = None;
+        thr.last_error = Some("Background work is still running".into());
+        thr.last_error_code = Some(crate::protocol::ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE.into());
+        s.set_error_banner("Background work is still running");
+        s.apply_event(ClientEvent::BackgroundWorkRefusal { thread_id: A.to_owned() });
+    });
+    settle(&mut rt);
+
+    assert!(shows(&rt, "banner-error-stop"), "error banner must offer Stop action");
+    assert!(shows(&rt, &format!("bg-work-stop/{A}")), "composer bar must offer Stop action");
+
+    click(&mut rt, "banner-error-stop");
+    assert_eq!(stops(&sent), [format!("stop {A}")]);
+    assert!(rt.state.error_banner.is_none());
+
+    click(&mut rt, &format!("bg-work-stop-btn/{A}"));
+    assert_eq!(stops(&sent), [format!("stop {A}")]);
+}
+
+#[test]
+fn individual_subagent_stopping_handles_provider_native_and_app_owned() {
+    let (mut state, sent) = harness::live();
+    let native_child = "thr-native-sub";
+    let weak_child = "thr-weak-sub";
+    let app_child = "thr-app-sub";
+    let proj_id = state.thread_by_id(A).unwrap().project_id.clone();
+    let make_child = |id: &str, creation_source: Option<&str>| ThreadShell {
+        id: id.to_owned(),
+        project_id: proj_id.clone(),
+        title: format!("Sub {id}"),
+        status: "running".to_owned(),
+        creation_source: creation_source.map(Into::into),
+        lineage: Some(Box::new(crate::protocol::ThreadLineage {
+            parent_thread_id: Some(A.to_owned()),
+            root_thread_id: Some(A.to_owned()),
+            relationship_to_parent: Some("subagent".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    state.threads.push(make_child(native_child, Some("provider")));
+    state.threads.push(make_child(weak_child, Some("provider")));
+    state.threads.push(make_child(app_child, None));
+    state.thread_subagents.insert(
+        A.to_owned(),
+        vec![
+            crate::protocol::ProjectedSubagent {
+                id: "sub-native-1".to_owned(),
+                thread_id: A.to_owned(),
+                run_id: Some("run-parent-1".to_owned()),
+                origin: Some("provider_native".to_owned()),
+                driver: Some("claudeAgent".to_owned()),
+                child_thread_id: Some(native_child.to_owned()),
+                status: "running".to_owned(),
+                native_task_ref: Some(crate::protocol::NativeTaskRef {
+                    strength: Some("strong".to_owned()),
+                    native_id: Some("task-xyz".to_owned()),
+                }),
+                ..Default::default()
+            },
+            crate::protocol::ProjectedSubagent {
+                id: "sub-weak-1".to_owned(),
+                thread_id: A.to_owned(),
+                run_id: Some("run-parent-1".to_owned()),
+                origin: Some("provider_native".to_owned()),
+                driver: Some("claudeAgent".to_owned()),
+                child_thread_id: Some(weak_child.to_owned()),
+                status: "running".to_owned(),
+                native_task_ref: Some(crate::protocol::NativeTaskRef {
+                    strength: Some("weak".to_owned()),
+                    native_id: Some("task-weak".to_owned()),
+                }),
+                ..Default::default()
+            },
+            crate::protocol::ProjectedSubagent {
+                id: "sub-app-1".to_owned(),
+                thread_id: A.to_owned(),
+                run_id: Some("run-parent-1".to_owned()),
+                origin: Some("app_owned".to_owned()),
+                driver: Some("codex".to_owned()),
+                child_thread_id: Some(app_child.to_owned()),
+                status: "running".to_owned(),
+                ..Default::default()
+            },
+        ],
+    );
+    state.select_thread(A.to_owned());
+    state.open_subagent_thread(native_child.to_owned(), "Native".into(), Some("claudeAgent".into()), false);
+
+    assert!(state.can_stop_subagent_child(native_child));
+    assert!(!state.can_stop_subagent_child(weak_child));
+    assert!(state.can_stop_subagent_child(app_child));
+
+    let mut rt = harness::runtime(state);
+    forget(&sent);
+
+    // Provider-native strong subagent shows Stop button and dispatches ONLY subagent.stop on parent.
+    assert!(shows(&rt, &format!("subagent-stop/{native_child}")));
+    click(&mut rt, &format!("subagent-stop/{native_child}"));
+    let cmds = commands(&sent);
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            ClientCommand::StopSubagent { thread_id, run_id, subagent_id, best_effort: false }
+                if thread_id == A && run_id == "run-parent-1" && subagent_id == "sub-native-1"
+        )),
+        "must dispatch subagent.stop on parent: {cmds:?}"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(c, ClientCommand::StopThread(_))),
+        "stopping a provider-native subagent must leave parent & child thread.stop untouched: {cmds:?}"
+    );
+
+    // Weak provider-native subagent cannot be stopped individually.
+    rt.update(|s, _| s.open_subagent_thread(weak_child.to_owned(), "Weak".into(), Some("claudeAgent".into()), false));
+    settle(&mut rt);
+    assert!(!shows(&rt, &format!("subagent-stop/{weak_child}")));
+
+    // App-owned subagent sends best-effort subagent.stop + StopThread(child).
+    rt.update(|s, _| s.stop_subagent_child(app_child));
+    let cmds = commands(&sent);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::StopSubagent { thread_id, run_id, subagent_id, best_effort: true }
+            if thread_id == A && run_id == "run-parent-1" && subagent_id == "sub-app-1"
+    )));
+    assert!(cmds.iter().any(|c| matches!(c, ClientCommand::StopThread(id) if id == app_child)));
+}
