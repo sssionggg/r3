@@ -3072,3 +3072,93 @@ fn asset_download_retries_after_dropped_connection_and_formats_errors_without_le
     assert!(!err.contains("secretSig"), "signed asset signature leaked: {err}");
     let _ = server_404.join();
 }
+
+#[test]
+fn thread_history_page_retries_stale_socket_reset_and_mid_body_drop() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Attempt 0 drops immediately (stale keep-alive socket reset), attempt 1 drops mid-body,
+    //    attempt 2 succeeds with valid JSON. All 3 attempts must run transparently.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test history listener");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let n = hits_server.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut req_buf);
+            match n {
+                0 => {
+                    // Immediate drop with no HTTP response (stale keep-alive reset).
+                    drop(stream);
+                }
+                1 => {
+                    // Truncated HTTP 200 body (mid-body TCP drop).
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"items\":[",
+                    );
+                    drop(stream);
+                }
+                _ => {
+                    let body = br#"{"snapshotSequence":7,"items":[],"nextCursor":"c-2","hasMoreHistory":false,"messages":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+            }
+        }
+    });
+
+    let agent = super::http::build_http_agent(2, 5);
+    let base_url = format!("http://{addr}");
+    let page = super::http::fetch_thread_history_page_once(
+        &agent,
+        &base_url,
+        &SessionAuth::None,
+        "thr-1",
+        "c-1",
+    )
+    .expect("thread history page must recover from stale socket and mid-body drop");
+    assert_eq!(page.snapshot_sequence, 7);
+    assert_eq!(page.next_cursor.as_deref(), Some("c-2"));
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let _ = server.join();
+
+    // 2. Permanent socket drop surfaces a concise error without doubled "Network error: Network Error:".
+    let listener_fail = TcpListener::bind("127.0.0.1:0").expect("bind failing listener");
+    let addr_fail = listener_fail.local_addr().expect("fail addr");
+    let server_fail = thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = listener_fail.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read(&mut req_buf);
+                drop(stream);
+            }
+        }
+    });
+    let err = super::http::fetch_thread_history_page_once(
+        &agent,
+        &format!("http://{addr_fail}"),
+        &SessionAuth::None,
+        "thr-1",
+        "c-1",
+    )
+    .expect_err("all 3 dropped sockets must return error");
+    assert!(
+        !err.to_ascii_lowercase().contains("network error: network error"),
+        "transport error must not duplicate 'Network error': {err}"
+    );
+    let _ = server_fail.join();
+}
