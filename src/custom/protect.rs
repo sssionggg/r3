@@ -18,7 +18,6 @@ const PROTECTED: &[(&str, &str)] = &[
     ("peer-link-*", TRUST),
     ("link-several-*", TRUST),
     ("draft-hero-env-*", TRUST),
-    ("toolbar-env-*", TRUST),
     ("ssh-password-*", TRUST),
     ("identity-mismatch-callout", TRUST),
     ("trust-mismatch-btn", TRUST),
