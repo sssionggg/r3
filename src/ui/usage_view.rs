@@ -25,11 +25,11 @@ use crate::protocol::{
     format_resets_in, iso8601_utc_from_epoch_secs, local_utc_offset_secs, parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
-    FastHasher, ICON_GAUGE, ICON_REFRESH, centered_status, elevate_raised, faint_meta,
-    group_digits, h_rule, hash_unordered, is_dark, loading_spinner, meta_font, meta_medium_font,
-    meta_text, num, provider_badge_mark, provider_chart_color, provider_display_name,
-    refresh_icon_button, refresh_text_button, scroll_pane, segmented, small_button, usage_colors,
-    v_hairline,
+    FastHasher, ICON_GAUGE, ICON_REFRESH, centered_status, elevate_floating, elevate_raised,
+    faint_meta, group_digits, h_rule, hash_unordered, is_dark, loading_spinner, meta_font,
+    meta_medium_font, meta_text, num, provider_badge_mark, provider_chart_color,
+    provider_display_name, refresh_icon_button, refresh_text_button, scroll_pane, segmented,
+    small_button, usage_colors, v_hairline,
 };
 
 const PROVIDER_ORDER: &[&str] = &[
@@ -1138,7 +1138,9 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         if s.usage_loading {
             header = header.child(loading_badge());
         }
-    } else if !showing_limits && !wrap_header && s.usage_loading {
+    } else if !showing_limits && s.usage_loading {
+        // Keep the loading indicator in the non-wrapping top header row so toggling
+        // `usage_loading` never wraps the secondary header row onto an extra line.
         header = header.child(loading_badge());
     }
 
@@ -1213,9 +1215,10 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
                         .key("usage-range")
                         .font(meta_font(k))
                         .color(c.text_faint)
+                        .shrink()
+                        .min_w(0.0)
                         .truncate()
                 }))
-                .children((!showing_limits && s.usage_loading).then(loading_badge))
                 .child(el().grow(1.0))
                 .children(show_recaps.then(recap_group))
                 .children((!showing_limits).then(window_toggle)),
@@ -1342,24 +1345,6 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         );
     } else {
         content = content.children(refresh_error.map(|error| refresh_failed(error, k)));
-        if let UsageLoad::Stale(shown) = load {
-            content = content.child(
-                row()
-                    .key("usage-stale")
-                    .gap(6.0)
-                    .center_y()
-                    .child(loading_spinner(12.0, c.warning.fg))
-                    .child(
-                        text(format!(
-                            "Showing {} until {} loads…",
-                            window_name(shown),
-                            window_name(s.usage_window)
-                        ))
-                        .font(k.ty.small)
-                        .color(c.warning.fg),
-                    ),
-            );
-        }
         // 1. Hero 2-column section: Left total + ranked providers | Right GPU stacked bar chart.
         let priced_only = merged.priced_only();
         let left_col = crate::ui::custom::memo(
@@ -1926,6 +1911,40 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         );
     }
 
+    let stale_pill = (!showing_limits && !showing_activity)
+        .then(|| match load {
+            UsageLoad::Stale(shown) => Some(
+                row()
+                    .pin(Some(0.0), None, Some(0.0), Some(16.0))
+                    .justify_center()
+                    .child(elevate_floating(
+                        row()
+                            .key("usage-stale")
+                            .px(12.0)
+                            .py(6.0)
+                            .gap(6.0)
+                            .radius(999.0)
+                            .center_y()
+                            .fill(c.layer_01)
+                            .border(1.0, c.warning.border.alpha(0.65))
+                            .child(loading_spinner(12.0, c.warning.fg))
+                            .child(
+                                text(format!(
+                                    "Showing {} until {} loads…",
+                                    window_name(shown),
+                                    window_name(s.usage_window)
+                                ))
+                                .font(k.ty.small)
+                                .color(c.warning.fg)
+                                .nowrap(),
+                            ),
+                        k,
+                    )),
+            ),
+            _ => None,
+        })
+        .flatten();
+
     let scroll = scroll_pane(
         "usage-area",
         "usage-scroll",
@@ -1937,6 +1956,12 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             .child(content),
         k,
     );
+    let stage = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll)
+        .children(stale_pill);
 
     col()
         .key("usage-workspace")
@@ -1947,7 +1972,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .children(crate::ui::environments_map::hub_env_bar(s, k))
         .child(header)
         .child(Divider::horizontal().build(k))
-        .child(scroll)
+        .child(stage)
 }
 
 #[cfg(test)]
