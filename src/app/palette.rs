@@ -1807,6 +1807,9 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.draft_hero_env_menu_open = false;
             return true;
         }
+        if s.sticky_prompt_expanded_turn.take().is_some() {
+            return true;
+        }
         if s.citation_editor.is_some() {
             s.cancel_citation_editor(tx);
             s.apply_pending_layout_effects(tx);

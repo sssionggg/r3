@@ -434,6 +434,8 @@ rail-shell
             timeline-sticky-prompt-wrap
              timeline-sticky-prompt-strip
               timeline-sticky-prompt
+               timeline-sticky-prompt-expand
+               timeline-sticky-prompt-jump
              timeline-sticky-prompt-fade
             timeline-minimap
              timeline-minimap-ticks

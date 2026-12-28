@@ -853,6 +853,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// scrolled past the top edge). Used to pin the active turn's prompt at the top while scrolled
     /// deep into its response.
     pub visible_user_prompts: HashSet<String>,
+    /// Turn ID whose sticky prompt banner is currently expanded inline to show all lines.
+    pub sticky_prompt_expanded_turn: Option<String>,
     /// The turn last jumped to from the minimap, until the user scrolls away from it.
     pub minimap_active_turn_id: Option<String>,
     pub minimap_jumped_at: Option<Instant>,
