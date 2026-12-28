@@ -831,10 +831,10 @@ impl AppState {
                 !view_is_focused && v.environment_id.as_deref() == env_id
             }
         };
-        if self.active_pr_view.as_ref().is_some_and(&matches) {
+        if self.active_pr_view.as_ref().is_some_and(matches) {
             return self.active_pr_view.as_mut();
         }
-        if self.cached_pr_views.get(key).is_some_and(&matches) {
+        if self.cached_pr_views.get(key).is_some_and(matches) {
             return self.cached_pr_views.get_mut(key);
         }
         if !want_focused
