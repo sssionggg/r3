@@ -22,6 +22,7 @@ mod idle_cache;
 mod issue_detail;
 mod item_details;
 mod line_notes;
+mod master_thread;
 mod message_drafts;
 mod open_file;
 mod other_servers;
@@ -77,6 +78,14 @@ pub use environments::{
 };
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
+pub use master_thread::{
+    MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
+    MASTER_ATTACHMENT_TARGET, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
+    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY,
+    MasterThreadState, in_popout_window,
+};
+#[cfg(test)]
+pub use master_thread::{MASTER_CHATBOX_DEFAULT_H, MASTER_CHATBOX_DEFAULT_W};
 pub use issue_detail::{IssueView, issue_identity};
 pub use message_drafts::ComposerContent;
 pub use open_file::{FileNameSearch, name_and_line};
@@ -924,9 +933,14 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub last_applied_dock_badge: Option<u32>,
     pub last_network_online: Option<bool>,
     pub popout_threads: HashMap<String, rune::WindowHandle>,
+    pub master_popout: Option<rune::WindowHandle>,
+    pub master_popout_focused: bool,
     pub popout_composers: HashMap<String, TextEdit>,
     pub pending_popout_thread: Option<String>,
+    pub pending_popout_master: bool,
     pub(super) pending_copy: Option<String>,
+    /// Window-global Master Thread orchestrator (`⌘.` / `⌘0` floating chatbox, pop-out HUD).
+    pub master: MasterThreadState,
     // Multi-model fan-out & Subagents strip (#11)
     pub composer_fanout_models: Vec<ModelSelection>,
     // Native macOS Speech dictation & Screenshot annotation (#12)
@@ -1938,6 +1952,9 @@ impl AppState {
         if let Some(rp_tid) = self.active_right_panel_thread_id() {
             pinned.insert(rp_tid.to_owned());
         }
+        if let Some(master_tid) = self.master_thread_id() {
+            pinned.insert(master_tid.to_owned());
+        }
         pinned.extend(self.popout_threads.keys().cloned());
         pinned.extend(self.draft_threads.iter().cloned());
         pinned.extend(self.in_flight_launches.keys().cloned());
@@ -2114,6 +2131,13 @@ impl AppState {
             self.observed_completed_at.clear();
             self.thread_completed_unseen.clear();
             self.panel_access.reset_server_jobs();
+            for (_, handle) in self.popout_threads.drain() {
+                if !handle.is_closed() {
+                    handle.close();
+                }
+            }
+            self.focused_popout_windows.clear();
+            self.close_master_popout();
         }
         self.requested_asset_previews.clear();
         self.requested_html_artifacts.clear();
@@ -2956,11 +2980,16 @@ impl AppState {
         if self.popout_threads.contains_key(thread_id) {
             return true;
         }
+        if (self.is_master_chatbox_visible() || self.is_master_popout_open())
+            && self.is_master_thread(thread_id)
+        {
+            return true;
+        }
         self.is_side_chat_actively_visible(thread_id)
     }
 
     pub fn any_window_focused(&self) -> bool {
-        self.window_focused || !self.focused_popout_windows.is_empty()
+        self.window_focused || self.master_popout_focused || !self.focused_popout_windows.is_empty()
     }
 
     /// The Dock badge while r3 is in the background: threads in the inbox that need you, have a
@@ -2972,7 +3001,8 @@ impl AppState {
             .threads
             .iter()
             .filter(|t| {
-                t.is_in_inbox()
+                !self.is_master_thread(&t.id)
+                    && t.is_in_inbox()
                     && (t.needs_attention()
                         || self.thread_completed_unseen.contains(&t.id)
                         || asks.contains_key(t.id.as_str()))
@@ -3356,6 +3386,21 @@ impl AppState {
     }
 
     pub fn handle_popout_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
+        if tx
+            .window_key()
+            .is_some_and(crate::ui::popout::is_master_popout_key)
+        {
+            self.master_popout_focused = focused;
+            if focused {
+                if let Some(mid) = self.master_thread_id().map(str::to_owned) {
+                    self.mark_thread_visited(&mid);
+                }
+            } else {
+                self.quit_hold.focus_lost();
+            }
+            self.sync_dock_badge();
+            return;
+        }
         let Some(tid) = tx
             .window_key()
             .and_then(crate::ui::popout::thread_id_from_window_key)
@@ -3374,6 +3419,42 @@ impl AppState {
     }
 
     pub fn handle_popout_closed(&mut self, tx: &mut rune::Tx) {
+        if tx
+            .window_key()
+            .is_some_and(crate::ui::popout::is_master_popout_key)
+        {
+            self.master_popout = None;
+            self.master_popout_focused = false;
+            let kept_in_master = self.is_master_chatbox_visible();
+            if !kept_in_master {
+                if self.dictating_master() {
+                    self.stop_dictation();
+                }
+                self.master.input.focused = false;
+                self.master.switch_menu_open = false;
+                self.master.mention_open = false;
+                self.close_master_model_picker_if_open();
+                if let Some(mid) = self.master_thread_id().map(str::to_owned) {
+                    let kept_in_main = self.selected_thread.as_deref() == Some(mid.as_str());
+                    let kept_in_rp = self.right_panel_by_thread.values().any(|st| {
+                        st.surfaces.iter().any(|sf| {
+                            matches!(
+                                &sf.kind,
+                                RightPanelSurfaceKind::SideChat { thread_id, .. }
+                                    | RightPanelSurfaceKind::Subagent { thread_id, .. }
+                                    if thread_id == &mid
+                            )
+                        })
+                    });
+                    if !kept_in_main && !kept_in_rp {
+                        self.send_live(ClientCommand::UnsubscribeSideThread(mid));
+                    }
+                }
+            }
+            tx.request_cold_trim();
+            self.sync_dock_badge();
+            return;
+        }
         let Some(tid) = tx
             .window_key()
             .and_then(crate::ui::popout::thread_id_from_window_key)
@@ -3408,7 +3489,13 @@ impl AppState {
                 )
             })
         });
-        if !kept_in_right_panel {
+        let kept_in_master = self.is_master_chatbox_visible() && self.is_master_thread(&tid);
+        if self.is_master_thread(&tid) && !kept_in_master {
+            self.master.input.focused = false;
+            self.master.switch_menu_open = false;
+            self.master.mention_open = false;
+        }
+        if !kept_in_right_panel && !kept_in_master {
             self.send_live(ClientCommand::UnsubscribeSideThread(tid));
         }
         tx.request_cold_trim();

@@ -84,9 +84,11 @@ impl AppState {
     /// Whether the user has this thread in front of them right now.
     fn is_looking_at(&self, thread_id: &str) -> bool {
         self.focused_popout_windows.contains(thread_id)
+            || (self.master_popout_focused && self.is_master_thread(thread_id))
             || (self.window_focused
                 && (self.selected_thread.as_deref() == Some(thread_id)
-                    || self.is_side_chat_actively_visible(thread_id)))
+                    || self.is_side_chat_actively_visible(thread_id)
+                    || (self.is_master_surface_visible() && self.is_master_thread(thread_id))))
     }
 
     /// The user opened the thread.
@@ -293,7 +295,17 @@ impl AppState {
     /// The user came back to a window: what finished in it meanwhile is seen now.
     pub(super) fn see_threads_on_screen(&mut self) {
         let side_chat = self.active_right_panel_side_chat_id().map(str::to_owned);
-        for thread_id in self.selected_thread.clone().into_iter().chain(side_chat) {
+        let master = self
+            .is_master_chatbox_visible()
+            .then(|| self.master_thread_id().map(str::to_owned))
+            .flatten();
+        for thread_id in self
+            .selected_thread
+            .clone()
+            .into_iter()
+            .chain(side_chat)
+            .chain(master)
+        {
             // One the user marked unread stays that way until it is opened again.
             let marked_unread = self.thread_by_id(&thread_id).is_some_and(is_marked_unread);
             let unseen = self.thread_completed_unseen.contains(&thread_id);

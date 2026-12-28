@@ -748,18 +748,28 @@ impl AppState {
     /// across the focused environment and all other simultaneously connected environments.
     pub fn threads_waiting_on_user(&self) -> usize {
         self.ensure_child_asks_cache();
-        let active = self.entity_cache.borrow().waiting_on_user_count;
+        let mut active = self.entity_cache.borrow().waiting_on_user_count;
+        if let Some(master) = self.master_thread()
+            && master.is_in_inbox()
+            && (master.is_waiting_on_user()
+                || master.has_unseen_permission_denial()
+                || self.child_ask_for(&master.id).is_some())
+        {
+            active = active.saturating_sub(1);
+        }
         let elsewhere: usize = self
             .other_servers
             .list()
             .iter()
             .filter(|o| o.reach == super::Reach::Live)
             .map(|o| {
+                let other_master = self.persisted.master_threads.get(&o.id).map(String::as_str);
                 let asks = super::sidebar_index::child_asks_among(&o.threads);
                 o.threads
                     .iter()
                     .filter(|t| {
-                        t.is_in_inbox()
+                        other_master != Some(t.id.as_str())
+                            && t.is_in_inbox()
                             && (t.needs_attention()
                                 || t.has_unseen_permission_denial()
                                 || asks.contains_key(t.id.as_str()))

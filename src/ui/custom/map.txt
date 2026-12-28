@@ -147,6 +147,8 @@ rail-shell
                shelf-archived-list
                 thread/*
                  card-title
+        master-dock-sidebar-wrap
+         master-dock-sidebar
       pane-open-main
       pane-open
       sidebar-grip
@@ -710,3 +712,5 @@ rail-shell
         inspector-grip
     sidebar-toggle
      icon
+master-dock-pill-anchor
+ master-dock-pill

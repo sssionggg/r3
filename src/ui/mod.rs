@@ -12,6 +12,7 @@ pub mod files_view;
 pub mod inspector;
 pub(crate) mod issue_view;
 pub(crate) mod line_notes;
+pub mod master_thread;
 pub mod native_menus;
 pub mod popout;
 pub mod pr_detail_view;
@@ -446,7 +447,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     });
 
     let on_threads_page = s.on_threads_page();
-    let needs_conn = s.needs_connection();
     let right_panel_open = s.is_right_panel_open();
     let has_card = active.is_some()
         && !s.is_active_thread_draft_hero()
@@ -467,7 +467,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         let mut th = theme::FastHasher::new();
         dark.hash(&mut th);
         on_threads_page.hash(&mut th);
-        needs_conn.hash(&mut th);
         show_labels.hash(&mut th);
         show_script_name.hash(&mut th);
         has_card.hash(&mut th);
@@ -513,7 +512,6 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
             .tab_stop(k)
             .label("Open command palette")
             .h(CONTROL_H_TOOLBAR)
-            .mr(if on_threads_page && !needs_conn { 6.0 } else { 0.0 })
             .px(8.0)
             .gap(6.0)
             .radius(k.radius.sm)
@@ -593,7 +591,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
         });
         let trailing_group = row()
             .shrink_by(0.0)
-            .gap(2.0)
+            .gap(4.0)
             .center_y()
             .child(icon_tooltip(
                 palette_trigger,
@@ -653,6 +651,9 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .or_else(|| tip.anchor_key.strip_prefix("side-chat-add/"))
         .or_else(|| tip.anchor_key.strip_prefix("side-chat-delete/"))
         && s.active_right_panel_side_chat_id() != Some(tid)
+        && !(tip.anchor_key.starts_with("side-chat-model-trigger/")
+            && s.is_master_chatbox_visible()
+            && s.is_master_thread(tid))
     {
         return;
     }
@@ -684,6 +685,11 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         if !valid_state {
             return;
         }
+    }
+    if (tip.anchor_key.starts_with("master-chatbox-") || tip.anchor_key == "master-scroll-bottom")
+        && !s.is_master_chatbox_visible()
+    {
+        return;
     }
     if tip.anchor_key.starts_with("pr-page/") && s.active_tab != WorkspaceTab::PullRequests {
         return;
@@ -1245,14 +1251,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // squeezing the main chat thread column below 460px.
     const MIN_STAGE_W: f32 = 460.0;
     let [rail_left, rail_right] = rail::sides(s);
-    let show_rail_div = rail_left > 0.0 && s.is_thread_list_visible();
+    let show_sidebar = on_threads && !s.needs_connection();
+    let show_rail_div = rail_left > 0.0 && show_sidebar && s.is_thread_list_visible();
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
     // Fit a copy so the saved width returns when the window grows. Above 1000pt,
     // give the list the extra room while keeping 700pt for the rail and workspace.
     let mut sidebar = s.sidebar;
     let limit = (win_w * 0.30).max(220.0).max(win_w - 700.0);
     sidebar.set_width(sidebar.width().min(limit));
-    let list_w = if s.is_thread_list_visible() { sidebar.width() } else { 0.0 };
+    let list_w = if show_sidebar && s.is_thread_list_visible() {
+        sidebar.width()
+    } else {
+        0.0
+    };
     // What the user's own layout puts around the page, which has a margin of its own.
     let margin = if list_w > 0.0 { 8.0 } else { 16.0 };
     let taken = custom::place::taken(
@@ -1343,7 +1354,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .background(Some(c.bg_base))
         .toolbar(build_toolbar(s, win_w - left_w - right_w, &k))
         .titlebar_inset((cx.titlebar_inset() - shell_left).max(0.0));
-    if on_threads && !s.needs_connection() {
+    if show_sidebar {
         split = split
             .sidebar(
                 &sidebar,
@@ -1486,6 +1497,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     custom::place::floating(s, &taken, &k, &mut layer);
+    let master_bottom = if !s.is_master_chatbox_visible()
+        && on_threads
+        && s.terminal_host() == Some(crate::app::TerminalHost::Drawer)
+    {
+        taken.bottom + AppState::terminal_drawer_fit(s.terminal_drawer_h, win_h)
+    } else {
+        taken.bottom
+    };
+    master_thread::mount_master_chatbox(
+        s,
+        (win_w, win_h),
+        rail_left,
+        rail_right,
+        toolbar_h,
+        master_bottom,
+        list_w > 0.0,
+        &k,
+        &mut layer,
+    );
     sidebar::mount_pr_hover_card(s, &k, &mut layer);
     timeline::mount_pr_link_hover_card(s, &k, &mut layer);
     timeline::mount_selection_quote_toolbar(s, selection_anchor, win_w, win_h, &k, &mut layer);

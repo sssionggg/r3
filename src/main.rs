@@ -75,6 +75,7 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     dirty |= s.poll_other_servers(tx);
     dirty |= s.recaps.poll_share();
     dirty |= s.poll_scratch();
+    dirty |= s.poll_master_thread();
     dirty |= s.poll_workspace_snapshot_refreshes();
     dirty |= s.poll_speech();
     dirty |= s.poll_esc_stop(std::time::Instant::now(), tx);

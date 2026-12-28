@@ -71,12 +71,25 @@ fn name_so_far(json: &str) -> String {
 /// Opens the block r3 adds to a message for the agent, which the timeline doesn't show.
 pub const CONTEXT_OPEN: &str = "<r3_ui_context>";
 pub const CONTEXT_CLOSE: &str = "</r3_ui_context>";
+/// Opens the hidden workspace snapshot r3 appends for the Master Thread orchestrator.
+pub const MASTER_CONTEXT_OPEN: &str = "<r3_master_context>";
+pub const MASTER_CONTEXT_CLOSE: &str = "</r3_master_context>";
 
 /// `text` without what r3 added for the agent, which is always at the end.
-pub fn strip_context(text: &str) -> &str {
-    match text.find(CONTEXT_OPEN) {
-        Some(at) if text.trim_end().ends_with(CONTEXT_CLOSE) => text[..at].trim_end(),
-        _ => text,
+pub fn strip_context(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_end();
+        let next = if trimmed.ends_with(CONTEXT_CLOSE) {
+            trimmed.rfind(CONTEXT_OPEN).map(|at| trimmed[..at].trim_end())
+        } else if trimmed.ends_with(MASTER_CONTEXT_CLOSE) {
+            trimmed.rfind(MASTER_CONTEXT_OPEN).map(|at| trimmed[..at].trim_end())
+        } else {
+            None
+        };
+        match next {
+            Some(stripped) => text = stripped,
+            None => return text,
+        }
     }
 }
 
@@ -138,8 +151,16 @@ mod tests {
     fn the_agents_context_is_not_the_users_words() {
         let sent = format!("Make it warm\n\n{CONTEXT_OPEN}\nlots\n{CONTEXT_CLOSE}");
         assert_eq!(strip_context(&sent), "Make it warm");
+        let master = format!("Rank my threads\n\n{MASTER_CONTEXT_OPEN}\n4 active\n{MASTER_CONTEXT_CLOSE}");
+        assert_eq!(strip_context(&master), "Rank my threads");
+        let both = format!(
+            "Make it warm\n\n{CONTEXT_OPEN}\nui\n{CONTEXT_CLOSE}\n\n{MASTER_CONTEXT_OPEN}\nmaster\n{MASTER_CONTEXT_CLOSE}"
+        );
+        assert_eq!(strip_context(&both), "Make it warm");
         assert_eq!(strip_context("plain"), "plain");
         let about = format!("What is {CONTEXT_OPEN} for?");
         assert_eq!(strip_context(&about), about);
+        let about_master = format!("Explain {MASTER_CONTEXT_OPEN} tags");
+        assert_eq!(strip_context(&about_master), about_master);
     }
 }

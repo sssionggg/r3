@@ -526,6 +526,12 @@ pub struct PersistedState {
     /// Schema migration version for one-time legacy -> `environment_catalog` migration.
     #[serde(default)]
     pub catalog_migration_version: u32,
+    /// Designated Master Thread ID per server environment (`environment_id` -> `thread_id`).
+    #[serde(default)]
+    pub master_threads: HashMap<String, String>,
+    /// User-resized width and height `(w, h)` for the floating Master chatbox.
+    #[serde(default)]
+    pub master_chatbox_size: Option<(f32, f32)>,
 }
 
 impl fmt::Debug for PersistedState {
@@ -589,6 +595,8 @@ impl Default for PersistedState {
             environments_view_mode: EnvironmentsViewMode::Map,
             excluded_sidebar_environments: Vec::new(),
             catalog_migration_version: 0,
+            master_threads: HashMap::new(),
+            master_chatbox_size: None,
         }
     }
 }
@@ -1893,6 +1901,8 @@ mod tests {
             environments_view_mode: EnvironmentsViewMode::Map,
             excluded_sidebar_environments: Vec::new(),
             catalog_migration_version: 0,
+            master_threads: HashMap::from([("env-1".to_owned(), "thr-master-1".to_owned())]),
+            master_chatbox_size: Some((460.0, 580.0)),
         };
 
         save_state_to(&path, &state).expect("write private state");
@@ -1901,6 +1911,11 @@ mod tests {
             loaded.pr_thread_memory.get("acme/t3code#42").map(String::as_str),
             Some("thr-42")
         );
+        assert_eq!(
+            loaded.master_threads.get("env-1").map(String::as_str),
+            Some("thr-master-1")
+        );
+        assert_eq!(loaded.master_chatbox_size, Some((460.0, 580.0)));
         assert_eq!(loaded.pr_thread_memory_version, 2);
         assert_eq!(loaded.saved_environments.len(), 1);
         assert!(loaded.saved_environments[0].paired_over_https);

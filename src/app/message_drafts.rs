@@ -138,7 +138,9 @@ impl AppState {
 
     /// Puts what the open thread's composer holds away for when the thread opens again.
     pub(super) fn stow_composer(&mut self) {
-        self.stop_dictation();
+        if !self.dictating_master() {
+            self.stop_dictation();
+        }
         self.close_diff_note();
         self.leave_queued_edit();
         let Some(thread_id) = self.selected_thread.clone() else {
@@ -177,7 +179,7 @@ impl AppState {
     }
 
     /// Rebuilds the composer's side of attachments the server already holds.
-    fn uploaded_attachments(&self, sent: &[ChatAttachmentSummary]) -> Vec<ComposerAttachment> {
+    pub(super) fn uploaded_attachments(&self, sent: &[ChatAttachmentSummary]) -> Vec<ComposerAttachment> {
         sent.iter()
             .map(|a| ComposerAttachment {
                 local_id: a.id.clone(),
@@ -199,6 +201,7 @@ impl AppState {
     ) -> Option<&mut ComposerAttachment> {
         self.composer_attachments
             .iter_mut()
+            .chain(self.master.attachments.iter_mut())
             .chain(self.composer_stashes.iter_mut().flat_map(|s| &mut s.content.attachments))
             .chain(self.composer_aside.iter_mut().flat_map(|c| &mut c.attachments))
             .chain(self.returned_messages.values_mut().flat_map(|c| &mut c.attachments))
@@ -216,8 +219,11 @@ impl AppState {
     ) {
         let own_words = crate::custom::fences::strip_context(&draft.text).to_owned();
         if own_words != draft.text {
-            // The agent never got what r3 added, so it goes along the next time.
-            self.custom.forget_told(thread_id);
+            // Only reset UI-customization prompt memory when `<r3_ui_context>` was actually
+            // attached (Master's `<r3_master_context>` is independent).
+            if draft.text.contains(crate::custom::fences::CONTEXT_OPEN) {
+                self.custom.forget_told(thread_id);
+            }
             // It is to ask for a change again when it is sent again.
             let asked = crate::custom::guide::is_request(&draft.text);
             draft.text = if asked { format!("/ui {own_words}") } else { own_words };
@@ -233,6 +239,23 @@ impl AppState {
                 *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
                 composer.focused = focused;
                 self.active_right_panel_side_chat_id() == Some(thread_id)
+            }
+            ComposerKind::Master => {
+                let below = crate::composer_md::to_markdown(&self.master.input);
+                let focused = self.master.input.focused;
+                self.master.input =
+                    crate::composer_md::new_edit(&text_above(draft.text, &below));
+                self.master.input.focused = focused;
+                if !draft.attachments.is_empty() {
+                    let files = self.uploaded_attachments(&draft.attachments);
+                    self.master.attachments.splice(..0, files);
+                }
+                for ctx in draft.context_threads {
+                    if !self.master.attached_threads.iter().any(|(_, id, _)| *id == ctx.1) {
+                        self.master.attached_threads.push(ctx);
+                    }
+                }
+                self.is_master_surface_visible() || self.is_master_popout_open()
             }
             ComposerKind::Popout
                 if self.popout_threads.get(thread_id).is_some_and(|h| !h.is_closed()) =>

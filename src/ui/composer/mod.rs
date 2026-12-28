@@ -4,6 +4,7 @@ mod model_picker;
 mod popovers;
 
 pub use model_picker::{handle_model_picker_shortcut, side_chat_model_picker_popover};
+pub(crate) use popovers::render_run_stop;
 
 pub(super) use model_picker::*;
 use popovers::*;
@@ -53,7 +54,7 @@ pub(crate) fn attach_composer_file_drop(el: El) -> El {
 
 /// The round buttons at the end of a composer.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RoundAction {
+pub(crate) enum RoundAction {
     /// Bright, for when there is something to send.
     Send,
     /// The same button with nothing to send.
@@ -64,7 +65,7 @@ enum RoundAction {
 }
 
 impl RoundAction {
-    fn of(can_send: bool, stops: bool) -> Self {
+    pub(crate) fn of(can_send: bool, stops: bool) -> Self {
         match (stops, can_send) {
             (true, _) => Self::Stop,
             (false, true) => Self::Send,
@@ -80,7 +81,7 @@ const ICON_TOOL: f32 = 32.0;
 const PLAN_ROOM: f32 = 64.0;
 const PERMISSION_ROOM: f32 = 102.0;
 
-fn round_action_icon_btn<M>(
+pub(crate) fn round_action_icon_btn<M>(
     key: impl Into<String>,
     action: RoundAction,
     glyph: &'static rune::Icon,
@@ -294,18 +295,18 @@ fn with_disabled_hint(input: El, hint: Option<&'static str>, k: &Kit) -> El {
     )
 }
 
-/// Whether the main chat and a chat in the right panel can both be typed into, so that which one
-/// has the keyboard has to be plain to see.
+/// Whether the main chat and a chat in the right panel or Master drawer can both be typed into,
+/// so that which one has the keyboard has to be plain to see.
 fn has_two_composers(s: &AppState) -> bool {
     s.is_chat_composer_mounted()
-        && s
-            .active_right_panel_thread_id()
-            .is_some_and(|id| s.is_editable_side_chat_thread(id))
+        && (s.is_master_chatbox_visible()
+            || s.active_right_panel_thread_id()
+                .is_some_and(|id| s.is_editable_side_chat_thread(id)))
 }
 
 /// How a composer's card says that it has the keyboard.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Rim {
+pub(crate) enum Rim {
     Rest,
     /// The only place to type: a soft glow is enough.
     Focused,
@@ -314,7 +315,7 @@ enum Rim {
 }
 
 impl Rim {
-    fn of(focused: bool, two: bool) -> Self {
+    pub(crate) fn of(focused: bool, two: bool) -> Self {
         match (focused, two) {
             (false, _) => Self::Rest,
             (true, false) => Self::Focused,
@@ -324,7 +325,7 @@ impl Rim {
 }
 
 /// The card that is typed into, in the main chat, a side chat or a window of its own.
-fn typing_card(key: impl Into<String>, rim: Rim, k: &Kit) -> El {
+pub(crate) fn typing_card(key: impl Into<String>, rim: Rim, k: &Kit) -> El {
     let c = &k.c;
     let card = col()
         .key(key.into())
@@ -367,7 +368,7 @@ fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32
     REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
 }
 
-fn render_attachment_chip(
+pub(crate) fn render_attachment_chip(
     att: &ComposerAttachment, can_operate: bool, popout: Option<&str>, k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -381,7 +382,9 @@ fn render_attachment_chip(
         c.border_weak
     };
 
-    if popout.is_none() && att.is_image()
+    let show_thumb_tile =
+        popout.is_none() || popout == Some(crate::app::MASTER_ATTACHMENT_TARGET);
+    if show_thumb_tile && att.is_image()
         && let Some(img) = att.preview.as_ref()
     {
         let open_id = att.local_id.clone();
@@ -447,6 +450,7 @@ fn render_attachment_chip(
                 );
             }
             let local_id = att.local_id.clone();
+            let rm_target = popout.map(str::to_owned);
             tile = tile.child(
                 overlay_btn(
                     format!("att-remove/{}", att.local_id),
@@ -454,7 +458,9 @@ fn render_attachment_chip(
                     42.0,
                     &ICON_CLOSE,
                 )
-                .on_press(move |s: &mut AppState| s.remove_composer_attachment(&local_id)),
+                .on_press(move |s: &mut AppState| {
+                    s.remove_attachment_from(rm_target.as_deref(), &local_id);
+                }),
             );
         }
 
@@ -631,12 +637,14 @@ fn composer_status(s: &AppState, k: &Kit) -> El {
     status
 }
 
-fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El {
+pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El {
     let c = &k.c;
-    let active = match side {
+    let synthetic_master =
+        (side == Some(crate::app::MASTER_MODEL_TARGET)).then(|| s.master_synthetic_shell());
+    let active = synthetic_master.as_ref().or_else(|| match side {
         Some(id) => s.thread_by_id(id),
         None => s.active_thread(),
-    };
+    });
     let Some(thread) = active else {
         return Button::new("Choose project…")
             .variant(ButtonVariant::Outline)
@@ -756,7 +764,7 @@ fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El 
     )
 }
 
-fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
+pub(crate) fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
     let c = &k.c;
     let target = side.map(str::to_owned);
     let key = side.map_or_else(
@@ -795,7 +803,12 @@ fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if let Some(id) = target.as_deref() {
                     s.toggle_thread_interaction_mode(id);
-                    tx.focus(format!("side-chat-input/{id}"), false);
+                    if s.is_master_model_picker_target(id) {
+                        s.master.input.focused = true;
+                        tx.focus(s.master_input_key_for(tx), false);
+                    } else {
+                        tx.focus(format!("side-chat-input/{id}"), false);
+                    }
                 } else {
                     s.toggle_interaction_mode();
                     tx.focus("composer-input", false);
@@ -1158,6 +1171,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         show_run_controls.hash(&mut vh);
         has_text.hash(&mut vh);
         s.speech_listening.hash(&mut vh);
+        s.dictating_master().hash(&mut vh);
         if s.speech_listening {
             s.speech_level.to_bits().hash(&mut vh);
         }
@@ -1257,7 +1271,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             .center_y()
             .child(attach_btn);
 
-        if cfg!(target_os = "macos") && s.speech_listening {
+        if cfg!(target_os = "macos") && s.speech_listening && !s.dictating_master() {
             tools = tools.child(voice_listening_pill(
                 "composer-mic-btn",
                 s.speech_level,

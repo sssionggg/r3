@@ -1702,6 +1702,7 @@ pub(super) fn worker_loop(
                         attachments,
                         context_threads,
                         link_pr,
+                        background,
                     } = *req;
                     let strategy = build_launch_workspace_strategy(
                         use_worktree,
@@ -1773,6 +1774,7 @@ pub(super) fn worker_loop(
                         PendingRpc::LaunchThread {
                             requested_thread_id: thread_id,
                             link_pr: link_pr.map(Box::new),
+                            background,
                         },
                         &sink,
                     );

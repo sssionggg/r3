@@ -488,7 +488,7 @@ pub(super) fn render_thread_handoff_banner(
 
 /// A Stop that the agent has not finished, with Force stop once it doesn't answer,
 /// or a Stop prompt when background work refused the latest message/run.
-pub(super) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
+pub(crate) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
     let c = &k.c;
     let Some(stop) = s.run_stop(thread_id) else {
         let blocked = s

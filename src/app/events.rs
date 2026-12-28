@@ -136,11 +136,13 @@ impl AppState {
         }
     }
 
-    /// Whether a window has the thread's conversation in it: its own, a side chat's tab, or the
-    /// main one.
+    /// Whether a window has the thread's conversation in it: its own, a side chat's tab, the
+    /// Master chatbox, or the main one.
     pub(super) fn is_conversation_open(&self, thread_id: &str) -> bool {
         self.selected_thread.as_deref() == Some(thread_id)
             || self.popout_threads.contains_key(thread_id)
+            || ((self.is_master_chatbox_visible() || self.is_master_popout_open())
+                && self.is_master_thread(thread_id))
             || self.right_panel_by_thread.values().flat_map(|panel| &panel.surfaces).any(|surface| {
                 matches!(
                     &surface.kind,
@@ -312,6 +314,12 @@ impl AppState {
                 open_tids.push(tid.clone());
             }
         }
+        if (self.is_master_chatbox_visible() || self.is_master_popout_open())
+            && let Some(mtid) = self.master_thread_id()
+            && !open_tids.iter().any(|existing| existing == mtid)
+        {
+            open_tids.push(mtid.to_owned());
+        }
         for panel in self.right_panel_by_thread.values() {
             for surface in &panel.surfaces {
                 if let super::RightPanelSurfaceKind::SideChat { thread_id, .. }
@@ -443,6 +451,17 @@ impl AppState {
                 !self.timelines.contains_key(tid)
                     && (!skip_loading_and_drafts || !self.loading_threads.contains(tid))
             });
+        let master_target = self
+            .is_master_surface_visible()
+            .then(|| self.master_thread_id().map(str::to_owned))
+            .flatten()
+            .filter(|tid| {
+                self.selected_thread.as_deref() != Some(tid.as_str())
+                    && side_missing.as_deref() != Some(tid.as_str())
+                    && (!skip_loading_and_drafts
+                        || (!self.timelines.contains_key(tid)
+                            && !self.loading_threads.contains(tid)))
+            });
         if let Some(bridge) = self.bridge.as_ref() {
             if let Some(tid) = sel_missing {
                 self.loading_threads.insert(tid.clone());
@@ -455,6 +474,9 @@ impl AppState {
                     after_sequence: None,
                 });
             }
+        }
+        if let Some(mtid) = master_target {
+            self.subscribe_side_thread(&mtid, false);
         }
     }
 
@@ -1375,6 +1397,12 @@ impl AppState {
                 });
             }
             ClientEvent::ScratchProjectResolved { request_id, result } => {
+                if self.handle_master_scratch_resolved(
+                    &request_id,
+                    result.as_deref().map_err(String::as_str),
+                ) {
+                    return;
+                }
                 if let Some(pending) = &mut self.pending_scratch
                     && pending.request_id == request_id
                 {
@@ -1721,8 +1749,15 @@ impl AppState {
                     .as_deref()
                     .is_some_and(|id| self.all_threads_iter().any(|t| t.id == id && t.is_listed()));
                 if !still_exists {
-                    self.selected_thread =
-                        pick_initial_thread(&self.threads).map(|t| t.id.clone());
+                    let non_master: Vec<_> = self
+                        .threads
+                        .iter()
+                        .filter(|t| !self.is_master_thread(&t.id))
+                        .cloned()
+                        .collect();
+                    self.selected_thread = pick_initial_thread(&non_master)
+                        .map(|t| t.id.clone())
+                        .or_else(|| pick_initial_thread(&self.threads).map(|t| t.id.clone()));
                     self.show_kept_draft();
                 }
                 if let Some(pending) = self.pending_open_thread.take()
@@ -1972,6 +2007,7 @@ impl AppState {
                 self.composer_drafts.popouts.remove(&thread_id);
                 self.popout_composers.remove(&thread_id);
                 self.forget_side_chat(&thread_id);
+                self.forget_master_thread_if_removed(&thread_id);
                 self.sync_right_panel_pane();
                 if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
                     self.leave_removed_thread();
@@ -2028,6 +2064,11 @@ impl AppState {
                         items.retain(|it| !it.id().starts_with("local-"));
                     }
                     if let Some(launch) = self.in_flight_launches.remove(&tid) {
+                        if launch.draft.composer == crate::client::ComposerKind::Master {
+                            self.cleanup_failed_master_launch(&tid);
+                            self.give_back_message(&tid, launch.draft, error);
+                            return;
+                        }
                         if let Some((previous, optimistic)) = launch.restore_title
                             && let Some(thr) = self.threads.iter_mut().find(|t| t.id == tid)
                             && thr.title == optimistic
@@ -4124,6 +4165,7 @@ impl AppState {
                 self.last_connected_server_key = None;
                 self.reset_recaps();
                 self.reset_scratch();
+                self.reset_master_transient();
                 self.reset_runtime_requests();
                 self.pending_guest_share = None;
                 self.revoking_guest_shares.clear();

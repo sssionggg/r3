@@ -197,6 +197,7 @@ pub(super) enum PendingRpc {
     LaunchThread {
         requested_thread_id: Option<String>,
         link_pr: Option<Box<ResolvedThreadPr>>,
+        background: bool,
     },
     SendMessage {
         thread_id: String,

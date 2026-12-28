@@ -293,6 +293,10 @@ pub(super) fn render_picker_footer(
             pill_segment(format!("{kp}{key}"), label, checked, leading, k).on_press(
                 move |s: &mut AppState| {
                     let cur_bool = match target_owned.as_deref() {
+                        Some(tid) if tid == crate::app::MASTER_MODEL_TARGET => s
+                            .master_model_selection()
+                            .option_bool(&opt_id)
+                            .unwrap_or(default_val),
                         Some(tid) => s
                             .thread_by_id(tid)
                             .and_then(|t| t.model_selection.option_bool(&opt_id))
@@ -582,10 +586,16 @@ fn apply_model_choice(
         return;
     };
     s.set_thread_model(&id, choice.clone());
-    if s.thread_by_id(&id).is_some_and(|t| {
-        t.model_selection.model == choice.model
-            && t.model_selection.provider_label() == choice.provider_label()
-    }) {
+    let applied = if id == crate::app::MASTER_MODEL_TARGET {
+        let sel = s.master_model_selection();
+        sel.model == choice.model && sel.provider_label() == choice.provider_label()
+    } else {
+        s.thread_by_id(&id).is_some_and(|t| {
+            t.model_selection.model == choice.model
+                && t.model_selection.provider_label() == choice.provider_label()
+        })
+    };
+    if applied {
         s.close_model_picker(tx);
     }
 }
@@ -1275,9 +1285,11 @@ pub(super) fn render_model_picker_popover(
                 if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
                     if let Some(ref stid) = dismiss_side_tid {
                         let trigger_key = format!("side-chat-model-trigger/{stid}");
-                        if !tx.is_hovered(&trigger_key) {
+                        let perm_key = format!("side-chat-perm/{stid}");
+                        if !tx.is_hovered(&trigger_key) && !tx.is_hovered(&perm_key) {
                             s.side_chat_model_picker_thread = None;
                             s.model_picker_search.focused = false;
+                            s.model_picker_permissions_open = false;
                         }
                     } else if !tx.is_hovered("composer-model-picker")
                         && !tx.is_hovered("composer-runtime-mode")
@@ -1305,9 +1317,14 @@ pub(super) fn render_model_picker_popover(
         .child(footer_pane)
 }
 
-/// Shared 3-pane Model + Thinking Level + Speed + Permissions popover for Side Chat panes.
+/// Shared 3-pane Model + Thinking Level + Speed + Permissions popover for Side Chat panes and Master.
 pub fn side_chat_model_picker_popover(s: &AppState, side_thread_id: &str, k: &Kit) -> El {
-    let side_thr = s.thread_by_id(side_thread_id).or_else(|| s.active_thread());
+    let synthetic = (side_thread_id == crate::app::MASTER_MODEL_TARGET)
+        .then(|| s.master_synthetic_shell());
+    let side_thr = synthetic
+        .as_ref()
+        .or_else(|| s.thread_by_id(side_thread_id))
+        .or_else(|| s.active_thread());
     let option_descriptors = s.model_option_descriptors_for_thread(side_thr);
     render_model_picker_popover(
         s,
