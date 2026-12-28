@@ -831,7 +831,7 @@ pub const SCENES: &[SceneEntry] = &[
         s.close_diff_note();
         preview_diff_note(s, 1, 1, 10, "Move this to a module of its own.");
         s.close_diff_note();
-        s.composer = composer_md::new_rich_edit("Please go through these before we merge.");
+        s.composer = composer_md::new_edit("Please go through these before we merge.");
         s.submit_composer();
     }),
     ("open-file", |s| {
@@ -865,7 +865,7 @@ pub const SCENES: &[SceneEntry] = &[
     ("card-prs-scroll", |s| {
         preview_setup(s, true);
         s.thread_workspace_card_open = true;
-        s.composer = composer_md::new_rich_edit(
+        s.composer = composer_md::new_edit(
             "## Check allocator PRs\n- Verify **zero-copy** path in `queue.rs` and *latency*\n```\nlet cap = batch.len().min(64);\n```",
         );
         s.composer.focused = true;
@@ -879,6 +879,20 @@ pub const SCENES: &[SceneEntry] = &[
             }
         }
         s.threads.push(side_chat_thread("sc-preview-1", "proj-t3code", &parent_tid, "Address PR 115 Feedback", "", "2026-12-18T03:15:00Z"));
+    }),
+    ("composer-markdown", |s| {
+        preview_workspace(s, true);
+        s.composer = composer_md::new_edit(
+            "`code` at col 0 & **bold** *italic*\n## Heading with `pill` & [docs](https://t3.codes)\n- Verify ~~old path~~ new\n> Quoted note with `inline`\n```rust\nlet cap = batch.len().min(64);\n```\n~~a~~ this is nice",
+        );
+        s.composer.focused = true;
+    }),
+    ("composer-markdown-light", |s| {
+        preview_workspace(s, false);
+        s.composer = composer_md::new_edit(
+            "`code` at col 0 & **bold** *italic*\n## Heading with `pill` & [docs](https://t3.codes)\n- Verify ~~old path~~ new\n> Quoted note with `inline`\n```rust\nlet cap = batch.len().min(64);\n```\n~~a~~ this is nice",
+        );
+        s.composer.focused = true;
     }),
     ("side-chat", |s| {
         preview_workspace(s, true);
@@ -1079,9 +1093,9 @@ pub const SCENES: &[SceneEntry] = &[
     ("composer-dense", |s| {
         preview_workspace(s, true);
         s.sidebar = PaneState::new(420.0);
-        s.composer = composer_md::new_rich_edit("Follow up on the release notes");
+        s.composer = composer_md::new_edit("Follow up on the release notes");
         s.stash_current_composer_draft();
-        s.composer = composer_md::new_rich_edit("Review these changes too");
+        s.composer = composer_md::new_edit("Review these changes too");
         if let Some(thread) = s.active_thread_mut() {
             thread.runtime_mode = "approval-required".to_owned();
             thread.interaction_mode = "plan".to_owned();

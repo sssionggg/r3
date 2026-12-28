@@ -1565,7 +1565,7 @@ fn pending_question_digit_and_option_digit_shortcuts_select_options() {
             .is_none()
     );
     rt.ime(rune::Ime::Preedit(String::new(), None, vec![]));
-    rt.update(|s, _| s.composer = crate::composer_md::new_rich_edit(""));
+    rt.update(|s, _| s.composer = crate::composer_md::new_edit(""));
     settle(&mut rt);
 
     // Focused in main composer without IME: physical Option+5 (`[` on German Mac) selects option 5
@@ -1710,7 +1710,7 @@ fn popout_approval_is_isolated_from_main_window_modals_and_input() {
 fn unsaved_work_guards_tasks_git_notes_partial_answers_and_direct_quit() {
     let (mut state, _sent) = live();
     state.persisted.quit_confirmation_mode = crate::storage::QuitConfirmationMode::Direct;
-    state.composer = crate::composer_md::new_rich_edit("unsent draft");
+    state.composer = crate::composer_md::new_edit("unsent draft");
     assert_ne!(
         state.quit_mode(),
         crate::storage::QuitConfirmationMode::Direct,
@@ -1734,7 +1734,7 @@ fn unsaved_work_guards_tasks_git_notes_partial_answers_and_direct_quit() {
 #[test]
 fn pr_prefill_stashes_existing_draft_and_merge_confirm_invalidates_on_head_change() {
     let (mut state, _sent) = live();
-    state.composer = crate::composer_md::new_rich_edit("my careful reply");
+    state.composer = crate::composer_md::new_edit("my careful reply");
     state.prefill_composer("Fix CI on PR #42".to_owned());
     assert_eq!(&*state.composer.text, "Fix CI on PR #42");
     assert_eq!(state.composer_stashes.len(), 1);
@@ -1883,7 +1883,7 @@ fn move_thread_workspace_and_worktree_ahead_and_branding() {
     state.new_thread_worktree = true;
     state.start_new_draft_thread_for_project(Some(dest_project.id.clone()), false);
     commands(&sent);
-    state.composer = crate::composer_md::new_rich_edit("Start building");
+    state.composer = crate::composer_md::new_edit("Start building");
     state.maybe_prepare_worktree_ahead();
     assert!(
         commands(&sent).iter().any(|c| matches!(

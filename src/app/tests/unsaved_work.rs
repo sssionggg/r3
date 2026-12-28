@@ -561,7 +561,7 @@ fn disconnect_prompts_for_each_kind_of_unsaved_work() {
             write(s, "draft");
             s.select_thread(OTHER.into());
         },
-        |s| *s.side_chat_composer_mut("side") = crate::composer_md::new_rich_edit("reply"),
+        |s| *s.side_chat_composer_mut("side") = crate::composer_md::new_edit("reply"),
         |s| s.composer_attachments.push(attachment("log", ComposerAttachmentStatus::Uploading)),
         |s| s.composer_citations.push(citation()),
         |s| s.pr_reply = rune::TextEdit::new("reply"),

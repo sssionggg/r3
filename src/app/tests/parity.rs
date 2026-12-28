@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
+use super::harness::command;
 use super::*;
 use crate::client::{ClientCommand, ComposerKind};
-use crate::composer_md::{new_rich_edit, to_markdown};
+use crate::composer_md::{new_edit, to_markdown};
 use crate::ui::popout::{popout_thread_view, popout_window_key};
 use rune::{ClipboardContent, ClipboardImage};
 use std::path::PathBuf;
@@ -80,7 +81,7 @@ fn popout_keeps_rich_text_and_files_and_only_mounts_nearby_turns() {
     state
         .timelines
         .insert(OTHER.into(), (0..160).map(user).collect::<Vec<_>>());
-    state.composer = new_rich_edit("Main draft");
+    state.composer = new_edit("Main draft");
     let mut rt = Runtime::new(
         state,
         popout_thread_view,
@@ -103,7 +104,8 @@ fn popout_keeps_rich_text_and_files_and_only_mounts_nearby_turns() {
     rt.paste_content(ClipboardContent::new("").with_files([PathBuf::from("Cargo.toml")]));
     settle(&mut rt);
     let draft = &rt.state.popout_composers[OTHER];
-    assert!(draft.is_rich());
+    assert!(draft.is_plain());
+    assert_eq!(draft.text, "**Bold**\nnext line");
     assert_eq!(to_markdown(draft), "**Bold**\nnext line");
     assert_eq!(rt.state.popout_attachments(OTHER).len(), 2);
     assert!(rt.state.composer_attachments.is_empty());
@@ -155,7 +157,7 @@ fn a_popout_upload_counts_as_unsaved_and_returns_on_failed_delivery() {
         attachment_id: "uploaded".into(),
     });
     assert!(s.can_send_popout(OTHER));
-    *s.popout_composer_mut(OTHER) = new_rich_edit("**old**\ntext");
+    *s.popout_composer_mut(OTHER) = new_edit("**old**\ntext");
     s.send_popout_message(OTHER);
     let (thread_id, message_id, draft) = sent
         .try_iter()
@@ -172,7 +174,7 @@ fn a_popout_upload_counts_as_unsaved_and_returns_on_failed_delivery() {
     assert_eq!(thread_id, OTHER);
     assert!(matches!(draft.composer, ComposerKind::Popout));
     assert_eq!(draft.attachments[0].id, "uploaded");
-    *s.popout_composer_mut(OTHER) = new_rich_edit("**new**");
+    *s.popout_composer_mut(OTHER) = new_edit("**new**");
     s.apply_event(ClientEvent::MessageDispatchFailed {
         thread_id,
         message_id,
@@ -595,7 +597,7 @@ fn composer_markdown_typing_html_code_paste_unfocused_paste_and_selection_wrap_e
     };
 
     // 1. Exact user scenario: type `` ` ``, paste rich HTML `<code>...</code>` (as copied from
-    //    docs or an r3 message), type `` `? `` and continue typing.
+    //    docs or an r3 message), type `` `? `` and continue typing — raw Markdown stays verbatim.
     type_str(&mut rt, "can we build a service that replicate `");
     rt.paste_content(
         ClipboardContent::new("getRecentPrioritizationFees")
@@ -603,38 +605,234 @@ fn composer_markdown_typing_html_code_paste_unfocused_paste_and_selection_wrap_e
     );
     settle(&mut rt);
     type_str(&mut rt, "`? that will save 500-950 RPS?");
+    assert!(rt.state.composer.is_plain());
     assert_eq!(
         to_markdown(&rt.state.composer),
         "can we build a service that replicate `getRecentPrioritizationFees`? that will save 500-950 RPS?"
     );
 
-    // 2. Selection wrapping with `` ` `` consumes the key and must NOT leave a stale trigger.
+    // 2. Selection wrapping with `` ` `` wraps in raw backticks and keeps inner text selected.
     rt.update(|s, _| {
-        s.composer = new_rich_edit("hello world");
+        s.composer = new_edit("hello world");
         s.composer.focused = true;
         s.composer.set_selection(6, 11);
     });
     settle(&mut rt);
     rt.key(KeyEvent::from(Key::Text("`".to_owned())));
     settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "hello `world`");
     assert_eq!(to_markdown(&rt.state.composer), "hello `world`");
-    assert_eq!(rt.state.composer_md_trigger, None);
+    assert_eq!(rt.state.composer.selected(), "world");
 
-    // 3. Unfocused root paste of semantic HTML `<code>` preserves formatting and disarms the mark.
+    // 3. Unfocused root paste inserts plain text verbatim without WYSIWYG HTML conversion.
     rt.update(|s, tx| {
-        s.composer = new_rich_edit("");
+        s.composer = new_edit("");
         s.composer.focused = false;
         tx.blur();
     });
     settle(&mut rt);
     rt.paste_content(
-        ClipboardContent::new("getRecentPrioritizationFees")
+        ClipboardContent::new("`getRecentPrioritizationFees`")
             .with_html("<code>getRecentPrioritizationFees</code>"),
     );
     settle(&mut rt);
     type_str(&mut rt, "?");
+    assert!(rt.state.composer.is_plain());
     assert_eq!(
         to_markdown(&rt.state.composer),
         "`getRecentPrioritizationFees`?"
     );
+
+    // 4. Typing raw Markdown delimiters (`~~a~~`, fenced blocks, headings) never strips them.
+    rt.update(|s, _| {
+        s.composer = new_edit("");
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    type_str(&mut rt, "```rust");
+    enter(&mut rt, false);
+    type_str(&mut rt, "let x = 1;");
+    enter(&mut rt, false);
+    type_str(&mut rt, "```");
+    enter(&mut rt, true);
+    type_str(&mut rt, "~~a~~ this is nice");
+    assert_eq!(
+        rt.state.composer.text,
+        "```rust\nlet x = 1;\n```\n~~a~~ this is nice"
+    );
+    assert!(rt.state.composer.is_plain());
+}
+
+#[test]
+fn side_chat_and_popout_composers_preserve_raw_markdown_with_shortcuts_and_undo() {
+    let mut state = AppState::new_with_fixtures();
+    state.select_thread(MAIN.into());
+    state.start_side_chat_from_composer(None);
+    let side_tid = state.active_right_panel_thread_id().unwrap().to_owned();
+    let mut rt = workspace(state);
+
+    let side_input = format!("side-chat-input/{side_tid}");
+    click(&mut rt, &side_input);
+    rt.update(|s, _| {
+        let ed = s.side_chat_composer_mut(&side_tid);
+        *ed = new_edit("alpha beta");
+        ed.focused = true;
+        ed.set_selection(0, 5);
+    });
+    settle(&mut rt);
+
+    // ⌘B, ⌘I, ⇧⌘X, ⌘E all wrap/unwrap raw Markdown on the side-chat composer and stay plain.
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.side_chat_composers[&side_tid].text, "**alpha** beta");
+    assert!(rt.state.side_chat_composers[&side_tid].is_plain());
+    command(&mut rt, 'i', false);
+    assert_eq!(
+        rt.state.side_chat_composers[&side_tid].text,
+        "***alpha*** beta"
+    );
+    command(&mut rt, 'x', true);
+    assert_eq!(
+        rt.state.side_chat_composers[&side_tid].text,
+        "***~~alpha~~*** beta"
+    );
+    // ⌘Z undoes the ⇧⌘X wrap atomically and ⇧⌘Z redoes it.
+    command(&mut rt, 'z', false);
+    assert_eq!(
+        rt.state.side_chat_composers[&side_tid].text,
+        "***alpha*** beta"
+    );
+    command(&mut rt, 'z', true);
+    assert_eq!(
+        rt.state.side_chat_composers[&side_tid].text,
+        "***~~alpha~~*** beta"
+    );
+    command(&mut rt, 'e', false);
+    assert_eq!(
+        rt.state.side_chat_composers[&side_tid].text,
+        "***~~`alpha`~~*** beta"
+    );
+
+    // Popout composer also wraps raw Markdown on formatting shortcuts, supports ⌘↩ send, and
+    // puts `*` outside `` `check` `` (`*`check`*`) instead of literal asterisks inside code.
+    let mut pop_state = AppState::new_with_fixtures();
+    pop_state.select_thread(MAIN.into());
+    *pop_state.popout_composer_mut(OTHER) = new_edit("check ~~old~~");
+    let mut pop_rt = Runtime::new(
+        pop_state,
+        popout_thread_view,
+        (840.0, 690.0),
+        Env::new(true, 1.0),
+    );
+    pop_rt.set_window_key(Some(&popout_window_key(OTHER)));
+    settle(&mut pop_rt);
+    let pop_input = format!("popout-input/{OTHER}");
+    click(&mut pop_rt, &pop_input);
+    pop_rt.update(|s, _| {
+        let ed = s.popout_composer_mut(OTHER);
+        ed.set_selection(0, 5);
+        ed.focused = true;
+    });
+    settle(&mut pop_rt);
+    command(&mut pop_rt, 'e', false);
+    assert_eq!(pop_rt.state.popout_composers[OTHER].text, "`check` ~~old~~");
+    assert!(pop_rt.state.popout_composers[OTHER].is_plain());
+    command(&mut pop_rt, 'i', false);
+    assert_eq!(
+        pop_rt.state.popout_composers[OTHER].text,
+        "*`check`* ~~old~~"
+    );
+    command(&mut pop_rt, 'z', false);
+    assert_eq!(pop_rt.state.popout_composers[OTHER].text, "`check` ~~old~~");
+
+    // Enter with a selection inside an unclosed fence replaces with `\n` instead of sending, and
+    // Tab inside a fence inserts `\t` without blurring the popout composer.
+    pop_rt.update(|s, _| {
+        let ed = s.popout_composer_mut(OTHER);
+        *ed = new_edit("```rust\nlet x = 1;\n");
+        let s_pos = ed.text.find("x = 1").unwrap();
+        ed.set_selection(s_pos, s_pos + 5);
+        ed.focused = true;
+    });
+    settle(&mut pop_rt);
+    enter(&mut pop_rt, false);
+    assert_eq!(pop_rt.state.popout_composers[OTHER].text, "```rust\nlet \n;\n");
+    pop_rt.key(KeyEvent::from(Key::Tab));
+    settle(&mut pop_rt);
+    assert!(pop_rt.state.popout_composers[OTHER].focused);
+    assert_eq!(
+        pop_rt.state.popout_composers[OTHER].text,
+        "```rust\nlet \n\t;\n"
+    );
+}
+
+#[test]
+fn main_composer_fenced_triggers_history_shortcuts_tab_and_html_only_paste() {
+    let mut state = AppState::new_with_fixtures();
+    state.select_thread(MAIN.into());
+    let mut rt = workspace(state);
+    click(&mut rt, "composer-input");
+
+    // 1. Inside a fenced code block, `#` / `$` / `@` must NOT open the trigger menu or hijack Enter.
+    rt.update(|s, _| {
+        s.composer = new_edit("```rust\n#");
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    enter(&mut rt, false);
+    assert_eq!(rt.state.composer.text, "```rust\n#\n");
+
+    // 2. Selecting a trigger token (`$foo`) suppresses the menu so ⌘E wraps instead of stalling.
+    rt.update(|s, _| {
+        s.composer = new_edit("$foo");
+        s.composer.set_selection(0, 4);
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    assert!(rt.state.detect_composer_trigger().is_none());
+    command(&mut rt, 'e', false);
+    assert_eq!(rt.state.composer.text, "`$foo`");
+
+    // 3. Recalling a prompt from history, editing it with ⌘B, then pressing Down must NOT wipe it.
+    rt.update(|s, _| {
+        s.prompt_history.push("keep this prompt".to_owned());
+        s.composer = new_edit("");
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Up));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "keep this prompt");
+    rt.update(|s, _| {
+        s.composer.set_selection(0, 4);
+    });
+    settle(&mut rt);
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.composer.text, "**keep** this prompt");
+    assert!(rt.state.prompt_history_cursor.is_none());
+    rt.key(KeyEvent::from(Key::Down));
+    settle(&mut rt);
+    assert_eq!(rt.state.composer.text, "**keep** this prompt");
+
+    // 4. HTML-only clipboard paste extracts plain text instead of silently disappearing.
+    rt.update(|s, _| {
+        s.composer = new_edit("hi ");
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    rt.paste_content(ClipboardContent::new("").with_html("<p>from <b>html</b></p>"));
+    settle(&mut rt);
+    assert!(rt.state.composer.is_plain());
+    assert_eq!(rt.state.composer.text, "hi from html");
+
+    // 5. Tab on a list line indents by 2 spaces while keeping focus in the composer.
+    rt.update(|s, _| {
+        s.composer = new_edit("- item");
+        s.composer.focused = true;
+    });
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Tab));
+    settle(&mut rt);
+    assert!(rt.state.composer.focused);
+    assert_eq!(rt.state.composer.text, "  - item");
 }

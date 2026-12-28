@@ -122,7 +122,7 @@ fn return_opens_the_thread_on_a_pull_request_that_no_agent_is_offered_for() {
         listed.review_decision = Some("approved".to_owned());
         listed.checks_state = Some("passing".to_owned());
         listed.mergeability = "mergeable".to_owned();
-        s.composer = crate::composer_md::new_rich_edit("");
+        s.composer = crate::composer_md::new_edit("");
     });
     settle(&mut rt);
     assert!(rt.find("pr-page-merge").is_some(), "it is ready, so no agent is offered");

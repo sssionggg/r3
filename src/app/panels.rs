@@ -1100,7 +1100,7 @@ impl AppState {
         let composer = self
             .side_chat_composers
             .entry(side_thread_id.clone())
-            .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+            .or_insert_with(|| crate::composer_md::new_edit(""));
         if focus_input && is_current_scope {
             composer.focused = true;
             self.pending_focus_key = Some(format!("side-chat-input/{side_thread_id}"));
@@ -1189,7 +1189,7 @@ impl AppState {
     pub fn side_chat_composer_mut(&mut self, side_thread_id: &str) -> &mut TextEdit {
         self.side_chat_composers
             .entry(side_thread_id.to_owned())
-            .or_insert_with(|| crate::composer_md::new_rich_edit(""))
+            .or_insert_with(|| crate::composer_md::new_edit(""))
     }
 
     pub fn send_side_chat_message(&mut self, side_thread_id: &str) {
@@ -1232,7 +1232,7 @@ impl AppState {
                 .to_owned()
         };
         if let Some(ed) = self.side_chat_composers.get_mut(side_thread_id) {
-            *ed = crate::composer_md::new_rich_edit("");
+            *ed = crate::composer_md::new_edit("");
             ed.focused = true;
         }
         self.side_chat_model_picker_thread = None;

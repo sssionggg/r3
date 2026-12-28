@@ -126,7 +126,7 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
     assert!(rt.state.editing_queued_run.is_none());
 
     rt.update(|s, _| {
-        s.composer = crate::composer_md::new_rich_edit("");
+        s.composer = crate::composer_md::new_edit("");
         s.composer.focused = true;
     });
     settle(&mut rt);
@@ -137,7 +137,7 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
 
     // ⌘↩ saves the edited queued run in place.
     rt.update(|s, _| {
-        s.composer = crate::composer_md::new_rich_edit("Second edited");
+        s.composer = crate::composer_md::new_edit("Second edited");
         s.composer.focused = true;
     });
     settle(&mut rt);
@@ -157,7 +157,8 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
     settle(&mut rt);
     assert!(rt.state.active_queued_runs().is_empty());
 
-    // ⌘E toggles inline code; ⇧⌘X does not apply strikethrough and instead toggles Local/Worktree on draft.
+    // ⌘E toggles inline code, ⌘B/⌘I/⇧⌘X wrap raw Markdown on selections; on an empty draft hero
+    // ⇧⌘X still toggles Local/Worktree instead of inserting strikethrough delimiters.
     rt.update(|s, _| {
         write(s, "symbol");
         s.composer.set_selection(0, 6);
@@ -166,6 +167,16 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
     settle(&mut rt);
     command(&mut rt, 'e', false);
     assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "`symbol`");
+    command(&mut rt, 'e', false);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "symbol");
+    command(&mut rt, 'x', true);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "~~symbol~~");
+    command(&mut rt, 'x', true);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "symbol");
+    command(&mut rt, 'i', false);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "*symbol*");
+    command(&mut rt, 'b', false);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), "***symbol***");
 
     // ⇧⌘N creates a new draft in the current project; ⇧⌘X toggles Local/Worktree; ⇧⌘G opens base branch menu.
     command(&mut rt, 'n', true);

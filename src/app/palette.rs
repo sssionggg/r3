@@ -165,7 +165,8 @@ fn is_approvals_inbox_shortcut(ev: &KeyEvent) -> bool {
 }
 
 impl AppState {
-    /// Rich text editors consume ⌘B and ⌥⌘↑ before the window handler, even with no selection.
+    /// Intercepts sidebar toggle (`⌘B` when no composer text is selected) and thread-reorder keys
+    /// (`⌥⌘↑`/`⌥⌘↓`) before focused editors handle them.
     pub fn handle_thread_list_key(&mut self, ev: &KeyEvent) -> bool {
         if self.has_blocking_modal() {
             return false;
@@ -2458,9 +2459,8 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         if !crate::composer_md::handle_markdown_key(&mut s.composer, ev) {
             s.composer.insert(ch);
-            let trig = crate::composer_md::typing_trigger_for_key(ev);
-            crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
         }
+        s.after_composer_text_edit(tx);
         s.composer.focused = true;
         tx.focus("composer-input", false);
         return true;
