@@ -36,8 +36,9 @@ use rune_kit::{
 
 use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
 use crate::ui::theme::{
-    CONTROL_H_TOOLBAR, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_DOCK_CARD, ICON_IMAGE,
-    ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, loading_spinner, status_dot,
+    CONTROL_H_TOOLBAR, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_COPY, ICON_DOCK_CARD,
+    ICON_IMAGE, ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip,
+    loading_spinner, status_dot,
 };
 
 /// Below this the toolbar's buttons lose their names.
@@ -827,6 +828,7 @@ fn mount_image_lightbox(
             );
     }
 
+    let copy_key = lb.cache_key.clone();
     top_bar = top_bar
         .child(
             lightbox_btn(
@@ -863,6 +865,17 @@ fn mount_image_lightbox(
         )
         .child(
             lightbox_btn(
+                "image-lightbox-copy",
+                "Copy image (⌘C)",
+                true,
+                icon(&ICON_COPY, 13.0).color(Color::WHITE),
+            )
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.copy_image_to_clipboard(&copy_key, tx);
+            }),
+        )
+        .child(
+            lightbox_btn(
                 "image-lightbox-close",
                 "Close image viewer (Esc)",
                 true,
@@ -886,6 +899,8 @@ fn mount_image_lightbox(
         [x.clamp(-bounds[0], bounds[0]), y.clamp(-bounds[1], bounds[1])]
     };
     let pan = clamp(lb.pan);
+    let ctx_key = lb.cache_key.clone();
+    let ctx_title = lb.title.clone();
     let frame = col()
         .key("image-lightbox-frame")
         .absolute(center[0] + pan[0], center[1] + pan[1])
@@ -895,6 +910,9 @@ fn mount_image_lightbox(
         .border(1.0, Color::WHITE.alpha(0.14))
         .clip_rounded(10.0)
         .on_press(|_: &mut AppState| {})
+        .on_secondary_press(move |s: &mut AppState, at, tx| {
+            native_menus::open_image_context_menu(s, ctx_key.clone(), ctx_title.clone(), true, at, tx);
+        })
         .child(
             el().key("image-lightbox-pixels")
                 .size(disp_w, disp_h)
@@ -1254,9 +1272,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let page_h = win_h - taken.bottom;
     let left_w = shell_left + list_w;
     // Where the chosen width leaves too little page, the docked panel narrows (down to its
-    // minimum) before it gives up and floats over the page.
-    let inspector_w = s.inspector.width().min(win_w - left_w - right_w - MIN_STAGE_W).round();
-    s.inspector_fit_w.set(inspector_w.max(s.inspector.min_width()));
+    // minimum) before it gives up and floats over the page. Record the room available on screen
+    // (not the current inspector width) so dragging wider never snaps back to last frame's width.
+    let max_inspector_w = (win_w - left_w - right_w - MIN_STAGE_W).round();
+    let inspector_w = s.inspector.width().min(max_inspector_w).round();
+    s.inspector_fit_w.set(max_inspector_w.max(s.inspector.min_width()));
     let right_panel_overlay = !maximized_right
         && right_panel_visible
         && (win_w - right_w - taken.left <= 980.0 || inspector_w < s.inspector.min_width());

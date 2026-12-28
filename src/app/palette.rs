@@ -1502,6 +1502,12 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
 }
 
 fn lightbox_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.is_command('c') && !ev.mods.shift && !ev.mods.alt {
+        if let Some(key) = s.image_lightbox.as_ref().map(|lb| lb.cache_key.clone()) {
+            s.copy_image_to_clipboard(&key, tx);
+        }
+        return true;
+    }
     match ev.key {
         Key::Escape => {
             s.close_image_lightbox();

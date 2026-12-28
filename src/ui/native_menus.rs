@@ -1412,3 +1412,49 @@ pub fn open_pr_more_menu(s: &mut AppState, anchor: &'static str, tx: &mut Tx) {
         s.apply_pending_layout_effects(tx);
     });
 }
+
+/// Opens a native right-click context menu for an image (timeline tile, inline Markdown image,
+/// file viewer image, composer thumbnail, or full-screen lightbox).
+pub fn open_image_context_menu(
+    s: &mut AppState,
+    cache_key: String,
+    title: String,
+    in_lightbox: bool,
+    anchor: impl Into<PopupAnchor>,
+    tx: &mut Tx,
+) {
+    s.clear_active_tooltip();
+    let is_zoomed = in_lightbox
+        && s.image_lightbox
+            .as_ref()
+            .is_some_and(|lb| (lb.zoom - 1.0).abs() > 0.01);
+    let mut menu = PopupMenu::new().item(with_hint(
+        PopupItem::new("copy-image", "Copy image").symbol("doc.on.doc"),
+        in_lightbox.then_some("mod+c"),
+    ));
+    if !in_lightbox {
+        menu = menu.item(
+            PopupItem::new("open-lightbox", "Open full size")
+                .symbol("arrow.up.left.and.arrow.down.right"),
+        );
+    } else if is_zoomed {
+        menu = menu.separator().item(with_hint(
+            PopupItem::new("reset-zoom", "Reset zoom").symbol("arrow.counterclockwise"),
+            Some("0"),
+        ));
+    }
+    tx.popup_menu(menu, anchor, move |s: &mut AppState, picked, tx: &mut Tx| {
+        match picked {
+            Some("copy-image") => {
+                s.copy_image_to_clipboard(&cache_key, tx);
+            }
+            Some("open-lightbox") => {
+                s.open_image_lightbox(&cache_key, &title);
+            }
+            Some("reset-zoom") => {
+                s.reset_image_lightbox_zoom();
+            }
+            _ => {}
+        }
+    });
+}

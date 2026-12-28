@@ -50,7 +50,7 @@ A color is `"#rrggbb"`, a role, or a role with a share of it such as `"accent/20
 
 ## layout
 
-`chatWidth`: 480–2400 points, or `"full"`. `sidebarWidth` (200–420, usually 272) and `rightPanelWidth` (340–1080, usually 560): points; the user can drag them from there. `rail`: `"left"`, `"right"` or `"hidden"` (the icon rail; every page is in the command palette, ⌘K, too). `textScale` (0.75–1.6) sizes all text and `zoom` (0.7–1.75) everything, whichever theme is in use.
+`chatWidth`: 480–2400 points, or `"full"`. `sidebarWidth` (200–420, usually 272) and `rightPanelWidth` (340–2400, usually 560): points; the user can drag them from there. `rail`: `"left"`, `"right"` or `"hidden"` (the icon rail; every page is in the command palette, ⌘K, too). `textScale` (0.75–1.6) sizes all text and `zoom` (0.7–1.75) everything, whichever theme is in use.
 
 ## rules
 

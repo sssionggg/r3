@@ -500,6 +500,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pending_file_scroll_line: Option<(String, usize)>,
     /// Measured monospace line height (`k.ty.mono.line_px()`) from the Files viewer for exact line scroll.
     pub file_view_line_px: Cell<f32> = Cell::new(19.0),
+    /// Whether lines wrap in the Files viewer and inline file editor (matches T3 Code default).
+    pub files_word_wrap: bool = true,
     pub file_editing: bool,
     pub file_editor: TextEdit,
     pub file_dirty: bool,

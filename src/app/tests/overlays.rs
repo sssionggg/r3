@@ -5,6 +5,7 @@
 use super::guards::{
     click, command, connecting, live, press, runtime, sent_to_server, settle, sized, type_text,
 };
+use super::harness::{pick_popup, popup_has_item, right_click};
 use super::*;
 use crate::client::ClientCommand;
 
@@ -189,6 +190,91 @@ fn lightbox_centers_smaller_images_and_resets_drag_pan() {
     assert_eq!(rt.state.image_lightbox.as_ref().unwrap().pan, [0.0; 2]);
     press(&mut rt, Key::Escape);
     assert!(rt.state.search.focused);
+}
+
+#[test]
+fn right_clicking_images_and_lightbox_copies_png_to_clipboard() {
+    let mut rt = runtime(image_in_composer());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    settle(&mut rt);
+
+    // 1. Right-click composer thumbnail -> "Copy image" puts full-res PNG on the clipboard.
+    right_click(&mut rt, "att-thumb/picture");
+    assert!(popup_has_item(rt.popup_menu().expect("thumb menu"), "copy-image"));
+    assert!(popup_has_item(rt.popup_menu().expect("thumb menu"), "open-lightbox"));
+    pick_popup(&mut rt, "copy-image");
+    let copied = clipboard
+        .content()
+        .and_then(|c| c.image().cloned())
+        .expect("PNG copied from thumbnail context menu");
+    assert_eq!(copied.size(), (400, 300));
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Copied image"));
+
+    // 2. Open full size via right-click menu, then right-click inside lightbox to copy again.
+    clipboard.set_text("cleared");
+    right_click(&mut rt, "att-thumb/picture");
+    pick_popup(&mut rt, "open-lightbox");
+    assert!(rt.state.image_lightbox.is_some());
+
+    right_click(&mut rt, "image-lightbox-frame");
+    assert!(popup_has_item(rt.popup_menu().expect("lightbox menu"), "copy-image"));
+    pick_popup(&mut rt, "copy-image");
+    assert_eq!(
+        clipboard.content().and_then(|c| c.image().map(|i| i.size())),
+        Some((400, 300))
+    );
+
+    // 3. Cmd+C inside the lightbox also copies the image.
+    clipboard.set_text("cleared-again");
+    command(&mut rt, 'c', false);
+    assert_eq!(
+        clipboard.content().and_then(|c| c.image().map(|i| i.size())),
+        Some((400, 300))
+    );
+}
+
+#[test]
+fn right_panel_drags_wider_than_1080_on_wide_displays() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Files);
+    let mut rt = sized(state, 2200.0, 900.0);
+    let before = rect_of(&rt, "right-panel-card").expect("panel").2;
+    let (gx, gy) = rt.find("inspector-grip").expect("inspector resize grip");
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx - 800.0, gy);
+    rt.pointer_up(gx - 800.0, gy);
+    settle(&mut rt);
+    let after = rect_of(&rt, "right-panel-card").expect("panel").2;
+    assert!(
+        after > 1100.0 && after > before + 400.0,
+        "right panel should widen beyond the old 1080pt cap on wide displays: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn files_viewer_wraps_long_lines_by_default_and_toggles_wrap() {
+    let mut state = AppState::new_with_fixtures();
+    state.switch_tab(WorkspaceTab::Files);
+    let long_line = "word ".repeat(120);
+    state.selected_file = Some("notes.md".to_owned());
+    state.selected_file_contents = std::rc::Rc::from(long_line);
+    state.selected_file_loading = false;
+    state.selected_file_error = None;
+    let mut rt = sized(state, 1280.0, 820.0);
+    assert!(rt.state.files_word_wrap, "Files viewer wraps lines by default");
+    let wrapped_h = rect_of(&rt, "file-code-view-notes.md")
+        .expect("wrapped code view")
+        .3;
+    click(&mut rt, "file-wrap");
+    assert!(!rt.state.files_word_wrap);
+    let unwrapped_h = rect_of(&rt, "file-code-view-notes.md")
+        .expect("unwrapped code view")
+        .3;
+    assert!(
+        wrapped_h > unwrapped_h + 20.0,
+        "wrapped long line must take multiple visual rows ({wrapped_h} vs unwrapped {unwrapped_h})"
+    );
 }
 
 #[test]

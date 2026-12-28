@@ -15,7 +15,7 @@ use super::theme::{Theme, UNNAMED, clean_name};
 
 /// The narrowest, usual and widest that the thread list and the right panel are.
 pub const SIDEBAR_W: [f32; 3] = [200.0, 272.0, 420.0];
-pub const RIGHT_PANEL_W: [f32; 3] = [340.0, 560.0, 1080.0];
+pub const RIGHT_PANEL_W: [f32; 3] = [340.0, 560.0, 2400.0];
 pub const MAX_RULES: usize = 200;
 pub const MAX_PANELS: usize = 24;
 pub const MAX_PANEL_BYTES: usize = 96 * 1024;
