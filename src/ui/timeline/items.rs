@@ -103,6 +103,8 @@ pub(super) fn lightbox_image_tile(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let ctx_key = open_key.clone();
+    let ctx_name = open_name.clone();
     col()
         .key(key)
         .role("button")
@@ -115,6 +117,16 @@ pub(super) fn lightbox_image_tile(
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState| {
             s.open_image_lightbox(&open_key, &open_name);
+        })
+        .on_secondary_press(move |s: &mut AppState, at, tx| {
+            crate::ui::native_menus::open_image_context_menu(
+                s,
+                ctx_key.clone(),
+                ctx_name.clone(),
+                false,
+                at,
+                tx,
+            );
         })
         .child(
             el().size(w, h)

@@ -73,6 +73,18 @@ pub(super) fn build_http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent
         .build()
 }
 
+/// Builds a non-redirecting, non-pooling HTTP agent for fresh connections (avoiding `ureq` 2.x's
+/// stale pooled-socket `server_closed()?` failure after idle keep-alive timeouts or LAN resets).
+pub(super) fn build_fresh_http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .max_idle_connections(0)
+        .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_read(Duration::from_secs(read_secs))
+        .timeout_write(Duration::from_secs(10))
+        .build()
+}
+
 fn oauth_token_exchange_form(subject_token: &str) -> [(&str, &str); 7] {
     [
         ("grant_type", TOKEN_EXCHANGE_GRANT_TYPE),
@@ -296,10 +308,26 @@ pub(super) fn classify_http_error(resp: ureq::Error) -> HttpCallError {
                 HttpCallError::Other(msg)
             }
         }
-        ureq::Error::Transport(t) => {
-            HttpCallError::Other(redact_sensitive_text(&format!("Network error: {t}")))
-        }
+        ureq::Error::Transport(t) => HttpCallError::Other(redact_sensitive_text(&format!(
+            "Network error: {}",
+            format_transport_error(&t)
+        ))),
     }
+}
+
+/// Formats a `ureq::Transport` error without prefixing the full request URL (which can carry a
+/// long signed `/api/assets/<token>` path that crowds out or leaks behind the actual reason).
+fn format_transport_error(t: &ureq::Transport) -> String {
+    let mut out = t.kind().to_string();
+    if let Some(msg) = t.message().filter(|m| !m.trim().is_empty()) {
+        out.push_str(": ");
+        out.push_str(msg.trim());
+    }
+    if let Some(src) = std::error::Error::source(t) {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+    }
+    out
 }
 
 pub(super) fn read_http_error(resp: ureq::Error) -> String {
@@ -1259,9 +1287,14 @@ pub(super) fn try_direct_route(
                     "WebSocket upgrade failed for {base_url}."
                 ));
             }
+            let session_agent = if is_nearby {
+                build_http_agent(5, 30)
+            } else {
+                agent
+            };
             RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
                 ready,
-                agent,
+                session_agent,
                 base_url,
                 None,
                 descriptor,
@@ -1341,7 +1374,11 @@ pub(super) fn try_direct_upgrade(
     };
     match open_websocket(&agent, &base_url, None, "direct", &auth) {
         Ok(ws) => RouteUpgradeOutcome::Ready(Box::new(UpgradedTransport {
-            agent,
+            agent: if is_nearby {
+                build_http_agent(5, 30)
+            } else {
+                agent
+            },
             base_url,
             ws_base_url: None,
             auth,
@@ -1419,7 +1456,7 @@ pub(super) fn try_t3_connect_upgrade(
                 match open_websocket(&direct_agent, &direct_http, None, "direct", &auth) {
                     Ok(ws) => {
                         return RouteUpgradeOutcome::Ready(Box::new(UpgradedTransport {
-                            agent: direct_agent,
+                            agent: build_http_agent(5, 30),
                             base_url: direct_http,
                             ws_base_url: None,
                             auth,
@@ -1474,7 +1511,7 @@ pub(super) fn try_t3_connect_upgrade(
                             cached_to_store,
                         )));
                         RouteUpgradeOutcome::Ready(Box::new(UpgradedTransport {
-                            agent: direct_agent,
+                            agent: build_http_agent(5, 30),
                             base_url: direct_http,
                             ws_base_url: None,
                             auth,
@@ -1715,7 +1752,7 @@ pub(super) fn try_t3_connect_route(
                     Ok(ready) if ready.ws.is_some() => {
                         return RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
                             ready,
-                            direct_agent,
+                            build_http_agent(5, 30),
                             direct_http,
                             None,
                             descriptor,
@@ -1789,7 +1826,7 @@ pub(super) fn try_t3_connect_route(
                         )));
                         RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
                             ready,
-                            direct_agent,
+                            build_http_agent(5, 30),
                             direct_http,
                             None,
                             verified_desc,

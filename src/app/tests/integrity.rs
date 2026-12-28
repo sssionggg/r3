@@ -120,12 +120,21 @@ fn numbers_of_the_last_range_are_marked_until_the_new_one_loads() {
     apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month.clone())));
     assert!(rt.find("usage-stale").is_none());
     assert!(rt.find("usage-loading-indicator").is_none());
+    let hero_y_before = rt.find("usage-hero").expect("usage hero before switch").1;
+    let scroll_y_before = rt.find("usage-scroll").expect("usage scroll before switch").1;
 
     click(&mut rt, "usage-win-7d");
     assert_eq!(rt.state.usage_load(), UsageLoad::Stale(UsageWindow::Days30));
     assert!(rt.find("usage-stale").is_some());
     assert!(rt.find("usage-loading-indicator").is_some());
     assert!(says(&rt, "Showing 30 days until 7 days loads…"));
+    let hero_y_loading = rt.find("usage-hero").expect("usage hero while loading").1;
+    let scroll_y_loading = rt.find("usage-scroll").expect("usage scroll while loading").1;
+    assert!(
+        (hero_y_loading - hero_y_before).abs() < 0.5
+            && (scroll_y_loading - scroll_y_before).abs() < 0.5,
+        "loading state must not shift usage layout vertically: scroll {scroll_y_before} -> {scroll_y_loading}, hero {hero_y_before} -> {hero_y_loading}"
+    );
 
     // The month answers late. It belongs to no range on screen.
     apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month)));
@@ -144,6 +153,34 @@ fn numbers_of_the_last_range_are_marked_until_the_new_one_loads() {
     fail_usage(&mut rt, "Too slow");
     assert!(says(&rt, "$30.00"));
     assert!(rt.find("usage-refresh-error").is_some());
+}
+
+#[test]
+fn usage_loading_does_not_shift_layout_at_wrapped_header_widths() {
+    let (mut state, _sent) = live();
+    state.usage_summary = std::sync::Arc::new(UsageSummary::default());
+    state.usage_window = UsageWindow::Days30;
+    state.usage_metric = UsageMetric::Cost;
+    state.switch_tab(WorkspaceTab::Usage);
+    let mut rt = super::harness::mount_sized(state, 960.0, 760.0);
+    let month = usage_for(&rt.state, 30.0);
+    apply(&mut rt, ClientEvent::UsageSummaryLoaded(Box::new(month)));
+
+    let scroll_y_idle = rt.find("usage-scroll").expect("usage scroll idle").1;
+    let hero_y_idle = rt.find("usage-hero").expect("usage hero idle").1;
+
+    click(&mut rt, "usage-win-7d");
+    assert!(rt.find("usage-loading-indicator").is_some());
+    assert!(rt.find("usage-stale").is_some());
+
+    let scroll_y_loading = rt.find("usage-scroll").expect("usage scroll loading").1;
+    let hero_y_loading = rt.find("usage-hero").expect("usage hero loading").1;
+    assert!(
+        (scroll_y_loading - scroll_y_idle).abs() < 0.5
+            && (hero_y_loading - hero_y_idle).abs() < 0.5,
+        "wrapped header + stale notice must not push usage layout down while loading: \
+         scroll {scroll_y_idle} -> {scroll_y_loading}, hero {hero_y_idle} -> {hero_y_loading}"
+    );
 }
 
 /// Usage of a priced model, and of `free` models of another provider that have no price.

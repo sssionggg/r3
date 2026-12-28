@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rune::{TextEdit, Tx};
+use rune::{ClipboardContent, ClipboardImage, CopyError, CopyImageError, TextEdit, Tx};
 use uuid::Uuid;
 
 use crate::client::{
@@ -662,6 +662,53 @@ impl AppState {
             lb.zoom = 1.0;
             lb.pan = [0.0; 2];
         }
+    }
+
+    /// Copies the image identified by `cache_key` to the OS clipboard as a PNG, preferring
+    /// full-resolution lossless PNG bytes when cached and falling back to off-thread encoding
+    /// of the best already-decoded `rune::Image`.
+    pub fn copy_image_to_clipboard(&mut self, cache_key: &str, tx: &mut Tx) -> bool {
+        let attachment = self.composer_attachments.iter().find(|a| {
+            a.local_id == cache_key
+                || matches!(&a.status, ComposerAttachmentStatus::Ready(id) if id == cache_key)
+        });
+        let raw = self
+            .attachment_raw_bytes
+            .get(cache_key)
+            .or_else(|| attachment.and_then(|a| a.raw_bytes.as_ref()))
+            .cloned();
+        if let Some(raw_bytes) = raw
+            && let Some(clip_img) = ClipboardImage::from_png(raw_bytes)
+        {
+            tx.copy_rich_then(
+                ClipboardContent::new("").with_image(clip_img),
+                |s: &mut AppState, res, _| match res {
+                    Ok(()) => s.set_notice_banner("Copied image"),
+                    Err(CopyError::Superseded) => {}
+                    Err(err) => {
+                        s.set_error_banner(format!("Could not copy image: {err}"));
+                    }
+                },
+            );
+            return true;
+        }
+
+        let decoded = self
+            .image_lightbox
+            .as_ref()
+            .filter(|lb| lb.cache_key == cache_key)
+            .map(|lb| lb.image.clone())
+            .or_else(|| self.attachment_previews.get(cache_key).cloned())
+            .or_else(|| attachment.and_then(|a| a.preview.clone()));
+        let Some(image) = decoded else {
+            return false;
+        };
+        tx.copy_image_then(&image, |s: &mut AppState, res, _| match res {
+            Ok(()) => s.set_notice_banner("Copied image"),
+            Err(CopyImageError::Superseded) => {}
+            Err(err) => s.set_error_banner(format!("Could not copy image: {err}")),
+        });
+        true
     }
 
     pub fn save_image_annotation(&mut self) -> bool {

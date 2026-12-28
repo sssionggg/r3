@@ -8,7 +8,6 @@ rail-shell
    rail-automations
    rail-usage
    rail-spacer-drag
-   rail-server
    rail-settings
   rail-div
   rail-content
@@ -636,6 +635,8 @@ rail-shell
                files-tree-toggle
                file-header-name
                file-header-dir
+               file-wrap
+                icon
                files-find
                 icon
                file-edit
@@ -645,10 +646,8 @@ rail-shell
                   body
                    gutter
                     gutter-numbers
-                   scroll-x-scroll-area
-                    scroll-x
-                     code-pane
-                      code
+                   code-pane
+                    code
              diff-workspace
               diff-bar
                diff-scope

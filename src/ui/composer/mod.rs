@@ -389,6 +389,8 @@ pub(crate) fn render_attachment_chip(
     {
         let open_id = att.local_id.clone();
         let open_name = att.name.clone();
+        let ctx_id = att.local_id.clone();
+        let ctx_name = att.name.clone();
         let mut tile = col()
             .key(format!("att-chip/{}", att.local_id))
             .size(64.0, 64.0)
@@ -405,6 +407,16 @@ pub(crate) fn render_attachment_chip(
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState| {
                         s.open_image_lightbox(&open_id, &open_name);
+                    })
+                    .on_secondary_press(move |s: &mut AppState, at, tx| {
+                        crate::ui::native_menus::open_image_context_menu(
+                            s,
+                            ctx_id.clone(),
+                            ctx_name.clone(),
+                            false,
+                            at,
+                            tx,
+                        );
                     })
                     .pixels_fit(img.pixels(), SurfaceFit::Fill),
             );

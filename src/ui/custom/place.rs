@@ -196,7 +196,7 @@ fn anchors(slot: Slot) -> Vec<Anchor> {
         Slot::SidebarTop => at(Anchor::First, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::SidebarBottom => at(Anchor::Last, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::AboveComposer => at(Anchor::First, &["composer-shell"]),
-        Slot::Rail => at(Anchor::Before, &["rail-server"]),
+        Slot::Rail => at(Anchor::Before, &["rail-settings"]),
         _ => Vec::new(),
     }
 }

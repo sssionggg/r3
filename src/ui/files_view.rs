@@ -11,10 +11,11 @@ use rune_kit::{
 use crate::app::{AppState, FileTreeNode, FolderNote, RefreshTarget};
 use crate::protocol::{format_byte_size, language_for_path};
 use crate::ui::theme::{
-    CONTROL_H_SM, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_FILE_TREE, ICON_FOLDER,
-    ICON_IMAGE, ICON_PEN, ICON_SEARCH, TabStop as _, centered_status, code_kit, count_label,
-    group_label, icon_tooltip, loading_spinner, meta_font, meta_medium_font, meta_text, num,
-    pressable, refresh_icon_button, scroll_pane, small_button, status_dot, status_text,
+    CONTROL_H_SM, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_COPY, ICON_FILE_TREE,
+    ICON_FOLDER, ICON_IMAGE, ICON_PEN, ICON_SEARCH, ICON_WRAP_TEXT, TabStop as _, centered_status,
+    code_kit, count_label, group_label, icon_tooltip, loading_spinner, meta_font, meta_medium_font,
+    meta_text, num, pressable, refresh_icon_button, scroll_pane, small_button, status_dot,
+    status_text,
 };
 
 #[derive(Clone, Copy)]
@@ -660,19 +661,55 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
 
         if let Some(key) = image_key {
             if preview_image.is_some() {
+                let copy_key = key.to_owned();
                 let lb_key = key.to_owned();
                 let lb_title = name.to_owned();
-                file_header = file_header.child(
-                    small_button("file-image-zoom", "Zoom", ButtonVariant::Outline)
-                        .on_press(move |s: &mut AppState| {
-                            s.open_image_lightbox(&lb_key, &lb_title);
-                        })
-                        .build(k),
-                );
+                file_header = file_header
+                    .child(
+                        small_button("file-image-copy", "Copy", ButtonVariant::Outline)
+                            .icon(&ICON_COPY)
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.copy_image_to_clipboard(&copy_key, tx);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        small_button("file-image-zoom", "Zoom", ButtonVariant::Outline)
+                            .on_press(move |s: &mut AppState| {
+                                s.open_image_lightbox(&lb_key, &lb_title);
+                            })
+                            .build(k),
+                    );
             }
         } else {
             if !s.selected_file_loading && s.selected_file_error.is_none() {
-                file_header = file_header.child(FindPanel::Files.button(k));
+                let wrap_on = s.files_word_wrap;
+                let wrap_label = if wrap_on {
+                    "Disable word wrap"
+                } else {
+                    "Enable word wrap"
+                };
+                file_header = file_header
+                    .child(icon_tooltip(
+                        IconButton::new(&ICON_WRAP_TEXT)
+                            .label(wrap_label)
+                            .variant(if wrap_on {
+                                IconButtonVariant::Neutral
+                            } else {
+                                IconButtonVariant::GhostMuted
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| {
+                                s.files_word_wrap = !s.files_word_wrap;
+                            })
+                            .build(k)
+                            .a11y_selected(wrap_on),
+                        "file-wrap",
+                        wrap_label,
+                        None,
+                        Placement::Bottom,
+                    ))
+                    .child(FindPanel::Files.button(k));
             }
             let can_write = s.can("filesystem:write")
                 && !s.selected_file_loading
@@ -807,6 +844,8 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
             if let Some(img) = preview_image {
                 let lb_key = key.to_owned();
                 let lb_title = name.to_owned();
+                let ctx_key = key.to_owned();
+                let ctx_title = name.to_owned();
                 col()
                     .key("file-image-preview")
                     .w_full()
@@ -832,6 +871,16 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                             .cursor(Cursor::Pointer)
                             .on_press(move |s: &mut AppState| {
                                 s.open_image_lightbox(&lb_key, &lb_title);
+                            })
+                            .on_secondary_press(move |s: &mut AppState, at, tx| {
+                                crate::ui::native_menus::open_image_context_menu(
+                                    s,
+                                    ctx_key.clone(),
+                                    ctx_title.clone(),
+                                    false,
+                                    at,
+                                    tx,
+                                );
                             })
                             .child(
                                 el().key("file-image-pixels")
@@ -860,6 +909,7 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
             }
         } else {
             let find = &s.files_find;
+            let wrap = s.files_word_wrap;
             let code = if s.file_editing {
                 let marks = find.matches.iter().enumerate().map(|(i, (_, range))| {
                     k.find_highlight(range.clone(), i == find.current)
@@ -871,6 +921,7 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                     .label(format!("Edit {path}"))
                     .language_opt(lang.map(str::to_owned))
                     .line_numbers(true)
+                    .wrap_anywhere(wrap)
                     .style(k.ty.mono)
                     .plain()
                     .scroll_bar(true)
@@ -880,25 +931,8 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                     })
                     .build(&code_kit(k))
             } else {
-                let mut ch = crate::ui::theme::FastHasher::new();
-                crate::ui::theme::is_dark(k).hash(&mut ch);
-                path.hash(&mut ch);
-                lang.hash(&mut ch);
-                view_text_hash.hash(&mut ch);
-                view_text.len().hash(&mut ch);
-                line_count.hash(&mut ch);
-                s.selected_file_highlight_lines.hash(&mut ch);
-                find.matches.len().hash(&mut ch);
-                if !find.matches.is_empty() {
-                    find.current.hash(&mut ch);
-                    for (_, r) in &find.matches {
-                        r.start.hash(&mut ch);
-                        r.end.hash(&mut ch);
-                    }
-                }
-                let code_ver = ch.finish();
                 let key = format!("file-code-view-{path}");
-                crate::ui::custom::memo(key.clone(), code_ver, || {
+                let build_code_view = || {
                     let marks = find.matches.iter().enumerate().map(|(i, (_, range))| {
                         k.find_highlight(range.clone(), i == find.current)
                     });
@@ -909,6 +943,7 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         .key(key.clone())
                         .language_opt(lang.map(str::to_owned))
                         .line_numbers(true)
+                        .wrap_anywhere(wrap)
                         .style(k.ty.mono)
                         .plain()
                         .scroll_bar(true);
@@ -934,7 +969,31 @@ pub fn files_workspace(s: &AppState, k: &Kit) -> El {
                         }
                     }
                     view.build(&code_kit(k))
-                })
+                };
+                if wrap {
+                    // Wrapped CodeView tracks measured viewport width via rune-kit's gutter cache
+                    // on layout/resize, so build directly (syntax & gutter plans stay cached inside).
+                    build_code_view()
+                } else {
+                    let mut ch = crate::ui::theme::FastHasher::new();
+                    crate::ui::theme::is_dark(k).hash(&mut ch);
+                    path.hash(&mut ch);
+                    lang.hash(&mut ch);
+                    view_text_hash.hash(&mut ch);
+                    view_text.len().hash(&mut ch);
+                    line_count.hash(&mut ch);
+                    s.selected_file_highlight_lines.hash(&mut ch);
+                    find.matches.len().hash(&mut ch);
+                    if !find.matches.is_empty() {
+                        find.current.hash(&mut ch);
+                        for (_, r) in &find.matches {
+                            r.start.hash(&mut ch);
+                            r.end.hash(&mut ch);
+                        }
+                    }
+                    let code_ver = ch.finish();
+                    crate::ui::custom::memo(key.clone(), code_ver, build_code_view)
+                }
             };
 
             scroll_pane(

@@ -814,9 +814,9 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
         .unwrap();
     settle(&mut rt);
 
-    // 1. Rail shows multi-environment status button & badge count `2`.
-    assert!(shows(&rt, "rail-server"));
-    assert!(shows_text(&rt, "2"));
+    // 1. Rail stays clean without the redundant server button; Settings remains in the rail.
+    assert!(!shows(&rt, "rail-server"));
+    assert!(shows(&rt, "rail-settings"));
 
     // 2. Toolbar stays clean (no redundant toolbar environment switcher pill); focusing STUDIO
     //    directly hot-swaps with 0 reconnects.

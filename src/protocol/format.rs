@@ -761,6 +761,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         "\"secret\": \"",
         "\"token\":\"",
         "\"token\": \"",
+        "/api/assets/",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -789,9 +790,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
         out.push_str(&input[cursor..end_of_prefix]);
         out.push_str("[REDACTED]");
         let after = &input[end_of_prefix..];
+        let stop_at_slash = marker == "/api/assets/";
         let skip = after
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ')' | '}' | ']' | ',' | ';')
+                c.is_whitespace()
+                    || matches!(c, '&' | '"' | '\'' | ')' | '}' | ']' | ',' | ';')
+                    || (stop_at_slash && matches!(c, '/' | '?' | '#'))
             })
             .unwrap_or(after.len());
         cursor = end_of_prefix + skip;

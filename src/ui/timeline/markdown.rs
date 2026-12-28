@@ -1032,9 +1032,22 @@ pub(super) fn chat_markdown<'a>(
                                 .unwrap_or("Image")
                                 .to_owned()
                         };
-                        framed = framed.on_press(move |s: &mut AppState| {
-                            s.open_image_lightbox(&open_key, &open_title);
-                        });
+                        let ctx_key = open_key.clone();
+                        let ctx_title = open_title.clone();
+                        framed = framed
+                            .on_press(move |s: &mut AppState| {
+                                s.open_image_lightbox(&open_key, &open_title);
+                            })
+                            .on_secondary_press(move |s: &mut AppState, at, tx| {
+                                crate::ui::native_menus::open_image_context_menu(
+                                    s,
+                                    ctx_key.clone(),
+                                    ctx_title.clone(),
+                                    false,
+                                    at,
+                                    tx,
+                                );
+                            });
                     }
                     framed
                 });
