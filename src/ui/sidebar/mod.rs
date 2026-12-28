@@ -160,8 +160,8 @@ fn scoped_empty_hint(elsewhere: &[(usize, &str)]) -> String {
 
 /// What the thread list keeps for itself above the open shelves: about three rows.
 const MIN_THREAD_LIST_H: f32 = 160.0;
-/// The toolbar, the search row and the window's bottom edge.
-const SIDEBAR_CHROME_H: f32 = 102.0;
+/// The toolbar, the search row, the bottom Master dock and the window's bottom edge.
+const SIDEBAR_CHROME_H: f32 = 148.0;
 /// The tallest one open shelf gets, and all of them together, however tall the window is.
 const MAX_SHELF_H: f32 = 260.0;
 const MAX_SHELVES_H: f32 = 420.0;
@@ -684,6 +684,10 @@ pub(super) fn build_lab_sidebar(
                     m.quality.map(f64::to_bits).hash(mh);
                 },
             );
+            s.master_thread_id().hash(&mut eh);
+            for o in s.other_servers.list() {
+                s.persisted.master_threads.get(&o.id).hash(&mut eh);
+            }
             s.selected_draft_was_listed.hash(&mut eh);
             s.draft_threads.len().hash(&mut eh);
             let mut draft_xor = 0u64;
@@ -1828,6 +1832,10 @@ fn sidebar_data_hash(s: &AppState) -> u64 {
             th.finish()
         })
         .hash(&mut h);
+    s.master_thread_id().hash(&mut h);
+    for o in s.other_servers.list() {
+        s.persisted.master_threads.get(&o.id).hash(&mut h);
+    }
     s.selected_draft_was_listed.hash(&mut h);
     s.draft_threads.len().hash(&mut h);
     let mut draft_vis_xor = 0u64;
@@ -1995,7 +2003,7 @@ pub(super) fn sidebar_memo_version(s: &AppState, width: f32, win_h: f32, k: &Kit
 pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
     let data_hash = sidebar_data_hash(s);
     let version = sidebar_memo_version_with_data(s, data_hash, width, win_h, k);
-    memo("sidebar-shell", version, || {
+    let list = memo("sidebar-shell", version, || {
         let inner = if s.boring_sidebar_enabled {
             col()
                 .key("sidebar-mode-boring")
@@ -2012,7 +2020,14 @@ pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
                 .child(build_lab_sidebar(s, width, data_hash, win_h, k))
         };
         col().w_full().h_full().min_h(0.0).child(inner)
-    })
+    });
+    let dock = (!s.needs_connection()).then(|| crate::ui::master_thread::sidebar_master_dock(s, k));
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(list.grow(1.0).min_h(0.0))
+        .children(dock)
 }
 
 #[cfg(test)]

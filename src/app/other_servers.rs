@@ -127,6 +127,7 @@ fn pooled_draft_attachment_mut<'a>(
     live.composer_content
         .attachments
         .iter_mut()
+        .chain(live.master.attachments.iter_mut())
         .chain(live.composer_stashes.iter_mut().flat_map(|s| &mut s.content.attachments))
         .chain(live.composer_aside.iter_mut().flat_map(|c| &mut c.attachments))
         .chain(live.returned_messages.values_mut().flat_map(|c| &mut c.attachments))
@@ -188,6 +189,21 @@ fn give_back_message_to_live(
                     .or_default()
                     .attachments
                     .splice(..0, attachments);
+            }
+        }
+        ComposerKind::Master => {
+            let text = crate::custom::fences::strip_context(&draft.text).to_owned();
+            let below = crate::composer_md::to_markdown(&live.master.input);
+            let focused = live.master.input.focused;
+            live.master.input = crate::composer_md::new_rich_edit(&text_above(text, &below));
+            live.master.input.focused = focused;
+            if !attachments.is_empty() {
+                live.master.attachments.splice(..0, attachments);
+            }
+            for ctx in draft.context_threads {
+                if !live.master.attached_threads.iter().any(|(_, id, _)| *id == ctx.1) {
+                    live.master.attached_threads.push(ctx);
+                }
             }
         }
         ComposerKind::Main => {
@@ -859,6 +875,7 @@ impl AppState {
         let mut error_banner_msg: Option<String> = None;
         let mut revoked_url_to_scrub: Option<Option<String>> = None;
         let mut refresh_queued_change_err: Option<(String, Option<String>)> = None;
+        let mut unbind_master: Option<(String, String)> = None;
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -1138,6 +1155,55 @@ impl AppState {
                 }
                 return;
             }
+            ClientEvent::ScratchProjectResolved { request_id, result } => {
+                if let Some(pending) = server.live.master.pending_launch.as_mut()
+                    && pending.request_id == request_id
+                {
+                    match result {
+                        Ok(project_id) => pending.project_id = Some(project_id),
+                        Err(why) => {
+                            if let Some(p) = server.live.master.pending_launch.take() {
+                                let below = crate::composer_md::to_markdown(&server.live.master.input);
+                                let focused = server.live.master.input.focused;
+                                server.live.master.input = crate::composer_md::new_rich_edit(
+                                    &text_above(p.prompt, &below),
+                                );
+                                server.live.master.input.focused = focused;
+                                if !p.attachments.is_empty() {
+                                    let restored: Vec<ComposerAttachment> = p
+                                        .attachments
+                                        .iter()
+                                        .map(|a| ComposerAttachment {
+                                            local_id: a.id.clone(),
+                                            kind: a.kind.clone(),
+                                            name: a.name.clone(),
+                                            mime_type: a.mime_type.clone(),
+                                            size_bytes: a.size_bytes,
+                                            status: ComposerAttachmentStatus::Ready(a.id.clone()),
+                                            preview: None,
+                                            raw_bytes: None,
+                                        })
+                                        .collect();
+                                    server.live.master.attachments.splice(..0, restored);
+                                }
+                                for ctx in p.context_threads {
+                                    if !server
+                                        .live
+                                        .master
+                                        .attached_threads
+                                        .iter()
+                                        .any(|(_, id, _)| *id == ctx.1)
+                                    {
+                                        server.live.master.attached_threads.push(ctx);
+                                    }
+                                }
+                            }
+                            error_banner_msg = Some(format!("{}: {why}", server.label));
+                        }
+                    }
+                }
+                None
+            }
             ClientEvent::ThreadLaunched(tid) => {
                 server.live.draft_threads.remove(&tid);
                 server.live.draft_thread_worktree.remove(&tid);
@@ -1160,28 +1226,39 @@ impl AppState {
                         items.retain(|it| !it.id().starts_with("local-"));
                     }
                     if let Some(launch) = server.live.in_flight_launches.remove(&tid) {
-                        if let Some((previous, optimistic)) = launch.restore_title
-                            && let Some(thr) = server.threads.iter_mut().find(|t| t.id == tid)
-                            && thr.title == optimistic
-                        {
-                            thr.title = previous;
+                        if launch.draft.composer == ComposerKind::Master {
+                            server.threads.retain(|t| t.id != tid);
+                            server.live.draft_threads.remove(&tid);
+                            server.live.timelines.remove(&tid);
+                            server.live.draft_thread_worktree.remove(&tid);
+                            server.live.draft_thread_base_ref.remove(&tid);
+                            server.live.draft_thread_pr_links.remove(&tid);
+                            unbind_master = Some((server.id.clone(), tid.clone()));
+                            give_back_message_to_live(&mut server.live, &tid, launch.draft);
+                        } else {
+                            if let Some((previous, optimistic)) = launch.restore_title
+                                && let Some(thr) = server.threads.iter_mut().find(|t| t.id == tid)
+                                && thr.title == optimistic
+                            {
+                                thr.title = previous;
+                            }
+                            if launch.was_draft {
+                                server.live.draft_threads.insert(tid.clone());
+                                server
+                                    .live
+                                    .draft_thread_worktree
+                                    .insert(tid.clone(), launch.use_worktree);
+                            } else if launch.was_forked_worktree {
+                                server.live.forked_worktree_pending.insert(tid.clone());
+                            }
+                            if let Some(base_ref) = launch.worktree_base_ref {
+                                server.live.draft_thread_base_ref.insert(tid.clone(), base_ref);
+                            }
+                            if let Some(pr) = launch.link_pr {
+                                server.live.draft_thread_pr_links.insert(tid.clone(), pr);
+                            }
+                            give_back_message_to_live(&mut server.live, &tid, launch.draft);
                         }
-                        if launch.was_draft {
-                            server.live.draft_threads.insert(tid.clone());
-                            server
-                                .live
-                                .draft_thread_worktree
-                                .insert(tid.clone(), launch.use_worktree);
-                        } else if launch.was_forked_worktree {
-                            server.live.forked_worktree_pending.insert(tid.clone());
-                        }
-                        if let Some(base_ref) = launch.worktree_base_ref {
-                            server.live.draft_thread_base_ref.insert(tid.clone(), base_ref);
-                        }
-                        if let Some(pr) = launch.link_pr {
-                            server.live.draft_thread_pr_links.insert(tid.clone(), pr);
-                        }
-                        give_back_message_to_live(&mut server.live, &tid, launch.draft);
                     }
                 }
                 error_banner_msg = Some(format!("{}: {error}", server.label));
@@ -1466,7 +1543,9 @@ impl AppState {
             }
             ClientEvent::ThreadRemoved(thread_id) => {
                 server.threads.retain(|t| t.id != thread_id);
-                return;
+                server.live.master.attached_threads.retain(|(_, tid, _)| tid != &thread_id);
+                unbind_master = Some((server.id.clone(), thread_id));
+                None
             }
             ClientEvent::ProjectUpdated(project) => {
                 super::upsert_by(&mut server.projects, *project, |a, b| a.id == b.id);
@@ -1549,6 +1628,19 @@ impl AppState {
                 }
             }
             return;
+        }
+        if let Some((srv_id, tid)) = unbind_master
+            && self
+                .persisted
+                .master_threads
+                .get(&srv_id)
+                .map(String::as_str)
+                == Some(tid.as_str())
+        {
+            self.persisted.master_threads.remove(&srv_id);
+            self.save_persisted();
+            self.dock_badge_cache_key = None;
+            self.sync_dock_badge();
         }
         if let Some(msg) = error_banner_msg {
             self.set_error_banner(msg);
@@ -1657,7 +1749,10 @@ impl AppState {
         servers
             .map(|server| {
                 let asks = child_asks_among(&server.threads);
-                let threads = server.threads.iter().filter(|t| t.is_in_inbox());
+                let threads = server
+                    .threads
+                    .iter()
+                    .filter(|t| t.is_in_inbox() && !self.is_master_on(&server.id, &t.id));
                 threads
                     .filter(|t| {
                         t.needs_attention()
@@ -1688,6 +1783,7 @@ impl AppState {
             for thread in server.threads.iter().filter(|t| {
                 t.is_listed()
                     && !t.is_archived()
+                    && !self.is_master_on(&server.id, &t.id)
                     && !server.live.draft_threads.contains(&t.id)
                     && !server.live.in_flight_launches.contains_key(&t.id)
             }) {
@@ -1769,6 +1865,7 @@ impl AppState {
                 }
                 for extra in &server.live.thread_search_extra_threads {
                     if extra.deleted_at.is_some()
+                        || self.is_master_on(&server.id, &extra.id)
                         || self.thread_by_id(&extra.id).is_some()
                         || found.iter().any(|r| r.thread.id == extra.id)
                     {

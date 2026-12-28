@@ -1,23 +1,207 @@
 #![forbid(unsafe_code)]
 
-use rune::{Cx, El, ScrollSpec, Tx, col, icon, row, text};
+use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, ButtonVariant, Divider};
 
-use crate::app::AppState;
+use crate::app::{AppState, MASTER_POPOUT_SCROLL_KEY};
 use crate::protocol::ThreadShell;
-use crate::ui::{custom, dialogs};
 use crate::ui::theme::{
-    AccentBadge as _, ICON_BRANCH, centered_status, loading_spinner, scroll_pane, small_button,
-    status_dot,
+    AccentBadge as _, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_SPARK, TabStop as _, centered_status,
+    loading_spinner, scroll_pane, small_button, status_dot,
 };
 use crate::ui::timeline;
+use crate::ui::{custom, dialogs, master_thread};
+
+/// Dedicated window key for the detached Floating Master HUD window (works both before and after
+/// the first Master message is sent).
+pub const MASTER_POPOUT_KEY: &str = "popout:master";
+
+pub fn is_master_popout_key(key: &str) -> bool {
+    key == MASTER_POPOUT_KEY
+}
 
 pub fn popout_window_key(thread_id: &str) -> String {
     format!("popout:{thread_id}")
 }
 
 pub fn thread_id_from_window_key(key: &str) -> Option<&str> {
+    if key == MASTER_POPOUT_KEY {
+        return None;
+    }
     key.strip_prefix("popout:").filter(|id| !id.is_empty())
+}
+
+/// Standalone secondary window view for the detached Floating Master HUD (`popout:master`).
+fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) -> El {
+    let c = &k.c;
+    let inset_left = cx.titlebar_inset().max(76.0);
+    let master_id = s.master_thread_id().map(str::to_owned);
+    let is_busy = s.is_master_busy();
+
+    let title_badge = row()
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(c.bg_accent.alpha(0.16))
+        .child(if is_busy {
+            loading_spinner(11.0, c.text_accent)
+        } else {
+            icon(&ICON_SPARK, 11.5).color(c.text_accent)
+        });
+    let title_el = if master_id.is_some() {
+        row()
+            .key("popout-master-switch")
+            .role("button")
+            .tab_stop(k)
+            .label("Master Thread options")
+            .h(26.0)
+            .px(6.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .no_window_drag()
+            .on_press(|s: &mut AppState| s.toggle_master_switch_menu())
+            .child(title_badge)
+            .child(
+                text("Master")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .nowrap(),
+            )
+            .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_faint))
+    } else {
+        row()
+            .key("popout-master-title")
+            .h(26.0)
+            .px(6.0)
+            .gap(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .child(title_badge)
+            .child(
+                text("Master")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .nowrap(),
+            )
+    };
+
+    let mut header = row()
+        .key("popout-header/master")
+        .w_full()
+        .h(44.0)
+        .pl(inset_left)
+        .pr(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.bg_deep)
+        .window_drag()
+        .child(title_el)
+        .child(el().grow(1.0))
+        .child(
+            small_button("popout-master-dock", "Dock", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.dock_master_from_popout(tx);
+                })
+                .build(k)
+                .no_window_drag(),
+        );
+    if master_id.is_some() {
+        header = header.child(
+            small_button("popout-focus-main/master", "Open in main", ButtonVariant::Ghost)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.open_master_in_main(tx);
+                })
+                .build(k)
+                .no_window_drag(),
+        );
+    }
+
+    let feed_w = (cx.window_size().0 - 40.0).max(200.0).floor();
+    let stage = master_thread::master_timeline_stage(
+        s,
+        feed_w,
+        MASTER_POPOUT_SCROLL_KEY.to_owned(),
+        true,
+        k,
+    );
+    let composer_bar = master_thread::master_popout_composer(s, cx.window_size().0, k);
+
+    let shell = col()
+        .key("popout-shell/master")
+        .w_full()
+        .h_full()
+        .fill(c.bg_base)
+        .on_press(|s: &mut AppState| {
+            s.master.switch_menu_open = false;
+            s.master.mention_open = false;
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+            }
+            if s.is_master_model_picker_open() {
+                s.side_chat_model_picker_thread = None;
+                s.model_picker_search.focused = false;
+                s.model_picker_permissions_open = false;
+            }
+        })
+        .child(header)
+        .child(Divider::horizontal().build(k).key("popout-header-div"))
+        .child(stage)
+        .child(Divider::horizontal().build(k).key("popout-composer-div"))
+        .child(composer_bar);
+    let shell = s.custom.look.dress_part(shell, None, &[], k);
+
+    let mut layer = Vec::new();
+    let solid = crate::ui::custom::kit::solid(k);
+    let win_w = cx.window_size().0;
+    if let Some(ref tid) = master_id {
+        dialogs::mount_approval(s, Some(tid.as_str()), &solid, &mut layer);
+        dialogs::mount_confirm_rollback(s, Some(tid.as_str()), &solid, &mut layer);
+    }
+    crate::ui::mount_floating_toasts(s, win_w, &solid, &mut layer);
+    if s.quit_hold.hint_visible() {
+        layer.push(crate::ui::quit_hint(s, &solid));
+    }
+
+    rune_kit::root(shell, layer).on_key(move |s: &mut AppState, ev, tx| {
+        if ev.key == rune::Key::Escape {
+            if let Some(tid) = s.master_thread_id().map(str::to_owned) {
+                if s.pending_rollback
+                    .as_ref()
+                    .is_some_and(|p| p.in_popout && p.target.thread_id == tid)
+                {
+                    s.cancel_rollback();
+                    return true;
+                }
+                if s.runtime_requests.popout_reviews.contains_key(&tid) {
+                    s.close_approval_review(Some(&tid));
+                    return true;
+                }
+            }
+            if s.is_master_model_picker_open() {
+                s.close_model_picker(tx);
+                return true;
+            }
+            if s.master.mention_open || s.master.switch_menu_open {
+                s.master.mention_open = false;
+                s.master.switch_menu_open = false;
+                return true;
+            }
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+                return true;
+            }
+            if s.speech_listening && s.dictating_master() {
+                s.stop_dictation();
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// Standalone secondary window view for a popped-out thread (`SharedWindowSpec<AppState>`).
@@ -29,6 +213,10 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = custom::begin_popout(s, dark);
     cx.zoom(s.custom.look.spec.layout.zoom.unwrap_or(1.0));
     let c = &k.c;
+
+    if cx.window_key().is_some_and(is_master_popout_key) {
+        return master_popout_view(s, cx, &k);
+    }
 
     let Some(thread_id) = cx.window_key().and_then(thread_id_from_window_key) else {
         return col()
@@ -136,7 +324,7 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
 
-    header = header.child(
+    let header = header.child(
         small_button(
             format!("popout-focus-main/{thread_id}"),
             "Show in main window",
@@ -145,17 +333,17 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.focus_thread_in_main(&tid_main, tx);
         })
-        .build(&k),
+        .build(&k)
+        .no_window_drag(),
     );
 
-    // Live timeline feed
+    let scroll_key = format!("popout-scroll/{thread_id}");
+    let feed_w = (cx.window_size().0 - 40.0).max(200.0).floor();
     let items = s
         .timelines
         .get(thread_id)
         .map(crate::tracked::TrackedVec::as_slice)
         .unwrap_or(&[]);
-    let scroll_key = format!("popout-scroll/{thread_id}");
-    let feed_w = (cx.window_size().0 - 40.0).max(200.0).floor();
     let mut feed = col().w_full().min_w(0.0).gap(10.0);
     if items.is_empty() {
         let loading = s.loading_threads.contains(thread_id);
@@ -231,6 +419,61 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if tx.window_key().is_some_and(is_master_popout_key) {
+        if let Some(tid) = s.master_thread_id().map(str::to_owned)
+            && (s
+                .pending_rollback
+                .as_ref()
+                .is_some_and(|p| p.in_popout && p.target.thread_id == tid)
+                || s.runtime_requests.popout_reviews.contains_key(&tid))
+        {
+            return false;
+        }
+        let picker_target = s.master_model_picker_key().to_owned();
+        if s.side_chat_model_picker_thread.as_deref() == Some(picker_target.as_str())
+            && crate::ui::composer::handle_model_picker_shortcut(
+                s,
+                Some(picker_target.as_str()),
+                ev,
+                tx,
+            )
+        {
+            return true;
+        }
+        if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
+            if !tx.key_repeat() {
+                s.toggle_master_model_picker();
+                if s.is_master_model_picker_open() {
+                    tx.focus("sc-model-picker-search", false);
+                }
+            }
+            return true;
+        }
+        if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
+            if !tx.key_repeat() {
+                s.toggle_master_interaction_mode();
+            }
+            return true;
+        }
+        if ev.mods.shift && !ev.mods.alt && ev.is_command('d') {
+            if cfg!(target_os = "macos")
+                && s.can("orchestration:operate")
+                && !tx.key_repeat()
+            {
+                s.toggle_master_speech_dictation();
+            }
+            return true;
+        }
+        if ev.is_command('u') && ev.mods.shift && !ev.mods.alt {
+            if !tx.key_repeat()
+                && let Some(tid) = s.master_thread_id().map(str::to_owned)
+            {
+                s.toggle_thread_unread(&tid);
+            }
+            return true;
+        }
+        return false;
+    }
     let Some(tid) = tx.window_key().and_then(thread_id_from_window_key).map(str::to_owned) else {
         return false;
     };
@@ -240,6 +483,11 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
         || s.runtime_requests.popout_reviews.contains_key(&tid)
     {
         return false;
+    }
+    if s.side_chat_model_picker_thread.as_deref() == Some(tid.as_str())
+        && crate::ui::composer::handle_model_picker_shortcut(s, Some(tid.as_str()), ev, tx)
+    {
+        return true;
     }
     if ev.is_command('u') && ev.mods.shift && !ev.mods.alt {
         if !tx.key_repeat() {

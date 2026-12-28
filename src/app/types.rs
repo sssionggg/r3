@@ -40,6 +40,7 @@ pub struct SelectedAssistantPassage {
 pub enum SpeechDestination {
     MainComposer,
     CitationEditor,
+    MasterComposer,
 }
 
 pub struct DictationSession {
@@ -1518,6 +1519,9 @@ pub enum PaletteAction {
     ReopenClosedPanelTab,
     StashDraft,
     ToggleVoiceDictation,
+    ToggleMasterChatbox,
+    PopOutMasterThread,
+    StartFreshMasterThread,
     ToggleSidebar,
     ToggleBoringSidebar,
     ToggleTerminal,

@@ -290,6 +290,15 @@ impl AppState {
     }
 
     pub fn apply_pending_layout_effects(&mut self, tx: &mut rune::Tx) -> bool {
+        // Main-window layout effects (focus, scroll, shader prewarm) must never be drained into a
+        // secondary popout window's `Tx` — leave them queued for `"main"`.
+        if super::master_thread::in_popout_window(tx) {
+            if let Some(copied) = self.pending_copy.take() {
+                tx.copy(copied);
+                return true;
+            }
+            return false;
+        }
         let now = Instant::now();
         let mut dirty = self.poll_flashed_item(now);
         dirty |= self.resolve_message_jump(now, tx);
@@ -372,6 +381,10 @@ impl AppState {
             self.pop_out_thread(&tid, tx);
             dirty = true;
         }
+        if std::mem::take(&mut self.pending_popout_master) {
+            self.pop_out_master_thread(tx);
+            dirty = true;
+        }
         if let Some(copied) = self.pending_copy.take() {
             tx.copy(copied);
             dirty = true;
@@ -419,6 +432,10 @@ impl AppState {
         }
         if let Some(side_tid) = self.pending_side_chat_scroll_bottom.take() {
             tx.scroll_to_bottom(format!("side-chat-scroll/{side_tid}"));
+            dirty = true;
+        }
+        if std::mem::take(&mut self.master.pending_scroll_bottom) {
+            tx.scroll_to_bottom(super::MASTER_SCROLL_KEY);
             dirty = true;
         }
         if !self.pending_scroll_into_view.is_empty() {
@@ -2472,13 +2489,25 @@ impl AppState {
         }
         let target_env = link.environment_id.as_deref().unwrap_or_default();
         let target_tid = candidates[0].clone();
+        if !target_env.is_empty() && self.focus_environment(target_env, Some(target_tid.clone())) {
+            return;
+        }
         if self.open_thread_on_server(target_env, target_tid) {
             return;
         }
-        // Fallback: if this thread ID exists locally (e.g. local/fixture workspace), open it.
-        if let Some(local_tid) = candidates
-            .iter()
-            .find(|cid| self.resolve_local_thread_link(None, cid).is_some())
+        let known_other_env = !target_env.is_empty()
+            && (self.other_servers.get(target_env).is_some()
+                || self
+                    .persisted
+                    .environment_catalog
+                    .iter()
+                    .any(|e| e.environment_id == target_env));
+        // Fallback: if this link did not name a different known environment (e.g. fixture/v1
+        // workspace) and the thread ID exists locally, open it.
+        if !known_other_env
+            && let Some(local_tid) = candidates
+                .iter()
+                .find(|cid| self.resolve_local_thread_link(None, cid).is_some())
         {
             self.open_resolved_thread_in_current_env(local_tid.clone(), alt_open);
             return;
@@ -2584,8 +2613,19 @@ impl AppState {
 
     pub fn handle_markdown_link_tx(&mut self, url: &str, tx: &mut rune::Tx) {
         let mods = tx.mods();
+        let before = self.selected_thread.clone();
         self.handle_markdown_link_with_mods(url, mods.cmd || mods.ctrl);
-        self.apply_pending_layout_effects(tx);
+        let from_popout = super::master_thread::in_popout_window(tx);
+        if !from_popout {
+            self.apply_pending_layout_effects(tx);
+        }
+        if from_popout
+            && self.selected_thread != before
+            && self.selected_thread.is_some()
+        {
+            tx.focus_window("main");
+            self.window_focused = true;
+        }
     }
 
     /// Resolves a project ID for an arbitrary PR URL (matching `handle_markdown_link`).

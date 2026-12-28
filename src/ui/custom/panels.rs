@@ -22,7 +22,9 @@ use super::{find, icons::icon_named, node_at};
 use crate::app::AppState;
 use crate::custom::color::{Paint, role};
 use crate::custom::command::Command;
-use crate::custom::fences::{CONTEXT_CLOSE, CONTEXT_OPEN};
+use crate::custom::fences::{
+    CONTEXT_CLOSE, CONTEXT_OPEN, MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN,
+};
 use crate::custom::net::{Answer, Asker, Request};
 use crate::custom::permission::{Action, PrAction, SNOOZES, ThreadAction, fingerprint};
 use crate::custom::spec::{Panel, Place, Slot, UiDoc};
@@ -295,7 +297,10 @@ impl Given {
 fn message(text: Option<&str>, usage: &str) -> Result<String, String> {
     let text = text.map(str::trim).filter(|text| !text.is_empty());
     let text = text.ok_or_else(|| format!("{usage} needs a text"))?;
-    match [CONTEXT_OPEN, CONTEXT_CLOSE].iter().find(|mark| text.contains(*mark)) {
+    match [CONTEXT_OPEN, CONTEXT_CLOSE, MASTER_CONTEXT_OPEN, MASTER_CONTEXT_CLOSE]
+        .iter()
+        .find(|mark| text.contains(*mark))
+    {
         Some(mark) => Err(format!("a message can't have {mark} in it")),
         None => Ok(text.to_owned()),
     }

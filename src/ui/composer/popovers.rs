@@ -274,7 +274,7 @@ fn match_background_command_item<'a>(
 }
 
 /// A Stop that the agent has not finished, with Force stop once it doesn't answer.
-pub(super) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
+pub(crate) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<El> {
     let stop = s.run_stop(thread_id)?;
     let c = &k.c;
     let elapsed = stop

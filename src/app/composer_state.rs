@@ -119,7 +119,7 @@ fn write_speech_into_edit(
     (grown.saturating_sub(tail + spoken.len()), tail)
 }
 
-fn push_matching_skill_items<'a>(
+pub(super) fn push_matching_skill_items<'a>(
     skills: impl IntoIterator<Item = &'a crate::protocol::ServerProviderSkill>,
     q: &str,
     as_slash: bool,
@@ -227,36 +227,65 @@ fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a Proje
 
 impl AppState {
     pub fn toggle_speech_dictation(&mut self) {
+        self.toggle_speech_dictation_for(None);
+    }
+
+    pub fn toggle_master_speech_dictation(&mut self) {
+        self.toggle_speech_dictation_for(Some(SpeechDestination::MasterComposer));
+    }
+
+    fn toggle_speech_dictation_for(&mut self, forced: Option<SpeechDestination>) {
         if self.speech_listening {
+            let switching_target = forced.is_some_and(|want| {
+                self.dictation.as_ref().is_none_or(|s| s.destination != want)
+            });
             // The last words still arrive, so the thread keeps the dictation until they do.
             self.speech.stop();
             self.speech_listening = false;
             self.speech_level = 0.0;
-            return;
+            if !switching_target {
+                return;
+            }
+            self.end_dictation();
         }
         if !self.speech.is_available() {
             self.set_error_banner("Speech recognition is not available on this Mac.");
             return;
         }
         match self.speech.start(self.persisted.dictation_on_device_only) {
-            Ok(id) => self.begin_dictation(id),
+            Ok(id) => self.begin_dictation_for(id, forced),
             Err(err) => self.set_error_banner(err),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn begin_dictation(&mut self, id: u64) {
+        self.begin_dictation_for(id, None);
+    }
+
+    pub(super) fn begin_dictation_for(&mut self, id: u64, forced: Option<SpeechDestination>) {
         self.speech_partial.clear();
         self.speech_settled_words = 0;
         self.speech_listening = true;
         self.speech_level = 0.0;
+        let destination = forced.unwrap_or_else(|| {
+            if self.citation_editor.is_some() {
+                SpeechDestination::CitationEditor
+            } else if self.master_popout_focused
+                || (self.is_master_chatbox_visible() && self.master.input.focused)
+            {
+                SpeechDestination::MasterComposer
+            } else {
+                SpeechDestination::MainComposer
+            }
+        });
+        if destination == SpeechDestination::MasterComposer {
+            self.master.input.focused = true;
+        }
         self.dictation = Some(DictationSession {
             id,
             thread: self.selected_thread.clone(),
-            destination: if self.citation_editor.is_some() {
-                SpeechDestination::CitationEditor
-            } else {
-                SpeechDestination::MainComposer
-            },
+            destination,
         });
     }
 
@@ -264,8 +293,12 @@ impl AppState {
         self.dictation.as_ref().is_some_and(|s| s.destination == SpeechDestination::CitationEditor)
     }
 
+    pub fn dictating_master(&self) -> bool {
+        self.dictation.as_ref().is_some_and(|s| s.destination == SpeechDestination::MasterComposer)
+    }
+
     /// Sending, saving or abandoning the destination invalidates even a pending final result.
-    pub(super) fn stop_dictation(&mut self) {
+    pub fn stop_dictation(&mut self) {
         if self.dictation.is_some() {
             self.speech.stop();
             self.end_dictation();
@@ -283,21 +316,26 @@ impl AppState {
     /// Writes what was heard so far. Each transcript repeats the ones before it, so it replaces the
     /// words written last and leaves the rest of the message alone. Words the user has changed
     /// since are theirs: only what was said after them is added.
-    fn apply_speech_transcript(&mut self, transcript: &str) {
+    pub(super) fn apply_speech_transcript(&mut self, transcript: &str) {
         let Some(session) = &self.dictation else { return };
-        if session.thread != self.selected_thread {
+        let destination = session.destination;
+        if destination != SpeechDestination::MasterComposer
+            && session.thread != self.selected_thread
+        {
             return;
         }
         let written = std::mem::take(&mut self.speech_partial);
         // An edit before the dictated words keeps their distance to the end, one after them keeps
         // their start.
-        let text = if self.dictating_citation() {
-            if self.citation_editor.is_none() {
-                return;
+        let text = match destination {
+            SpeechDestination::CitationEditor => {
+                if self.citation_editor.is_none() {
+                    return;
+                }
+                &self.citation_comment_input.text
             }
-            &self.citation_comment_input.text
-        } else {
-            &self.composer.text
+            SpeechDestination::MasterComposer => &self.master.input.text,
+            SpeechDestination::MainComposer => &self.composer.text,
         };
         let (start, tail) = self.speech_written_at;
         let place = [Some(start), text.len().checked_sub(tail + written.len())]
@@ -314,10 +352,10 @@ impl AppState {
         if spoken.is_empty() && place.is_none() {
             return;
         }
-        let edit = if self.dictating_citation() {
-            &mut self.citation_comment_input
-        } else {
-            &mut self.composer
+        let edit = match destination {
+            SpeechDestination::CitationEditor => &mut self.citation_comment_input,
+            SpeechDestination::MasterComposer => &mut self.master.input,
+            SpeechDestination::MainComposer => &mut self.composer,
         };
         self.speech_written_at = write_speech_into_edit(edit, place, &spoken);
         self.speech_partial = spoken;
@@ -360,6 +398,7 @@ impl AppState {
         let Some(att) = self
             .composer_attachments
             .iter()
+            .chain(self.master.attachments.iter())
             .find(|a| a.local_id == local_id && a.is_image()
                 && a.status != ComposerAttachmentStatus::Uploading)
         else {
@@ -640,6 +679,7 @@ impl AppState {
         let Some(att) = self
             .composer_attachments
             .iter_mut()
+            .chain(self.master.attachments.iter_mut())
             .find(|a| a.local_id == old_local_id)
         else {
             self.set_error_banner("The original attachment is no longer in the composer.");
@@ -813,6 +853,7 @@ impl AppState {
                 generate_title: true,
                 model_selection: ms,
                 runtime_mode: runtime_mode.clone(),
+                interaction_mode: "default".to_owned(),
                 use_worktree: true,
                 worktree_base_ref,
                 branch: None,
@@ -1516,6 +1557,7 @@ impl AppState {
             || self.renaming_thread.is_some()
             || self.sidebar_thread_menu.is_some()
             || self.has_blocking_modal()
+            || (self.is_master_chatbox_visible() && self.master.input.focused)
             || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
     }
 
@@ -1780,6 +1822,31 @@ impl AppState {
             || !self.composer_line_notes.is_empty()
     }
 
+    pub fn has_uploading_master_attachments(&self) -> bool {
+        self.master.attachments.iter().any(|a| {
+            matches!(
+                a.status,
+                ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+            )
+        })
+    }
+
+    pub fn has_ready_master_attachments(&self) -> bool {
+        self.master
+            .attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+    }
+
+    pub fn attach_files_to_master(&mut self, paths: &[PathBuf]) {
+        self.master.drop_hover = false;
+        self.attach_paths_to(Some(super::MASTER_ATTACHMENT_TARGET), paths);
+    }
+
+    pub fn attach_pasted_png_to_master(&mut self, png_bytes: &[u8]) {
+        self.attach_png_to(Some(super::MASTER_ATTACHMENT_TARGET), png_bytes);
+    }
+
     pub fn attach_files_from_paths(&mut self, paths: &[PathBuf]) {
         self.composer_drop_hover = false;
         self.attach_paths_to(None, paths);
@@ -1885,6 +1952,7 @@ impl AppState {
             bytes,
         });
         let attachments = match popout {
+            Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
@@ -1903,12 +1971,9 @@ impl AppState {
         }
     }
 
-    pub fn remove_composer_attachment(&mut self, local_id: &str) {
-        self.remove_attachment_from(None, local_id);
-    }
-
     pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
         let attachments = match popout {
+            Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
@@ -2530,6 +2595,7 @@ impl AppState {
             attachments: draft.attachments,
             context_threads: draft.context_threads,
             link_pr,
+            background: false,
         })));
         if use_worktree && self.selected_thread.as_deref() == Some(launch_thread_id.as_str()) {
             self.sync_worktree_setup_subscription(&launch_thread_id);
@@ -2965,7 +3031,14 @@ impl AppState {
             self.side_chat_model_picker_thread = None;
             self.model_picker_search.focused = false;
             if let Some(tid) = side_thread_id {
-                self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+                if self.is_master_model_picker_target(tid) {
+                    if self.is_master_chatbox_visible() {
+                        self.master.input.focused = true;
+                        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                    }
+                } else {
+                    self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+                }
             } else {
                 self.request_focus_composer();
             }
@@ -3004,7 +3077,18 @@ impl AppState {
         self.model_picker_open = false;
         self.model_picker_permissions_open = false;
         if let Some(tid) = self.side_chat_model_picker_thread.take() {
-            self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+            if self.is_master_model_picker_target(&tid) {
+                self.master.input.focused = true;
+                if super::master_thread::in_popout_window(tx) {
+                    tx.focus(super::MASTER_POPOUT_INPUT_KEY, false);
+                    return;
+                }
+                if self.is_master_chatbox_visible() {
+                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                }
+            } else {
+                self.pending_focus_key = Some(format!("side-chat-input/{tid}"));
+            }
         } else {
             self.request_focus_composer();
         }
@@ -3015,9 +3099,15 @@ impl AppState {
         self.model_picker_search = TextEdit::new("");
         self.model_picker_cursor = None;
         self.model_picker_show_legacy = false;
-        let active_prov = thread_id
-            .and_then(|tid| self.thread_by_id(tid))
-            .map(|t| t.model_selection.provider_label().to_owned());
+        let active_prov = match thread_id {
+            Some(tid) if tid == super::MASTER_MODEL_TARGET => {
+                Some(self.master_model_selection().provider_label().to_owned())
+            }
+            Some(tid) => self
+                .thread_by_id(tid)
+                .map(|t| t.model_selection.provider_label().to_owned()),
+            None => None,
+        };
         if let Some(prov) = active_prov
             && self.providers.iter().any(|p| p.instance_id == prov)
         {
@@ -3104,6 +3194,13 @@ impl AppState {
     }
 
     pub fn set_thread_model_option_str(&mut self, tid: &str, option_id: &str, value: String) {
+        if tid == super::MASTER_MODEL_TARGET {
+            let mut sel = self.master_model_selection();
+            sel.set_option_value(option_id, serde_json::Value::String(value));
+            self.remember_model_selection(&sel);
+            self.master.pending_model_selection = Some(sel);
+            return;
+        }
         let Some(selection) = self.thread_by_id_mut(tid).map(|thr| {
             thr.model_selection
                 .set_option_value(option_id, serde_json::Value::String(value));
@@ -3121,6 +3218,14 @@ impl AppState {
     }
 
     pub fn toggle_thread_model_option_bool(&mut self, tid: &str, option_id: &str, default_val: bool) {
+        if tid == super::MASTER_MODEL_TARGET {
+            let mut sel = self.master_model_selection();
+            let cur = sel.option_bool(option_id).unwrap_or(default_val);
+            sel.set_option_value(option_id, serde_json::Value::Bool(!cur));
+            self.remember_model_selection(&sel);
+            self.master.pending_model_selection = Some(sel);
+            return;
+        }
         let Some(selection) = self.thread_by_id_mut(tid).map(|thr| {
             let cur = thr
                 .model_selection
@@ -3143,6 +3248,13 @@ impl AppState {
 
     pub fn set_thread_model(&mut self, tid: &str, selection: ModelSelection) {
         self.model_picker_permissions_open = false;
+        if tid == super::MASTER_MODEL_TARGET {
+            let current_sel = self.master_model_selection();
+            let resolved = self.resolve_sticky_model_selection(selection, Some(&current_sel));
+            self.remember_model_selection(&resolved);
+            self.master.pending_model_selection = Some(resolved);
+            return;
+        }
         let current_busy_provider_switch = self.connection.is_live()
             && self.thread_by_id(tid).is_some_and(|thr| {
                 thr.is_busy()
@@ -3175,6 +3287,10 @@ impl AppState {
     pub fn set_thread_runtime_mode(&mut self, tid: &str, mode: &str) {
         let next = mode.to_owned();
         self.model_picker_permissions_open = false;
+        if tid == super::MASTER_MODEL_TARGET {
+            self.master.pending_runtime_mode = Some(next);
+            return;
+        }
         if let Some(thr) = self.thread_by_id_mut(tid) {
             thr.runtime_mode = next.clone();
         }
@@ -3195,6 +3311,10 @@ impl AppState {
 
     pub fn set_thread_interaction_mode(&mut self, tid: &str, mode: &str) {
         let next = mode.to_owned();
+        if tid == super::MASTER_MODEL_TARGET {
+            self.master.pending_interaction_mode = next;
+            return;
+        }
         if let Some(thr) = self.thread_by_id_mut(tid) {
             thr.interaction_mode = next.clone();
         }
@@ -3214,6 +3334,15 @@ impl AppState {
     }
 
     pub fn toggle_thread_interaction_mode(&mut self, tid: &str) {
+        if tid == super::MASTER_MODEL_TARGET {
+            let next = if self.master.pending_interaction_mode == "plan" {
+                "default"
+            } else {
+                "plan"
+            };
+            self.set_thread_interaction_mode(tid, next);
+            return;
+        }
         let next = match self
             .thread_by_id(tid)
             .map(|t| t.interaction_mode.as_str())

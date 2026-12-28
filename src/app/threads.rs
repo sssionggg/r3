@@ -21,6 +21,7 @@ pub(super) struct OptimisticThreadSpec {
     pub(super) generate_title: bool,
     pub(super) model_selection: ModelSelection,
     pub(super) runtime_mode: String,
+    pub(super) interaction_mode: String,
     pub(super) use_worktree: bool,
     pub(super) worktree_base_ref: Option<String>,
     pub(super) branch: Option<String>,
@@ -724,7 +725,7 @@ impl AppState {
             title: spec.title.clone(),
             model_selection: Box::new(spec.model_selection.clone()),
             runtime_mode: spec.runtime_mode.clone(),
-            interaction_mode: "default".to_owned(),
+            interaction_mode: spec.interaction_mode.clone(),
             branch: spec.branch.map(String::into_boxed_str),
             worktree_path: spec.worktree_path.map(String::into_boxed_str),
             group: spec.group.clone().map(Box::new),
@@ -786,7 +787,7 @@ impl AppState {
                 generate_title: spec.generate_title,
                 model_selection: spec.model_selection,
                 runtime_mode: spec.runtime_mode,
-                interaction_mode: "default".to_owned(),
+                interaction_mode: spec.interaction_mode,
                 use_worktree: spec.use_worktree,
                 worktree_base_ref: spec.worktree_base_ref,
                 group: spec.group,
@@ -795,6 +796,7 @@ impl AppState {
                 attachments: spec.draft.attachments,
                 context_threads: spec.draft.context_threads,
                 link_pr: spec.link_pr,
+                background: spec.background,
             })));
         }
     }
@@ -992,6 +994,7 @@ impl AppState {
                     generate_title: !has_explicit_title,
                     model_selection,
                     runtime_mode,
+                    interaction_mode: "default".to_owned(),
                     use_worktree,
                     worktree_base_ref,
                     branch: None,
@@ -1113,6 +1116,9 @@ impl AppState {
     /// Untouched local draft threads (such as the fresh composer opened after adding a new
     /// project or pressing ⌘N) stay out of the sidebar until they have a prompt or are sent.
     pub fn thread_visible_in_sidebar(&self, thread_id: &str) -> bool {
+        if self.is_master_thread(thread_id) {
+            return false;
+        }
         if !self.draft_threads.contains(thread_id) {
             return true;
         }
@@ -1148,6 +1154,13 @@ impl AppState {
     }
 
     pub fn select_thread(&mut self, thread_id: String) {
+        if self.is_master_thread(&thread_id) {
+            // Single active Master surface: opening Master in main closes the docked chatbox.
+            self.master.open = false;
+            self.master.input.focused = false;
+            self.master.switch_menu_open = false;
+            self.master.mention_open = false;
+        }
         let mut prev_nav = self.current_nav_entry();
         // Older search hits can be outside the loaded shell. Retain the opened
         // thread so its header and composer survive clearing or changing search.
@@ -1299,6 +1312,9 @@ impl AppState {
             if let Some(stid) = self.active_right_panel_thread_id().map(str::to_owned) {
                 self.subscribe_side_thread(&stid, false);
             }
+            if self.is_master_chatbox_visible() {
+                self.ensure_master_subscribed();
+            }
         }
         self.sync_active_workspace();
     }
@@ -1309,7 +1325,13 @@ impl AppState {
         self.stow_composer();
         self.selected_thread = None;
         self.selected_draft_was_listed = false;
-        if let Some(next) = self.threads.first().map(|t| t.id.clone()) {
+        if let Some(next) = self
+            .threads
+            .iter()
+            .find(|t| !self.is_master_thread(&t.id))
+            .or_else(|| self.threads.first())
+            .map(|t| t.id.clone())
+        {
             let page = self.active_tab;
             let recorded = std::mem::replace(&mut self.nav_suppress_record, true);
             self.select_thread(next);
@@ -1341,6 +1363,10 @@ impl AppState {
             ComposerKind::Main
         } else if self.popout_threads.contains_key(thread_id) {
             ComposerKind::Popout
+        } else if self.is_master_chatbox_visible() && self.is_master_thread(thread_id) {
+            self.master.away_from_bottom = false;
+            self.master.pending_scroll_bottom = true;
+            ComposerKind::Master
         } else {
             self.side_chat_away_from_bottom.remove(thread_id);
             self.pending_side_chat_scroll_bottom = Some(thread_id.to_owned());
@@ -1367,7 +1393,12 @@ impl AppState {
                 .as_deref()
                 .is_some_and(|tid| self.thread_by_id(tid).is_none())
             {
-                self.selected_thread = self.threads.first().map(|t| t.id.clone());
+                self.selected_thread = self
+                    .threads
+                    .iter()
+                    .find(|t| !self.is_master_thread(&t.id))
+                    .or_else(|| self.threads.first())
+                    .map(|t| t.id.clone());
             }
             self.notice_banner = Some("Project removed (Demo)".to_owned());
         }
@@ -2064,6 +2095,7 @@ impl AppState {
             generate_title: !has_explicit_title,
             model_selection,
             runtime_mode,
+            interaction_mode: "default".to_owned(),
             use_worktree,
             worktree_base_ref,
             branch: (!live).then(|| {

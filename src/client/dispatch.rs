@@ -875,6 +875,7 @@ pub(super) fn handle_rpc_success(
         PendingRpc::LaunchThread {
             requested_thread_id,
             link_pr,
+            background,
         } => {
             let mut val = val;
             let tid = val
@@ -913,7 +914,11 @@ pub(super) fn handle_rpc_success(
                     });
                 }
                 sink.emit(ClientEvent::ThreadLaunched(tid.clone()));
-                if session.ws.is_some() {
+                if background {
+                    if session.ws.is_some() {
+                        let _ = session.subscribe_side_thread(&tid, after_seq);
+                    }
+                } else if session.ws.is_some() {
                     let _ = session.subscribe_thread(&tid, after_seq);
                 } else {
                     load_and_subscribe_thread(session, &tid, sink);

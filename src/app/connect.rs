@@ -56,11 +56,18 @@ impl AppState {
                 .values()
                 .chain(self.popout_composers.values())
                 .any(|edit| !edit.text.trim().is_empty());
+        let has_master_draft = !self.master.input.text.trim().is_empty()
+            || !self.master.attachments.is_empty()
+            || !self.master.attached_threads.is_empty()
+            || self.master.pending_launch.is_some();
         if self.keeps_drafts() {
             if self.citation_editor.is_some() {
                 losses.push("the comment you’re writing on a quote".to_owned());
             }
-        } else if has_drafts || self.citation_editor.is_some() {
+            if has_master_draft {
+                losses.push("unsent Master Thread message".to_owned());
+            }
+        } else if has_drafts || has_master_draft || self.citation_editor.is_some() {
             losses.push("unsent drafts and any attached files or citations".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()

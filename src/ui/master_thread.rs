@@ -1,0 +1,1683 @@
+#![forbid(unsafe_code)]
+
+//! Window-global Master Thread UI (Option C — Website-Style Bottom-Left Chatbox):
+//! - Minimized dock pinned at the bottom of the thread sidebar (`sidebar_master_dock`),
+//!   falling back to a compact bottom-left pill (`master-dock-pill`) on pages without a sidebar
+//! - Non-modal, corner-resizable floating chatbox (`mount_master_chatbox`, toggled with `⌘.` / `⌘0`)
+//! - Shared composer, `@` mention picker, and header components reused by the detached
+//!   Floating Master HUD window (`src/ui/popout.rs`)
+
+use rune::{
+    Color, Cursor, El, FileDialogOptions, Phase, PointerButton, PointerEvent, ScrollSpec, Tx, col,
+    el, icon, row, text,
+};
+use rune_kit::{
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, TextArea,
+};
+
+use crate::app::{
+    AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, MASTER_ATTACHMENT_TARGET,
+    MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
+    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY, MASTER_SCROLL_KEY,
+};
+use crate::protocol::single_line_title;
+use crate::ui::composer::{
+    Rim, RoundAction, composer_rich_style, flush_textarea_kit, model_button, plan_button,
+    render_attachment_chip, render_run_stop, round_action_icon_btn,
+    side_chat_model_picker_popover, typing_card,
+};
+use crate::ui::theme::{
+    Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_FILE, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE, ICON_PAPERCLIP, ICON_PLUS, ICON_PR,
+    ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE, TabStop as _, centered_status,
+    close_icon_btn, elevate_floating, elevate_overlay, h_hairline, h_rule, icon_tile,
+    icon_tooltip, is_dark, loading_spinner, meta_medium_font, neutral_selection_fill, pressable,
+    scroll_pane, selection_fill, status_dot, voice_listening_pill,
+};
+use crate::ui::timeline;
+
+/// Starter orchestration prompts matching daily cross-thread workflows.
+const STARTER_PROMPTS: [(&str, &str, bool, bool); 4] = [
+    (
+        "Rank active threads by impact",
+        "Rank my active threads by impact and highlight anything waiting on me.",
+        true,
+        false,
+    ),
+    (
+        "Find a thread working on…",
+        "Find the thread that is working on ",
+        false,
+        false,
+    ),
+    (
+        "Open a new thread to investigate…",
+        "Open a new thread to investigate ",
+        false,
+        false,
+    ),
+    (
+        "Pass Thread A info to Thread B",
+        "Pass the key findings from the first attached thread to the second thread and have it continue the work.",
+        false,
+        true,
+    ),
+];
+
+fn attached_chips_strip(s: &AppState, can_operate: bool, k: &Kit) -> Option<El> {
+    if s.master.attached_threads.is_empty() && s.master.attachments.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let mut strip = row()
+        .key("master-attachments")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .scroll_edge_fade(SCROLL_FADE);
+    for (_, tid, title) in &s.master.attached_threads {
+        let rm_id = tid.clone();
+        let chip = row()
+            .key(format!("master-attach/{tid}"))
+            .h(22.0)
+            .pl(7.0)
+            .pr(4.0)
+            .gap(4.0)
+            .radius(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(c.bg_accent.alpha(0.12))
+            .border(1.0, c.bg_accent.alpha(0.32))
+            .child(
+                text(format!("@{title}"))
+                    .max_w(168.0)
+                    .font(k.ty.small_medium)
+                    .color(c.text_accent)
+                    .truncate(),
+            )
+            .child(
+                close_icon_btn(16.0, "Remove referenced thread", k)
+                    .key(format!("master-attach-rm/{tid}"))
+                    .on_press(move |s: &mut AppState| s.remove_master_attachment(&rm_id)),
+            );
+        strip = strip.child(chip);
+    }
+    for att in &s.master.attachments {
+        strip = strip.child(render_attachment_chip(
+            att,
+            can_operate,
+            Some(MASTER_ATTACHMENT_TARGET),
+            k,
+        ));
+    }
+    strip = strip.child(el().grow(1.0));
+    Some(strip)
+}
+
+/// Floating command / skill / PR autocomplete popover directly above the Master composer card
+/// (`/` slash commands & skills, `$`/`:` skills, `#` pull requests).
+fn master_command_menu_popover(
+    s: &AppState,
+    trigger: &ComposerTrigger,
+    items: &[ComposerMenuItem],
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let (heading, trigger_icon) = match trigger.kind {
+        ComposerTriggerKind::SlashCommand => ("Commands", &ICON_SLASH),
+        ComposerTriggerKind::Skill => ("Skills", &ICON_SPARK),
+        ComposerTriggerKind::PullRequest => ("Pull requests", &ICON_PR),
+        ComposerTriggerKind::Path => ("Workspace files", &ICON_FILE),
+    };
+    let active_idx = if items.is_empty() {
+        0
+    } else {
+        s.master.menu_index.min(items.len() - 1)
+    };
+
+    let header = row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(trigger_icon, 12.0).color(c.text_faint))
+        .child(text(heading).font(k.ty.small_medium).color(c.text_muted))
+        .child(el().grow(1.0))
+        .child(
+            text("↑↓ · ↵ · Esc")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+
+    let mut list = col()
+        .key(MASTER_COMMAND_LIST_KEY)
+        .w_full()
+        .max_h(200.0)
+        .min_h(0.0)
+        .shrink()
+        .px(6.0)
+        .py(5.0)
+        .gap(2.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(SCROLL_FADE);
+
+    if items.is_empty() {
+        let empty_text = if matches!(
+            trigger.kind,
+            ComposerTriggerKind::Skill | ComposerTriggerKind::SlashCommand
+        ) && s.is_active_workspace_skills_scanning()
+        {
+            "Searching workspace skills…".to_owned()
+        } else if trigger.kind == ComposerTriggerKind::Skill && trigger.query.trim().is_empty() {
+            "No skills found. Try / to browse commands.".to_owned()
+        } else {
+            format!("No matching {heading}")
+        };
+        list = list.child(
+            row().w_full().px(8.0).py(10.0).child(
+                text(empty_text)
+                    .font(k.ty.small)
+                    .color(c.text_faint),
+            ),
+        );
+    } else {
+        for (idx, item) in items.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let show_leading_icon = trigger.kind != ComposerTriggerKind::SlashCommand;
+            let mut row_el = row()
+                .key(format!("master-cmd/{}", item.id))
+                .role("button")
+                .label(format!("{} — {}", item.label, item.description))
+                .w_full()
+                .min_h(28.0)
+                .px(8.0)
+                .gap(7.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .a11y_selected(is_active)
+                .hover_fill(c.layer_02)
+                .fill(if is_active {
+                    selection_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.master_menu_accept(idx, tx);
+                });
+
+            if show_leading_icon {
+                row_el = row_el.child(icon(trigger_icon, 12.0).color(if is_active {
+                    c.text_base
+                } else {
+                    c.text_faint
+                }));
+            }
+
+            row_el = row_el
+                .child(
+                    text(item.label.clone())
+                        .font(k.ty.small_medium)
+                        .color(if is_active {
+                            c.text_strong
+                        } else {
+                            c.text_base
+                        })
+                        .nowrap(),
+                )
+                .child(
+                    text(item.description.clone())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                );
+
+            if let Some(badge) = item.badge.as_deref() {
+                row_el = row_el.child(
+                    row()
+                        .px(5.0)
+                        .py(1.5)
+                        .radius(4.0)
+                        .shrink_by(0.0)
+                        .fill(c.layer_03)
+                        .child(text(badge).font(k.ty.small).color(c.text_muted)),
+                );
+            }
+            list = list.child(row_el);
+        }
+    }
+
+    let menu = col()
+        .key("master-command-menu")
+        .w_full()
+        .radius(k.radius.md)
+        .fill(c.surface_float)
+        .border(1.0, c.border_base)
+        .clip_rounded(k.radius.md)
+        .on_press(|_: &mut AppState| {})
+        .child(header)
+        .child(h_rule(k))
+        .child(list);
+
+    elevate_floating(menu, k).on_any_press(
+        |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
+            if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                && !tx.is_hovered(MASTER_INPUT_KEY)
+                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
+            {
+                s.dismiss_master_menu();
+            }
+        },
+    )
+}
+
+fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
+    if !s.master.mention_open {
+        return None;
+    }
+    let c = &k.c;
+    let candidates = s.master_mention_candidates();
+    let selected = s.master.mention_selected.min(candidates.len().saturating_sub(1));
+
+    let mut list = col()
+        .key("master-mention-popover")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(c.surface_float)
+        .border(1.0, c.border_base)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            text("Reference a thread (@)")
+                .px(6.0)
+                .py(2.0)
+                .font(k.ty.small_medium)
+                .color(c.text_faint),
+        );
+
+    if candidates.is_empty() {
+        list = list.child(
+            text("No matching threads")
+                .px(6.0)
+                .py(6.0)
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    } else {
+        let mut rows = col().w_full().gap(2.0);
+        for (idx, thr) in candidates.into_iter().enumerate() {
+            let tid = thr.id.clone();
+            let title = single_line_title(&thr.title);
+            let proj = s
+                .project_for(&thr.project_id)
+                .map(|p| p.title.as_str())
+                .unwrap_or("No project");
+            let dot_col = if thr.needs_attention() {
+                c.warning.fg
+            } else if thr.is_busy() {
+                c.text_accent
+            } else {
+                c.success.fg
+            };
+            let active = idx == selected;
+            let row_el = row()
+                .key(format!("master-mention/{tid}"))
+                .role("button")
+                .label(format!("Reference thread {title}"))
+                .w_full()
+                .h(28.0)
+                .px(7.0)
+                .gap(7.0)
+                .radius(6.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .fill(if active {
+                    neutral_selection_fill(k)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.pick_master_mention(&tid, tx);
+                })
+                .child(status_dot(dot_col))
+                .child(
+                    text(title)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    text(proj.to_owned())
+                        .max_w(90.0)
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .truncate(),
+                );
+            rows = rows.child(row_el);
+        }
+        list = list.child(
+            rows.max_h(168.0)
+                .scroll(ScrollSpec { stick_bottom: false }),
+        );
+    }
+    Some(elevate_floating(list, k).on_any_press(
+        |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
+            if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                && !tx.is_hovered("master-mention-trigger")
+                && !tx.is_hovered(MASTER_INPUT_KEY)
+                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
+            {
+                s.master.mention_open = false;
+            }
+        },
+    ))
+}
+
+fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
+    if !s.master.switch_menu_open || s.master_thread_id().is_none() {
+        return None;
+    }
+    let c = &k.c;
+
+    let menu = col()
+        .key("master-switch-menu")
+        .w_full()
+        .px(6.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(k.radius.md)
+        .fill(c.surface_float)
+        .border(1.0, c.border_base)
+        .on_press(|_: &mut AppState| {})
+        .child(
+            pressable(
+                row()
+                    .key("master-switch-open-main")
+                    .role("button")
+                    .label("Open Master as main thread")
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .center_y()
+                    .child(icon(&ICON_MAXIMIZE, 12.5).color(c.icon_muted))
+                    .child(
+                        text("Open as main thread")
+                            .font(k.ty.small_medium)
+                            .color(c.text_base),
+                    ),
+                false,
+                k,
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_in_main(tx)),
+        )
+        .child(
+            pressable(
+                row()
+                    .key("master-switch-fresh")
+                    .role("button")
+                    .label("Start fresh Master thread")
+                    .w_full()
+                    .h(30.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .center_y()
+                    .child(icon(&ICON_PLUS, 13.0).color(c.icon_muted))
+                    .child(
+                        text("Start fresh Master thread")
+                            .font(k.ty.small_medium)
+                            .color(c.text_base),
+                    ),
+                false,
+                k,
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.start_fresh_master_thread_tx(tx)),
+        );
+    Some(elevate_floating(menu, k).on_any_press(
+        |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
+            if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                && !tx.is_hovered("master-chatbox-switch")
+                && !tx.is_hovered("popout-master-switch")
+            {
+                s.master.switch_menu_open = false;
+            }
+        },
+    ))
+}
+
+fn starter_prompts_list(k: &Kit) -> El {
+    let c = &k.c;
+    let mut box_col = col()
+        .key("master-chatbox-starters")
+        .w_full()
+        .gap(6.0)
+        .child(
+            col()
+                .w_full()
+                .px(4.0)
+                .pb(4.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&ICON_SPARK, 14.0).color(c.text_accent))
+                        .child(
+                            text("Master Thread")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_strong),
+                        ),
+                )
+                .child(
+                    text("Ask anything across your projects — open threads, find work, rank by impact, or hand off context from one thread to another.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        );
+
+    for (idx, (label, prompt, auto_send, open_mentions)) in STARTER_PROMPTS.iter().enumerate() {
+        let prompt_str = (*prompt).to_owned();
+        let auto = *auto_send;
+        let mentions = *open_mentions;
+        let chip = pressable(
+            row()
+                .key(format!("master-starter/{idx}"))
+                .role("button")
+                .label(*label)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .center_y()
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
+                .child(
+                    text(*label)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+            false,
+            k,
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if auto {
+                s.submit_master_prompt(&prompt_str, tx);
+            } else {
+                s.prefill_master_prompt(&prompt_str, mentions, tx);
+            }
+            s.apply_pending_layout_effects(tx);
+        });
+        box_col = box_col.child(chip);
+    }
+
+    box_col
+}
+
+pub(crate) fn master_composer_area(
+    s: &AppState,
+    input_key: &'static str,
+    composer_w: f32,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let can_operate = s.can("orchestration:operate");
+    let is_busy = s.is_master_busy();
+    let can_send = s.can_send_master();
+    let has_uploading = s.has_uploading_master_attachments();
+    let master_id = s.master_thread_id().map(str::to_owned);
+    let model_target = s.master_model_picker_key().to_owned();
+    let plan_mode = s.master_interaction_mode() == "plan";
+
+    let input_k = flush_textarea_kit(k);
+    let spans = crate::composer_md::code_block_highlight_spans(&s.master.input, k);
+    let input = TextArea::new(&s.master.input)
+        .plain()
+        .width(None)
+        .placeholder(if plan_mode {
+            "Describe what you want to plan…"
+        } else {
+            "Ask Master… @ threads, # PRs, $ skills, / commands"
+        })
+        .auto_grow(1, 7)
+        .max_height(180.0)
+        .scroll_bar(true)
+        .rich_style(composer_rich_style(k))
+        .code_padding(10.0, 8.0)
+        .code_spacing(4.0)
+        .decorations(spans)
+        .on_edit(|s: &mut AppState| &mut s.master.input)
+        .on_change(|s: &mut AppState, tx| s.master_input_changed(tx))
+        .on_input_paste(|s: &mut AppState, content, _| {
+            s.master.md_trigger = None;
+            if !s.can("orchestration:operate") {
+                return false;
+            }
+            if let Some(img) = content.image() {
+                s.attach_pasted_png_to_master(img.png());
+                return true;
+            }
+            if !content.files().is_empty() {
+                let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+                s.attach_files_to_master(&paths);
+                return true;
+            }
+            crate::composer_md::try_paste_markdown(
+                &mut s.master.input,
+                content.text(),
+                content.html(),
+            )
+        })
+        .on_key_preview(|s: &mut AppState, ev, tx| s.master_input_key_preview(ev, tx))
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            if !s.is_master_model_picker_open()
+                && let Some((_, items)) = s.master_menu_items()
+                && !items.is_empty()
+            {
+                let idx = s.master.menu_index.min(items.len() - 1);
+                s.master_menu_accept(idx, tx);
+                return;
+            }
+            s.submit_master_message(tx);
+            if !crate::app::in_popout_window(tx) {
+                s.apply_pending_layout_effects(tx);
+            }
+        })
+        .build(&input_k)
+        .w_full()
+        .py(3.0)
+        .key(input_key);
+
+    let has_draft_content = !s.master.input.text.trim().is_empty()
+        || !s.master.attachments.is_empty()
+        || !s.master.attached_threads.is_empty();
+    let stop_only = is_busy && !can_send && !has_draft_content;
+    let show_run_controls = is_busy && !stop_only;
+
+    let (send_icon, send_label) = if stop_only {
+        (&ICON_STOP, "Stop Master")
+    } else if has_uploading {
+        (&ICON_SEND, "Waiting for attachments to upload")
+    } else if is_busy {
+        (&ICON_SEND, "Send now to steer Master")
+    } else {
+        (&ICON_SEND, "Send to Master")
+    };
+    let send_btn = round_action_icon_btn(
+        "master-send-btn",
+        RoundAction::of(can_send, stop_only),
+        send_icon,
+        (send_label, if stop_only { None } else { can_send.then_some("↩") }),
+        !can_operate || (!stop_only && !can_send),
+        move |s: &mut AppState, tx: &mut Tx| {
+            if stop_only {
+                s.interrupt_master_thread();
+            } else {
+                s.submit_master_message(tx);
+                if !crate::app::in_popout_window(tx) {
+                    s.apply_pending_layout_effects(tx);
+                }
+            }
+        },
+        k,
+    );
+
+    let attach_btn = icon_tooltip(
+        IconButton::new(&ICON_PAPERCLIP)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Attach files or images")
+            .disabled(!can_operate)
+            .on_press(move |_: &mut AppState, tx: &mut Tx| {
+                let options = FileDialogOptions {
+                    title: "Attach images or files".into(),
+                    ..Default::default()
+                };
+                tx.open_files(options, move |s: &mut AppState, result, tx| match result {
+                    Ok(Some(paths)) if !paths.is_empty() => {
+                        s.attach_files_to_master(&paths);
+                        s.master.input.focused = true;
+                        tx.focus(input_key, false);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        s.error_banner = Some(format!("Could not open file picker: {err}"));
+                    }
+                });
+            })
+            .build(k),
+        "master-attach-btn",
+        "Attach files or images",
+        None,
+        Placement::Top,
+    );
+
+    let can_attach_current = s.selected_thread.as_deref().is_some_and(|tid| {
+        !s.is_master_thread(tid)
+            && !s.draft_threads.contains(tid)
+            && !s.master.attached_threads.iter().any(|(_, id, _)| id == tid)
+    });
+
+    let mut tools = row()
+        .key("master-composer-tools")
+        .gap(4.0)
+        .center_y()
+        .child(attach_btn);
+
+    if cfg!(target_os = "macos") && s.speech_listening && s.dictating_master() {
+        tools = tools.child(voice_listening_pill(
+            "master-mic-btn",
+            s.speech_level,
+            composer_w >= 460.0,
+            k,
+        ));
+    } else if cfg!(target_os = "macos") {
+        tools = tools.child(icon_tooltip(
+            IconButton::new(&ICON_MIC)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label("Dictate with macOS Speech")
+                .disabled(!can_operate)
+                .on_press(|s: &mut AppState| s.toggle_master_speech_dictation())
+                .build(k),
+            "master-mic-btn",
+            "Voice dictation (macOS Speech)",
+            Some("⇧⌘D"),
+            Placement::Top,
+        ));
+    }
+
+    if can_attach_current {
+        tools = tools.child(
+            row()
+                .key("master-attach-current")
+                .role("button")
+                .tab_stop(k)
+                .label("Attach current thread as context")
+                .h(24.0)
+                .px(7.0)
+                .gap(4.0)
+                .radius(6.0)
+                .center_y()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .hover_fill(c.layer_02)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.attach_current_thread_to_master(tx);
+                })
+                .child(icon(&ICON_PLUS, 11.0).color(c.icon_muted))
+                .child(
+                    text("Current")
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .nowrap(),
+                ),
+        );
+    }
+    tools = tools.child(
+        row()
+            .key("master-mention-trigger")
+            .role("button")
+            .tab_stop(k)
+            .label("Reference a thread (@)")
+            .h(24.0)
+            .px(7.0)
+            .gap(3.0)
+            .radius(6.0)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(if s.master.mention_open {
+                neutral_selection_fill(k)
+            } else {
+                c.layer_01
+            })
+            .border(1.0, c.border_weak)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.toggle_master_mention_picker(tx))
+            .child(
+                text("@ Thread")
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted)
+                    .nowrap(),
+            ),
+    );
+    tools = tools.child(plan_button(Some(&model_target), plan_mode, k));
+
+    let split_tools = composer_w < 560.0;
+    let compact_model = !split_tools || composer_w < 430.0;
+    let model_trigger = model_button(s, Some(&model_target), compact_model, k);
+
+    let mut actions = row()
+        .key("master-composer-actions")
+        .gap(6.0)
+        .center_y();
+    if split_tools {
+        actions = actions.w_full().child(model_trigger).child(el().grow(1.0));
+    } else {
+        actions = actions
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(el().grow(1.0))
+            .child(model_trigger);
+    }
+    if show_run_controls {
+        if can_send && master_id.is_some() {
+            actions = actions.child(icon_tooltip(
+                Button::new("Queue")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        if s.queue_master_message(tx) {
+                            tx.focus(input_key, false);
+                        }
+                    })
+                    .build(k)
+                    .h(CONTROL_H_TOOLBAR)
+                    .radius(k.radius.md),
+                "master-queue-btn",
+                "Send after the current run",
+                Some("⌘↩"),
+                Placement::Top,
+            ));
+        }
+        actions = actions.child(round_action_icon_btn(
+            "master-stop-btn",
+            RoundAction::Stop,
+            &ICON_STOP,
+            ("Stop Master", None),
+            !can_operate,
+            |s: &mut AppState| s.interrupt_master_thread(),
+            k,
+        ));
+    }
+    actions = actions.child(send_btn);
+
+    let toolbar = if split_tools {
+        col().w_full().gap(5.0).child(tools.w_full().flex_wrap()).child(actions)
+    } else {
+        row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(tools)
+            .child(actions)
+    };
+
+    let rim = Rim::of(s.master.input.focused, s.is_chat_composer_mounted());
+    let mut card = typing_card("master-composer-card", rim, k)
+        .w_full()
+        .px(10.0)
+        .pt(7.0)
+        .pb(7.0)
+        .gap(6.0)
+        .on_drop_hover(|s: &mut AppState, hovered, _| {
+            s.master.drop_hover = hovered;
+        })
+        .on_drop_files(move |s: &mut AppState, paths, tx| {
+            if s.can("orchestration:operate") {
+                s.attach_files_to_master(paths);
+                s.master.input.focused = true;
+                tx.focus(input_key, false);
+            } else {
+                s.master.drop_hover = false;
+            }
+        });
+    if s.master.drop_hover {
+        card = card
+            .fill(c.layer_02)
+            .border(1.5, c.bg_accent)
+            .child(
+                row()
+                    .key("master-drop-hint")
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .radius(8.0)
+                    .fill(c.bg_accent.alpha(0.12))
+                    .center_y()
+                    .child(icon(&ICON_PAPERCLIP, 13.0).color(c.bg_accent))
+                    .child(
+                        text("Drop images or files to attach")
+                            .font(k.ty.small_medium)
+                            .color(c.bg_accent),
+                    ),
+            );
+    }
+    card = card
+        .children(attached_chips_strip(s, can_operate, k))
+        .child(input)
+        .child(toolbar);
+
+    let mut wrapper = col().w_full().gap(6.0);
+    if let Some(ref tid) = master_id
+        && let Some(stop_row) = render_run_stop(s, tid, k)
+    {
+        wrapper = wrapper.child(stop_row);
+    }
+    let queued = s.master_queued_runs();
+    if !queued.is_empty() {
+        let count = queued.len();
+        let preview = queued
+            .first()
+            .map(|q| single_line_title(&q.text))
+            .unwrap_or_default();
+        let summary = if preview.is_empty() {
+            format!("{count} queued")
+        } else if count == 1 {
+            format!("Queued: {preview}")
+        } else {
+            format!("{count} queued · {preview}")
+        };
+        wrapper = wrapper.child(
+            row()
+                .key("master-queued-bar")
+                .w_full()
+                .px(9.0)
+                .py(5.0)
+                .gap(6.0)
+                .radius(8.0)
+                .center_y()
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    text(summary)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .key("master-queued-steer")
+                        .role("button")
+                        .label("Steer first queued message")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .shrink_by(0.0)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .on_press(|s: &mut AppState| {
+                            s.steer_first_master_queued_run();
+                        })
+                        .child(
+                            text("Steer")
+                                .font(k.ty.small_medium)
+                                .color(c.text_accent),
+                        ),
+                ),
+        );
+    }
+    wrapper.child(card)
+}
+
+/// Shared Master status colors + short status pill for both the sidebar dock and fallback pill.
+fn dock_status_visuals(s: &AppState, k: &Kit) -> (Color, Color, Color, Option<(String, Color)>) {
+    let c = &k.c;
+    let dark = is_dark(k);
+    let busy = s.is_master_busy();
+    let unseen = s.has_unseen_master();
+    let open = s.is_master_chatbox_visible();
+
+    if open {
+        (
+            c.text_accent,
+            c.bg_accent.alpha(0.55),
+            c.bg_accent.alpha(if dark { 0.14 } else { 0.10 }),
+            None,
+        )
+    } else if busy {
+        (
+            c.text_accent,
+            c.bg_accent.alpha(0.45),
+            c.bg_accent.alpha(if dark { 0.12 } else { 0.08 }),
+            Some(("Working".to_owned(), c.text_accent)),
+        )
+    } else if unseen {
+        (
+            c.success.fg,
+            c.success.fg.alpha(0.45),
+            c.success.fg.alpha(if dark { 0.11 } else { 0.08 }),
+            Some(("Reply".to_owned(), c.success.fg)),
+        )
+    } else {
+        (
+            c.text_accent,
+            c.border_weak,
+            if dark { c.layer_01.alpha(0.75) } else { c.layer_01 },
+            None,
+        )
+    }
+}
+
+/// Option C resting dock: anchored cleanly at the bottom of the thread sidebar (never touches the
+/// main chat composer). Clicking toggles the floating Master chatbox (`⌘.`).
+pub fn sidebar_master_dock(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let busy = s.is_master_busy();
+    let open = s.is_master_chatbox_visible();
+    let (icon_color, border_color, fill_color, badge) = dock_status_visuals(s, k);
+
+    let mut dock_btn = row()
+        .key("master-dock-sidebar")
+        .role("button")
+        .tab_stop(k)
+        .label(if open {
+            "Minimize Master chatbox"
+        } else {
+            "Open Master chatbox"
+        })
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(7.0)
+        .radius(k.radius.md)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(fill_color)
+        .border(1.0, border_color)
+        .hover_fill(c.layer_02)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.toggle_master_chatbox();
+            s.apply_pending_layout_effects(tx);
+        })
+        .child(
+            row()
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(c.bg_accent.alpha(0.16))
+                .child(if busy {
+                    loading_spinner(11.0, icon_color)
+                } else {
+                    icon(&ICON_SPARK, 11.5).color(icon_color)
+                }),
+        )
+        .child(
+            text("Master")
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .nowrap(),
+        )
+        .child(el().grow(1.0));
+
+    if let Some((badge_text, badge_color)) = badge {
+        dock_btn = dock_btn.child(
+            row()
+                .h(18.0)
+                .px(6.0)
+                .radius(9.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(badge_color.alpha(0.15))
+                .child(
+                    text(badge_text)
+                        .font(k.ty.small_medium)
+                        .color(badge_color)
+                        .nowrap(),
+                ),
+        );
+    } else {
+        dock_btn = dock_btn.child(text("⌘.").font(k.ty.small).color(c.text_faint));
+    }
+
+    dock_btn = dock_btn.child(
+        icon(if open { &ICON_CHEVRON_DOWN } else { &ICON_CHEVRON_UP }, 12.0).color(c.text_faint),
+    );
+
+    col()
+        .key("master-dock-sidebar-wrap")
+        .w_full()
+        .px(8.0)
+        .pt(4.0)
+        .pb(8.0)
+        .shrink_by(0.0)
+        .child(dock_btn)
+}
+
+/// Shared timeline feed + popovers (switch menu, scroll-to-bottom, model picker) used by both the
+/// floating Master chatbox and the detached Floating Master HUD window.
+pub(crate) fn master_timeline_stage(
+    s: &AppState,
+    feed_w: f32,
+    scroll_key: String,
+    include_model_picker: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let master_id = s.master_thread_id().map(str::to_owned);
+    let master_shell = master_id.as_deref().and_then(|id| s.thread_by_id(id));
+
+    let mut feed = col().w_full().min_w(0.0).gap(10.0);
+    if let Some(ref tid) = master_id {
+        let items = s
+            .timelines
+            .get(tid)
+            .map(crate::tracked::TrackedVec::as_slice)
+            .unwrap_or(&[]);
+        if items.is_empty() {
+            if s.loading_threads.contains(tid) {
+                feed = feed.child(
+                    centered_status(
+                        Some(loading_spinner(14.0, c.text_muted)),
+                        "Loading Master Thread…",
+                        None,
+                        None,
+                        k,
+                    )
+                    .py(36.0),
+                );
+            } else {
+                feed = feed.child(starter_prompts_list(k));
+            }
+        } else {
+            let chat_k = timeline::chat_kit(s, k);
+            feed = timeline::append_timeline_items_plain(feed, s, items, master_shell, feed_w, &chat_k);
+        }
+    } else if s.is_master_launching() {
+        feed = feed.child(
+            centered_status(
+                Some(loading_spinner(14.0, c.text_accent)),
+                "Starting Master Thread…",
+                Some("Preparing workspace on server."),
+                None,
+                k,
+            )
+            .py(36.0),
+        );
+    } else {
+        feed = feed.child(starter_prompts_list(k));
+    }
+
+    let scroll_key_jump = scroll_key.clone();
+    let scroll_area = scroll_pane(
+        "master-area",
+        scroll_key.clone(),
+        col()
+            .key(scroll_key)
+            .px(12.0)
+            .py(10.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll_anchor()
+            .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
+                let next = !at_bottom;
+                let changed = s.master.away_from_bottom != next;
+                s.master.away_from_bottom = next;
+                changed
+            })
+            .child(feed),
+        k,
+    );
+
+    let mut stage = col()
+        .key("master-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll_area);
+
+    if let Some(switch_menu) = switch_thread_popover(s, k) {
+        stage = stage.child(
+            col()
+                .pin(Some(10.0), Some(6.0), Some(10.0), None)
+                .child(switch_menu),
+        );
+    }
+
+    if s.master.away_from_bottom {
+        let jump = icon_tooltip(
+            icon_tile(
+                28.0,
+                14.0,
+                "Scroll to bottom",
+                &ICON_CHEVRON_DOWN,
+                13.0,
+                c.text_base,
+                k,
+            )
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.master.away_from_bottom = false;
+                tx.scroll_to_bottom(scroll_key_jump.clone());
+            }),
+            "master-scroll-bottom",
+            "Scroll to bottom",
+            None,
+            Placement::Top,
+        );
+        stage = stage.child(col().pin(None, None, Some(12.0), Some(10.0)).child(jump));
+    }
+
+    let picker_target = s.master_model_picker_key();
+    if include_model_picker && s.side_chat_model_picker_thread.as_deref() == Some(picker_target) {
+        stage = stage.child(
+            row()
+                .pin(Some(8.0), None, Some(8.0), Some(6.0))
+                .justify_end()
+                .child(side_chat_model_picker_popover(s, picker_target, k)),
+        );
+    }
+
+    if let Some(mentions) = mention_popover(s, k) {
+        stage = stage.child(
+            col()
+                .pin(Some(10.0), None, Some(10.0), Some(6.0))
+                .child(mentions),
+        );
+    } else if !s.is_master_model_picker_open()
+        && let Some((trigger, items)) = s.master_menu_items()
+    {
+        stage = stage.child(
+            col()
+                .pin(Some(10.0), None, Some(10.0), Some(6.0))
+                .child(master_command_menu_popover(s, &trigger, &items, k)),
+        );
+    }
+
+    stage
+}
+
+/// Mounts the bottom-left Master floating launcher (when the thread sidebar is hidden) OR the
+/// open, corner-resizable website-style Master Chatbox in the window's overlay layer.
+#[allow(clippy::too_many_arguments)]
+pub fn mount_master_chatbox(
+    s: &AppState,
+    window: (f32, f32),
+    rail_left: f32,
+    rail_right: f32,
+    toolbar_h: f32,
+    bottom_taken: f32,
+    sidebar_visible: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    if s.needs_connection() {
+        return;
+    }
+
+    let c = &k.c;
+    let (win_w, win_h) = window;
+
+    // Minimized fallback pill: shown only when the sidebar is NOT visible (PRs, Automations,
+    // Usage, custom panels, or collapsed sidebar via ⌘B) so Master is still one click away.
+    if !s.is_master_chatbox_visible() {
+        if sidebar_visible {
+            return;
+        }
+        let compact_orb = s.on_threads_page();
+        let busy = s.is_master_busy();
+        let (icon_color, border_color, fill_color, badge) = dock_status_visuals(s, k);
+
+        let mut pill = row()
+            .key("master-dock-pill")
+            .role("button")
+            .tab_stop(k)
+            .label("Open Master chatbox")
+            .h(34.0)
+            .px(if compact_orb { 8.0 } else { 10.0 })
+            .gap(6.0)
+            .radius(17.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .fill(c.surface_float)
+            .border(1.0, border_color)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.toggle_master_chatbox();
+                s.apply_pending_layout_effects(tx);
+            })
+            .child(
+                row()
+                    .size(20.0, 20.0)
+                    .radius(10.0)
+                    .center()
+                    .shrink_by(0.0)
+                    .fill(fill_color)
+                    .child(if busy {
+                        loading_spinner(11.0, icon_color)
+                    } else {
+                        icon(&ICON_SPARK, 11.5).color(icon_color)
+                    }),
+            );
+
+        if compact_orb {
+            if s.has_unseen_master() {
+                pill = pill.child(status_dot(c.success.fg));
+            }
+        } else {
+            pill = pill.child(
+                text("Master")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .nowrap(),
+            );
+            if let Some((badge_text, badge_color)) = badge {
+                pill = pill.child(
+                    row()
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(9.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .fill(badge_color.alpha(0.15))
+                        .child(
+                            text(badge_text)
+                                .font(k.ty.small_medium)
+                                .color(badge_color)
+                                .nowrap(),
+                        ),
+                );
+            }
+            pill = pill.child(icon(&ICON_CHEVRON_UP, 12.0).color(c.text_faint));
+        }
+
+        let left = rail_left + 12.0;
+        let bottom = bottom_taken + 12.0;
+        layer.push(
+            col()
+                .key("master-dock-pill-anchor")
+                .pin(Some(left), None, None, Some(bottom))
+                .child(elevate_floating(pill, k)),
+        );
+        return;
+    }
+
+    // Open website-style floating chatbox anchored at the bottom-left of the window.
+    let left_anchor = rail_left + 8.0;
+    let bottom_anchor = bottom_taken + 8.0;
+    let avail_w = (win_w - left_anchor - rail_right - 16.0)
+        .clamp(MASTER_CHATBOX_MIN_W, MASTER_CHATBOX_MAX_W);
+    let avail_h = (win_h - toolbar_h - bottom_anchor - 12.0)
+        .clamp(MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MAX_H);
+    s.master.max_fit_w.set(avail_w);
+    s.master.max_fit_h.set(avail_h);
+
+    let expanded = s.is_master_expanded();
+    let (pref_w, pref_h) = s.master_chatbox_preferred_size();
+    let width = if expanded { avail_w } else { pref_w.min(avail_w) }.floor();
+    let height = if expanded { avail_h } else { pref_h.min(avail_h) }.floor();
+    s.master.chatbox_w.set(width);
+    s.master.chatbox_h.set(height);
+
+    let master_id = s.master_thread_id().map(str::to_owned);
+    let is_busy = s.is_master_busy();
+    let show_float_label = width >= 380.0;
+
+    let title_badge = row()
+        .size(20.0, 20.0)
+        .radius(10.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(c.bg_accent.alpha(0.16))
+        .child(if is_busy {
+            loading_spinner(11.0, c.text_accent)
+        } else {
+            icon(&ICON_SPARK, 11.5).color(c.text_accent)
+        });
+    let title_trigger = if master_id.is_some() {
+        row()
+            .key("master-chatbox-switch")
+            .role("button")
+            .tab_stop(k)
+            .label("Master Thread options")
+            .h(26.0)
+            .px(6.0)
+            .gap(5.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState| s.toggle_master_switch_menu())
+            .child(title_badge)
+            .child(
+                text("Master")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .nowrap(),
+            )
+            .child(icon(&ICON_CHEVRON_DOWN, 11.0).color(c.text_faint))
+    } else {
+        row()
+            .key("master-chatbox-title")
+            .h(26.0)
+            .px(6.0)
+            .gap(5.0)
+            .center_y()
+            .shrink_by(0.0)
+            .child(title_badge)
+            .child(
+                text("Master")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .nowrap(),
+            )
+    };
+
+    let expand_btn = icon_tooltip(
+        IconButton::new(if expanded { &ICON_MINIMIZE } else { &ICON_MAXIMIZE })
+            .label(if expanded {
+                "Restore Master size"
+            } else {
+                "Expand Master"
+            })
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .on_press(|s: &mut AppState| s.toggle_master_expanded())
+            .build(k),
+        "master-chatbox-expand",
+        if expanded { "Restore size" } else { "Expand Master" },
+        None,
+        Placement::Bottom,
+    );
+
+    let float_btn = if show_float_label {
+        let pill = row()
+            .role("button")
+            .tab_stop(k)
+            .label("Float in window")
+            .h(24.0)
+            .px(7.0)
+            .gap(4.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .hover_fill(c.layer_02)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
+            .child(icon(&ICON_ARROW_UP_RIGHT, 11.5).color(c.icon_muted))
+            .child(
+                text("Float")
+                    .font(meta_medium_font(k))
+                    .color(c.text_muted)
+                    .nowrap(),
+            );
+        icon_tooltip(
+            pill,
+            "master-chatbox-popout",
+            "Float in window",
+            None,
+            Placement::Bottom,
+        )
+    } else {
+        let btn = IconButton::new(&ICON_ARROW_UP_RIGHT)
+            .label("Float in window")
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
+            .build(k);
+        icon_tooltip(
+            btn,
+            "master-chatbox-popout",
+            "Float in window",
+            None,
+            Placement::Bottom,
+        )
+    };
+
+    let minimize_btn = icon_tooltip(
+        IconButton::new(&ICON_CHEVRON_DOWN)
+            .label("Minimize Master")
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.close_master_chatbox();
+                s.apply_pending_layout_effects(tx);
+            })
+            .build(k),
+        "master-chatbox-minimize",
+        "Minimize Master",
+        Some("⌘."),
+        Placement::Bottom,
+    );
+
+    let header = row()
+        .key("master-chatbox-header")
+        .w_full()
+        .h(40.0)
+        .pl(8.0)
+        .pr(12.0)
+        .gap(5.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.layer_01.alpha(0.65))
+        .child(title_trigger)
+        .child(el().grow(1.0))
+        .child(expand_btn)
+        .child(float_btn)
+        .child(minimize_btn);
+
+    let feed_w = (width - 28.0).max(200.0).floor();
+    let stage = master_timeline_stage(s, feed_w, MASTER_SCROLL_KEY.to_owned(), false, k);
+
+    let composer = col()
+        .w_full()
+        .px(10.0)
+        .pt(6.0)
+        .pb(10.0)
+        .shrink_by(0.0)
+        .child(master_composer_area(s, MASTER_INPUT_KEY, (width - 20.0).max(260.0), k));
+
+    let border_col = if is_dark(k) {
+        c.bg_accent.alpha(0.36)
+    } else {
+        c.border_base
+    };
+
+    let card = col()
+        .key("master-chatbox")
+        .role("region")
+        .label("Master Thread chatbox")
+        .w(width)
+        .h(height)
+        .radius(k.radius.lg)
+        .fill(c.bg_deep)
+        .border(1.0, border_col)
+        .clip_rounded(k.radius.lg)
+        // Consume clicks on blank regions so they never fall through to the sidebar dock or
+        // workspace underneath, while dismissing any open Master popover.
+        .on_press(|s: &mut AppState| {
+            s.master.switch_menu_open = false;
+            s.master.mention_open = false;
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+            }
+            if s.is_master_model_picker_open() {
+                s.side_chat_model_picker_thread = None;
+                s.model_picker_search.focused = false;
+                s.model_picker_permissions_open = false;
+            }
+        })
+        .child(header)
+        .child(h_hairline(k).key("master-header-div"))
+        .child(stage)
+        .child(h_rule(k).key("master-composer-div"))
+        .child(composer);
+
+    // Resize grips sit outside the card border so they never cover the minimize button or the
+    // feed scrollbar.
+    let right_grip = el()
+        .key("master-chatbox-resize-right")
+        .role("separator")
+        .label("Resize Master width (double-click to reset)")
+        .w(6.0)
+        .pin(None, Some(10.0), Some(-6.0), Some(10.0))
+        .cursor(Cursor::ResizeEw)
+        .hover_fill(c.border_focus.alpha(0.35))
+        .radius(3.0)
+        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
+            Phase::Down => {
+                if drag.clicks == 2 {
+                    s.reset_master_chatbox_size();
+                } else {
+                    s.master.resizing = true;
+                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
+                }
+            }
+            Phase::Move => {
+                if s.master.resizing {
+                    s.resize_master_chatbox(drag.data_xy[0] + drag.dx, drag.data_xy[1]);
+                    tx.instant();
+                }
+            }
+            Phase::Up => {
+                if s.master.resizing {
+                    s.master.resizing = false;
+                    if drag.cancelled() {
+                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
+                    } else {
+                        s.save_persisted();
+                    }
+                }
+            }
+        });
+
+    let top_grip = el()
+        .key("master-chatbox-resize-top")
+        .role("separator")
+        .label("Resize Master height (double-click to reset)")
+        .h(6.0)
+        .pin(Some(10.0), Some(-6.0), Some(10.0), None)
+        .cursor(Cursor::ResizeNs)
+        .hover_fill(c.border_focus.alpha(0.35))
+        .radius(3.0)
+        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
+            Phase::Down => {
+                if drag.clicks == 2 {
+                    s.reset_master_chatbox_size();
+                } else {
+                    s.master.resizing = true;
+                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
+                }
+            }
+            Phase::Move => {
+                if s.master.resizing {
+                    s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1] - drag.dy);
+                    tx.instant();
+                }
+            }
+            Phase::Up => {
+                if s.master.resizing {
+                    s.master.resizing = false;
+                    if drag.cancelled() {
+                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
+                    } else {
+                        s.save_persisted();
+                    }
+                }
+            }
+        });
+
+    let corner_grip = el()
+        .key("master-chatbox-resize-corner")
+        .role("separator")
+        .label("Resize Master chatbox (double-click to reset)")
+        .size(12.0, 12.0)
+        .pin(None, Some(-6.0), Some(-6.0), None)
+        .cursor(Cursor::ResizeNesw)
+        .hover_fill(c.border_focus.alpha(0.45))
+        .radius(6.0)
+        .on_drag(|s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
+            Phase::Down => {
+                if drag.clicks == 2 {
+                    s.reset_master_chatbox_size();
+                } else {
+                    s.master.resizing = true;
+                    drag.data_xy = [s.master.chatbox_w.get(), s.master.chatbox_h.get()];
+                }
+            }
+            Phase::Move => {
+                if s.master.resizing {
+                    s.resize_master_chatbox(
+                        drag.data_xy[0] + drag.dx,
+                        drag.data_xy[1] - drag.dy,
+                    );
+                    tx.instant();
+                }
+            }
+            Phase::Up => {
+                if s.master.resizing {
+                    s.master.resizing = false;
+                    if drag.cancelled() {
+                        s.resize_master_chatbox(drag.data_xy[0], drag.data_xy[1]);
+                    } else {
+                        s.save_persisted();
+                    }
+                }
+            }
+        });
+
+    let shell = col()
+        .key("master-chatbox-shell")
+        .pin(Some(left_anchor), None, None, Some(bottom_anchor))
+        .child(elevate_overlay(card, k))
+        .child(right_grip)
+        .child(top_grip)
+        .child(corner_grip);
+
+    layer.push(shell);
+
+    // Mount the 3-pane model picker in the outer overlay layer so shrinking the chatbox to
+    // 320×320 never clips the picker inside the rounded card (works before and after first launch).
+    let picker_target = s.master_model_picker_key();
+    if s.side_chat_model_picker_thread.as_deref() == Some(picker_target) {
+        let picker_max_w = (win_w - left_anchor - rail_right - 16.0).clamp(320.0, 620.0);
+        let picker_bottom = (bottom_anchor + 86.0).min((win_h - toolbar_h - 320.0).max(12.0));
+        layer.push(
+            col()
+                .key("master-model-picker-anchor")
+                .pin(Some(left_anchor), None, None, Some(picker_bottom))
+                .w(picker_max_w)
+                .child(side_chat_model_picker_popover(s, picker_target, k)),
+        );
+    }
+}
+
+/// Shared composer key for the detached Floating Master HUD window (`src/ui/popout.rs`).
+pub(crate) fn master_popout_composer(s: &AppState, window_w: f32, k: &Kit) -> El {
+    col()
+        .w_full()
+        .px(14.0)
+        .pt(8.0)
+        .pb(12.0)
+        .shrink_by(0.0)
+        .child(master_composer_area(
+            s,
+            MASTER_POPOUT_INPUT_KEY,
+            (window_w - 28.0).max(320.0),
+            k,
+        ))
+}

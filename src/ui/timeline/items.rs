@@ -165,7 +165,7 @@ fn cite_assistant_reply(
     tx: &mut Tx,
 ) {
     let excerpt = body.trim();
-    let use_citation_popover = owner.is_some() && tx.window_key().is_none();
+    let use_citation_popover = owner.is_some() && !crate::app::in_popout_window(tx);
     if use_citation_popover {
         let tid = owner.unwrap_or_default();
         if let Some(cit) = create_assistant_citation(

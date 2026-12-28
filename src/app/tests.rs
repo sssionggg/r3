@@ -13,6 +13,7 @@ mod guards;
 mod harness;
 mod integrity;
 mod item_details;
+mod master_thread;
 mod memory;
 mod multi_environment;
 mod navigation;

@@ -104,6 +104,10 @@ impl<'a> PaletteCmdBuilder<'a> {
             ToggleSidebar | ToggleBoringSidebar | ToggleRightPanel | ToggleRightPanelMaximized => {
                 !self.app.needs_connection()
             }
+            ToggleMasterChatbox | PopOutMasterThread => !self.app.needs_connection(),
+            StartFreshMasterThread => {
+                !self.app.needs_connection() && self.app.master_thread_id().is_some()
+            }
             OpenRightPanelFiles
             | OpenRightPanelDiff
             | OpenRightPanelDetails
@@ -195,7 +199,10 @@ impl AppState {
             return false;
         }
         let selected = |edit: &TextEdit| edit.focused && edit.anchor != edit.focus;
-        if selected(&self.composer) || self.side_chat_composers.values().any(selected) {
+        if selected(&self.composer)
+            || (self.is_master_chatbox_visible() && selected(&self.master.input))
+            || self.side_chat_composers.values().any(selected)
+        {
             return false;
         }
         self.toggle_thread_list();
@@ -499,6 +506,8 @@ impl AppState {
         self.stop_citation_speech_if_active();
         self.citation_editor = None;
         self.new_task.close_menus();
+        self.master.mention_open = false;
+        self.master.switch_menu_open = false;
         self.resume_workspace_focus();
     }
 
@@ -539,6 +548,16 @@ impl AppState {
                 "Start a scratch thread immediately", Some("⌥⌘N"), NewThreadNoProject),
             cmd("cmd-add-project", "Add project…",
                 "Register a workspace folder on the connected server", None, OpenModal(ActiveModal::AddProject)),
+        ]);
+
+        // Master Thread orchestrator actions
+        b.push_group("Master", &[
+            cmd("cmd-master-toggle", "Ask Master / Toggle Master chatbox",
+                "Open or minimize the floating Master Thread chatbox", Some("⌘."), ToggleMasterChatbox),
+            cmd("cmd-master-popout", "Float Master in separate window",
+                "Pop out Master Thread into a live-synced floating HUD window", None, PopOutMasterThread),
+            cmd("cmd-master-fresh", "Start fresh Master thread",
+                "Start a fresh Master Thread on your next message", None, StartFreshMasterThread),
         ]);
 
         // Active thread actions (Electron CommandPalette parity)
@@ -836,7 +855,8 @@ impl AppState {
                 continue;
             }
             if (!thr.is_listed() && !thr.is_side_chat())
-                || !self.thread_visible_in_sidebar(&thr.id)
+                || (!self.thread_visible_in_sidebar(&thr.id)
+                    && !(self.is_master_thread(&thr.id) && !terms.is_empty()))
             {
                 continue;
             }
@@ -1234,6 +1254,15 @@ impl AppState {
                 self.stash_current_composer_draft();
             }
             PaletteAction::ToggleVoiceDictation => self.toggle_speech_dictation(),
+            PaletteAction::ToggleMasterChatbox => self.toggle_master_chatbox(),
+            PaletteAction::PopOutMasterThread => {
+                self.master.open = false;
+                self.master.input.focused = false;
+                self.master.mention_open = false;
+                self.master.switch_menu_open = false;
+                self.pending_popout_master = true;
+            }
+            PaletteAction::StartFreshMasterThread => self.start_fresh_master_thread(),
             PaletteAction::ToggleSidebar => self.toggle_thread_list(),
             PaletteAction::ToggleBoringSidebar => self.toggle_boring_sidebar(),
             PaletteAction::ToggleTerminal => self.toggle_terminal(),
@@ -1758,17 +1787,38 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.draft_hero_project_menu_open
             || s.draft_hero_base_menu_open
             || s.new_task.menu_open()
+            || s.master.mention_open
+            || s.master.switch_menu_open
             || s.renaming_thread.is_some()
             || s.renaming_group.is_some()
         {
+            let master_popover_was_open = s.master.mention_open
+                || s.master.switch_menu_open
+                || s.is_master_model_picker_open();
             s.side_chat_model_picker_thread = None;
             s.close_modals();
-            if tx.focused().is_none()
+            if master_popover_was_open && s.is_master_chatbox_visible() {
+                s.master.input.focused = true;
+                s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+            } else if tx.focused().is_none()
                 && s.pending_focus_key.is_none()
                 && s.is_chat_composer_on_screen()
             {
                 s.request_focus_composer();
             }
+            s.apply_pending_layout_effects(tx);
+            return true;
+        }
+        if s.is_master_chatbox_visible() {
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+                return true;
+            }
+            if s.speech_listening && s.dictating_master() {
+                s.stop_dictation();
+                return true;
+            }
+            s.close_master_chatbox();
             s.apply_pending_layout_effects(tx);
             return true;
         }
@@ -1829,7 +1879,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if cfg!(target_os = "macos")
-            && s.is_chat_composer_on_screen()
+            && (s.is_chat_composer_on_screen() || s.is_master_chatbox_visible())
             && s.can("orchestration:operate")
             && !tx.key_repeat()
         {
@@ -1947,6 +1997,20 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('c') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if !tx.key_repeat() {
             s.copy_active_reference(Some(tx));
+        }
+        return true;
+    }
+    if ev.is_command('.') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            s.toggle_master_chatbox();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
+    if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !s.is_terminal_focused() {
+        if !tx.key_repeat() {
+            s.toggle_master_chatbox();
+            s.apply_pending_layout_effects(tx);
         }
         return true;
     }
@@ -2289,6 +2353,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.diff_find.query.focused
             || s.is_typing_diff_note()
             || s.custom.is_typing()
+            || (s.is_master_chatbox_visible() && s.master.input.focused)
             || s.side_chat_composers.values().any(|e| e.focused)
             || s.citation_editor.is_some()
             || s.editing_queued_run.is_some();

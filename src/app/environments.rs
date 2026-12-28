@@ -172,6 +172,7 @@ pub struct EnvironmentSessionData {
     pub new_task: TaskForm,
     pub guest_share_urls: HashMap<String, String>,
     pub thread_changes: super::thread_changes::ThreadChangeSync,
+    pub master: super::MasterThreadState,
 }
 
 impl Default for EnvironmentSessionData {
@@ -299,6 +300,7 @@ impl Default for EnvironmentSessionData {
             new_task: TaskForm::default(),
             guest_share_urls: HashMap::new(),
             thread_changes: super::thread_changes::ThreadChangeSync::default(),
+            master: super::MasterThreadState::default(),
         }
     }
 }
@@ -326,8 +328,14 @@ impl EnvironmentSessionData {
                 .values()
                 .chain(self.popout_composers.values())
                 .any(|e| !e.text.trim().is_empty());
+        let has_master_draft = !self.master.input.text.trim().is_empty()
+            || !self.master.attachments.is_empty()
+            || !self.master.attached_threads.is_empty()
+            || self.master.pending_launch.is_some();
         if !keeps_drafts && has_drafts {
             losses.push("unsent drafts".to_owned());
+        } else if has_master_draft {
+            losses.push("unsent Master Thread message".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
             || self.pr_reply_drafts.values().any(|e| !e.text.trim().is_empty())
@@ -756,7 +764,13 @@ impl AppState {
         self.html_view_order.clear();
         self.requested_html_artifacts.clear();
         self.media_prefetched_rev.clear();
-        self.popout_threads.clear();
+        for (_, handle) in self.popout_threads.drain() {
+            if !handle.is_closed() {
+                handle.close();
+            }
+        }
+        self.focused_popout_windows.clear();
+        self.close_master_popout();
 
         let label = if self.environment.label.trim().is_empty() {
             env_id.clone()
@@ -906,6 +920,11 @@ impl AppState {
         live.issue_view = self.issue_view.take();
         live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
         live.thread_changes = std::mem::take(&mut self.thread_changes);
+        self.master.resizing = false;
+        self.master.mention_open = false;
+        self.master.switch_menu_open = false;
+        self.master.input.focused = false;
+        live.master = std::mem::take(&mut self.master);
         live.draft_server_key = draft_server_key;
         live.draft_uploaded_at = draft_uploaded_at;
         live.drafts_hydrated = true;
@@ -1080,6 +1099,11 @@ impl AppState {
         self.issue_view = live.issue_view;
         self.guest_share_urls = live.guest_share_urls;
         self.thread_changes = live.thread_changes;
+        self.master = live.master;
+        self.master.resizing = false;
+        self.master.mention_open = false;
+        self.master.switch_menu_open = false;
+        self.master.input.focused = false;
 
         // Rebind `DraftKeeper` to the newly focused environment, hydrating disk drafts once!
         self.restore_draft_keeper_binding(
@@ -1143,10 +1167,19 @@ impl AppState {
         } else {
             if let Some(tid) = self.selected_thread.clone() {
                 self.select_thread(tid);
-            } else if let Some(initial) =
-                super::pick_initial_thread(&self.threads).map(|t| t.id.clone())
-            {
-                self.select_thread(initial);
+            } else {
+                let non_master: Vec<_> = self
+                    .threads
+                    .iter()
+                    .filter(|t| !self.is_master_thread(&t.id))
+                    .cloned()
+                    .collect();
+                if let Some(initial) = super::pick_initial_thread(&non_master)
+                    .or_else(|| super::pick_initial_thread(&self.threads))
+                    .map(|t| t.id.clone())
+                {
+                    self.select_thread(initial);
+                }
             }
             if preserve_hub_tab {
                 self.active_tab = prev_tab;
@@ -1156,6 +1189,9 @@ impl AppState {
         // Hydrate active-view feeds & reload any background-stale visible timelines.
         if self.connection.is_live() {
             self.subscribe_missing_visible_timelines(true);
+            if self.is_master_chatbox_visible() {
+                self.ensure_master_subscribed();
+            }
             if self.active_modal == ActiveModal::Settings {
                 if self.can("access:read") {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
@@ -1355,7 +1391,11 @@ impl AppState {
                 peer_links_loading: self.peer_links_loading,
                 peer_links_error: self.peer_links_error.clone(),
                 project_count: self.projects.len(),
-                thread_count: self.threads.iter().filter(|t| t.is_listed()).count(),
+                thread_count: self
+                    .threads
+                    .iter()
+                    .filter(|t| t.is_listed() && !self.is_master_thread(&t.id))
+                    .count(),
             });
         }
 
@@ -1390,7 +1430,11 @@ impl AppState {
                 peer_links_loading: server.live.peer_links_loading,
                 peer_links_error: server.live.peer_links_error.clone(),
                 project_count: server.projects.len(),
-                thread_count: server.threads.iter().filter(|t| t.is_listed()).count(),
+                thread_count: server
+                    .threads
+                    .iter()
+                    .filter(|t| t.is_listed() && !self.is_master_on(&server.id, &t.id))
+                    .count(),
             });
         }
 

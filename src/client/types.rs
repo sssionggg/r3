@@ -146,6 +146,7 @@ pub enum ComposerKind {
     Main,
     SideChat,
     Popout,
+    Master,
 }
 
 /// What the user wrote, whole enough to edit and send again.
@@ -247,6 +248,7 @@ pub struct LaunchThreadRequest {
     pub attachments: Vec<ChatAttachmentSummary>,
     pub context_threads: Vec<(String, String, String)>,
     pub link_pr: Option<ResolvedThreadPr>,
+    pub background: bool,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
