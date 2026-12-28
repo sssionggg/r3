@@ -167,20 +167,20 @@ fn give_back_message_to_live(
             let composer = live
                 .side_chat_composers
                 .entry(thread_id.to_owned())
-                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+                .or_insert_with(|| crate::composer_md::new_edit(""));
             let below = crate::composer_md::to_markdown(composer);
             let focused = composer.focused;
-            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
             composer.focused = focused;
         }
         ComposerKind::Popout => {
             let composer = live
                 .popout_composers
                 .entry(thread_id.to_owned())
-                .or_insert_with(|| crate::composer_md::new_rich_edit(""));
+                .or_insert_with(|| crate::composer_md::new_edit(""));
             let below = crate::composer_md::to_markdown(composer);
             let focused = composer.focused;
-            *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+            *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
             composer.focused = focused;
             if !attachments.is_empty() {
                 live.composer_drafts
@@ -195,7 +195,7 @@ fn give_back_message_to_live(
             let text = crate::custom::fences::strip_context(&draft.text).to_owned();
             let below = crate::composer_md::to_markdown(&live.master.input);
             let focused = live.master.input.focused;
-            live.master.input = crate::composer_md::new_rich_edit(&text_above(text, &below));
+            live.master.input = crate::composer_md::new_edit(&text_above(text, &below));
             live.master.input.focused = focused;
             if !attachments.is_empty() {
                 live.master.attachments.splice(..0, attachments);
@@ -1652,7 +1652,7 @@ impl AppState {
                             if let Some(p) = server.live.master.pending_launch.take() {
                                 let below = crate::composer_md::to_markdown(&server.live.master.input);
                                 let focused = server.live.master.input.focused;
-                                server.live.master.input = crate::composer_md::new_rich_edit(
+                                server.live.master.input = crate::composer_md::new_edit(
                                     &text_above(p.prompt, &below),
                                 );
                                 server.live.master.input.focused = focused;

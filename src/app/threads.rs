@@ -2182,7 +2182,7 @@ impl AppState {
     }
 
     pub fn prefill_side_chat_composer(&mut self, side_thread_id: &str, prompt: String) {
-        let mut ed = crate::composer_md::new_rich_edit(&prompt);
+        let mut ed = crate::composer_md::new_edit(&prompt);
         ed.focused = true;
         self.side_chat_composers
             .insert(side_thread_id.to_owned(), ed);
@@ -2270,7 +2270,7 @@ impl AppState {
         }
         self.composer_attachments.clear();
         self.composer_citations.clear();
-        let mut ed = crate::composer_md::new_rich_edit(&prompt);
+        let mut ed = crate::composer_md::new_edit(&prompt);
         ed.focused = true;
         self.composer = ed;
         if stashed {

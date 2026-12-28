@@ -10,7 +10,7 @@ use rune::TextEdit;
 
 use super::*;
 use crate::client::{ClientCommand, ClientEvent};
-use crate::composer_md::{new_rich_edit, to_markdown};
+use crate::composer_md::{new_edit, to_markdown};
 use crate::protocol::AssistantCitation;
 use crate::saved_drafts::{
     DraftFiles, SavedAttachment, SavedDraft, SavedNewThread, SavedStash, ServerDrafts,
@@ -641,7 +641,7 @@ impl AppState {
         for (thread_id, draft) in kept.popouts {
             let (mut content, _) = self.restored(draft);
             let markdown = std::mem::take(&mut content.markdown);
-            self.popout_composers.entry(thread_id.clone()).or_insert_with(|| new_rich_edit(&markdown));
+            self.popout_composers.entry(thread_id.clone()).or_insert_with(|| new_edit(&markdown));
             if !content.is_empty() {
                 self.composer_drafts.popouts.entry(thread_id).or_insert(content);
             }
@@ -650,7 +650,7 @@ impl AppState {
             if !draft.markdown.is_empty() {
                 self.side_chat_composers
                     .entry(thread_id.clone())
-                    .or_insert_with(|| new_rich_edit(&draft.markdown));
+                    .or_insert_with(|| new_edit(&draft.markdown));
             }
             if !draft.citations.is_empty() {
                 self.side_chat_citations.entry(thread_id).or_insert(draft.citations);

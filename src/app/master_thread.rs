@@ -70,7 +70,6 @@ pub struct MasterThreadState {
     pub expanded: bool,
     pub resizing: bool,
     pub input: TextEdit,
-    pub md_trigger: Option<char>,
     /// File and image attachments staged in the Master composer.
     pub attachments: Vec<ComposerAttachment>,
     pub drop_hover: bool,
@@ -110,8 +109,7 @@ impl Default for MasterThreadState {
             open: false,
             expanded: false,
             resizing: false,
-            input: crate::composer_md::new_rich_edit(""),
-            md_trigger: None,
+            input: crate::composer_md::new_edit(""),
             attachments: Vec::new(),
             drop_hover: false,
             pending_model_selection: None,
@@ -665,7 +663,7 @@ impl AppState {
         } else {
             format!("{prompt}\n\n{below}")
         };
-        self.master.input = crate::composer_md::new_rich_edit(&merged);
+        self.master.input = crate::composer_md::new_edit(&merged);
         self.master.input.focused = focused;
         if !attachments.is_empty() {
             let restored = self.uploaded_attachments(&attachments);
@@ -771,9 +769,8 @@ impl AppState {
         }
         self.master.drop_hover = false;
         self.master.attached_threads.clear();
-        self.master.input = crate::composer_md::new_rich_edit("");
+        self.master.input = crate::composer_md::new_edit("");
         self.master.input.focused = true;
-        self.master.md_trigger = None;
         self.master.mention_open = false;
         self.master.mention_selected = 0;
         self.master.switch_menu_open = false;
@@ -852,7 +849,7 @@ impl AppState {
     }
 
     pub fn prefill_master_prompt(&mut self, prompt: &str, open_mentions: bool, tx: &mut Tx) {
-        self.master.input = crate::composer_md::new_rich_edit(prompt);
+        self.master.input = crate::composer_md::new_edit(prompt);
         self.master.input.focused = true;
         self.master.mention_open = open_mentions;
         self.master.mention_selected = 0;
@@ -1008,8 +1005,6 @@ impl AppState {
     pub fn master_input_changed(&mut self, tx: &mut Tx) {
         self.master.prompt_history_cursor = None;
         self.master.menu_index = 0;
-        let trig = self.master.md_trigger.take();
-        crate::composer_md::apply_live_markdown_rules_for_trigger(&mut self.master.input, trig);
         if master_at_query(&self.master.input).is_some() {
             self.master.mention_open = true;
             self.master.mention_selected = 0;
@@ -1322,7 +1317,7 @@ impl AppState {
                 return true;
             }
             "ui" => {
-                self.master.input = crate::composer_md::new_rich_edit("/ui ");
+                self.master.input = crate::composer_md::new_edit("/ui ");
             }
             "plan" => self.set_master_interaction_mode("plan"),
             "build" => self.set_master_interaction_mode("default"),
@@ -1413,7 +1408,7 @@ impl AppState {
     }
 
     fn set_master_input_from_history(&mut self, text: &str) {
-        self.master.input = crate::composer_md::new_rich_edit(text);
+        self.master.input = crate::composer_md::new_edit(text);
         self.master.input.focused = true;
         self.master.mention_open = false;
         self.master.menu_dismissed_text = None;
@@ -1557,7 +1552,7 @@ impl AppState {
         self.master.switch_menu_open = false;
         self.master.attachments.clear();
         let attached = std::mem::take(&mut self.master.attached_threads);
-        self.master.input = crate::composer_md::new_rich_edit("");
+        self.master.input = crate::composer_md::new_edit("");
         self.master.input.focused = true;
 
         let model_selection = Some(Box::new(self.master_model_selection()));
@@ -1608,7 +1603,6 @@ impl AppState {
     }
 
     pub fn master_input_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        self.master.md_trigger = None;
         let in_popout = in_popout_window(tx);
         if self.master.mention_open {
             let candidates = self.master_mention_candidates();
@@ -1653,10 +1647,6 @@ impl AppState {
                 Key::Escape => {
                     self.dismiss_master_menu();
                     return true;
-                }
-                _ if !items.is_empty() => {
-                    self.master.md_trigger = crate::composer_md::typing_trigger_for_key(ev);
-                    return false;
                 }
                 _ => {}
             }
@@ -1753,10 +1743,6 @@ impl AppState {
                 return true;
             }
         }
-        if crate::composer_md::handle_markdown_key(&mut self.master.input, ev) {
-            return true;
-        }
-        self.master.md_trigger = crate::composer_md::typing_trigger_for_key(ev);
         false
     }
 
@@ -1954,7 +1940,7 @@ impl AppState {
             && self.is_master_app_command(&cmd)
         {
             let typed =
-                std::mem::replace(&mut self.master.input, crate::composer_md::new_rich_edit(""));
+                std::mem::replace(&mut self.master.input, crate::composer_md::new_edit(""));
             if self.execute_master_builtin(&cmd, tx) {
                 self.master.picked_command = None;
                 return false;
@@ -1980,7 +1966,7 @@ impl AppState {
         self.master.menu_dismissed_text = None;
         self.master.attachments.clear();
         let attached = std::mem::take(&mut self.master.attached_threads);
-        self.master.input = crate::composer_md::new_rich_edit("");
+        self.master.input = crate::composer_md::new_edit("");
         self.master.input.focused = true;
         self.dispatch_master_text(raw_text, ready_attachments, attached, true, tx)
     }

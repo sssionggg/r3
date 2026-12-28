@@ -228,9 +228,9 @@ pub(super) fn command(rt: &mut Runtime<AppState>, ch: char, shift: bool) {
     settle(rt);
 }
 
-/// Replaces the main composer contents with rich markdown (caret at end).
+/// Replaces the main composer contents with raw Markdown text (caret at end).
 pub(super) fn write(state: &mut AppState, markdown: &str) {
-    state.composer = crate::composer_md::new_rich_edit(markdown);
+    state.composer = crate::composer_md::new_edit(markdown);
 }
 
 /// Discards all `ClientCommand`s currently buffered in `sent`.

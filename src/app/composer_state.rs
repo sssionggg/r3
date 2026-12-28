@@ -887,7 +887,7 @@ impl AppState {
         self.prompt_history_cursor = None;
         self.prompt_history_saved_draft.clear();
         self.composer_picked_command = None;
-        self.composer = crate::composer_md::new_rich_edit("");
+        self.composer = crate::composer_md::new_edit("");
         self.composer.focused = true;
         self.composer_attachments
             .retain(|a| !matches!(a.status, ComposerAttachmentStatus::Ready(_)));
@@ -1015,7 +1015,7 @@ impl AppState {
                 .insert(tid.clone(), sug.run_id.clone());
         }
         self.prompt_suggestions.remove(&tid);
-        self.composer = crate::composer_md::new_rich_edit(&sug.text);
+        self.composer = crate::composer_md::new_edit(&sug.text);
         let end = self.composer.text.len();
         self.composer.anchor = end;
         self.composer.focus = end;
@@ -1581,7 +1581,7 @@ impl AppState {
         if in_popout {
             let composer = self.popout_composer_mut(thread_id);
             let existing = crate::composer_md::to_markdown(composer);
-            *composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+            *composer = crate::composer_md::new_edit(&with_quote(&existing, &quoted));
             place_caret_at_end(composer);
             tx.focus(format!("popout-input/{thread_id}"), false);
         } else if self.selected_thread.as_deref() == Some(thread_id) {
@@ -1591,7 +1591,7 @@ impl AppState {
         } else {
             let composer = self.side_chat_composer_mut(thread_id);
             let existing = crate::composer_md::to_markdown(composer);
-            *composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+            *composer = crate::composer_md::new_edit(&with_quote(&existing, &quoted));
             place_caret_at_end(composer);
             tx.focus(format!("side-chat-input/{thread_id}"), false);
         }
@@ -1603,7 +1603,7 @@ impl AppState {
             return;
         };
         let existing = crate::composer_md::to_markdown(&self.composer);
-        self.composer = crate::composer_md::new_rich_edit(&with_quote(&existing, &quoted));
+        self.composer = crate::composer_md::new_edit(&with_quote(&existing, &quoted));
         place_caret_at_end(&mut self.composer);
         self.selected_assistant_quote = None;
         self.request_focus_composer();
@@ -1953,7 +1953,7 @@ impl AppState {
     }
 
     fn set_composer_from_history(&mut self, text: &str) {
-        self.composer = crate::composer_md::new_rich_edit(text);
+        self.composer = crate::composer_md::new_edit(text);
         self.composer.focused = true;
     }
 
@@ -2272,11 +2272,28 @@ impl AppState {
         }
     }
 
+    /// Shared post-edit bookkeeping whenever text is edited in the main composer (via `on_change`,
+    /// formatting shortcuts / fence `Enter` / `Tab` in `on_key`, unfocused root paste, or
+    /// type-anywhere). Clears prompt-history navigation so edits are never overwritten by `Down`.
+    pub fn after_composer_text_edit(&mut self, tx: &mut Tx) {
+        self.disarm_esc_stop();
+        self.prompt_history_cursor = None;
+        self.composer_menu_index = 0;
+        self.ensure_active_workspace_snapshot(false);
+        self.maybe_prepare_worktree_ahead();
+        if let Some(trigger) = self.detect_composer_trigger() {
+            tx.scroll_to_y("composer-command-list", 0.0);
+            if trigger.kind == ComposerTriggerKind::Path {
+                self.ensure_file_index();
+            }
+        }
+    }
+
     /// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
     /// position, matching `packages/shared/src/composerTrigger.ts`.
     pub fn detect_composer_trigger(&self) -> Option<ComposerTrigger> {
         let text = self.composer.text.as_str();
-        if text.is_empty() {
+        if text.is_empty() || self.composer.anchor != self.composer.focus {
             return None;
         }
         if self.composer_menu_dismissed_text.as_deref() == Some(text) {
@@ -2288,6 +2305,9 @@ impl AppState {
         } else {
             text.len()
         };
+        if crate::composer_md::is_in_code_fence(text, caret) {
+            return None;
+        }
         let before = &text[..caret];
         let token_start = before
             .rfind(|c: char| c.is_whitespace())
@@ -2616,7 +2636,7 @@ impl AppState {
         if from_composer {
             self.stop_dictation();
             self.composer_picked_command = None;
-            self.composer = crate::composer_md::new_rich_edit("");
+            self.composer = crate::composer_md::new_edit("");
             self.composer.focused = true;
         }
         self.composer_menu_index = 0;
@@ -2952,7 +2972,7 @@ impl AppState {
     pub fn popout_composer_mut(&mut self, thread_id: &str) -> &mut TextEdit {
         self.popout_composers
             .entry(thread_id.to_owned())
-            .or_insert_with(|| crate::composer_md::new_rich_edit(""))
+            .or_insert_with(|| crate::composer_md::new_edit(""))
     }
 
     pub fn popout_attachments(&self, thread_id: &str) -> &[ComposerAttachment] {
@@ -2993,7 +3013,7 @@ impl AppState {
         }
         let edit = self.popout_composer_mut(thread_id);
         let text = crate::composer_md::to_markdown(edit).trim().to_owned();
-        *edit = crate::composer_md::new_rich_edit("");
+        *edit = crate::composer_md::new_edit("");
         edit.focused = true;
         let files = self
             .composer_drafts
@@ -3137,7 +3157,7 @@ impl AppState {
             && self.is_app_command(&cmd)
         {
             let typed =
-                std::mem::replace(&mut self.composer, crate::composer_md::new_rich_edit(""));
+                std::mem::replace(&mut self.composer, crate::composer_md::new_edit(""));
             if self.execute_composer_builtin(&cmd) {
                 self.composer_picked_command = None;
                 return false;

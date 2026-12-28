@@ -167,7 +167,7 @@ fn popout_master_hud_works_before_first_message_and_docks_back_to_main() {
 
     // First message launched right from the floating Master HUD injects hidden context.
     pop.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Summarize waiting threads");
+        s.master.input = crate::composer_md::new_edit("Summarize waiting threads");
         assert!(s.submit_master_message(tx));
     });
     let mut launched = None;
@@ -207,7 +207,7 @@ fn master_launches_background_thread_with_context_and_reuses_it() {
         s.open_master_chatbox();
         s.attach_thread_to_master(&original_selected);
         s.attach_thread_to_master(&other_id);
-        s.master.input = crate::composer_md::new_rich_edit(
+        s.master.input = crate::composer_md::new_edit(
             "Pass findings from the first thread to the second thread",
         );
         assert!(s.submit_master_message(tx));
@@ -251,7 +251,7 @@ fn master_launches_background_thread_with_context_and_reuses_it() {
 
     // Follow-up message goes to the same Master Thread via SendMessage
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Rank all threads by impact");
+        s.master.input = crate::composer_md::new_edit("Rank all threads by impact");
         assert!(s.submit_master_message(tx));
     });
     let mut sent_msg = None;
@@ -313,7 +313,7 @@ fn master_at_mention_filters_and_attaches_thread() {
 
     rt.update(|s, tx| {
         s.open_master_chatbox();
-        s.master.input = crate::composer_md::new_rich_edit("Check @Latency");
+        s.master.input = crate::composer_md::new_edit("Check @Latency");
         s.master_input_changed(tx);
         assert!(s.master.mention_open);
         let cands = s.master_mention_candidates();
@@ -494,7 +494,7 @@ fn failed_first_master_launch_unbinds_ghost_and_retry_relaunches() {
     command(&mut rt, '.', false);
 
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("First orchestration prompt");
+        s.master.input = crate::composer_md::new_edit("First orchestration prompt");
         assert!(s.submit_master_message(tx));
     });
     settle_frames(&mut rt, 2);
@@ -637,9 +637,9 @@ fn environment_switching_isolates_master_state_and_hides_remote_masters() {
     rt.update(|s, tx| {
         s.open_master_chatbox();
         s.attach_thread_to_master(&a_thread);
-        s.master.input = crate::composer_md::new_rich_edit("Secret prompt for A");
+        s.master.input = crate::composer_md::new_edit("Secret prompt for A");
         assert!(s.submit_master_message(tx));
-        s.master.input = crate::composer_md::new_rich_edit("Draft on A");
+        s.master.input = crate::composer_md::new_edit("Draft on A");
         s.attach_thread_to_master(&a_thread);
     });
     assert!(rt.state.is_master_launching());
@@ -689,7 +689,7 @@ fn quick_actions_preserve_draft_stop_checks_permission_and_context_tags_are_sani
     rt.update(|s, tx| {
         s.open_master_chatbox();
         s.attach_thread_to_master("t-tricky");
-        s.master.input = crate::composer_md::new_rich_edit("Unsent manual note");
+        s.master.input = crate::composer_md::new_edit("Unsent manual note");
         assert!(!s.unsaved_work_items(true).is_empty());
 
         // One-click Rank must NOT clobber the manual draft or consume attached threads.
@@ -724,9 +724,9 @@ fn quick_actions_preserve_draft_stop_checks_permission_and_context_tags_are_sani
     rt.state.start_fresh_master_thread();
     rt.state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Pending prompt");
+        s.master.input = crate::composer_md::new_edit("Pending prompt");
         assert!(s.submit_master_message(tx));
-        s.master.input = crate::composer_md::new_rich_edit("Typed while waiting");
+        s.master.input = crate::composer_md::new_edit("Typed while waiting");
         s.apply_event(ClientEvent::Disconnected);
     });
     assert!(!rt.state.is_master_launching());
@@ -794,7 +794,7 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
     //    `/plan`, `/build`, `/stop`, `/usage`, `/prs`, `/diff`, `/files`, `/terminal`, `/ui`,
     //    provider `/review`, and `/skill:trio-collab`.
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("/");
+        s.master.input = crate::composer_md::new_edit("/");
         s.master_input_changed(tx);
     });
     settle_frames(&mut rt, 2);
@@ -831,7 +831,7 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
 
     // 2. `$` and `:` skill triggers and `#` PR trigger work in Master.
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("run $trio");
+        s.master.input = crate::composer_md::new_edit("run $trio");
         s.master_input_changed(tx);
         let (tr, skill_items) = s.master_menu_items().expect("$ skill menu");
         assert_eq!(tr.kind, crate::app::ComposerTriggerKind::Skill);
@@ -839,13 +839,13 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
         assert!(s.master_menu_accept(0, tx));
         assert_eq!(s.master.input.text, "run $trio-collab ");
 
-        s.master.input = crate::composer_md::new_rich_edit("check :trio");
+        s.master.input = crate::composer_md::new_edit("check :trio");
         s.master_input_changed(tx);
         let (tr2, skill_items2) = s.master_menu_items().expect(": skill menu");
         assert_eq!(tr2.kind, crate::app::ComposerTriggerKind::Skill);
         assert!(skill_items2.iter().any(|it| it.label == "$trio-collab"));
 
-        s.master.input = crate::composer_md::new_rich_edit("review #4242");
+        s.master.input = crate::composer_md::new_edit("review #4242");
         s.master_input_changed(tx);
         let (tr_pr, pr_items) = s.master_menu_items().expect("# PR menu");
         assert_eq!(tr_pr.kind, crate::app::ComposerTriggerKind::PullRequest);
@@ -856,10 +856,10 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
 
     // 3. `/plan` and `/build` switch Master interaction mode.
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("/plan");
+        s.master.input = crate::composer_md::new_edit("/plan");
         assert!(!s.submit_master_message(tx));
         assert_eq!(s.master_interaction_mode(), "plan");
-        s.master.input = crate::composer_md::new_rich_edit("/build");
+        s.master.input = crate::composer_md::new_edit("/build");
         assert!(!s.submit_master_message(tx));
         assert_eq!(s.master_interaction_mode(), "default");
     });
@@ -880,7 +880,7 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
         s.attach_thread_to_master(&other_tid);
         s.attach_pasted_png_to_master(&[0x89, b'P', b'N', b'G', 1, 2, 3, 4]);
         s.master.switch_menu_open = true;
-        s.master.input = crate::composer_md::new_rich_edit("/clear");
+        s.master.input = crate::composer_md::new_edit("/clear");
         assert!(!s.submit_master_message(tx));
     });
     settle_frames(&mut rt, 2);
@@ -906,10 +906,10 @@ fn master_slash_commands_skills_prs_and_clear_reset_everything() {
     //    without restoring the old pending prompt.
     rt.state.scratch_workspace_root = Some("/tmp/scratch-clear".to_owned());
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Pending message");
+        s.master.input = crate::composer_md::new_edit("Pending message");
         assert!(s.submit_master_message(tx));
         assert!(s.is_master_launching());
-        s.master.input = crate::composer_md::new_rich_edit("/cl");
+        s.master.input = crate::composer_md::new_edit("/cl");
         s.master_input_changed(tx);
         assert!(s.master_menu_accept(0, tx));
     });
@@ -974,7 +974,7 @@ fn master_attachments_prelaunch_model_mode_history_queue_steer_and_dictation() {
 
     while rx.try_recv().is_ok() {}
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Plan this architecture");
+        s.master.input = crate::composer_md::new_edit("Plan this architecture");
         assert!(s.submit_master_message(tx));
     });
     settle_frames(&mut rt, 2);
@@ -995,7 +995,7 @@ fn master_attachments_prelaunch_model_mode_history_queue_steer_and_dictation() {
 
     // 3. Prompt history (`↑`/`↓`) recalls sent prompts and restores in-progress drafts.
     rt.update(|s, _| {
-        s.master.input = crate::composer_md::new_rich_edit("Draft in progress");
+        s.master.input = crate::composer_md::new_edit("Draft in progress");
         s.master.input.set_selection(0, 0);
         assert!(s.master_prompt_history_step(-1));
         assert_eq!(s.master.input.text, "Plan this architecture");
@@ -1008,7 +1008,7 @@ fn master_attachments_prelaunch_model_mode_history_queue_steer_and_dictation() {
     rt.state.active_run_ids.insert(master_id.clone(), "run-master-1".to_owned());
     while rx.try_recv().is_ok() {}
     rt.update(|s, tx| {
-        s.master.input = crate::composer_md::new_rich_edit("Follow up in queue");
+        s.master.input = crate::composer_md::new_edit("Follow up in queue");
         assert!(s.queue_master_message(tx));
     });
     assert_eq!(rt.state.master_queued_runs().len(), 1);
@@ -1071,7 +1071,7 @@ fn master_attachments_prelaunch_model_mode_history_queue_steer_and_dictation() {
 
     // 6. Voice dictation routes to `SpeechDestination::MasterComposer` even across thread switches.
     rt.update(|s, _| {
-        s.master.input = crate::composer_md::new_rich_edit("");
+        s.master.input = crate::composer_md::new_edit("");
         s.begin_dictation_for(99, Some(crate::app::SpeechDestination::MasterComposer));
         assert!(s.dictating_master());
     });

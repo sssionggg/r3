@@ -916,7 +916,7 @@ fn worktree_launch_does_not_leak_root_checkout_branch_and_tracks_rename_and_defa
     // 2. Submitting the draft must immediately detach from the root checkout so the Workspace Card
     //    never shows `fix/dynamic-cache-snapshot` or `+655 -232` while creating worktree.
     forget(&sent);
-    state.composer = crate::composer_md::new_rich_edit("check");
+    state.composer = crate::composer_md::new_edit("check");
     assert!(state.submit_composer());
     assert!(state.is_active_thread_preparing_worktree());
     assert_eq!(state.active_workspace_cwd(), None);

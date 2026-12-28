@@ -2646,7 +2646,7 @@ fn probe_better_route_emits_route_upgraded_and_preserves_open_files_drafts_and_s
         }
         app.timelines.get("thr-u1").is_some_and(|tl| !tl.is_empty())
     });
-    app.composer = crate::composer_md::new_rich_edit("Unsent draft during route upgrade");
+    app.composer = crate::composer_md::new_edit("Unsent draft during route upgrade");
     app.unsaved_files.insert(
         ("/repo/r3".to_owned(), "src/app/mod.rs".to_owned()),
         crate::app::UnsavedFile {

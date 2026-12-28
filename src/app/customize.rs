@@ -249,7 +249,7 @@ impl AppState {
             self.open_customize_settings();
             return;
         }
-        self.composer = crate::composer_md::new_rich_edit("");
+        self.composer = crate::composer_md::new_edit("");
         self.composer.insert("/ui ");
         self.request_focus_composer();
     }
@@ -777,7 +777,7 @@ impl AppState {
             self.set_error_banner("No thread was started for that. Your request is still in Settings › Customize.");
             return true;
         }
-        self.composer = crate::composer_md::new_rich_edit(&format!("/ui {request}"));
+        self.composer = crate::composer_md::new_edit(&format!("/ui {request}"));
         self.submit_composer();
         self.apply_pending_layout_effects(tx);
         true

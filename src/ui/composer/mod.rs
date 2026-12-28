@@ -10,9 +10,8 @@ pub(super) use model_picker::*;
 use popovers::*;
 
 
-use rune::color::hex;
 use rune::{
-    Color, Cursor, El, FileDialogOptions, IntoPressHandler, Key, RichStyle, Shadow,
+    Color, Cursor, El, FileDialogOptions, IntoPressHandler, Key, Shadow,
     SurfaceFit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
@@ -367,27 +366,6 @@ fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32
     let name = s.model_name(&thread.model_selection);
     let scale = k.ty.ui.size / 13.0;
     REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
-}
-
-pub(crate) fn composer_rich_style(k: &Kit) -> RichStyle {
-    let c = &k.c;
-    let dark = is_dark(k);
-    RichStyle {
-        code_fg: Some(c.text_strong),
-        code_bg: if dark {
-            hex("#22242e").unwrap_or(c.layer_02)
-        } else {
-            hex("#e8ebf1").unwrap_or(c.layer_02)
-        },
-        code_block_bg: if dark {
-            hex("#0b0c10").unwrap_or(c.bg_deep)
-        } else {
-            hex("#f2f4f8").unwrap_or(c.layer_01)
-        },
-        link: c.bg_accent,
-        quote_bar: c.border_strong,
-        marker: Some(c.text_muted),
-    }
 }
 
 pub(crate) fn render_attachment_chip(
@@ -956,7 +934,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let plan_mode = active.is_some_and(|t| t.interaction_mode == "plan");
 
     let input_k = flush_textarea_kit(k);
-    let input_spans = crate::composer_md::code_block_highlight_spans(&s.composer, k);
+    let input_decos = crate::composer_md::composer_decorations(&s.composer, &input_k);
+    let input_strikes = input_decos.strikes;
     let input = TextArea::new(&s.composer)
         .plain()
         .width(None)
@@ -970,28 +949,12 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         .auto_grow(1, 10)
         .max_height(240.0)
         .scroll_bar(true)
-        .rich_style(composer_rich_style(k))
-        .code_padding(12.0, 9.0)
-        .code_spacing(5.0)
-        .decorations(input_spans)
+        .decorations(input_decos.spans)
         .on_edit(|s: &mut AppState| &mut s.composer)
         .on_change(|s: &mut AppState, tx| {
-            s.disarm_esc_stop();
-            s.prompt_history_cursor = None;
-            s.composer_menu_index = 0;
-            s.ensure_active_workspace_snapshot(false);
-            s.maybe_prepare_worktree_ahead();
-            if let Some(trigger) = s.detect_composer_trigger() {
-                tx.scroll_to_y("composer-command-list", 0.0);
-                if trigger.kind == crate::app::ComposerTriggerKind::Path {
-                    s.ensure_file_index();
-                }
-            }
-            let trig = s.composer_md_trigger.take();
-            crate::composer_md::apply_live_markdown_rules_for_trigger(&mut s.composer, trig);
+            s.after_composer_text_edit(tx);
         })
-        .on_input_paste(|s: &mut AppState, content, _| {
-            s.composer_md_trigger = None;
+        .on_input_paste(|s: &mut AppState, content, tx| {
             if !s.can("orchestration:operate") {
                 return false;
             }
@@ -1004,10 +967,17 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 s.attach_files_from_paths(&paths);
                 return true;
             }
-            crate::composer_md::try_paste_markdown(&mut s.composer, content.text(), content.html())
+            if crate::composer_md::try_paste_html_fallback(
+                &mut s.composer,
+                content.text(),
+                content.html(),
+            ) {
+                s.after_composer_text_edit(tx);
+                return true;
+            }
+            false
         })
         .on_key_preview(|s: &mut AppState, ev, tx| {
-            s.composer_md_trigger = None;
             // Rune normally consumes Escape by blurring a focused text area before
             // the window handler runs. Give the empty composer the same two presses.
             if ev.key == Key::Escape && s.composer.text.trim().is_empty()
@@ -1066,10 +1036,6 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                         s.dismiss_composer_menu();
                         return true;
                     }
-                    _ if !items.is_empty() => {
-                        s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
-                        return false;
-                    }
                     _ => {}
                 }
             }
@@ -1102,7 +1068,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 return true;
             }
             // ⌘↩ queues behind the active run when busy (`composer.sendAlternate`), or sends
-            // immediately when idle (even from inside a list, quote, or code block).
+            // immediately when idle (even from inside a fenced code block or trigger menu).
             if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
                 let queue_instead = s.active_thread().is_some_and(ThreadShell::is_busy)
                     && s.editing_queued_run.is_none();
@@ -1124,11 +1090,26 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                     return true;
                 }
             }
-            if crate::composer_md::handle_markdown_key(&mut s.composer, ev) {
-                return true;
-            }
-            s.composer_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
             false
+        })
+        .on_key(|s: &mut AppState, ev, tx| {
+            // On a draft hero with no active text selection, `⇧⌘X` stays bound to toggling
+            // Local/Worktree instead of inserting empty `~~~~` strikethrough delimiters.
+            if ev.is_command('x')
+                && ev.mods.shift
+                && !ev.mods.alt
+                && !(cfg!(target_os = "macos") && ev.mods.ctrl)
+                && s.is_active_thread_draft_hero()
+                && s.composer.anchor == s.composer.focus
+            {
+                return false;
+            }
+            let before = s.composer.text.clone();
+            let handled = crate::composer_md::handle_markdown_key(&mut s.composer, ev);
+            if handled && s.composer.text != before {
+                s.after_composer_text_edit(tx);
+            }
+            handled
         })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
             if !s.model_picker_open
@@ -1144,7 +1125,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
                 tx.scroll_to_bottom(s.active_timeline_scroll_key());
             }
         })
-        .build(&input_k)
+        .build(&input_k);
+    let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
         .key("composer-input");
 
     let editing = s.editing_queued_run.is_some();
@@ -2022,9 +2004,13 @@ fn render_pending_user_input_panel(
     panel
 }
 
-fn reply_input(edit: &rune::TextEdit, plan_mode: bool, k: &Kit) -> TextArea {
-    let sc_spans = crate::composer_md::code_block_highlight_spans(edit, k);
-    TextArea::new(edit)
+fn reply_input(
+    edit: &rune::TextEdit,
+    plan_mode: bool,
+    k: &Kit,
+) -> (TextArea, Vec<(usize, usize, Option<Color>)>) {
+    let decos = crate::composer_md::composer_decorations(edit, k);
+    let area = TextArea::new(edit)
         .plain()
         .width(None)
         .placeholder(if plan_mode {
@@ -2035,10 +2021,8 @@ fn reply_input(edit: &rune::TextEdit, plan_mode: bool, k: &Kit) -> TextArea {
         .auto_grow(1, 10)
         .max_height(240.0)
         .scroll_bar(true)
-        .rich_style(composer_rich_style(k))
-        .code_padding(12.0, 9.0)
-        .code_spacing(5.0)
-        .decorations(sc_spans)
+        .decorations(decos.spans);
+    (area, decos.strikes)
 }
 
 pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &Kit) -> El {
@@ -2054,10 +2038,9 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
 
     let thread = s.thread_by_id(thread_id);
     let plan = thread.is_some_and(|t| t.interaction_mode == "plan");
-    let fallback = crate::composer_md::new_rich_edit("");
+    let fallback = crate::composer_md::new_edit("");
     let draft = s.popout_composers.get(thread_id).unwrap_or(&fallback);
     let edit = thread_id.to_owned();
-    let change = thread_id.to_owned();
     let paste = thread_id.to_owned();
     let key = thread_id.to_owned();
     let stop = thread_id.to_owned();
@@ -2072,43 +2055,42 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
             }
         }
     };
-    let input = reply_input(draft, plan, k)
+    let cmd_send = send.clone();
+    let popout_input_k = flush_textarea_kit(k);
+    let (popout_area, popout_strikes) = reply_input(draft, plan, &popout_input_k);
+    let input = popout_area
         .on_edit(move |s: &mut AppState| s.popout_composer_mut(&edit))
-        .on_change(move |s: &mut AppState, _| {
-            let trigger = s.popout_md_trigger.take();
-            crate::composer_md::apply_live_markdown_rules_for_trigger(
-                s.popout_composer_mut(&change),
-                trigger,
-            );
-        })
         .on_input_paste(move |s: &mut AppState, content, _| {
-            s.popout_md_trigger = None;
             if !s.can("orchestration:operate") {
                 return true;
             }
             if !content.files().is_empty() {
                 s.attach_paths_to(Some(&paste), content.files());
-            } else if let Some(img) = content.image() {
-                s.attach_png_to(Some(&paste), img.png());
-            } else {
-                return crate::composer_md::try_paste_markdown(
-                    s.popout_composer_mut(&paste),
-                    content.text(),
-                    content.html(),
-                );
-            }
-            true
-        })
-        .on_key_preview(move |s: &mut AppState, ev, _| {
-            s.popout_md_trigger = None;
-            if crate::composer_md::handle_markdown_key(s.popout_composer_mut(&key), ev) {
                 return true;
             }
-            s.popout_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
+            if let Some(img) = content.image() {
+                s.attach_png_to(Some(&paste), img.png());
+                return true;
+            }
+            crate::composer_md::try_paste_html_fallback(
+                s.popout_composer_mut(&paste),
+                content.text(),
+                content.html(),
+            )
+        })
+        .on_key_preview(move |s: &mut AppState, ev, tx| {
+            if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
+                cmd_send(s, tx);
+                return true;
+            }
             false
         })
+        .on_key(move |s: &mut AppState, ev, _| {
+            crate::composer_md::handle_markdown_key(s.popout_composer_mut(&key), ev)
+        })
         .on_submit(send.clone())
-        .build(&flush_textarea_kit(k))
+        .build(&popout_input_k);
+    let input = crate::composer_md::apply_composer_textarea_decorations(input, popout_strikes)
         .w_full()
         .py(4.0)
         .key(format!("popout-input/{thread_id}"));
@@ -2188,7 +2170,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     }
     let side_thr = s.thread_by_id(thread_id).or_else(|| s.active_thread());
     let is_busy = side_thr.is_some_and(ThreadShell::is_busy);
-    let fallback_edit = crate::composer_md::new_rich_edit("");
+    let fallback_edit = crate::composer_md::new_edit("");
     let edit_ref = s
         .side_chat_composers
         .get(thread_id)
@@ -2202,9 +2184,9 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let plan_mode = side_thr.is_some_and(|t| t.interaction_mode == "plan");
 
     let tid_edit = thread_id.to_owned();
-    let tid_change = thread_id.to_owned();
     let tid_paste = thread_id.to_owned();
     let tid_key_prev = thread_id.to_owned();
+    let tid_key_md = thread_id.to_owned();
     let tid_key_submit = thread_id.to_owned();
     let sk_key_submit = scroll_key.to_owned();
     let tid_submit = thread_id.to_owned();
@@ -2215,17 +2197,10 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let tid_stop_btn = thread_id.to_owned();
 
     let sc_input_k = flush_textarea_kit(k);
-    let input = reply_input(edit_ref, plan_mode, k)
+    let (sc_area, sc_strikes) = reply_input(edit_ref, plan_mode, &sc_input_k);
+    let input = sc_area
         .on_edit(move |s: &mut AppState| s.side_chat_composer_mut(&tid_edit))
-        .on_change(move |s: &mut AppState, _| {
-            let trig = s.side_chat_md_trigger.take();
-            crate::composer_md::apply_live_markdown_rules_for_trigger(
-                s.side_chat_composer_mut(&tid_change),
-                trig,
-            );
-        })
         .on_input_paste(move |s: &mut AppState, content, _| {
-            s.side_chat_md_trigger = None;
             if !s.can("orchestration:operate") {
                 return false;
             }
@@ -2237,14 +2212,13 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
                 );
                 return true;
             }
-            crate::composer_md::try_paste_markdown(
+            crate::composer_md::try_paste_html_fallback(
                 s.side_chat_composer_mut(&tid_paste),
                 content.text(),
                 content.html(),
             )
         })
         .on_key_preview(move |s: &mut AppState, ev, tx| {
-            s.side_chat_md_trigger = None;
             if s.handle_thread_list_key(ev) {
                 return true;
             }
@@ -2261,17 +2235,17 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
                 tx.scroll_to_bottom(&sk_key_submit);
                 return true;
             }
-            if crate::composer_md::handle_markdown_key(s.side_chat_composer_mut(&tid_key_prev), ev) {
-                return true;
-            }
-            s.side_chat_md_trigger = crate::composer_md::typing_trigger_for_key(ev);
             false
+        })
+        .on_key(move |s: &mut AppState, ev, _| {
+            crate::composer_md::handle_markdown_key(s.side_chat_composer_mut(&tid_key_md), ev)
         })
         .on_submit(move |s: &mut AppState, tx: &mut Tx| {
             s.send_side_chat_message(&tid_submit);
             tx.scroll_to_bottom(&sk_submit);
         })
-        .build(&sc_input_k)
+        .build(&sc_input_k);
+    let input = crate::composer_md::apply_composer_textarea_decorations(input, sc_strikes)
         .w_full()
         .py(4.0)
         .key(format!("side-chat-input/{thread_id}"));

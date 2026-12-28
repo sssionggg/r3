@@ -331,7 +331,7 @@ fn tier3_prompt_suggestion_streams_accepts_dismisses_and_toggles_host_setting() 
 
     // Clear composer, emit another suggestion, and dismiss it.
     rt.update(|s, _| {
-        s.composer = crate::composer_md::new_rich_edit("");
+        s.composer = crate::composer_md::new_edit("");
         s.apply_event(ClientEvent::PromptSuggestionUpdated {
             thread_id: "thr-ps".to_owned(),
             suggestion: Some(PromptSuggestion {

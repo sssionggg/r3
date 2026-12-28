@@ -22,9 +22,8 @@ use crate::app::{
 };
 use crate::protocol::single_line_title;
 use crate::ui::composer::{
-    Rim, RoundAction, composer_rich_style, flush_textarea_kit, model_button, plan_button,
-    render_attachment_chip, render_run_stop, round_action_icon_btn,
-    side_chat_model_picker_popover, typing_card,
+    Rim, RoundAction, flush_textarea_kit, model_button, plan_button, render_attachment_chip,
+    render_run_stop, round_action_icon_btn, side_chat_model_picker_popover, typing_card,
 };
 use crate::ui::theme::{
     Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
@@ -552,7 +551,8 @@ pub(crate) fn master_composer_area(
     let plan_mode = s.master_interaction_mode() == "plan";
 
     let input_k = flush_textarea_kit(k);
-    let spans = crate::composer_md::code_block_highlight_spans(&s.master.input, k);
+    let input_decos = crate::composer_md::composer_decorations(&s.master.input, &input_k);
+    let input_strikes = input_decos.strikes;
     let input = TextArea::new(&s.master.input)
         .plain()
         .width(None)
@@ -564,14 +564,10 @@ pub(crate) fn master_composer_area(
         .auto_grow(1, 7)
         .max_height(180.0)
         .scroll_bar(true)
-        .rich_style(composer_rich_style(k))
-        .code_padding(10.0, 8.0)
-        .code_spacing(4.0)
-        .decorations(spans)
+        .decorations(input_decos.spans)
         .on_edit(|s: &mut AppState| &mut s.master.input)
         .on_change(|s: &mut AppState, tx| s.master_input_changed(tx))
-        .on_input_paste(|s: &mut AppState, content, _| {
-            s.master.md_trigger = None;
+        .on_input_paste(|s: &mut AppState, content, tx| {
             if !s.can("orchestration:operate") {
                 return false;
             }
@@ -584,13 +580,20 @@ pub(crate) fn master_composer_area(
                 s.attach_files_to_master(&paths);
                 return true;
             }
-            crate::composer_md::try_paste_markdown(
+            if crate::composer_md::try_paste_html_fallback(
                 &mut s.master.input,
                 content.text(),
                 content.html(),
-            )
+            ) {
+                s.master_input_changed(tx);
+                return true;
+            }
+            false
         })
         .on_key_preview(|s: &mut AppState, ev, tx| s.master_input_key_preview(ev, tx))
+        .on_key(|s: &mut AppState, ev, _| {
+            crate::composer_md::handle_markdown_key(&mut s.master.input, ev)
+        })
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
             if !s.is_master_model_picker_open()
                 && let Some((_, items)) = s.master_menu_items()
@@ -605,7 +608,8 @@ pub(crate) fn master_composer_area(
                 s.apply_pending_layout_effects(tx);
             }
         })
-        .build(&input_k)
+        .build(&input_k);
+    let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
         .w_full()
         .py(3.0)
         .key(input_key);

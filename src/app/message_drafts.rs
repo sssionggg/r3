@@ -169,7 +169,7 @@ impl AppState {
     pub(super) fn set_composer(&mut self, content: ComposerContent) {
         self.disarm_esc_stop();
         let focused = self.composer.focused;
-        self.composer = crate::composer_md::new_rich_edit(&content.markdown);
+        self.composer = crate::composer_md::new_edit(&content.markdown);
         self.composer.focused = focused;
         self.composer_attachments = content.attachments;
         self.composer_context_threads = content.context_threads;
@@ -236,7 +236,7 @@ impl AppState {
                 let composer = self.side_chat_composer_mut(thread_id);
                 let below = crate::composer_md::to_markdown(composer);
                 let focused = composer.focused;
-                *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+                *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
                 composer.focused = focused;
                 self.active_right_panel_side_chat_id() == Some(thread_id)
             }
@@ -244,7 +244,7 @@ impl AppState {
                 let below = crate::composer_md::to_markdown(&self.master.input);
                 let focused = self.master.input.focused;
                 self.master.input =
-                    crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+                    crate::composer_md::new_edit(&text_above(draft.text, &below));
                 self.master.input.focused = focused;
                 if !draft.attachments.is_empty() {
                     let files = self.uploaded_attachments(&draft.attachments);
@@ -263,7 +263,7 @@ impl AppState {
                 let composer = self.popout_composer_mut(thread_id);
                 let below = crate::composer_md::to_markdown(composer);
                 let focused = composer.focused;
-                *composer = crate::composer_md::new_rich_edit(&text_above(draft.text, &below));
+                *composer = crate::composer_md::new_edit(&text_above(draft.text, &below));
                 composer.focused = focused;
                 if !draft.attachments.is_empty() {
                     let files = self.uploaded_attachments(&draft.attachments);
