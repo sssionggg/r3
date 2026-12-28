@@ -209,7 +209,9 @@ impl AppState {
 
     /// Number of older settled threads still unloaded on the server for the current project scope.
     pub fn unloaded_older_settled_count(&self) -> usize {
-        if self.older_settled_exhausted {
+        if self.older_settled_exhausted
+            && self.older_settled_cursor_scope == self.scoped_project_id
+        {
             return 0;
         }
         let Some(summary) = self.older_settled.as_ref() else {
@@ -229,13 +231,16 @@ impl AppState {
             return 0;
         }
         let before_ms = parse_iso8601_utc_ms(&summary.before);
+        // Match upstream `ProjectionStore.ts:15245-15268`: only manually settled top-level threads
+        // (`settledOverride = 'settled'` and non-delegated) belong to the older-settled window.
         let already_loaded = self
             .threads
             .iter()
             .filter(|t| {
                 t.is_listed()
                     && !t.is_archived()
-                    && t.is_settled()
+                    && t.settled_override.as_deref() == Some("settled")
+                    && !t.delegated_from
                     && self
                         .scoped_project_id
                         .as_deref()
@@ -251,52 +256,35 @@ impl AppState {
     }
 
     pub fn load_older_settled_threads(&mut self) {
-        if self.older_settled_loading || self.older_settled_exhausted || !self.connection.is_live()
-        {
+        if self.older_settled_loading || !self.connection.is_live() {
+            return;
+        }
+        if self.older_settled_cursor_scope != self.scoped_project_id {
+            self.older_settled_cursor = None;
+            self.older_settled_exhausted = false;
+            self.older_settled_error = None;
+            self.older_settled_cursor_scope = self.scoped_project_id.clone();
+        }
+        if self.older_settled_exhausted {
             return;
         }
         let Some(summary) = self.older_settled.as_ref() else {
             return;
         };
-        let cut_ms = parse_iso8601_utc_ms(&summary.before);
-        // Cursor is the oldest settled thread we already loaded below `summary.before` (tie-broken
-        // by thread id ascending), or `summary.before` itself for the first page.
-        let mut cursor_settled_at = summary.before.clone();
-        let mut cursor_thread_id: Option<String> = None;
-        let mut oldest_pair: Option<(i64, String, String)> = None;
-        for t in self.threads.iter() {
-            if !t.is_listed() || t.is_archived() || !t.is_settled() {
-                continue;
-            }
-            let Some(sat) = t.settled_at.as_deref() else {
-                continue;
-            };
-            let Some(sat_ms) = parse_iso8601_utc_ms(sat) else {
-                continue;
-            };
-            if cut_ms.is_some_and(|cut| sat_ms >= cut) {
-                continue;
-            }
-            let is_older = match oldest_pair.as_ref() {
-                None => true,
-                Some((best_ms, _, best_id)) => {
-                    sat_ms < *best_ms || (sat_ms == *best_ms && t.id.as_str() > best_id.as_str())
-                }
-            };
-            if is_older {
-                oldest_pair = Some((sat_ms, sat.to_owned(), t.id.clone()));
-            }
-        }
-        if let Some((_, sat, tid)) = oldest_pair {
-            cursor_settled_at = sat;
-            cursor_thread_id = Some(tid);
-        }
+        // Explicit paging frontier initialized from `summary.before` (with no thread ID) and
+        // advanced only by actual paged responses, matching upstream `olderSettledThreads.ts` so
+        // ancient pinned/snoozed/parent rows retained in the shell snapshot never skip history.
+        let (cursor_settled_at, cursor_thread_id) = self
+            .older_settled_cursor
+            .clone()
+            .unwrap_or_else(|| (summary.before.clone(), None));
+        let project_ids = self.scoped_project_id.clone().map(|p| vec![p]);
         self.older_settled_loading = true;
         self.older_settled_error = None;
         self.send_live(ClientCommand::LoadOlderSettledThreads {
             before_settled_at: cursor_settled_at,
             before_thread_id: cursor_thread_id,
-            project_ids: None,
+            project_ids,
             limit: 25,
         });
     }
@@ -1213,11 +1201,13 @@ impl AppState {
         let project_ids = self.scoped_project_id.clone().map(|id| vec![id]);
         let environment_label = (!self.environment.label.is_empty())
             .then(|| self.environment.label.clone());
+        let older_settled_before = self.older_settled.as_ref().map(|s| s.before.clone());
         let mut any_sent = false;
         if self.send_live(ClientCommand::SearchThreads {
             query: query.clone(),
             project_ids,
             environment_label,
+            older_settled_before,
         }) {
             self.thread_search_pending = true;
             any_sent = true;
@@ -1232,10 +1222,12 @@ impl AppState {
                     other.live.thread_search_matches.clear();
                     other.live.thread_search_extra_threads.clear();
                     other.live.thread_search_pending = true;
+                    let other_before = other.live.older_settled.as_ref().map(|s| s.before.clone());
                     bridge.send(ClientCommand::SearchThreads {
                         query: query.clone(),
                         project_ids: None,
                         environment_label: Some(other.label.clone()),
+                        older_settled_before: other_before,
                     });
                     any_sent = true;
                 }

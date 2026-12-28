@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::protocol::{
     AgentToolsList, ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink,
-    BrowserNews, BrowserTab, BrowserTabList, CommandOutputFrame, DiffScope,
+    BrowserNews, BrowserTab, BrowserTabList, CommandOutputFrame, DatabaseStorageStatus, DiffScope,
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GitActionEnd,
     GuestShareListResult, GuestShareResult, HostPressure, IssueDetail, IssueLinkedThreadsResult,
     IssueListResult, LocalSite,
@@ -209,6 +209,25 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                             suggestion,
                         });
                     }
+                } else if let Some(auth_iid) = session
+                    .provider_auth_instance_for_stream(&req_id)
+                    .map(str::to_owned)
+                {
+                    let mut should_unsub = false;
+                    for val in values {
+                        if let Ok(state) = serde_json::from_value::<ProviderAuthState>(val) {
+                            if !state.is_active() {
+                                should_unsub = true;
+                            }
+                            sink.emit(ClientEvent::ProviderAuthStateLoaded {
+                                instance_id: auth_iid.clone(),
+                                result: Ok(Box::new(state)),
+                            });
+                        }
+                    }
+                    if should_unsub {
+                        session.unsubscribe_provider_auth(&auth_iid);
+                    }
                 }
             }
             "Exit" => {
@@ -227,6 +246,16 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 let watched_item = session.watched_item(&req_id);
                 if let Some(item_id) = &watched_item {
                     session.watched_commands.remove(item_id);
+                }
+                if session.prompt_suggestion_sub_id.as_deref() == Some(req_id.as_str()) {
+                    session.prompt_suggestion_sub_id = None;
+                    let ended_tid = session.prompt_suggestion_thread_id.take();
+                    if !was_interrupted
+                        && let Some(thread_id) = ended_tid
+                    {
+                        sink.emit(ClientEvent::PromptSuggestionStreamEnded { thread_id });
+                    }
+                    continue;
                 }
                 if session.end_quiet_feed(&req_id) {
                     continue;
@@ -1502,10 +1531,16 @@ pub(super) fn handle_rpc_success(
             });
         }
         PendingRpc::ProviderAuthStart { instance_id }
+        | PendingRpc::ProviderAuthCancel { instance_id }
         | PendingRpc::ProviderAuthLogout { instance_id } => {
             let result = serde_json::from_value::<ProviderAuthState>(val)
                 .map(Box::new)
                 .map_err(|err| format!("Invalid provider auth reply: {err}"));
+            if let Ok(st) = &result
+                && !st.is_active()
+            {
+                session.unsubscribe_provider_auth(&instance_id);
+            }
             sink.emit(ClientEvent::ProviderAuthStateLoaded {
                 instance_id,
                 result,
@@ -1535,6 +1570,16 @@ pub(super) fn handle_rpc_success(
                 .map(Box::new)
                 .map_err(|err| format!("Invalid storage cleanup reply: {err}"));
             sink.emit(ClientEvent::StorageCleanupFinished(result));
+        }
+        PendingRpc::DatabaseStorage => {
+            let result = if val.is_null() {
+                Ok(None)
+            } else {
+                serde_json::from_value::<DatabaseStorageStatus>(val)
+                    .map(|s| Some(Box::new(s)))
+                    .map_err(|err| format!("Invalid database storage reply: {err}"))
+            };
+            sink.emit(ClientEvent::DatabaseStorageLoaded(result));
         }
         PendingRpc::ReclaimDatabaseSpace => {
             sink.emit(ClientEvent::DatabaseSpaceReclaimed(Ok(())));
@@ -1701,26 +1746,58 @@ pub(super) fn handle_rpc_success(
                 merge,
             });
         }
-        PendingRpc::PullRequestFilesViewed { key } => {
+        PendingRpc::PullRequestFilesViewed {
+            key,
+            head_generation,
+        } => {
             let result = serde_json::from_value::<PullRequestFilesViewedResult>(val)
                 .map(Box::new)
                 .map_err(|err| format!("Invalid viewed files reply: {err}"));
-            sink.emit(ClientEvent::PullRequestFilesViewedLoaded { key, result });
+            sink.emit(ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            });
         }
-        PendingRpc::SetPullRequestFilesViewed => {
-            sink.emit(ClientEvent::PullRequestFilesViewedSaved(Ok(())));
+        PendingRpc::SetPullRequestFilesViewed {
+            key,
+            head_generation,
+            files,
+        } => {
+            sink.emit(ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result: Ok(()),
+            });
         }
-        PendingRpc::PullRequestReviewGuide { key } => {
+        PendingRpc::PullRequestReviewGuide {
+            key,
+            head_generation,
+        } => {
             let result = serde_json::from_value::<PullRequestReviewGuideResult>(val)
                 .map(Box::new)
                 .map_err(|err| format!("Invalid review guide reply: {err}"));
-            sink.emit(ClientEvent::PullRequestReviewGuideLoaded { key, result });
+            sink.emit(ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            });
         }
-        PendingRpc::PullRequestArtifacts { key, page } => {
+        PendingRpc::PullRequestArtifacts {
+            key,
+            page,
+            head_generation,
+        } => {
             let result = serde_json::from_value::<PullRequestArtifacts>(val)
                 .map(Box::new)
                 .map_err(|err| format!("Invalid pull request artifacts reply: {err}"));
-            sink.emit(ClientEvent::PullRequestArtifactsLoaded { key, page, result });
+            sink.emit(ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            });
         }
         PendingRpc::SearchThreads { query } => {
             let event = match serde_json::from_value::<SearchThreadsResult>(val) {

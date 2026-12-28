@@ -363,11 +363,8 @@ pub(super) fn render_markdown_code_block(
         && !has_unsafe_terminal_control_chars(display_code);
 
     let live_streaming = streaming && !closed;
-    let mermaid_diagram = (is_mermaid && closed && !live_streaming)
-        .then(|| super::mermaid::parse_mermaid(display_code))
-        .flatten();
+    let can_parse_mermaid = is_mermaid && closed && !live_streaming;
     let mermaid_show_source = s.is_mermaid_showing_source(block_key);
-    let render_as_diagram = mermaid_diagram.is_some() && !mermaid_show_source;
     let code_hash = fnv1a_str(display_code);
     let mut hasher = FastHasher::new();
     (dark, s.persisted.compact_chat, live_streaming).hash(&mut hasher);
@@ -379,12 +376,16 @@ pub(super) fn render_markdown_code_block(
     copied.hash(&mut hasher);
     target.hash(&mut hasher);
     can_run.hash(&mut hasher);
-    render_as_diagram.hash(&mut hasher);
-    mermaid_diagram.is_some().hash(&mut hasher);
+    can_parse_mermaid.hash(&mut hasher);
+    mermaid_show_source.hash(&mut hasher);
     (find, find_keyed).hash(&mut hasher);
     let version = hasher.finish();
 
     memo(format!("codeblock/{block_key}"), version, || {
+        let mermaid_diagram = can_parse_mermaid
+            .then(|| super::mermaid::parse_mermaid(display_code))
+            .flatten();
+        let render_as_diagram = mermaid_diagram.is_some() && !mermaid_show_source;
         let c = &k.c;
         let shared_code: Rc<str> = Rc::from(display_code);
 

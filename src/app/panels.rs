@@ -1303,6 +1303,7 @@ impl AppState {
                 text: format!("Side chat reply (demo) for:\n\n> {text}"),
                 streaming: false,
                 timestamp: "now".to_owned(),
+                meta: None,
             });
             if let Some(thr) = self.threads.iter_mut().find(|t| t.id == side_thread_id) {
                 if is_first_user_msg && thr.title == "Side chat" {
@@ -1666,6 +1667,7 @@ impl AppState {
             view.stack_requested = false;
             view.stack_loaded = false;
             view.stack_error = None;
+            view.bump_head_generation();
             if view
                 .detail
                 .as_ref()
@@ -2009,22 +2011,31 @@ impl AppState {
     }
 
     pub fn toggle_active_pr_file_viewed(&mut self, file_idx: usize) {
+        if self.connection.is_live() && !self.can("source-control:write") {
+            return;
+        }
         let changed = self
             .active_pr_view
             .as_mut()
-            .and_then(|v| v.toggle_file_viewed(file_idx));
+            .and_then(|v| {
+                let (path, viewed) = v.toggle_file_viewed(file_idx)?;
+                v.pending_viewed_overrides.insert(path.clone(), viewed);
+                Some((path, viewed))
+            });
         let Some((path, viewed)) = changed else {
             return;
         };
-        if !self.connection.is_live() || !self.can("orchestration:operate") {
+        if !self.connection.is_live() {
             return;
         }
         let Some(view) = self.active_pr_view.as_ref().filter(|v| v.can_load()) else {
             return;
         };
+        let head_generation = view.head_generation;
         let cmd = pr_cmd!(
             view,
             SetPullRequestFilesViewed,
+            head_generation,
             files: vec![(path, viewed)],
         );
         self.send_live(cmd);
@@ -2032,7 +2043,7 @@ impl AppState {
 
     pub fn send_pr_comment(&mut self) {
         let body = self.pr_comment.text.trim().to_owned();
-        if body.is_empty() || !self.can("orchestration:operate") {
+        if body.is_empty() || !self.can("source-control:write") {
             return;
         }
         let live = self.connection.is_live();
@@ -2043,6 +2054,10 @@ impl AppState {
             return;
         }
         if !live {
+            if self.bridge.is_some() {
+                self.set_error_banner(NOT_CONNECTED);
+                return;
+            }
             let key = view.key.clone();
             if let Some(act) = view.activity.as_mut() {
                 act.comments.push(crate::protocol::PullRequestComment {
@@ -2074,7 +2089,8 @@ impl AppState {
             return;
         };
         view.files_viewed_requested = true;
-        let cmd = pr_cmd!(view, LoadPullRequestFilesViewed);
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestFilesViewed, head_generation);
         self.send_live(cmd);
     }
 
@@ -2092,7 +2108,8 @@ impl AppState {
         view.review_guide_requested = true;
         view.review_guide_loading = true;
         view.review_guide_error = None;
-        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide);
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide, head_generation);
         self.send_live(cmd);
     }
 
@@ -2109,8 +2126,54 @@ impl AppState {
         view.review_guide_requested = true;
         view.review_guide_loading = true;
         view.review_guide_error = None;
-        let cmd = pr_cmd!(view, GeneratePullRequestReviewGuide);
+        view.review_guide_next_poll = None;
+        view.review_guide_poll_attempts = 0;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, GeneratePullRequestReviewGuide, head_generation);
         self.send_live(cmd);
+    }
+
+    /// Bounded periodic poll for a running PR review guide (`pullRequests.reviewGuide`).
+    pub(super) fn poll_active_pr_review_guide(&mut self, tx: &mut rune::Tx) -> bool {
+        const MAX_POLL_ATTEMPTS: u8 = 60;
+        if !self.connection.is_live() {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(view) = self.active_pr_view.as_mut() else {
+            return false;
+        };
+        let is_running = view.review_guide.as_ref().is_some_and(|rg| {
+            matches!(
+                rg.run,
+                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+            )
+        });
+        if !is_running || !view.can_load() {
+            view.review_guide_next_poll = None;
+            return false;
+        }
+        if view.review_guide_loading {
+            return false;
+        }
+        if view.review_guide_poll_attempts >= MAX_POLL_ATTEMPTS {
+            view.review_guide_next_poll = None;
+            return false;
+        }
+        let Some(due) = view.review_guide_next_poll else {
+            return false;
+        };
+        if now < due {
+            tx.wake_after(due.saturating_duration_since(now));
+            return false;
+        }
+        view.review_guide_poll_attempts = view.review_guide_poll_attempts.saturating_add(1);
+        view.review_guide_next_poll = None;
+        view.review_guide_loading = true;
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestReviewGuide, head_generation);
+        self.send_live(cmd);
+        true
     }
 
     pub fn ensure_active_pr_artifacts_loaded(&mut self) {
@@ -2128,7 +2191,8 @@ impl AppState {
         view.artifacts_loading = true;
         view.artifacts_error = None;
         let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
-        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: 1, head_sha);
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: 1, head_sha, head_generation);
         self.send_live(cmd);
     }
 
@@ -2147,7 +2211,8 @@ impl AppState {
         view.artifacts_loading = true;
         view.artifacts_error = None;
         let head_sha = view.detail.as_ref().and_then(|d| d.head_sha.clone());
-        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: next_page, head_sha);
+        let head_generation = view.head_generation;
+        let cmd = pr_cmd!(view, LoadPullRequestArtifacts, page: next_page, head_sha, head_generation);
         self.send_live(cmd);
     }
 
@@ -4512,10 +4577,13 @@ impl AppState {
                 self.wrapped_loading = false;
                 self.wrapped_error = Some(NOT_CONNECTED.to_owned());
             }
-        } else {
+        } else if self.bridge.is_none() {
             self.wrapped_loading = false;
             self.wrapped_error = None;
             self.wrapped_history = Some(Box::new(demo_wrapped_history()));
+        } else {
+            self.wrapped_loading = false;
+            self.wrapped_error = Some(NOT_CONNECTED.to_owned());
         }
     }
 

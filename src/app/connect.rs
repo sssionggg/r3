@@ -64,9 +64,13 @@ impl AppState {
             losses.push("unsent drafts and any attached files or citations".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
+            || !self.pr_comment.text.trim().is_empty()
             || self.pr_reply_drafts.values().any(|edit| !edit.text.trim().is_empty())
         {
             losses.push("unsent pull request replies".to_owned());
+        }
+        if !self.issue_comment.text.trim().is_empty() {
+            losses.push("an unsent issue comment".to_owned());
         }
         if self.pr_reviews.has_unsent() {
             losses.push("a pull request review you haven’t sent".to_owned());
@@ -112,7 +116,7 @@ impl AppState {
                     .task_drafts
                     .get(&None)
                     .is_some_and(crate::app::TaskForm::has_unsaved_new_draft));
-        if has_edited_tasks || has_new_task_draft {
+        if has_edited_tasks || has_new_task_draft || self.workflow_defs.is_dirty() {
             losses.push("unsaved automation changes".to_owned());
         }
         // When quitting the app, also protect unsaved work preserved in any pooled background

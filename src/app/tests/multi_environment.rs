@@ -1644,3 +1644,132 @@ fn hub_tab_preservation_access_clearing_frozen_peer_link_trouble_rank_and_pr_job
     assert!(shows(&rt, &format!("env-map-link/{LOCAL_ID}/{STUDIO_ID}")));
     assert!(shows(&rt, &format!("env-map-link/{STUDIO_ID}/{LOCAL_ID}")));
 }
+
+#[test]
+fn hot_swap_clears_handoff_unsubscribes_suggestions_and_routes_background_tier2_tier3_events() {
+    let (mut rt, local_sent) = two_live_environments();
+
+    // 1. Background `ShellLoaded` on STUDIO_ID carries `older_settled`; focusing STUDIO_ID preserves it.
+    rt.state.other_servers.wires[STUDIO_ID]
+        .1
+        .send(ClientEvent::ShellLoaded(ShellSnapshot {
+            snapshot_sequence: 7,
+            projects: vec![project("p-studio", "studio")],
+            threads: vec![thread("studio-1", "p-studio", "Studio thread", 11)],
+            archived_threads: Vec::new(),
+            older_settled: Some(crate::protocol::OlderSettledSummary {
+                before: "2026-12-01T00:00:00Z".to_owned(),
+                as_of_sequence: 7,
+                counts: vec![crate::protocol::OlderSettledCount {
+                    project_id: "p-studio".to_owned(),
+                    count: 14,
+                }],
+            }),
+        }))
+        .expect("studio wire alive");
+    settle(&mut rt);
+
+    // 2. Start prompt suggestion subscription and handoff dialog on LOCAL_ID, then hot-swap to STUDIO_ID.
+    rt.update(|s, _| {
+        s.prompt_suggestion_subscribed_thread = Some("local-1".to_owned());
+        s.thread_handoff_dialog = Some(crate::app::ThreadHandoffDialogState {
+            thread_id: "local-1".to_owned(),
+            turn_item_id: None,
+            loading: false,
+            submitting: false,
+            error: None,
+            options: Vec::new(),
+            selected_env_id: None,
+            selected_project_id: None,
+        });
+    });
+    forget(&local_sent);
+
+    rt.update(|s, _| {
+        s.focus_environment(STUDIO_ID, None);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert!(rt.state.thread_handoff_dialog.is_none());
+    assert_eq!(rt.state.unloaded_older_settled_count(), 14);
+    assert!(
+        commands(&local_sent).iter().any(|c| matches!(
+            c,
+            ClientCommand::SubscribePromptSuggestion { thread_id: None }
+        )),
+        "hot-swap away from LOCAL_ID must unsubscribe outgoing prompt suggestion stream"
+    );
+
+    // 3. Start in-flight busy ops on STUDIO_ID, switch back to LOCAL_ID, and deliver completions
+    //    to parked STUDIO_ID over its live background wire.
+    rt.update(|s, _| {
+        s.storage_cleanup_running = true;
+        s.db_reclaiming = true;
+        s.server_updating = true;
+        s.server_release_checking = true;
+        s.wrapped_loading = true;
+        s.workflow_defs.saving = true;
+        s.thread_agent_tools_loading.insert("studio-1".to_owned());
+        s.focus_environment(LOCAL_ID, None);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, LOCAL_ID);
+
+    let send_studio = |rt: &mut Runtime<AppState>, ev: ClientEvent| {
+        rt.state.other_servers.wires[STUDIO_ID]
+            .1
+            .send(ev)
+            .expect("studio wire alive");
+        settle(rt);
+    };
+    send_studio(
+        &mut rt,
+        ClientEvent::StorageCleanupFinished(Err("done".to_owned())),
+    );
+    send_studio(&mut rt, ClientEvent::DatabaseSpaceReclaimed(Ok(())));
+    send_studio(
+        &mut rt,
+        ClientEvent::ServerSelfUpdateStarted {
+            result: Err("err".to_owned()),
+        },
+    );
+    send_studio(
+        &mut rt,
+        ClientEvent::ServerReleaseChecked {
+            spec: "latest".to_owned(),
+            result: Ok(None),
+        },
+    );
+    send_studio(
+        &mut rt,
+        ClientEvent::WrappedHistoryLoaded(Err("offline".to_owned())),
+    );
+    send_studio(
+        &mut rt,
+        ClientEvent::WorkflowDefinitionSaved {
+            name: "triage.ts".to_owned(),
+            result: Err("err".to_owned()),
+        },
+    );
+    send_studio(
+        &mut rt,
+        ClientEvent::AgentToolsLoaded {
+            thread_id: "studio-1".to_owned(),
+            result: Ok(Box::new(crate::protocol::AgentToolsList::default())),
+        },
+    );
+
+    // Focus back to STUDIO_ID: every busy flag must have cleared cleanly.
+    rt.update(|s, _| {
+        s.focus_environment(STUDIO_ID, None);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.environment.environment_id, STUDIO_ID);
+    assert!(!rt.state.storage_cleanup_running);
+    assert!(!rt.state.db_reclaiming);
+    assert!(!rt.state.server_updating);
+    assert!(!rt.state.server_release_checking);
+    assert!(!rt.state.wrapped_loading);
+    assert!(!rt.state.workflow_defs.saving);
+    assert!(!rt.state.thread_agent_tools_loading.contains("studio-1"));
+}

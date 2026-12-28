@@ -1333,6 +1333,11 @@ impl AppState {
                 self.default_models = DefaultModels::from_settings(&cfg.settings);
                 self.apply_server_settings_json(&cfg.settings);
                 self.script_settings = ScriptSettings::from_settings(&cfg.settings);
+                if self.db_storage.is_none()
+                    && self.environment.capabilities.database_storage == Some(true)
+                {
+                    self.load_database_storage();
+                }
                 if !cfg.providers.is_empty() {
                     self.providers = cfg.providers.into();
                     self.apply_fetched_workspace_snapshots();
@@ -1708,6 +1713,8 @@ impl AppState {
                 self.older_settled_loading = false;
                 self.older_settled_exhausted = false;
                 self.older_settled_error = None;
+                self.older_settled_cursor = None;
+                self.older_settled_cursor_scope = None;
                 self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 let still_exists = self
                     .selected_thread
@@ -1770,10 +1777,21 @@ impl AppState {
                 self.archived_threads = archived.into();
             }
             ClientEvent::OlderSettledThreadsLoaded { threads, exhausted } => {
+                if !self.older_settled_loading {
+                    return;
+                }
                 self.older_settled_loading = false;
                 self.older_settled_error = None;
-                if exhausted {
-                    self.older_settled_exhausted = true;
+                let same_scope = self.older_settled_cursor_scope == self.scoped_project_id;
+                if same_scope {
+                    if let Some(last) = threads.last()
+                        && let Some(sat) = last.settled_at.as_deref()
+                    {
+                        self.older_settled_cursor = Some((sat.to_owned(), Some(last.id.clone())));
+                    }
+                    if exhausted {
+                        self.older_settled_exhausted = true;
+                    }
                 }
                 let existing: HashSet<String> =
                     self.threads.iter().map(|t| t.id.clone()).collect();
@@ -1789,6 +1807,9 @@ impl AppState {
                 }
             }
             ClientEvent::OlderSettledThreadsFailed(err) => {
+                if !self.older_settled_loading {
+                    return;
+                }
                 self.older_settled_loading = false;
                 self.older_settled_error = Some(self.humanize_server_error(&err));
             }
@@ -1992,6 +2013,7 @@ impl AppState {
                     self.prefill_composer(prefill);
                 }
                 self.sync_worktree_setup_subscription(&tid);
+                self.sync_prompt_suggestion_subscription();
                 self.request_focus_composer();
             }
             ClientEvent::ThreadLaunchFailed { thread_id, error } => {
@@ -2320,6 +2342,12 @@ impl AppState {
                     self.prompt_suggestions.remove(&thread_id);
                 }
             },
+            ClientEvent::PromptSuggestionStreamEnded { thread_id } => {
+                if self.prompt_suggestion_subscribed_thread.as_deref() == Some(thread_id.as_str())
+                {
+                    self.prompt_suggestion_subscribed_thread = None;
+                }
+            }
             ClientEvent::ThreadProjectionMeta {
                 thread_id,
                 shell,
@@ -2862,6 +2890,7 @@ impl AppState {
                         text: chunk,
                         streaming: !done,
                         timestamp: "streaming".to_owned(),
+                        meta: None,
                     });
                     Some(idx)
                 } else {
@@ -3274,6 +3303,9 @@ impl AppState {
             ClientEvent::StorageCleanupFinished(result) => {
                 self.finish_storage_cleanup(result);
             }
+            ClientEvent::DatabaseStorageLoaded(result) => {
+                self.finish_database_storage_loaded(result);
+            }
             ClientEvent::DatabaseSpaceReclaimed(result) => {
                 self.finish_database_reclaim(result);
             }
@@ -3555,6 +3587,9 @@ impl AppState {
                                 });
                             }
                         }
+                        if pushed {
+                            view.bump_head_generation();
+                        }
                         if pushed && view.diff.is_some() {
                             view.drop_diff();
                             if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
@@ -3768,8 +3803,14 @@ impl AppState {
                     self.recheck_open_pr(&key);
                 }
             }
-            ClientEvent::PullRequestFilesViewedLoaded { key, result } => {
-                if let Some(view) = self.pr_view_mut(&key) {
+            ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
                     match result {
                         Ok(res) => {
                             let res = *res;
@@ -3777,6 +3818,14 @@ impl AppState {
                             for f in res.files {
                                 if f.state == "viewed" {
                                     view.viewed_files.insert(f.path);
+                                }
+                            }
+                            // Re-apply any in-flight optimistic user toggles on top of the server read.
+                            for (path, viewed) in &view.pending_viewed_overrides {
+                                if *viewed {
+                                    view.viewed_files.insert(path.clone());
+                                } else {
+                                    view.viewed_files.remove(path);
                                 }
                             }
                             for idx in 0..view.diff_state.files().len() {
@@ -3791,28 +3840,81 @@ impl AppState {
                     }
                 }
             }
-            ClientEvent::PullRequestFilesViewedSaved(result) => {
+            ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result,
+            } => {
+                let mut refetch = false;
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
+                    for (path, viewed) in &files {
+                        if view.pending_viewed_overrides.get(path) == Some(viewed) {
+                            view.pending_viewed_overrides.remove(path);
+                        }
+                    }
+                    if result.is_err() {
+                        view.files_viewed_requested = false;
+                        refetch = self.active_pr_view.as_ref().is_some_and(|v| v.key == key);
+                    }
+                }
                 if let Err(err) = result {
                     let msg = self.humanize_server_error(&err);
                     self.set_error_banner(msg);
+                    if refetch {
+                        self.ensure_active_pr_files_viewed_loaded();
+                    }
                 }
             }
-            ClientEvent::PullRequestReviewGuideLoaded { key, result } => {
-                if let Some(view) = self.pr_view_mut(&key) {
+            ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
                     view.review_guide_loading = false;
                     match result {
                         Ok(res) => {
+                            let still_running = matches!(
+                                res.run,
+                                Some(crate::protocol::PullRequestReviewGuideRun::Running { .. })
+                            );
                             view.review_guide = Some(*res);
                             view.review_guide_error = None;
+                            if still_running {
+                                let delay_secs = if view.review_guide_poll_attempts < 5 {
+                                    2
+                                } else {
+                                    4
+                                };
+                                view.review_guide_next_poll = Some(
+                                    Instant::now() + std::time::Duration::from_secs(delay_secs),
+                                );
+                            } else {
+                                view.review_guide_next_poll = None;
+                                view.review_guide_poll_attempts = 0;
+                            }
                         }
                         Err(err) => {
                             view.review_guide_error = Some(err);
+                            view.review_guide_next_poll = None;
                         }
                     }
                 }
             }
-            ClientEvent::PullRequestArtifactsLoaded { key, page, result } => {
-                if let Some(view) = self.pr_view_mut(&key) {
+            ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
+                result,
+            } => {
+                if let Some(view) = self.pr_view_mut(&key)
+                    && view.head_generation == head_generation
+                {
                     view.artifacts_loading = false;
                     match result {
                         Ok(res) => {

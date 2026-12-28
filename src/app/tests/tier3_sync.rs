@@ -299,6 +299,7 @@ fn tier3_workflow_definition_editor_loads_saves_and_deletes() {
 #[test]
 fn tier3_prompt_suggestion_streams_accepts_dismisses_and_toggles_host_setting() {
     let (mut state, sent) = live();
+    state.server_settings.prompt_suggestions_enabled = true;
     state.threads.push(test_thread("thr-ps", "proj-1", "Prompt suggestions"));
     let mut rt = mount(state);
     commands(&sent);
@@ -383,6 +384,7 @@ fn tier3_mermaid_renders_native_diagram_and_toggles_source_without_memo_mismatch
                 .to_owned(),
             streaming: false,
             timestamp: "now".to_owned(),
+            meta: None,
         }],
     );
     let mut rt = mount(state);
@@ -406,7 +408,7 @@ fn tier3_mermaid_renders_native_diagram_and_toggles_source_without_memo_mismatch
 
 #[test]
 fn tier3_wrapped_history_computes_summary_and_renders_modal() {
-    let day0 = 1_796_083_200_000u64; // 2026-12-01T00:00:00Z
+    let day0 = 1_796_126_400_000u64; // 2026-12-01T12:00:00Z (well past the 06:00 boundary)
     let day1 = day0 + 86_400_000;
     let history = WrappedHistory {
         threads: vec!["t1".into(), "t2".into()],
@@ -415,13 +417,17 @@ fn tier3_wrapped_history_computes_summary_and_renders_modal() {
             WrappedModel { name: "gpt-6.3-astra".into(), family: "codex".into() },
         ],
         prompts: vec![
-            WrappedPrompt { t: 0, at: day0 + 1000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
-            WrappedPrompt { t: 0, at: day0 + 2000, f: "claude".into(), m: Some(0), phone: Some(1), untyped: None },
-            WrappedPrompt { t: 1, at: day1 + 1000, f: "codex".into(), m: Some(1), phone: None, untyped: Some(1) },
+            WrappedPrompt { t: 0, at: day0 + 1_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            // Same thread 1s later -> deduplicated paste burst (< 2s).
+            WrappedPrompt { t: 0, at: day0 + 2_000, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            // Same thread 5s after previous -> counted as second typed prompt.
+            WrappedPrompt { t: 0, at: day0 + 7_000, f: "claude".into(), m: Some(0), phone: Some(1), untyped: None },
+            // Untyped prompt -> excluded from typed/total prompt counts and busiest day.
+            WrappedPrompt { t: 1, at: day1 + 1_000, f: "codex".into(), m: Some(1), phone: None, untyped: Some(1) },
         ],
-        settled: vec![(0, day0 + 5000)],
-        turns: vec![(0, day0 + 1000, day0 + 121_000)],
-        tasks: vec![WrappedTask { t: 0, at: day0 + 3000, from: Some(0), to: Some(1) }],
+        settled: vec![(0, day0 + 10_000)],
+        turns: vec![(0, day0 + 1_000, day0 + 121_000)],
+        tasks: vec![WrappedTask { t: 0, at: day0 + 3_000, from: Some(0), to: Some(1) }],
         spend: Some(WrappedSpend {
             since: day0,
             items: vec![
@@ -431,17 +437,18 @@ fn tier3_wrapped_history_computes_summary_and_renders_modal() {
             by_day: Some(vec![(0, day0, 12.50), (1, day1, 4.25)]),
         }),
     };
-    let summary = WrappedSummary::from_history(&history);
+    let summary = WrappedSummary::from_history_with_tz(&history, &jiff::tz::TimeZone::UTC);
     assert_eq!(summary.typed_prompts, 2);
-    assert_eq!(summary.total_prompts, 3);
+    assert_eq!(summary.total_prompts, 2);
     assert_eq!(summary.phone_prompts, 1);
     assert_eq!(summary.unique_threads, 2);
     assert_eq!(summary.settled_threads, 1);
     assert_eq!(summary.delegated_tasks, 1);
-    assert_eq!(summary.active_days, 2);
+    assert_eq!(summary.active_days, 1);
     assert_eq!(summary.total_agent_ms, 120_000);
     assert!((summary.total_spend_usd.unwrap() - 16.75).abs() < 1e-6);
     assert_eq!(summary.peak_spend_day.as_ref().unwrap().0, "2026-12-01");
+    assert_eq!(summary.busiest_day, Some(("2026-12-01".to_owned(), 2)));
     assert_eq!(summary.top_models[0].name, "claude-opus-5-6");
 
     let (mut state, sent) = live();
@@ -487,10 +494,482 @@ fn tier3_keep_running_in_tray_setting_and_close_request_behavior() {
     // and reopen with !has_visible returns false so Rune restores the hidden window.
     let mut close_resp = CloseResponse::Defer;
     let mut reopen_handled = true;
+    let mut reopen_with_popout = true;
     rt.update(|s, tx| {
         close_resp = s.handle_close_request(tx);
+        reopen_with_popout = s.handle_reopen(true, tx);
+        // Re-hide and test reopen with no visible windows as well.
+        s.main_window_hidden = true;
         reopen_handled = s.handle_reopen(false, tx);
     });
     assert_eq!(close_resp, CloseResponse::Close);
+    assert!(!reopen_with_popout, "hidden main window must reopen even when a popout is visible");
     assert!(!reopen_handled);
+
+    // When keep_running_in_tray is disabled, window close must defer and run the quit guard
+    // rather than bypassing unsaved-work confirmation with raw `tx.quit()`.
+    rt.state.persisted.keep_running_in_tray = false;
+    let mut disabled_close = CloseResponse::Close;
+    rt.update(|s, tx| {
+        disabled_close = s.handle_close_request(tx);
+    });
+    assert_eq!(disabled_close, CloseResponse::Defer);
+}
+
+#[test]
+fn tier3_completed_turn_mermaid_toggle_passes_memo_verification() {
+    let (mut state, _sent) = live();
+    let tid = state.selected_thread.clone().expect("active thread");
+    state.timelines.insert(
+        tid.clone(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "item-u1".to_owned(),
+                message_id: "msg-u1".to_owned(),
+                text: "Draw the flow".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "12:00".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "item-a1".to_owned(),
+                message_id: "msg-a1".to_owned(),
+                text: "```mermaid\nflowchart TD\n  开始 --> 结束\n```".to_owned(),
+                streaming: false,
+                timestamp: "12:01".to_owned(),
+                meta: None,
+            },
+            TimelineItem::UserMessage {
+                id: "item-u2".to_owned(),
+                message_id: "msg-u2".to_owned(),
+                text: "Follow-up".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "12:02".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "item-a2".to_owned(),
+                message_id: "msg-a2".to_owned(),
+                text: "All done.".to_owned(),
+                streaming: false,
+                timestamp: "12:03".to_owned(),
+                meta: None,
+            },
+        ],
+    );
+    if let Some(t) = state.threads.iter_mut().find(|t| t.id == tid) {
+        t.status = "completed".to_owned();
+    }
+
+    // Completed first turn goes through `render_turn_block`'s outer `memo("turn/item-u1", ...)`.
+    // Toggling Source/Diagram must invalidate the outer turn memo under RUNE_VERIFY_MEMO=panic.
+    let mut rt = mount(state);
+    let block_key = "item-a1:f0";
+    assert!(rt.find(&format!("mermaid-diagram/{block_key}")).is_some());
+    click(&mut rt, &format!("cb-mermaid-toggle/{block_key}"));
+    assert!(rt.state.is_mermaid_showing_source(block_key));
+    assert!(rt.find(&format!("mermaid-diagram/{block_key}")).is_none());
+    click(&mut rt, &format!("cb-mermaid-toggle/{block_key}"));
+    assert!(!rt.state.is_mermaid_showing_source(block_key));
+    assert!(rt.find(&format!("mermaid-diagram/{block_key}")).is_some());
+}
+
+#[test]
+fn tier3_workflow_definitions_refusal_dirty_reload_validation_and_permissions() {
+    let (mut state, sent) = live();
+    state.apply_event(ClientEvent::WorkflowDefinitionsLoaded(Ok(Box::new(
+        WorkflowDefinitionFiles {
+            directory: "/repo/.t3/workflows".to_owned(),
+            single: false,
+            files: vec![WorkflowDefinitionFile {
+                name: "triage.ts".to_owned(),
+                source: "export default { name: 'triage' };\n".to_owned(),
+                workflows: Vec::new(),
+                problems: Vec::new(),
+            }],
+            problems: Vec::new(),
+            problem: None,
+            revision: 1,
+        },
+    ))));
+
+    // 1. Filename validation rejects spaces, hidden dots, and non-JS/TS extensions.
+    assert!(crate::app::automations::is_valid_workflow_definition_filename("ok_1.ts"));
+    assert!(crate::app::automations::is_valid_workflow_definition_filename("a-b.mts"));
+    assert!(!crate::app::automations::is_valid_workflow_definition_filename("bad name.ts"));
+    assert!(!crate::app::automations::is_valid_workflow_definition_filename(".hidden.ts"));
+    assert!(!crate::app::automations::is_valid_workflow_definition_filename("notes.md"));
+
+    // 2. Creating a new unsaved file and reloading MUST preserve selected_file & dirty buffer.
+    state.workflow_defs.new_file_name = TextEdit::new("brand_new.ts");
+    state.create_workflow_definition_file();
+    assert_eq!(state.workflow_defs.selected_file.as_deref(), Some("brand_new.ts"));
+    state.workflow_defs.editor = TextEdit::new("export default { name: 'brand_new' };\n");
+    assert!(state.workflow_defs.is_dirty());
+    state.apply_event(ClientEvent::WorkflowDefinitionsLoaded(Ok(Box::new(
+        WorkflowDefinitionFiles {
+            directory: "/repo/.t3/workflows".to_owned(),
+            single: false,
+            files: vec![WorkflowDefinitionFile {
+                name: "triage.ts".to_owned(),
+                source: "export default { name: 'triage' };\n".to_owned(),
+                workflows: Vec::new(),
+                problems: Vec::new(),
+            }],
+            problems: Vec::new(),
+            problem: None,
+            revision: 2,
+        },
+    ))));
+    assert_eq!(
+        state.workflow_defs.selected_file.as_deref(),
+        Some("brand_new.ts"),
+        "reloading while a new file is dirty must NOT re-point selection at triage.ts"
+    );
+
+    // 3. Refused save (`changed: false`) keeps editor dirty, shows error, and does NOT reload.
+    let _ = commands(&sent);
+    state.save_workflow_definition();
+    assert!(commands(&sent).iter().any(|c| matches!(
+        c,
+        ClientCommand::SaveWorkflowDefinition { name, .. } if name == "brand_new.ts"
+    )));
+    state.apply_event(ClientEvent::WorkflowDefinitionSaved {
+        name: "brand_new.ts".to_owned(),
+        result: Ok(WorkflowDefinitionChangeResult {
+            changed: false,
+            problems: vec![WorkflowDefinitionProblem {
+                file: Some("brand_new.ts".to_owned()),
+                line: Some(1),
+                message: "Syntax error on line 1".to_owned(),
+            }],
+        }),
+    });
+    assert!(state.workflow_defs.is_dirty());
+    assert!(state.workflow_defs.error.is_some());
+    assert!(!state.workflow_defs.save_problems.is_empty());
+    assert!(state.notice_banner.is_none());
+    assert!(
+        !commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadWorkflowDefinitions)),
+        "refused save must not reload and wipe the unsaved buffer"
+    );
+
+    // 4. Refused delete (`changed: false`) leaves file intact in `data.files`.
+    state.workflow_defs.selected_file = Some("triage.ts".to_owned());
+    state.workflow_defs.editor = TextEdit::new("export default { name: 'triage' };\n");
+    state.delete_workflow_definition("triage.ts".to_owned());
+    let _ = commands(&sent);
+    state.apply_event(ClientEvent::WorkflowDefinitionDeleted {
+        name: "triage.ts".to_owned(),
+        result: Ok(WorkflowDefinitionChangeResult {
+            changed: false,
+            problems: vec![WorkflowDefinitionProblem {
+                file: Some("triage.ts".to_owned()),
+                line: None,
+                message: "Active runs still depend on triage.ts".to_owned(),
+            }],
+        }),
+    });
+    assert!(
+        state
+            .workflow_defs
+            .data
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.name == "triage.ts"),
+        "refused delete must keep file in local list"
+    );
+
+    // 5. Same-environment reconnect (`reset_automations(true)`) preserves dirty edits.
+    state.workflow_defs.editor = TextEdit::new("// edited before reconnect\n");
+    state.reset_automations(true);
+    assert_eq!(state.workflow_defs.editor.text, "// edited before reconnect\n");
+
+    // 6. Workflow save/delete require `terminal:operate`, read requires `filesystem:read`.
+    state.auth_session.authenticated = true;
+    state.auth_session.scopes = None;
+    state.auth_session.permissions = Some(vec![
+        "orchestration:read".to_owned(),
+        "orchestration:operate".to_owned(),
+    ]);
+    let _ = commands(&sent);
+    state.load_workflow_definitions();
+    state.save_workflow_definition();
+    state.delete_workflow_definition("triage.ts".to_owned());
+    assert!(commands(&sent).is_empty(), "missing filesystem:read / terminal:operate must block workflow RPCs");
+}
+
+#[test]
+fn tier3_scheduled_task_send_mode_and_legacy_capability_guard() {
+    let (mut state, sent) = live();
+    let project_id = state.projects[0].id.clone();
+    state.environment.capabilities.scheduled_task_thread_modes = None;
+    let existing = ScheduledTaskSummary {
+        id: "task-legacy".to_owned(),
+        title: "Auto monitor".to_owned(),
+        prompt: "Check".to_owned(),
+        schedule: json!({ "kind": "everyHours", "hours": 1 }),
+        project_id,
+        thread_id: Some("thr-1".to_owned()),
+        send_mode: Some("auto".to_owned()),
+        ..Default::default()
+    };
+    state.scheduled_tasks = vec![existing];
+
+    // Editing a task whose stored send_mode is "auto" must display "auto" (not "queue"),
+    // and saving without capability must omit `thread_mode`.
+    state.edit_scheduled_task("task-legacy");
+    assert_eq!(state.new_task_send_mode(), "auto");
+    state.pick_task_send_mode("queue");
+    assert_eq!(state.new_task_send_mode(), "queue");
+    state.save_scheduled_task();
+    let cmds = commands(&sent);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::SaveScheduledTask(u)
+            if u.send_mode.as_deref() == Some("queue") && u.thread_mode.is_none()
+    )));
+}
+
+#[test]
+fn tier3_prompt_suggestion_default_false_run_id_dismissal_and_launch_sync() {
+    let (mut state, sent) = live();
+    let tid = state.selected_thread.clone().expect("active thread");
+
+    // 1. Missing `promptSuggestionsEnabled` defaults to `false` for older-server safety.
+    state.apply_server_settings_json(&json!({}));
+    assert!(!state.server_settings.prompt_suggestions_enabled);
+
+    // 2. Enable suggestions; stale run_id is ignored, matching completed run_id is offered.
+    state.apply_server_settings_json(&json!({ "promptSuggestionsEnabled": true }));
+    if let Some(t) = state.threads.iter_mut().find(|t| t.id == tid) {
+        t.status = "completed".to_owned();
+        t.latest_run_id = Some("run-2".into());
+    }
+    state.apply_event(ClientEvent::PromptSuggestionUpdated {
+        thread_id: tid.clone(),
+        suggestion: Some(PromptSuggestion {
+            run_id: "run-1".to_owned(),
+            text: "Stale suggestion".to_owned(),
+        }),
+    });
+    assert!(state.active_prompt_suggestion().is_none());
+
+    state.apply_event(ClientEvent::PromptSuggestionUpdated {
+        thread_id: tid.clone(),
+        suggestion: Some(PromptSuggestion {
+            run_id: "run-2".to_owned(),
+            text: "Fresh suggestion".to_owned(),
+        }),
+    });
+    assert_eq!(
+        state.active_prompt_suggestion().map(|s| s.text.as_str()),
+        Some("Fresh suggestion")
+    );
+
+    // 3. Dismissing persists across a server replay of the same run_id.
+    state.dismiss_prompt_suggestion();
+    assert!(state.active_prompt_suggestion().is_none());
+    state.apply_event(ClientEvent::PromptSuggestionUpdated {
+        thread_id: tid.clone(),
+        suggestion: Some(PromptSuggestion {
+            run_id: "run-2".to_owned(),
+            text: "Fresh suggestion".to_owned(),
+        }),
+    });
+    assert!(
+        state.active_prompt_suggestion().is_none(),
+        "dismissed run_id must stay suppressed on replay"
+    );
+
+    // 4. Unexpected stream exit resets tracked subscription id so reconnect/switch re-subscribes.
+    state.prompt_suggestion_subscribed_thread = Some(tid.clone());
+    state.apply_event(ClientEvent::PromptSuggestionStreamEnded {
+        thread_id: tid.clone(),
+    });
+    assert!(state.prompt_suggestion_subscribed_thread.is_none());
+
+    // 5. ThreadLaunched transitions a draft into a real thread and subscribes to suggestions.
+    let draft_id = "thr-launched".to_owned();
+    let draft_thr = test_thread(&draft_id, "proj-1", "New thread");
+    state.threads.push(draft_thr);
+    state.draft_threads.insert(draft_id.clone());
+    state.selected_thread = Some(draft_id.clone());
+    let _ = commands(&sent);
+    state.apply_event(ClientEvent::ThreadLaunched(draft_id));
+    assert!(commands(&sent).iter().any(|c| matches!(
+        c,
+        ClientCommand::SubscribePromptSuggestion { thread_id }
+            if thread_id.as_deref() == Some("thr-launched")
+    )));
+}
+
+#[test]
+fn tier3_wrapped_offline_real_server_no_demo_data_and_day_boundary_and_cap() {
+    let (mut state, _sent) = live();
+    // Real server that is currently offline (`bridge.is_some()`, `!connection.is_live()`)
+    // must NOT fabricate demo Wrapped numbers.
+    state.connection = crate::app::ConnectionState::Disconnected;
+    state.open_wrapped_modal();
+    assert!(state.wrapped_history.is_none());
+    assert!(state.wrapped_error.is_some());
+
+    // 06:00 day boundary, `at == 0` guard, untyped exclusion, and 24h turn cap.
+    let history = WrappedHistory {
+        threads: vec!["t1".into(), "t2".into()],
+        models: vec![WrappedModel {
+            name: "claude-opus-5-6".to_owned(),
+            family: "claude".to_owned(),
+        }],
+        prompts: vec![
+            // Zero timestamp must be ignored.
+            WrappedPrompt { t: 0, at: 0, f: "claude".into(), m: Some(0), phone: None, untyped: None },
+            // 2026-12-20 05:30 UTC belongs to 2026-12-19 under 06:00 boundary.
+            WrappedPrompt {
+                t: 0,
+                at: 1_797_744_600_000,
+                f: "claude".into(),
+                m: Some(0),
+                phone: None,
+                untyped: None,
+            },
+            // Untyped prompt only -> must NOT contribute to busiest_day or model count.
+            WrappedPrompt {
+                t: 1,
+                at: 1_797_840_000_000,
+                f: "claude".into(),
+                m: Some(0),
+                phone: None,
+                untyped: Some(1),
+            },
+        ],
+        turns: vec![
+            // Runaway 72-hour turn must be capped at 24h (86_400_000 ms).
+            (0, 1_797_744_600_000, 1_797_744_600_000 + 3 * 86_400_000),
+        ],
+        settled: Vec::new(),
+        tasks: Vec::new(),
+        spend: None,
+    };
+    let summary = WrappedSummary::from_history_with_tz(&history, &jiff::tz::TimeZone::UTC);
+    assert_eq!(summary.typed_prompts, 1);
+    assert_eq!(summary.total_prompts, 1);
+    assert_eq!(summary.busiest_day.as_ref().unwrap().0, "2026-12-19");
+    assert_eq!(summary.busiest_day.as_ref().unwrap().1, 1);
+    assert_eq!(summary.total_agent_ms, 86_400_000);
+}
+
+#[test]
+fn tier3_focus_unsaved_work_folding_and_customization_protection() {
+    let (mut state, _sent) = live();
+
+    // 1. `is_any_text_input_focused()` covers pr_comment, issue_comment, workflow_defs, new_task.
+    state.composer.focused = false;
+    assert!(!state.is_any_text_input_focused());
+    state.pr_comment.focused = true;
+    assert!(state.is_any_text_input_focused());
+    state.pr_comment.focused = false;
+    state.issue_comment.focused = true;
+    assert!(state.is_any_text_input_focused());
+    state.issue_comment.focused = false;
+    state.workflow_defs.editor.focused = true;
+    assert!(state.is_any_text_input_focused());
+    state.workflow_defs.editor.focused = false;
+
+    // 2. `unsaved_work_items` includes pr_comment, issue_comment, and dirty workflow_defs.
+    state.pr_comment = TextEdit::new("Draft PR comment");
+    state.issue_comment = TextEdit::new("Draft issue comment");
+    state.workflow_defs.selected_file = Some("new.ts".to_owned());
+    state.workflow_defs.editor = TextEdit::new("export default {};");
+    let items = state.unsaved_work_items(false);
+    assert!(items.iter().any(|s| s.contains("pull request replies")));
+    assert!(items.iter().any(|s| s.contains("issue comment")));
+    assert!(items.iter().any(|s| s.contains("automation changes")));
+
+    // 3. `select_folded_background_update_mask` skips commentary and async assistant messages.
+    let slice = vec![
+        TimelineItem::UserMessage {
+            id: "u1".to_owned(),
+            message_id: "mu1".to_owned(),
+            text: "Start".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "10:00".to_owned(),
+            automation: None,
+        },
+        TimelineItem::AssistantMessage {
+            id: "a0".to_owned(),
+            message_id: "ma0".to_owned(),
+            text: "Working on it.".to_owned(),
+            streaming: false,
+            timestamp: "10:01".to_owned(),
+            meta: Some(Box::new(crate::protocol::AssistantMessageMeta {
+                phase: Some("commentary".into()),
+                delivery: None,
+            })),
+        },
+        TimelineItem::Notice {
+            id: "n1".to_owned(),
+            title: "Background job finished".to_owned(),
+            body: String::new(),
+            is_error: false,
+            is_subtle: false,
+            source_kind: Some("background-job-complete".to_owned()),
+        },
+        TimelineItem::AssistantMessage {
+            id: "a1".to_owned(),
+            message_id: "ma1".to_owned(),
+            text: "Still checking...".to_owned(),
+            streaming: false,
+            timestamp: "10:02".to_owned(),
+            meta: None,
+        },
+        TimelineItem::Notice {
+            id: "n2".to_owned(),
+            title: "Background job 2 finished".to_owned(),
+            body: String::new(),
+            is_error: false,
+            is_subtle: false,
+            source_kind: Some("background-job-complete".to_owned()),
+        },
+        TimelineItem::AssistantMessage {
+            id: "a2".to_owned(),
+            message_id: "ma2".to_owned(),
+            text: "Final answer".to_owned(),
+            streaming: false,
+            timestamp: "10:03".to_owned(),
+            meta: None,
+        },
+    ];
+    let mask = crate::ui::timeline::select_folded_background_update_mask(&slice);
+    assert!(
+        !mask.iter().any(|&v| v),
+        "commentary message before first wake does not count as answered, so nothing folds"
+    );
+
+    // 4. Customization PROTECTED covers all new sensitive/access/secret UI keys.
+    for key in [
+        "wf-defs-panel",
+        "wf-def-editor",
+        "wf-def-save",
+        "wf-def-delete",
+        "sched-deliveries/task-1",
+        "sched-delivery/del-1",
+        "inspector-tools-card",
+        "inspector-mcp/linear",
+        "pr-comment-input",
+        "pr-comment-send",
+        "issue-comment-input",
+        "issue-comment-send",
+        "issue-toggle-state",
+        "settings-host-db-reclaim-confirm",
+    ] {
+        assert!(
+            crate::custom::protect::is_protected(key),
+            "expected {key:?} to be protected from customization"
+        );
+    }
 }

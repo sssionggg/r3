@@ -470,6 +470,61 @@ pub struct ServerProviderUpdateState {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ProviderAuthCredentialField {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ProviderAuthInteraction {
+    #[serde(rename_all = "camelCase")]
+    Browser {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        requires_consent: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    DeviceCode {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        url: String,
+        #[serde(default)]
+        user_code: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Terminal {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        output: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Credentials {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        fields: Vec<ProviderAuthCredentialField>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PlaintextStorage {
+        #[serde(default)]
+        id: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderAuthState {
     #[serde(default)]
     pub instance_id: String,
@@ -483,6 +538,75 @@ pub struct ProviderAuthState {
     pub expires_at: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default)]
+    pub interaction: Option<ProviderAuthInteraction>,
+}
+
+impl ProviderAuthState {
+    pub fn is_active(&self) -> bool {
+        matches!(self.phase.as_str(), "starting" | "waiting" | "verifying")
+    }
+
+    pub fn effective_url(&self) -> Option<&str> {
+        self.authorization_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .or_else(|| match self.interaction.as_ref() {
+                Some(ProviderAuthInteraction::Browser { url, .. })
+                | Some(ProviderAuthInteraction::DeviceCode { url, .. }) => {
+                    let u = url.trim();
+                    (!u.is_empty()).then_some(u)
+                }
+                _ => None,
+            })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseStorageStatus {
+    #[serde(default)]
+    pub database_bytes: u64,
+    #[serde(default)]
+    pub reclaimable_bytes: u64,
+    #[serde(default)]
+    pub incremental_vacuum_enabled: bool,
+    #[serde(default)]
+    pub compact_command: String,
+    #[serde(default)]
+    pub can_reclaim: Option<bool>,
+    #[serde(default)]
+    pub can_reclaim_incremental: Option<bool>,
+    #[serde(default)]
+    pub reclaim_failure: Option<String>,
+}
+
+impl DatabaseStorageStatus {
+    /// Matches `canReclaimDatabase` in `packages/contracts/src/settings.ts`.
+    pub fn can_reclaim(&self) -> bool {
+        if self.incremental_vacuum_enabled {
+            self.can_reclaim_incremental == Some(true)
+        } else {
+            self.can_reclaim == Some(true)
+        }
+    }
+
+    /// Matches `databaseReclaimMinutes` in `packages/contracts/src/settings.ts`.
+    pub fn reclaim_minutes(&self) -> u64 {
+        let live_bytes = self.database_bytes.saturating_sub(self.reclaimable_bytes);
+        let live_gib = live_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        (live_gib / 2.0).ceil().max(1.0) as u64
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadToolOverrides {
+    #[serde(default)]
+    pub mcp_servers: std::collections::BTreeMap<String, bool>,
+    #[serde(default)]
+    pub skills: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -704,31 +828,66 @@ pub struct WrappedSummary {
 
 impl WrappedSummary {
     pub fn from_history(h: &WrappedHistory) -> Self {
-        use std::collections::{BTreeMap, HashSet};
+        Self::from_history_with_tz(h, &jiff::tz::TimeZone::system())
+    }
 
-        let utc_day_from_ms = |ms: u64| -> String {
-            let secs = (ms / 1000) as i64;
-            format::iso8601_utc_from_epoch_secs(secs)
-                .get(..10)
-                .unwrap_or("unknown")
-                .to_owned()
+    pub fn from_history_with_tz(h: &WrappedHistory, tz: &jiff::tz::TimeZone) -> Self {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        const DAY_MS: u64 = 86_400_000;
+        const DEDUPE_MS: u64 = 2_000;
+
+        // Upstream `wrappedReport.ts` starts each local day at 06:00 so late-night prompts belong
+        // to the evening before.
+        let local_day_from_ms = |ms: u64| -> Option<String> {
+            if ms == 0 {
+                return None;
+            }
+            let ts = jiff::Timestamp::from_millisecond(ms as i64).ok()?;
+            let zoned = ts.to_zoned(tz.clone());
+            let mut date = zoned.date();
+            if zoned.hour() < 6 {
+                date = date.yesterday().unwrap_or(date);
+            }
+            Some(date.to_string())
         };
 
+        // Construct ONE filtered & deduplicated typed-prompt series for all user-facing prompt
+        // totals, matching `wrappedReport.ts:871-885`.
+        let mut sorted_prompts: Vec<&WrappedPrompt> = h.prompts.iter().collect();
+        sorted_prompts.sort_by_key(|p| p.at);
+
+        let mut last_sent_by_thread: HashMap<usize, u64> = HashMap::new();
         let mut typed_prompts = 0usize;
         let mut phone_prompts = 0usize;
-        let mut active_day_set: HashSet<u64> = HashSet::new();
+        let mut active_day_set: HashSet<String> = HashSet::new();
         let mut day_prompt_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut model_prompts: BTreeMap<usize, usize> = BTreeMap::new();
         let mut family_prompts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut own_threads: HashSet<usize> = HashSet::new();
         let mut active_threads: HashSet<usize> = HashSet::new();
 
-        for p in &h.prompts {
+        for p in sorted_prompts {
+            if p.at == 0 {
+                continue;
+            }
             active_threads.insert(p.t);
-            let day_idx = p.at / 86_400_000;
-            active_day_set.insert(day_idx);
-            *day_prompt_counts.entry(utc_day_from_ms(p.at)).or_insert(0) += 1;
-            if p.untyped != Some(1) {
-                typed_prompts += 1;
+            if p.untyped == Some(1) {
+                continue;
+            }
+            if let Some(&prev_at) = last_sent_by_thread.get(&p.t)
+                && p.at.saturating_sub(prev_at) < DEDUPE_MS
+            {
+                last_sent_by_thread.insert(p.t, p.at);
+                continue;
+            }
+            last_sent_by_thread.insert(p.t, p.at);
+
+            typed_prompts += 1;
+            own_threads.insert(p.t);
+            if let Some(day) = local_day_from_ms(p.at) {
+                active_day_set.insert(day.clone());
+                *day_prompt_counts.entry(day).or_insert(0) += 1;
             }
             if p.phone == Some(1) {
                 phone_prompts += 1;
@@ -743,17 +902,17 @@ impl WrappedSummary {
         let mut total_agent_ms = 0u64;
         for &(t, start, end) in &h.turns {
             active_threads.insert(t);
-            if start > 0 {
-                active_day_set.insert(start / 86_400_000);
+            if let Some(day) = local_day_from_ms(start) {
+                active_day_set.insert(day);
             }
             if end > start {
-                total_agent_ms = total_agent_ms.saturating_add(end - start);
+                total_agent_ms = total_agent_ms.saturating_add((end - start).min(DAY_MS));
             }
         }
         for &(t, at) in &h.settled {
             active_threads.insert(t);
-            if at > 0 {
-                active_day_set.insert(at / 86_400_000);
+            if let Some(day) = local_day_from_ms(at) {
+                active_day_set.insert(day);
             }
         }
 
@@ -772,8 +931,11 @@ impl WrappedSummary {
                 let mut by_day_totals: BTreeMap<String, f64> = BTreeMap::new();
                 if let Some(by_day) = &spend.by_day {
                     for &(_, day_ms, usd) in by_day {
-                        if usd.is_finite() && usd > 0.0 {
-                            *by_day_totals.entry(utc_day_from_ms(day_ms)).or_insert(0.0) += usd;
+                        if usd.is_finite()
+                            && usd > 0.0
+                            && let Some(day) = local_day_from_ms(day_ms)
+                        {
+                            *by_day_totals.entry(day).or_insert(0.0) += usd;
                         }
                     }
                 }
@@ -808,8 +970,8 @@ impl WrappedSummary {
         });
         top_models.truncate(6);
 
-        let total_prompts = h.prompts.len();
-        let denom = total_prompts.max(1) as f64;
+        let total_prompts = typed_prompts;
+        let denom = typed_prompts.max(1) as f64;
         let mut top_families: Vec<WrappedFamilyStat> = family_prompts
             .into_iter()
             .map(|(family, prompts)| WrappedFamilyStat {
@@ -825,7 +987,12 @@ impl WrappedSummary {
             .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
 
         let unique_threads = h.threads.len().max(active_threads.len());
-        let settled_set: HashSet<usize> = h.settled.iter().map(|&(t, _)| t).collect();
+        let settled_set: HashSet<usize> = h
+            .settled
+            .iter()
+            .map(|&(t, _)| t)
+            .filter(|t| own_threads.is_empty() || own_threads.contains(t))
+            .collect();
 
         Self {
             typed_prompts,
@@ -867,7 +1034,7 @@ impl Default for ServerRuntimeSettings {
             enable_agent_browser_access: true,
             guest_sharing_enabled: false,
             review_guides_enabled: false,
-            prompt_suggestions_enabled: true,
+            prompt_suggestions_enabled: false,
             enable_provider_update_checks: true,
             auto_update_providers: false,
             mcp_servers: Vec::new(),
@@ -932,7 +1099,7 @@ impl ServerRuntimeSettings {
             enable_agent_browser_access: bool_or("enableAgentBrowserAccess", true),
             guest_sharing_enabled: bool_or("guestSharingEnabled", false),
             review_guides_enabled: bool_or("reviewGuidesEnabled", false),
-            prompt_suggestions_enabled: bool_or("promptSuggestionsEnabled", true),
+            prompt_suggestions_enabled: bool_or("promptSuggestionsEnabled", false),
             enable_provider_update_checks: bool_or("enableProviderUpdateChecks", true),
             auto_update_providers: bool_or("autoUpdateProviders", false),
             mcp_servers,
@@ -1797,7 +1964,7 @@ pub struct ThreadShell {
     #[serde(default)]
     pub latest_user_message_at: Option<Box<str>>,
     #[serde(default)]
-    pub latest_user_authored_message_at: Option<Box<str>>,
+    pub latest_user_authored_message_at: Option<ThinStr>,
     #[serde(default)]
     pub unsettled_at: Option<Box<str>>,
     #[serde(default)]
@@ -1849,6 +2016,9 @@ pub struct ThreadShell {
     /// Active server-side title generation request, while the title is being generated.
     #[serde(default)]
     pub title_regeneration: Option<Box<ThreadTitleRegeneration>>,
+    /// Per-thread MCP server / skill enable overrides (`toolOverrides` on `ThreadShell`).
+    #[serde(default)]
+    pub tool_overrides: Option<Box<ThreadToolOverrides>>,
 }
 
 fn default_runtime_mode() -> String {
@@ -2457,13 +2627,13 @@ impl ThreadShell {
             json "pendingBackgroundTasks" => pending_background_tasks,
             json "modelSelection" => model_selection,
             opt_json "lineage" => lineage,
-            opt_json "handoff" => handoff,
             opt_json "group" => group,
             opt_json "linkedPullRequest" => linked_pull_request,
             opt_json "branchPullRequest" => branch_pull_request,
             opt_json "pendingRuntimeRequest" => pending_runtime_request,
             opt_json "latestVisibleMessage" => latest_visible_message,
             opt_json "titleRegeneration" => title_regeneration,
+            opt_json "toolOverrides" => tool_overrides,
         );
     }
 }

@@ -64,6 +64,7 @@ fn hovering_only_changes_the_memo_of_the_containing_turn() {
             text: "Hi".into(),
             timestamp: "now".into(),
             streaming: false,
+            meta: None,
         },
     ];
     let before = hash_turn_items(&state, MAIN, &a);

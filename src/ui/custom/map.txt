@@ -210,6 +210,8 @@ rail-shell
              label
             usage-metric-limits
              label
+           usage-open-wrapped
+            label
            usage-refresh
           usage-area
            usage-scroll
@@ -572,7 +574,6 @@ rail-shell
                  inspector-delete
                   label
                inspector-tools-refresh
-               inspector-tools-card
                git-pull
                 label
                git-refresh
@@ -704,12 +705,6 @@ rail-shell
                   b0
                pr-comment/*
                 b0
-               pr-comment-box
-                pr-comment-input
-                 scroll
-                  input
-                pr-comment-send
-                 label
         pane-open
         pane-open-main
         inspector-grip

@@ -617,6 +617,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 .to_owned(),
                 streaming: false,
                 timestamp: "03:35".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -638,6 +639,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Confirmed: `orchestration.subscribeThread` and `terminal.attach` enforce an output window and wait for `{\"_tag\":\"Ack\",\"requestId\":...}` frames on each chunk.".to_owned(),
                 streaming: false,
                 timestamp: "02:39".to_owned(),
+                meta: None,
             },
             TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
                 id: "w-app".to_owned(),
@@ -715,6 +717,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "`rune_kit::diff::DiffView` virtualizes visible lines and folds unchanged context hunks automatically, keeping layout work proportional to the viewport.".to_owned(),
                 streaming: false,
                 timestamp: "23:18".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -736,6 +739,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
                 text: "Implemented a fast probe on system wake that keeps healthy sockets alive and only opens a replacement session when the probe times out.".to_owned(),
                 streaming: false,
                 timestamp: "19:45".to_owned(),
+                meta: None,
             },
         ],
     );
@@ -925,7 +929,9 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             "orchestration:operate".to_owned(),
             "settings:write".to_owned(),
             "providers:manage".to_owned(),
+            "environment:maintain".to_owned(),
             "preview:operate".to_owned(),
+            "diagnostics:read".to_owned(),
             "terminal:read".to_owned(),
             "terminal:operate".to_owned(),
             "source-control:write".to_owned(),

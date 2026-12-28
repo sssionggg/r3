@@ -1066,6 +1066,7 @@ impl AppState {
                         text: format!("Created thread in **Demo mode** with prompt:\n\n> {prompt}"),
                         streaming: false,
                         timestamp: "now".to_owned(),
+                        meta: None,
                     },
                 ],
             );

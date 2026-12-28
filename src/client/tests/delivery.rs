@@ -1366,6 +1366,7 @@ fn tier2_upstream_rpcs_round_trip() {
         host: Some("github.com".to_owned()),
         repository: "acme/r3".to_owned(),
         number: 9,
+        head_generation: 1,
     });
     let viewed = client.wait(|ev| match ev {
         ClientEvent::PullRequestFilesViewedLoaded { result: Ok(r), .. } => Some(r.files.len()),
@@ -1378,9 +1379,12 @@ fn tier2_upstream_rpcs_round_trip() {
         host: Some("github.com".to_owned()),
         repository: "acme/r3".to_owned(),
         number: 9,
+        head_generation: 1,
         files: vec![("src/main.rs".to_owned(), true)],
     });
-    client.wait(|ev| matches!(ev, ClientEvent::PullRequestFilesViewedSaved(Ok(()))).then_some(()));
+    client.wait(|ev| {
+        matches!(ev, ClientEvent::PullRequestFilesViewedSaved { result: Ok(()), .. }).then_some(())
+    });
 
     client.send(ClientCommand::CommentOnPullRequest {
         project_id: "proj-1".to_owned(),
@@ -1396,6 +1400,7 @@ fn tier2_upstream_rpcs_round_trip() {
         host: Some("github.com".to_owned()),
         repository: "acme/r3".to_owned(),
         number: 9,
+        head_generation: 1,
     });
     let guide_sha = client.wait(|ev| match ev {
         ClientEvent::PullRequestReviewGuideLoaded { result: Ok(r), .. } => {
@@ -1412,6 +1417,7 @@ fn tier2_upstream_rpcs_round_trip() {
         number: 9,
         page: 1,
         head_sha: Some("deadbeef".to_owned()),
+        head_generation: 1,
     });
     let art_count = client.wait(|ev| match ev {
         ClientEvent::PullRequestArtifactsLoaded { result: Ok(a), .. } => Some(a.items.len()),

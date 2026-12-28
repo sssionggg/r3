@@ -36,6 +36,7 @@ impl PendingRpc {
                 | Self::SearchThread { .. }
                 | Self::ThreadHandoffOptions { .. }
                 | Self::CheckServerRelease { .. }
+                | Self::DatabaseStorage
                 | Self::LoadAgentTools { .. }
                 | Self::ListScheduledTaskWebhookDeliveries { .. }
                 | Self::GetScheduledTaskWebhookDelivery { .. }
@@ -48,7 +49,7 @@ impl PendingRpc {
         matches!(
             self,
             Self::PullRequestAction { .. }
-                | Self::SetPullRequestFilesViewed
+                | Self::SetPullRequestFilesViewed { .. }
                 | Self::IssueAction { .. }
                 | Self::ThreadIssueLink { .. }
                 | Self::SaveScheduledTask
@@ -66,6 +67,7 @@ impl PendingRpc {
                 | Self::UpdateServerSettings { .. }
                 | Self::UpdateProvider { .. }
                 | Self::ProviderAuthStart { .. }
+                | Self::ProviderAuthCancel { .. }
                 | Self::ProviderAuthLogout { .. }
                 | Self::UpdateServer { .. }
                 | Self::RunStorageCleanup
@@ -151,24 +153,44 @@ impl PendingRpc {
                     "the server confirmed the change. Check the pull request before trying again",
                 ),
             },
-            Self::PullRequestFilesViewed { key } => ClientEvent::PullRequestFilesViewedLoaded {
+            Self::PullRequestFilesViewed {
                 key,
+                head_generation,
+            } => ClientEvent::PullRequestFilesViewedLoaded {
+                key,
+                head_generation,
                 result: Err(could_not_load("Viewed file states")),
             },
-            Self::SetPullRequestFilesViewed => ClientEvent::PullRequestFilesViewedSaved(Err(
-                failure.say(
+            Self::SetPullRequestFilesViewed {
+                key,
+                head_generation,
+                files,
+            } => ClientEvent::PullRequestFilesViewedSaved {
+                key,
+                head_generation,
+                files,
+                result: Err(failure.say(
                     "Could not save viewed file state.",
                     "nothing changed",
                     "the server confirmed it",
-                ),
-            )),
-            Self::PullRequestReviewGuide { key } => ClientEvent::PullRequestReviewGuideLoaded {
+                )),
+            },
+            Self::PullRequestReviewGuide {
                 key,
+                head_generation,
+            } => ClientEvent::PullRequestReviewGuideLoaded {
+                key,
+                head_generation,
                 result: Err(could_not_load("Review guide")),
             },
-            Self::PullRequestArtifacts { key, page } => ClientEvent::PullRequestArtifactsLoaded {
+            Self::PullRequestArtifacts {
                 key,
                 page,
+                head_generation,
+            } => ClientEvent::PullRequestArtifactsLoaded {
+                key,
+                page,
+                head_generation,
                 result: Err(could_not_load("Pull request artifacts")),
             },
             Self::UsageSummary { recap_id: Some(id), .. } => {
@@ -344,6 +366,14 @@ impl PendingRpc {
                     "the server confirmed sign-in",
                 )),
             },
+            Self::ProviderAuthCancel { instance_id } => ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result: Err(failure.say(
+                    "Could not cancel sign-in.",
+                    "sign-in wasn’t cancelled",
+                    "the server confirmed cancelling sign-in",
+                )),
+            },
             Self::ProviderAuthLogout { instance_id } => ClientEvent::ProviderAuthStateLoaded {
                 instance_id,
                 result: Err(failure.say(
@@ -368,6 +398,9 @@ impl PendingRpc {
                 "storage cleanup didn’t run",
                 "the server finished cleaning up storage",
             ))),
+            Self::DatabaseStorage => {
+                ClientEvent::DatabaseStorageLoaded(Err(could_not_load("Database storage status")))
+            }
             Self::ReclaimDatabaseSpace => ClientEvent::DatabaseSpaceReclaimed(Err(failure.say(
                 "Could not reclaim database space.",
                 "the database wasn’t compacted",

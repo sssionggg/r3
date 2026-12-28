@@ -2177,6 +2177,7 @@ pub(super) fn commit_connected_session(
         worktree_setup_thread_id: None,
         prompt_suggestion_sub_id: None,
         prompt_suggestion_thread_id: None,
+        provider_auth_subs: HashMap::new(),
         watched_repo: None,
         pr_refresh_sub_id: None,
         last_pr_refresh: None,

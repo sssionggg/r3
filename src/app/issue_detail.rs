@@ -283,7 +283,7 @@ impl AppState {
     }
 
     pub fn can_comment_open_issue(&self) -> bool {
-        if !self.can("orchestration:operate") {
+        if !self.can("source-control:write") {
             return false;
         }
         let Some(detail) = self.open_issue_detail() else {
@@ -303,7 +303,7 @@ impl AppState {
 
     /// Returns `(wire_state_name, button_label)` for closing or reopening the open issue.
     pub fn open_issue_next_state(&self) -> Option<(String, String)> {
-        if !self.can("orchestration:operate") {
+        if !self.can("source-control:write") {
             return None;
         }
         let detail = self.open_issue_detail()?;

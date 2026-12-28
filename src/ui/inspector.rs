@@ -433,7 +433,9 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                     move |s: &mut AppState| s.load_thread_agent_tools(&tid_refresh),
                     k,
                 ));
-            let mut tools_card = card(k).key("inspector-tools-card");
+            let solid_k = crate::ui::custom::kit::solid(k);
+            let sc = &solid_k.c;
+            let mut tools_card = card(&solid_k).key("inspector-tools-card");
             if let Some(list) = tools_list {
                 for srv in &list.mcp_servers {
                     let tid_toggle = tid_tools.clone();
@@ -458,14 +460,14 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                                     .gap(1.0)
                                     .child(
                                         text(srv_name.clone())
-                                            .font(k.ty.small_medium)
-                                            .color(c.text_base)
+                                            .font(solid_k.ty.small_medium)
+                                            .color(sc.text_base)
                                             .truncate(),
                                     )
                                     .child(
                                         text(sub)
-                                            .font(k.ty.small)
-                                            .color(c.text_faint)
+                                            .font(solid_k.ty.small)
+                                            .color(sc.text_faint)
                                             .truncate(),
                                     ),
                             )
@@ -477,7 +479,7 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                                     move |s: &mut AppState| {
                                         s.toggle_thread_mcp_server(&tid_toggle, &srv_name_toggle);
                                     },
-                                    k,
+                                    &solid_k,
                                 )
                                 .disabled(!can_operate || tools_saving),
                             ),
@@ -486,8 +488,8 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
             } else {
                 tools_card = tools_card.child(
                     text("Loading thread tools…")
-                        .font(k.ty.small)
-                        .color(c.text_muted),
+                        .font(solid_k.ty.small)
+                        .color(sc.text_muted),
                 );
             }
             stack = stack.child(section(tools_header, tools_card));

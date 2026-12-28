@@ -354,6 +354,7 @@ impl AppState {
             text: reply.to_owned(),
             streaming: false,
             timestamp: "now".to_owned(),
+            meta: None,
         });
         self.read_ui_changes();
     }

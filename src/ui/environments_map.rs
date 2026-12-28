@@ -817,6 +817,93 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
             ),
             None => "Remove expired worktrees, old logs, and stale browser artifacts.".to_owned(),
         };
+        let can_maintain = s.can("environment:maintain");
+        let db_row = if let Some(st) = s.db_storage.as_ref().filter(|st| !st.can_reclaim()) {
+            let cmd_text = st.compact_command.clone();
+            let desc = if !cmd_text.is_empty() {
+                format!("Run on the host while offline (restarts the service): {cmd_text}")
+            } else {
+                "This host cannot restart itself for database compaction.".to_owned()
+            };
+            settings_row(
+                "Database space",
+                &desc,
+                small_button("settings-host-db-copy-cmd", "Copy command", ButtonVariant::Outline)
+                    .disabled(cmd_text.is_empty())
+                    .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                        tx.copy(cmd_text.clone());
+                        s.set_notice_banner("Copied compact command");
+                    })
+                    .build(k),
+                k,
+            )
+        } else if s.confirming_db_reclaim {
+            let minutes = s.db_storage.as_ref().map_or(1, |st| st.reclaim_minutes());
+            let env_label = if s.environment.label.trim().is_empty() {
+                "this server"
+            } else {
+                s.environment.label.trim()
+            };
+            let warn = format!(
+                "Restarts {env_label} to rebuild its database (~{minutes} min). Running agents stop when it restarts."
+            );
+            settings_row(
+                "Restart and reclaim database?",
+                &warn,
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        small_button(
+                            "settings-host-db-reclaim-cancel",
+                            "Cancel",
+                            ButtonVariant::Ghost,
+                        )
+                        .on_press(AppState::cancel_reclaim_database_space)
+                        .build(k),
+                    )
+                    .child(
+                        small_button(
+                            "settings-host-db-reclaim-confirm",
+                            "Restart and reclaim",
+                            ButtonVariant::Contrast,
+                        )
+                        .disabled(!can_maintain || s.db_reclaiming)
+                        .on_press(AppState::reclaim_database_space)
+                        .build(k),
+                    ),
+                k,
+            )
+        } else {
+            let desc = match s.db_storage.as_ref() {
+                Some(st) if st.reclaim_failure.is_some() => format!(
+                    "Last reclaim failed: {}",
+                    st.reclaim_failure.as_deref().unwrap_or_default()
+                ),
+                Some(st) => format!(
+                    "Restarts the server to compact the SQLite database (~{} min). Running agents stop when it restarts.",
+                    st.reclaim_minutes()
+                ),
+                None => "Restarts the server to compact the SQLite database and reclaim unused disk space. Running agents stop when it restarts.".to_owned(),
+            };
+            settings_row(
+                "Database space",
+                &desc,
+                small_button(
+                    "settings-host-db-reclaim",
+                    if s.db_reclaiming {
+                        "Restarting…"
+                    } else {
+                        "Reclaim database space"
+                    },
+                    ButtonVariant::Outline,
+                )
+                .disabled(!can_maintain || s.db_reclaiming)
+                .on_press(AppState::request_reclaim_database_space)
+                .build(k),
+                k,
+            )
+        };
         let maint_rows = vec![
             settings_row(
                 "Storage cleanup",
@@ -835,23 +922,7 @@ pub(crate) fn environments_settings_page(s: &AppState, k: &Kit) -> El {
                 .build(k),
                 k,
             ),
-            settings_row(
-                "Database space",
-                "Compact the server SQLite database and reclaim unused disk space.",
-                small_button(
-                    "settings-host-db-reclaim",
-                    if s.db_reclaiming {
-                        "Reclaiming…"
-                    } else {
-                        "Reclaim database space"
-                    },
-                    ButtonVariant::Outline,
-                )
-                .disabled(!can_settings || s.db_reclaiming)
-                .on_press(AppState::reclaim_database_space)
-                .build(k),
-                k,
-            ),
+            db_row,
         ];
         page = page.child(settings_section(
             "Storage & database",

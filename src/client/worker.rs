@@ -1505,13 +1505,14 @@ pub(super) fn worker_loop(
                     project_ids,
                     limit,
                 } => {
+                    let limit = limit.clamp(1, 50);
                     let mut before = json!({ "settledAt": before_settled_at });
                     if let Some(tid) = before_thread_id.filter(|s| !s.is_empty()) {
                         before["threadId"] = json!(tid);
                     }
                     let mut payload = json!({
                         "before": before,
-                        "limit": limit.clamp(1, 50),
+                        "limit": limit,
                         "compactShell": true,
                         "compactIds": true,
                     });
@@ -1573,6 +1574,16 @@ pub(super) fn worker_loop(
                                 Some(PendingRpc::ServerGetConfig),
                             );
                         }
+                    }
+                }
+                ClientCommand::RefreshServerConfig => {
+                    if let Some(s) = session.as_mut() {
+                        let _ = s.call_rpc(
+                            "cfg",
+                            "server.getConfig",
+                            json!({}),
+                            Some(PendingRpc::ServerGetConfig),
+                        );
                     }
                 }
                 ClientCommand::RefreshProviderWorkspaceSnapshot {
@@ -3108,6 +3119,9 @@ pub(super) fn worker_loop(
                     );
                 }
                 ClientCommand::ProviderAuthStart { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        let _ = s.subscribe_provider_auth(&instance_id);
+                    }
                     request(
                         session.as_mut(),
                         ("prov-auth", "provider.auth.start"),
@@ -3116,7 +3130,30 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::ProviderAuthCancel {
+                    instance_id,
+                    flow_id,
+                } => {
+                    request(
+                        session.as_mut(),
+                        ("prov-auth-cancel", "provider.auth.cancel"),
+                        json!({
+                            "instanceId": instance_id,
+                            "flowId": flow_id,
+                        }),
+                        PendingRpc::ProviderAuthCancel { instance_id },
+                        &sink,
+                    );
+                }
+                ClientCommand::ProviderAuthUnsubscribe { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        s.unsubscribe_provider_auth(&instance_id);
+                    }
+                }
                 ClientCommand::ProviderAuthLogout { instance_id } => {
+                    if let Some(s) = session.as_mut() {
+                        s.unsubscribe_provider_auth(&instance_id);
+                    }
                     request(
                         session.as_mut(),
                         ("prov-out", "provider.auth.logout"),
@@ -3156,6 +3193,15 @@ pub(super) fn worker_loop(
                         ("storage-clean", "server.runStorageCleanup"),
                         json!({}),
                         PendingRpc::RunStorageCleanup,
+                        &sink,
+                    );
+                }
+                ClientCommand::LoadDatabaseStorage => {
+                    request(
+                        session.as_mut(),
+                        ("db-storage", "server.getDatabaseStorage"),
+                        json!({}),
+                        PendingRpc::DatabaseStorage,
                         &sink,
                     );
                 }
@@ -3994,6 +4040,7 @@ pub(super) fn worker_loop(
                     host,
                     repository,
                     number,
+                    head_generation,
                 } => {
                     let (key, payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
@@ -4001,7 +4048,10 @@ pub(super) fn worker_loop(
                         session.as_mut(),
                         ("pr-viewed", "pullRequests.filesViewed"),
                         payload,
-                        PendingRpc::PullRequestFilesViewed { key },
+                        PendingRpc::PullRequestFilesViewed {
+                            key,
+                            head_generation,
+                        },
                         &sink,
                     );
                 }
@@ -4010,12 +4060,13 @@ pub(super) fn worker_loop(
                     host,
                     repository,
                     number,
+                    head_generation,
                     files,
                 } => {
-                    let (_key, mut payload) =
+                    let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
                     let list: Vec<Value> = files
-                        .into_iter()
+                        .iter()
                         .map(|(path, viewed)| json!({ "path": path, "viewed": viewed }))
                         .collect();
                     payload["files"] = Value::Array(list);
@@ -4023,7 +4074,11 @@ pub(super) fn worker_loop(
                         session.as_mut(),
                         ("pr-set-viewed", "pullRequests.setFilesViewed"),
                         payload,
-                        PendingRpc::SetPullRequestFilesViewed,
+                        PendingRpc::SetPullRequestFilesViewed {
+                            key,
+                            head_generation,
+                            files,
+                        },
                         &sink,
                     );
                 }
@@ -4054,6 +4109,7 @@ pub(super) fn worker_loop(
                     host,
                     repository,
                     number,
+                    head_generation,
                 } => {
                     let (key, payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
@@ -4061,7 +4117,10 @@ pub(super) fn worker_loop(
                         session.as_mut(),
                         ("pr-guide", "pullRequests.reviewGuide"),
                         payload,
-                        PendingRpc::PullRequestReviewGuide { key },
+                        PendingRpc::PullRequestReviewGuide {
+                            key,
+                            head_generation,
+                        },
                         &sink,
                     );
                 }
@@ -4070,6 +4129,7 @@ pub(super) fn worker_loop(
                     host,
                     repository,
                     number,
+                    head_generation,
                 } => {
                     let (key, payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
@@ -4077,7 +4137,10 @@ pub(super) fn worker_loop(
                         session.as_mut(),
                         ("pr-guide-gen", "pullRequests.generateReviewGuide"),
                         payload,
-                        PendingRpc::PullRequestReviewGuide { key },
+                        PendingRpc::PullRequestReviewGuide {
+                            key,
+                            head_generation,
+                        },
                         &sink,
                     );
                 }
@@ -4088,6 +4151,7 @@ pub(super) fn worker_loop(
                     number,
                     page,
                     head_sha,
+                    head_generation,
                 } => {
                     let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
@@ -4100,6 +4164,7 @@ pub(super) fn worker_loop(
                         PendingRpc::PullRequestArtifacts {
                             key,
                             page: page.max(1),
+                            head_generation,
                         },
                         &sink,
                     );
@@ -4141,6 +4206,7 @@ pub(super) fn worker_loop(
                     query,
                     project_ids,
                     environment_label,
+                    older_settled_before,
                 } => {
                     let trimmed = query.trim();
                     if trimmed.chars().count() >= 2 {
@@ -4154,6 +4220,9 @@ pub(super) fn worker_loop(
                         }
                         if let Some(lbl) = environment_label.filter(|l| !l.is_empty()) {
                             payload["environmentLabel"] = Value::String(lbl);
+                        }
+                        if let Some(before) = older_settled_before.filter(|b| !b.is_empty()) {
+                            payload["olderSettledBefore"] = Value::String(before);
                         }
                         call_session_rpc(
                             &mut session,

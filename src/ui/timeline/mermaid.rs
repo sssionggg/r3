@@ -113,9 +113,20 @@ pub(crate) enum MermaidDiagram {
     State(FlowGraph),
 }
 
+const MAX_MERMAID_INPUT_BYTES: usize = 16_384;
+const MAX_FLOW_NODES: usize = 80;
+const MAX_FLOW_EDGES: usize = 200;
+const MAX_FLOW_SUBGRAPHS: usize = 20;
+const MAX_SEQ_PARTICIPANTS: usize = 24;
+const MAX_SEQ_ITEMS: usize = 120;
+const MAX_LABEL_CHARS: usize = 240;
+
 /// Parses a fenced `mermaid` code block into a renderable diagram, or `None` for unsupported
 /// diagram types or empty/invalid input (in which case callers fall back to raw source).
 pub(crate) fn parse_mermaid(src: &str) -> Option<MermaidDiagram> {
+    if src.len() > MAX_MERMAID_INPUT_BYTES {
+        return None;
+    }
     let lines: Vec<&str> = src
         .lines()
         .map(str::trim)
@@ -160,15 +171,88 @@ fn clean_label(raw: &str) -> String {
     {
         s = s[1..s.len() - 1].to_owned();
     }
-    s.replace("<br/>", "\n")
+    let cleaned = s
+        .replace("<br/>", "\n")
         .replace("<br />", "\n")
         .replace("<br>", "\n")
         .replace("&quot;", "\"")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_owned()
+        .replace("&gt;", ">");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > MAX_LABEL_CHARS {
+        let mut out: String = trimmed.chars().take(MAX_LABEL_CHARS.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Splits `s` on `sep` only when outside double quotes and `[...]`/`(...)`/`{...}` nesting.
+/// When `preserve_html_entities` is true and `sep == ';'`, avoids splitting `&amp;`, `&lt;`, etc.
+fn split_outside_delimiters(s: &str, sep: char, preserve_html_entities: bool) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote = false;
+    let mut bracket_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+
+    for (i, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        match ch {
+            '[' => {
+                bracket_depth += 1;
+                continue;
+            }
+            ']' => {
+                bracket_depth = (bracket_depth - 1).max(0);
+                continue;
+            }
+            '(' => {
+                paren_depth += 1;
+                continue;
+            }
+            ')' => {
+                paren_depth = (paren_depth - 1).max(0);
+                continue;
+            }
+            '{' => {
+                brace_depth += 1;
+                continue;
+            }
+            '}' => {
+                brace_depth = (brace_depth - 1).max(0);
+                continue;
+            }
+            _ => {}
+        }
+        if ch == sep && bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 {
+            if preserve_html_entities && sep == ';' {
+                let prefix = &s[start..i];
+                if let Some(amp_idx) = prefix.rfind('&') {
+                    let entity = &prefix[amp_idx + 1..];
+                    if !entity.is_empty()
+                        && entity.len() <= 10
+                        && entity.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+                    {
+                        continue;
+                    }
+                }
+            }
+            out.push(&s[start..i]);
+            start = i + ch.len_utf8();
+        }
+    }
+    out.push(&s[start..]);
+    out
 }
 
 fn upsert_node(
@@ -178,10 +262,10 @@ fn upsert_node(
     label: Option<String>,
     shape: Option<NodeShape>,
     active_subgraphs: &mut [FlowSubgraph],
-) {
+) -> bool {
     let id = id.trim();
     if id.is_empty() {
-        return;
+        return true;
     }
     if let Some(&idx) = index.get(id) {
         if let Some(lbl) = label
@@ -193,6 +277,9 @@ fn upsert_node(
             nodes[idx].shape = sh;
         }
     } else {
+        if nodes.len() >= MAX_FLOW_NODES {
+            return false;
+        }
         let idx = nodes.len();
         index.insert(id.to_owned(), idx);
         nodes.push(FlowNode {
@@ -206,25 +293,71 @@ fn upsert_node(
             sg.nodes.push(id.to_owned());
         }
     }
+    true
 }
 
-/// Parses one node token like `A[Start]`, `B{"Check?"}`, `C((Done))`, `D([Pill])`, or bare `A`.
+/// Strips a trailing Mermaid class shorthand (`:::className`) outside quotes/brackets.
+fn strip_class_suffix(s: &str) -> &str {
+    let mut in_quote = false;
+    let mut bracket_depth: i32 = 0;
+    let mut paren_depth: i32 = 0;
+    let mut brace_depth: i32 = 0;
+    let mut last_class_at: Option<usize> = None;
+
+    for (i, ch) in s.char_indices() {
+        if ch == '"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if in_quote {
+            continue;
+        }
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = (bracket_depth - 1).max(0),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = (paren_depth - 1).max(0),
+            '{' => brace_depth += 1,
+            '}' => brace_depth = (brace_depth - 1).max(0),
+            ':' if bracket_depth == 0
+                && paren_depth == 0
+                && brace_depth == 0
+                && s[i..].starts_with(":::") =>
+            {
+                let suffix = &s[i + 3..];
+                if !suffix.is_empty()
+                    && suffix
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                {
+                    last_class_at = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    match last_class_at {
+        Some(idx) => s[..idx].trim_end(),
+        None => s,
+    }
+}
+
+/// Parses one node token like `A[Start]`, `B{"Check?"}`, `C((Done))`, `D([Pill])`, `A[Hi]:::hot`,
+/// or bare `A` / `开始`.
 fn parse_node_token(raw: &str) -> Option<(String, Option<String>, Option<NodeShape>)> {
-    let s = raw.trim().trim_end_matches(';').trim();
+    let s = strip_class_suffix(raw.trim().trim_end_matches(';').trim());
     if s.is_empty() {
         return None;
     }
     // Find first shape opener `[`, `(`, `{`.
     let opener_pos = s.find(['[', '(', '{']);
     let Some(pos) = opener_pos else {
-        let id: String = s
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .collect();
-        if id.is_empty() {
-            return None;
+        if s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return Some((s.to_owned(), None, None));
         }
-        return Some((id, None, None));
+        return None;
     };
     let id = s[..pos].trim();
     if id.is_empty() || id.contains(char::is_whitespace) {
@@ -245,10 +378,9 @@ fn parse_node_token(raw: &str) -> Option<(String, Option<String>, Option<NodeSha
         (inner, NodeShape::Rect)
     } else if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
         (inner, NodeShape::Rounded)
-    } else if let Some(inner) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
-        (inner, NodeShape::Diamond)
     } else {
-        return Some((id.to_owned(), None, None));
+        let inner = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}'))?;
+        (inner, NodeShape::Diamond)
     };
     Some((id.to_owned(), Some(clean_label(inner)), Some(shape)))
 }
@@ -262,77 +394,137 @@ struct EdgeMatch {
     arrow_end: bool,
 }
 
+/// Matches a simple or extended flowchart connector at the start of `rest`, returning
+/// `(token_len, style, arrow_start, arrow_end)`.
+fn match_simple_connector(rest: &str) -> Option<(usize, EdgeStyle, bool, bool)> {
+    let bytes = rest.as_bytes();
+    // Dotted connectors: `<-.->`, `<-..->`, `-.->`, `-..->`, `-.-`, `-..-`
+    if rest.starts_with("<-") {
+        let mut j = 2;
+        let mut dots = 0;
+        while j < bytes.len() && bytes[j] == b'.' {
+            dots += 1;
+            j += 1;
+        }
+        if dots >= 1 && rest[j..].starts_with("->") {
+            return Some((j + 2, EdgeStyle::Dotted, true, true));
+        }
+    }
+    if rest.starts_with("-.") {
+        let mut j = 1;
+        while j < bytes.len() && bytes[j] == b'.' {
+            j += 1;
+        }
+        if rest[j..].starts_with("->") {
+            return Some((j + 2, EdgeStyle::Dotted, false, true));
+        }
+        if rest[j..].starts_with('-') {
+            return Some((j + 1, EdgeStyle::Dotted, false, false));
+        }
+    }
+    // Thick connectors: `<===>`, `<==>`, `===>`, `==>`, `====`, `===`
+    if rest.starts_with("<==") {
+        let mut j = 1;
+        while j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+        }
+        if j >= 3 && rest[j..].starts_with('>') {
+            return Some((j + 1, EdgeStyle::Thick, true, true));
+        }
+    }
+    if rest.starts_with("==") {
+        let mut j = 0;
+        while j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+        }
+        if rest[j..].starts_with('>') {
+            return Some((j + 1, EdgeStyle::Thick, false, true));
+        }
+        if j >= 3 {
+            return Some((j, EdgeStyle::Thick, false, false));
+        }
+    }
+    // Solid connectors with optional `<`/`o`/`x` start and `>`/`o`/`x` end:
+    // `<-->`, `<--->`, `o--o`, `x--x`, `-->`, `--->`, `--o`, `--x`, `---`, `----`
+    if let Some(&first) = bytes.first() {
+        let (start_off, has_start_cap) = match first {
+            b'<' | b'o' | b'x' if bytes.get(1) == Some(&b'-') && bytes.get(2) == Some(&b'-') => {
+                (1, true)
+            }
+            b'-' if bytes.get(1) == Some(&b'-') => (0, false),
+            _ => return None,
+        };
+        let mut j = start_off;
+        while j < bytes.len() && bytes[j] == b'-' {
+            j += 1;
+        }
+        let dash_count = j - start_off;
+        if dash_count >= 2 {
+            if let Some(&end_b) = bytes.get(j) {
+                match end_b {
+                    b'>' | b'o' | b'x' => {
+                        let arrow_end = end_b == b'>';
+                        let arrow_start = first == b'<';
+                        return Some((j + 1, EdgeStyle::Solid, arrow_start, arrow_end));
+                    }
+                    _ => {}
+                }
+            }
+            if !has_start_cap && dash_count >= 3 {
+                return Some((j, EdgeStyle::Solid, false, false));
+            }
+        }
+    }
+    None
+}
+
 /// Finds the first Mermaid flowchart connector outside brackets/quotes in `line`.
 fn find_next_connector(line: &str) -> Option<EdgeMatch> {
-    let bytes = line.as_bytes();
     let mut bracket_depth: i32 = 0;
     let mut paren_depth: i32 = 0;
     let mut brace_depth: i32 = 0;
     let mut in_quote = false;
-    let mut i = 0;
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
+    for (i, ch) in line.char_indices() {
+        if ch == '"' {
             in_quote = !in_quote;
-            i += 1;
             continue;
         }
         if in_quote {
-            i += 1;
             continue;
         }
-        match b {
-            b'[' => {
+        match ch {
+            '[' => {
                 bracket_depth += 1;
-                i += 1;
                 continue;
             }
-            b']' => {
+            ']' => {
                 bracket_depth = (bracket_depth - 1).max(0);
-                i += 1;
                 continue;
             }
-            b'(' => {
+            '(' => {
                 paren_depth += 1;
-                i += 1;
                 continue;
             }
-            b')' => {
+            ')' => {
                 paren_depth = (paren_depth - 1).max(0);
-                i += 1;
                 continue;
             }
-            b'{' => {
+            '{' => {
                 brace_depth += 1;
-                i += 1;
                 continue;
             }
-            b'}' => {
+            '}' => {
                 brace_depth = (brace_depth - 1).max(0);
-                i += 1;
                 continue;
             }
             _ => {}
         }
         if bracket_depth > 0 || paren_depth > 0 || brace_depth > 0 {
-            i += 1;
             continue;
         }
 
         let rest = &line[i..];
-        // Ordered longest/most-specific first.
-        let simple_patterns: &[(&str, EdgeStyle, bool, bool)] = &[
-            ("<-->", EdgeStyle::Solid, true, true),
-            ("<-.->", EdgeStyle::Dotted, true, true),
-            ("<==>", EdgeStyle::Thick, true, true),
-            ("-.->", EdgeStyle::Dotted, false, true),
-            ("-.-", EdgeStyle::Dotted, false, false),
-            ("==>", EdgeStyle::Thick, false, true),
-            ("===", EdgeStyle::Thick, false, false),
-            ("-->", EdgeStyle::Solid, false, true),
-            ("---", EdgeStyle::Solid, false, false),
-        ];
 
         // Check inline-labeled forms: `-- text -->`, `-. text .->`, `== text ==>`
         if let Some(after) = rest.strip_prefix("-. ")
@@ -386,33 +578,37 @@ fn find_next_connector(line: &str) -> Option<EdgeMatch> {
             }
         }
 
-        for &(pat, style, arrow_start, arrow_end) in simple_patterns {
-            if rest.starts_with(pat) {
-                let mut end = i + pat.len();
-                let mut label = None;
-                let after = line[end..].trim_start();
-                let ws_len = line[end..].len() - after.len();
-                if let Some(after_pipe) = after.strip_prefix('|')
-                    && let Some(close_pipe) = after_pipe.find('|')
-                {
-                    let lbl = clean_label(&after_pipe[..close_pipe]);
-                    if !lbl.is_empty() {
-                        label = Some(lbl);
-                    }
-                    end += ws_len + 1 + close_pipe + 1;
-                }
-                return Some(EdgeMatch {
-                    start: i,
-                    end,
-                    label,
-                    style,
-                    arrow_start,
-                    arrow_end,
-                });
-            }
+        // Only match `o--o` / `x--x` when preceded by whitespace (not part of an identifier like `foo--bar`).
+        if matches!(ch, 'o' | 'x')
+            && i > 0
+            && !line[..i].chars().next_back().is_some_and(char::is_whitespace)
+        {
+            continue;
         }
 
-        i += 1;
+        if let Some((tok_len, style, arrow_start, arrow_end)) = match_simple_connector(rest) {
+            let mut end = i + tok_len;
+            let mut label = None;
+            let after = line[end..].trim_start();
+            let ws_len = line[end..].len() - after.len();
+            if let Some(after_pipe) = after.strip_prefix('|')
+                && let Some(close_pipe) = after_pipe.find('|')
+            {
+                let lbl = clean_label(&after_pipe[..close_pipe]);
+                if !lbl.is_empty() {
+                    label = Some(lbl);
+                }
+                end += ws_len + 1 + close_pipe + 1;
+            }
+            return Some(EdgeMatch {
+                start: i,
+                end,
+                label,
+                style,
+                arrow_start,
+                arrow_end,
+            });
+        }
     }
     None
 }
@@ -425,7 +621,7 @@ fn parse_flowchart(lines: &[&str], direction: Direction) -> Option<FlowGraph> {
     let mut open_subgraphs: Vec<FlowSubgraph> = Vec::new();
 
     for raw_line in lines {
-        for stmt in raw_line.split(';') {
+        for stmt in split_outside_delimiters(raw_line, ';', true) {
             let s = stmt.trim();
             if s.is_empty() {
                 continue;
@@ -444,6 +640,9 @@ fn parse_flowchart(lines: &[&str], direction: Direction) -> Option<FlowGraph> {
                 .strip_prefix("subgraph ")
                 .or_else(|| s.strip_prefix("SUBGRAPH "))
             {
+                if open_subgraphs.len() + finished_subgraphs.len() >= MAX_FLOW_SUBGRAPHS {
+                    return None;
+                }
                 let title = if let Some(pos) = rest.find('[') {
                     clean_label(rest[pos + 1..].trim_end_matches(']'))
                 } else {
@@ -473,9 +672,18 @@ fn parse_flowchart(lines: &[&str], direction: Direction) -> Option<FlowGraph> {
                 let left_part = cursor[..conn.start].trim();
                 let mut left_ids = Vec::new();
                 if !left_part.is_empty() {
-                    for part in left_part.split('&') {
+                    for part in split_outside_delimiters(left_part, '&', false) {
                         if let Some((id, lbl, sh)) = parse_node_token(part) {
-                            upsert_node(&mut nodes, &mut index, &id, lbl, sh, &mut open_subgraphs);
+                            if !upsert_node(
+                                &mut nodes,
+                                &mut index,
+                                &id,
+                                lbl,
+                                sh,
+                                &mut open_subgraphs,
+                            ) {
+                                return None;
+                            }
                             left_ids.push(id);
                         }
                     }
@@ -490,11 +698,26 @@ fn parse_flowchart(lines: &[&str], direction: Direction) -> Option<FlowGraph> {
                     None => after,
                 };
                 let mut right_ids = Vec::new();
-                for part in right_part.split('&') {
+                for part in split_outside_delimiters(right_part, '&', false) {
                     if let Some((id, lbl, sh)) = parse_node_token(part) {
-                        upsert_node(&mut nodes, &mut index, &id, lbl, sh, &mut open_subgraphs);
+                        if !upsert_node(
+                            &mut nodes,
+                            &mut index,
+                            &id,
+                            lbl,
+                            sh,
+                            &mut open_subgraphs,
+                        ) {
+                            return None;
+                        }
                         right_ids.push(id);
                     }
+                }
+
+                let new_edges = left_ids.len().checked_mul(right_ids.len())?;
+                let total_edges = edges.len().checked_add(new_edges)?;
+                if total_edges > MAX_FLOW_EDGES {
+                    return None;
                 }
 
                 for from in &left_ids {
@@ -520,8 +743,9 @@ fn parse_flowchart(lines: &[&str], direction: Direction) -> Option<FlowGraph> {
 
             if !had_edge
                 && let Some((id, lbl, sh)) = parse_node_token(s)
+                && !upsert_node(&mut nodes, &mut index, &id, lbl, sh, &mut open_subgraphs)
             {
-                upsert_node(&mut nodes, &mut index, &id, lbl, sh, &mut open_subgraphs);
+                return None;
             }
         }
     }
@@ -562,7 +786,16 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
             if let Some((desc, id)) = rest.split_once(" as ") {
                 let id = id.trim().trim_end_matches('{').trim();
                 let label = clean_label(desc);
-                upsert_node(&mut nodes, &mut index, id, Some(label), Some(NodeShape::Rounded), &mut []);
+                if !upsert_node(
+                    &mut nodes,
+                    &mut index,
+                    id,
+                    Some(label),
+                    Some(NodeShape::Rounded),
+                    &mut [],
+                ) {
+                    return None;
+                }
             }
             continue;
         }
@@ -574,7 +807,7 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
             };
             let from_id = if from_raw == "[*]" { "__start__" } else { from_raw };
             let to_id = if to_raw == "[*]" { "__end__" } else { to_raw };
-            if from_id == "__start__" {
+            let from_ok = if from_id == "__start__" {
                 upsert_node(
                     &mut nodes,
                     &mut index,
@@ -582,7 +815,7 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
                     Some(String::new()),
                     Some(NodeShape::StartEnd),
                     &mut [],
-                );
+                )
             } else {
                 upsert_node(
                     &mut nodes,
@@ -591,9 +824,9 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
                     None,
                     Some(NodeShape::Rounded),
                     &mut [],
-                );
-            }
-            if to_id == "__end__" {
+                )
+            };
+            let to_ok = if to_id == "__end__" {
                 upsert_node(
                     &mut nodes,
                     &mut index,
@@ -601,7 +834,7 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
                     Some(String::new()),
                     Some(NodeShape::StartEnd),
                     &mut [],
-                );
+                )
             } else {
                 upsert_node(
                     &mut nodes,
@@ -610,7 +843,10 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
                     None,
                     Some(NodeShape::Rounded),
                     &mut [],
-                );
+                )
+            };
+            if !from_ok || !to_ok || edges.len() >= MAX_FLOW_EDGES {
+                return None;
             }
             edges.push(FlowEdge {
                 from: from_id.to_owned(),
@@ -622,15 +858,18 @@ fn parse_state_diagram(lines: &[&str]) -> Option<FlowGraph> {
             });
         } else if let Some((id, desc)) = line.split_once(':') {
             let id = id.trim();
-            if !id.is_empty() && !id.contains(char::is_whitespace) {
-                upsert_node(
+            if !id.is_empty()
+                && !id.contains(char::is_whitespace)
+                && !upsert_node(
                     &mut nodes,
                     &mut index,
                     id,
                     Some(clean_label(desc)),
                     Some(NodeShape::Rounded),
                     &mut [],
-                );
+                )
+            {
+                return None;
             }
         }
     }
@@ -652,10 +891,10 @@ fn ensure_seq_participant(
     id: &str,
     label: Option<String>,
     is_actor: bool,
-) {
+) -> bool {
     let id = id.trim();
     if id.is_empty() {
-        return;
+        return true;
     }
     if let Some(&i) = index.get(id) {
         if let Some(lbl) = label
@@ -667,6 +906,9 @@ fn ensure_seq_participant(
             participants[i].is_actor = true;
         }
     } else {
+        if participants.len() >= MAX_SEQ_PARTICIPANTS {
+            return false;
+        }
         let i = participants.len();
         index.insert(id.to_owned(), i);
         participants.push(SeqParticipant {
@@ -675,6 +917,7 @@ fn ensure_seq_participant(
             is_actor,
         });
     }
+    true
 }
 
 fn parse_sequence(lines: &[&str]) -> Option<SequenceDiagram> {
@@ -695,16 +938,28 @@ fn parse_sequence(lines: &[&str]) -> Option<SequenceDiagram> {
 
     for &line in lines {
         let lower = line.to_ascii_lowercase();
-        if lower == "autonumber"
-            || lower == "end"
-            || lower.starts_with("activate ")
-            || lower.starts_with("deactivate ")
-            || lower.starts_with("loop ")
+        // Control-flow frames (`alt`/`else`/`opt`/`loop`/`par`/`critical`/`break`/`rect`) carry
+        // semantic branching/iteration that a flat sequence layout would misrepresent; fall back to
+        // raw source instead of dropping them silently.
+        if lower.starts_with("loop ")
             || lower.starts_with("alt ")
-            || lower.starts_with("else")
+            || lower == "else"
+            || lower.starts_with("else ")
             || lower.starts_with("opt ")
             || lower.starts_with("par ")
+            || lower == "and"
+            || lower.starts_with("and ")
+            || lower.starts_with("critical ")
+            || lower.starts_with("option ")
+            || lower.starts_with("break ")
             || lower.starts_with("rect ")
+            || lower == "end"
+        {
+            return None;
+        }
+        if lower == "autonumber"
+            || lower.starts_with("activate ")
+            || lower.starts_with("deactivate ")
         {
             continue;
         }
@@ -713,16 +968,19 @@ fn parse_sequence(lines: &[&str]) -> Option<SequenceDiagram> {
             .or_else(|| line.strip_prefix("actor "))
         {
             let is_actor = line.starts_with("actor ");
-            if let Some((id, alias)) = rest.split_once(" as ") {
+            let ok = if let Some((id, alias)) = rest.split_once(" as ") {
                 ensure_seq_participant(
                     &mut participants,
                     &mut index,
                     id,
                     Some(clean_label(alias)),
                     is_actor,
-                );
+                )
             } else {
-                ensure_seq_participant(&mut participants, &mut index, rest, None, is_actor);
+                ensure_seq_participant(&mut participants, &mut index, rest, None, is_actor)
+            };
+            if !ok {
+                return None;
             }
             continue;
         }
@@ -737,16 +995,17 @@ fn parse_sequence(lines: &[&str]) -> Option<SequenceDiagram> {
             } else {
                 ""
             };
-            let who: Vec<String> = who_raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|id| {
-                    ensure_seq_participant(&mut participants, &mut index, id, None, false);
-                    id.to_owned()
-                })
-                .collect();
+            let mut who = Vec::new();
+            for id in who_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !ensure_seq_participant(&mut participants, &mut index, id, None, false) {
+                    return None;
+                }
+                who.push(id.to_owned());
+            }
             if !who.is_empty() {
+                if items.len() >= MAX_SEQ_ITEMS {
+                    return None;
+                }
                 items.push(SeqItem::Note {
                     participants: who,
                     text: clean_label(note_text),
@@ -755,28 +1014,45 @@ fn parse_sequence(lines: &[&str]) -> Option<SequenceDiagram> {
             continue;
         }
 
-        // Parse message line: `A->>B: Message`
+        // Parse message line: `A->>B: Message`. Search only before the first `:` and choose the
+        // earliest arrow (longest match on ties) so text like `pre-xfer` after `:` never matches.
+        let header_part = line.split_once(':').map_or(line, |(h, _)| h);
+        let mut best: Option<(usize, usize, SeqArrowKind)> = None;
         for &(tok, kind) in arrows {
-            if let Some(pos) = line.find(tok) {
-                let from = line[..pos].trim();
-                let after = &line[pos + tok.len()..];
-                let (to_raw, msg) = match after.split_once(':') {
-                    Some((t, m)) => (t.trim(), clean_label(m)),
-                    None => (after.trim(), String::new()),
+            if let Some(pos) = header_part.find(tok) {
+                let better = match best {
+                    None => true,
+                    Some((best_pos, best_len, _)) => {
+                        pos < best_pos || (pos == best_pos && tok.len() > best_len)
+                    }
                 };
-                // Strip leading `+` / `-` activation shorthand on target participant.
-                let to = to_raw.trim_start_matches(['+', '-']).trim();
-                if !from.is_empty() && !to.is_empty() {
-                    ensure_seq_participant(&mut participants, &mut index, from, None, false);
-                    ensure_seq_participant(&mut participants, &mut index, to, None, false);
-                    items.push(SeqItem::Message {
-                        from: from.to_owned(),
-                        to: to.to_owned(),
-                        label: msg,
-                        kind,
-                    });
+                if better {
+                    best = Some((pos, tok.len(), kind));
                 }
-                break;
+            }
+        }
+        if let Some((pos, tok_len, kind)) = best {
+            let from = line[..pos].trim();
+            let after = &line[pos + tok_len..];
+            let (to_raw, msg) = match after.split_once(':') {
+                Some((t, m)) => (t.trim(), clean_label(m)),
+                None => (after.trim(), String::new()),
+            };
+            // Strip leading `+` / `-` activation shorthand on target participant.
+            let to = to_raw.trim_start_matches(['+', '-']).trim();
+            if !from.is_empty() && !to.is_empty() {
+                if !ensure_seq_participant(&mut participants, &mut index, from, None, false)
+                    || !ensure_seq_participant(&mut participants, &mut index, to, None, false)
+                    || items.len() >= MAX_SEQ_ITEMS
+                {
+                    return None;
+                }
+                items.push(SeqItem::Message {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    label: msg,
+                    kind,
+                });
             }
         }
     }
@@ -1079,19 +1355,19 @@ fn render_flow_graph(graph: &FlowGraph, block_key: &str, k: &Kit) -> El {
 
     let total_primary = (primary_cursor - rank_gap + pad).max(120.0);
     let total_cross = (max_cross + pad * 2.0).max(100.0);
-    let (total_w, total_h) = if horizontal {
+    let (mut total_w, mut total_h) = if horizontal {
         (total_primary, total_cross)
     } else {
         (total_cross, total_primary)
     };
 
-    let boxes: Vec<NodeBox> = boxes
+    let mut boxes: Vec<NodeBox> = boxes
         .into_iter()
         .map(|b| b.expect("every node placed"))
         .collect();
 
     // Compute subgraph rects.
-    let sg_rects: Vec<(String, [f32; 4])> = graph
+    let mut sg_rects: Vec<(String, [f32; 4])> = graph
         .subgraphs
         .iter()
         .filter_map(|sg| {
@@ -1195,6 +1471,65 @@ fn render_flow_graph(graph: &FlowGraph, block_key: &str, k: &Kit) -> El {
             arrow_end: e.arrow_end,
             label: e.label.clone().map(|l| (l, mid)),
         });
+    }
+
+    // Expand & shift canvas bounds so self-loops, back-edge bows, and edge labels never clip.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = 0.0f32;
+    let mut max_y = 0.0f32;
+    for b in &boxes {
+        min_x = min_x.min(b.x);
+        min_y = min_y.min(b.y);
+        max_x = max_x.max(b.x + b.w);
+        max_y = max_y.max(b.y + b.h);
+    }
+    for (_, r) in &sg_rects {
+        min_x = min_x.min(r[0]);
+        min_y = min_y.min(r[1]);
+        max_x = max_x.max(r[0] + r[2]);
+        max_y = max_y.max(r[1] + r[3]);
+    }
+    for e in &rendered_edges {
+        for p in &e.pts {
+            min_x = min_x.min(p[0] - 8.0);
+            min_y = min_y.min(p[1] - 8.0);
+            max_x = max_x.max(p[0] + 8.0);
+            max_y = max_y.max(p[1] + 8.0);
+        }
+        if let Some((lbl, mid)) = &e.label {
+            let est_w = (lbl.chars().count() as f32 * 6.5 + 14.0).clamp(32.0, 180.0);
+            min_x = min_x.min(mid[0] - est_w * 0.5);
+            min_y = min_y.min(mid[1] - 12.0);
+            max_x = max_x.max(mid[0] + est_w * 0.5);
+            max_y = max_y.max(mid[1] + 12.0);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() {
+        let shift_x = (pad - min_x).max(0.0);
+        let shift_y = (pad - min_y).max(0.0);
+        if shift_x > 0.0 || shift_y > 0.0 {
+            for b in &mut boxes {
+                b.x += shift_x;
+                b.y += shift_y;
+            }
+            for (_, r) in &mut sg_rects {
+                r[0] += shift_x;
+                r[1] += shift_y;
+            }
+            for e in &mut rendered_edges {
+                for p in &mut e.pts {
+                    p[0] += shift_x;
+                    p[1] += shift_y;
+                }
+                if let Some((_, mid)) = &mut e.label {
+                    mid[0] += shift_x;
+                    mid[1] += shift_y;
+                }
+            }
+        }
+        total_w = total_w.max(max_x + shift_x + pad);
+        total_h = total_h.max(max_y + shift_y + pad);
     }
 
     let sg_fill = if dark { c.layer_02.alpha(0.32) } else { c.layer_02.alpha(0.55) };
@@ -1703,5 +2038,85 @@ stateDiagram-v2
     fn unsupported_diagram_returns_none_for_clean_source_fallback() {
         assert!(parse_mermaid("gantt\n  title Schedule").is_none());
         assert!(parse_mermaid("").is_none());
+    }
+
+    #[test]
+    fn non_ascii_unicode_in_flowchart_never_panics_and_parses_cleanly() {
+        let cjk = parse_mermaid("flowchart TD\n  开始 --> 结束").expect("CJK ids parse");
+        let MermaidDiagram::Flowchart(g) = cjk else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(g.nodes.len(), 2);
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(g.nodes[0].id, "开始");
+        assert_eq!(g.nodes[1].id, "结束");
+
+        let accented = parse_mermaid("flowchart LR\n  Start --> Café --> B").expect("accented parses");
+        let MermaidDiagram::Flowchart(g2) = accented else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(g2.nodes.len(), 3);
+        assert_eq!(g2.edges.len(), 2);
+
+        let cat = parse_mermaid("flowchart TD\n  猫 --> B").expect("single CJK char parses");
+        let MermaidDiagram::Flowchart(g3) = cat else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(g3.nodes.len(), 2);
+        assert_eq!(g3.edges.len(), 1);
+
+        // Non-ASCII arrow outside quotes/brackets should never panic on UTF-8 boundary slicing.
+        let _ = parse_mermaid("flowchart TD\n  A[Start] → B[End]");
+        let _ = parse_mermaid("flowchart TD\n  🚀 --> B");
+    }
+
+    #[test]
+    fn flowchart_preserves_ampersand_semicolon_entities_class_suffix_and_extended_arrows() {
+        let src = r#"
+flowchart LR
+    A["Save & exit"] ---> B[Q&A]
+    B --o C[Tom &amp; Jerry]:::hot
+    C --x D["x; y"]
+"#;
+        let MermaidDiagram::Flowchart(g) = parse_mermaid(src).expect("flowchart parses") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(g.nodes.len(), 4);
+        assert_eq!(g.edges.len(), 3);
+        assert_eq!(g.nodes[0].label, "Save & exit");
+        assert_eq!(g.nodes[1].label, "Q&A");
+        assert_eq!(g.nodes[2].label, "Tom & Jerry");
+        assert_eq!(g.nodes[3].label, "x; y");
+    }
+
+    #[test]
+    fn sequence_diagram_matches_arrow_before_colon_and_rejects_control_frames() {
+        let src = "sequenceDiagram\n  A-->B: pre-xfer\n  B->>A: post-xfer";
+        let MermaidDiagram::Sequence(seq) = parse_mermaid(src).expect("sequence parses") else {
+            panic!("expected sequence");
+        };
+        assert_eq!(seq.participants.len(), 2);
+        assert_eq!(seq.participants[0].id, "A");
+        assert_eq!(seq.participants[1].id, "B");
+        assert_eq!(seq.items.len(), 2);
+
+        // Unsupported alt/else/loop frames must fall back to raw source rather than flatten branches.
+        let alt = "sequenceDiagram\n  A->>B: req\n  alt ok\n    B-->>A: 200\n  else err\n    B-->>A: 500\n  end";
+        assert!(parse_mermaid(alt).is_none());
+        let looped = "sequenceDiagram\n  loop retry\n    A->>B: ping\n  end";
+        assert!(parse_mermaid(looped).is_none());
+    }
+
+    #[test]
+    fn mermaid_budgets_reject_cartesian_explosion_and_oversized_input() {
+        // 50 nodes on each side of & would create 2,500 edges (> MAX_FLOW_EDGES = 200).
+        let lhs: Vec<String> = (0..50).map(|i| format!("L{i}")).collect();
+        let rhs: Vec<String> = (0..50).map(|i| format!("R{i}")).collect();
+        let bomb = format!("flowchart TD\n  {} --> {}", lhs.join(" & "), rhs.join(" & "));
+        assert!(parse_mermaid(&bomb).is_none());
+
+        // >16 KB input falls back to raw source immediately.
+        let huge = format!("flowchart TD\n  A --> B\n{}", " ".repeat(20_000));
+        assert!(parse_mermaid(&huge).is_none());
     }
 }

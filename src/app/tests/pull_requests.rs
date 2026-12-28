@@ -615,6 +615,7 @@ fn wide_markdown_table_scrolls_horizontally_with_bottom_scrollbar() {
                 text: wide_md.to_owned(),
                 streaming: false,
                 timestamp: String::new(),
+                meta: None,
             },
         ],
     );

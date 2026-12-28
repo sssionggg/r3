@@ -335,6 +335,9 @@ pub(super) enum PendingRpc {
     ProviderAuthStart {
         instance_id: String,
     },
+    ProviderAuthCancel {
+        instance_id: String,
+    },
     ProviderAuthLogout {
         instance_id: String,
     },
@@ -345,6 +348,7 @@ pub(super) enum PendingRpc {
         target_version: String,
     },
     RunStorageCleanup,
+    DatabaseStorage,
     ReclaimDatabaseSpace,
     LoadAgentTools {
         thread_id: String,
@@ -380,14 +384,21 @@ pub(super) enum PendingRpc {
     },
     PullRequestFilesViewed {
         key: String,
+        head_generation: u64,
     },
-    SetPullRequestFilesViewed,
+    SetPullRequestFilesViewed {
+        key: String,
+        head_generation: u64,
+        files: Vec<(String, bool)>,
+    },
     PullRequestReviewGuide {
         key: String,
+        head_generation: u64,
     },
     PullRequestArtifacts {
         key: String,
         page: u32,
+        head_generation: u64,
     },
     SearchThreads { query: String },
     Issues {
@@ -525,6 +536,8 @@ pub(super) struct Session {
     pub(super) worktree_setup_thread_id: Option<String>,
     pub(super) prompt_suggestion_sub_id: Option<String>,
     pub(super) prompt_suggestion_thread_id: Option<String>,
+    /// Active `provider.auth.subscribe` streams keyed by provider `instance_id` -> stream `req_id`.
+    pub(super) provider_auth_subs: HashMap<String, String>,
     /// The repository on screen.
     pub(super) watched_repo: Option<WatchedRepo>,
     pub(super) pr_refresh_sub_id: Option<String>,
@@ -1264,6 +1277,34 @@ impl Session {
         self.prompt_suggestion_thread_id = None;
     }
 
+    pub(super) fn subscribe_provider_auth(&mut self, instance_id: &str) -> Result<(), String> {
+        if self.provider_auth_subs.contains_key(instance_id) {
+            return Ok(());
+        }
+        let req_id = self.call_rpc(
+            "prov-auth-sub",
+            "provider.auth.subscribe",
+            json!({ "instanceId": instance_id }),
+            None,
+        )?;
+        self.provider_auth_subs
+            .insert(instance_id.to_owned(), req_id);
+        Ok(())
+    }
+
+    pub(super) fn unsubscribe_provider_auth(&mut self, instance_id: &str) {
+        if let Some(old_id) = self.provider_auth_subs.remove(instance_id) {
+            self.interrupt_stream(old_id);
+        }
+    }
+
+    pub(super) fn provider_auth_instance_for_stream(&self, req_id: &str) -> Option<&str> {
+        self.provider_auth_subs
+            .iter()
+            .find(|(_, rid)| rid.as_str() == req_id)
+            .map(|(iid, _)| iid.as_str())
+    }
+
     /// Follows the Git status of `cwd` and of nothing else. Returns the status it already has.
     pub(super) fn watch_repo(&mut self, cwd: Option<String>) -> Option<VcsStatus> {
         let mut feed = VcsStatusFeed::default();
@@ -1315,12 +1356,23 @@ impl Session {
             watched.req_id = None;
             return true;
         }
+        if let Some(iid) = self
+            .provider_auth_instance_for_stream(req_id)
+            .map(str::to_owned)
+        {
+            self.provider_auth_subs.remove(&iid);
+            return true;
+        }
+        if self.prompt_suggestion_sub_id.as_deref() == Some(req_id) {
+            self.prompt_suggestion_sub_id = None;
+            self.prompt_suggestion_thread_id = None;
+            return true;
+        }
         let feeds = [
             &mut self.pr_refresh_sub_id,
             &mut self.terminals_sub_id,
             &mut self.browser_tabs_sub_id,
             &mut self.local_sites_sub_id,
-            &mut self.prompt_suggestion_sub_id,
         ];
         feeds.into_iter().any(|feed| {
             let ended = feed.as_deref() == Some(req_id);
@@ -1381,6 +1433,11 @@ impl Session {
         }
         if let Some(ps_tid) = self.prompt_suggestion_thread_id.clone() {
             let _ = self.subscribe_prompt_suggestion(&ps_tid);
+        }
+        let auth_instances: Vec<String> = self.provider_auth_subs.keys().cloned().collect();
+        self.provider_auth_subs.clear();
+        for iid in auth_instances {
+            let _ = self.subscribe_provider_auth(&iid);
         }
         self.resend_outbox();
     }

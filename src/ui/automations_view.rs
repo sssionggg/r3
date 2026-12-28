@@ -553,13 +553,15 @@ fn access_field(s: &AppState, k: &Kit) -> El {
 
 fn thread_and_send_mode_field(s: &AppState, k: &Kit) -> Option<El> {
     let form = &s.new_task;
-    let show_thread_mode = s.environment.capabilities.scheduled_task_thread_modes == Some(true)
-        || form.thread_mode.is_some()
+    let can_pick_thread_mode = !s.connection.is_live()
+        || s.environment.capabilities.scheduled_task_thread_modes == Some(true)
         || form
             .editing
             .as_deref()
-            .is_some_and(|t| t.thread_mode.is_some() || t.thread_id.is_some())
-        || !s.connection.is_live();
+            .is_some_and(|t| t.thread_mode.is_some());
+    let has_legacy_bound_thread = !can_pick_thread_mode
+        && form.editing.as_deref().is_some_and(|t| t.thread_id.is_some());
+    let show_thread_mode = can_pick_thread_mode || has_legacy_bound_thread;
     let show_send_mode = s.new_task_thread_mode() == "continue"
         && (s.environment.capabilities.scheduled_task_send_mode == Some(true)
             || form.send_mode.is_some()
@@ -570,7 +572,7 @@ fn thread_and_send_mode_field(s: &AppState, k: &Kit) -> Option<El> {
     }
 
     let mut group = row().w_full().gap(16.0).items_start().flex_wrap();
-    if show_thread_mode {
+    if can_pick_thread_mode {
         let picked = match s.new_task_thread_mode() {
             "continue" => "continue",
             "fresh_session" => "fresh_session",
@@ -608,6 +610,31 @@ fn thread_and_send_mode_field(s: &AppState, k: &Kit) -> Option<El> {
         group = group.child(
             labelled("Thread mode", col().gap(5.0).child(picker_row).child(note(desc, k)), k)
                 .shrink(),
+        );
+    } else if has_legacy_bound_thread {
+        let mut legacy_row = row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(meta_text("Continues bound thread", k));
+        if s.edited_task_bound_thread_id().is_some() {
+            legacy_row = legacy_row.child(
+                small_button("sched-unbind-thread", "Unbind thread", ButtonVariant::Outline)
+                    .disabled(form.saving)
+                    .on_press(|s: &mut AppState| s.new_task.unbind_thread = true)
+                    .build(k),
+            );
+        }
+        group = group.child(
+            labelled(
+                "Thread mode",
+                col()
+                    .gap(5.0)
+                    .child(legacy_row)
+                    .child(note("This server continues the bound thread on each run.", k)),
+                k,
+            )
+            .shrink(),
         );
     }
 
@@ -1094,6 +1121,8 @@ fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
         return container;
     }
 
+    let solid_k = solid(k);
+    let sc = &solid_k.c;
     let tid_ref = task.id.clone();
     let mut panel = col()
         .key(format!("sched-deliveries/{}", task.id))
@@ -1101,9 +1130,9 @@ fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
         .px(12.0)
         .py(10.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_02.alpha(0.5))
-        .border(1.0, c.border_weak)
+        .radius(solid_k.radius.md)
+        .fill(sc.layer_02.alpha(0.5))
+        .border(1.0, sc.border_weak)
         .child(
             row()
                 .w_full()
@@ -1111,8 +1140,8 @@ fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
                 .center_y()
                 .child(
                     text("Recent webhook deliveries")
-                        .font(k.ty.small_medium)
-                        .color(c.text_strong),
+                        .font(solid_k.ty.small_medium)
+                        .color(sc.text_strong),
                 )
                 .child(el().grow(1.0))
                 .child(
@@ -1123,7 +1152,7 @@ fn webhook_section(s: &AppState, task: &ScheduledTaskSummary, k: &Kit) -> El {
                     )
                     .disabled(s.webhook_deliveries_loading)
                     .on_press(move |s: &mut AppState| s.refresh_webhook_deliveries(tid_ref.clone()))
-                    .build(k),
+                    .build(&solid_k),
                 ),
         );
 
@@ -1493,11 +1522,12 @@ fn feed_note(s: &AppState, feed: &FeedState, loading: &str, offline: &str, empty
 
 /// Inline editor panel for workflow definition files (`workflows.getDefinition` / save / delete).
 fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
-    let c = &k.c;
-    let fk = field_kit(k);
     let solid_k = solid(k);
+    let c = &solid_k.c;
+    let fk = field_kit(&solid_k);
     let defs_state = &s.workflow_defs;
-    let can_operate = s.can("orchestration:operate");
+    let can_read = !s.connection.is_live() || s.can("filesystem:read");
+    let can_edit = s.can("terminal:operate");
     let busy = defs_state.saving || defs_state.deleting;
 
     let mut panel = col()
@@ -1506,7 +1536,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
         .px(16.0)
         .py(14.0)
         .gap(10.0)
-        .radius(k.radius.lg)
+        .radius(solid_k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_base);
 
@@ -1517,7 +1547,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
         .center_y()
         .child(
             text("Workflow definitions")
-                .font(k.ty.ui_medium)
+                .font(solid_k.ty.ui_medium)
                 .color(c.text_strong),
         );
     if let Some(defs) = &defs_state.data
@@ -1525,7 +1555,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
     {
         hdr = hdr.child(
             text(defs.directory.clone())
-                .font(k.ty.mono)
+                .font(solid_k.ty.mono)
                 .color(c.text_faint)
                 .shrink()
                 .truncate(),
@@ -1537,9 +1567,9 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
             if defs_state.loading { "Loading…" } else { "Reload" },
             ButtonVariant::Ghost,
         )
-        .disabled(defs_state.loading || busy)
+        .disabled(!can_read || defs_state.loading || busy)
         .on_press(|s: &mut AppState| s.load_workflow_definitions())
-        .build(k),
+        .build(&solid_k),
     );
     panel = panel.child(hdr);
 
@@ -1547,19 +1577,19 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
         panel = panel.child(
             text(err.clone())
                 .key("wf-def-error")
-                .font(k.ty.small)
+                .font(solid_k.ty.small)
                 .color(c.danger.fg)
                 .wrap(),
         );
     }
 
     if defs_state.loading && defs_state.data.is_none() {
-        return panel.child(meta_text("Loading workflow definitions…", k).key("wf-def-loading"));
+        return panel.child(meta_text("Loading workflow definitions…", &solid_k).key("wf-def-loading"));
     }
 
     let Some(defs) = &defs_state.data else {
         return panel.child(
-            meta_text("No workflow definition folder is configured on this server.", k)
+            meta_text("No workflow definition folder is configured on this server.", &solid_k)
                 .key("wf-def-unconfigured"),
         );
     };
@@ -1568,7 +1598,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
         panel = panel.child(
             text(prob.to_owned())
                 .key("wf-def-global-problem")
-                .font(k.ty.small)
+                .font(solid_k.ty.small)
                 .color(c.warning.fg)
                 .wrap(),
         );
@@ -1591,7 +1621,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
             )
             .disabled(busy)
             .on_press(move |s: &mut AppState| s.select_workflow_definition_file(fname.clone()))
-            .build(k),
+            .build(&solid_k),
         );
     }
     if let Some(sel) = defs_state.selected_file.as_deref()
@@ -1599,7 +1629,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
     {
         file_bar = file_bar.child(
             small_button(format!("wf-def-file/{sel}"), format!("{sel} (new)"), ButtonVariant::Contrast)
-                .build(k),
+                .build(&solid_k),
         );
     }
     if !defs.single {
@@ -1609,7 +1639,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                     .width(Some(150.0))
                     .label("New definition file name")
                     .placeholder("triage.ts")
-                    .disabled(!can_operate || busy)
+                    .disabled(!can_edit || busy)
                     .on_edit(|s: &mut AppState| &mut s.workflow_defs.new_file_name)
                     .on_submit(|s: &mut AppState, _| s.create_workflow_definition_file())
                     .build(&fk)
@@ -1617,9 +1647,9 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
             )
             .child(
                 small_button("wf-def-create", "New file", ButtonVariant::Outline)
-                    .disabled(!can_operate || busy)
+                    .disabled(!can_edit || busy)
                     .on_press(|s: &mut AppState| s.create_workflow_definition_file())
-                    .build(k),
+                    .build(&solid_k),
             );
     }
     panel = panel.child(file_bar);
@@ -1630,7 +1660,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
             && !entry.workflows.is_empty()
         {
             panel = panel.child(
-                meta_text(format!("Defines: {}", entry.workflows.join(", ")), k)
+                meta_text(format!("Defines: {}", entry.workflows.join(", ")), &solid_k)
                     .key("wf-def-defines"),
             );
         }
@@ -1642,7 +1672,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                 .placeholder("Write workflow definition code…")
                 .auto_grow(8, 22)
                 .return_inserts_newline(true)
-                .disabled(!can_operate || busy)
+                .disabled(!can_edit || busy)
                 .on_edit(|s: &mut AppState| &mut s.workflow_defs.editor)
                 .build(&fk)
                 .key("wf-def-editor")
@@ -1663,7 +1693,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                 .px(10.0)
                 .py(8.0)
                 .gap(4.0)
-                .radius(k.radius.sm)
+                .radius(solid_k.radius.sm)
                 .fill(c.danger.fg.alpha(0.08))
                 .border(1.0, c.danger.fg.alpha(0.3));
             for p in all_problems {
@@ -1675,7 +1705,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                 };
                 probs = probs.child(
                     text(format!("{prefix}{}", p.message))
-                        .font(k.ty.small)
+                        .font(solid_k.ty.small)
                         .color(c.danger.fg)
                         .wrap(),
                 );
@@ -1687,7 +1717,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
         let del_name = sel_name.clone();
         let mut actions = row().key("wf-def-actions").w_full().gap(8.0).center_y();
         if defs_state.is_dirty() && !busy {
-            actions = actions.child(meta_text("Unsaved changes", k));
+            actions = actions.child(meta_text("Unsaved changes", &solid_k));
         }
         actions = actions.child(el().grow(1.0));
         if !defs.single && exists_on_server {
@@ -1697,7 +1727,7 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                     if defs_state.deleting { "Deleting…" } else { "Delete file" },
                     ButtonVariant::Outline,
                 )
-                .disabled(!can_operate || busy)
+                .disabled(!can_edit || busy)
                 .on_press(move |s: &mut AppState| s.delete_workflow_definition(del_name.clone()))
                 .build(&solid_k),
             );
@@ -1708,14 +1738,14 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
                 if defs_state.saving { "Saving…" } else { "Save definition" },
                 ButtonVariant::Contrast,
             )
-            .disabled(!can_operate || busy)
+            .disabled(!can_edit || busy)
             .on_press(|s: &mut AppState| s.save_workflow_definition())
             .build(&solid_k),
         );
         panel = panel.child(actions);
     } else {
         panel = panel.child(
-            meta_text("No workflow definition files yet. Create one above to begin.", k)
+            meta_text("No workflow definition files yet. Create one above to begin.", &solid_k)
                 .key("wf-def-empty"),
         );
     }

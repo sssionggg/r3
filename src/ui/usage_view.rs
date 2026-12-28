@@ -1190,7 +1190,7 @@ pub fn usage_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         }
     }
 
-    let show_wrapped = !s.connection.is_live()
+    let show_wrapped = s.bridge.is_none()
         || s.environment.capabilities.wrapped_history == Some(true)
         || s.wrapped_history.is_some();
     header = header

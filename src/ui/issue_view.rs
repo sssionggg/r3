@@ -225,6 +225,7 @@ fn actions(s: &AppState, issue: &IssueEntry, view: &IssueView, can_operate: bool
             k,
         ))
         .children(next_state.map(|(_, label)| {
+            let solid_k = crate::ui::custom::kit::solid(k);
             Button::new(if state_busy {
                 "Updating…".to_owned()
             } else {
@@ -234,7 +235,7 @@ fn actions(s: &AppState, issue: &IssueEntry, view: &IssueView, can_operate: bool
             .variant(ButtonVariant::Outline)
             .disabled(any_busy)
             .on_press(AppState::toggle_open_issue_state)
-            .build(k)
+            .build(&solid_k)
             .key("issue-toggle-state")
         }))
         .children(can_link_active.then(|| {
@@ -525,8 +526,10 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
             .as_deref()
             .is_some_and(|b| b == format!("comment:{}", view.key));
         let busy = s.issue_action_busy.is_some();
+        let solid_k = crate::ui::custom::kit::solid(k);
+        let sc = &solid_k.c;
         out = out.child(
-            card(k)
+            card(&solid_k)
                 .key("issue-comment-box")
                 .gap(8.0)
                 .child(
@@ -534,14 +537,14 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
                         .w_full()
                         .px(10.0)
                         .py(7.0)
-                        .radius(k.radius.md)
-                        .fill(c.bg_base)
+                        .radius(solid_k.radius.md)
+                        .fill(sc.bg_base)
                         .border(
                             1.0,
                             if s.issue_comment.focused {
-                                c.border_focus
+                                sc.border_focus
                             } else {
-                                c.border_base
+                                sc.border_base
                             },
                         )
                         .opacity(if sending { 0.6 } else { 1.0 })
@@ -555,7 +558,7 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
                                 .return_inserts_newline(true)
                                 .on_edit(|s: &mut AppState| &mut s.issue_comment)
                                 .on_submit(|s: &mut AppState, _: &mut Tx| s.send_issue_comment())
-                                .build(k)
+                                .build(&solid_k)
                                 .grow(1.0)
                                 .key("issue-comment-input"),
                         ),
@@ -568,8 +571,8 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
                         .child(
                             text("⌘↩ to comment")
                                 .grow(1.0)
-                                .font(meta_font(k))
-                                .color(c.text_faint),
+                                .font(meta_font(&solid_k))
+                                .color(sc.text_faint),
                         )
                         .child(
                             small_button(
@@ -579,7 +582,7 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
                             )
                             .disabled(busy || s.issue_comment.text.trim().is_empty())
                             .on_press(AppState::send_issue_comment)
-                            .build(k),
+                            .build(&solid_k),
                         ),
                 ),
         );

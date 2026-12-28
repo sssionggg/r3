@@ -1351,9 +1351,11 @@ pub(crate) fn render_overview(
     // Top-level PR comment box (`pullRequests.comment`)
     if let Some(detail) = view.detail.as_ref() {
         let perms = detail.viewer_permissions.as_ref();
-        let can_comment = s.can("orchestration:operate")
+        let can_comment = s.can("source-control:write")
             && perms.is_none_or(|p| p.comment != Some(false));
         if can_comment {
+            let solid_k = crate::ui::custom::kit::solid(k);
+            let sc = &solid_k.c;
             let sending = view.action_busy.as_deref() == Some("comment:pr");
             let busy = view.action_busy.is_some();
             body = body.child(
@@ -1363,22 +1365,22 @@ pub(crate) fn render_overview(
                     .px(12.0)
                     .py(12.0)
                     .gap(8.0)
-                    .radius(k.radius.md)
-                    .fill(c.layer_01)
-                    .border(1.0, c.border_weak)
+                    .radius(solid_k.radius.md)
+                    .fill(sc.layer_01)
+                    .border(1.0, sc.border_weak)
                     .child(
                         row()
                             .w_full()
                             .px(10.0)
                             .py(7.0)
-                            .radius(k.radius.md)
-                            .fill(c.bg_base)
+                            .radius(solid_k.radius.md)
+                            .fill(sc.bg_base)
                             .border(
                                 1.0,
                                 if s.pr_comment.focused {
-                                    c.border_focus
+                                    sc.border_focus
                                 } else {
-                                    c.border_base
+                                    sc.border_base
                                 },
                             )
                             .opacity(if sending { 0.6 } else { 1.0 })
@@ -1392,7 +1394,7 @@ pub(crate) fn render_overview(
                                     .return_inserts_newline(true)
                                     .on_edit(|s: &mut AppState| &mut s.pr_comment)
                                     .on_submit(|s: &mut AppState, _: &mut Tx| s.send_pr_comment())
-                                    .build(k)
+                                    .build(&solid_k)
                                     .grow(1.0)
                                     .key("pr-comment-input"),
                             ),
@@ -1405,8 +1407,8 @@ pub(crate) fn render_overview(
                             .child(
                                 text("⌘↩ to comment")
                                     .grow(1.0)
-                                    .font(meta_font(k))
-                                    .color(c.text_faint),
+                                    .font(meta_font(&solid_k))
+                                    .color(sc.text_faint),
                             )
                             .child(
                                 small_button(
@@ -1416,7 +1418,7 @@ pub(crate) fn render_overview(
                                 )
                                 .disabled(busy || s.pr_comment.text.trim().is_empty())
                                 .on_press(|s: &mut AppState| s.send_pr_comment())
-                                .build(k),
+                                .build(&solid_k),
                             ),
                     ),
             );

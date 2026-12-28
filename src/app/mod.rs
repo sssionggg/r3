@@ -306,17 +306,23 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// Server `settings.fastWorktreeCheckout` flag (gates `vcs.createWorktree` `ahead: true`).
     pub fast_worktree_checkout: bool,
     pub server_settings: crate::protocol::ServerRuntimeSettings,
+    pub confirmed_server_settings: Option<crate::protocol::ServerRuntimeSettings>,
     pub updating_providers: HashSet<String>,
     pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
     pub provider_auth_busy: HashSet<String>,
+    pub opened_provider_auth_flows: HashSet<String>,
     pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
     pub server_release_checking: bool,
     pub server_updating: bool,
     pub storage_cleanup_running: bool,
     pub last_storage_cleanup: Option<crate::protocol::StorageCleanupReport>,
+    pub db_storage: Option<crate::protocol::DatabaseStorageStatus>,
+    pub db_storage_loading: bool,
+    pub confirming_db_reclaim: bool,
     pub db_reclaiming: bool,
     pub thread_agent_tools: HashMap<String, crate::protocol::AgentToolsList>,
     pub thread_agent_tools_loading: HashSet<String>,
+    pub thread_agent_tools_reload_pending: HashSet<String>,
     pub thread_tool_overrides_saving: HashSet<String>,
     pub model_capability_profiles: crate::tracked::TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub projects: crate::tracked::TrackedVec<ProjectShell>,
@@ -371,6 +377,11 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub older_settled_loading: bool,
     pub older_settled_exhausted: bool,
     pub older_settled_error: Option<String>,
+    /// Explicit paging frontier `(before_settled_at, before_thread_id)` advancing only from paged
+    /// responses so ancient pinned/snoozed threads in the shell snapshot cannot poison paging.
+    pub older_settled_cursor: Option<(String, Option<String>)>,
+    /// Project scope (`scoped_project_id`) that `older_settled_cursor` & `older_settled_exhausted` apply to.
+    pub older_settled_cursor_scope: Option<String>,
     pub archived_shelf_open: bool,
 
     pub active_tab: WorkspaceTab,
@@ -896,6 +907,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub worktree_setups: HashMap<String, crate::protocol::WorktreeSetupSnapshot>,
     /// Live prompt suggestions per thread (`orchestration.subscribePromptSuggestion`).
     pub prompt_suggestions: HashMap<String, crate::protocol::PromptSuggestion>,
+    /// Dismissed/accepted suggestion run IDs per thread so replayed or re-entered threads stay quiet.
+    pub dismissed_prompt_suggestions: HashMap<String, String>,
     /// Last thread id requested via `SubscribePromptSuggestion` for the focused session.
     pub(super) prompt_suggestion_subscribed_thread: Option<String>,
     pub activity_expanded: bool,
@@ -909,6 +922,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     quit_keys: Option<std::sync::mpsc::Receiver<(QuitKey, Instant)>>,
     // Native OS integrations: focus/Dock badge, wake/network recovery, pop-out windows
     pub window_focused: bool = true,
+    pub main_window_hidden: bool,
     pub focused_popout_windows: HashSet<String>,
     pub last_applied_dock_badge: Option<u32>,
     pub last_network_online: Option<bool>,
@@ -2121,7 +2135,9 @@ impl AppState {
         self.active_run_ids.clear();
         self.worktree_setups.clear();
         self.prompt_suggestions.clear();
+        self.dismissed_prompt_suggestions.clear();
         self.prompt_suggestion_subscribed_thread = None;
+        self.mermaid_source_blocks.clear();
         self.wrapped_history = None;
         self.wrapped_loading = false;
         self.wrapped_error = None;
@@ -2178,7 +2194,7 @@ impl AppState {
         self.issues.clear();
         self.reset_pr_refreshes();
         self.pr_follow = Default::default();
-        self.reset_automations();
+        self.reset_automations(same_environment);
         if same_environment {
             self.reset_recaps_on_reconnect();
         } else {
@@ -2196,21 +2212,30 @@ impl AppState {
         self.older_settled_loading = false;
         self.older_settled_exhausted = false;
         self.older_settled_error = None;
+        self.older_settled_cursor = None;
+        self.older_settled_cursor_scope = None;
         self.thread_handoff_dialog = None;
         self.adopting_handoff_threads.clear();
         self.cancelling_handoff_threads.clear();
+        self.fast_worktree_checkout = false;
         self.server_settings = crate::protocol::ServerRuntimeSettings::default();
+        self.confirmed_server_settings = None;
         self.updating_providers.clear();
         self.provider_auth_states.clear();
         self.provider_auth_busy.clear();
+        self.opened_provider_auth_flows.clear();
         self.latest_server_release = None;
         self.server_release_checking = false;
         self.server_updating = false;
         self.storage_cleanup_running = false;
         self.last_storage_cleanup = None;
+        self.db_storage = None;
+        self.db_storage_loading = false;
+        self.confirming_db_reclaim = false;
         self.db_reclaiming = false;
         self.thread_agent_tools.clear();
         self.thread_agent_tools_loading.clear();
+        self.thread_agent_tools_reload_pending.clear();
         self.thread_tool_overrides_saving.clear();
         self.reset_thread_find_server_state();
         self.direct_endpoints.clear();
@@ -2818,6 +2843,7 @@ impl AppState {
             }
         }
 
+        let pr_guide_dirty = self.poll_active_pr_review_guide(tx);
         if !any_active {
             // Keep relative ages fresh when the app wakes for user/network activity without
             // scheduling background wakeups while completely idle.
@@ -2825,7 +2851,7 @@ impl AppState {
                 self.last_working_tick_sec = now_secs;
                 return true;
             }
-            return false;
+            return pr_guide_dirty;
         }
 
         let delay = if needs_1hz {
@@ -2856,7 +2882,7 @@ impl AppState {
         if changed {
             self.last_working_tick_sec = now_secs;
         }
-        changed
+        changed || pr_guide_dirty
     }
 
     pub fn poll_banners(&mut self) -> bool {
@@ -2994,6 +3020,7 @@ impl AppState {
     pub fn handle_window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         if focused {
+            self.main_window_hidden = false;
             self.see_threads_on_screen();
             // The user may have been in System Settings.
             self.alerts.ask_permission_state();
@@ -3044,13 +3071,15 @@ impl AppState {
     }
 
     pub fn handle_reopen(&mut self, has_visible: bool, tx: &mut rune::Tx) -> bool {
+        let was_hidden = std::mem::take(&mut self.main_window_hidden);
         self.window_focused = true;
         self.sync_dock_badge();
-        if has_visible {
+        if has_visible && !was_hidden {
             tx.focus_window("main");
             true
         } else {
-            // Returning false lets Rune restore and activate the hidden/closed main window.
+            // Returning false lets Rune restore and activate the hidden/closed main window
+            // (even when secondary popout windows are still open).
             false
         }
     }
@@ -3067,16 +3096,36 @@ impl AppState {
     }
 
     /// Intercepts user window close (red traffic light / ⌘W / Alt+F4). When `keep_running_in_tray`
-    /// is enabled, lets Rune close/hide the window while keeping the app running in the tray;
-    /// otherwise quits the app cleanly.
+    /// is enabled and a tray icon is available, lets Rune close/hide the window while keeping the
+    /// app running in the tray; otherwise routes through `request_quit()` so unsaved-work and
+    /// quit-confirmation guards still run.
     pub fn handle_close_request(&mut self, tx: &mut rune::Tx) -> rune::CloseResponse {
         if self.persisted.keep_running_in_tray {
-            self.window_focused = false;
             self.sync_tray_icon();
-            rune::CloseResponse::Close
-        } else {
+            if cfg!(test) || self.tray_icon.is_some() {
+                self.window_focused = false;
+                self.main_window_hidden = true;
+                return rune::CloseResponse::Close;
+            }
+        }
+        tx.request_quit();
+        rune::CloseResponse::Defer
+    }
+
+    /// Handles "Quit r3" from the system tray menu: exits directly when nothing unsaved would be
+    /// lost (so a hidden tray window isn't trapped behind `QuitHold`), or opens the main window
+    /// first and requests a guarded quit so any unsaved-work warning is visible.
+    pub fn handle_tray_quit(&mut self, tx: &mut rune::Tx) {
+        if self.unsaved_work_items(false).is_empty() {
             tx.quit();
-            rune::CloseResponse::Close
+        } else {
+            if self.main_window_hidden {
+                self.main_window_hidden = false;
+                if let Some(handle) = self.app_handle.as_ref() {
+                    handle.open();
+                }
+            }
+            tx.request_quit();
         }
     }
 
@@ -3104,10 +3153,13 @@ impl AppState {
                 rune::TrayItem::Separator,
                 rune::TrayItem::action("quit", "Quit r3"),
             ]);
+        let handle_for_tray = handle.clone();
         if let Ok(tray) = rune::Tray::new(spec, move |ev| match ev {
-            rune::TrayEvent::Activate { .. } => handle.open(),
-            rune::TrayEvent::Menu(id) if id == "open" => handle.open(),
-            rune::TrayEvent::Menu(id) if id == "quit" => handle.request_quit(),
+            rune::TrayEvent::Activate { .. } => handle_for_tray.open(),
+            rune::TrayEvent::Menu(id) if id == "open" => handle_for_tray.open(),
+            rune::TrayEvent::Menu(id) if id == "quit" => {
+                handle_for_tray.update(|s: &mut AppState, tx| s.handle_tray_quit(tx));
+            }
             _ => {}
         }) {
             self.tray_icon = Some(tray);

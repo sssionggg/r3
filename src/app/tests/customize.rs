@@ -91,6 +91,7 @@ pub(super) fn answer(state: &mut AppState, thread: &str, id: &str, text: &str, s
         text: text.to_owned(),
         streaming,
         timestamp: "now".to_owned(),
+        meta: None,
     };
     match at {
         Some(at) => items[at] = reply,

@@ -1178,6 +1178,7 @@ pub(super) fn render_timeline_item_content(
             text: body,
             streaming,
             timestamp,
+            ..
         } => {
             // Real T3 Code assistant message: borderless Markdown prose + interactive fenced code blocks,
             // plus selectable text quote-toolbar and hover timestamp / Copy / Quote / Side Chat actions.

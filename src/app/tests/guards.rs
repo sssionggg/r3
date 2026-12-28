@@ -1902,7 +1902,7 @@ fn move_thread_workspace_and_worktree_ahead_and_branding() {
     // Upstream provider/editor display branding sync.
     assert_eq!(crate::ui::theme::provider_display_name("githubCopilot"), "GitHub Copilot");
     assert_eq!(crate::ui::theme::provider_display_name("cursor"), "Grok Build");
-    assert_eq!(crate::protocol::editor_display_label("cursor"), "Grok Build");
+    assert_eq!(crate::protocol::editor_display_label("cursor"), "Cursor");
 }
 
 #[test]
@@ -1923,6 +1923,7 @@ fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
             text: "Launched two subagents and waiting for both.".into(),
             streaming: false,
             timestamp: "2026-12-26T10:00:05Z".into(),
+            meta: None,
         },
         TimelineItem::Notice {
             id: "n1".into(),
@@ -1938,6 +1939,7 @@ fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
             text: "Subagent 1 finished, still waiting on subagent 2.".into(),
             streaming: false,
             timestamp: "2026-12-26T10:01:00Z".into(),
+            meta: None,
         },
         TimelineItem::Notice {
             id: "n2".into(),
@@ -1953,6 +1955,7 @@ fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
             text: "Both subagents finished and all checks pass.".into(),
             streaming: false,
             timestamp: "2026-12-26T10:02:00Z".into(),
+            meta: None,
         },
     ];
     let mask = crate::ui::timeline::select_folded_background_update_mask(&turn[1..]);

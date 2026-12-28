@@ -10,7 +10,8 @@ use super::browser_stream::{BrowserWatch, PageEvent};
 use crate::local_server::DiscoveredLocalServer;
 use crate::ssh::{ActiveSshTunnelInfo, DiscoveredSshHost, SshTunnelTarget};
 use crate::protocol::{
-    AgentToolsList, BranchCommits, BrowserNews, BrowserTab, BrowserTabList, DiffScope, LocalSite,
+    AgentToolsList, BranchCommits, BrowserNews, BrowserTab, BrowserTabList, DatabaseStorageStatus,
+    DiffScope, LocalSite,
     AuthAccessSnapshot, AuthClientSession, AuthPairingCredentialResult, AuthPairingLink,
     AuthSessionState, CachedThreadPage, ChatAttachmentSummary, CommandOutputFrame,
     EnvironmentDescriptor,
@@ -470,6 +471,8 @@ pub enum ClientCommand {
         dark: bool,
     },
     RefreshProviders,
+    /// Unconditionally fetches authoritative `server.getConfig` (e.g. to reconcile a failed settings patch).
+    RefreshServerConfig,
     UpdateServerSettings {
         patch: Box<Value>,
         notice: Option<String>,
@@ -480,6 +483,13 @@ pub enum ClientCommand {
         target_version: Option<String>,
     },
     ProviderAuthStart {
+        instance_id: String,
+    },
+    ProviderAuthCancel {
+        instance_id: String,
+        flow_id: String,
+    },
+    ProviderAuthUnsubscribe {
         instance_id: String,
     },
     ProviderAuthLogout {
@@ -493,6 +503,7 @@ pub enum ClientCommand {
         target_database_migration: Option<i64>,
     },
     RunStorageCleanup,
+    LoadDatabaseStorage,
     ReclaimDatabaseSpace,
     LoadAgentTools {
         thread_id: String,
@@ -1055,12 +1066,14 @@ pub enum ClientCommand {
         host: Option<String>,
         repository: String,
         number: u64,
+        head_generation: u64,
     },
     SetPullRequestFilesViewed {
         project_id: String,
         host: Option<String>,
         repository: String,
         number: u64,
+        head_generation: u64,
         files: Vec<(String, bool)>,
     },
     CommentOnPullRequest {
@@ -1075,12 +1088,14 @@ pub enum ClientCommand {
         host: Option<String>,
         repository: String,
         number: u64,
+        head_generation: u64,
     },
     GeneratePullRequestReviewGuide {
         project_id: String,
         host: Option<String>,
         repository: String,
         number: u64,
+        head_generation: u64,
     },
     LoadPullRequestArtifacts {
         project_id: String,
@@ -1089,6 +1104,7 @@ pub enum ClientCommand {
         number: u64,
         page: u32,
         head_sha: Option<String>,
+        head_generation: u64,
     },
     LoadThreadHistoryPage {
         thread_id: String,
@@ -1098,6 +1114,7 @@ pub enum ClientCommand {
         query: String,
         project_ids: Option<Vec<String>>,
         environment_label: Option<String>,
+        older_settled_before: Option<String>,
     },
     LoadIssues {
         state: String,
@@ -1274,6 +1291,7 @@ pub enum ClientEvent {
         result: Result<ServerSelfUpdateResult, String>,
     },
     StorageCleanupFinished(Result<Box<StorageCleanupReport>, String>),
+    DatabaseStorageLoaded(Result<Option<Box<DatabaseStorageStatus>>, String>),
     DatabaseSpaceReclaimed(Result<(), String>),
     AgentToolsLoaded {
         thread_id: String,
@@ -1484,6 +1502,9 @@ pub enum ClientEvent {
     PromptSuggestionUpdated {
         thread_id: String,
         suggestion: Option<PromptSuggestion>,
+    },
+    PromptSuggestionStreamEnded {
+        thread_id: String,
     },
     ThreadHistoryPageLoaded {
         thread_id: String,
@@ -1832,16 +1853,24 @@ pub enum ClientEvent {
     },
     PullRequestFilesViewedLoaded {
         key: String,
+        head_generation: u64,
         result: Result<Box<PullRequestFilesViewedResult>, String>,
     },
-    PullRequestFilesViewedSaved(Result<(), String>),
+    PullRequestFilesViewedSaved {
+        key: String,
+        head_generation: u64,
+        files: Vec<(String, bool)>,
+        result: Result<(), String>,
+    },
     PullRequestReviewGuideLoaded {
         key: String,
+        head_generation: u64,
         result: Result<Box<PullRequestReviewGuideResult>, String>,
     },
     PullRequestArtifactsLoaded {
         key: String,
         page: u32,
+        head_generation: u64,
         result: Result<Box<PullRequestArtifacts>, String>,
     },
     IssuesLoaded {

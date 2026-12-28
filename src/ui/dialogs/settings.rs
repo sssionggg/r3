@@ -1254,11 +1254,20 @@ pub(super) fn mount_settings(
                                 .wrap(),
                         );
                     }
-                    if let Some(url) = auth_st
-                        .authorization_url
-                        .as_deref()
-                        .filter(|u| !u.trim().is_empty())
+                    if let Some(crate::protocol::ProviderAuthInteraction::DeviceCode {
+                        user_code,
+                        ..
+                    }) = auth_st.interaction.as_ref()
+                        && !user_code.trim().is_empty()
                     {
+                        auth_line = auth_line.child(
+                            text(format!("Code: {user_code}"))
+                                .font(k.ty.mono)
+                                .color(c.text_strong),
+                        );
+                    }
+                    let auth_url = auth_st.effective_url();
+                    if let Some(url) = auth_url {
                         let url_open = url.to_owned();
                         auth_line = auth_line.child(
                             small_button(
@@ -1272,7 +1281,19 @@ pub(super) fn mount_settings(
                             .build(k),
                         );
                     }
-                    if note.is_some() || auth_st.authorization_url.is_some() {
+                    if auth_st.is_active() {
+                        let id_cancel = p.instance_id.clone();
+                        auth_line = auth_line.child(
+                            small_button(
+                                format!("settings-provider-auth-cancel/{}", p.instance_id),
+                                "Cancel",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_press(move |s: &mut AppState| s.cancel_provider_auth(&id_cancel))
+                            .build(k),
+                        );
+                    }
+                    if note.is_some() || auth_url.is_some() || auth_st.is_active() {
                         subtitle_lines.push(auth_line);
                     }
                 }
@@ -1497,10 +1518,7 @@ pub(super) fn mount_settings(
         SettingsTab::About => {
             let connected = !s.environment.server_version.trim().is_empty();
             let current_ver = s.environment.server_version.trim();
-            let newer_release = s
-                .latest_server_release
-                .as_ref()
-                .filter(|r| !r.version.trim().is_empty() && r.version.trim() != current_ver);
+            let newer_release = s.newer_server_release();
             let mut server_trailing = row().gap(8.0).center_y();
             if !current_ver.is_empty() {
                 server_trailing = server_trailing.child(meta_text(current_ver, k));
@@ -1521,7 +1539,7 @@ pub(super) fn mount_settings(
                     .build(k),
                 );
                 if let Some(release) = newer_release
-                    && s.environment.capabilities.server_self_update.is_some()
+                    && s.can_self_update_server()
                 {
                     server_trailing = server_trailing.child(
                         small_button(

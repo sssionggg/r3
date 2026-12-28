@@ -70,17 +70,22 @@ pub struct EnvironmentSessionData {
     pub default_models: DefaultModels,
     pub fast_worktree_checkout: bool,
     pub server_settings: crate::protocol::ServerRuntimeSettings,
+    pub confirmed_server_settings: Option<crate::protocol::ServerRuntimeSettings>,
     pub updating_providers: HashSet<String>,
     pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
     pub provider_auth_busy: HashSet<String>,
+    pub opened_provider_auth_flows: HashSet<String>,
     pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
     pub server_release_checking: bool,
     pub server_updating: bool,
     pub storage_cleanup_running: bool,
     pub last_storage_cleanup: Option<crate::protocol::StorageCleanupReport>,
+    pub db_storage: Option<crate::protocol::DatabaseStorageStatus>,
+    pub db_storage_loading: bool,
     pub db_reclaiming: bool,
     pub thread_agent_tools: HashMap<String, crate::protocol::AgentToolsList>,
     pub thread_agent_tools_loading: HashSet<String>,
+    pub thread_agent_tools_reload_pending: HashSet<String>,
     pub thread_tool_overrides_saving: HashSet<String>,
     pub model_capability_profiles: TrackedMap<String, Vec<ProviderOptionDescriptor>>,
     pub archived_threads: TrackedVec<ThreadShell>,
@@ -88,6 +93,8 @@ pub struct EnvironmentSessionData {
     pub older_settled_loading: bool,
     pub older_settled_exhausted: bool,
     pub older_settled_error: Option<String>,
+    pub older_settled_cursor: Option<(String, Option<String>)>,
+    pub older_settled_cursor_scope: Option<String>,
     pub timelines: TrackedMap<String, TrackedVec<TimelineItem>>,
     pub timeline_lru: VecDeque<String>,
     pub timeline_run_ids: HashMap<String, HashMap<String, String>>,
@@ -125,6 +132,7 @@ pub struct EnvironmentSessionData {
     pub force_stopping: HashSet<String>,
     pub worktree_setups: HashMap<String, WorktreeSetupSnapshot>,
     pub prompt_suggestions: HashMap<String, crate::protocol::PromptSuggestion>,
+    pub dismissed_prompt_suggestions: HashMap<String, String>,
     pub runtime_requests: RuntimeRequests,
     pub secret_inputs: HashMap<String, TextEdit>,
     pub secret_field_inputs: HashMap<(String, String), TextEdit>,
@@ -236,17 +244,22 @@ impl Default for EnvironmentSessionData {
             default_models: DefaultModels::default(),
             fast_worktree_checkout: false,
             server_settings: crate::protocol::ServerRuntimeSettings::default(),
+            confirmed_server_settings: None,
             updating_providers: HashSet::new(),
             provider_auth_states: HashMap::new(),
             provider_auth_busy: HashSet::new(),
+            opened_provider_auth_flows: HashSet::new(),
             latest_server_release: None,
             server_release_checking: false,
             server_updating: false,
             storage_cleanup_running: false,
             last_storage_cleanup: None,
+            db_storage: None,
+            db_storage_loading: false,
             db_reclaiming: false,
             thread_agent_tools: HashMap::new(),
             thread_agent_tools_loading: HashSet::new(),
+            thread_agent_tools_reload_pending: HashSet::new(),
             thread_tool_overrides_saving: HashSet::new(),
             model_capability_profiles: TrackedMap::default(),
             archived_threads: TrackedVec::default(),
@@ -254,6 +267,8 @@ impl Default for EnvironmentSessionData {
             older_settled_loading: false,
             older_settled_exhausted: false,
             older_settled_error: None,
+            older_settled_cursor: None,
+            older_settled_cursor_scope: None,
             timelines: TrackedMap::default(),
             timeline_lru: VecDeque::new(),
             timeline_run_ids: HashMap::new(),
@@ -291,6 +306,7 @@ impl Default for EnvironmentSessionData {
             force_stopping: HashSet::new(),
             worktree_setups: HashMap::new(),
             prompt_suggestions: HashMap::new(),
+            dismissed_prompt_suggestions: HashMap::new(),
             runtime_requests: RuntimeRequests::default(),
             secret_inputs: HashMap::new(),
             secret_field_inputs: HashMap::new(),
@@ -409,9 +425,13 @@ impl EnvironmentSessionData {
             losses.push("unsent drafts".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
+            || !self.pr_comment.text.trim().is_empty()
             || self.pr_reply_drafts.values().any(|e| !e.text.trim().is_empty())
         {
             losses.push("unsent pull request replies".to_owned());
+        }
+        if !self.issue_comment.text.trim().is_empty() {
+            losses.push("an unsent issue comment".to_owned());
         }
         if self.pr_reviews.has_unsent() {
             losses.push("an unsent pull request review".to_owned());
@@ -435,10 +455,11 @@ impl EnvironmentSessionData {
         if has_partial {
             losses.push("unsubmitted answers".to_owned());
         }
-        if self
-            .task_drafts
-            .iter()
-            .any(|(id, form)| id.is_some() && form.is_changed())
+        if self.workflow_defs.is_dirty()
+            || self
+                .task_drafts
+                .iter()
+                .any(|(id, form)| id.is_some() && form.is_changed())
         {
             losses.push("unsaved automation changes".to_owned());
         }
@@ -811,6 +832,13 @@ impl AppState {
         self.confirming_revoke_others = false;
         self.pending_delete = None;
         self.pending_rollback = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.error_banner_stop_thread = None;
+        self.confirming_db_reclaim = false;
+        self.mermaid_source_blocks.clear();
+        self.reset_thread_find_server_state();
         self.new_task_form_open = false;
         self.pending_open_scheduled_task = None;
         self.expanded_automation_messages.clear();
@@ -856,8 +884,13 @@ impl AppState {
         server.joined = self.connection.is_live();
 
         if let Some(bridge) = self.bridge.take() {
+            if self.prompt_suggestion_subscribed_thread.take().is_some() {
+                bridge.send(ClientCommand::SubscribePromptSuggestion { thread_id: None });
+            }
             bridge.send(ClientCommand::SetBackgroundMode(true));
             server.bridge = Some(bridge);
+        } else {
+            self.prompt_suggestion_subscribed_thread = None;
         }
 
         let live = server.live.as_mut();
@@ -884,17 +917,23 @@ impl AppState {
         live.default_models = std::mem::take(&mut self.default_models);
         live.fast_worktree_checkout = std::mem::take(&mut self.fast_worktree_checkout);
         live.server_settings = std::mem::take(&mut self.server_settings);
+        live.confirmed_server_settings = self.confirmed_server_settings.take();
         live.updating_providers = std::mem::take(&mut self.updating_providers);
         live.provider_auth_states = std::mem::take(&mut self.provider_auth_states);
         live.provider_auth_busy = std::mem::take(&mut self.provider_auth_busy);
+        live.opened_provider_auth_flows = std::mem::take(&mut self.opened_provider_auth_flows);
         live.latest_server_release = self.latest_server_release.take();
         live.server_release_checking = std::mem::take(&mut self.server_release_checking);
         live.server_updating = std::mem::take(&mut self.server_updating);
         live.storage_cleanup_running = std::mem::take(&mut self.storage_cleanup_running);
         live.last_storage_cleanup = self.last_storage_cleanup.take();
+        live.db_storage = self.db_storage.take();
+        live.db_storage_loading = std::mem::take(&mut self.db_storage_loading);
         live.db_reclaiming = std::mem::take(&mut self.db_reclaiming);
         live.thread_agent_tools = std::mem::take(&mut self.thread_agent_tools);
         live.thread_agent_tools_loading = std::mem::take(&mut self.thread_agent_tools_loading);
+        live.thread_agent_tools_reload_pending =
+            std::mem::take(&mut self.thread_agent_tools_reload_pending);
         live.thread_tool_overrides_saving = std::mem::take(&mut self.thread_tool_overrides_saving);
         live.model_capability_profiles = std::mem::take(&mut self.model_capability_profiles);
         live.archived_threads = std::mem::take(&mut self.archived_threads);
@@ -902,6 +941,8 @@ impl AppState {
         live.older_settled_loading = std::mem::take(&mut self.older_settled_loading);
         live.older_settled_exhausted = std::mem::take(&mut self.older_settled_exhausted);
         live.older_settled_error = self.older_settled_error.take();
+        live.older_settled_cursor = self.older_settled_cursor.take();
+        live.older_settled_cursor_scope = self.older_settled_cursor_scope.take();
         live.timelines = std::mem::take(&mut self.timelines);
         live.timeline_lru = std::mem::take(&mut self.timeline_lru);
         live.timeline_run_ids = std::mem::take(&mut self.timeline_run_ids);
@@ -939,7 +980,8 @@ impl AppState {
         live.force_stopping = std::mem::take(&mut self.force_stopping);
         live.worktree_setups = std::mem::take(&mut self.worktree_setups);
         live.prompt_suggestions = std::mem::take(&mut self.prompt_suggestions);
-        self.prompt_suggestion_subscribed_thread = None;
+        live.dismissed_prompt_suggestions =
+            std::mem::take(&mut self.dismissed_prompt_suggestions);
         live.runtime_requests = std::mem::take(&mut self.runtime_requests);
         live.secret_inputs = std::mem::take(&mut self.secret_inputs);
         live.secret_field_inputs = std::mem::take(&mut self.secret_field_inputs);
@@ -1061,6 +1103,13 @@ impl AppState {
         self.confirming_revoke_others = false;
         self.pending_delete = None;
         self.pending_rollback = None;
+        self.thread_handoff_dialog = None;
+        self.adopting_handoff_threads.clear();
+        self.cancelling_handoff_threads.clear();
+        self.error_banner_stop_thread = None;
+        self.confirming_db_reclaim = false;
+        self.mermaid_source_blocks.clear();
+        self.reset_thread_find_server_state();
         self.new_task_form_open = false;
         self.pending_open_scheduled_task = None;
         self.expanded_automation_messages.clear();
@@ -1092,17 +1141,23 @@ impl AppState {
         self.default_models = live.default_models;
         self.fast_worktree_checkout = live.fast_worktree_checkout;
         self.server_settings = live.server_settings;
+        self.confirmed_server_settings = live.confirmed_server_settings;
         self.updating_providers = live.updating_providers;
         self.provider_auth_states = live.provider_auth_states;
         self.provider_auth_busy = live.provider_auth_busy;
+        self.opened_provider_auth_flows = live.opened_provider_auth_flows;
         self.latest_server_release = live.latest_server_release;
         self.server_release_checking = live.server_release_checking;
         self.server_updating = live.server_updating;
         self.storage_cleanup_running = live.storage_cleanup_running;
         self.last_storage_cleanup = live.last_storage_cleanup;
+        self.db_storage = live.db_storage;
+        self.db_storage_loading = live.db_storage_loading;
+        self.confirming_db_reclaim = false;
         self.db_reclaiming = live.db_reclaiming;
         self.thread_agent_tools = live.thread_agent_tools;
         self.thread_agent_tools_loading = live.thread_agent_tools_loading;
+        self.thread_agent_tools_reload_pending = live.thread_agent_tools_reload_pending;
         self.thread_tool_overrides_saving = live.thread_tool_overrides_saving;
         self.model_capability_profiles = live.model_capability_profiles;
         self.projects = std::mem::take(&mut server.projects).into();
@@ -1112,6 +1167,8 @@ impl AppState {
         self.older_settled_loading = live.older_settled_loading;
         self.older_settled_exhausted = live.older_settled_exhausted;
         self.older_settled_error = live.older_settled_error;
+        self.older_settled_cursor = live.older_settled_cursor;
+        self.older_settled_cursor_scope = live.older_settled_cursor_scope;
         self.timelines = live.timelines;
         self.timeline_lru = live.timeline_lru;
         self.timeline_run_ids = live.timeline_run_ids;
@@ -1157,6 +1214,7 @@ impl AppState {
         self.force_stopping = live.force_stopping;
         self.worktree_setups = live.worktree_setups;
         self.prompt_suggestions = live.prompt_suggestions;
+        self.dismissed_prompt_suggestions = live.dismissed_prompt_suggestions;
         self.prompt_suggestion_subscribed_thread = None;
         self.runtime_requests = live.runtime_requests;
         self.secret_inputs = live.secret_inputs;

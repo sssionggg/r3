@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use rune::Image;
 use rune_kit::diff::{Annotation, DiffMode, DiffState, LineRef, Side};
@@ -430,12 +431,17 @@ pub struct OpenPullRequestView {
     pub diff: Option<PrDiffMeta>,
     pub diff_error: Option<String>,
     pub diff_state: DiffState,
+    /// Monotonic counter bumped whenever the PR head SHA changes or a manual refresh reloads head-scoped data.
+    pub head_generation: u64,
     pub viewed_files: HashSet<String>,
+    pub pending_viewed_overrides: HashMap<String, bool>,
     pub files_viewed_requested: bool,
     pub review_guide_requested: bool,
     pub review_guide_loading: bool,
     pub review_guide: Option<crate::protocol::PullRequestReviewGuideResult>,
     pub review_guide_error: Option<String>,
+    pub review_guide_next_poll: Option<Instant>,
+    pub review_guide_poll_attempts: u8,
     pub artifacts_requested: bool,
     pub artifacts_loading: bool,
     pub artifacts_page: u32,
@@ -483,12 +489,16 @@ impl OpenPullRequestView {
             diff: None,
             diff_error: None,
             diff_state: DiffState::new(Vec::new()),
+            head_generation: 0,
             viewed_files: HashSet::new(),
+            pending_viewed_overrides: HashMap::new(),
             files_viewed_requested: false,
             review_guide_requested: false,
             review_guide_loading: false,
             review_guide: None,
             review_guide_error: None,
+            review_guide_next_poll: None,
+            review_guide_poll_attempts: 0,
             artifacts_requested: false,
             artifacts_loading: false,
             artifacts_page: 0,
@@ -544,7 +554,25 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.pending_viewed_overrides.clear();
         self.files_viewed_requested = false;
+    }
+
+    pub(super) fn bump_head_generation(&mut self) {
+        self.head_generation = self.head_generation.wrapping_add(1);
+        self.pending_viewed_overrides.clear();
+        self.files_viewed_requested = false;
+        self.review_guide_requested = false;
+        self.review_guide_loading = false;
+        self.review_guide = None;
+        self.review_guide_error = None;
+        self.review_guide_next_poll = None;
+        self.review_guide_poll_attempts = 0;
+        self.artifacts_requested = false;
+        self.artifacts_loading = false;
+        self.artifacts_page = 0;
+        self.artifacts = None;
+        self.artifacts_error = None;
     }
 
     /// Drops parsed diff and activity buffers from an older background cached PR view while
@@ -555,11 +583,14 @@ impl OpenPullRequestView {
         self.diff_error = None;
         self.diff_state = DiffState::new(Vec::new());
         self.viewed_files.clear();
+        self.pending_viewed_overrides.clear();
         self.files_viewed_requested = false;
         self.review_guide = None;
         self.review_guide_requested = false;
         self.review_guide_loading = false;
         self.review_guide_error = None;
+        self.review_guide_next_poll = None;
+        self.review_guide_poll_attempts = 0;
         self.artifacts = None;
         self.artifacts_requested = false;
         self.artifacts_loading = false;

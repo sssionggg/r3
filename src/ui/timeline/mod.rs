@@ -91,6 +91,7 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             text,
             streaming,
             timestamp,
+            meta,
         } => {
             id.hash(h);
             message_id.hash(h);
@@ -98,6 +99,7 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             text.len().hash(h);
             streaming.hash(h);
             timestamp.hash(h);
+            meta.hash(h);
         }
         TimelineItem::Reasoning {
             id,
@@ -396,6 +398,7 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
     let has_expanded_auto = !s.expanded_automation_messages.is_empty();
     let has_steered = !s.steered_message_ids.is_empty();
     let has_wraps = !s.code_block_wrap_overrides.is_empty();
+    let has_mermaid_src = !s.mermaid_source_blocks.is_empty();
     let copied_code = s.copied_code_block.as_deref();
     let copied_msg = s.copied_message_id.as_deref();
     let flashed = s.flashed_item.as_ref().map(|(id, _)| id.as_str());
@@ -509,6 +512,17 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                     }
                     wx.hash(h);
                 }
+                if has_mermaid_src {
+                    let mut mx = 0u64;
+                    for bk in &s.mermaid_source_blocks {
+                        if bk.contains(id) || bk.contains(message_id.as_str()) {
+                            let mut mh = H::default();
+                            bk.hash(&mut mh);
+                            mx ^= mh.finish();
+                        }
+                    }
+                    mx.hash(h);
+                }
             }
             TimelineItem::AssistantMessage { message_id, .. } => {
                 if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
@@ -540,6 +554,17 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                     }
                     wx.hash(h);
                 }
+                if has_mermaid_src {
+                    let mut mx = 0u64;
+                    for bk in &s.mermaid_source_blocks {
+                        if bk.contains(id) || bk.contains(message_id.as_str()) {
+                            let mut mh = H::default();
+                            bk.hash(&mut mh);
+                            mx ^= mh.finish();
+                        }
+                    }
+                    mx.hash(h);
+                }
             }
             TimelineItem::ProposedPlan { .. } => {
                 if copied_msg == Some(id) {
@@ -563,6 +588,17 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                         }
                     }
                     wx.hash(h);
+                }
+                if has_mermaid_src {
+                    let mut mx = 0u64;
+                    for bk in &s.mermaid_source_blocks {
+                        if bk.contains(id) {
+                            let mut mh = H::default();
+                            bk.hash(&mut mh);
+                            mx ^= mh.finish();
+                        }
+                    }
+                    mx.hash(h);
                 }
             }
             TimelineItem::HtmlArtifact { attachment_id, .. } => {
@@ -641,6 +677,7 @@ pub(super) fn hash_timeline_interactive_state<H: Hasher + Default>(s: &AppState,
             w.hash(wh);
         },
     );
+    hash_str_set_xor(&s.mermaid_source_blocks, h);
     s.copied_code_block.hash(h);
     s.flashed_item.as_ref().map(|(id, _)| id).hash(h);
     s.copied_message_id.hash(h);
@@ -831,8 +868,9 @@ pub(crate) fn select_folded_background_update_mask(slice: &[TimelineItem]) -> Ve
             TimelineItem::AssistantMessage {
                 text,
                 streaming: false,
+                meta,
                 ..
-            } => {
+            } if !meta.as_deref().is_some_and(|m| m.is_async() || m.is_commentary()) => {
                 answered = true;
                 replied = true;
                 if in_wake_run && is_brief_background_update(text) {

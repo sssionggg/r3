@@ -12,6 +12,27 @@ use crate::protocol::{
     WorkflowDefinitionFile, WorkflowDefinitionFiles, WorkflowDefinitionProblem,
 };
 
+/// Validates a workflow definition filename against upstream
+/// `DEFINITION_FILE = /^[A-Za-z0-9_][\w.-]*\.(ts|mts|js|mjs)$/`.
+pub fn is_valid_workflow_definition_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_suffix(".ts")
+        .or_else(|| name.strip_suffix(".mts"))
+        .or_else(|| name.strip_suffix(".js"))
+        .or_else(|| name.strip_suffix(".mjs"))
+    else {
+        return false;
+    };
+    let mut bytes = stem.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// The longest a task can wait between runs: a year.
 const MAX_INTERVAL_MINUTES: u64 = 365 * 24 * 60;
 
@@ -263,6 +284,9 @@ pub struct WorkflowDefinitionsState {
     pub editor: TextEdit,
     pub new_file_name: TextEdit,
     pub save_problems: Vec<WorkflowDefinitionProblem>,
+    /// Exact `(name, source)` submitted by the in-flight `workflows.saveDefinition` RPC so a
+    /// concurrent file switch cannot corrupt cached baselines on completion.
+    pub pending_save_source: Option<(String, String)>,
 }
 
 impl WorkflowDefinitionsState {
@@ -522,7 +546,8 @@ impl AppState {
             self.new_task
                 .editing
                 .as_deref()
-                .map(|t| t.effective_send_mode())
+                .and_then(|t| t.send_mode.as_deref())
+                .filter(|m| !m.is_empty())
                 .unwrap_or("queue")
         })
     }
@@ -532,7 +557,8 @@ impl AppState {
             .new_task
             .editing
             .as_deref()
-            .map(|t| t.effective_send_mode())
+            .and_then(|t| t.send_mode.as_deref())
+            .filter(|m| !m.is_empty())
             .unwrap_or("queue");
         self.new_task.send_mode = (mode != default_mode).then(|| mode.to_owned());
     }
@@ -775,7 +801,14 @@ impl AppState {
         } else {
             Some(Some(trimmed_gate.to_owned()))
         };
-        let thread_mode = self.new_task.thread_mode.clone();
+        let thread_modes_supported = !self.connection.is_live()
+            || self.environment.capabilities.scheduled_task_thread_modes == Some(true)
+            || edited.is_some_and(|t| t.thread_mode.is_some());
+        let thread_mode = if thread_modes_supported {
+            self.new_task.thread_mode.clone()
+        } else {
+            None
+        };
         let send_mode = if self.new_task_thread_mode() == "continue" {
             self.new_task.send_mode.clone()
         } else {
@@ -1202,6 +1235,14 @@ impl AppState {
 
     pub fn load_workflow_definitions(&mut self) {
         if self.connection.is_live() {
+            if !self.can("filesystem:read") {
+                self.workflow_defs.loading = false;
+                self.workflow_defs.error = Some(
+                    "Your permissions on this server don’t allow reading workflow definitions."
+                        .to_owned(),
+                );
+                return;
+            }
             self.workflow_defs.loading = true;
             self.workflow_defs.error = None;
             let sent = self
@@ -1212,7 +1253,7 @@ impl AppState {
                 self.workflow_defs.loading = false;
                 self.workflow_defs.error = Some("Not connected to the server.".to_owned());
             }
-        } else {
+        } else if self.bridge.is_none() {
             let demo = WorkflowDefinitionFiles {
                 directory: "~/.t3/workflows".to_owned(),
                 single: false,
@@ -1227,10 +1268,16 @@ impl AppState {
                 problem: None,
             };
             self.finish_workflow_definitions_loaded(Ok(Box::new(demo)));
+        } else {
+            self.workflow_defs.loading = false;
+            self.workflow_defs.error = Some("Not connected to the server.".to_owned());
         }
     }
 
     pub fn select_workflow_definition_file(&mut self, name: String) {
+        if self.workflow_defs.selected_file.as_deref() == Some(name.as_str()) {
+            return;
+        }
         let source = self
             .workflow_defs
             .data
@@ -1245,14 +1292,23 @@ impl AppState {
     }
 
     pub fn create_workflow_definition_file(&mut self) {
+        if self.workflow_defs.data.as_ref().is_some_and(|d| d.single) {
+            self.workflow_defs.error =
+                Some("This server uses a single workflow definition file.".to_owned());
+            return;
+        }
         let name = self.workflow_defs.new_file_name.text.trim().to_owned();
         if name.is_empty() {
             self.workflow_defs.error = Some("Enter a file name, like triage.ts.".to_owned());
             return;
         }
-        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
-            self.workflow_defs.error =
-                Some("Use a file name inside the workflow definitions folder.".to_owned());
+        // Mirror upstream `DEFINITION_FILE = /^[A-Za-z0-9_][\w.-]*\.(ts|mts|js|mjs)$/`
+        // (`apps/server/src/workflows/WorkflowRuntime.ts:55`).
+        if !is_valid_workflow_definition_filename(&name) {
+            self.workflow_defs.error = Some(
+                "Use a file name like triage.ts (letters, digits, _, ., - ending in .ts, .mts, .js, or .mjs)."
+                    .to_owned(),
+            );
             return;
         }
         self.workflow_defs.new_file_name = TextEdit::new("");
@@ -1269,7 +1325,7 @@ impl AppState {
     }
 
     pub fn save_workflow_definition(&mut self) {
-        if !self.can("orchestration:operate")
+        if !self.can("terminal:operate")
             || self.workflow_defs.saving
             || self.workflow_defs.deleting
         {
@@ -1281,6 +1337,7 @@ impl AppState {
         let source = self.workflow_defs.editor.text.clone();
         if self.connection.is_live() {
             self.workflow_defs.saving = true;
+            self.workflow_defs.pending_save_source = Some((name.clone(), source.clone()));
             self.workflow_defs.error = None;
             let sent = self.bridge.as_ref().is_some_and(|b| {
                 b.try_send(ClientCommand::SaveWorkflowDefinition {
@@ -1290,10 +1347,11 @@ impl AppState {
             });
             if !sent {
                 self.workflow_defs.saving = false;
+                self.workflow_defs.pending_save_source = None;
                 self.workflow_defs.error =
                     Some("Not connected to the server. Try saving again.".to_owned());
             }
-        } else {
+        } else if self.bridge.is_none() {
             if let Some(defs) = self.workflow_defs.data.as_mut() {
                 if let Some(file) = defs.files.iter_mut().find(|f| f.name == name) {
                     file.source = source;
@@ -1309,11 +1367,14 @@ impl AppState {
             }
             self.workflow_defs.save_problems.clear();
             self.set_notice_banner(format!("Saved {name} (Demo)"));
+        } else {
+            self.workflow_defs.error =
+                Some("Not connected to the server. Try saving again.".to_owned());
         }
     }
 
     pub fn delete_workflow_definition(&mut self, name: String) {
-        if !self.can("orchestration:operate")
+        if !self.can("terminal:operate")
             || self.workflow_defs.saving
             || self.workflow_defs.deleting
         {
@@ -1334,7 +1395,7 @@ impl AppState {
                 self.workflow_defs.error =
                     Some("Not connected to the server. Try deleting again.".to_owned());
             }
-        } else {
+        } else if self.bridge.is_none() {
             if let Some(defs) = self.workflow_defs.data.as_mut() {
                 defs.files.retain(|f| f.name != name);
                 defs.revision += 1;
@@ -1348,6 +1409,9 @@ impl AppState {
                 }
             }
             self.set_notice_banner(format!("Deleted {name} (Demo)"));
+        } else {
+            self.workflow_defs.error =
+                Some("Not connected to the server. Try deleting again.".to_owned());
         }
     }
 
@@ -1360,9 +1424,16 @@ impl AppState {
             Ok(defs) => {
                 let was_dirty = self.workflow_defs.is_dirty();
                 let prev_selected = self.workflow_defs.selected_file.clone();
-                let next_selected = prev_selected
-                    .filter(|name| defs.files.iter().any(|f| &f.name == name))
-                    .or_else(|| defs.files.first().map(|f| f.name.clone()));
+                // Keep `prev_selected` while the editor has unsaved changes — even when it is a
+                // newly created file not yet on the server — so reloading never re-points Save at
+                // another file.
+                let next_selected = if was_dirty && prev_selected.is_some() {
+                    prev_selected
+                } else {
+                    prev_selected
+                        .filter(|name| defs.files.iter().any(|f| &f.name == name))
+                        .or_else(|| defs.files.first().map(|f| f.name.clone()))
+                };
                 if !was_dirty {
                     if let Some(ref sel) = next_selected
                         && let Some(file) = defs.files.iter().find(|f| &f.name == sel)
@@ -1388,12 +1459,29 @@ impl AppState {
         result: Result<WorkflowDefinitionChangeResult, String>,
     ) {
         self.workflow_defs.saving = false;
+        let saved_source = self
+            .workflow_defs
+            .pending_save_source
+            .take()
+            .filter(|(n, _)| n == &name)
+            .map(|(_, src)| src);
         match result {
+            Ok(res) if !res.changed => {
+                self.workflow_defs.save_problems = res.problems.clone();
+                let detail = res
+                    .problems
+                    .first()
+                    .map(|p| p.message.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| format!("The server refused to save {name}."));
+                self.workflow_defs.error = Some(detail);
+            }
             Ok(res) => {
                 self.workflow_defs.save_problems = res.problems.clone();
                 self.workflow_defs.error = None;
-                if let Some(defs) = self.workflow_defs.data.as_mut() {
-                    let source = self.workflow_defs.editor.text.clone();
+                if let Some(defs) = self.workflow_defs.data.as_mut()
+                    && let Some(source) = saved_source
+                {
                     if let Some(file) = defs.files.iter_mut().find(|f| f.name == name) {
                         file.source = source;
                     } else {
@@ -1431,6 +1519,16 @@ impl AppState {
     ) {
         self.workflow_defs.deleting = false;
         match result {
+            Ok(res) if !res.changed => {
+                self.workflow_defs.save_problems = res.problems.clone();
+                let detail = res
+                    .problems
+                    .first()
+                    .map(|p| p.message.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| format!("The server refused to delete {name}."));
+                self.workflow_defs.error = Some(detail);
+            }
             Ok(res) => {
                 self.workflow_defs.save_problems = res.problems;
                 self.workflow_defs.error = None;
@@ -1459,11 +1557,19 @@ impl AppState {
     }
 
     /// Forgets the workflows and tasks that a server listed. What is written in the form stays.
-    pub(super) fn reset_automations(&mut self) {
+    pub(super) fn reset_automations(&mut self, preserve_dirty_workflow_defs: bool) {
         self.workflows = WorkflowRunsSnapshot::default();
         self.workflows_feed = FeedState::Loading;
         self.workflow_replies.clear();
-        self.workflow_defs = WorkflowDefinitionsState::default();
+        if preserve_dirty_workflow_defs && self.workflow_defs.is_dirty() {
+            self.workflow_defs.loading = false;
+            self.workflow_defs.saving = false;
+            self.workflow_defs.deleting = false;
+            self.workflow_defs.pending_save_source = None;
+            self.workflow_defs.error = None;
+        } else {
+            self.workflow_defs = WorkflowDefinitionsState::default();
+        }
         self.scheduled_tasks.clear();
         self.scheduled_tasks_feed = FeedState::Loading;
         self.scheduled_tasks_subscribed = false;

@@ -918,7 +918,7 @@ impl AppState {
     }
 
     /// Returns the live predicted next prompt for the active thread when the composer is empty
-    /// and the thread is idle.
+    /// and the thread finished cleanly on the matching run.
     pub fn active_prompt_suggestion(&self) -> Option<&crate::protocol::PromptSuggestion> {
         if !self.server_settings.prompt_suggestions_enabled
             || !self.composer.text.trim().is_empty()
@@ -930,12 +930,35 @@ impl AppState {
         if self.draft_threads.contains(tid) {
             return None;
         }
-        if self.thread_by_id(tid).is_some_and(|t| t.is_working_or_waiting()) {
+        let thread = self.thread_by_id(tid)?;
+        if thread.is_working_or_waiting()
+            || matches!(thread.status.as_str(), "failed" | "error")
+            || thread.last_error.is_some()
+            || thread.latest_run_stop_requested == Some(true)
+        {
             return None;
         }
-        self.prompt_suggestions
+        let sug = self
+            .prompt_suggestions
             .get(tid)
-            .filter(|s| !s.text.trim().is_empty())
+            .filter(|s| !s.text.trim().is_empty())?;
+        if !sug.run_id.is_empty() {
+            if thread
+                .latest_run_id
+                .as_deref()
+                .is_some_and(|rid| rid != sug.run_id)
+            {
+                return None;
+            }
+            if self
+                .dismissed_prompt_suggestions
+                .get(tid)
+                .is_some_and(|dismissed| dismissed == &sug.run_id)
+            {
+                return None;
+            }
+        }
+        Some(sug)
     }
 
     /// Inserts the active prompt suggestion into the composer and focuses it.
@@ -946,6 +969,10 @@ impl AppState {
         let Some(sug) = self.active_prompt_suggestion().cloned() else {
             return false;
         };
+        if !sug.run_id.is_empty() {
+            self.dismissed_prompt_suggestions
+                .insert(tid.clone(), sug.run_id.clone());
+        }
         self.prompt_suggestions.remove(&tid);
         self.composer = crate::composer_md::new_rich_edit(&sug.text);
         let end = self.composer.text.len();
@@ -957,10 +984,13 @@ impl AppState {
         true
     }
 
-    /// Hides the current prompt suggestion for the active thread until a new one arrives.
+    /// Hides the current prompt suggestion for the active thread until a newer run produces one.
     pub fn dismiss_prompt_suggestion(&mut self) {
-        if let Some(tid) = self.selected_thread.as_deref() {
-            self.prompt_suggestions.remove(tid);
+        if let Some(tid) = self.selected_thread.clone()
+            && let Some(sug) = self.prompt_suggestions.remove(&tid)
+            && !sug.run_id.is_empty()
+        {
+            self.dismissed_prompt_suggestions.insert(tid, sug.run_id);
         }
     }
 
@@ -1573,6 +1603,17 @@ impl AppState {
                 && (self.pr_search_query.focused
                     || self.pr_reply.focused
                     || self.pr_reviews.is_typing()))
+            || self.pr_comment.focused
+            || self.issue_comment.focused
+            || self.workflow_defs.editor.focused
+            || self.workflow_defs.new_file_name.focused
+            || (self.new_task_form_open
+                && (self.new_task.title.focused
+                    || self.new_task.prompt.focused
+                    || self.new_task.minutes.focused
+                    || self.new_task.time.focused
+                    || self.new_task.run_at.focused
+                    || self.new_task.gate_script.focused))
             || self.workflow_replies.values().any(|r| r.reason.focused)
             || self.settings_search.focused
             || self.custom.is_typing()
@@ -1630,6 +1671,7 @@ impl AppState {
     }
 
     pub(super) fn reset_thread_find_server_state(&mut self) {
+        self.thread_find_server_seq = self.thread_find_server_seq.wrapping_add(1).max(1);
         self.thread_find_server_query.clear();
         self.thread_find_server_total = None;
         self.thread_find_server_active_idx = 0;
@@ -1649,7 +1691,7 @@ impl AppState {
 
     fn dispatch_server_thread_find(&mut self, index: Option<usize>, offset: Option<isize>) {
         let query = self.thread_find_query.text.trim().to_owned();
-        if query.is_empty() || !self.should_use_server_thread_find() {
+        if query.is_empty() || query.chars().count() > 200 || !self.should_use_server_thread_find() {
             self.reset_thread_find_server_state();
             return;
         }
@@ -1674,24 +1716,34 @@ impl AppState {
     pub(super) fn scroll_to_timeline_item_id(&mut self, item_id: &str) -> bool {
         let items = self.active_timeline();
         let mut current_turn_id = String::new();
-        let mut found_row_key: Option<String> = None;
+        let mut found: Option<(String, String)> = None;
         for item in items {
             if let TimelineItem::UserMessage { id, .. } = item {
                 current_turn_id = id.clone();
             }
-            if item.id() == item_id {
-                found_row_key = Some(if current_turn_id.is_empty() {
+            // Upstream `ThreadFind.ts:153-156` returns `messageId` as `entryId` for user/assistant
+            // messages and `item.id` for other turn items; match either and highlight by `item.id()`.
+            let matched = match item {
+                TimelineItem::UserMessage { id, message_id, .. }
+                | TimelineItem::AssistantMessage { id, message_id, .. } => {
+                    id == item_id || message_id == item_id
+                }
+                _ => item.id() == item_id,
+            };
+            if matched {
+                let row_key = if current_turn_id.is_empty() {
                     "timeline-orphan-lead".to_owned()
                 } else {
                     format!("turn/{current_turn_id}")
-                });
+                };
+                found = Some((row_key, item.id().to_owned()));
                 break;
             }
         }
-        let Some(row_key) = found_row_key else {
+        let Some((row_key, canonical_item_id)) = found else {
             return false;
         };
-        self.thread_find_active_item = Some(item_id.to_owned());
+        self.thread_find_active_item = Some(canonical_item_id);
         self.minimap_active_turn_id = None;
         self.timeline_away_from_bottom = true;
         self.pending_scroll_to_bottom = false;
@@ -1709,7 +1761,8 @@ impl AppState {
         query: &str,
         result: Result<crate::protocol::ThreadSearchInThreadResult, String>,
     ) {
-        if request_id != self.thread_find_server_seq
+        if !self.thread_find_open
+            || request_id != self.thread_find_server_seq
             || self.selected_thread.as_deref() != Some(thread_id)
             || self.thread_find_query.text.trim() != query.trim()
         {
@@ -1738,6 +1791,10 @@ impl AppState {
     }
 
     pub(super) fn continue_pending_thread_find_history(&mut self) {
+        if !self.thread_find_open {
+            self.thread_find_pending_entry_id = None;
+            return;
+        }
         let Some(target_id) = self.thread_find_pending_entry_id.clone() else {
             return;
         };
@@ -1794,6 +1851,7 @@ impl AppState {
     pub fn thread_find_step(&mut self, delta: isize) {
         let query = self.thread_find_query.text.trim();
         if !query.is_empty()
+            && self.should_use_server_thread_find()
             && self.thread_find_server_query == query
             && let Some(total) = self.thread_find_server_total
         {
@@ -1801,7 +1859,10 @@ impl AppState {
                 return;
             }
             let cur = self.thread_find_server_active_idx.min(total.saturating_sub(1));
-            self.dispatch_server_thread_find(Some(cur), Some(delta));
+            // Upstream `ThreadFind.ts:246-249` ignores `offset` whenever `index` is supplied, so
+            // send the wrapped absolute next `index` with `offset: None`.
+            let next = (cur as isize + delta).rem_euclid(total as isize) as usize;
+            self.dispatch_server_thread_find(Some(next), None);
             return;
         }
         let matches = self.thread_find_matches();
@@ -2537,6 +2598,7 @@ impl AppState {
                     text: format!("Started side chat for:\n\n> {p}"),
                     streaming: false,
                     timestamp: "now".to_owned(),
+                    meta: None,
                 });
                 side.item_count = 2;
             } else {
@@ -2653,6 +2715,7 @@ impl AppState {
     pub fn maybe_prepare_worktree_ahead(&mut self) {
         if !self.connection.is_live()
             || !self.fast_worktree_checkout
+            || !self.can("source-control:write")
             || self.environment.capabilities.create_worktree_ahead != Some(true)
         {
             return;
@@ -3210,6 +3273,7 @@ impl AppState {
                 text: reply_text,
                 streaming: false,
                 timestamp: "now".to_owned(),
+                meta: None,
             });
             if let Some(thr) = self.active_thread_mut() {
                 if was_draft
