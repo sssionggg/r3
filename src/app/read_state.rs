@@ -86,7 +86,8 @@ impl AppState {
         self.focused_popout_windows.contains(thread_id)
             || (self.master_popout_focused && self.is_master_thread(thread_id))
             || (self.window_focused
-                && (self.selected_thread.as_deref() == Some(thread_id)
+                && ((self.on_threads_page()
+                    && self.selected_thread.as_deref() == Some(thread_id))
                     || self.is_side_chat_actively_visible(thread_id)
                     || (self.is_master_surface_visible() && self.is_master_thread(thread_id))))
     }
@@ -296,7 +297,7 @@ impl AppState {
     pub(super) fn see_threads_on_screen(&mut self) {
         let side_chat = self.active_right_panel_side_chat_id().map(str::to_owned);
         let master = self
-            .is_master_chatbox_visible()
+            .is_master_surface_visible()
             .then(|| self.master_thread_id().map(str::to_owned))
             .flatten();
         for thread_id in self

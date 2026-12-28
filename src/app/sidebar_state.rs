@@ -457,6 +457,7 @@ impl AppState {
     /// so macOS Mission Control, App Exposé, Stage Manager, and window previews show project + title.
     pub fn resolved_window_title(&self) -> String {
         match self.active_tab {
+            WorkspaceTab::Master => "Master — r3".to_owned(),
             WorkspaceTab::PullRequests => "Pull requests — r3".to_owned(),
             WorkspaceTab::Automations => "Automations — r3".to_owned(),
             WorkspaceTab::Usage => "Usage — r3".to_owned(),
@@ -504,6 +505,7 @@ impl AppState {
             self.window_title_cache_key = None;
         }
         let unchanged = match self.active_tab {
+            WorkspaceTab::Master => self.last_window_title == "Master — r3",
             WorkspaceTab::PullRequests => self.last_window_title == "Pull requests — r3",
             WorkspaceTab::Automations => self.last_window_title == "Automations — r3",
             WorkspaceTab::Usage => self.last_window_title == "Usage — r3",
@@ -787,12 +789,19 @@ impl AppState {
         )
     }
 
+    /// Whether the collapsible thread sidebar is available on the current page.
+    /// Master shares the sidebar without inheriting Chat's terminal/right-panel workspace.
+    pub fn shows_sidebar(&self) -> bool {
+        (self.active_tab == WorkspaceTab::Master || self.on_threads_page())
+            && !self.needs_connection()
+    }
+
     pub fn needs_connection(&self) -> bool {
         self.threads.is_empty() && !self.connection.is_live()
     }
 
     pub fn is_thread_list_visible(&self) -> bool {
-        self.on_threads_page() && !self.needs_connection() && self.sidebar.is_open()
+        self.shows_sidebar() && self.sidebar.is_open()
     }
 
     pub fn toggle_thread_list(&mut self) {
@@ -801,7 +810,7 @@ impl AppState {
             self.switch_tab(WorkspaceTab::Chat);
             return;
         }
-        if self.on_threads_page() {
+        if self.shows_sidebar() {
             self.sidebar.toggle();
         } else {
             self.show_thread_list();

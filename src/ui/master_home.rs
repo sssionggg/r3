@@ -1,0 +1,2957 @@
+#![forbid(unsafe_code)]
+
+//! Option D Split Rail Master Control Center UI (`WorkspaceTab::Master`) and shared HUD layout.
+//!
+//! Left column: Ambient Live Bar + Morning Recap pill + Virtualized interleaved stream (Home
+//! Master conversation turns, `ThreadGroup` batch cards, Finished/Failed/Plan/PR/Launch cards,
+//! muted settled receipts) + Unified Mode Composer (`✦ Master` | `+ New work` | `↪ Reply`).
+//! Right column: Hover-frozen `Needs you (N)` rail with inline expandable verified approvals &
+//! inline questions, tabbed seamlessly with live `Peek` (Thread / Diff / Morning Recap).
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit};
+
+use crate::app::{
+    AppState, AttentionItem, AttentionKind, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
+    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterCompactTab, MasterComposerMode,
+    MasterFeedEntry, MasterFeedKind, MasterPeekTarget, MasterRightTab, MasterStreamFilter,
+    NeedsYouSlot, master_feed::norm_env_id,
+};
+use crate::protocol::{ThreadShell, TimelineItem, single_line_title};
+use crate::ui::custom;
+use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
+use crate::ui::theme::{
+    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DIFF, ICON_SHIELD,
+    ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status, h_hairline, is_dark, loading_spinner,
+    pressable, scroll_pane, small_button, status_dot, v_hairline,
+};
+use crate::ui::timeline;
+
+const SPLIT_MIN_W: f32 = 760.0;
+
+#[derive(Clone)]
+enum MasterVirtualRow {
+    RecapBanner {
+        headline: String,
+    },
+    StarterEmpty,
+    MasterTurn {
+        env_id: String,
+        thread_id: String,
+        start: usize,
+        end: usize,
+        id: String,
+        is_last: bool,
+    },
+    SinceThenDivider {
+        id: String,
+    },
+    BatchGroup {
+        key: String,
+        band_id: String,
+        env_id: String,
+        group_id: String,
+        group_name: String,
+        member_ids: Vec<String>,
+        happened_ms: i64,
+    },
+    EventCard {
+        entry: MasterFeedEntry,
+    },
+}
+
+impl MasterVirtualRow {
+    fn key(&self) -> String {
+        match self {
+            Self::RecapBanner { .. } => "master-recap-banner".to_owned(),
+            Self::StarterEmpty => "master-starter-empty".to_owned(),
+            Self::MasterTurn { id, .. } => format!("master-turn/{id}"),
+            Self::SinceThenDivider { id } => format!("master-since-div/{id}"),
+            Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
+            Self::EventCard { entry } => format!("master-event/{}", entry.id),
+        }
+    }
+}
+
+fn format_age_bucket(happened_ms: i64, now_sec: i64) -> String {
+    let diff = (now_sec - happened_ms / 1000).max(0);
+    if diff < 60 {
+        "now".to_owned()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit) -> El {
+    row()
+        .h(18.0)
+        .px(6.0)
+        .radius(4.5)
+        .center()
+        .shrink_by(0.0)
+        .fill(bg)
+        .child(text(label.into()).font(k.ty.small_medium).color(fg).nowrap())
+}
+
+/// Top Ambient Live Bar shared by `WorkspaceTab::Master` and the upgraded detached HUD.
+fn master_header_bar(
+    s: &AppState,
+    in_popout: bool,
+    compact: bool,
+    needs_count: usize,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let home_env = s.home_master_env_id();
+    let home_label = s.env_label_for(&home_env);
+    let working = s.master_working_threads();
+    let working_count = working.len();
+    let filter = s.master_feed.filter;
+    let is_busy = s.is_master_busy();
+
+    let title = row()
+        .key("master-home-title")
+        .gap(6.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(
+            row()
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(c.bg_accent.alpha(0.16))
+                .child(if is_busy {
+                    loading_spinner(12.0, c.text_accent)
+                } else {
+                    icon(&ICON_SPARK, 12.0).color(c.text_accent)
+                }),
+        )
+        .child(
+            text("Master")
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .nowrap(),
+        )
+        .child(
+            row()
+                .key("master-home-env-pill")
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Home Master server: {home_label}"))
+                .h(20.0)
+                .px(7.0)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.layer_02)
+                .hover_fill(c.layer_03)
+                .on_press(|s: &mut AppState| {
+                    let mut envs = vec![norm_env_id(&s.environment.environment_id)];
+                    for o in s.other_servers.list() {
+                        if o.reach == crate::app::Reach::Live {
+                            let id = norm_env_id(&o.id);
+                            if !envs.contains(&id) {
+                                envs.push(id);
+                            }
+                        }
+                    }
+                    if envs.len() > 1 {
+                        let cur = s.home_master_env_id();
+                        let idx = envs.iter().position(|e| e == &cur).unwrap_or(0);
+                        let next = envs[(idx + 1) % envs.len()].clone();
+                        s.set_home_master_env(next);
+                    }
+                })
+                .child(
+                    text(format!("Home: {home_label}"))
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .nowrap(),
+                ),
+        );
+
+    // Ambient Working pill (toggles live working threads popover)
+    let working_pill = row()
+        .key("master-ambient-working")
+        .role("button")
+        .tab_stop(k)
+        .label(format!("{working_count} working threads"))
+        .h(24.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(12.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(if s.master_feed.working_popover_open {
+            c.layer_03
+        } else {
+            c.layer_02
+        })
+        .border(1.0, c.border_weak)
+        .hover_fill(c.layer_03)
+        .on_press(|s: &mut AppState| {
+            s.master_feed.working_popover_open = !s.master_feed.working_popover_open;
+            s.master_feed.bump();
+        })
+        .child(status_dot(if working_count > 0 {
+            c.text_accent
+        } else {
+            c.text_faint
+        }))
+        .child(
+            text(format!("{working_count} working"))
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .nowrap(),
+        )
+        .child(
+            icon(
+                if s.master_feed.working_popover_open {
+                    &ICON_CHEVRON_UP
+                } else {
+                    &ICON_CHEVRON_DOWN
+                },
+                10.0,
+            )
+            .color(c.text_faint),
+        );
+
+    // Ambient Needs You pill
+    let needs_pill = row()
+        .key("master-ambient-needs")
+        .role("button")
+        .tab_stop(k)
+        .label(format!("{needs_count} need you"))
+        .h(24.0)
+        .px(8.0)
+        .gap(5.0)
+        .radius(12.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(if needs_count > 0 {
+            c.warning.fg.alpha(0.14)
+        } else {
+            c.layer_02
+        })
+        .border(
+            1.0,
+            if needs_count > 0 {
+                c.warning.fg.alpha(0.35)
+            } else {
+                c.border_weak
+            },
+        )
+        .on_press(|s: &mut AppState| {
+            s.master_set_right_tab(MasterRightTab::NeedsYou);
+        })
+        .child(status_dot(if needs_count > 0 {
+            c.warning.fg
+        } else {
+            c.success.fg
+        }))
+        .child(
+            text(if needs_count == 0 {
+                "All clear".to_owned()
+            } else {
+                format!("{needs_count} need you")
+            })
+            .font(k.ty.small_medium)
+            .color(if needs_count > 0 {
+                c.warning.fg
+            } else {
+                c.text_muted
+            })
+            .nowrap(),
+        );
+
+    let filter_btn = |key: &'static str, lbl: &'static str, f: MasterStreamFilter| {
+        let active = filter == f;
+        row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(lbl)
+            .h(22.0)
+            .px(7.0)
+            .radius(5.0)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(if active { c.layer_03 } else { Color::TRANSPARENT })
+            .hover_fill(if active { c.layer_03 } else { c.layer_02 })
+            .on_press(move |s: &mut AppState| s.master_set_filter(f))
+            .child(
+                text(lbl)
+                    .font(k.ty.small_medium)
+                    .color(if active { c.text_strong } else { c.text_muted })
+                    .nowrap(),
+            )
+    };
+
+    let filters = row()
+        .key("master-filter-group")
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(7.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .child(filter_btn("master-filter-all", "All", MasterStreamFilter::All))
+        .child(filter_btn(
+            "master-filter-actionable",
+            "Actionable",
+            MasterStreamFilter::Actionable,
+        ))
+        .child(filter_btn("master-filter-chat", "Chat", MasterStreamFilter::Chat));
+
+    let new_work_btn = small_button("master-header-new-work", "+ New work", ButtonVariant::Outline)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.enter_master_new_work_mode();
+            if !crate::app::in_popout_window(tx) {
+                s.apply_pending_layout_effects(tx);
+            }
+        })
+        .build(k);
+
+    let mut bar = row()
+        .key("master-home-header")
+        .w_full()
+        .h(44.0)
+        .px(14.0)
+        .gap(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.bg_deep)
+        .child(title)
+        .child(working_pill)
+        .child(needs_pill)
+        .child(el().grow(1.0));
+
+    if !compact {
+        bar = bar.child(filters);
+    }
+    bar = bar.child(new_work_btn);
+    if !in_popout {
+        bar = bar.child(
+            small_button("master-home-popout", "Float", ButtonVariant::Ghost)
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
+                .build(k),
+        );
+    }
+    bar
+}
+
+/// Live Working threads popover rendered below the Ambient Working pill.
+fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
+    if !s.master_feed.working_popover_open {
+        return None;
+    }
+    let c = &k.c;
+    let working = s.master_working_threads();
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+
+    let mut card = col()
+        .key("master-working-popover")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_muted)
+        .radius(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(format!("Running threads ({})", working.len()))
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("master-working-popover-close")
+                        .role("button")
+                        .label("Close running list")
+                        .size(20.0, 20.0)
+                        .radius(5.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .on_press(|s: &mut AppState| {
+                            s.master_feed.working_popover_open = false;
+                            s.master_feed.bump();
+                        })
+                        .child(icon(&ICON_CLOSE, 11.0).color(c.text_faint)),
+                ),
+        );
+
+    if working.is_empty() {
+        card = card.child(
+            text("No threads are currently running.")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    } else {
+        for (env_id, env_label, thr) in working.into_iter().take(10) {
+            let tid = thr.id.clone();
+            let title = single_line_title(&thr.title);
+            let title = if title.is_empty() { "Thread".to_owned() } else { title };
+            let elapsed = thr
+                .working_started_secs()
+                .map(|start| {
+                    let secs = (now_sec - start).max(0);
+                    if secs < 60 {
+                        format!("{secs}s")
+                    } else {
+                        format!("{}m {:02}s", secs / 60, secs % 60)
+                    }
+                })
+                .unwrap_or_else(|| "working".to_owned());
+            let open_env = env_id.clone();
+            let open_tid = tid.clone();
+            let stop_env = env_id.clone();
+            let stop_tid = tid.clone();
+            card = card.child(
+                row()
+                    .key(format!("master-working-row/{env_id}/{tid}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(status_dot(c.text_accent))
+                    .child(
+                        text(title)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small_medium)
+                            .color(c.text_base)
+                            .truncate(),
+                    )
+                    .child(chip_pill(env_label, c.text_muted, c.layer_02, k))
+                    .child(text(elapsed).font(k.ty.small.mono()).color(c.text_faint).nowrap())
+                    .child(
+                        small_button(
+                            format!("master-working-open/{env_id}/{tid}"),
+                            "Open",
+                            ButtonVariant::Ghost,
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.master_feed.working_popover_open = false;
+                            s.open_thread_from_master(&open_env, &open_tid, tx);
+                        })
+                        .build(k),
+                    )
+                    .child(
+                        small_button(
+                            format!("master-working-stop/{env_id}/{tid}"),
+                            "Stop",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState| {
+                            s.stop_thread_from_master(&stop_env, &stop_tid);
+                        })
+                        .build(k),
+                    ),
+            );
+        }
+    }
+    Some(card)
+}
+
+/// Builds the merged virtual rows for the Master left-hand stream.
+fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
+    let filter = s.master_feed.filter;
+    let show_chat = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Chat);
+    let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
+
+    let mut rows = Vec::new();
+    if show_events && let Some(notice) = s.recaps.notice.as_ref() {
+        let kind_lbl = if notice.weekly { "Weekly & daily" } else { "Daily" };
+        let headline = if notice.threads > 0 {
+            format!(
+                "Morning recap ({kind_lbl}) · {} {} since you left",
+                notice.threads,
+                if notice.threads == 1 { "thread" } else { "threads" }
+            )
+        } else {
+            format!("Morning recap ({kind_lbl}) — view overnight summary")
+        };
+        rows.push(MasterVirtualRow::RecapBanner { headline });
+    }
+
+    let home_env = s.home_master_env_id();
+    let home_tid = s.home_master_thread_id().map(str::to_owned);
+    let master_items = s.home_master_timeline_slice();
+
+    // Collect server LaunchNotice `(env_id, thread_id)` pairs so we deduplicate local finished
+    // cards that already have an authoritative Master LaunchNotice follow-up in the transcript.
+    let mut launch_notice_threads: HashSet<(String, String)> = HashSet::new();
+    for item in master_items {
+        if let TimelineItem::Notice {
+            source_thread_id: Some(tid),
+            source_environment_id,
+            ..
+        } = item
+        {
+            let env = source_environment_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| home_env.clone());
+            launch_notice_threads.insert((env, tid.clone()));
+        }
+    }
+
+    // Partition Master turns by `UserMessage` boundaries.
+    let mut turn_spans: Vec<(usize, usize, String)> = Vec::new();
+    if show_chat && !master_items.is_empty() {
+        let mut start = 0usize;
+        let mut current_id = master_items[0].id().to_owned();
+        for (idx, item) in master_items.iter().enumerate() {
+            if idx > 0 && matches!(item, TimelineItem::UserMessage { .. }) {
+                turn_spans.push((start, idx, current_id));
+                start = idx;
+                current_id = item.id().to_owned();
+            }
+        }
+        turn_spans.push((start, master_items.len(), current_id));
+    }
+
+    // Filter feed entries and group entries sharing a `ThreadGroup` into single live batch cards.
+    let visible_entries: Vec<&MasterFeedEntry> = if show_events {
+        s.master_feed
+            .entries
+            .iter()
+            .filter(|e| {
+                if e.superseded {
+                    return false;
+                }
+                // Deduplicate local Finished card when Master's visible transcript already holds
+                // an authoritative server LaunchNotice (never suppress in Actionable filter where
+                // chat is hidden).
+                if show_chat
+                    && matches!(e.kind, MasterFeedKind::Finished { .. })
+                    && launch_notice_threads.contains(&(norm_env_id(&e.env_id), e.thread_id.clone()))
+                {
+                    return false;
+                }
+                if filter == MasterStreamFilter::Actionable && s.is_master_entry_handled(e) {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Bucket entries by `after_master_msg_id` so work cards sit cleanly between the Master turns
+    // they followed.
+    let mut by_anchor: HashMap<Option<&str>, Vec<&MasterFeedEntry>> = HashMap::new();
+    let known_turn_anchors: HashSet<&str> = master_items
+        .iter()
+        .filter_map(|it| match it {
+            TimelineItem::UserMessage { id, .. } | TimelineItem::AssistantMessage { id, .. } => {
+                Some(id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for entry in visible_entries {
+        let anchor = entry
+            .after_master_msg_id
+            .as_deref()
+            .filter(|id| known_turn_anchors.contains(*id));
+        by_anchor.entry(anchor).or_default().push(entry);
+    }
+
+    let push_entries_band = |rows: &mut Vec<MasterVirtualRow>,
+                             band_id: &str,
+                             entries: Vec<&MasterFeedEntry>,
+                             add_divider: bool| {
+        if entries.is_empty() {
+            return;
+        }
+        if add_divider {
+            rows.push(MasterVirtualRow::SinceThenDivider {
+                id: band_id.to_owned(),
+            });
+        }
+        // Collapse ONLY Finished/Launched entries belonging to a shared `ThreadGroup` into a
+        // single live Batch card so Failed, PlanReady, and PrChanged alerts are never swallowed.
+        let mut seen_groups: HashSet<(String, String)> = HashSet::new();
+        for entry in entries {
+            let group_info = match &entry.kind {
+                MasterFeedKind::Finished {
+                    group_id: Some(gid),
+                    group_name,
+                    ..
+                }
+                | MasterFeedKind::Launched {
+                    group_id: Some(gid),
+                    group_name,
+                    ..
+                } => Some((gid.clone(), group_name.clone())),
+                MasterFeedKind::Finished { .. } | MasterFeedKind::Launched { .. } => s
+                    .thread_in_env(&entry.env_id, &entry.thread_id)
+                    .and_then(|t| t.group.as_deref())
+                    .map(|g| (g.id.clone(), Some(g.name.clone()))),
+                _ => None,
+            };
+            if let Some((gid, gname)) = group_info {
+                let gkey = (entry.env_id.clone(), gid.clone());
+                let members: Vec<String> = s
+                    .threads_in_env(&entry.env_id)
+                    .iter()
+                    .filter(|t| {
+                        t.deleted_at.is_none()
+                            && t.group.as_deref().is_some_and(|g| g.id == gid)
+                    })
+                    .map(|t| t.id.clone())
+                    .collect();
+                if members.len() >= 2 {
+                    if seen_groups.insert(gkey) {
+                        let resolved_name = gname
+                            .filter(|n| !n.trim().is_empty())
+                            .or_else(|| {
+                                members
+                                    .first()
+                                    .and_then(|tid| s.thread_in_env(&entry.env_id, tid))
+                                    .and_then(|t| t.group.as_deref())
+                                    .map(|g| g.name.clone())
+                                    .filter(|n| !n.trim().is_empty())
+                            })
+                            .unwrap_or_else(|| "Parallel batch".to_owned());
+                        rows.push(MasterVirtualRow::BatchGroup {
+                            key: format!("{band_id}/{}/{gid}", entry.env_id),
+                            band_id: band_id.to_owned(),
+                            env_id: entry.env_id.clone(),
+                            group_id: gid,
+                            group_name: resolved_name,
+                            member_ids: members,
+                            happened_ms: entry.happened_ms,
+                        });
+                    }
+                    continue;
+                }
+            }
+            rows.push(MasterVirtualRow::EventCard {
+                entry: entry.clone(),
+            });
+        }
+    };
+
+    if let Some(ref mtid) = home_tid {
+        let total_turns = turn_spans.len();
+        for (idx, (start, end, id)) in turn_spans.into_iter().enumerate() {
+            rows.push(MasterVirtualRow::MasterTurn {
+                env_id: home_env.clone(),
+                thread_id: mtid.clone(),
+                start,
+                end,
+                id: id.clone(),
+                is_last: idx + 1 == total_turns,
+            });
+            // Gather any work events anchored to items inside this turn.
+            let mut turn_entries = Vec::new();
+            for item in &master_items[start..end] {
+                if let Some(list) = by_anchor.remove(&Some(item.id())) {
+                    turn_entries.extend(list);
+                }
+            }
+            push_entries_band(&mut rows, &id, turn_entries, true);
+        }
+    }
+
+    // Seeded/startup and unanchored entries append at the tail band so stick-to-bottom keeps
+    // recent completions immediately visible instead of buried above old conversation history.
+    let mut tail: Vec<&MasterFeedEntry> = by_anchor.into_values().flatten().collect();
+    tail.sort_by_key(|e| e.happened_ms);
+    let has_rows = !rows.is_empty();
+    push_entries_band(&mut rows, "tail", tail, has_rows);
+
+    if rows.is_empty() {
+        rows.push(MasterVirtualRow::StarterEmpty);
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_batch_card(
+    s: &AppState,
+    band_id: &str,
+    env_id: &str,
+    group_id: &str,
+    group_name: &str,
+    member_ids: &[String],
+    happened_ms: i64,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let age = format_age_bucket(happened_ms, now_sec);
+    let env_label = s.env_label_for(env_id);
+    let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(env_id);
+
+    // Compute settleable done count over ALL members (matching `settle_batch_done`), before
+    // capping the visible member preview rows at 6.
+    let mut done_count = 0usize;
+    let mut first_done_tid: Option<String> = None;
+    for tid in member_ids {
+        if let Some(thr) = s.thread_in_env(env_id, tid)
+            && AppState::is_batch_member_settleable(thr)
+        {
+            done_count += 1;
+            if first_done_tid.is_none() {
+                first_done_tid = Some(tid.clone());
+            }
+        }
+    }
+
+    let mut member_rows = col().w_full().gap(4.0).pt(4.0);
+    for tid in member_ids.iter().take(6) {
+        let Some(thr) = s.thread_in_env(env_id, tid) else {
+            continue;
+        };
+        let busy = thr.is_working_or_waiting();
+        let failed = thr.needs_attention() && !thr.is_waiting_on_user() && !busy;
+        let dot_col = if failed {
+            c.danger.fg
+        } else if thr.is_waiting_on_user() {
+            c.warning.fg
+        } else if busy {
+            c.text_accent
+        } else {
+            c.success.fg
+        };
+        let title = single_line_title(&thr.title);
+        let note = thr
+            .latest_visible_message
+            .as_deref()
+            .map(|m| single_line_title(&m.text))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| {
+                if busy {
+                    "Working…".to_owned()
+                } else if failed {
+                    "Failed".to_owned()
+                } else {
+                    "Finished".to_owned()
+                }
+            });
+        let p_env = env_id.to_owned();
+        let p_tid = tid.clone();
+        member_rows = member_rows.child(
+            row()
+                .key(format!("master-batch-member/{band_id}/{env_id}/{tid}"))
+                .role("button")
+                .label(format!("Peek {title}"))
+                .w_full()
+                .px(4.0)
+                .py(2.0)
+                .gap(6.0)
+                .radius(4.0)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState| {
+                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                })
+                .child(status_dot(dot_col))
+                .child(
+                    text(title)
+                        .max_w(140.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                )
+                .child(
+                    text(note)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        );
+    }
+
+    let ask_env = env_id.to_owned();
+    let ask_gid = group_id.to_owned();
+    let settle_env = env_id.to_owned();
+    let settle_gid = group_id.to_owned();
+    let peek_env = env_id.to_owned();
+    let peek_tid = first_done_tid.or_else(|| member_ids.first().cloned());
+
+    let mut actions = row().gap(6.0).pt(4.0).center_y().child(
+        small_button(
+            format!("master-batch-ask/{band_id}/{env_id}/{group_id}"),
+            "Ask Master",
+            ButtonVariant::Outline,
+        )
+        .on_press(move |s: &mut AppState| s.ask_master_about_batch(&ask_env, &ask_gid))
+        .build(k),
+    );
+    if let Some(ptid) = peek_tid {
+        actions = actions.child(
+            small_button(
+                format!("master-batch-peek/{band_id}/{env_id}/{group_id}"),
+                "Peek diff",
+                ButtonVariant::Outline,
+            )
+            .on_press(move |s: &mut AppState| s.master_peek_diff(peek_env.clone(), ptid.clone()))
+            .build(k),
+        );
+    }
+    if done_count > 0 {
+        actions = actions.child(
+            small_button(
+                format!("master-batch-settle/{band_id}/{env_id}/{group_id}"),
+                format!("Settle done ({done_count})"),
+                ButtonVariant::Ghost,
+            )
+            .on_press(move |s: &mut AppState| s.settle_batch_done(&settle_env, &settle_gid))
+            .build(k),
+        );
+    }
+
+    col()
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(status_dot(if done_count == member_ids.len() {
+                    c.success.fg
+                } else {
+                    c.text_accent
+                }))
+                .child(
+                    text(group_name.to_owned())
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                )
+                .child(chip_pill(
+                    format!("{done_count} of {} done", member_ids.len()),
+                    c.success.fg,
+                    c.success.fg.alpha(0.14),
+                    k,
+                ))
+                .children(is_remote.then(|| {
+                    chip_pill(env_label, c.text_accent, c.bg_accent.alpha(0.14), k)
+                }))
+                .child(el().grow(1.0))
+                .child(text(age).font(k.ty.small).color(c.text_faint).nowrap()),
+        )
+        .child(h_hairline(k).key(format!("master-batch-div/{group_id}")))
+        .child(member_rows)
+        .child(actions)
+}
+
+fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
+    let c = &k.c;
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let age = format_age_bucket(entry.happened_ms, now_sec);
+    let thr = s.thread_in_env(&entry.env_id, &entry.thread_id);
+    let handled = s.is_master_entry_handled(entry);
+    let env_label = s.env_label_for(&entry.env_id);
+    let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&entry.env_id);
+
+    let title = thr
+        .map(|t| single_line_title(&t.title))
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| match &entry.kind {
+            MasterFeedKind::PrChanged { repository, number, .. } => {
+                format!("{repository} #{number}")
+            }
+            _ => "Thread".to_owned(),
+        });
+    let proj = thr
+        .map(|t| s.project_title_in_env(&entry.env_id, &t.project_id))
+        .filter(|p| !p.is_empty());
+
+    // Settled / handled items fold cleanly into a 1-line muted receipt with Undo.
+    if handled && thr.is_some_and(ThreadShell::is_settled) {
+        let u_env = entry.env_id.clone();
+        let u_tid = entry.thread_id.clone();
+        return row()
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .fill(c.layer_01.alpha(0.55))
+            .border(1.0, c.border_weak)
+            .child(icon(&ICON_CHECK, 11.0).color(c.text_faint))
+            .child(
+                text(format!("Settled · {title}"))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(text(age).font(k.ty.small).color(c.text_faint).nowrap())
+            .child(
+                small_button(
+                    format!("master-event-undo/{}", entry.id),
+                    "Undo",
+                    ButtonVariant::Ghost,
+                )
+                .on_press(move |s: &mut AppState| s.unsettle_from_master(&u_env, &u_tid))
+                .build(k),
+            );
+    }
+
+    let (dot_col, badge_text, badge_fg, badge_bg) = match &entry.kind {
+        MasterFeedKind::Finished { count, .. } => {
+            let lbl = if *count > 1 {
+                format!("Finished ×{count}")
+            } else {
+                "Finished".to_owned()
+            };
+            (c.success.fg, lbl, c.success.fg, c.success.fg.alpha(0.14))
+        }
+        MasterFeedKind::Failed { .. } => (
+            c.danger.fg,
+            "Failed".to_owned(),
+            c.danger.fg,
+            c.danger.fg.alpha(0.14),
+        ),
+        MasterFeedKind::PlanReady { .. } => (
+            c.text_accent,
+            "Plan ready".to_owned(),
+            c.text_accent,
+            c.bg_accent.alpha(0.14),
+        ),
+        MasterFeedKind::Launched { .. } => {
+            let busy = thr.is_some_and(ThreadShell::is_working_or_waiting);
+            if busy {
+                (
+                    c.text_accent,
+                    "Working".to_owned(),
+                    c.text_accent,
+                    c.bg_accent.alpha(0.14),
+                )
+            } else {
+                (
+                    c.success.fg,
+                    "Launched".to_owned(),
+                    c.text_muted,
+                    c.layer_02,
+                )
+            }
+        }
+        MasterFeedKind::PrChanged { number, change, .. } => (
+            match change {
+                crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested => {
+                    c.warning.fg
+                }
+                _ => c.success.fg,
+            },
+            format!("PR #{number} · {}", change.label()),
+            c.text_base,
+            c.layer_02,
+        ),
+    };
+
+    let excerpt = match &entry.kind {
+        MasterFeedKind::Failed { .. } => thr
+            .and_then(|t| t.last_error.as_deref())
+            .map(single_line_title)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "The latest run failed.".to_owned()),
+        MasterFeedKind::PrChanged { repository, number, change } => {
+            format!("{repository} #{number}: {}", change.label())
+        }
+        _ => thr
+            .and_then(|t| t.latest_visible_message.as_deref())
+            .map(|m| single_line_title(&m.text))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_default(),
+    };
+
+    let pr_pill = thr.and_then(|t| t.active_pull_requests().into_iter().next()).map(|pr| {
+        chip_pill(format!("PR #{}", pr.number), c.success.fg, c.success.fg.alpha(0.14), k)
+    });
+
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(status_dot(dot_col))
+        .child(
+            text(title.clone())
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .truncate(),
+        )
+        .child(chip_pill(badge_text, badge_fg, badge_bg, k));
+
+    if let Some(p) = proj {
+        header = header.child(chip_pill(p, c.text_muted, c.layer_02, k));
+    }
+    if is_remote {
+        header = header.child(chip_pill(env_label, c.text_accent, c.bg_accent.alpha(0.14), k));
+    }
+    if let Some(pr) = pr_pill {
+        header = header.child(pr);
+    }
+    header = header
+        .child(el().grow(1.0))
+        .child(text(age).font(k.ty.small).color(c.text_faint).nowrap());
+
+    let mut actions = row().gap(6.0).pt(3.0).center_y();
+    let has_real_thread = thr.is_some();
+    if has_real_thread {
+        let r_env = entry.env_id.clone();
+        let r_tid = entry.thread_id.clone();
+        let p_env = entry.env_id.clone();
+        let p_tid = entry.thread_id.clone();
+        let a_env = entry.env_id.clone();
+        let a_tid = entry.thread_id.clone();
+        let a_title = title.clone();
+        let s_env = entry.env_id.clone();
+        let s_tid = entry.thread_id.clone();
+        let o_env = entry.env_id.clone();
+        let o_tid = entry.thread_id.clone();
+
+        if matches!(entry.kind, MasterFeedKind::PlanReady { .. })
+            && thr.is_some_and(ThreadShell::has_actionable_plan)
+        {
+            let i_env = entry.env_id.clone();
+            let i_tid = entry.thread_id.clone();
+            actions = actions.child(
+                small_button(
+                    format!("master-event-impl/{}", entry.id),
+                    "Implement plan",
+                    ButtonVariant::Contrast,
+                )
+                .on_press(move |s: &mut AppState| s.implement_plan_from_master(&i_env, &i_tid))
+                .build(k),
+            );
+        }
+
+        actions = actions
+            .child(
+                small_button(
+                    format!("master-event-reply/{}", entry.id),
+                    "Reply",
+                    ButtonVariant::Outline,
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
+                })
+                .build(k),
+            )
+            .child(
+                small_button(
+                    format!("master-event-peek/{}", entry.id),
+                    "Peek",
+                    ButtonVariant::Outline,
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                })
+                .build(k),
+            )
+            .child(
+                small_button(
+                    format!("master-event-ask/{}", entry.id),
+                    "Ask Master",
+                    ButtonVariant::Outline,
+                )
+                .on_press(move |s: &mut AppState| {
+                    s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
+                })
+                .build(k),
+            )
+            .child(
+                small_button(
+                    format!("master-event-settle/{}", entry.id),
+                    "Settle",
+                    ButtonVariant::Ghost,
+                )
+                .on_press(move |s: &mut AppState| s.settle_from_master(&s_env, &s_tid))
+                .build(k),
+            )
+            .child(el().grow(1.0))
+            .child(
+                small_button(
+                    format!("master-event-open/{}", entry.id),
+                    "Open",
+                    ButtonVariant::Ghost,
+                )
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_thread_from_master(&o_env, &o_tid, tx);
+                })
+                .build(k),
+            );
+    }
+
+    let mut card = col()
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(4.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(header);
+    if !excerpt.is_empty() {
+        card = card.child(
+            text(excerpt)
+                .w_full()
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap_anywhere(),
+        );
+    }
+    card.child(actions)
+}
+
+fn render_starter_empty(k: &Kit) -> El {
+    let c = &k.c;
+    let prompts: [(&str, &str, bool); 3] = [
+        (
+            "Rank active threads by impact",
+            "Rank my active threads by impact and highlight anything waiting on me.",
+            true,
+        ),
+        (
+            "Start a new work thread in background",
+            "/new",
+            false,
+        ),
+        (
+            "Summarize what finished today",
+            "Summarize what my active and recently finished threads completed today.",
+            true,
+        ),
+    ];
+
+    let mut box_col = col()
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ICON_SPARK, 14.0).color(c.text_accent))
+                .child(
+                    text("Master Control Center")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong),
+                ),
+        )
+        .child(
+            text("Completed work, batches, and PR updates stream here at zero token cost. Use + New work to launch threads directly, or ask Master to coordinate across servers.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+
+    for (idx, (label, prompt, auto)) in prompts.iter().enumerate() {
+        let prompt_str = (*prompt).to_owned();
+        let auto = *auto;
+        let chip = pressable(
+            row()
+                .key(format!("master-home-starter/{idx}"))
+                .role("button")
+                .label(*label)
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .center_y()
+                .fill(c.bg_base)
+                .border(1.0, c.border_weak)
+                .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
+                .child(
+                    text(*label)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                ),
+            false,
+            k,
+        )
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if prompt_str == "/new" {
+                s.enter_master_new_work_mode();
+            } else if auto {
+                s.submit_master_prompt(&prompt_str, tx);
+            } else {
+                s.prefill_master_prompt(&prompt_str, false, tx);
+            }
+            if !crate::app::in_popout_window(tx) {
+                s.apply_pending_layout_effects(tx);
+            }
+        });
+        box_col = box_col.child(chip);
+    }
+    box_col
+}
+
+/// Virtualized interleaved Master stream (Left column of Option D).
+fn master_virtual_stream(
+    s: &AppState,
+    feed_w: f32,
+    scroll_key: String,
+    k: &Kit,
+) -> El {
+    let rows = Rc::new(build_master_virtual_rows(s));
+    let row_count = rows.len();
+    let rows_key = Rc::clone(&rows);
+    let rows_build = Rc::clone(&rows);
+    let k_rc = Rc::new(k.clone());
+    let scroll_for_turn = scroll_key.clone();
+    let global_interactive = timeline::timeline_global_interactive_hash(s);
+
+    let list = col()
+        .key(format!("master-stream/{scroll_key}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            row_count,
+            96.0,
+            move |_st: &AppState, i| {
+                rows_key
+                    .get(i)
+                    .map(MasterVirtualRow::key)
+                    .unwrap_or_else(|| format!("master-row/{i}"))
+                    .into()
+            },
+            move |st: &AppState, i| {
+                let Some(entry) = rows_build.get(i) else {
+                    return el();
+                };
+                let row_key = entry.key();
+                let built = match entry {
+                    MasterVirtualRow::RecapBanner { headline } => {
+                        let c = &k_rc.c;
+                        row()
+                            .w_full()
+                            .px(10.0)
+                            .py(7.0)
+                            .gap(8.0)
+                            .radius(k_rc.radius.md)
+                            .center_y()
+                            .fill(c.layer_01)
+                            .border(1.0, c.border_weak)
+                            .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
+                            .child(
+                                text(headline.clone())
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(k_rc.ty.small_medium)
+                                    .color(c.text_base)
+                                    .truncate(),
+                            )
+                            .child(
+                                small_button("master-recap-view", "View →", ButtonVariant::Ghost)
+                                    .on_press(|s: &mut AppState| s.master_peek_recap())
+                                    .build(&k_rc),
+                            )
+                    }
+                    MasterVirtualRow::StarterEmpty => render_starter_empty(&k_rc),
+                    MasterVirtualRow::MasterTurn {
+                        env_id,
+                        thread_id,
+                        start,
+                        end,
+                        is_last,
+                        ..
+                    } => {
+                        let slice = st.timeline_slice_in_env(env_id, thread_id);
+                        if *start >= slice.len() {
+                            return el();
+                        }
+                        let clamped_end = (*end).min(slice.len());
+                        let is_active = *is_last && st.is_master_busy();
+                        timeline::render_master_turn_slice(
+                            st,
+                            env_id,
+                            thread_id,
+                            &slice[*start..clamped_end],
+                            *start,
+                            is_active,
+                            &scroll_for_turn,
+                            feed_w,
+                            global_interactive,
+                            &k_rc,
+                        )
+                    }
+                    MasterVirtualRow::SinceThenDivider { id } => {
+                        let c = &k_rc.c;
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(h_hairline(&k_rc).key(format!("master-since-l-div/{id}")).grow(1.0))
+                            .child(
+                                text("SINCE THEN")
+                                    .font(k_rc.ty.small_medium)
+                                    .color(c.text_faint)
+                                    .nowrap(),
+                            )
+                            .child(h_hairline(&k_rc).key(format!("master-since-r-div/{id}")).grow(1.0))
+                    }
+                    MasterVirtualRow::BatchGroup {
+                        band_id,
+                        env_id,
+                        group_id,
+                        group_name,
+                        member_ids,
+                        happened_ms,
+                        ..
+                    } => render_batch_card(
+                        st,
+                        band_id,
+                        env_id,
+                        group_id,
+                        group_name,
+                        member_ids,
+                        *happened_ms,
+                        &k_rc,
+                    ),
+                    MasterVirtualRow::EventCard { entry } => render_event_card(st, entry, &k_rc),
+                };
+                custom::list_row("master-stream/", &row_key, built)
+            },
+        );
+
+    let scroll_key_jump = scroll_key.clone();
+    let scroll = scroll_pane(
+        format!("master-home-scroll-area/{scroll_key}"),
+        scroll_key.clone(),
+        col()
+            .key(&scroll_key)
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll_anchor()
+            .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
+                let next = !at_bottom;
+                let changed = s.master.away_from_bottom != next;
+                s.master.away_from_bottom = next;
+                changed
+            })
+            .child(list),
+        k,
+    );
+
+    let stage = col()
+        .key("master-home-stage")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children(working_popover(s, k).map(|pop| col().w_full().px(14.0).pt(8.0).child(pop)))
+        .child(scroll);
+    attach_master_stage_popovers(stage, s, scroll_key_jump, true, k)
+}
+
+/// Renders one live inline-actionable card inside the Option D Right Split Rail (`Needs you`).
+fn render_needs_you_card(
+    s: &AppState,
+    item: &AttentionItem,
+    is_first_approval: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let focused_env = norm_env_id(&s.environment.environment_id);
+    let env_id = norm_env_id(item.resolved_env_id(&focused_env));
+    let stable_key = item.stable_key(&focused_env);
+    let (source, title) = s.attention_source(item);
+    let is_remote = env_id != focused_env;
+    let env_label = s.env_label_for(&env_id);
+    let runtime_key = item.runtime_key();
+    let can_respond = s.can_respond_in_env(&env_id);
+
+    let border_col = match item.kind {
+        AttentionKind::Failed => c.danger.fg.alpha(0.45),
+        AttentionKind::PlanReady => c.bg_accent.alpha(0.45),
+        _ => c.warning.fg.alpha(0.45),
+    };
+    let dot_col = match item.kind {
+        AttentionKind::Failed => c.danger.fg,
+        AttentionKind::PlanReady => c.text_accent,
+        _ => c.warning.fg,
+    };
+
+    let mut header = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(status_dot(dot_col))
+        .child(
+            text(format!("{} · {title}", item.what))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small_medium)
+                .color(c.text_strong)
+                .truncate(),
+        );
+    if is_remote {
+        header = header.child(chip_pill(env_label, c.text_accent, c.bg_accent.alpha(0.14), k));
+    } else if !source.is_empty() {
+        header = header.child(chip_pill(source, c.text_muted, c.layer_02, k));
+    }
+
+    let mut card = col()
+        .key(match item.kind {
+            AttentionKind::Approval => format!("master-ask-approval/{stable_key}"),
+            AttentionKind::Question => format!("master-ask-question/{stable_key}"),
+            AttentionKind::PlanReady => format!("master-ask-plan/{stable_key}"),
+            _ => format!("master-ask-item/{stable_key}"),
+        })
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, border_col)
+        .child(header);
+
+    match item.kind {
+        AttentionKind::Approval => {
+            let req_item = s.pending_request_in_env(&env_id, &runtime_key);
+            // Never auto-expand a newly promoted approval while the pointer hovers over the rail.
+            let allow_auto = is_first_approval && !s.master_feed.needs_you_hover_frozen;
+            let expanded = s.master_feed.is_approval_expanded(&stable_key, allow_auto);
+            if let Some(full_item @ TimelineItem::ApprovalRequest(req)) = req_item {
+                if expanded {
+                    card = card.child(
+                        el().w_full()
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(k.radius.sm)
+                            .fill(c.bg_deep)
+                            .border(1.0, c.border_weak)
+                            .child(
+                                text(req.prompt.clone())
+                                    .w_full()
+                                    .font(if req.request_kind == "command" {
+                                        k.ty.small.mono()
+                                    } else {
+                                        k.ty.small
+                                    })
+                                    .color(c.text_base)
+                                    .wrap_anywhere()
+                                    .selectable(true),
+                            ),
+                    );
+                    if let Some(reason) = req.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+                        card = card.child(
+                            text(reason.to_owned())
+                                .w_full()
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap_anywhere(),
+                        );
+                    }
+                    let missing = full_item.missing_command();
+                    if missing {
+                        card = card.child(
+                            text("The agent did not provide the command. Ask it to include the command before approving.")
+                                .w_full()
+                                .font(k.ty.small)
+                                .color(c.warning.fg)
+                                .wrap(),
+                        );
+                    }
+                    // Include an opaque content revision hash of the entire reviewed request in
+                    // every decision button key so a rerender mid-click can NEVER bind pointer-up
+                    // to a replacement prompt or widened grant.
+                    let mut rev_h = crate::ui::theme::FastHasher::new();
+                    req.request_id.hash(&mut rev_h);
+                    req.request_kind.hash(&mut rev_h);
+                    req.prompt.hash(&mut rev_h);
+                    req.reason.hash(&mut rev_h);
+                    req.options.hash(&mut rev_h);
+                    let review_rev = rev_h.finish();
+
+                    if item.sending {
+                        card = card.child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(loading_spinner(11.0, c.text_muted))
+                                .child(text("Sending…").font(k.ty.small).color(c.text_faint)),
+                        );
+                    } else if let Some(ref options) = req.options {
+                        // Keep provider labels and warnings together, matching `dialogs/mod.rs`.
+                        let mut choices_col = col().w_full().gap(5.0);
+                        for (fallback, decision) in [
+                            ("Approve once", "accept"),
+                            ("Allow for session", "acceptForSession"),
+                            ("Always allow", "acceptAlways"),
+                            ("Decline", "decline"),
+                            ("Cancel", "cancel"),
+                        ] {
+                            if !s.can_offer_approval_in_env(&env_id, full_item, decision) {
+                                continue;
+                            }
+                            let option = options.iter().find(|o| o.decision == decision);
+                            let label = option
+                                .map(|o| o.label.as_str())
+                                .filter(|l| !l.trim().is_empty())
+                                .unwrap_or(fallback);
+                            let reviewed = req.prompt.clone();
+                            let d_env = env_id.clone();
+                            let d_key = runtime_key.clone();
+                            let btn = Button::new(label.to_owned())
+                                .control_size(ControlSize::Small)
+                                .variant(if decision == "accept" {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .disabled(!can_respond || (missing && decision.starts_with("accept")))
+                                .on_press(move |s: &mut AppState| {
+                                    s.decide_inline_approval(
+                                        &d_env,
+                                        d_key.clone(),
+                                        decision,
+                                        &reviewed,
+                                    );
+                                })
+                                .build(k)
+                                .key(format!(
+                                    "master-ask-decide/{stable_key}/{decision}/{review_rev:x}"
+                                ));
+                            let mut choice_row = row().w_full().gap(6.0).center_y().child(btn);
+                            if let Some(warning) = option.and_then(|o| o.warning.as_deref()) {
+                                choice_row = choice_row.child(
+                                    text(warning.to_owned())
+                                        .font(k.ty.small)
+                                        .color(c.warning.fg)
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .wrap(),
+                                );
+                            }
+                            choices_col = choices_col.child(choice_row);
+                        }
+                        card = card.child(choices_col);
+                    } else {
+                        let mut btns = row().w_full().gap(5.0).center_y();
+                        for (label, decision) in [
+                            ("Allow once", "accept"),
+                            ("Session", "acceptForSession"),
+                            ("Deny", "decline"),
+                        ] {
+                            if !s.can_offer_approval_in_env(&env_id, full_item, decision) {
+                                continue;
+                            }
+                            let reviewed = req.prompt.clone();
+                            let d_env = env_id.clone();
+                            let d_key = runtime_key.clone();
+                            btns = btns.child(
+                                Button::new(label)
+                                    .control_size(ControlSize::Small)
+                                    .variant(if decision == "accept" {
+                                        ButtonVariant::Contrast
+                                    } else {
+                                        ButtonVariant::Outline
+                                    })
+                                    .disabled(!can_respond || (missing && decision.starts_with("accept")))
+                                    .on_press(move |s: &mut AppState| {
+                                        s.decide_inline_approval(
+                                            &d_env,
+                                            d_key.clone(),
+                                            decision,
+                                            &reviewed,
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!(
+                                        "master-ask-decide/{stable_key}/{decision}/{review_rev:x}"
+                                    )),
+                            );
+                        }
+                        card = card.child(btns);
+                    }
+                    let toggle_key = stable_key.clone();
+                    let p_env = env_id.clone();
+                    let p_tid = item.thread_id.clone();
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(el().grow(1.0))
+                            .child(
+                                small_button(
+                                    format!("master-ask-peek/{stable_key}"),
+                                    "Peek",
+                                    ButtonVariant::Ghost,
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                                })
+                                .build(k),
+                            )
+                            .child(
+                                small_button(
+                                    format!("master-ask-collapse/{stable_key}"),
+                                    "Hide",
+                                    ButtonVariant::Ghost,
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    s.master_feed
+                                        .toggle_approval_expanded(toggle_key.clone(), true);
+                                })
+                                .build(k),
+                            ),
+                    );
+                } else {
+                    let toggle_key = stable_key.clone();
+                    let p_env = env_id.clone();
+                    let p_tid = item.thread_id.clone();
+                    card = card
+                        .child(
+                            text(single_line_title(&req.prompt))
+                                .w_full()
+                                .font(k.ty.small.mono())
+                                .color(c.text_muted)
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    small_button(
+                                        format!("master-ask-expand/{stable_key}"),
+                                        "Inspect command ▾",
+                                        ButtonVariant::Contrast,
+                                    )
+                                    .on_press(move |s: &mut AppState| {
+                                        s.master_feed
+                                            .toggle_approval_expanded(toggle_key.clone(), false);
+                                    })
+                                    .build(k),
+                                )
+                                .child(
+                                    small_button(
+                                        format!("master-ask-peek/{stable_key}"),
+                                        "Peek",
+                                        ButtonVariant::Ghost,
+                                    )
+                                    .on_press(move |s: &mut AppState| {
+                                        s.master_peek_thread(p_env.clone(), p_tid.clone());
+                                    })
+                                    .build(k),
+                                ),
+                        );
+                }
+            } else {
+                let jump = item.clone();
+                card = card
+                    .child(
+                        text(item.summary.clone())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        small_button(
+                            format!("master-ask-open/{stable_key}"),
+                            "Open thread",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_attention_item(&jump, tx);
+                        })
+                        .build(k),
+                    );
+            }
+        }
+        AttentionKind::Question => {
+            if let Some(TimelineItem::UserInputRequest { questions, .. }) =
+                s.pending_request_in_env(&env_id, &runtime_key)
+                && let Some(q) = questions.first()
+            {
+                let inline_supported = questions.len() == 1
+                    && !q.multi_select
+                    && !q.options.is_empty()
+                    && q.options.len() <= 4;
+                card = card.child(
+                    text(q.question.clone())
+                        .w_full()
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .wrap_anywhere(),
+                );
+                if item.sending {
+                    card = card.child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(loading_spinner(11.0, c.text_muted))
+                            .child(text("Sending answer…").font(k.ty.small).color(c.text_faint)),
+                    );
+                } else if inline_supported {
+                    let mut opts = row().w_full().gap(5.0).scroll_x().scroll_x_wheel(true);
+                    for (idx, opt) in q.options.iter().enumerate() {
+                        let val = opt.value.clone().unwrap_or_else(|| opt.label.clone());
+                        let qid = q.id.clone();
+                        let o_env = env_id.clone();
+                        let o_key = runtime_key.clone();
+                        opts = opts.child(
+                            Button::new(opt.label.clone())
+                                .control_size(ControlSize::Small)
+                                .variant(if idx == 0 {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .disabled(!can_respond)
+                                .on_press(move |s: &mut AppState| {
+                                    s.answer_single_inline_question(
+                                        &o_env,
+                                        o_key.clone(),
+                                        qid.clone(),
+                                        val.clone(),
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("master-ask-qopt/{stable_key}/{idx}")),
+                        );
+                    }
+                    card = card.child(opts);
+
+                    let jump = item.clone();
+                    let p_env = env_id.clone();
+                    let p_tid = item.thread_id.clone();
+                    card = card.child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                small_button(
+                                    format!("master-ask-peek/{stable_key}"),
+                                    "Peek",
+                                    ButtonVariant::Ghost,
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                                })
+                                .build(k),
+                            )
+                            .child(
+                                small_button(
+                                    format!("master-ask-open/{stable_key}"),
+                                    "Open",
+                                    ButtonVariant::Ghost,
+                                )
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.open_attention_item(&jump, tx);
+                                })
+                                .build(k),
+                            ),
+                    );
+                } else {
+                    // Multi-question, multi-select, >4 options, or custom-text forms route to the
+                    // full form inside the owning thread so hidden required questions are never skipped.
+                    let jump = item.clone();
+                    let p_env = env_id.clone();
+                    let p_tid = item.thread_id.clone();
+                    let note = if questions.len() > 1 {
+                        format!("{} questions — open thread to complete.", questions.len())
+                    } else {
+                        "Open thread to complete this question.".to_owned()
+                    };
+                    card = card
+                        .child(text(note).font(k.ty.small).color(c.text_muted).wrap())
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    small_button(
+                                        format!("master-ask-open/{stable_key}"),
+                                        "Open to answer",
+                                        ButtonVariant::Contrast,
+                                    )
+                                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                        s.open_attention_item(&jump, tx);
+                                    })
+                                    .build(k),
+                                )
+                                .child(
+                                    small_button(
+                                        format!("master-ask-peek/{stable_key}"),
+                                        "Peek",
+                                        ButtonVariant::Ghost,
+                                    )
+                                    .on_press(move |s: &mut AppState| {
+                                        s.master_peek_thread(p_env.clone(), p_tid.clone());
+                                    })
+                                    .build(k),
+                                ),
+                        );
+                }
+            } else {
+                let jump = item.clone();
+                card = card
+                    .child(
+                        text(item.summary.clone())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap_anywhere(),
+                    )
+                    .child(
+                        small_button(
+                            format!("master-ask-open/{stable_key}"),
+                            "Open to answer",
+                            ButtonVariant::Outline,
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_attention_item(&jump, tx);
+                        })
+                        .build(k),
+                    );
+            }
+        }
+        AttentionKind::PlanReady => {
+            let impl_env = env_id.clone();
+            let impl_tid = item.thread_id.clone();
+            let p_env = env_id.clone();
+            let p_tid = item.thread_id.clone();
+            let jump = item.clone();
+            card = card
+                .child(
+                    text(item.summary.clone())
+                        .w_full()
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            small_button(
+                                format!("master-ask-impl/{stable_key}"),
+                                "Implement plan",
+                                ButtonVariant::Contrast,
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.implement_plan_from_master(&impl_env, &impl_tid);
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            small_button(
+                                format!("master-ask-peek/{stable_key}"),
+                                "Peek",
+                                ButtonVariant::Outline,
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.master_peek_thread(p_env.clone(), p_tid.clone());
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            small_button(
+                                format!("master-ask-open/{stable_key}"),
+                                "Open",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.open_attention_item(&jump, tx);
+                            })
+                            .build(k),
+                        ),
+                );
+        }
+        _ => {
+            let prefetching = s
+                .master_feed
+                .prefetch_in_flight
+                .contains(&(env_id.clone(), item.thread_id.clone()));
+            let jump = item.clone();
+            let p_env = env_id.clone();
+            let p_tid = item.thread_id.clone();
+            let open_label = match item.kind {
+                AttentionKind::Secret => "Provide secret…",
+                AttentionKind::Workflow => "Open automations",
+                _ => "Open thread",
+            };
+            card = card
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .children(prefetching.then(|| loading_spinner(11.0, c.text_muted)))
+                        .child(
+                            text(if prefetching {
+                                "Loading request details…".to_owned()
+                            } else {
+                                item.summary.clone()
+                            })
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap_anywhere(),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            small_button(
+                                format!("master-ask-open/{stable_key}"),
+                                open_label,
+                                ButtonVariant::Outline,
+                            )
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                s.open_attention_item(&jump, tx);
+                            })
+                            .build(k),
+                        )
+                        .children((item.kind != AttentionKind::Workflow).then(|| {
+                            small_button(
+                                format!("master-ask-peek/{stable_key}"),
+                                "Peek",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.master_peek_thread(p_env.clone(), p_tid.clone());
+                            })
+                            .build(k)
+                        })),
+                );
+        }
+    }
+
+    card
+}
+
+/// Option D Right Split Rail: live `Needs you` queue (hover-frozen) tabbed with live `Peek`.
+fn master_split_rail(
+    s: &AppState,
+    slots: &[NeedsYouSlot],
+    live_count: usize,
+    rail_w: f32,
+    k: &Kit,
+) -> El {
+    let solid = crate::ui::custom::kit::solid(k);
+    let k = &solid;
+    let c = &k.c;
+    let active_tab = s.master_feed.right_tab;
+
+    let tab_btn = |key: &'static str, lbl: String, tab: MasterRightTab| {
+        let active = active_tab == tab;
+        row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(lbl.clone())
+            .h(26.0)
+            .px(9.0)
+            .radius(6.0)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
+            .border(
+                1.0,
+                if active {
+                    c.border_weak
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(c.layer_02)
+            .on_press(move |s: &mut AppState| s.master_set_right_tab(tab))
+            .child(
+                text(lbl)
+                    .font(k.ty.small_medium)
+                    .color(if active { c.text_strong } else { c.text_muted })
+                    .nowrap(),
+            )
+    };
+
+    let tab_bar = row()
+        .key("master-rail-tabs")
+        .w_full()
+        .h(38.0)
+        .px(10.0)
+        .gap(4.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.bg_deep)
+        .child(tab_btn(
+            "master-rail-tab-needs",
+            format!("Needs you ({live_count})"),
+            MasterRightTab::NeedsYou,
+        ))
+        .child(tab_btn(
+            "master-rail-tab-peek",
+            "Peek".to_owned(),
+            MasterRightTab::Peek,
+        ))
+        .child(el().grow(1.0))
+        .children(
+            (active_tab == MasterRightTab::NeedsYou && s.master_feed.needs_you_hover_frozen).then(
+                || {
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(icon(&ICON_SHIELD, 10.5).color(c.warning.fg))
+                        .child(
+                            text("Locked")
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .nowrap(),
+                        )
+                },
+            ),
+        );
+
+    let body = match active_tab {
+        MasterRightTab::NeedsYou => render_needs_you_list(s, slots, k),
+        MasterRightTab::Peek => render_peek_panel(s, (rail_w - 24.0).max(220.0), k),
+    };
+
+    col()
+        .key("master-needs-you-rail")
+        .w(rail_w)
+        .h_full()
+        .min_h(0.0)
+        .shrink_by(0.0)
+        .fill(c.bg_base)
+        .child(tab_bar)
+        .child(h_hairline(k).key("master-rail-tabs-div"))
+        .child(body)
+}
+
+fn render_needs_you_list(s: &AppState, slots: &[NeedsYouSlot], k: &Kit) -> El {
+    let c = &k.c;
+    let mut list = col()
+        .key("master-needs-you-scroll")
+        .w_full()
+        .px(10.0)
+        .py(10.0)
+        .gap(8.0);
+    if slots.is_empty() {
+        list = list.child(centered_status(
+            Some(icon(&ICON_CHECK, 16.0).color(c.success.fg)),
+            "All clear",
+            Some("No approvals, questions, or plans waiting across your connected servers."),
+            None,
+            k,
+        ));
+    } else {
+        let mut seen_first_approval = false;
+        for slot in slots {
+            match slot {
+                NeedsYouSlot::Live(item) => {
+                    let is_first_approval =
+                        if item.kind == AttentionKind::Approval && !seen_first_approval {
+                            seen_first_approval = true;
+                            true
+                        } else {
+                            false
+                        };
+                    list = list.child(render_needs_you_card(s, item, is_first_approval, k));
+                }
+                NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
+                    // Preserve occupied slot height while hovered so remaining approvals never
+                    // slide upward under the user's pointer.
+                    list = list.child(
+                        row()
+                            .key(format!("master-ask-resolved/{stable_key}"))
+                            .w_full()
+                            .h(48.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .radius(k.radius.md)
+                            .center_y()
+                            .fill(c.layer_01.alpha(0.5))
+                            .border(1.0, c.border_weak)
+                            .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
+                            .child(
+                                text("Handled")
+                                    .font(k.ty.small)
+                                    .color(c.text_faint)
+                                    .nowrap(),
+                            ),
+                    );
+                }
+            }
+        }
+    }
+    scroll_pane(
+        "master-needs-you-scroll-area",
+        "master-needs-you-scroll",
+        list.scroll(ScrollSpec { stick_bottom: false }),
+        k,
+    )
+    .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
+}
+
+fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(target) = s.master_feed.peek_target.as_ref() else {
+        return centered_status(
+            Some(icon(&ICON_DIFF, 16.0).color(c.text_faint)),
+            "Select any card to peek",
+            Some("Click Peek on a finished thread, batch, or approval to inspect it right here without leaving Master."),
+            None,
+            k,
+        );
+    };
+
+    match target {
+        MasterPeekTarget::Recap => {
+            let notice = s.recaps.notice.as_ref();
+            let headline = if notice.is_some_and(|n| n.weekly) {
+                "Weekly & daily recap".to_owned()
+            } else {
+                "Daily recap".to_owned()
+            };
+            let kind = if notice.is_some_and(|n| n.weekly) {
+                crate::app::RecapKind::Weekly
+            } else {
+                crate::app::RecapKind::Daily
+            };
+            col()
+                .key("master-peek-recap")
+                .w_full()
+                .grow(1.0)
+                .px(12.0)
+                .py(12.0)
+                .gap(10.0)
+                .child(text(headline).font(k.ty.ui_medium).color(c.text_strong))
+                .child(
+                    text("Review yesterday's completed work, active pull requests, and time split without leaving Master.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                )
+                .child(
+                    small_button("master-peek-recap-open", "Open full recap", ButtonVariant::Contrast)
+                        .on_press(move |s: &mut AppState| {
+                            s.open_modal(crate::app::ActiveModal::Recap(kind));
+                        })
+                        .build(k),
+                )
+        }
+        MasterPeekTarget::Thread { env_id, thread_id }
+        | MasterPeekTarget::Diff { env_id, thread_id } => {
+            let is_diff = matches!(target, MasterPeekTarget::Diff { .. });
+            let thr = s.thread_in_env(env_id, thread_id);
+            let title = thr
+                .map(|t| single_line_title(&t.title))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Thread".to_owned());
+            let env_label = s.env_label_for(env_id);
+            let r_env = env_id.clone();
+            let r_tid = thread_id.clone();
+            let a_env = env_id.clone();
+            let a_tid = thread_id.clone();
+            let a_title = title.clone();
+            let o_env = env_id.clone();
+            let o_tid = thread_id.clone();
+            let t_env = env_id.clone();
+            let t_tid = thread_id.clone();
+            let d_env = env_id.clone();
+            let d_tid = thread_id.clone();
+
+            let header = col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .fill(c.layer_01)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(title)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.ui_medium)
+                                .color(c.text_strong)
+                                .truncate(),
+                        )
+                        .child(chip_pill(env_label, c.text_muted, c.layer_02, k)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(5.0)
+                        .center_y()
+                        .child(
+                            small_button(
+                                "master-peek-mode-chat",
+                                "Chat",
+                                if !is_diff {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.master_peek_thread(t_env.clone(), t_tid.clone());
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            small_button(
+                                "master-peek-mode-diff",
+                                "Diff",
+                                if is_diff {
+                                    ButtonVariant::Contrast
+                                } else {
+                                    ButtonVariant::Ghost
+                                },
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.master_peek_diff(d_env.clone(), d_tid.clone());
+                            })
+                            .build(k),
+                        )
+                        .child(el().grow(1.0))
+                        .child(
+                            small_button("master-peek-reply", "Reply", ButtonVariant::Outline)
+                                .on_press(move |s: &mut AppState| {
+                                    s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            small_button("master-peek-ask", "Ask", ButtonVariant::Outline)
+                                .on_press(move |s: &mut AppState| {
+                                    s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            small_button("master-peek-open", "Open", ButtonVariant::Ghost)
+                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                    s.open_thread_from_master(&o_env, &o_tid, tx);
+                                })
+                                .build(k),
+                        ),
+                );
+
+            let content = if is_diff {
+                let is_focused =
+                    norm_env_id(&s.environment.environment_id) == norm_env_id(env_id);
+                let diff_raw = is_focused
+                    .then(|| s.thread_diffs.get(thread_id))
+                    .flatten();
+                let mut dcol = col()
+                    .key("master-peek-diff-scroll")
+                    .w_full()
+                    .px(10.0)
+                    .py(10.0)
+                    .gap(6.0);
+                if let Some(patch) = diff_raw {
+                    let preview: String = patch.lines().take(80).collect::<Vec<_>>().join("\n");
+                    dcol = dcol.child(
+                        el().w_full()
+                            .px(8.0)
+                            .py(8.0)
+                            .radius(k.radius.sm)
+                            .fill(c.bg_deep)
+                            .border(1.0, c.border_weak)
+                            .child(
+                                text(if preview.trim().is_empty() {
+                                    "No file changes yet.".to_owned()
+                                } else {
+                                    preview
+                                })
+                                .font(k.ty.small.mono())
+                                .color(c.text_base)
+                                .wrap_anywhere()
+                                .selectable(true),
+                            ),
+                    );
+                } else {
+                    dcol = dcol.child(
+                        text(if is_focused {
+                            "Loading diff…"
+                        } else {
+                            "Diff preview is available after opening this remote thread."
+                        })
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                    );
+                }
+                scroll_pane(
+                    "master-peek-diff-area",
+                    "master-peek-diff-scroll",
+                    dcol.scroll(ScrollSpec { stick_bottom: false }),
+                    k,
+                )
+            } else {
+                let items = s.timeline_slice_in_env(env_id, thread_id);
+                let is_focused =
+                    norm_env_id(&s.environment.environment_id) == norm_env_id(env_id);
+                let body = if items.is_empty() {
+                    let loading = s
+                        .master_feed
+                        .prefetch_in_flight
+                        .contains(&(norm_env_id(env_id), thread_id.clone()));
+                    centered_status(
+                        loading.then(|| loading_spinner(13.0, c.text_muted)),
+                        if loading {
+                            "Loading thread preview…"
+                        } else {
+                            "No messages loaded yet"
+                        },
+                        None,
+                        None,
+                        k,
+                    )
+                } else if is_focused && s.timelines.contains_key(thread_id) {
+                    timeline::peek_turns(
+                        s,
+                        thread_id,
+                        items,
+                        "master-peek-scroll",
+                        peek_w,
+                        k,
+                    )
+                } else {
+                    let mut msgs = col().w_full().gap(8.0);
+                    for item in items.iter().rev().take(12).rev() {
+                        match item {
+                            TimelineItem::UserMessage { text: body, .. } => {
+                                msgs = msgs.child(
+                                    col()
+                                        .w_full()
+                                        .px(8.0)
+                                        .py(8.0)
+                                        .radius(k.radius.sm)
+                                        .fill(c.layer_02)
+                                        .child(
+                                            text(body.clone())
+                                                .font(k.ty.small)
+                                                .color(c.text_strong)
+                                                .wrap_anywhere(),
+                                        ),
+                                );
+                            }
+                            TimelineItem::AssistantMessage { text: body, .. }
+                                if !body.trim().is_empty() =>
+                            {
+                                msgs = msgs.child(
+                                    col()
+                                        .w_full()
+                                        .px(8.0)
+                                        .py(8.0)
+                                        .radius(k.radius.sm)
+                                        .fill(c.layer_01)
+                                        .border(1.0, c.border_weak)
+                                        .child(
+                                            text(body.clone())
+                                                .font(k.ty.small)
+                                                .color(c.text_base)
+                                                .wrap_anywhere(),
+                                        ),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    msgs
+                };
+                scroll_pane(
+                    "master-peek-scroll-area",
+                    "master-peek-scroll",
+                    col()
+                        .key("master-peek-scroll")
+                        .w_full()
+                        .px(10.0)
+                        .py(10.0)
+                        .scroll(ScrollSpec { stick_bottom: true })
+                        .scroll_anchor()
+                        .child(body),
+                    k,
+                )
+            };
+
+            col()
+                .key(format!("master-peek/{env_id}/{thread_id}"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(header)
+                .child(h_hairline(k).key("master-peek-header-div"))
+                .child(content)
+        }
+    }
+}
+
+/// Mode strip + Launch Bar / Reply Target Banner mounted directly above Master's composer area.
+fn master_composer_mode_header(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mode = &s.master_feed.composer_mode;
+    let is_master = matches!(mode, MasterComposerMode::Master);
+    let is_new = matches!(mode, MasterComposerMode::NewWork(_));
+    let is_reply = matches!(mode, MasterComposerMode::ReplyThread(_));
+
+    let mode_btn = |key: &'static str, lbl: &'static str, active: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .tab_stop(k)
+            .label(lbl)
+            .h(22.0)
+            .px(8.0)
+            .radius(5.0)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(if active { c.bg_accent } else { c.layer_02 })
+            .hover_fill(if active { c.bg_accent } else { c.layer_03 })
+            .child(
+                text(lbl)
+                    .font(k.ty.small_medium)
+                    .color(if active {
+                        Color::WHITE
+                    } else {
+                        c.text_base
+                    })
+                    .nowrap(),
+            )
+    };
+
+    let hint = match mode {
+        MasterComposerMode::Master => format!(
+            "Home: {} · delta context",
+            s.env_label_for(&s.home_master_env_id())
+        ),
+        MasterComposerMode::NewWork(_) => "Enter: background · ⌘Enter: open · 0 Master tokens".to_owned(),
+        MasterComposerMode::ReplyThread(_) => "Direct thread send · 0 Master tokens".to_owned(),
+    };
+
+    let mut top = col().w_full().gap(6.0).child(
+        row()
+            .key("master-composer-modes")
+            .w_full()
+            .gap(5.0)
+            .center_y()
+            .child(
+                mode_btn("master-mode-master", "✦ Master", is_master).on_press(
+                    |s: &mut AppState| s.reset_master_composer_mode(),
+                ),
+            )
+            .child(
+                mode_btn("master-mode-new", "+ New work", is_new).on_press(|s: &mut AppState| {
+                    s.enter_master_new_work_mode();
+                }),
+            )
+            .children(is_reply.then(|| mode_btn("master-mode-reply", "↪ Reply", true)))
+            .child(el().grow(1.0))
+            .child(text(hint).font(k.ty.small).color(c.text_faint).nowrap()),
+    );
+
+    match mode {
+        MasterComposerMode::NewWork(draft) => {
+            let target_env = draft
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| s.home_master_env_id());
+            let env_label = s.env_label_for(&target_env);
+            let projects = s.projects_in_env(&target_env);
+            let resolved_proj = draft
+                .project_id
+                .as_deref()
+                .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+                .or_else(|| {
+                    projects
+                        .iter()
+                        .find(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
+                });
+            let proj_name = resolved_proj
+                .map(|p| single_line_title(&p.title))
+                .unwrap_or_else(|| "No project".to_owned());
+            let is_focused_env = norm_env_id(&s.environment.environment_id) == target_env;
+            let base_label = if draft.use_worktree {
+                let br = draft
+                    .base_ref
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if is_focused_env && let Some(p) = resolved_proj {
+                            s.resolve_worktree_base_ref(&p.id, None, None)
+                        } else {
+                            "HEAD".to_owned()
+                        }
+                    });
+                format!("Worktree · {br}")
+            } else {
+                "Shared checkout".to_owned()
+            };
+            let perm_label = match draft.runtime_mode.as_deref().unwrap_or("full-access") {
+                "full-access" => "Full access",
+                "auto-accept-edits" | "auto" => "Auto-accept",
+                _ => "Supervised",
+            };
+
+            let bar = row()
+                .key("master-launch-bar")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .radius(7.0)
+                .center_y()
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(SCROLL_FADE)
+                .fill(c.layer_01)
+                .border(1.0, c.bg_accent.alpha(0.35))
+                .child(
+                    small_button("master-launch-env", format!("Env: {env_label}"), ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| {
+                            // Cycle through connected live environments.
+                            let mut envs = vec![norm_env_id(&s.environment.environment_id)];
+                            for o in s.other_servers.list() {
+                                if o.reach == crate::app::Reach::Live {
+                                    let id = norm_env_id(&o.id);
+                                    if !envs.contains(&id) {
+                                        envs.push(id);
+                                    }
+                                }
+                            }
+                            if let MasterComposerMode::NewWork(ref mut d) =
+                                s.master_feed.composer_mode
+                            {
+                                let cur = d
+                                    .env_id
+                                    .as_deref()
+                                    .map(norm_env_id)
+                                    .unwrap_or_else(|| envs[0].clone());
+                                let idx = envs.iter().position(|e| e == &cur).unwrap_or(0);
+                                let next = envs[(idx + 1) % envs.len()].clone();
+                                d.env_id = Some(next);
+                                d.project_id = None;
+                                d.base_ref = None;
+                            }
+                            s.master_feed.bump();
+                        })
+                        .build(k),
+                )
+                .child(
+                    small_button(
+                        "master-launch-project",
+                        format!("Repo: {proj_name}"),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        let env = match &s.master_feed.composer_mode {
+                            MasterComposerMode::NewWork(d) => d
+                                .env_id
+                                .as_deref()
+                                .map(norm_env_id)
+                                .unwrap_or_else(|| s.home_master_env_id()),
+                            _ => return,
+                        };
+                        let projs: Vec<String> = s
+                            .projects_in_env(&env)
+                            .into_iter()
+                            .filter(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
+                            .map(|p| p.id)
+                            .collect();
+                        if projs.is_empty() {
+                            return;
+                        }
+                        if let MasterComposerMode::NewWork(ref mut d) = s.master_feed.composer_mode
+                        {
+                            let idx = d
+                                .project_id
+                                .as_deref()
+                                .and_then(|cur| projs.iter().position(|id| id == cur))
+                                .unwrap_or(0);
+                            d.project_id = Some(projs[(idx + 1) % projs.len()].clone());
+                            d.base_ref = None;
+                        }
+                        s.master_feed.bump();
+                    })
+                    .build(k),
+                )
+                .child(
+                    small_button("master-launch-worktree", base_label, ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| {
+                            if let MasterComposerMode::NewWork(ref mut d) =
+                                s.master_feed.composer_mode
+                            {
+                                d.use_worktree = !d.use_worktree;
+                            }
+                            s.master_feed.bump();
+                        })
+                        .build(k),
+                )
+                .child(
+                    small_button("master-launch-perm", perm_label, ButtonVariant::Outline)
+                        .on_press(|s: &mut AppState| {
+                            if let MasterComposerMode::NewWork(ref mut d) =
+                                s.master_feed.composer_mode
+                            {
+                                let next = if d.runtime_mode.as_deref() == Some("full-access") {
+                                    "approval-required"
+                                } else {
+                                    "full-access"
+                                };
+                                d.runtime_mode = Some(next.to_owned());
+                            }
+                            s.master_feed.bump();
+                        })
+                        .build(k),
+                );
+            top = top.child(bar);
+        }
+        MasterComposerMode::ReplyThread(target) => {
+            let env_label = s.env_label_for(&target.env_id);
+            let can_steer = target.active_run_id.is_some();
+            let banner = row()
+                .key("master-reply-banner")
+                .w_full()
+                .px(9.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(7.0)
+                .center_y()
+                .fill(c.success.fg.alpha(0.11))
+                .border(1.0, c.success.fg.alpha(0.32))
+                .child(
+                    text(format!("Replying directly to {} · {env_label}", target.title))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                )
+                .children(can_steer.then(|| {
+                    small_button(
+                        "master-reply-steer-toggle",
+                        if target.steer { "Steer active run" } else { "Queue after run" },
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        if let MasterComposerMode::ReplyThread(ref mut t) =
+                            s.master_feed.composer_mode
+                        {
+                            t.steer = !t.steer;
+                        }
+                        s.master_feed.bump();
+                    })
+                    .build(k)
+                }))
+                .child(
+                    small_button("master-reply-cancel", "Esc ✕", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| s.reset_master_composer_mode())
+                        .build(k),
+                );
+            top = top.child(banner);
+        }
+        MasterComposerMode::Master => {}
+    }
+
+    top
+}
+
+/// Full-page Option D Split Rail Master Control Center (`WorkspaceTab::Master`), also shared by
+/// the upgraded detached Floating Master HUD window (`popout:master`).
+pub fn master_home_workspace(
+    s: &AppState,
+    stage_w: f32,
+    in_popout: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let wide = stage_w >= SPLIT_MIN_W;
+    let rail_w = if wide {
+        (stage_w * 0.38).clamp(310.0, 410.0).round()
+    } else {
+        0.0
+    };
+    let left_w = (stage_w - rail_w - if wide { 1.0 } else { 0.0 }).max(280.0);
+    let scroll_key = if in_popout {
+        MASTER_POPOUT_SCROLL_KEY.to_owned()
+    } else {
+        MASTER_SCROLL_KEY.to_owned()
+    };
+    let input_key = if in_popout {
+        MASTER_POPOUT_INPUT_KEY
+    } else {
+        MASTER_INPUT_KEY
+    };
+
+    let composer_block = col()
+        .key("master-home-composer-wrap")
+        .w_full()
+        .px(14.0)
+        .pt(8.0)
+        .pb(10.0)
+        .gap(6.0)
+        .shrink_by(0.0)
+        .fill(c.bg_base)
+        .child(master_composer_mode_header(s, k))
+        .child(master_composer_area(s, input_key, (left_w - 28.0).max(220.0), k));
+
+    let left_col = col()
+        .key("master-home-stream-col")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(master_virtual_stream(
+            s,
+            (left_w - 32.0).max(240.0),
+            scroll_key,
+            k,
+        ))
+        .child(h_hairline(k).key("master-home-composer-div"))
+        .child(composer_block);
+
+    let slots = s.master_needs_you_slots();
+    let needs_count = slots
+        .iter()
+        .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
+        .count();
+
+    let body = if wide {
+        row()
+            .key("master-home-split")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(left_col)
+            .child(v_hairline(k).key("master-split-div"))
+            .child(master_split_rail(s, &slots, needs_count, rail_w, k))
+    } else {
+        // On narrow windows (<760px) and compact floating HUDs, provide a full-capability
+        // `Stream | Needs you (N) | Peek` tab switcher so every approval (with hover-freeze) and
+        // Peek/Diff/Recap remain reachable and scrollable.
+        let compact_tab = s.master_feed.compact_tab;
+        let c_tab_btn = |key: &'static str, lbl: String, tab: MasterCompactTab| {
+            let active = compact_tab == tab;
+            row()
+                .key(key)
+                .role("button")
+                .tab_stop(k)
+                .label(lbl.clone())
+                .h(26.0)
+                .px(9.0)
+                .radius(6.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
+                .border(
+                    1.0,
+                    if active {
+                        c.border_weak
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState| s.master_set_compact_tab(tab))
+                .child(
+                    text(lbl)
+                        .font(k.ty.small_medium)
+                        .color(if active { c.text_strong } else { c.text_muted })
+                        .nowrap(),
+                )
+        };
+        let compact_tabs = row()
+            .key("master-compact-tabs")
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .gap(4.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(c.bg_deep)
+            .child(c_tab_btn(
+                "master-compact-tab-stream",
+                "Stream".to_owned(),
+                MasterCompactTab::Stream,
+            ))
+            .child(c_tab_btn(
+                "master-compact-tab-needs",
+                format!("Needs you ({needs_count})"),
+                MasterCompactTab::NeedsYou,
+            ))
+            .child(c_tab_btn(
+                "master-compact-tab-peek",
+                "Peek".to_owned(),
+                MasterCompactTab::Peek,
+            ));
+        let solid = crate::ui::custom::kit::solid(k);
+        let compact_pane = match compact_tab {
+            MasterCompactTab::Stream => left_col,
+            MasterCompactTab::NeedsYou => render_needs_you_list(s, &slots, &solid),
+            MasterCompactTab::Peek => render_peek_panel(s, (stage_w - 24.0).max(220.0), &solid),
+        };
+        col()
+            .key("master-home-compact")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(compact_tabs)
+            .child(h_hairline(k).key("master-compact-tabs-div"))
+            .child(compact_pane)
+    };
+
+    col()
+        .key(if in_popout {
+            "master-hud-workspace"
+        } else {
+            "master-home-workspace"
+        })
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(c.bg_base)
+        .child(master_header_bar(s, in_popout, !wide, needs_count, k))
+        .child(h_hairline(k).key("master-home-header-div"))
+        .child(body)
+}
+
+/// Pinned top-of-sidebar Master Home entry (`sidebar-master-home`), replacing the old bottom
+/// `sidebar_master_dock`. Shows active selection on `WorkspaceTab::Master` and live waiting count.
+pub fn sidebar_master_home(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let active = s.is_master_page_active();
+    let busy = s.is_master_busy();
+    let waiting = s.threads_waiting_on_user();
+    let dark = is_dark(k);
+
+    let fill = if active {
+        c.bg_accent.alpha(if dark { 0.16 } else { 0.11 })
+    } else {
+        if dark { c.layer_01.alpha(0.75) } else { c.layer_01 }
+    };
+    let border = if active {
+        c.bg_accent.alpha(0.45)
+    } else {
+        c.border_weak
+    };
+
+    let mut row_btn = row()
+        .key("sidebar-master-home")
+        .role("button")
+        .tab_stop(k)
+        .label("Open Master Control Center")
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(7.0)
+        .radius(k.radius.md)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(c.layer_02)
+        .on_press(|s: &mut AppState, tx: &mut Tx| {
+            s.open_master_home(tx);
+        })
+        .child(
+            row()
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .shrink_by(0.0)
+                .fill(c.bg_accent.alpha(0.16))
+                .child(if busy {
+                    loading_spinner(11.0, c.text_accent)
+                } else {
+                    icon(&ICON_SPARK, 11.5).color(c.text_accent)
+                }),
+        )
+        .child(
+            text("Master")
+                .font(k.ty.ui_medium)
+                .color(c.text_strong)
+                .nowrap(),
+        )
+        .child(el().grow(1.0));
+
+    if waiting > 0 {
+        row_btn = row_btn.child(chip_pill(
+            waiting.to_string(),
+            c.warning.fg,
+            c.warning.fg.alpha(0.16),
+            k,
+        ));
+    } else {
+        row_btn = row_btn.child(text("⌘0").font(k.ty.small).color(c.text_faint));
+    }
+
+    col()
+        .w_full()
+        .px(8.0)
+        .pt(6.0)
+        .pb(4.0)
+        .shrink_by(0.0)
+        .child(row_btn)
+}

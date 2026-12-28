@@ -456,6 +456,10 @@ pub enum TimelineItem {
         is_error: bool,
         is_subtle: bool,
         source_kind: Option<String>,
+        #[serde(default)]
+        source_thread_id: Option<String>,
+        #[serde(default)]
+        source_environment_id: Option<String>,
     },
 }
 
@@ -1003,6 +1007,8 @@ impl TimelineItem {
                     is_error: true,
                     is_subtle: false,
                     source_kind: None,
+                    source_thread_id: None,
+                    source_environment_id: None,
                 })
             }
             "system_notice" => {
@@ -1036,13 +1042,27 @@ impl TimelineItem {
                     is_error,
                     is_subtle: !is_error && !is_warning,
                     source_kind: Some("system".to_owned()),
+                    source_thread_id: None,
+                    source_environment_id: None,
                 })
             }
             "notification" => {
-                let source_kind = obj
-                    .get("source")
-                    .and_then(Value::as_object)
-                    .and_then(|s| str_trimmed(s, "kind"));
+                let source_obj = obj.get("source").and_then(Value::as_object);
+                let source_kind = source_obj.and_then(|s| str_trimmed(s, "kind"));
+                let first_thread = obj
+                    .get("threads")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_object);
+                // Only true server LaunchNotice items (`source.launchedThreadId`) carry a launch
+                // dedup source thread id, matching upstream `NotificationMailbox.ts`.
+                let launched_tid = source_obj.and_then(|s| str_trimmed(s, "launchedThreadId"));
+                let source_thread_id = launched_tid;
+                let source_environment_id = source_thread_id.as_ref().and_then(|_| {
+                    first_thread
+                        .and_then(|t| str_trimmed(t, "environmentId"))
+                        .or_else(|| source_obj.and_then(|s| str_trimmed(s, "environmentId")))
+                });
                 let outcome = str_ref(obj, "outcome").unwrap_or("updated");
                 let summary = first_trimmed(obj, &["summary", "title", "message"]).map(str::to_owned);
                 let detail = str_trimmed(obj, "detail");
@@ -1076,6 +1096,8 @@ impl TimelineItem {
                     is_error,
                     is_subtle: !is_error,
                     source_kind,
+                    source_thread_id,
+                    source_environment_id,
                 })
             }
             _ => None,

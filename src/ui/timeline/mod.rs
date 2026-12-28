@@ -304,6 +304,8 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             is_error,
             is_subtle,
             source_kind,
+            source_thread_id,
+            source_environment_id,
         } => {
             id.hash(h);
             title.hash(h);
@@ -311,6 +313,8 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             is_error.hash(h);
             is_subtle.hash(h);
             source_kind.hash(h);
+            source_thread_id.hash(h);
+            source_environment_id.hash(h);
         }
     }
 }
@@ -1580,7 +1584,11 @@ fn render_turn_block(
         }
     };
     let block = || col().w_full().gap(message_gap(s)).child(prompt());
-    let key = format!("turn/{turn_id}");
+    let key = if feed.restricted && scroll_root_key == "master-peek-scroll" {
+        format!("peek-turn/{turn_id}")
+    } else {
+        format!("turn/{turn_id}")
+    };
     if is_active {
         let active = append_active_timeline_slice(block().key(key), s, feed, body_slice, k);
         return apply_find_highlight(active);
@@ -1590,6 +1598,7 @@ fn render_turn_block(
         has_folded_match,
         scroll_root_key,
         feed.main,
+        feed.restricted,
         feed.width.round() as u32,
         feed.thread_id(),
         hash_turn_items_with_global(
@@ -1888,7 +1897,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     // history never changes containers or loses the viewport's anchor.
     let feed = if !items.is_empty() {
         let turns_list = virtual_turns(
-            s, items, items_struct_rev, &user_positions, None, s.active_timeline_scroll_key(), feed_w, Rc::clone(&chat_k),
+            s, items, items_struct_rev, &user_positions, None, s.active_timeline_scroll_key(), feed_w, false, Rc::clone(&chat_k),
         );
         let mut wrap = col()
             .key("timeline-content")
@@ -2466,6 +2475,31 @@ pub(super) fn popout_turns(
     feed_w: f32,
     k: &Kit,
 ) -> El {
+    popout_turns_inner(s, thread_id, items, scroll_key, feed_w, false, k)
+}
+
+/// Restricted variant of `popout_turns` for Master Peek (never mounts inline secret inputs and
+/// namespaces turn keys to avoid colliding with Master's own stream).
+pub(super) fn peek_turns(
+    s: &AppState,
+    thread_id: &str,
+    items: &[TimelineItem],
+    scroll_key: &str,
+    feed_w: f32,
+    k: &Kit,
+) -> El {
+    popout_turns_inner(s, thread_id, items, scroll_key, feed_w, true, k)
+}
+
+fn popout_turns_inner(
+    s: &AppState,
+    thread_id: &str,
+    items: &[TimelineItem],
+    scroll_key: &str,
+    feed_w: f32,
+    restricted: bool,
+    k: &Kit,
+) -> El {
     let items_struct_rev = s.timelines.get(thread_id).map(|v| {
         if v.last()
             .is_some_and(|it| !matches!(it, TimelineItem::UserMessage { .. }))
@@ -2484,7 +2518,59 @@ pub(super) fn popout_turns(
         Some(thread_id),
         scroll_key.to_owned(),
         feed_w,
+        restricted,
         chat_kit(s, k),
+    )
+}
+
+/// Shared global interactive timeline hash computed once per Master stream frame.
+pub(crate) fn timeline_global_interactive_hash(s: &AppState) -> u64 {
+    let mut global_ih = crate::ui::theme::FastHasher::new();
+    hash_timeline_global_interactive_state(s, &mut global_ih);
+    global_ih.finish()
+}
+
+/// Renders one Master conversation turn slice inside the Master Control Center virtualized stream,
+/// reusing `r3`'s rich turn block renderer (markdown, tool calls, citations, HTML renders, links).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_master_turn_slice(
+    s: &AppState,
+    env_id: &str,
+    thread_id: &str,
+    slice: &[TimelineItem],
+    start_idx: usize,
+    is_active_turn: bool,
+    scroll_root_key: &str,
+    feed_w: f32,
+    global_interactive: u64,
+    k: &Kit,
+) -> El {
+    let feed = Feed {
+        thread: s.thread_in_env(env_id, thread_id),
+        main: false,
+        width: feed_w,
+        restricted: true,
+    };
+    let slice_rev = if crate::app::master_feed::norm_env_id(&s.environment.environment_id)
+        == crate::app::master_feed::norm_env_id(env_id)
+    {
+        s.timelines
+            .get(thread_id)
+            .map(|v| v.slice_rev((start_idx + slice.len()).min(v.len())))
+    } else {
+        None
+    };
+    let ck = chat_kit(s, k);
+    render_turn_block(
+        s,
+        feed,
+        slice,
+        slice_rev,
+        start_idx,
+        is_active_turn,
+        scroll_root_key,
+        global_interactive,
+        &ck,
     )
 }
 
@@ -2499,6 +2585,7 @@ fn virtual_turns(
     popout: Option<&str>,
     scroll_root_key: String,
     feed_w: f32,
+    restricted: bool,
     chat_k: Rc<Kit>,
 ) -> El {
     let thread_id = popout.or(s.selected_thread.as_deref()).unwrap_or_default();
@@ -2578,6 +2665,7 @@ fn virtual_turns(
                         thread: st.thread_by_id(id),
                         main: false,
                         width: feed_w,
+                        restricted,
                     },
                 ),
                 None => (

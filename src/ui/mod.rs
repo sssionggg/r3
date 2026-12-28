@@ -12,6 +12,7 @@ pub mod files_view;
 pub mod inspector;
 pub(crate) mod issue_view;
 pub(crate) mod line_notes;
+pub mod master_home;
 pub mod master_thread;
 pub mod native_menus;
 pub mod popout;
@@ -238,6 +239,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     let can_back = s.can_navigate_back();
     let can_forward = s.can_navigate_forward();
     let hub_title = match s.active_tab {
+        WorkspaceTab::Master => Some(("Master".to_owned(), false)),
         WorkspaceTab::PullRequests => Some(("Pull requests & issues".to_owned(), false)),
         WorkspaceTab::Automations => Some(("Automations".to_owned(), false)),
         WorkspaceTab::Usage => Some(("Usage".to_owned(), false)),
@@ -687,7 +689,7 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         .or_else(|| tip.anchor_key.strip_prefix("side-chat-delete/"))
         && s.active_right_panel_side_chat_id() != Some(tid)
         && !(tip.anchor_key.starts_with("side-chat-model-trigger/")
-            && s.is_master_chatbox_visible()
+            && s.is_master_surface_visible()
             && s.is_master_thread(tid))
     {
         return;
@@ -722,7 +724,7 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         }
     }
     if (tip.anchor_key.starts_with("master-chatbox-") || tip.anchor_key == "master-scroll-bottom")
-        && !s.is_master_chatbox_visible()
+        && !s.is_master_surface_visible()
     {
         return;
     }
@@ -1289,7 +1291,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(c.bg_deep);
 
 
-    if s.recaps.notice.is_some() && s.connection.is_live() {
+    if s.recaps.notice.is_some()
+        && s.connection.is_live()
+        && s.active_tab != WorkspaceTab::Master
+    {
         main_body = main_body.child(usage_view::recaps::wake_banner(s, &k));
     }
 
@@ -1303,7 +1308,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // squeezing the main chat thread column below 460px.
     const MIN_STAGE_W: f32 = 460.0;
     let [rail_left, rail_right] = rail::sides(s);
-    let show_sidebar = on_threads && !s.needs_connection();
+    let show_sidebar = s.shows_sidebar();
     let show_rail_div = rail_left > 0.0 && show_sidebar && s.is_thread_list_visible();
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
     // Fit a copy so the saved width returns when the window grows. Above 1000pt,
@@ -1387,6 +1392,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             main_body.child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k));
     } else {
         let tab_view = match s.active_tab {
+            WorkspaceTab::Master => master_home::master_home_workspace(s, stage_w, false, &k),
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
                 timeline::chat_workspace(s, stage_w, selection_anchor.is_some(), &k)
             }

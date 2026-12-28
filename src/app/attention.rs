@@ -10,10 +10,11 @@ use crate::client::RuntimeKey;
 use crate::protocol::{ThreadShell, TimelineItem, is_runtime_request_pending, single_line_title};
 use crate::ui::timeline::approval_title;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttentionKind {
     Approval,
     Question,
+    PlanReady,
     Secret,
     Link,
     Handoff,
@@ -50,6 +51,21 @@ impl AttentionItem {
             Some(env_id) => format!("{env_id}/{}/{}", self.thread_id, self.request_id),
             None => format!("{}/{}", self.thread_id, self.request_id),
         }
+    }
+
+    /// Concrete environment ID for this item, falling back to `focused_env_id` when local.
+    pub fn resolved_env_id<'a>(&'a self, focused_env_id: &'a str) -> &'a str {
+        self.environment_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or(focused_env_id)
+    }
+
+    /// Environment-qualified stable key that never flips when the user focuses another server.
+    pub fn stable_key(&self, focused_env_id: &str) -> String {
+        let env = self.resolved_env_id(focused_env_id);
+        let env = if env.trim().is_empty() { "local" } else { env };
+        format!("{env}/{}/{}", self.thread_id, self.request_id)
     }
 
     pub fn runtime_key(&self) -> RuntimeKey {
@@ -167,6 +183,11 @@ impl AppState {
                 .collect();
             other_threads.sort_by(|a, b| b.inbox_sort_timestamp().cmp(a.inbox_sort_timestamp()));
             for thread in other_threads {
+                let before = items.len();
+                self.push_asked_elsewhere(other, thread, &mut items);
+                if items.len() > before {
+                    continue;
+                }
                 let (kind, what, summary) = if let Some(request) = &thread.pending_runtime_request {
                     let what = request_name(request.request_kind.as_deref());
                     (AttentionKind::Unloaded, what, "Open the thread to see what it asks.".to_owned())
@@ -186,6 +207,14 @@ impl AppState {
                         "The provider blocked a tool call and stopped. Open the thread to review."
                             .to_owned(),
                     )
+                } else if thread.has_actionable_plan() && !thread.is_busy() && thread.is_in_inbox() {
+                    let preview = thread
+                        .latest_visible_message
+                        .as_deref()
+                        .map(|m| first_line(&m.text))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Proposed plan ready for review.".to_owned());
+                    (AttentionKind::PlanReady, "Plan ready".to_owned(), preview)
                 } else if thread.needs_attention() && thread.is_in_inbox() {
                     let why = first_of([thread.last_error.as_deref()]);
                     let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
@@ -198,7 +227,13 @@ impl AppState {
                     .as_ref()
                     .map(|r| r.request_id.clone())
                     .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| "thread".to_owned());
+                    .unwrap_or_else(|| {
+                        if kind == AttentionKind::PlanReady {
+                            "plan".to_owned()
+                        } else {
+                            "thread".to_owned()
+                        }
+                    });
                 let entry = AttentionItem {
                     kind,
                     environment_id: Some(other.id.clone()),
@@ -249,6 +284,11 @@ impl AppState {
             .timelines
             .get(&thread.id)
             .map(crate::tracked::TrackedVec::as_slice)
+            .or_else(|| {
+                self.cached_thread_pages
+                    .get(&thread.id)
+                    .map(|p| p.items.as_slice())
+            })
             .unwrap_or(&[]);
         if !open
             && let Some(expected) = shell_req_id
@@ -268,6 +308,58 @@ impl AppState {
                 kind,
                 environment_id: None,
                 sending: self.runtime_requests.sending.contains_key(&key),
+                thread_id: key.thread_id,
+                request_id: key.request_id,
+                what,
+                summary,
+            });
+        }
+    }
+
+    fn push_asked_elsewhere(
+        &self,
+        other: &super::OtherServer,
+        thread: &ThreadShell,
+        items: &mut Vec<AttentionItem>,
+    ) {
+        if !thread.is_waiting_on_user() || other.live.stale_timeline_threads.contains(&thread.id) {
+            return;
+        }
+        let shell_req_id = thread
+            .pending_runtime_request
+            .as_ref()
+            .map(|r| r.request_id.as_str())
+            .filter(|id| !id.is_empty());
+        let slice = other
+            .live
+            .timelines
+            .get(&thread.id)
+            .map(crate::tracked::TrackedVec::as_slice)
+            .or_else(|| {
+                other
+                    .live
+                    .cached_thread_pages
+                    .get(&thread.id)
+                    .map(|p| p.items.as_slice())
+            })
+            .unwrap_or(&[]);
+        if let Some(expected) = shell_req_id
+            && !slice
+                .iter()
+                .any(|item| asked(item).is_some_and(|(_, id, ..)| id == expected))
+        {
+            return;
+        }
+        for item in slice {
+            let Some((kind, id, what, summary)) = asked(item) else { continue };
+            let key = RuntimeKey { thread_id: thread.id.clone(), request_id: id.to_owned() };
+            if other.live.runtime_requests.dismissed.contains(&key) {
+                continue;
+            }
+            items.push(AttentionItem {
+                kind,
+                environment_id: Some(other.id.clone()),
+                sending: other.live.runtime_requests.sending.contains_key(&key),
                 thread_id: key.thread_id,
                 request_id: key.request_id,
                 what,
@@ -298,6 +390,14 @@ impl AppState {
                 "The provider blocked a tool call and stopped. Open the thread to review."
                     .to_owned(),
             )
+        } else if thread.has_actionable_plan() && !thread.is_busy() && thread.is_in_inbox() {
+            let preview = thread
+                .latest_visible_message
+                .as_deref()
+                .map(|m| first_line(&m.text))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Proposed plan ready for review.".to_owned());
+            (AttentionKind::PlanReady, "Plan ready".to_owned(), preview)
         } else if thread.needs_attention()
             && thread.is_in_inbox()
             && !self.timelines.contains_key(&thread.id)
@@ -313,7 +413,13 @@ impl AppState {
             kind,
             environment_id: None,
             thread_id: thread.id.clone(),
-            request_id: request_id.filter(|id| !id.is_empty()).unwrap_or_else(|| "thread".to_owned()),
+            request_id: request_id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
+                if kind == AttentionKind::PlanReady {
+                    "plan".to_owned()
+                } else {
+                    "thread".to_owned()
+                }
+            }),
             what,
             summary,
             sending: false,

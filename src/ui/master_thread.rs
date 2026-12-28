@@ -76,10 +76,11 @@ fn attached_chips_strip(s: &AppState, can_operate: bool, k: &Kit) -> Option<El> 
         .scroll_x()
         .scroll_x_wheel(true)
         .scroll_edge_fade(SCROLL_FADE);
-    for (_, tid, title) in &s.master.attached_threads {
+    for (env, tid, title) in &s.master.attached_threads {
+        let rm_env = env.clone();
         let rm_id = tid.clone();
         let chip = row()
-            .key(format!("master-attach/{tid}"))
+            .key(format!("master-attach/{env}/{tid}"))
             .h(22.0)
             .pl(7.0)
             .pr(4.0)
@@ -98,8 +99,10 @@ fn attached_chips_strip(s: &AppState, can_operate: bool, k: &Kit) -> Option<El> 
             )
             .child(
                 close_icon_btn(16.0, "Remove referenced thread", k)
-                    .key(format!("master-attach-rm/{tid}"))
-                    .on_press(move |s: &mut AppState| s.remove_master_attachment(&rm_id)),
+                    .key(format!("master-attach-rm/{env}/{tid}"))
+                    .on_press(move |s: &mut AppState| {
+                        s.remove_master_attachment_in_env(&rm_env, &rm_id);
+                    }),
             );
         strip = strip.child(chip);
     }
@@ -1079,18 +1082,14 @@ pub(crate) fn master_timeline_stage(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let master_id = s.master_thread_id().map(str::to_owned);
-    let master_shell = master_id.as_deref().and_then(|id| s.thread_by_id(id));
+    let master_id = s.home_master_thread_id().map(str::to_owned);
+    let master_shell = s.master_thread();
 
     let mut feed = col().w_full().min_w(0.0).gap(10.0);
     if let Some(ref tid) = master_id {
-        let items = s
-            .timelines
-            .get(tid)
-            .map(crate::tracked::TrackedVec::as_slice)
-            .unwrap_or(&[]);
+        let items = s.home_master_timeline_slice();
         if items.is_empty() {
-            if s.loading_threads.contains(tid) {
+            if s.is_focused_env_home_master() && s.loading_threads.contains(tid) {
                 feed = feed.child(
                     centered_status(
                         Some(loading_spinner(14.0, c.text_muted)),
@@ -1143,13 +1142,26 @@ pub(crate) fn master_timeline_stage(
         k,
     );
 
-    let mut stage = col()
+    let stage = col()
         .key("master-stage")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .child(scroll_area);
 
+    attach_master_stage_popovers(stage, s, scroll_key_jump, include_model_picker, k)
+}
+
+/// Pins Master's floating popovers (switch menu, scroll-to-bottom jump, model picker, `@` mention
+/// picker, and `/` command menu) onto any Master timeline stage container.
+pub(crate) fn attach_master_stage_popovers(
+    mut stage: El,
+    s: &AppState,
+    scroll_key_jump: String,
+    include_model_picker: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
     if let Some(switch_menu) = switch_thread_popover(s, k) {
         stage = stage.child(
             col()
@@ -1236,7 +1248,7 @@ pub fn mount_master_chatbox(
     // Minimized fallback pill: shown only when the sidebar is NOT visible (PRs, Automations,
     // Usage, custom panels, or collapsed sidebar via ⌘B) so Master is still one click away.
     if !s.is_master_chatbox_visible() {
-        if sidebar_visible {
+        if sidebar_visible || s.is_master_page_active() {
             return;
         }
         let compact_orb = s.on_threads_page();
@@ -1668,20 +1680,4 @@ pub fn mount_master_chatbox(
                 .child(side_chat_model_picker_popover(s, picker_target, k)),
         );
     }
-}
-
-/// Shared composer key for the detached Floating Master HUD window (`src/ui/popout.rs`).
-pub(crate) fn master_popout_composer(s: &AppState, window_w: f32, k: &Kit) -> El {
-    col()
-        .w_full()
-        .px(14.0)
-        .pt(8.0)
-        .pb(12.0)
-        .shrink_by(0.0)
-        .child(master_composer_area(
-            s,
-            MASTER_POPOUT_INPUT_KEY,
-            (window_w - 28.0).max(320.0),
-            k,
-        ))
 }

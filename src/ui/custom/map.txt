@@ -2,8 +2,9 @@ rail-shell
  rail-row
   nav-rail
    rail-top-drag
-   rail-threads
+   rail-master
     rail-attention-badge
+   rail-threads
    rail-prs
    rail-automations
    rail-usage
@@ -18,6 +19,7 @@ rail-shell
        sidebar-titlebar
         sidebar-titlebar-clear
        pane-body
+        sidebar-master-home
         sidebar-shell
          sidebar-mode-lab
           sidebar

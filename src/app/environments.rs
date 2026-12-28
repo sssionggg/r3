@@ -649,8 +649,7 @@ impl AppState {
     /// Sends a `ClientCommand` to the specific environment's live bridge.
     pub(crate) fn send_to_env(&self, env_id: &str, cmd: ClientCommand) -> bool {
         if let Some(bridge) = self.bridge_for_env(env_id) {
-            bridge.send(cmd);
-            true
+            bridge.try_send(cmd)
         } else {
             false
         }
@@ -1425,7 +1424,7 @@ impl AppState {
         // Hydrate active-view feeds & reload any background-stale visible timelines.
         if self.connection.is_live() {
             self.subscribe_missing_visible_timelines(true);
-            if self.is_master_chatbox_visible() {
+            if self.is_master_conversation_shown() {
                 self.ensure_master_subscribed();
             }
             if self.active_modal == ActiveModal::Settings {
@@ -2316,6 +2315,7 @@ impl AppState {
             }
         }
         self.other_servers.list_mut().retain(|o| o.id != env_id);
+        self.master_feed.forget_env(env_id);
         self.draft_keeper.files.forget_matching(|key| {
             key == env_id
                 || key.starts_with(&format!("{env_id}@connect:"))

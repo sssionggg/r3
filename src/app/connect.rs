@@ -600,6 +600,7 @@ impl AppState {
         self.persisted.saved_ssh_targets.retain(|t| !t.is_target(target));
         for env_id in &removed_envs {
             self.persisted.queued_thread_changes.retain(|q| q.environment_id != *env_id);
+            self.master_feed.forget_env(env_id);
             if self.environment.environment_id != *env_id && self.bridge.is_some() {
                 crate::storage::clear_warm_cache_for_env(env_id);
             }
@@ -1091,6 +1092,11 @@ impl AppState {
         self.persisted.hidden_servers.retain(|hidden| hidden != id);
         self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != id);
         self.other_servers.list_mut().retain(|o| o.id != id);
+        self.master_feed.forget_env(id);
+        self.work_news.forget_env(id);
+        if self.persisted.primary_master_env_id.as_deref() == Some(id) {
+            self.persisted.primary_master_env_id = None;
+        }
         if self.environment.environment_id != id {
             self.draft_keeper.files.forget_matching(|key| {
                 key == id
@@ -1099,6 +1105,7 @@ impl AppState {
                         .iter()
                         .any(|url| key == format!("{id}@direct:{url}"))
             });
+            self.master_feed.forget_env(id);
             if self.bridge.is_some() {
                 crate::storage::clear_warm_cache_for_env(id);
             }
@@ -1220,6 +1227,7 @@ impl AppState {
         self.terminal_status = "disconnected".to_owned();
         self.terminals = Terminals::default();
         self.script_settings = ScriptSettings::default();
+        self.master_feed.clear_all();
         if self.bridge.is_some() {
             clear_warm_cache();
         }

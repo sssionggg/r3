@@ -1318,7 +1318,7 @@ impl AppState {
             if let Some(stid) = self.active_right_panel_thread_id().map(str::to_owned) {
                 self.subscribe_side_thread(&stid, false);
             }
-            if self.is_master_chatbox_visible() {
+            if self.is_master_surface_visible() {
                 self.ensure_master_subscribed();
             }
         }
@@ -1369,7 +1369,7 @@ impl AppState {
             ComposerKind::Main
         } else if self.popout_threads.contains_key(thread_id) {
             ComposerKind::Popout
-        } else if self.is_master_chatbox_visible() && self.is_master_thread(thread_id) {
+        } else if self.is_master_conversation_shown() && self.is_master_thread(thread_id) {
             self.master.away_from_bottom = false;
             self.master.pending_scroll_bottom = true;
             ComposerKind::Master

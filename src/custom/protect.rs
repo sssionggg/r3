@@ -30,6 +30,16 @@ const PROTECTED: &[(&str, &str)] = &[
     ("submit-answers/*", ASKS),
     ("review-command", ASKS),
     ("approvals-inbox*", ASKS),
+    ("master-needs-you*", ASKS),
+    ("master-ask*", ASKS),
+    ("master-home-env-pill", TRUST),
+    ("master-composer-modes", TRUST),
+    ("master-mode-*", TRUST),
+    ("master-reply-*", TRUST),
+    ("master-launch-*", ACCESS),
+    ("master-working-stop/*", ASKS),
+    ("master-event-impl/*", ASKS),
+    ("master-batch-settle/*", ASKS),
     ("child-approval/*", ASKS),
     ("subagent-asks/*", ASKS),
     ("child-thread-approvals-banner", ASKS),
@@ -135,6 +145,8 @@ pub fn is_protected(key: &str) -> bool {
 /// around them, so nobody can look whether one does.
 pub fn may_hold_protected(key: &str) -> bool {
     key.starts_with("timeline-turns/")
+        || key.starts_with("master-stream/")
+        || key.starts_with("master-needs-you")
 }
 
 /// Why `pattern` can't be customized, when it names a protected element. A wider pattern may still
@@ -198,6 +210,21 @@ mod tests {
             "approvals-inbox",
             "approvals-inbox-review/thr/req",
             "approvals-inbox-item/thr/req",
+            "master-needs-you-rail",
+            "master-ask-approval/env/thr/req",
+            "master-ask-allow/env/thr/req",
+            "master-ask/item",
+            "master-home-env-pill",
+            "master-composer-modes",
+            "master-mode-new",
+            "master-reply-banner",
+            "master-launch-perm",
+            "master-launch-project",
+            "master-launch-worktree",
+            "master-launch-env",
+            "master-working-stop/env/thr",
+            "master-event-impl/ev1",
+            "master-batch-settle/env/grp",
             "feedback-send/r1",
             "feedback-decline/r1",
             "draft-hero-runtime-toggle",
@@ -229,6 +256,9 @@ mod tests {
         }
         assert!(why_protected("settings-n*").is_some());
         assert!(why_protected("question/*").is_some());
+        assert!(may_hold_protected("timeline-turns/t1"));
+        assert!(may_hold_protected("master-stream/master-scroll"));
+        assert!(may_hold_protected("master-needs-you-rail"));
         for key in ["nav-rail", "rail-settings", "thread/abc", "composer-card", "toolbar-leading", "pr-page/1", "item/a"] {
             assert!(!is_protected(key) && why_protected(key).is_none(), "{key}");
         }

@@ -409,11 +409,13 @@ pub(super) struct Feed<'a> {
     /// Available column width in points, used by Markdown wide tables to decide column layout
     /// and horizontal scroll overflow.
     pub width: f32,
+    /// When `true` (Master stream / Peek), never mount inline secret inputs inside scrollback.
+    pub restricted: bool,
 }
 
 impl<'a> Feed<'a> {
     pub(super) fn main(s: &'a AppState, width: f32) -> Self {
-        Self { thread: s.active_thread(), main: true, width }
+        Self { thread: s.active_thread(), main: true, width, restricted: false }
     }
 
     pub(super) fn thread_id(self) -> Option<&'a str> {
@@ -2029,19 +2031,63 @@ pub(super) fn render_timeline_item_content(
                 )
         }
 
-        TimelineItem::SecretRequest(req) => render_secret_request_card(
-            s,
-            owner,
-            &req.id,
-            &req.label,
-            &req.reason,
-            req.url.as_deref(),
-            req.placeholder.as_deref(),
-            req.delivery.as_deref(),
-            &req.fields,
-            &req.status,
-            k,
-        ),
+        TimelineItem::SecretRequest(req) => {
+            if feed.restricted && is_runtime_request_pending(&req.status) {
+                let target_tid = owner.clone();
+                let mut card = request_card(&req.id, true, k)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(icon(&ICON_KEY, 14.0).color(c.warning.fg))
+                            .child(
+                                text(req.label.clone())
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_strong)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text("Secrets are only entered directly inside their owning thread.")
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
+                    );
+                if let Some(tid) = target_tid {
+                    card = card.child(
+                        small_button(
+                            format!("secret-open-thread/{}", req.id),
+                            "Open thread",
+                            ButtonVariant::Contrast,
+                        )
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            let home = s.home_master_env_id();
+                            s.open_thread_from_master(&home, &tid, tx);
+                        })
+                        .build(k),
+                    );
+                }
+                card
+            } else {
+                render_secret_request_card(
+                    s,
+                    owner,
+                    &req.id,
+                    &req.label,
+                    &req.reason,
+                    req.url.as_deref(),
+                    req.placeholder.as_deref(),
+                    req.delivery.as_deref(),
+                    &req.fields,
+                    &req.status,
+                    k,
+                )
+            }
+        }
 
         TimelineItem::LinkRequest(req) => {
             let (id, url, reason, label, hint, requested_access, status) = (
@@ -2308,6 +2354,7 @@ pub(super) fn render_timeline_item_content(
             is_error,
             is_subtle,
             source_kind,
+            ..
         } => {
             if *is_subtle {
                 let primary = if !title.is_empty() {
@@ -3441,7 +3488,7 @@ pub(crate) fn append_timeline_items_plain(
     feed_w: f32,
     k: &Kit,
 ) -> El {
-    let feed = Feed { thread, main: false, width: feed_w };
+    let feed = Feed { thread, main: false, width: feed_w, restricted: true };
     let thread_busy = thread.is_some_and(|t| s.is_thread_effectively_busy(&t.id));
     let last_user_idx = items
         .iter()

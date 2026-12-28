@@ -9,7 +9,7 @@ use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
 use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
-    ICON_CHART, ICON_GEAR, ICON_PR, ICON_THREADS, ICON_ZAP, TabStop as _, icon_tooltip,
+    ICON_CHART, ICON_GEAR, ICON_PR, ICON_SPARK, ICON_THREADS, ICON_ZAP, TabStop as _, icon_tooltip,
     neutral_selection_fill, num,
 };
 
@@ -169,15 +169,30 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             Some(badge) => tile.pr(4.0).pt(4.0).child(badge),
             None => tile,
         };
-        let threads = icon_tooltip(
+        let master = icon_tooltip(
             with_count(
                 tile(
-                    &ICON_THREADS,
-                    action,
-                    !disconnected && s.on_threads_page(),
+                    &ICON_SPARK,
+                    "Master",
+                    !disconnected && s.active_tab == WorkspaceTab::Master,
                     k,
                 ),
                 attention_badge(s, beside, k),
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.open_master_home(tx);
+            }),
+            "rail-master",
+            "Master Control Center",
+            Some("⌘0"),
+            beside,
+        );
+        let threads = icon_tooltip(
+            tile(
+                &ICON_THREADS,
+                action,
+                !disconnected && s.on_threads_page(),
+                k,
             )
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 if s.on_threads_page() {
@@ -218,6 +233,7 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             .pb(10.0)
             .gap(4.0)
             .child(row().key("rail-top-drag").w_full().h(top).window_drag())
+            .child(master)
             .child(threads)
             .child(prs)
             .child(page(

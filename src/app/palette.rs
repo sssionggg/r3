@@ -203,7 +203,7 @@ impl AppState {
         }
         let selected = |edit: &TextEdit| edit.focused && edit.anchor != edit.focus;
         if selected(&self.composer)
-            || (self.is_master_chatbox_visible() && selected(&self.master.input))
+            || (self.is_master_surface_visible() && selected(&self.master.input))
             || self.side_chat_composers.values().any(selected)
         {
             return false;
@@ -1885,7 +1885,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 || s.is_master_model_picker_open();
             s.side_chat_model_picker_thread = None;
             s.close_modals();
-            if master_popover_was_open && s.is_master_chatbox_visible() {
+            if master_popover_was_open && s.is_master_surface_visible() {
                 s.master.input.focused = true;
                 s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
             } else if tx.focused().is_none()
@@ -1896,6 +1896,25 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             s.apply_pending_layout_effects(tx);
             return true;
+        }
+        if s.is_master_page_active() {
+            if s.master_feed.working_popover_open {
+                s.master_feed.working_popover_open = false;
+                s.master_feed.bump();
+                return true;
+            }
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+                return true;
+            }
+            if s.speech_listening && s.dictating_master() {
+                s.stop_dictation();
+                return true;
+            }
+            if !matches!(s.master_feed.composer_mode, super::MasterComposerMode::Master) {
+                s.reset_master_composer_mode();
+                return true;
+            }
         }
         if s.is_master_chatbox_visible() {
             if s.detect_master_trigger().is_some() {
@@ -1967,7 +1986,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if cfg!(target_os = "macos")
-            && (s.is_chat_composer_on_screen() || s.is_master_chatbox_visible())
+            && (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
             && s.can("orchestration:operate")
             && !tx.key_repeat()
         {
@@ -2097,7 +2116,19 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !s.is_terminal_focused() {
         if !tx.key_repeat() {
-            s.toggle_master_chatbox();
+            s.open_master_home(tx);
+        }
+        return true;
+    }
+    if ev.is_command('n')
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && s.is_master_page_active()
+        && !s.is_terminal_focused()
+    {
+        if !tx.key_repeat() {
+            s.enter_master_new_work_mode();
             s.apply_pending_layout_effects(tx);
         }
         return true;
@@ -2441,7 +2472,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.diff_find.query.focused
             || s.is_typing_diff_note()
             || s.custom.is_typing()
-            || (s.is_master_chatbox_visible() && s.master.input.focused)
+            || (s.is_master_surface_visible() && s.master.input.focused)
             || s.side_chat_composers.values().any(|e| e.focused)
             || s.citation_editor.is_some()
             || s.editing_queued_run.is_some();

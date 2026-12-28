@@ -865,6 +865,7 @@ impl AppState {
 
     pub(super) fn current_nav_entry(&self) -> Option<NavEntry> {
         match self.active_tab {
+            WorkspaceTab::Master => Some(NavEntry::Master),
             WorkspaceTab::PullRequests => Some(NavEntry::PullRequests),
             WorkspaceTab::Automations => Some(NavEntry::Automations),
             WorkspaceTab::Usage => Some(NavEntry::Usage),
@@ -877,6 +878,7 @@ impl AppState {
 
     pub(super) fn is_nav_entry_valid(&self, entry: &NavEntry) -> bool {
         match entry {
+            NavEntry::Master => true,
             NavEntry::Thread(tid) => {
                 self.all_threads_iter()
                     .any(|t| t.id == *tid && t.deleted_at.is_none())
@@ -941,6 +943,7 @@ impl AppState {
     pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) {
         self.nav_suppress_record = true;
         match entry {
+            NavEntry::Master => self.switch_tab(WorkspaceTab::Master),
             NavEntry::Thread(tid) => {
                 if self.thread_by_id(&tid).is_none()
                     && let Some(env_id) =
@@ -3757,7 +3760,23 @@ impl AppState {
             self.record_nav_transition(prev_nav, next_nav);
         }
         match tab {
+            WorkspaceTab::Master => {
+                // Single active Master surface invariant: entering full Master closes the
+                // companion chatbox and docks any open HUD.
+                self.master.open = false;
+                self.master.mention_open = false;
+                self.master.switch_menu_open = false;
+                self.close_master_popout();
+                self.ensure_master_subscribed();
+                self.master.input.focused = true;
+                self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                self.master.pending_scroll_bottom = true;
+                self.sync_dock_badge();
+            }
             WorkspaceTab::Chat => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.mark_thread_opened(&tid);
+                }
                 self.request_focus_composer();
             }
             WorkspaceTab::Diff | WorkspaceTab::Files => {}

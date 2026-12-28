@@ -2043,11 +2043,14 @@ pub fn sidebar(s: &AppState, width: f32, win_h: f32, k: &Kit) -> El {
         };
         col().w_full().h_full().min_h(0.0).child(inner)
     });
-    let dock = (!s.needs_connection()).then(|| crate::ui::master_thread::sidebar_master_dock(s, k));
+    let master_home = (!s.needs_connection()).then(|| crate::ui::master_home::sidebar_master_home(s, k));
+    let dock = (!s.needs_connection() && !s.is_master_page_active())
+        .then(|| crate::ui::master_thread::sidebar_master_dock(s, k));
     col()
         .w_full()
         .h_full()
         .min_h(0.0)
+        .children(master_home)
         .child(list.grow(1.0).min_h(0.0))
         .children(dock)
 }

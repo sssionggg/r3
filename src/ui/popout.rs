@@ -3,14 +3,14 @@
 use rune::{Cursor, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, ButtonVariant, Divider};
 
-use crate::app::{AppState, MASTER_POPOUT_SCROLL_KEY};
+use crate::app::AppState;
 use crate::protocol::ThreadShell;
 use crate::ui::theme::{
     AccentBadge as _, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_SPARK, TabStop as _, centered_status,
     loading_spinner, scroll_pane, small_button, status_dot,
 };
 use crate::ui::timeline;
-use crate::ui::{custom, dialogs, master_thread};
+use crate::ui::{custom, dialogs, master_home};
 
 /// Dedicated window key for the detached Floating Master HUD window (works both before and after
 /// the first Master message is sent).
@@ -121,15 +121,8 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
         );
     }
 
-    let feed_w = (cx.window_size().0 - 40.0).max(200.0).floor();
-    let stage = master_thread::master_timeline_stage(
-        s,
-        feed_w,
-        MASTER_POPOUT_SCROLL_KEY.to_owned(),
-        true,
-        k,
-    );
-    let composer_bar = master_thread::master_popout_composer(s, cx.window_size().0, k);
+    let win_w = cx.window_size().0;
+    let body = master_home::master_home_workspace(s, win_w, true, k);
 
     let shell = col()
         .key("popout-shell/master")
@@ -150,9 +143,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
         })
         .child(header)
         .child(Divider::horizontal().build(k).key("popout-header-div"))
-        .child(stage)
-        .child(Divider::horizontal().build(k).key("popout-composer-div"))
-        .child(composer_bar);
+        .child(body);
     let shell = s.custom.look.dress_part(shell, None, &[], k);
 
     let mut layer = Vec::new();

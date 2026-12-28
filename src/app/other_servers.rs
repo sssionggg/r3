@@ -981,6 +981,13 @@ impl AppState {
                 if self.pr_page_key.is_none() {
                     self.sync_pr_page();
                 }
+                if let Some(prs) = self
+                    .other_servers
+                    .get(id)
+                    .map(|s| s.live.pull_requests.as_slice().to_vec())
+                {
+                    self.observe_master_pr_changes(id, &prs);
+                }
                 return;
             }
             ClientEvent::PullRequestsFailed { refresh_epoch, error } => {
@@ -1252,14 +1259,64 @@ impl AppState {
                 }
                 return;
             }
+            ClientEvent::AttachmentUploadReady {
+                ref local_id,
+                ref attachment_id,
+            } if self
+                .master_feed
+                .attachment_envs
+                .get(local_id)
+                .is_some_and(|env| env == &super::master_feed::norm_env_id(id)) =>
+            {
+                if let Some(att) = self
+                    .master
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.local_id == *local_id)
+                {
+                    att.status = ComposerAttachmentStatus::Ready(attachment_id.clone());
+                }
+                self.master_feed.bump();
+                return;
+            }
+            ClientEvent::AttachmentUploadFailed {
+                ref local_id,
+                ref error,
+            } if self
+                .master_feed
+                .attachment_envs
+                .get(local_id)
+                .is_some_and(|env| env == &super::master_feed::norm_env_id(id)) =>
+            {
+                if let Some(att) = self
+                    .master
+                    .attachments
+                    .iter_mut()
+                    .find(|a| a.local_id == *local_id)
+                {
+                    att.status = ComposerAttachmentStatus::Failed(error.clone());
+                }
+                self.set_error_banner(format!("Attachment upload failed: {error}"));
+                self.master_feed.bump();
+                return;
+            }
             _ => {}
         }
+        let home_env = self.home_master_env_id();
+        let is_home_env = super::master_feed::norm_env_id(id) == home_env;
+        let home_master_tid = is_home_env
+            .then(|| self.home_master_thread_id().map(str::to_owned))
+            .flatten();
         let mut learned_endpoints: Option<Vec<crate::protocol::ServerDirectEndpoint>> = None;
         let mut error_banner_msg: Option<String> = None;
         let mut revoked_url_to_scrub: Option<Option<String>> = None;
         let mut refresh_queued_change_err: Option<(String, Option<String>)> = None;
         let mut unbind_master: Option<(String, String)> = None;
         let mut prime_prs = false;
+        let mut restore_home_master_draft: Option<crate::client::MessageDraft> = None;
+        let mut bump_master_feed = false;
+        let mut clear_prefetches = false;
+        let mut resubscribe_home_master = false;
         let Some(server) = self.other_servers.get_mut(id) else { return };
         // Which thread there may be news of: one of them, or any.
         let news: Option<String> = match event {
@@ -1749,18 +1806,62 @@ impl AppState {
                 server.live.thread_search_pending = false;
                 return;
             }
-            ClientEvent::IdleThreadSnapshotCached { thread_id, page, .. } => {
+            ClientEvent::ThreadPrefetchFailed(thread_id) => {
+                self.fail_master_waiting_prefetch(id, &thread_id);
+                return;
+            }
+            ClientEvent::IdleThreadSnapshotCached {
+                environment_id,
+                thread_id,
+                page,
+            } => {
+                if !environment_id.is_empty()
+                    && super::master_feed::norm_env_id(&environment_id)
+                        != super::master_feed::norm_env_id(id)
+                {
+                    self.finish_master_waiting_prefetch(id, &thread_id);
+                    return;
+                }
                 let seq = page.snapshot_sequence;
-                server
+                let prev_seq = server
                     .live
                     .thread_sequences
-                    .entry(thread_id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(seq))
-                    .or_insert(seq);
-                server.live.stale_timeline_threads.remove(&thread_id);
-                server.live.cached_thread_pages.insert(thread_id.clone(), page);
-                server.live.cached_thread_page_order.retain(|t| t != &thread_id);
-                server.live.cached_thread_page_order.push_back(thread_id);
+                    .get(&thread_id)
+                    .copied()
+                    .unwrap_or(0);
+                let should_refresh = seq >= prev_seq
+                    || server.live.stale_timeline_threads.contains(&thread_id)
+                    || !server.live.cached_thread_pages.contains_key(&thread_id);
+                if should_refresh {
+                    // Drop any stale older live timeline so freshly fetched waiting requests
+                    // aren't shadowed by an obsolete projection.
+                    if server.live.timelines.contains_key(&thread_id)
+                        && (seq > prev_seq
+                            || server.live.stale_timeline_threads.contains(&thread_id))
+                    {
+                        server.live.timelines.remove(&thread_id);
+                    }
+                    server
+                        .live
+                        .thread_sequences
+                        .entry(thread_id.clone())
+                        .and_modify(|cur| *cur = (*cur).max(seq))
+                        .or_insert(seq);
+                    server.live.stale_timeline_threads.remove(&thread_id);
+                    server.live.cached_thread_pages.insert(thread_id.clone(), page);
+                    server.live.cached_thread_page_order.retain(|t| t != &thread_id);
+                    server.live.cached_thread_page_order.push_back(thread_id.clone());
+                    while server.live.cached_thread_page_order.len() > 24 {
+                        if let Some(evict) = server.live.cached_thread_page_order.pop_front() {
+                            server.live.cached_thread_pages.remove(&evict);
+                        }
+                    }
+                }
+                self.finish_master_waiting_prefetch(id, &thread_id);
+                return;
+            }
+            ClientEvent::RuntimeResponseFinished { key, result } => {
+                self.finish_remote_runtime_response(id, &key, result);
                 return;
             }
             ClientEvent::ThreadTimelineLoaded {
@@ -1789,7 +1890,16 @@ impl AppState {
                 );
                 return;
             }
-            ClientEvent::ThreadSequenceUpdated { thread_id, .. } => {
+            ClientEvent::ThreadSequenceUpdated { thread_id, sequence } => {
+                if home_master_tid.as_deref() == Some(thread_id.as_str()) {
+                    server
+                        .live
+                        .thread_sequences
+                        .entry(thread_id)
+                        .and_modify(|cur| *cur = (*cur).max(sequence))
+                        .or_insert(sequence);
+                    return;
+                }
                 // Never advance `thread_sequences` when deltas aren't applied to the cached
                 // timeline — mark the thread stale so focusing it reloads gap-free!
                 if server.live.timelines.contains_key(&thread_id)
@@ -1799,11 +1909,135 @@ impl AppState {
                 }
                 return;
             }
-            ClientEvent::ThreadItemUpserted { thread_id, .. }
-            | ClientEvent::ThreadItemRemoved { thread_id, .. }
-            | ClientEvent::ThreadRunRemoved { thread_id, .. }
-            | ClientEvent::ThreadMessageTextUpdated { thread_id, .. }
-            | ClientEvent::ThreadTextDelta { thread_id, .. }
+            ClientEvent::ThreadItemUpserted { thread_id, item, .. } => {
+                if home_master_tid.as_deref() == Some(thread_id.as_str()) {
+                    let items = server.live.timelines.entry(thread_id).or_default();
+                    let incoming = *item;
+                    if let TimelineItem::UserMessage { ref message_id, .. } = incoming {
+                        let local_id = format!("local-{message_id}");
+                        items.retain(|it| it.id() != local_id);
+                    }
+                    if let Some(pos) = items.iter().position(|it| it.id() == incoming.id()) {
+                        items[pos] = incoming;
+                    } else {
+                        items.push(incoming);
+                    }
+                    bump_master_feed = true;
+                    None
+                } else {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                    return;
+                }
+            }
+            ClientEvent::ThreadItemRemoved {
+                thread_id,
+                item_id,
+                message_id,
+            } => {
+                if home_master_tid.as_deref() == Some(thread_id.as_str()) {
+                    if let Some(items) = server.live.timelines.get_mut(&thread_id) {
+                        items.retain(|existing| {
+                            if !item_id.is_empty() && existing.id() == item_id {
+                                return false;
+                            }
+                            if let Some(mid) = message_id.as_deref()
+                                && matches!(
+                                    existing,
+                                    TimelineItem::UserMessage { message_id: m, .. }
+                                        | TimelineItem::AssistantMessage { message_id: m, .. }
+                                        if m == mid
+                                )
+                            {
+                                return false;
+                            }
+                            true
+                        });
+                    }
+                    bump_master_feed = true;
+                    None
+                } else {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                    return;
+                }
+            }
+            ClientEvent::ThreadMessageTextUpdated {
+                thread_id,
+                message_id,
+                text,
+                ..
+            } => {
+                if home_master_tid.as_deref() == Some(thread_id.as_str()) {
+                    if let Some(items) = server.live.timelines.get_mut(&thread_id) {
+                        for existing in items.iter_mut() {
+                            match existing {
+                                TimelineItem::UserMessage {
+                                    message_id: mid,
+                                    text: body,
+                                    ..
+                                }
+                                | TimelineItem::AssistantMessage {
+                                    message_id: mid,
+                                    text: body,
+                                    ..
+                                } if mid == &message_id => {
+                                    *body = text.clone();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    bump_master_feed = true;
+                    None
+                } else {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                    return;
+                }
+            }
+            ClientEvent::ThreadTextDelta {
+                thread_id,
+                target,
+                id: item_id,
+                chunk,
+                done,
+                ..
+            } => {
+                if home_master_tid.as_deref() == Some(thread_id.as_str()) {
+                    let items = server.live.timelines.entry(thread_id).or_default();
+                    if target == "message" {
+                        if let Some(TimelineItem::AssistantMessage { text, streaming, .. }) =
+                            items.iter_mut().rev().find(|it| it.id() == item_id)
+                        {
+                            text.push_str(&chunk);
+                            if done {
+                                *streaming = false;
+                            }
+                        } else if !chunk.is_empty() {
+                            items.push(TimelineItem::AssistantMessage {
+                                id: item_id.clone(),
+                                message_id: item_id,
+                                text: chunk,
+                                streaming: !done,
+                                timestamp: "now".to_owned(),
+                                meta: None,
+                            });
+                        }
+                    } else if target == "reasoning"
+                        && let Some(TimelineItem::Reasoning { text, streaming, .. }) =
+                            items.iter_mut().rev().find(|it| it.id() == item_id)
+                    {
+                        text.push_str(&chunk);
+                        if done {
+                            *streaming = false;
+                        }
+                    }
+                    bump_master_feed = true;
+                    None
+                } else {
+                    server.live.stale_timeline_threads.insert(thread_id);
+                    return;
+                }
+            }
+            ClientEvent::ThreadRunRemoved { thread_id, .. }
             | ClientEvent::ThreadCheckpointCaptured { thread_id, .. } => {
                 server.live.stale_timeline_threads.insert(thread_id);
                 return;
@@ -1934,7 +2168,11 @@ impl AppState {
                             server.live.draft_thread_base_ref.remove(&tid);
                             server.live.draft_thread_pr_links.remove(&tid);
                             unbind_master = Some((server.id.clone(), tid.clone()));
-                            give_back_message_to_live(&mut server.live, &tid, launch.draft);
+                            if is_home_env {
+                                restore_home_master_draft = Some(launch.draft);
+                            } else {
+                                give_back_message_to_live(&mut server.live, &tid, launch.draft);
+                            }
                         } else {
                             if let Some((previous, optimistic)) = launch.restore_title
                                 && let Some(thr) = server.threads.iter_mut().find(|t| t.id == tid)
@@ -1989,7 +2227,11 @@ impl AppState {
                     queue.retain(|q| q.run_id != pending_id);
                 }
                 if !already_arrived {
-                    give_back_message_to_live(&mut server.live, &thread_id, *draft);
+                    if is_home_env && draft.composer == ComposerKind::Master {
+                        restore_home_master_draft = Some(*draft);
+                    } else {
+                        give_back_message_to_live(&mut server.live, &thread_id, *draft);
+                    }
                     error_banner_msg = Some(format!("{}: {error}", server.label));
                 }
                 None
@@ -2185,12 +2427,35 @@ impl AppState {
                 if let ConnectionState::Connected { ws_live, .. } = &mut server.live.connection {
                     *ws_live = live;
                 }
-                return;
+                if !live {
+                    if !server.live.runtime_requests.sending.is_empty() {
+                        server.live.runtime_requests.sending.clear();
+                        error_banner_msg = Some(format!(
+                            "{}: connection lost. Check the request status before retrying.",
+                            server.label
+                        ));
+                    }
+                    clear_prefetches = true;
+                    None
+                } else {
+                    if is_home_env {
+                        resubscribe_home_master = true;
+                    }
+                    None
+                }
             }
             ClientEvent::ConnectionOffline { label, detail } => {
                 server.reach = Reach::Offline;
                 server.live.connection = ConnectionState::Offline { label, detail };
-                return;
+                if !server.live.runtime_requests.sending.is_empty() {
+                    server.live.runtime_requests.sending.clear();
+                    error_banner_msg = Some(format!(
+                        "{}: connection lost. Check the request status before retrying.",
+                        server.label
+                    ));
+                }
+                clear_prefetches = true;
+                None
             }
             ClientEvent::SessionRevoked(_) => {
                 let url = match &server.live.connection {
@@ -2208,10 +2473,14 @@ impl AppState {
                 // Its worker gave up. Once it got in, this is about something smaller.
                 if !server.joined {
                     server.reach = Reach::Offline;
+                    server.live.runtime_requests.sending.clear();
                     server.close();
                     server.try_again_at = Some(Instant::now() + TRY_AGAIN_AFTER);
+                    clear_prefetches = true;
+                    None
+                } else {
+                    return;
                 }
-                return;
             }
             ClientEvent::ShellLoaded(list) => {
                 server.projects = list.projects;
@@ -2230,6 +2499,9 @@ impl AppState {
                 server.live.older_settled_cursor = None;
                 server.live.older_settled_cursor_scope = None;
                 prime_prs = server.reach == Reach::Live && server.live.pull_requests.is_empty();
+                if is_home_env {
+                    resubscribe_home_master = true;
+                }
                 None
             }
             ClientEvent::ThreadUpdated(thread) => {
@@ -2336,6 +2608,27 @@ impl AppState {
             }
             return;
         }
+        if clear_prefetches {
+            self.clear_master_prefetches_for_env(id);
+            if let Some(msg) = error_banner_msg {
+                self.set_error_banner(msg);
+            }
+            self.master_feed.bump();
+            return;
+        }
+        if let Some(draft) = restore_home_master_draft {
+            let prompt = crate::custom::fences::strip_context(&draft.text).to_owned();
+            self.restore_master_prompt_and_attachments(
+                prompt,
+                draft.attachments,
+                draft.context_threads,
+            );
+            self.master_feed.bump();
+        }
+        if bump_master_feed {
+            self.master_feed.bump();
+            return;
+        }
         if let Some((srv_id, tid)) = unbind_master
             && self
                 .persisted
@@ -2361,6 +2654,12 @@ impl AppState {
             self.prime_pooled_prs_and_issues(id);
         }
         self.note_news_elsewhere(id, news.as_deref(), Instant::now());
+        if news.is_none() {
+            self.seed_master_stream_for_env(id);
+        }
+        if resubscribe_home_master && self.is_master_conversation_shown() {
+            self.ensure_master_subscribed();
+        }
     }
 
     /// Keeps the new token of the T3 Connect account, which bridge `source` got, and tells every

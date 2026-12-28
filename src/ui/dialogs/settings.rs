@@ -1085,18 +1085,32 @@ pub(super) fn mount_settings(
             );
 
             let conversations = settings_card(
-                vec![settings_row(
-                    "Fold background updates",
-                    "Fold short subagent and pull request updates once a newer reply replaces them.",
-                    toggle(
-                        "settings-fold-bg-updates",
-                        "Fold background updates",
-                        s.persisted.fold_background_updates,
-                        AppState::toggle_fold_background_updates,
+                vec![
+                    settings_row(
+                        "Open Master on launch",
+                        "Start directly in the Master Control Center (⌘0) with your live stream and Needs You rail.",
+                        toggle(
+                            "toggle-master-home-mode",
+                            "Open Master on launch",
+                            s.persisted.master_home_mode,
+                            AppState::toggle_master_home_mode,
+                            k,
+                        ),
                         k,
                     ),
-                    k,
-                )],
+                    settings_row(
+                        "Fold background updates",
+                        "Fold short subagent and pull request updates once a newer reply replaces them.",
+                        toggle(
+                            "settings-fold-bg-updates",
+                            "Fold background updates",
+                            s.persisted.fold_background_updates,
+                            AppState::toggle_fold_background_updates,
+                            k,
+                        ),
+                        k,
+                    ),
+                ],
                 k,
             );
 
