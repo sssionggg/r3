@@ -2430,8 +2430,8 @@ fn build_environments_list_section(s: &AppState, k: &Kit) -> El {
     stack
 }
 
-/// Compact multi-environment switcher bar mounted at the top of hub views (Pull Requests &
-/// Issues, Automations, Usage) when >1 environment is connected simultaneously.
+/// Compact multi-environment switcher bar mounted at the top of host-scoped hub views
+/// (Automations, Usage) when >1 environment is connected simultaneously.
 pub(crate) fn hub_env_bar(s: &AppState, k: &Kit) -> Option<El> {
     let live_envs: Vec<_> = s
         .connected_environment_summaries()

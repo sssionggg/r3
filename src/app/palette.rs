@@ -9,7 +9,7 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use crate::client::ClientCommand;
 use crate::custom::spec::{Place, Slot};
 use crate::protocol::ThreadShell;
-use crate::ui::prs_issues_view::{PrLane, classify_pr_lane};
+use crate::ui::prs_issues_view::PrLane;
 
 fn match_rank(title: &str, query: &str) -> u8 {
     let title = title.to_ascii_lowercase();
@@ -1009,16 +1009,17 @@ impl AppState {
         // `@author`, state (`open`/`merged`/`closed`/`draft`), CI/review status, or `"pr"`.
         let end = items.len() + limit;
         let mut seen_pr_keys: HashSet<(String, u64)> = HashSet::new();
-        for pr in &self.pull_requests {
+        for item in self.all_live_env_prs() {
+            let pr = item.pr;
             let pr_dedup_key = (pr.repository.to_ascii_lowercase(), pr.number);
             if !seen_pr_keys.insert(pr_dedup_key) {
                 continue;
             }
-            let lane = classify_pr_lane(self, pr);
+            let lane = crate::ui::prs_issues_view::classify_pr_lane_in_env(self, item.env_id, pr);
             if terms.is_empty() && matches!(lane, PrLane::Merged | PrLane::Closed) {
                 continue;
             }
-            let (_, proj_name, _) = self.resolved_pr_project(pr);
+            let (_, proj_name, _) = self.resolved_pr_project_in_env(item.env_id, pr);
             let author_str = pr
                 .author
                 .as_ref()
@@ -1086,7 +1087,8 @@ impl AppState {
         // project, tracker, labels, state, or `"issue"`.
         let end = items.len() + limit;
         let mut seen_issue_keys: HashSet<(String, String, String, String)> = HashSet::new();
-        for issue in &self.issues {
+        for item in self.all_live_env_issues() {
+            let issue = item.issue;
             let issue_dedup_key = super::issue_detail::issue_identity(issue);
             if !seen_issue_keys.insert(issue_dedup_key) {
                 continue;
@@ -1096,7 +1098,7 @@ impl AppState {
                 continue;
             }
             let proj_name = self
-                .project_for(&issue.project_id)
+                .project_for_in_env(Some(item.env_id), &issue.project_id)
                 .map(|p| p.title.as_str())
                 .filter(|s| !s.is_empty())
                 .or_else(|| (!issue.project_title.is_empty()).then_some(issue.project_title.as_str()))
@@ -1189,22 +1191,50 @@ impl AppState {
             }
             PaletteAction::OpenFile { path, line } => self.open_picked_file(path, line),
             PaletteAction::InspectPullRequest(pr) => {
-                if let Some(linked) = self.threads_linked_to_pr(&pr).first() {
+                let env_id = self
+                    .find_env_pr_by_key(&pr.key())
+                    .map(|(eid, _)| eid);
+                if let Some(linked) = self
+                    .threads_linked_to_pr_in_env(env_id.as_deref(), &pr)
+                    .first()
+                {
                     let tid = linked.id.clone();
-                    self.select_thread(tid);
+                    if self.is_focused_env(env_id.as_deref()) {
+                        self.select_thread(tid);
+                    } else if let Some(eid) = env_id.as_deref() {
+                        let _ = self.focus_environment(eid, Some(tid));
+                    }
                 }
                 self.active_tab = WorkspaceTab::Chat;
-                self.open_pull_request_entry(&pr);
+                self.open_pull_request_entry_in_env(env_id, &pr);
             }
             PaletteAction::OpenIssue(issue) => {
                 use crate::ui::prs_issues_view::{
                     issue_matches_query, issue_row_key, search_terms,
                 };
+                let env_id = self
+                    .all_live_env_issues()
+                    .into_iter()
+                    .find(|i| {
+                        super::issue_detail::issue_identity(i.issue)
+                            == super::issue_detail::issue_identity(&issue)
+                    })
+                    .map(|i| i.env_id.to_owned());
                 self.set_pr_issues_subtab(1);
                 // Only clear filters that hide the destination. This page shares
                 // its search field with the PR queue.
-                let (project, project_label) = self.resolved_issue_project(&issue);
-                if !self.pr_filter_project_ids.contains(&project) {
+                if self
+                    .pr_filter_env_id
+                    .as_deref()
+                    .is_some_and(|filter| env_id.as_deref() != Some(filter))
+                {
+                    self.pr_filter_env_id = None;
+                }
+                let env_str = env_id
+                    .as_deref()
+                    .unwrap_or(self.environment.environment_id.as_str());
+                let (project, project_label) = self.resolved_issue_project_in_env(env_str, &issue);
+                if !self.matches_pr_project_filter(env_str, &project) {
                     self.clear_pr_filter_projects();
                 }
                 let project_l = project_label.to_ascii_lowercase();
@@ -1224,7 +1254,7 @@ impl AppState {
                 let row = issue_row_key(&issue);
                 self.pending_focus_key = Some(row.clone());
                 self.pending_scroll_to_key = Some((row, 20.0));
-                self.open_issue(&issue);
+                self.open_issue_in_env(env_id, &issue);
             }
             PaletteAction::SwitchTab(tab) => self.switch_tab(tab),
             PaletteAction::OpenRightPanelDiff => self.open_right_panel_diff(),

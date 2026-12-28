@@ -16,8 +16,8 @@ use crate::protocol::{
 };
 use crate::ui::pr_review::{more_button, reopen_button};
 use crate::ui::prs_issues_view::{
-    PrLane, PrSmartAction, classify_pr_lane, folded, make_resolved_pr_link,
-    pr_quick_action_thread_title, resolve_pr_smart_action,
+    PrLane, PrSmartAction, folded, make_resolved_pr_link, pr_quick_action_thread_title,
+    resolve_pr_smart_action,
 };
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
@@ -154,7 +154,7 @@ pub(crate) fn view_state(view: &OpenPullRequestView) -> &str {
 /// The list's entry for `view`, or one made from its detail when the list doesn't have it.
 pub(crate) fn view_entry(s: &AppState, view: &OpenPullRequestView) -> PullRequestEntry {
     let mut entry = s
-        .pull_requests
+        .pull_requests_for_env(view.environment_id.as_deref())
         .iter()
         .find(|p| p.number == view.number && p.repository.eq_ignore_ascii_case(&view.repository))
         .cloned()
@@ -298,14 +298,15 @@ impl PrGate {
     }
 
     pub fn of(s: &AppState, view: &OpenPullRequestView) -> Self {
+        let env_id = view.environment_id.as_deref();
         let detail = view.detail.as_ref();
         let list_entry = s
-            .pull_requests
+            .pull_requests_for_env(env_id)
             .iter()
             .find(|p| p.number == view.number && p.repository.eq_ignore_ascii_case(&view.repository));
+        let live = s.env_is_live(env_id);
         // Until a server's pull request loads, nothing says what may be done to it.
-        let can_operate =
-            s.can("orchestration:operate") && (detail.is_some() || !s.connection.is_live());
+        let can_operate = s.env_can(env_id, "orchestration:operate") && (detail.is_some() || !live);
         let caps = detail.and_then(|d| d.capabilities.as_ref());
         let perms = detail.and_then(|d| d.viewer_permissions.as_ref());
         // Respect explicit `viewerPermissions` from the server strictly (matching Electron's
@@ -335,17 +336,18 @@ impl PrGate {
                 .or_else(|| list_entry.map(|e| e.host.as_str()))
                 .unwrap_or("")
                 .trim();
+            let viewers = s.pr_viewers_for_env(env_id);
             let viewer = (!host.is_empty())
                 .then(|| {
-                    s.pr_viewers
+                    viewers
                         .iter()
                         .find(|(h, _)| h.eq_ignore_ascii_case(host))
                         .map(|(_, v)| v.as_str())
                 })
                 .flatten()
                 .or_else(|| {
-                    (s.pr_viewers.len() == 1)
-                        .then(|| s.pr_viewers.values().next().map(String::as_str))
+                    (viewers.len() == 1)
+                        .then(|| viewers.values().next().map(String::as_str))
                         .flatten()
                 })
                 .map(str::trim)
@@ -358,9 +360,8 @@ impl PrGate {
         let can_approve = can_operate
             && match perms {
                 Some(p) => p.verdicts.iter().any(|v| v == "approve"),
-                None => !s.connection.is_live() || !is_own_pr,
+                None => !live || !is_own_pr,
             };
-        let live = s.connection.is_live();
         let review = caps.and_then(|c| c.review.as_ref());
         let state = view_state(view);
         let is_open = state.eq_ignore_ascii_case("open");
@@ -398,7 +399,7 @@ impl PrGate {
             .or_else(|| list_entry.and_then(|e| e.stack.as_ref()).map(|st| st.base.clone()))
             .filter(|b| !b.is_empty());
         let (stack_merge_count, stack_merge_blocked) = if view.supports_stack_actions() {
-            match view.stack_merge_payload(s.connection.is_live()) {
+            match view.stack_merge_payload(live) {
                 Ok(Some((_, heads))) => (Some(heads.len()), None),
                 Ok(None) => (None, None),
                 Err(reason) => (
@@ -1199,7 +1200,7 @@ pub(crate) fn render_overview(
         );
 
         // Review guide card (shown when enabled in server settings or already loaded)
-        let show_guide = s.server_settings.review_guides_enabled
+        let show_guide = s.env_review_guides_enabled(view.environment_id.as_deref())
             || view.review_guide.is_some()
             || view.review_guide_loading;
         if show_guide {
@@ -1351,7 +1352,7 @@ pub(crate) fn render_overview(
     // Top-level PR comment box (`pullRequests.comment`)
     if let Some(detail) = view.detail.as_ref() {
         let perms = detail.viewer_permissions.as_ref();
-        let can_comment = s.can("source-control:write")
+        let can_comment = s.env_can(view.environment_id.as_deref(), "source-control:write")
             && perms.is_none_or(|p| p.comment != Some(false));
         if can_comment {
             let solid_k = crate::ui::custom::kit::solid(k);
@@ -1430,7 +1431,8 @@ pub(crate) fn render_overview(
 
 fn render_review_guide_card(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
     let c = &k.c;
-    let can_operate = s.connection.is_live() && s.can("orchestration:operate");
+    let env_id = view.environment_id.as_deref();
+    let can_operate = s.env_is_live(env_id) && s.env_can(env_id, "orchestration:operate");
     let running = view.review_guide_loading
         || view.review_guide.as_ref().is_some_and(|rg| {
             matches!(
@@ -1672,7 +1674,7 @@ pub(crate) fn review_thread_card(
         .and_then(|d| d.capabilities.as_ref())
         .and_then(|c| c.review.as_ref());
     let perms = detail.and_then(|d| d.viewer_permissions.as_ref());
-    let can_operate = s.can("orchestration:operate");
+    let can_operate = s.env_can(view.environment_id.as_deref(), "orchestration:operate");
     let can_reply = can_operate
         && caps.is_none_or(|r| r.reply)
         && perms.is_none_or(|p| p.comment != Some(false));
@@ -1927,6 +1929,7 @@ pub(crate) fn not_loaded(message: &'static str, loading: bool, k: &Kit) -> El {
 
 pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
     let c = &k.c;
+    let live = s.env_is_live(view.environment_id.as_deref());
     let Some(detail) = view.detail.as_ref() else {
         if let Some(err) = view.error.as_deref() {
             return load_error(
@@ -1938,7 +1941,7 @@ pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
             );
         }
         return not_loaded(
-            if s.connection.is_live() {
+            if live {
                 "Loading checks…"
             } else {
                 "Connect to a server to see the checks."
@@ -1955,7 +1958,7 @@ pub(crate) fn render_checks(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
                 centered_status(None, "No checks reported for this pull request.", None, None, k)
                     .py(28.0),
             )
-            .children(s.connection.is_live().then(|| render_pr_artifacts_section(view, k)));
+            .children(live.then(|| render_pr_artifacts_section(view, k)));
     }
     let mut list = col().w_full().gap(6.0);
     for (idx, chk) in detail.checks.iter().enumerate() {
@@ -2152,7 +2155,7 @@ fn render_files(s: &AppState, view: &OpenPullRequestView, k: &Kit) -> El {
     }
     let files = view.diff_state.files();
     if files.is_empty() {
-        let loading = view.diff.is_none() && s.connection.is_live();
+        let loading = view.diff.is_none() && s.env_is_live(view.environment_id.as_deref());
         return not_loaded(
             if view.diff.is_some() {
                 "No changed files."
@@ -2295,7 +2298,7 @@ pub(crate) fn render_commits(s: &AppState, view: &OpenPullRequestView, k: &Kit) 
                 k,
             );
         }
-        let loading = s.connection.is_live();
+        let loading = s.env_is_live(view.environment_id.as_deref());
         return not_loaded(
             if loading {
                 "Loading commits…"
@@ -2626,9 +2629,10 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
 
 
     // Linked Threads & Side Chats + Quick-Suggest into Side Chat right on the PR detail header.
+    let env_id = view.environment_id.as_deref();
     let synthetic_pr = view_entry(s, view);
 
-    let mut linked_threads: Vec<&ThreadShell> = s.threads_linked_to_pr(&synthetic_pr);
+    let mut linked_threads: Vec<&ThreadShell> = s.threads_linked_to_pr_in_env(env_id, &synthetic_pr);
     if let Some(tid) = view.thread_id.as_deref()
         && !linked_threads.iter().any(|t| t.id == tid)
         && let Some(thr) = s.thread_by_id(tid)
@@ -2636,10 +2640,16 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     {
         linked_threads.insert(0, thr);
     }
-    let linked_side_chats: Vec<&ThreadShell> =
-        s.side_chats_linked_to_pr(&synthetic_pr, &linked_threads);
-    let authored_by_other = s.is_pr_authored_by_other_user(&synthetic_pr);
-    let pr_action_thr = s.pr_action_thread_for_pr(&synthetic_pr).or_else(|| {
+    let linked_side_chats: Vec<&ThreadShell> = if s.is_focused_env(env_id) {
+        s.side_chats_linked_to_pr(&synthetic_pr, &linked_threads)
+    } else {
+        Vec::new()
+    };
+    let authored_by_other = s.is_pr_authored_by_other_user_in_env(
+        env_id.unwrap_or(s.environment.environment_id.as_str()),
+        &synthetic_pr,
+    );
+    let pr_action_thr = s.pr_action_thread_for_pr_in_env(env_id, &synthetic_pr).or_else(|| {
         view.thread_id
             .as_deref()
             .and_then(|tid| s.thread_by_id(tid))
@@ -2660,9 +2670,13 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         existing_pr_action_tid.is_some(),
         authored_by_other,
     );
-    let can_operate_links = s.can("orchestration:operate");
+    let can_operate_links = s.env_can(env_id, "orchestration:operate");
 
-    let lane = classify_pr_lane(s, &synthetic_pr);
+    let lane = crate::ui::prs_issues_view::classify_pr_lane_in_env(
+        s,
+        env_id.unwrap_or(s.environment.environment_id.as_str()),
+        &synthetic_pr,
+    );
     let active_pr_action_thr =
         pr_action_thr.filter(|t| t.is_working_or_waiting() || t.needs_attention());
     let top_bar_owns_smart_action = is_open
@@ -2753,6 +2767,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 } else {
                     has_actions = true;
                     let pr_for_resolve = synthetic_pr.clone();
+                    let env_for_resolve = view.environment_id.clone();
                     let existing_for_resolve = existing_pr_action_tid.clone();
                     let parent_for_resolve = fork_parent_tid.clone();
                     let base_ref = if pr_for_resolve.base_branch.trim().is_empty() {
@@ -2800,6 +2815,14 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                             .border(1.0, c.danger.fg.alpha(0.55))
                             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                                 let mods = tx.mods();
+                                let background = mods.cmd || mods.ctrl;
+                                if !s.ensure_pr_env_focused_for_thread_action(
+                                    env_for_resolve.as_deref(),
+                                    None,
+                                    background,
+                                ) {
+                                    return;
+                                }
                                 launch_pr_agent(
                                     s,
                                     tx,
@@ -2808,7 +2831,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                                     parent_for_resolve.clone(),
                                     Some(&resolve_action),
                                     &resolve_prompt,
-                                    mods.cmd || mods.ctrl,
+                                    background,
                                 );
                             })
                             .child(icon(&ICON_ALERT_TRIANGLE, 13.0).color(c.danger.fg))
@@ -2853,6 +2876,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 };
                 let existing_opt = existing_pr_action_tid.clone();
                 let parent_opt = fork_parent_tid.clone();
+                let env_for_agent = view.environment_id.clone();
                 let (pr_for_agent, action_for_agent, prompt) =
                     (synthetic_pr.clone(), act.clone(), act.prompt.clone());
                 bar = bar.child(icon_tooltip(
@@ -2868,6 +2892,14 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                     .icon(&ICON_SPARK)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         let mods = tx.mods();
+                        let background = mods.cmd || mods.ctrl;
+                        if !s.ensure_pr_env_focused_for_thread_action(
+                            env_for_agent.as_deref(),
+                            None,
+                            background,
+                        ) {
+                            return;
+                        }
                         launch_pr_agent(
                             s,
                             tx,
@@ -2876,7 +2908,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                             parent_opt.clone(),
                             Some(&action_for_agent),
                             &prompt,
-                            mods.cmd || mods.ctrl,
+                            background,
                         );
                     })
                     .build(k),
@@ -3183,6 +3215,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 synthetic_pr.number, synthetic_pr.repository, synthetic_pr.title
             );
             let pr_for_agent = synthetic_pr.clone();
+            let env_for_agent = view.environment_id.clone();
             strip = strip.child(icon_tooltip(
                 row()
                     .role("button")
@@ -3200,6 +3233,14 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                     .hover_fill(c.layer_03)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         let mods = tx.mods();
+                        let background = mods.cmd || mods.ctrl;
+                        if !s.ensure_pr_env_focused_for_thread_action(
+                            env_for_agent.as_deref(),
+                            None,
+                            background,
+                        ) {
+                            return;
+                        }
                         launch_pr_agent(
                             s,
                             tx,
@@ -3208,7 +3249,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                             None,
                             None,
                             &default_prompt,
-                            mods.cmd || mods.ctrl,
+                            background,
                         );
                     })
                     .child(icon(&ICON_SPARK, 11.0).color(c.icon_muted))

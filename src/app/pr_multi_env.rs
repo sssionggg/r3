@@ -1,0 +1,1326 @@
+#![forbid(unsafe_code)]
+
+//! Multi-environment Pull Requests & Issues unification (matching Electron's `PullRequestsPage`
+//! and `IssuesPage` multi-server merge and per-PR environment routing).
+//!
+//! Each connected live environment keeps its own `pull_requests`, `pr_viewers`, `issues`,
+//! `projects`, and `threads` in its own session (`AppState` for focused, `OtherServer` for
+//! pooled), while the Pull Requests & Issues page merges and deduplicates across all live
+//! environments by default (`pr_filter_env_id == None`) and routes per-PR / per-issue RPCs
+//! directly to the owning environment's live `ServerBridge`.
+
+use std::collections::{HashMap, HashSet};
+
+use super::other_servers::Reach;
+use super::{AppState, OpenPullRequestView, WorkspaceTab};
+use crate::client::ClientCommand;
+use crate::protocol::{
+    EnvironmentCapabilities, IssueEntry, ProjectShell, PullRequestCheck, PullRequestEntry,
+    ResolvedThreadPr, ThreadShell, single_line_title,
+};
+use crate::ui::prs_issues_view::make_resolved_pr_link;
+
+/// A pull request paired with the `environment_id` that owns it.
+#[derive(Clone, Copy)]
+pub struct EnvPr<'a> {
+    pub env_id: &'a str,
+    pub pr: &'a PullRequestEntry,
+}
+
+/// An issue paired with the `environment_id` that owns it.
+#[derive(Clone, Copy)]
+pub struct EnvIssue<'a> {
+    pub env_id: &'a str,
+    pub issue: &'a IssueEntry,
+}
+
+fn short_repo_name(repo: &str) -> &str {
+    let trimmed = repo.trim();
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn is_project_scratch_in(scratch_root: Option<&str>, project: &ProjectShell) -> bool {
+    scratch_root.is_some_and(|root| {
+        let root = root.trim_end_matches(['/', '\\']);
+        !root.is_empty() && root == project.workspace_root.trim_end_matches(['/', '\\'])
+    })
+}
+
+fn is_umbrella_or_scratch_in(
+    projects: &[ProjectShell],
+    scratch_root: Option<&str>,
+    project: &ProjectShell,
+) -> bool {
+    if is_project_scratch_in(scratch_root, project) {
+        return true;
+    }
+    let root = project.workspace_root.trim_end_matches(['/', '\\']);
+    if root.is_empty() {
+        return false;
+    }
+    projects.iter().any(|other| {
+        other.id != project.id
+            && other.workspace_root.starts_with(root)
+            && matches!(
+                other.workspace_root.as_bytes().get(root.len()),
+                Some(b'/' | b'\\')
+            )
+    })
+}
+
+fn catch_all_ids_in(
+    projects: &[ProjectShell],
+    prs: &[PullRequestEntry],
+    scratch_root: Option<&str>,
+) -> HashSet<String> {
+    let mut catch_all: HashSet<String> = HashSet::new();
+    for p in projects {
+        if is_umbrella_or_scratch_in(projects, scratch_root, p) {
+            catch_all.insert(p.id.trim().to_owned());
+        }
+    }
+    let mut first_repo_by_pid: HashMap<&str, &str> = HashMap::new();
+    for pr in prs {
+        let pid = pr.project_id.trim();
+        if pid.is_empty() || catch_all.contains(pid) {
+            continue;
+        }
+        let repo = pr.repository.trim();
+        if repo.is_empty() {
+            continue;
+        }
+        let short = short_repo_name(repo);
+        match first_repo_by_pid.get(pid) {
+            None => {
+                first_repo_by_pid.insert(pid, short);
+            }
+            Some(prev) if !prev.eq_ignore_ascii_case(short) => {
+                catch_all.insert(pid.to_owned());
+            }
+            Some(_) => {}
+        }
+    }
+    catch_all
+}
+
+impl AppState {
+    /// Whether `env_id` refers to the currently focused environment slot (including `None` or `""`
+    /// used by single-environment fixtures and demo mode).
+    pub(crate) fn is_focused_env(&self, env_id: Option<&str>) -> bool {
+        match env_id {
+            None | Some("") => true,
+            Some(eid) => self.environment.environment_id == eid,
+        }
+    }
+
+    /// The focused environment ID when known (`None` in demo/unit fixtures with empty ID).
+    pub(crate) fn focused_env_id_opt(&self) -> Option<String> {
+        (!self.environment.environment_id.is_empty())
+            .then(|| self.environment.environment_id.clone())
+    }
+
+    /// Normalized environment ID tag to attach to views/commands (`None` when focused has empty ID).
+    pub(crate) fn normalize_env_id(&self, env_id: Option<&str>) -> Option<String> {
+        match env_id {
+            Some(eid) if !eid.is_empty() => Some(eid.to_owned()),
+            _ => self.focused_env_id_opt(),
+        }
+    }
+
+    /// Whether the target environment (`None` = focused) has a live WebSocket bridge.
+    pub(crate) fn env_is_live(&self, env_id: Option<&str>) -> bool {
+        if self.is_focused_env(env_id) {
+            self.connection.is_live()
+        } else if let Some(eid) = env_id {
+            self.other_servers
+                .get(eid)
+                .is_some_and(|o| o.reach == Reach::Live && o.bridge.is_some())
+        } else {
+            false
+        }
+    }
+
+    /// Whether the viewer holds `scope` on the target environment (`None` = focused).
+    pub(crate) fn env_can(&self, env_id: Option<&str>, scope: &str) -> bool {
+        if self.is_focused_env(env_id) {
+            self.can(scope)
+        } else if let Some(eid) = env_id {
+            self.other_servers.get(eid).is_some_and(|o| {
+                !o.auth.unknown && (!o.auth.authenticated || o.auth.grants_scope(scope))
+            })
+        } else {
+            false
+        }
+    }
+
+    /// Server capabilities advertised by the target environment (`None` = focused).
+    pub(crate) fn env_capabilities(&self, env_id: Option<&str>) -> &EnvironmentCapabilities {
+        if self.is_focused_env(env_id) {
+            &self.environment.capabilities
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            &server.live.environment.capabilities
+        } else {
+            &self.environment.capabilities
+        }
+    }
+
+    /// Whether AI review guides are enabled on the target environment (`None` = focused).
+    pub(crate) fn env_review_guides_enabled(&self, env_id: Option<&str>) -> bool {
+        if self.is_focused_env(env_id) {
+            self.server_settings.review_guides_enabled
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            server.live.server_settings.review_guides_enabled
+        } else {
+            self.server_settings.review_guides_enabled
+        }
+    }
+
+    /// Sends a PR or Issue `ClientCommand` to `env_id`'s live bridge (`None` or focused ID ->
+    /// `self.send_live`).
+    pub(crate) fn send_to_pr_env(&self, env_id: Option<&str>, cmd: ClientCommand) -> bool {
+        if self.is_focused_env(env_id) {
+            self.send_live(cmd)
+        } else if let Some(eid) = env_id {
+            if self
+                .other_servers
+                .get(eid)
+                .is_some_and(|o| o.reach == Reach::Live && o.bridge.is_some())
+            {
+                self.send_to_env(eid, cmd)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Live environments eligible for the PRs & Issues Server filter, in deterministic order
+    /// (matching `connected_environment_summaries()`).
+    pub fn pr_filter_environments(&self) -> Vec<(String, String)> {
+        self.connected_environment_summaries()
+            .into_iter()
+            .filter(|e| e.reach == Reach::Live)
+            .map(|e| (e.environment_id, e.label))
+            .collect()
+    }
+
+    /// Display label for `env_id` across focused and pooled environments.
+    pub fn pr_env_label(&self, env_id: &str) -> String {
+        if env_id.is_empty() || self.environment.environment_id == env_id {
+            let lbl = self.environment.label.trim();
+            if !lbl.is_empty() {
+                return lbl.to_owned();
+            }
+        }
+        if let Some(o) = self.other_servers.get(env_id)
+            && !o.label.trim().is_empty()
+        {
+            return o.label.clone();
+        }
+        if let Some(cat) = self
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|c| c.environment_id == env_id && !c.label.trim().is_empty())
+        {
+            return cat.label.clone();
+        }
+        env_id.to_owned()
+    }
+
+    /// Live pooled `OtherServer` indices in deterministic order (matching `pr_filter_environments`
+    /// stability: sorted by lowercased label, then environment ID).
+    fn sorted_live_pooled_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = self
+            .other_servers
+            .list()
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.reach == Reach::Live)
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by(|&a, &b| {
+            let oa = &self.other_servers.list()[a];
+            let ob = &self.other_servers.list()[b];
+            oa.label
+                .to_ascii_lowercase()
+                .cmp(&ob.label.to_ascii_lowercase())
+                .then_with(|| oa.id.cmp(&ob.id))
+        });
+        indices
+    }
+
+    /// Combined revision tuple that bumps whenever focused OR any pooled server's PRs change.
+    pub(crate) fn pr_list_rev(&self) -> (u64, u64) {
+        (self.pull_requests.rev(), self.other_servers.rev())
+    }
+
+    /// Combined revision tuple that bumps whenever focused OR any pooled server's issues change.
+    pub(crate) fn issue_list_rev(&self) -> (u64, u64) {
+        (self.issues.rev(), self.other_servers.rev())
+    }
+
+    /// Whether at least one environment participating in the PRs & Issues page is live.
+    pub(crate) fn any_pr_env_is_live(&self) -> bool {
+        match self.pr_filter_env_id.as_deref() {
+            Some(eid) => self.env_is_live(Some(eid)),
+            None => {
+                self.connection.is_live()
+                    || self
+                        .other_servers
+                        .list()
+                        .iter()
+                        .any(|o| o.reach == Reach::Live)
+            }
+        }
+    }
+
+    /// Whether any participating environment currently holds pull requests.
+    pub(crate) fn any_env_has_prs(&self) -> bool {
+        match self.pr_filter_env_id.as_deref() {
+            Some(eid) => !self.pull_requests_for_env(Some(eid)).is_empty(),
+            None => {
+                !self.pull_requests.is_empty()
+                    || self
+                        .other_servers
+                        .list()
+                        .iter()
+                        .any(|o| o.reach == Reach::Live && !o.live.pull_requests.is_empty())
+            }
+        }
+    }
+
+    /// Whether any participating environment currently holds issues.
+    pub(crate) fn any_env_has_issues(&self) -> bool {
+        match self.pr_filter_env_id.as_deref() {
+            Some(eid) => !self.issues_for_env(Some(eid)).is_empty(),
+            None => {
+                !self.issues.is_empty()
+                    || self
+                        .other_servers
+                        .list()
+                        .iter()
+                        .any(|o| o.reach == Reach::Live && !o.live.issues.is_empty())
+            }
+        }
+    }
+
+    pub(crate) fn pr_viewers_for_env(&self, env_id: Option<&str>) -> &HashMap<String, String> {
+        if self.is_focused_env(env_id) {
+            &self.pr_viewers
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            &server.live.pr_viewers
+        } else {
+            &self.pr_viewers
+        }
+    }
+
+    pub(crate) fn pull_requests_for_env(&self, env_id: Option<&str>) -> &[PullRequestEntry] {
+        if self.is_focused_env(env_id) {
+            &self.pull_requests
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            &server.live.pull_requests
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn issues_for_env(&self, env_id: Option<&str>) -> &[IssueEntry] {
+        if self.is_focused_env(env_id) {
+            &self.issues
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            &server.live.issues
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn projects_for_env(&self, env_id: Option<&str>) -> &[ProjectShell] {
+        if self.is_focused_env(env_id) {
+            &self.projects
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            &server.projects
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn project_for_in_env(
+        &self,
+        env_id: Option<&str>,
+        project_id: &str,
+    ) -> Option<&ProjectShell> {
+        self.projects_for_env(env_id)
+            .iter()
+            .find(|p| p.id == project_id)
+    }
+
+    pub(crate) fn scratch_root_for_env(&self, env_id: Option<&str>) -> Option<&str> {
+        if self.is_focused_env(env_id) {
+            self.scratch_workspace_root.as_deref()
+        } else if let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) {
+            server.live.scratch_workspace_root.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// All pull requests across all live connected environments (ignoring `pr_filter_env_id`),
+    /// focused environment first so shared PRs prefer the focused host.
+    pub(crate) fn all_live_env_prs(&self) -> Vec<EnvPr<'_>> {
+        let mut out = Vec::with_capacity(self.pull_requests.len());
+        let focused_id = self.environment.environment_id.as_str();
+        for pr in self.pull_requests.iter() {
+            out.push(EnvPr { env_id: focused_id, pr });
+        }
+        for idx in self.sorted_live_pooled_indices() {
+            let server = &self.other_servers.list()[idx];
+            for pr in server.live.pull_requests.iter() {
+                out.push(EnvPr { env_id: server.id.as_str(), pr });
+            }
+        }
+        out
+    }
+
+    /// All pull requests across the currently scoped environment(s) (respecting `pr_filter_env_id`).
+    pub(crate) fn all_env_prs(&self) -> Vec<EnvPr<'_>> {
+        if let Some(eid) = self.pr_filter_env_id.as_deref() {
+            if self.is_focused_env(Some(eid)) {
+                let focused_id = self.environment.environment_id.as_str();
+                return self
+                    .pull_requests
+                    .iter()
+                    .map(|pr| EnvPr { env_id: focused_id, pr })
+                    .collect();
+            }
+            if let Some(server) = self
+                .other_servers
+                .get(eid)
+                .filter(|o| o.reach == Reach::Live)
+            {
+                return server
+                    .live
+                    .pull_requests
+                    .iter()
+                    .map(|pr| EnvPr { env_id: server.id.as_str(), pr })
+                    .collect();
+            }
+            return Vec::new();
+        }
+        self.all_live_env_prs()
+    }
+
+    /// All issues across all live connected environments (ignoring `pr_filter_env_id`), focused first.
+    pub(crate) fn all_live_env_issues(&self) -> Vec<EnvIssue<'_>> {
+        let mut out = Vec::with_capacity(self.issues.len());
+        let focused_id = self.environment.environment_id.as_str();
+        for issue in self.issues.iter() {
+            out.push(EnvIssue { env_id: focused_id, issue });
+        }
+        for idx in self.sorted_live_pooled_indices() {
+            let server = &self.other_servers.list()[idx];
+            for issue in server.live.issues.iter() {
+                out.push(EnvIssue { env_id: server.id.as_str(), issue });
+            }
+        }
+        out
+    }
+
+    /// All issues across the currently scoped environment(s) (respecting `pr_filter_env_id`).
+    pub(crate) fn all_env_issues(&self) -> Vec<EnvIssue<'_>> {
+        if let Some(eid) = self.pr_filter_env_id.as_deref() {
+            if self.is_focused_env(Some(eid)) {
+                let focused_id = self.environment.environment_id.as_str();
+                return self
+                    .issues
+                    .iter()
+                    .map(|issue| EnvIssue { env_id: focused_id, issue })
+                    .collect();
+            }
+            if let Some(server) = self
+                .other_servers
+                .get(eid)
+                .filter(|o| o.reach == Reach::Live)
+            {
+                return server
+                    .live
+                    .issues
+                    .iter()
+                    .map(|issue| EnvIssue { env_id: server.id.as_str(), issue })
+                    .collect();
+            }
+            return Vec::new();
+        }
+        self.all_live_env_issues()
+    }
+
+    /// Whether `pr` was authored by someone other than the signed-in viewer on `env_id`.
+    pub fn is_pr_authored_by_other_user_in_env(&self, env_id: &str, pr: &PullRequestEntry) -> bool {
+        let Some(author_login) = pr
+            .author
+            .as_ref()
+            .map(|a| a.login.trim())
+            .filter(|l| !l.is_empty())
+        else {
+            return pr.viewer_review_requested;
+        };
+        let viewers = self.pr_viewers_for_env(Some(env_id));
+        let host = pr.host.trim();
+        let viewer = pr
+            .viewer
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                (!host.is_empty())
+                    .then(|| {
+                        viewers
+                            .iter()
+                            .find(|(h, _)| h.eq_ignore_ascii_case(host))
+                            .map(|(_, v)| v.as_str())
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (viewers.len() == 1)
+                    .then(|| viewers.values().next().map(String::as_str))
+                    .flatten()
+            });
+        match viewer {
+            Some(v) if !v.trim().is_empty() => !author_login.eq_ignore_ascii_case(v.trim()),
+            _ => pr.viewer_review_requested,
+        }
+    }
+
+    pub fn is_umbrella_or_scratch_project_in_env(
+        &self,
+        env_id: &str,
+        project: &ProjectShell,
+    ) -> bool {
+        if self.is_focused_env(Some(env_id)) {
+            return self.is_umbrella_or_scratch_project(project);
+        }
+        is_umbrella_or_scratch_in(
+            self.projects_for_env(Some(env_id)),
+            self.scratch_root_for_env(Some(env_id)),
+            project,
+        )
+    }
+
+    pub fn has_tracked_pr_projects_in_env(&self, env_id: &str) -> bool {
+        if self.is_focused_env(Some(env_id)) {
+            return self.has_tracked_pr_projects();
+        }
+        let projects = self.projects_for_env(Some(env_id));
+        let prs = self.pull_requests_for_env(Some(env_id));
+        let scratch = self.scratch_root_for_env(Some(env_id));
+        let catch_all = catch_all_ids_in(projects, prs, scratch);
+        projects.iter().any(|p| {
+            p.archived_at.is_none()
+                && !p.id.trim().is_empty()
+                && !catch_all.contains(p.id.trim())
+        })
+    }
+
+    pub fn tracked_pr_project_ids_in_env(&self, env_id: &str) -> Vec<String> {
+        if self.is_focused_env(Some(env_id)) {
+            return self.tracked_pr_project_ids();
+        }
+        let projects = self.projects_for_env(Some(env_id));
+        let prs = self.pull_requests_for_env(Some(env_id));
+        let scratch = self.scratch_root_for_env(Some(env_id));
+        let catch_all = catch_all_ids_in(projects, prs, scratch);
+        projects
+            .iter()
+            .filter(|p| {
+                p.archived_at.is_none()
+                    && !p.id.trim().is_empty()
+                    && !catch_all.contains(p.id.trim())
+            })
+            .map(|p| p.id.clone())
+            .take(100)
+            .collect()
+    }
+
+    pub fn is_pr_catch_all_project_id_in_env(&self, env_id: &str, project_id: &str) -> bool {
+        if self.is_focused_env(Some(env_id)) {
+            return self.is_pr_catch_all_project_id(project_id);
+        }
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return true;
+        }
+        let projects = self.projects_for_env(Some(env_id));
+        let prs = self.pull_requests_for_env(Some(env_id));
+        let scratch = self.scratch_root_for_env(Some(env_id));
+        catch_all_ids_in(projects, prs, scratch).contains(pid)
+    }
+
+    /// Canonical `(raw_project_or_repo_key, display_label, is_workspace_project)` for a PR in `env_id`.
+    pub fn resolved_pr_project_in_env(
+        &self,
+        env_id: &str,
+        pr: &PullRequestEntry,
+    ) -> (String, String, bool) {
+        if self.is_focused_env(Some(env_id)) {
+            return self.resolved_pr_project(pr);
+        }
+        let projects = self.projects_for_env(Some(env_id));
+        let prs = self.pull_requests_for_env(Some(env_id));
+        let scratch = self.scratch_root_for_env(Some(env_id));
+        let catch_all = catch_all_ids_in(projects, prs, scratch);
+
+        let pid = pr.project_id.trim();
+        if !pid.is_empty()
+            && !catch_all.contains(pid)
+            && let Some(p) = projects.iter().find(|p| p.archived_at.is_none() && p.id.trim() == pid)
+        {
+            return (p.id.clone(), single_line_title(&p.title), true);
+        }
+
+        let repo = pr.repository.trim();
+        if !repo.is_empty() {
+            // Check if another PR in the same environment maps this repo to an active project.
+            for other in prs {
+                let opid = other.project_id.trim();
+                if !opid.is_empty()
+                    && !catch_all.contains(opid)
+                    && other.repository.trim().eq_ignore_ascii_case(repo)
+                    && let Some(p) = projects
+                        .iter()
+                        .find(|p| p.archived_at.is_none() && p.id.trim() == opid)
+                {
+                    return (p.id.clone(), single_line_title(&p.title), true);
+                }
+            }
+            let short = short_repo_name(repo);
+            if let Some(p) = projects.iter().find(|p| {
+                p.archived_at.is_none()
+                    && !catch_all.contains(p.id.trim())
+                    && p.title.trim().eq_ignore_ascii_case(short)
+            }) {
+                return (p.id.clone(), single_line_title(&p.title), true);
+            }
+            return (format!("repo:{repo}"), short.to_owned(), false);
+        }
+
+        if !pr.project_title.trim().is_empty() && !pid.is_empty() && !catch_all.contains(pid) {
+            let label = single_line_title(&pr.project_title);
+            return (format!("repo:{label}"), label, false);
+        }
+        ("repo:other".to_owned(), "Other".to_owned(), false)
+    }
+
+    /// Canonical `(raw_project_or_repo_key, display_label)` for an issue in `env_id`.
+    pub fn resolved_issue_project_in_env(
+        &self,
+        env_id: &str,
+        issue: &IssueEntry,
+    ) -> (String, String) {
+        if self.is_focused_env(Some(env_id)) {
+            return self.resolved_issue_project(issue);
+        }
+        let pid = issue.project_id.trim();
+        if !pid.is_empty()
+            && !self
+                .project_for_in_env(Some(env_id), pid)
+                .is_some_and(|p| self.is_umbrella_or_scratch_project_in_env(env_id, p))
+        {
+            let label = self
+                .project_for_in_env(Some(env_id), pid)
+                .map(|p| single_line_title(&p.title))
+                .filter(|t| !t.is_empty())
+                .or_else(|| {
+                    (!issue.project_title.trim().is_empty())
+                        .then(|| single_line_title(&issue.project_title))
+                })
+                .unwrap_or_else(|| issue.scope.clone());
+            return (pid.to_owned(), label);
+        }
+        let scope = issue.scope.trim();
+        let label = scope
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(scope)
+            .to_owned();
+        (
+            format!("repo:{scope}"),
+            if label.is_empty() {
+                "Other".to_owned()
+            } else {
+                label
+            },
+        )
+    }
+
+    /// Whether two live environments share the exact same raw `project_id` string.
+    fn pr_project_id_is_ambiguous(&self, project_id: &str) -> bool {
+        if project_id.is_empty() || project_id.starts_with("repo:") {
+            return false;
+        }
+        let mut count = 0usize;
+        if self.projects.iter().any(|p| p.id == project_id) {
+            count += 1;
+        }
+        for o in self.other_servers.list() {
+            if o.reach == Reach::Live && o.projects.iter().any(|p| p.id == project_id) {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Stable project filter key for `(env_id, raw_key)`: stays equal to `raw_key` whenever the
+    /// project ID is unique across connected environments (all UUIDs and single-env mode), and
+    /// prefixes `env:{env_id}:` only when two connected servers reuse the exact same raw ID.
+    pub fn pr_project_filter_key(&self, env_id: &str, raw_key: &str) -> String {
+        if !env_id.is_empty() && self.pr_project_id_is_ambiguous(raw_key) {
+            format!("env:{env_id}:{raw_key}")
+        } else {
+            raw_key.to_owned()
+        }
+    }
+
+    /// Parses a project filter key into `(optional_env_id, raw_project_id)`.
+    pub fn parse_pr_project_filter_key(key: &str) -> (Option<&str>, &str) {
+        if let Some(rest) = key.strip_prefix("env:")
+            && let Some((eid, pid)) = rest.split_once(':')
+            && !eid.is_empty()
+            && !pid.is_empty()
+        {
+            return (Some(eid), pid);
+        }
+        (None, key)
+    }
+
+    /// Whether `(env_id, raw_project_key)` matches `self.pr_filter_project_ids`.
+    pub fn matches_pr_project_filter(&self, env_id: &str, raw_project_key: &str) -> bool {
+        if self.pr_filter_project_ids.is_empty() {
+            return true;
+        }
+        let scoped = if !env_id.is_empty() {
+            Some(format!("env:{env_id}:{raw_project_key}"))
+        } else {
+            None
+        };
+        if let Some(ref sk) = scoped
+            && self.pr_filter_project_ids.contains(sk)
+        {
+            return true;
+        }
+        // Only allow unscoped raw key to match when unambiguous (or when filter explicitly holds raw).
+        self.pr_filter_project_ids.contains(raw_project_key)
+    }
+
+    /// Resolves which environment owns a selected project filter key.
+    pub(crate) fn env_for_project_filter_key(&self, key: &str) -> Option<(String, String)> {
+        let (explicit_env, raw_pid) = Self::parse_pr_project_filter_key(key);
+        if raw_pid.is_empty() || raw_pid.starts_with("repo:") {
+            return None;
+        }
+        if let Some(eid) = explicit_env {
+            return Some((eid.to_owned(), raw_pid.to_owned()));
+        }
+        if self.projects.iter().any(|p| p.id == raw_pid) {
+            return Some((self.environment.environment_id.clone(), raw_pid.to_owned()));
+        }
+        for o in self.other_servers.list() {
+            if o.reach == Reach::Live && o.projects.iter().any(|p| p.id == raw_pid) {
+                return Some((o.id.clone(), raw_pid.to_owned()));
+            }
+        }
+        // Fallback to focused env (matches existing single-env unit test behavior).
+        Some((self.environment.environment_id.clone(), raw_pid.to_owned()))
+    }
+
+    /// Sets the Pull Requests & Issues Server filter (`None` = All servers), matching Electron's
+    /// `Filters -> Server` selector (clears project filter when switching server scope).
+    pub fn set_pr_filter_env(&mut self, env_id: Option<String>) {
+        let normalized = env_id.filter(|id| !id.trim().is_empty());
+        if self.pr_filter_env_id == normalized {
+            return;
+        }
+        self.pr_filter_env_id = normalized;
+        self.pr_filter_project_ids.clear();
+        self.reconcile_pr_merge_ui();
+        // Ensure the newly scoped server(s) have fresh data if empty.
+        if !self.any_env_has_prs() || (self.pr_issues_subtab == 1 && !self.any_env_has_issues()) {
+            self.refresh_prs_and_issues();
+        }
+    }
+
+    /// Looks up a PR by `key` across the currently scoped participating environments.
+    pub fn find_env_pr_by_key(&self, key: &str) -> Option<(String, PullRequestEntry)> {
+        for item in self.all_env_prs() {
+            if item.pr.key() == key {
+                return Some((item.env_id.to_owned(), item.pr.clone()));
+            }
+        }
+        for item in self.all_live_env_prs() {
+            if item.pr.key() == key {
+                return Some((item.env_id.to_owned(), item.pr.clone()));
+            }
+        }
+        None
+    }
+
+    /// Looks up a PR by `key` inside a specific environment (`None` = focused).
+    pub fn find_env_pr_in(&self, env_id: Option<&str>, key: &str) -> Option<PullRequestEntry> {
+        self.pull_requests_for_env(env_id)
+            .iter()
+            .find(|p| p.key() == key)
+            .cloned()
+    }
+
+    /// Looks up an issue by `(scope, key)` across participating environments (or a specific env).
+    pub fn find_env_issue(
+        &self,
+        env_id: Option<&str>,
+        scope: &str,
+        key: &str,
+    ) -> Option<(String, IssueEntry)> {
+        if let Some(eid) = env_id {
+            return self
+                .issues_for_env(Some(eid))
+                .iter()
+                .find(|i| i.scope == scope && i.key == key)
+                .map(|i| (eid.to_owned(), i.clone()));
+        }
+        for item in self.all_env_issues() {
+            if item.issue.scope == scope && item.issue.key == key {
+                return Some((item.env_id.to_owned(), item.issue.clone()));
+            }
+        }
+        for item in self.all_live_env_issues() {
+            if item.issue.scope == scope && item.issue.key == key {
+                return Some((item.env_id.to_owned(), item.issue.clone()));
+            }
+        }
+        None
+    }
+
+    /// Finds the active or cached `OpenPullRequestView` matching both `env_id` and `key` so events
+    /// from one server never mutate a same-repo PR view belonging to another server.
+    pub(super) fn pr_view_for_env_mut(
+        &mut self,
+        env_id: Option<&str>,
+        key: &str,
+    ) -> Option<&mut OpenPullRequestView> {
+        let want_focused = self.is_focused_env(env_id);
+        let focused_id = self.environment.environment_id.clone();
+        let matches = |v: &OpenPullRequestView| {
+            if v.key != key {
+                return false;
+            }
+            let view_is_focused = match v.environment_id.as_deref() {
+                None | Some("") => true,
+                Some(ve) => ve == focused_id,
+            };
+            if want_focused {
+                view_is_focused
+            } else {
+                !view_is_focused && v.environment_id.as_deref() == env_id
+            }
+        };
+        if self.active_pr_view.as_ref().is_some_and(&matches) {
+            return self.active_pr_view.as_mut();
+        }
+        if self.cached_pr_views.get(key).is_some_and(&matches) {
+            return self.cached_pr_views.get_mut(key);
+        }
+        if !want_focused
+            && let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+        {
+            if server.live.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
+                return server.live.active_pr_view.as_mut();
+            }
+            if let Some(view) = server.live.cached_pr_views.get_mut(key) {
+                return Some(view);
+            }
+        }
+        None
+    }
+
+    /// Threads linked to `pr` inside `env_id` (`None` = focused).
+    pub fn threads_linked_to_pr_in_env(
+        &self,
+        env_id: Option<&str>,
+        pr: &PullRequestEntry,
+    ) -> Vec<&ThreadShell> {
+        if self.is_focused_env(env_id) {
+            return self.threads_linked_to_pr(pr);
+        }
+        let Some(server) = env_id.and_then(|eid| self.other_servers.get(eid)) else {
+            return Vec::new();
+        };
+        let quick_fix_tid = (self.persisted.pr_thread_memory_version >= 2)
+            .then(|| {
+                server
+                    .live
+                    .pr_quick_fix_threads
+                    .get(&(pr.repository.to_ascii_lowercase(), pr.number))
+                    .map(String::as_str)
+            })
+            .flatten();
+        let mut matched: Vec<&ThreadShell> = server
+            .threads
+            .iter()
+            .chain(server.live.archived_threads.iter())
+            .filter(|t| {
+                if !t.is_listed() {
+                    return false;
+                }
+                if quick_fix_tid == Some(t.id.as_str()) {
+                    return true;
+                }
+                let linked_by_pr = t.active_pull_requests().iter().any(|linked| {
+                    linked.number == pr.number
+                        && ((!pr.repository.is_empty()
+                            && linked.repository.eq_ignore_ascii_case(&pr.repository))
+                            || (!pr.url.is_empty() && linked.url == pr.url)
+                            || (!pr.project_id.is_empty() && linked.project_id == pr.project_id))
+                });
+                if linked_by_pr {
+                    return true;
+                }
+                if !pr.head_branch.is_empty()
+                    && t.branch.as_deref() == Some(pr.head_branch.as_str())
+                    && (pr.project_id.is_empty() || t.project_id == pr.project_id)
+                {
+                    return true;
+                }
+                false
+            })
+            .collect();
+        matched.sort_by(|a, b| {
+            b.is_working_or_waiting()
+                .cmp(&a.is_working_or_waiting())
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        matched
+    }
+
+    /// Dedicated PR action thread for `pr` inside `env_id` (`None` = focused).
+    pub fn pr_action_thread_for_pr_in_env(
+        &self,
+        env_id: Option<&str>,
+        pr: &PullRequestEntry,
+    ) -> Option<&ThreadShell> {
+        if self.is_focused_env(env_id) {
+            return self.pr_action_thread_for_pr(pr);
+        }
+        let server = env_id.and_then(|eid| self.other_servers.get(eid))?;
+        let linked = self.threads_linked_to_pr_in_env(env_id, pr);
+        let is_dedicated = |t: &ThreadShell| Self::is_dedicated_pr_action_thread_pub(t, pr, &linked);
+        let key = (pr.repository.to_ascii_lowercase(), pr.number);
+        let remembered = server
+            .live
+            .pr_quick_fix_threads
+            .get(&key)
+            .and_then(|tid| {
+                server
+                    .threads
+                    .iter()
+                    .find(|t| t.id == *tid && Self::is_eligible_pr_action_thread_pub(t))
+            })
+            .filter(|thr| self.persisted.pr_thread_memory_version >= 2 || is_dedicated(thr));
+        if let Some(thr) = remembered
+            && (thr.is_working_or_waiting() || thr.needs_attention())
+        {
+            return Some(thr);
+        }
+        if let Some(active) = linked
+            .iter()
+            .copied()
+            .find(|t| is_dedicated(t) && (t.is_working_or_waiting() || t.needs_attention()))
+        {
+            return Some(active);
+        }
+        if let Some(thr) = remembered {
+            return Some(thr);
+        }
+        linked
+            .iter()
+            .copied()
+            .find(|t| is_dedicated(t) && !t.is_settled())
+            .or_else(|| linked.iter().copied().find(|t| is_dedicated(t)))
+    }
+
+    pub fn remembered_thread_for_pr_in_env(
+        &self,
+        env_id: Option<&str>,
+        pr: &PullRequestEntry,
+    ) -> Option<&ThreadShell> {
+        self.pr_action_thread_for_pr_in_env(env_id, pr)
+    }
+
+    /// Whether any participating pooled environment is currently loading PR batches.
+    pub(crate) fn pooled_pull_requests_loading(&self) -> bool {
+        self.other_servers.list().iter().any(|o| {
+            o.reach == Reach::Live
+                && self
+                    .pr_filter_env_id
+                    .as_deref()
+                    .is_none_or(|eid| eid == o.id)
+                && o.live.pr_refresh_received_batches < o.live.pr_refresh_expected_batches
+        })
+    }
+
+    /// Whether any participating pooled environment is currently loading issues.
+    pub(crate) fn pooled_issues_loading(&self) -> bool {
+        self.other_servers.list().iter().any(|o| {
+            o.reach == Reach::Live
+                && self
+                    .pr_filter_env_id
+                    .as_deref()
+                    .is_none_or(|eid| eid == o.id)
+                && o.live.issue_refresh_settled < o.live.issue_refresh_epoch
+        })
+    }
+
+    /// First refresh error among participating environments (focused first, then pooled).
+    pub(crate) fn any_pr_refresh_error(&self) -> Option<&str> {
+        if self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)))
+            && let Some(err) = self.pr_refresh_error.as_deref()
+        {
+            return Some(err);
+        }
+        self.other_servers.list().iter().find_map(|o| {
+            (o.reach == Reach::Live
+                && self
+                    .pr_filter_env_id
+                    .as_deref()
+                    .is_none_or(|eid| eid == o.id))
+            .then_some(o.live.pr_refresh_error.as_deref())
+            .flatten()
+        })
+    }
+
+    /// First issue refresh error among participating environments (focused first, then pooled).
+    pub(crate) fn any_issue_refresh_error(&self) -> Option<&str> {
+        if self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)))
+            && let Some(err) = self.issue_refresh_error.as_deref()
+        {
+            return Some(err);
+        }
+        self.other_servers.list().iter().find_map(|o| {
+            (o.reach == Reach::Live
+                && self
+                    .pr_filter_env_id
+                    .as_deref()
+                    .is_none_or(|eid| eid == o.id))
+            .then_some(o.live.issue_refresh_error.as_deref())
+            .flatten()
+        })
+    }
+
+    /// Dispatches a full multi-state PR refresh to pooled environment `env_id`.
+    pub(super) fn refresh_pooled_pull_requests(&mut self, env_id: &str) {
+        let tracked_ids = self.tracked_pr_project_ids_in_env(env_id);
+        let active_projs: Vec<String> = self
+            .pr_filter_project_ids
+            .iter()
+            .filter_map(|key| {
+                let (owner, pid) = self.env_for_project_filter_key(key)?;
+                (owner == env_id).then_some(pid)
+            })
+            .collect();
+        let single_matches_tracked = active_projs.len() == 1
+            && tracked_ids.len() == 1
+            && active_projs[0] == tracked_ids[0];
+        let global_batches = if single_matches_tracked { 0 } else { 3 };
+        let Some(server) = self.other_servers.get_mut_pub(env_id) else {
+            return;
+        };
+        if server.reach != Reach::Live || server.bridge.is_none() {
+            return;
+        }
+        server.live.pr_refresh_epoch = server.live.pr_refresh_epoch.saturating_add(1);
+        let pr_epoch = server.live.pr_refresh_epoch;
+        server.live.pr_refresh_expected_batches = global_batches + active_projs.len() * 3;
+        server.live.pr_refresh_received_batches = 0;
+        server.live.pr_refresh_seen_keys.clear();
+        server.live.pr_refresh_error = None;
+        let Some(bridge) = server.bridge.as_ref() else {
+            return;
+        };
+        if !single_matches_tracked {
+            for (state, limit) in [("open", 99), ("merged", 40), ("closed", 25)] {
+                bridge.send(ClientCommand::LoadPullRequests {
+                    state: state.to_owned(),
+                    project_id: None,
+                    project_ids: tracked_ids.clone(),
+                    limit,
+                    cursors: HashMap::new(),
+                    page: 0,
+                    merge: true,
+                    refresh_epoch: pr_epoch,
+                });
+            }
+        }
+        for pid in active_projs {
+            for (state, limit) in [("open", 99), ("merged", 40), ("closed", 20)] {
+                bridge.send(ClientCommand::LoadPullRequests {
+                    state: state.to_owned(),
+                    project_id: Some(pid.clone()),
+                    project_ids: Vec::new(),
+                    limit,
+                    cursors: HashMap::new(),
+                    page: 0,
+                    merge: true,
+                    refresh_epoch: pr_epoch,
+                });
+            }
+        }
+    }
+
+    /// Dispatches an issues refresh to pooled environment `env_id`.
+    pub(super) fn refresh_pooled_issues(&mut self, env_id: &str) {
+        let active_projs: Vec<String> = self
+            .pr_filter_project_ids
+            .iter()
+            .filter_map(|key| {
+                let (owner, pid) = self.env_for_project_filter_key(key)?;
+                (owner == env_id).then_some(pid)
+            })
+            .collect();
+        let project_id = if active_projs.len() == 1 {
+            active_projs.into_iter().next()
+        } else {
+            None
+        };
+        let state = self.pr_filter_state.clone();
+        let Some(server) = self.other_servers.get_mut_pub(env_id) else {
+            return;
+        };
+        if server.reach != Reach::Live || server.bridge.is_none() {
+            return;
+        }
+        server.live.issue_refresh_epoch = server.live.issue_refresh_epoch.saturating_add(1);
+        server.live.issue_refresh_error = None;
+        let epoch = server.live.issue_refresh_epoch;
+        if let Some(bridge) = server.bridge.as_ref() {
+            bridge.send(ClientCommand::LoadIssues {
+                state,
+                project_id,
+                limit: 99,
+                merge: true,
+                refresh_epoch: epoch,
+            });
+        }
+    }
+
+    /// Quietly fetches PRs and issues when a pooled environment becomes live or receives its
+    /// project shell while the Pull Requests & Issues page is open (matching focused server's
+    /// `ShellLoaded` behavior — off-tab servers stay quiet until the user visits Pull Requests).
+    pub(super) fn prime_pooled_prs_and_issues(&mut self, env_id: &str) {
+        if self.active_tab != WorkspaceTab::PullRequests {
+            return;
+        }
+        let has_issues = self
+            .other_servers
+            .get(env_id)
+            .is_some_and(|o| !o.live.issues.is_empty());
+        self.refresh_pooled_pull_requests(env_id);
+        if self.pr_issues_subtab == 1 || !has_issues {
+            self.refresh_pooled_issues(env_id);
+        }
+    }
+
+    /// Opens a pull request entry owned by `env_id` (`None` = focused).
+    pub fn open_pull_request_entry_in_env(
+        &mut self,
+        env_id: Option<String>,
+        entry: &PullRequestEntry,
+    ) {
+        self.open_thread_pr_in_env(None, env_id, make_resolved_pr_link(entry));
+    }
+
+    /// Hover-intent prefetch for a pull request entry owned by `env_id` (`None` = focused).
+    pub fn prefetch_pull_request_entry_in_env(
+        &mut self,
+        env_id: Option<String>,
+        entry: &PullRequestEntry,
+    ) {
+        let norm_env = self.normalize_env_id(env_id.as_deref());
+        let env_ref = norm_env.as_deref();
+        if !self.env_is_live(env_ref) {
+            return;
+        }
+        let already_cached = self
+            .pr_view(&entry.key())
+            .is_some_and(|v| self.same_view_env(v.environment_id.as_deref(), env_ref));
+        if !already_cached {
+            self.load_pull_request_entry_in_env(norm_env, entry, false);
+        }
+    }
+
+    pub(crate) fn same_view_env(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        let af = self.is_focused_env(a);
+        let bf = self.is_focused_env(b);
+        if af && bf {
+            true
+        } else if af || bf {
+            false
+        } else {
+            a == b
+        }
+    }
+
+    /// Resolves a thread's linked PR against the freshest live state available in memory
+    /// (`active_pr_view` / `cached_pr_views` -> `pull_requests` list -> thread link snapshot -> `pr`),
+    /// so bucketing, sorting, badges, and tooltips never stay stuck on stale DB snapshots.
+    pub(crate) fn resolved_live_thread_pr(
+        &self,
+        thread: Option<&ThreadShell>,
+        pr: &ResolvedThreadPr,
+    ) -> ResolvedThreadPr {
+        let mut out = pr.clone();
+        let key = pr.key();
+        let detail = self
+            .active_pr_view
+            .as_ref()
+            .filter(|v| v.key.eq_ignore_ascii_case(&key))
+            .or_else(|| {
+                self.cached_pr_views.get(&key).or_else(|| {
+                    self.cached_pr_views
+                        .values()
+                        .find(|v| v.key.eq_ignore_ascii_case(&key))
+                })
+            })
+            .and_then(|v| v.detail.as_ref());
+        let entry = self.pr_entry_for(&pr.repository, &pr.project_id, pr.number);
+        let link_snap = thread
+            .into_iter()
+            .flat_map(|t| t.pull_requests.iter())
+            .find(|l| {
+                l.number == pr.number
+                    && (pr.repository.is_empty()
+                        || l.repository.is_empty()
+                        || l.repository.eq_ignore_ascii_case(&pr.repository))
+            })
+            .and_then(|l| l.snapshot.as_ref());
+
+        let snap_state = link_snap
+            .and_then(|sn| sn.state.as_deref())
+            .filter(|st| !st.is_empty())
+            .or(out.state.as_deref());
+        let snap_merged = snap_state.is_some_and(|st| st.eq_ignore_ascii_case("merged"));
+        // Once a PR is merged, never let a stale open/closed list or cached detail regress it.
+        let detail_live = detail.filter(|d| !snap_merged || d.state.eq_ignore_ascii_case("merged"));
+        let entry_live = entry.filter(|e| !snap_merged || e.state.eq_ignore_ascii_case("merged"));
+
+        let state = detail_live
+            .map(|d| d.state.as_str())
+            .filter(|st| !st.is_empty())
+            .or_else(|| entry_live.map(|e| e.state.as_str()).filter(|st| !st.is_empty()))
+            .or(snap_state);
+        if let Some(st) = state {
+            out.state = Some(st.to_owned());
+        }
+        out.is_draft = detail_live
+            .map(|d| d.is_draft)
+            .or_else(|| entry_live.map(|e| e.is_draft))
+            .or_else(|| link_snap.and_then(|sn| sn.is_draft))
+            .unwrap_or(out.is_draft);
+
+        let title = detail_live
+            .map(|d| d.title.as_str())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                entry_live
+                    .map(|e| e.title.as_str())
+                    .filter(|t| !t.trim().is_empty())
+            })
+            .or_else(|| {
+                link_snap
+                    .and_then(|sn| sn.title.as_deref())
+                    .filter(|t| !t.trim().is_empty())
+            });
+        if let Some(t) = title {
+            out.title = Some(t.to_owned());
+        }
+
+        let detail_checks = detail_live.and_then(|d| PullRequestCheck::overall(&d.checks));
+        if let Some(checks) = detail_checks
+            .or_else(|| entry_live.and_then(|e| e.checks_state.as_deref()))
+            .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
+        {
+            out.checks_state = Some(checks.to_owned());
+        }
+        if let Some(review) = detail_live
+            .and_then(|d| d.review_decision.as_deref())
+            .or_else(|| entry_live.and_then(|e| e.review_decision.as_deref()))
+            .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
+        {
+            out.review_decision = Some(review.to_owned());
+        }
+        out
+    }
+
+    /// Focuses `env_id` before launching/opening a thread from a pooled PR or Issue.
+    /// When `stay_on_prs` is true (background `⌘`-click), preserves the active PR/Issue detail view
+    /// on the Pull Requests & Issues page so the user stays right where they were.
+    pub(crate) fn ensure_pr_env_focused_for_thread_action(
+        &mut self,
+        env_id: Option<&str>,
+        target_thread_id: Option<String>,
+        stay_on_prs: bool,
+    ) -> bool {
+        let Some(eid) = env_id.filter(|id| !id.is_empty()) else {
+            return true;
+        };
+        if self.is_focused_env(Some(eid)) {
+            if let Some(tid) = target_thread_id {
+                self.select_thread(tid);
+            }
+            return true;
+        }
+        let saved_pr_view = stay_on_prs.then(|| self.active_pr_view.take()).flatten();
+        let saved_pr_page_key = stay_on_prs.then(|| self.pr_page_key.clone()).flatten();
+        let saved_pr_detail_open = self.pr_page_detail_open;
+        let saved_issue_view = stay_on_prs.then(|| self.issue_view.take()).flatten();
+        let saved_issue_details = if stay_on_prs {
+            saved_issue_view
+                .as_ref()
+                .and_then(|v| self.issue_details.remove(&v.key).map(|d| (v.key.clone(), d)))
+        } else {
+            None
+        };
+
+        let ok = self.focus_environment(eid, target_thread_id);
+        if stay_on_prs {
+            if let Some(view) = saved_pr_view {
+                self.active_pr_view = Some(view);
+            }
+            if let Some(key) = saved_pr_page_key {
+                self.pr_page_key = Some(key);
+            }
+            self.pr_page_detail_open = saved_pr_detail_open;
+            if let Some(view) = saved_issue_view {
+                self.issue_view = Some(view);
+            }
+            if let Some((k, d)) = saved_issue_details {
+                self.issue_details.insert(k, d);
+            }
+        }
+        ok
+    }
+}

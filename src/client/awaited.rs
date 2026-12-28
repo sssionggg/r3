@@ -510,6 +510,7 @@ impl Session {
                 PendingRpc::PullRequestPreview { key } => {
                     Some(ClientEvent::PullRequestPreviewFailed { key })
                 }
+                PendingRpc::PullRequestSummary { .. } => None,
                 PendingRpc::BranchCommits { cwd } => Some(ClientEvent::BranchCommitsFinished {
                     cwd,
                     result: Err("The connection dropped before the commits loaded.".to_owned()),

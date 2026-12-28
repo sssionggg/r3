@@ -3818,6 +3818,21 @@ pub(super) fn worker_loop(
                         Some(PendingRpc::PullRequestPreview { key }),
                     );
                 }
+                ClientCommand::LoadPullRequestSummary {
+                    project_id,
+                    host,
+                    repository,
+                    number,
+                } => {
+                    let (key, payload) =
+                        pr_ref_payload(project_id, host, repository, number, true);
+                    call_session_rpc(
+                        &mut session,
+                        ("pr-summary", "pullRequests.summary"),
+                        payload,
+                        Some(PendingRpc::PullRequestSummary { key }),
+                    );
+                }
                 ClientCommand::LoadPullRequestActivity {
                     project_id,
                     host,

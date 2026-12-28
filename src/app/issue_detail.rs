@@ -12,7 +12,7 @@ use crate::protocol::{
     IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueLinkedThread,
     PullRequestActor, ResolvedThreadPr, safe_external_url,
 };
-use crate::ui::prs_issues_view::{issue_row_key, shown_issues};
+use crate::ui::prs_issues_view::{issue_row_key, shown_env_issues};
 
 /// Issues kept in memory, so going back to one doesn't start from nothing.
 const KEPT: usize = 40;
@@ -34,6 +34,8 @@ fn issue_detail_bytes(detail: &IssueDetail) -> usize {
 pub struct IssueView {
     /// What the server's answers name it by (project + tracker + host + scope + key).
     pub key: String,
+    /// Owning environment ID (`None` = currently focused environment).
+    pub environment_id: Option<String>,
     /// Monotonic generation of the latest `issues.detail` request dispatched for this view.
     pub generation: u64,
     /// As the list has it, which is all there is until the rest loads.
@@ -89,18 +91,31 @@ impl AppState {
         Some(self.issue_details.get(&view.key).map_or(&view.entry, |d| &d.summary))
     }
 
-    pub fn is_issue_open(&self, issue: &IssueEntry) -> bool {
-        self.issue_view.as_ref().is_some_and(|v| v.key == issue_key(issue))
+    pub fn is_issue_open_in_env(&self, env_id: &str, issue: &IssueEntry) -> bool {
+        self.issue_view.as_ref().is_some_and(|v| {
+            v.key == issue_key(issue) && self.same_view_env(v.environment_id.as_deref(), Some(env_id))
+        })
     }
 
+    #[cfg(test)]
     pub fn open_issue(&mut self, issue: &IssueEntry) {
-        if self.is_issue_open(issue) && self.issue_view.as_ref().is_some_and(|v| v.error.is_none()) {
+        self.open_issue_in_env(None, issue);
+    }
+
+    pub fn open_issue_in_env(&mut self, env_id: Option<String>, issue: &IssueEntry) {
+        let target_env = self.normalize_env_id(env_id.as_deref());
+        if self.issue_view.as_ref().is_some_and(|v| {
+            v.key == issue_key(issue)
+                && self.same_view_env(v.environment_id.as_deref(), target_env.as_deref())
+                && v.error.is_none()
+        }) {
             return;
         }
         self.issue_comment = TextEdit::default();
         self.issue_action_busy = None;
         self.issue_view = Some(IssueView {
             key: issue_key(issue),
+            environment_id: target_env,
             generation: 0,
             entry: issue.clone(),
             loading: false,
@@ -121,7 +136,16 @@ impl AppState {
 
     /// Reads the open issue again, past what the server remembers of it when `fresh`.
     pub fn load_open_issue(&mut self, fresh: bool) {
-        let live = self.connection.is_live() && self.bridge.is_some();
+        let env_id = self
+            .issue_view
+            .as_ref()
+            .and_then(|v| v.environment_id.clone());
+        let live = self.env_is_live(env_id.as_deref())
+            && if self.is_focused_env(env_id.as_deref()) {
+                self.bridge.is_some()
+            } else {
+                true
+            };
         let next_gen = if live {
             self.issue_detail_generation = self.issue_detail_generation.wrapping_add(1).max(1);
             Some(self.issue_detail_generation)
@@ -146,8 +170,9 @@ impl AppState {
                     self.issue_details.contains_key(k) || open == Some(k.as_str())
                 });
             }
-            if let Some(bridge) = self.bridge.as_ref() {
-                bridge.send(ClientCommand::LoadIssueDetail {
+            self.send_to_pr_env(
+                env_id.as_deref(),
+                ClientCommand::LoadIssueDetail {
                     key,
                     generation,
                     project_id,
@@ -156,8 +181,8 @@ impl AppState {
                     scope,
                     issue_key,
                     fresh,
-                });
-            }
+                },
+            );
         }
     }
 
@@ -165,20 +190,36 @@ impl AppState {
         self.load_open_issue(true);
     }
 
-    pub(super) fn issue_detail_loaded(&mut self, key: String, generation: u64, mut detail: IssueDetail) {
+    pub(super) fn issue_detail_loaded(&mut self, key: String, generation: u64, detail: IssueDetail) {
+        self.issue_detail_loaded_in_env(None, key, generation, detail);
+    }
+
+    pub(super) fn issue_detail_loaded_in_env(
+        &mut self,
+        env_id: Option<&str>,
+        key: String,
+        generation: u64,
+        mut detail: IssueDetail,
+    ) {
         if let Some(&latest) = self.issue_detail_latest_gen.get(&key)
             && generation != 0
             && generation < latest
         {
             return;
         }
-        let view = self.issue_view.as_mut().filter(|v| {
-            v.key == key && (generation == 0 || v.generation == 0 || v.generation == generation)
+        let view_matches = self.issue_view.as_ref().is_some_and(|v| {
+            v.key == key
+                && self.same_view_env(v.environment_id.as_deref(), env_id)
+                && (generation == 0 || v.generation == 0 || v.generation == generation)
         });
-        let listed = self.issues.iter_mut().find(|i| issue_key(i) == key);
+        let known_from_view = view_matches.then(|| self.issue_view.as_ref().unwrap().entry.clone());
+        let known_from_list = self
+            .issues_for_env(env_id)
+            .iter()
+            .find(|i| issue_key(i) == key)
+            .cloned();
         // The list knows which project it asked for; the tracker may not say.
-        let known = view.as_ref().map(|v| &v.entry).or(listed.as_deref());
-        if let Some(known) = known {
+        if let Some(known) = known_from_view.as_ref().or(known_from_list.as_ref()) {
             let summary = &mut detail.summary;
             for (field, from) in [
                 (&mut summary.project_id, &known.project_id),
@@ -190,12 +231,20 @@ impl AppState {
                 }
             }
         }
-        if let Some(listed) = listed {
-            // The row and the page say the same of it.
+        if self.is_focused_env(env_id) {
+            if let Some(listed) = self.issues.iter_mut().find(|i| issue_key(i) == key) {
+                // The row and the page say the same of it.
+                listed.state = detail.summary.state.clone();
+                listed.title.clone_from(&detail.summary.title);
+            }
+        } else if let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+            && let Some(listed) = server.live.issues.iter_mut().find(|i| issue_key(i) == key)
+        {
             listed.state = detail.summary.state.clone();
             listed.title.clone_from(&detail.summary.title);
         }
-        if let Some(view) = view {
+        if view_matches && let Some(view) = self.issue_view.as_mut() {
             view.loading = false;
             view.error = None;
         }
@@ -224,15 +273,28 @@ impl AppState {
     }
 
     pub(super) fn issue_detail_failed(&mut self, key: &str, generation: u64, error: String) {
+        self.issue_detail_failed_in_env(None, key, generation, error);
+    }
+
+    pub(super) fn issue_detail_failed_in_env(
+        &mut self,
+        env_id: Option<&str>,
+        key: &str,
+        generation: u64,
+        error: String,
+    ) {
         if let Some(&latest) = self.issue_detail_latest_gen.get(key)
             && generation != 0
             && generation < latest
         {
             return;
         }
-        if let Some(view) = self.issue_view.as_mut().filter(|v| {
-            v.key == key && (generation == 0 || v.generation == 0 || v.generation == generation)
-        }) {
+        let matches = self.issue_view.as_ref().is_some_and(|v| {
+            v.key == key
+                && self.same_view_env(v.environment_id.as_deref(), env_id)
+                && (generation == 0 || v.generation == 0 || v.generation == generation)
+        });
+        if matches && let Some(view) = self.issue_view.as_mut() {
             view.loading = false;
             view.error = Some(error);
         }
@@ -250,18 +312,20 @@ impl AppState {
     }
 
     pub fn load_open_issue_linked_threads(&mut self) {
-        if !self.connection.is_live()
-            || self.environment.capabilities.issue_linked_threads != Some(true)
-        {
-            return;
-        }
         let Some(view) = self.issue_view.as_ref() else {
             return;
         };
+        let env_id = view.environment_id.clone();
+        if !self.env_is_live(env_id.as_deref())
+            || self.env_capabilities(env_id.as_deref()).issue_linked_threads != Some(true)
+        {
+            return;
+        }
         let entry = self
             .issue_details
             .get(&view.key)
-            .map_or(&view.entry, |d| &d.summary);
+            .map_or(&view.entry, |d| &d.summary)
+            .clone();
         if entry.host.trim().is_empty()
             || entry.tracker.trim().is_empty()
             || entry.scope.trim().is_empty()
@@ -271,19 +335,21 @@ impl AppState {
         }
         let key = view.key.clone();
         self.issue_linked_threads_loading.insert(key.clone());
-        if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::LoadIssueLinkedThreads {
+        self.send_to_pr_env(
+            env_id.as_deref(),
+            ClientCommand::LoadIssueLinkedThreads {
                 key,
-                tracker: entry.tracker.clone(),
-                host: entry.host.clone(),
-                scope: entry.scope.clone(),
-                issue_key: entry.key.clone(),
-            });
-        }
+                tracker: entry.tracker,
+                host: entry.host,
+                scope: entry.scope,
+                issue_key: entry.key,
+            },
+        );
     }
 
     pub fn can_comment_open_issue(&self) -> bool {
-        if !self.can("source-control:write") {
+        let env_id = self.issue_view.as_ref().and_then(|v| v.environment_id.as_deref());
+        if !self.env_can(env_id, "source-control:write") {
             return false;
         }
         let Some(detail) = self.open_issue_detail() else {
@@ -303,7 +369,8 @@ impl AppState {
 
     /// Returns `(wire_state_name, button_label)` for closing or reopening the open issue.
     pub fn open_issue_next_state(&self) -> Option<(String, String)> {
-        if !self.can("source-control:write") {
+        let env_id = self.issue_view.as_ref().and_then(|v| v.environment_id.as_deref());
+        if !self.env_can(env_id, "source-control:write") {
             return None;
         }
         let detail = self.open_issue_detail()?;
@@ -329,7 +396,7 @@ impl AppState {
             };
             return Some((target.name.clone(), label));
         }
-        if !self.connection.is_live() {
+        if !self.env_is_live(env_id) {
             return Some(if closed {
                 ("open".to_owned(), "Reopen issue".to_owned())
             } else {
@@ -347,13 +414,14 @@ impl AppState {
         let Some(view) = self.issue_view.as_ref() else {
             return;
         };
+        let env_id = view.environment_id.clone();
         let key = view.key.clone();
         let entry = self
             .issue_details
             .get(&key)
             .map_or(&view.entry, |d| &d.summary)
             .clone();
-        if !self.connection.is_live() {
+        if !self.env_is_live(env_id.as_deref()) {
             if let Some(detail) = self.issue_details.get_mut(&key) {
                 detail.comments.push(IssueComment {
                     id: format!("local-comment-{}", detail.comments.len() + 1),
@@ -372,8 +440,9 @@ impl AppState {
             return;
         }
         self.issue_action_busy = Some(format!("comment:{key}"));
-        if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::CommentOnIssue(Box::new(IssueCommentCommand {
+        self.send_to_pr_env(
+            env_id.as_deref(),
+            ClientCommand::CommentOnIssue(Box::new(IssueCommentCommand {
                 key,
                 project_id: entry.project_id,
                 tracker: entry.tracker,
@@ -381,8 +450,8 @@ impl AppState {
                 scope: entry.scope,
                 issue_key: entry.key,
                 body,
-            })));
-        }
+            })),
+        );
     }
 
     pub fn toggle_open_issue_state(&mut self) {
@@ -395,13 +464,14 @@ impl AppState {
         let Some(view) = self.issue_view.as_ref() else {
             return;
         };
+        let env_id = view.environment_id.clone();
         let key = view.key.clone();
         let entry = self
             .issue_details
             .get(&key)
             .map_or(&view.entry, |d| &d.summary)
             .clone();
-        if !self.connection.is_live() {
+        if !self.env_is_live(env_id.as_deref()) {
             let next_cat = if crate::ui::prs_issues_view::is_closed(&entry) {
                 "open"
             } else {
@@ -419,8 +489,9 @@ impl AppState {
             return;
         }
         self.issue_action_busy = Some(format!("state:{key}"));
-        if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::SetIssueState(Box::new(IssueSetStateCommand {
+        self.send_to_pr_env(
+            env_id.as_deref(),
+            ClientCommand::SetIssueState(Box::new(IssueSetStateCommand {
                 key,
                 project_id: entry.project_id,
                 tracker: entry.tracker,
@@ -428,12 +499,16 @@ impl AppState {
                 scope: entry.scope,
                 issue_key: entry.key,
                 state: target_state,
-            })));
-        }
+            })),
+        );
     }
 
     pub fn link_active_thread_to_open_issue(&mut self) {
-        if !self.connection.is_live() || !self.can("orchestration:operate") {
+        let env_id = self.issue_view.as_ref().and_then(|v| v.environment_id.clone());
+        if !self.is_focused_env(env_id.as_deref())
+            || !self.connection.is_live()
+            || !self.can("orchestration:operate")
+        {
             return;
         }
         let Some(tid) = self
@@ -471,7 +546,8 @@ impl AppState {
     }
 
     pub fn unlink_thread_from_open_issue(&mut self, thread_id: &str) {
-        if !self.connection.is_live() || !self.can("orchestration:operate") {
+        let env_id = self.issue_view.as_ref().and_then(|v| v.environment_id.clone());
+        if !self.env_is_live(env_id.as_deref()) || !self.env_can(env_id.as_deref(), "orchestration:operate") {
             return;
         }
         let Some(entry) = self.open_issue_entry().cloned() else {
@@ -480,18 +556,30 @@ impl AppState {
         if entry.host.trim().is_empty() {
             return;
         }
-        if let Some(bridge) = self.bridge.as_ref() {
-            bridge.send(ClientCommand::UnlinkThreadIssue {
+        self.send_to_pr_env(
+            env_id.as_deref(),
+            ClientCommand::UnlinkThreadIssue {
                 thread_id: thread_id.to_owned(),
                 tracker: entry.tracker,
                 host: entry.host,
                 scope: entry.scope,
                 issue_key: entry.key,
-            });
-        }
+            },
+        );
     }
 
     pub fn open_issue_linked_thread(&mut self, thread_id: String, tx: &mut Tx) {
+        let env_id = self.issue_view.as_ref().and_then(|v| v.environment_id.clone());
+        if !self.is_focused_env(env_id.as_deref()) {
+            self.ensure_pr_env_focused_for_thread_action(
+                env_id.as_deref(),
+                Some(thread_id.clone()),
+                false,
+            );
+            self.switch_tab(WorkspaceTab::Chat);
+            self.apply_pending_layout_effects(tx);
+            return;
+        }
         self.switch_tab(WorkspaceTab::Chat);
         self.open_resolved_thread_in_current_env(thread_id, false);
         self.apply_pending_layout_effects(tx);
@@ -574,22 +662,46 @@ impl AppState {
 
     /// Opens the issue `delta` rows further down the list, and says which row that is.
     pub fn step_open_issue(&mut self, delta: i32) -> Option<String> {
-        let shown = shown_issues(self);
-        let at = shown.iter().position(|i| self.is_issue_open(i));
+        let shown = shown_env_issues(self);
+        let at = shown
+            .iter()
+            .position(|i| self.is_issue_open_in_env(i.env_id, i.issue));
         let next = match at {
             Some(at) => at.saturating_add_signed(delta as isize).min(shown.len().saturating_sub(1)),
             None => 0,
         };
-        let issue = (*shown.get(next)?).clone();
-        self.open_issue(&issue);
+        let item = *shown.get(next)?;
+        let env_id = (!item.env_id.is_empty()).then(|| item.env_id.to_owned());
+        let issue = item.issue.clone();
+        self.open_issue_in_env(env_id, &issue);
         Some(issue_row_key(&issue))
     }
 
     /// Writes the prompt for an issue in a new thread, or with ⌘ sends it from the background.
     pub fn start_issue_thread(&mut self, issue: &IssueEntry, tx: &mut Tx) {
+        let env_id = self
+            .issue_view
+            .as_ref()
+            .filter(|v| v.key == issue_key(issue))
+            .and_then(|v| v.environment_id.clone());
+        self.start_issue_thread_in_env(env_id, issue, tx);
+    }
+
+    pub fn start_issue_thread_in_env(
+        &mut self,
+        env_id: Option<String>,
+        issue: &IssueEntry,
+        tx: &mut Tx,
+    ) {
         let (title, prompt) = issue_thread_prompt(issue);
         let mods = tx.mods();
-        if mods.cmd || mods.ctrl {
+        let background = mods.cmd || mods.ctrl;
+        if !self.is_focused_env(env_id.as_deref())
+            && !self.ensure_pr_env_focused_for_thread_action(env_id.as_deref(), None, background)
+        {
+            return;
+        }
+        if background {
             self.launch_thread_from_prompt(&issue.project_id, title, prompt);
         } else {
             self.prefill_thread_from_prompt(&issue.project_id, title, prompt, tx);
@@ -606,6 +718,7 @@ impl AppState {
             }
             return;
         }
+        let issue_env = self.issue_view.as_ref().and_then(|v| v.environment_id.clone());
         let Some(entry) = self.open_issue_entry().cloned() else { return };
         let project_id = entry.project_id;
         let host = url
@@ -615,17 +728,21 @@ impl AppState {
             .or_else(|| {
                 (!entry.host.trim().is_empty()).then(|| entry.host.trim().to_ascii_lowercase())
             });
-        let listed = self.pull_requests.iter().find(|p| {
-            p.number == pr.number
-                && p.repository.eq_ignore_ascii_case(&pr.repository)
-                && match host.as_deref() {
-                    Some(h) if !p.host.trim().is_empty() => p.host.trim().eq_ignore_ascii_case(h),
-                    Some(h) => h.eq_ignore_ascii_case("github.com"),
-                    None => true,
-                }
-        });
+        let listed = self
+            .pull_requests_for_env(issue_env.as_deref())
+            .iter()
+            .find(|p| {
+                p.number == pr.number
+                    && p.repository.eq_ignore_ascii_case(&pr.repository)
+                    && match host.as_deref() {
+                        Some(h) if !p.host.trim().is_empty() => p.host.trim().eq_ignore_ascii_case(h),
+                        Some(h) => h.eq_ignore_ascii_case("github.com"),
+                        None => true,
+                    }
+            })
+            .cloned();
         let resolved = match listed {
-            Some(entry) => crate::ui::prs_issues_view::make_resolved_pr_link(entry),
+            Some(entry) => crate::ui::prs_issues_view::make_resolved_pr_link(&entry),
             None => ResolvedThreadPr {
                 project_id,
                 host,
@@ -644,7 +761,7 @@ impl AppState {
             },
         };
         self.switch_tab(WorkspaceTab::PullRequests);
-        self.open_thread_pr(None, resolved);
+        self.open_thread_pr_in_env(None, issue_env, resolved);
         self.apply_pending_layout_effects(tx);
     }
 }

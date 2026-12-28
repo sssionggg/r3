@@ -408,6 +408,8 @@ pub struct PrDiffMeta {
 #[derive(Debug)]
 pub struct OpenPullRequestView {
     pub key: String,
+    /// Owning environment ID (`None` = currently focused environment).
+    pub environment_id: Option<String>,
     pub thread_id: Option<String>,
     pub project_id: String,
     pub host: Option<String>,
@@ -467,6 +469,7 @@ impl OpenPullRequestView {
     ) -> Self {
         Self {
             key: crate::protocol::pr_identity_key(host.as_deref(), &repository, number),
+            environment_id: None,
             thread_id: None,
             project_id,
             host,

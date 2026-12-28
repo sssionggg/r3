@@ -1005,6 +1005,12 @@ pub enum ClientCommand {
         repository: String,
         number: u64,
     },
+    LoadPullRequestSummary {
+        project_id: String,
+        host: Option<String>,
+        repository: String,
+        number: u64,
+    },
     LoadPullRequestActivity {
         project_id: String,
         host: Option<String>,
@@ -1821,6 +1827,10 @@ pub enum ClientEvent {
     },
     PullRequestPreviewFailed {
         key: String,
+    },
+    PullRequestSummaryLoaded {
+        key: String,
+        summary: Box<PullRequestEntry>,
     },
     PullRequestActivityLoaded {
         key: String,

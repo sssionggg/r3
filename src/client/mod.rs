@@ -376,6 +376,7 @@ pub(super) enum PendingRpc {
     PullRequestChecks { key: String },
     PullRequestStack { key: String },
     PullRequestPreview { key: String },
+    PullRequestSummary { key: String },
     PullRequestActivity { key: String },
     PullRequestAction {
         key: String,
