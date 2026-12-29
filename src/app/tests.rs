@@ -10554,12 +10554,12 @@ fn sticky_prompt_bar_appears_when_prompt_scrolls_past_top_and_jumps_back() {
         .expect("scrolled-past user prompt must stick cleanly at the top of the timeline");
     let stage_rect = rect_of(&rt, "timeline-stage").expect("timeline-stage rect");
     assert!(
-        bar_rect.2 >= 400.0 && bar_rect.3 <= 32.0,
-        "sticky prompt bar must span the chat column width cleanly as a compact single-line bar: {bar_rect:?}"
+        bar_rect.2 >= 400.0 && bar_rect.3 >= 36.0 && bar_rect.3 <= 50.0,
+        "single-line sticky prompt card must span the chat column with airy padding: {bar_rect:?}"
     );
     assert!(
-        bar_rect.1 - stage_rect.1 <= 12.0,
-        "sticky prompt bar must sit tightly at the top of timeline-stage ({bar_rect:?} vs {stage_rect:?})"
+        bar_rect.1 - stage_rect.1 >= 10.0 && bar_rect.1 - stage_rect.1 <= 16.0,
+        "sticky prompt card must have breathing room below the top chrome ({bar_rect:?} vs {stage_rect:?})"
     );
     let prompt_text_el = rt
         .elements()
@@ -10589,6 +10589,92 @@ fn sticky_prompt_bar_appears_when_prompt_scrolls_past_top_and_jumps_back() {
         rt.find("timeline-sticky-prompt").is_none(),
         "sticky prompt bar must hide once the prompt bubble is visible again"
     );
+}
+
+#[test]
+fn sticky_prompt_preserves_bullet_lines_and_toggles_inline_expand() {
+    let mut state = AppState::new_with_fixtures();
+    let tid = "thr-ws-backpressure".to_owned();
+    state.select_thread(tid.clone());
+    let prompt = [
+        "- implement the fix above as a PR",
+        "- if a swap has no token mint, add a fallback",
+        "- add regression unit tests for both cases",
+        "- verify release build and clippy",
+    ]
+    .join("\n");
+    let long_reply = (0..60)
+        .map(|i| format!("Paragraph {i}: long response pushing the user prompt off-screen."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    state.timelines.insert(
+        tid.clone(),
+        vec![user_msg("u-sticky-bullets", &prompt), assistant_msg("a-sticky-bullets", &long_reply)],
+    );
+
+    let mut rt = Runtime::new(state, view, (1280.0, 680.0), Env::new(true, 1.0));
+    rt.on_key = Some(handle_key);
+    for i in 0..8 {
+        rt.frame(i as f64 / 60.0);
+    }
+
+    // Collapsed shows lines 1 & 2 preserved separately + "+2 lines" expand chip + jump button.
+    let collapsed_rect = rect_of(&rt, "timeline-sticky-prompt").expect("sticky prompt visible");
+    assert!(rt.find("timeline-sticky-prompt-expand").is_some());
+    assert!(rt.find("timeline-sticky-prompt-jump").is_some());
+    assert!(rt.find("timeline-sticky-prompt-expanded").is_none());
+    let texts_in_rect = |rt: &Runtime<AppState>, box_r: (f32, f32, f32, f32)| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                e.rect[0] >= box_r.0 - 1.0
+                    && e.rect[1] >= box_r.1 - 1.0
+                    && e.rect[0] + e.rect[2] <= box_r.0 + box_r.2 + 1.0
+                    && e.rect[1] + e.rect[3] <= box_r.1 + box_r.3 + 1.0
+            })
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    let shown_texts = texts_in_rect(&rt, collapsed_rect);
+    assert!(shown_texts.iter().any(|t| t == "- implement the fix above as a PR"));
+    assert!(shown_texts.iter().any(|t| t == "- if a swap has no token mint, add a fallback"));
+    assert!(shown_texts.iter().any(|t| t == "+2 lines"));
+    assert!(
+        !shown_texts.iter().any(|t| t.contains("verify release build")),
+        "lines 3-4 stay collapsed inside sticky prompt until expanded: {shown_texts:?}"
+    );
+
+    // Clicking "+2 lines" expands inline without scrolling away from the current response.
+    rt.click("timeline-sticky-prompt-expand");
+    for i in 8..14 {
+        rt.frame(i as f64 / 60.0);
+    }
+    let expanded_rect = rect_of(&rt, "timeline-sticky-prompt").expect("sticky prompt stays visible");
+    assert!(rt.find("timeline-sticky-prompt-expanded").is_some());
+    assert!(
+        expanded_rect.3 > collapsed_rect.3 + 20.0,
+        "expanding must reveal all lines inline ({expanded_rect:?} vs {collapsed_rect:?})"
+    );
+    let expanded_texts = texts_in_rect(&rt, expanded_rect);
+    assert!(expanded_texts.iter().any(|t| t.contains("add regression unit tests")));
+    assert!(expanded_texts.iter().any(|t| t.contains("verify release build")));
+    assert!(expanded_texts.iter().any(|t| t == "Less"));
+
+    // Escape collapses back without jumping away.
+    rt.key(KeyEvent::from(Key::Escape));
+    for i in 14..18 {
+        rt.frame(i as f64 / 60.0);
+    }
+    assert_eq!(rt.state.sticky_prompt_expanded_turn, None);
+    assert!(rt.find("timeline-sticky-prompt").is_some());
+
+    // Clicking the jump button scrolls back to the turn and hides the sticky prompt.
+    rt.click("timeline-sticky-prompt-jump");
+    for i in 18..55 {
+        rt.frame(i as f64 / 60.0);
+    }
+    assert!(rt.state.visible_user_prompts.contains("u-sticky-bullets"));
+    assert!(rt.find("timeline-sticky-prompt").is_none());
 }
 
 #[test]
