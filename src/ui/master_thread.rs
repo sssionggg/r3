@@ -1203,7 +1203,18 @@ pub(crate) fn master_timeline_stage(
             }
         } else {
             let chat_k = timeline::chat_kit(s, k);
-            feed = timeline::append_timeline_items_plain(feed, s, items, master_shell, feed_w, &chat_k);
+            let home_env = s.home_master_env_id();
+            let restricted = !s.is_focused_env_home_master();
+            feed = timeline::append_timeline_items_plain(
+                feed,
+                s,
+                items,
+                master_shell,
+                Some(&home_env),
+                feed_w,
+                restricted,
+                &chat_k,
+            );
         }
     } else if s.is_master_launching() {
         feed = feed.child(

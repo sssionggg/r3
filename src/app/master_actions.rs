@@ -908,6 +908,7 @@ impl AppState {
 
     /// Opens a work thread on either the focused server or a pooled server in `WorkspaceTab::Chat`.
     pub fn open_thread_from_master(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
+        self.close_all_master_sheets();
         let env = norm_env_id(env_id);
         if norm_env_id(&self.environment.environment_id) == env {
             self.open_listed_thread(thread_id);
@@ -916,7 +917,37 @@ impl AppState {
         } else {
             self.open_thread_elsewhere(&env, thread_id);
         }
-        self.apply_pending_layout_effects(tx);
+        if super::in_popout_window(tx) {
+            tx.focus_window("main");
+        } else {
+            self.apply_pending_layout_effects(tx);
+        }
+    }
+
+    /// Opens the thread that owns a restricted `SecretRequest` directly in the main chat view
+    /// (bypassing right-panel routing for side chats/subagents so it never loops back into a
+    /// restricted pane), targeting the thread's actual `env_id`, clearing any active HQ sheet or
+    /// chatbox, and focusing `"main"` when invoked from a detached HQ HUD pop-out window.
+    pub fn open_secret_owning_thread(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
+        self.close_all_master_sheets();
+        self.master.open = false;
+        self.close_modals();
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.open_resolved_thread_in_current_env(thread_id.to_owned(), true);
+            if !self.on_threads_page() {
+                self.switch_tab(WorkspaceTab::Chat);
+            }
+        } else if self.focus_environment(&env, Some(thread_id.to_owned())) {
+            self.switch_tab(WorkspaceTab::Chat);
+        } else {
+            self.open_thread_elsewhere(&env, thread_id);
+        }
+        if super::in_popout_window(tx) {
+            tx.focus_window("main");
+        } else {
+            self.apply_pending_layout_effects(tx);
+        }
     }
 
     /// Attaches a stream card's thread to the Master composer after validating peer-link trust

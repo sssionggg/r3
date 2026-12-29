@@ -1599,6 +1599,7 @@ fn render_turn_block(
         scroll_root_key,
         feed.main,
         feed.restricted,
+        feed.env_id,
         feed.width.round() as u32,
         feed.thread_id(),
         hash_turn_items_with_global(
@@ -2520,15 +2521,18 @@ pub(crate) fn render_master_turn_slice(
     global_interactive: u64,
     k: &Kit,
 ) -> El {
+    let is_focused = crate::app::master_feed::norm_env_id(&s.environment.environment_id)
+        == crate::app::master_feed::norm_env_id(env_id);
     let feed = Feed {
         thread: s.thread_in_env(env_id, thread_id),
+        env_id: Some(env_id),
         main: false,
         width: feed_w,
-        restricted: true,
+        // HQ's own Master thread renders secret inputs inline when its home server is focused;
+        // when HQ lives on a remote non-focused server, route via "Open thread" onto that server.
+        restricted: !is_focused,
     };
-    let slice_rev = if crate::app::master_feed::norm_env_id(&s.environment.environment_id)
-        == crate::app::master_feed::norm_env_id(env_id)
-    {
+    let slice_rev = if is_focused {
         s.timelines
             .get(thread_id)
             .map(|v| v.slice_rev((start_idx + slice.len()).min(v.len())))
@@ -2638,6 +2642,7 @@ fn virtual_turns(
                     st.timelines.get(id),
                     Feed {
                         thread: st.thread_by_id(id),
+                        env_id: None,
                         main: false,
                         width: feed_w,
                         restricted,

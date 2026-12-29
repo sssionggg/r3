@@ -263,7 +263,9 @@ fn embedded_thread_stage(
         let feed_w = ((if panel_w > 0.0 { panel_w } else { s.inspector.width() }) - 32.0)
             .max(200.0)
             .floor();
-        feed = timeline::append_timeline_items_plain(feed, s, items, shell, feed_w, &chat_k);
+        feed = timeline::append_timeline_items_plain(
+            feed, s, items, shell, None, feed_w, false, &chat_k,
+        );
     }
 
     let scroll_key = format!("side-chat-scroll/{thread_id}");

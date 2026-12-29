@@ -1333,3 +1333,226 @@ fn sheet_diff_pill_composer_strip_separation_and_detached_user_message_bubble() 
     assert!(rt.find("master-sheet-diff-toggle").is_some());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+fn pending_secret_item(id: &str, label: &str) -> TimelineItem {
+    TimelineItem::SecretRequest(Box::new(crate::protocol::SecretRequestItem {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        reason: "Needed for deploy".to_owned(),
+        url: None,
+        placeholder: Some("Paste token".to_owned()),
+        delivery: Some("env".to_owned()),
+        fields: Vec::new(),
+        status: "pending".to_owned(),
+    }))
+}
+
+#[test]
+fn right_panel_side_chat_and_subagent_render_secret_input_directly() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    let parent_id = state.selected_thread.clone().expect("parent thread");
+
+    let mut side = test_thread("t-side-sec", "proj-t3code", "Deploy helper");
+    side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        parent_thread_id: Some(parent_id.clone()),
+        side_chat: Some(true),
+        ..Default::default()
+    }));
+    side.status = "waiting".to_owned();
+    state.threads.push(side);
+    state.timelines.insert(
+        "t-side-sec".to_owned(),
+        vec![pending_secret_item("sec-rp-1", "DEPLOY_TOKEN")],
+    );
+
+    let mut rt = sized(state, 1280.0, 860.0);
+    rt.update(|s, tx| {
+        s.open_side_chat_from_sidebar("t-side-sec");
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+
+    assert!(
+        rt.find("secret-input/sec-rp-1").is_some(),
+        "Right-panel side chat must render the secret input directly"
+    );
+    assert!(
+        rt.find("secret-open-thread/sec-rp-1").is_none(),
+        "Right-panel side chat must NOT render restricted Open thread placeholder"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Subagent opened in right panel also renders its secret input directly.
+    let mut sub = test_thread("t-sub-sec", "proj-t3code", "Verifier subagent");
+    sub.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        parent_thread_id: Some(parent_id),
+        relationship_to_parent: Some("subagent".to_owned()),
+        ..Default::default()
+    }));
+    sub.status = "waiting".to_owned();
+    rt.state.threads.push(sub);
+    rt.state.timelines.insert(
+        "t-sub-sec".to_owned(),
+        vec![pending_secret_item("sec-sub-1", "SUB_SECRET")],
+    );
+    rt.update(|s, tx| {
+        s.open_subagent_thread("t-sub-sec".to_owned(), "Verifier subagent".to_owned(), None, false);
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+
+    assert!(
+        rt.find("secret-input/sec-sub-1").is_some(),
+        "Right-panel subagent must render the secret input directly"
+    );
+    assert!(rt.find("secret-open-thread/sec-sub-1").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hq_master_thread_renders_own_secret_input_directly() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+
+    let mut hq = test_thread("t-hq-sec", "proj-t3code", "HQ");
+    hq.status = "waiting".to_owned();
+    state.threads.push(hq);
+    state.set_master_thread("t-hq-sec".to_owned());
+    state.timelines.insert(
+        "t-hq-sec".to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-hq-sec".to_owned(),
+                message_id: "u-hq-sec".to_owned(),
+                text: "Log into staging".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-29T10:00:00Z".to_owned(),
+                automation: None,
+            },
+            pending_secret_item("sec-hq-1", "STAGING_PASS"),
+        ],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    // 1. Full HQ page (`render_master_turn_slice`) renders HQ's own secret input directly.
+    let mut rt = sized(state, 1280.0, 860.0);
+    assert!(
+        rt.find("secret-input/sec-hq-1").is_some(),
+        "HQ full page must render HQ's own secret input directly"
+    );
+    assert!(rt.find("secret-open-thread/sec-hq-1").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 2. Docked HQ chatbox drawer (`append_timeline_items_plain`) also renders it directly.
+    rt.update(|s, tx| {
+        s.toggle_master_chatbox();
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_master_chatbox_visible());
+    assert!(
+        rt.find("secret-input/sec-hq-1").is_some(),
+        "Docked HQ drawer must render HQ's own secret input directly"
+    );
+    assert!(rt.find("secret-open-thread/sec-hq-1").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
+    // 1. Remote/pooled server thread peeked inside HQ Slide-Over Sheet:
+    // uses the thread's actual `env_id` (`env-remote`), NOT `home_master_env_id()` (`env-home`).
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_thr = test_thread("t-remote-sec", "proj-remote", "Prod deploy");
+    r_thr.status = "waiting".to_owned();
+    remote.threads = vec![r_thr];
+    remote.live.timelines.insert(
+        "t-remote-sec".to_owned(),
+        crate::tracked::TrackedVec::from(vec![pending_secret_item("sec-rem-1", "PROD_KEY")]),
+    );
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+    state.master_peek_thread("env-remote".to_owned(), "t-remote-sec".to_owned());
+
+    let mut rt = mount_sized(state, 1280.0, 860.0);
+    assert!(
+        rt.find("secret-open-thread/sec-rem-1").is_some(),
+        "Remote HQ peek sheet must show restricted Open thread button"
+    );
+    assert!(rt.find("secret-input/sec-rem-1").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+
+    rt.click("secret-open-thread/sec-rem-1");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.environment.environment_id, "env-remote");
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-remote-sec"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 2. Popped-out HQ HUD peeking a home-server side chat:
+    // clicking Open thread navigates directly to main chat (no right-panel loop) and clears sheets.
+    let (mut pop_state, _rx_pop) = live();
+    pop_state.environment.environment_id = "env-home".to_owned();
+    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    let parent_id = pop_state.selected_thread.clone().expect("parent");
+    let mut home_side = test_thread("t-home-side-sec", "proj-t3code", "Home side chat");
+    home_side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
+        parent_thread_id: Some(parent_id),
+        side_chat: Some(true),
+        ..Default::default()
+    }));
+    home_side.status = "waiting".to_owned();
+    pop_state.threads.push(home_side);
+    pop_state.timelines.insert(
+        "t-home-side-sec".to_owned(),
+        vec![pending_secret_item("sec-home-1", "HOME_KEY")],
+    );
+    pop_state.switch_tab(WorkspaceTab::Master);
+    pop_state.master_peek_thread("env-home".to_owned(), "t-home-side-sec".to_owned());
+
+    let mut pop = rune::Runtime::new(
+        pop_state,
+        crate::ui::popout::popout_thread_view,
+        (760.0, 680.0),
+        rune::Env::new(true, 1.0),
+    );
+    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
+    settle_frames(&mut pop, 2);
+    assert!(
+        pop.find("secret-open-thread/sec-home-1").is_some(),
+        "Detached HQ HUD peek sheet must show restricted Open thread button"
+    );
+    assert!(pop.find("secret-input/sec-home-1").is_none());
+
+    pop.click("secret-open-thread/sec-home-1");
+    settle_frames(&mut pop, 2);
+    assert_eq!(pop.state.environment.environment_id, "env-home");
+    assert_eq!(pop.state.selected_thread.as_deref(), Some("t-home-side-sec"));
+    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
+    assert!(pop.state.master_feed.sheet_stack.is_empty());
+}

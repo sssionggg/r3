@@ -3421,7 +3421,16 @@ fn render_top_sheet_contents(
                         .w_full()
                         .min_w(0.0)
                         .gap(timeline::message_gap(s).min(10.0));
-                    timeline::append_timeline_items_plain(feed, s, items, thr, body_w, &chat_k)
+                    timeline::append_timeline_items_plain(
+                        feed,
+                        s,
+                        items,
+                        thr,
+                        Some(env_id),
+                        body_w,
+                        true,
+                        &chat_k,
+                    )
                 };
                 let mut scroll_col = col()
                     .key("master-sheet-scroll")

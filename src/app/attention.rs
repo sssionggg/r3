@@ -493,6 +493,7 @@ impl AppState {
 
     /// Goes to where a request is answered.
     pub fn open_attention_item(&mut self, item: &AttentionItem, tx: &mut Tx) {
+        self.close_all_master_sheets();
         if let Some(env_id) = item.environment_id.as_deref()
             && env_id != self.environment.environment_id
         {
@@ -507,7 +508,11 @@ impl AppState {
             } else {
                 self.open_thread_elsewhere(env_id, &item.thread_id);
             }
-            self.apply_pending_layout_effects(tx);
+            if super::in_popout_window(tx) {
+                tx.focus_window("main");
+            } else {
+                self.apply_pending_layout_effects(tx);
+            }
             return;
         }
         if item.kind == AttentionKind::Workflow {
@@ -516,7 +521,11 @@ impl AppState {
         } else {
             self.open_listed_thread(&item.thread_id);
         }
-        self.apply_pending_layout_effects(tx);
+        if super::in_popout_window(tx) {
+            tx.focus_window("main");
+        } else {
+            self.apply_pending_layout_effects(tx);
+        }
     }
 
     /// Opens the review of an approval from the inbox. If the thread is inactive and its shell

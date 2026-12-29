@@ -439,18 +439,28 @@ fn read_live(s: &AppState, group_items: &[&TimelineItem]) -> Vec<String> {
 #[derive(Clone, Copy)]
 pub(super) struct Feed<'a> {
     pub thread: Option<&'a ThreadShell>,
+    /// Owning environment ID when rendering a thread that may belong to another connected server
+    /// (such as an HQ remote peek sheet or pinned remote HQ thread). `None` means the focused env.
+    pub env_id: Option<&'a str>,
     /// Whether this is the main column, which has the message box and its questions below it.
     pub main: bool,
     /// Available column width in points, used by Markdown wide tables to decide column layout
     /// and horizontal scroll overflow.
     pub width: f32,
-    /// When `true` (Master stream / Peek), never mount inline secret inputs inside scrollback.
+    /// When `true` (foreign Peek sheet or non-focused remote thread), never mount inline secret
+    /// inputs inside scrollback; show an "Open thread" button pointing to the owning thread.
     pub restricted: bool,
 }
 
 impl<'a> Feed<'a> {
     pub(super) fn main(s: &'a AppState, width: f32) -> Self {
-        Self { thread: s.active_thread(), main: true, width, restricted: false }
+        Self {
+            thread: s.active_thread(),
+            env_id: None,
+            main: true,
+            width,
+            restricted: false,
+        }
     }
 
     pub(super) fn thread_id(self) -> Option<&'a str> {
@@ -2106,6 +2116,7 @@ pub(super) fn render_timeline_item_content(
         TimelineItem::SecretRequest(req) => {
             if feed.restricted && is_runtime_request_pending(&req.status) {
                 let target_tid = owner.clone();
+                let target_env = feed.env_id.map(str::to_owned);
                 let mut card = request_card(&req.id, true, k)
                     .child(
                         row()
@@ -2137,8 +2148,10 @@ pub(super) fn render_timeline_item_content(
                             ButtonVariant::Contrast,
                         )
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            let home = s.home_master_env_id();
-                            s.open_thread_from_master(&home, &tid, tx);
+                            let env = target_env.clone().unwrap_or_else(|| {
+                                crate::app::master_feed::norm_env_id(&s.environment.environment_id)
+                            });
+                            s.open_secret_owning_thread(&env, &tid, tx);
                         })
                         .build(k),
                     );
@@ -3550,17 +3563,26 @@ pub(super) fn append_completed_timeline_slice(
     container
 }
 
-/// Shared timeline item/work-group renderer used by both the main chat column and
-/// embedded Side Chat tabs in the right panel.
+/// Shared timeline item/work-group renderer used by embedded Side Chat / Subagent panes,
+/// the docked HQ chatbox drawer, and HQ remote/HUD Slide-Over Peek sheets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn append_timeline_items_plain(
     mut container: El,
     s: &AppState,
     items: &[TimelineItem],
     thread: Option<&ThreadShell>,
+    env_id: Option<&str>,
     feed_w: f32,
+    restricted: bool,
     k: &Kit,
 ) -> El {
-    let feed = Feed { thread, main: false, width: feed_w, restricted: true };
+    let feed = Feed {
+        thread,
+        env_id,
+        main: false,
+        width: feed_w,
+        restricted,
+    };
     let thread_busy = thread.is_some_and(|t| s.is_thread_effectively_busy(&t.id));
     let last_user_idx = items
         .iter()
