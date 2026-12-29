@@ -11857,7 +11857,7 @@ fn server_switch_clears_sensitive_caches_drops_stale_snapshots_and_enforces_revo
     };
     state.environment.environment_id = "env-a".to_owned();
     state.last_connected_server_key = Some("env-a@direct:https://a.example".to_owned());
-    state.prompt_history.push("secret prompt on server A".to_owned());
+    state.record_prompt_history("secret prompt on server A");
     state.attachment_raw_bytes.insert("att-1".to_owned(), std::sync::Arc::from(vec![1, 2, 3]));
     state.attachment_raw_order.push_back("att-1".to_owned());
 

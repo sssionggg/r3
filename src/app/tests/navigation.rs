@@ -639,3 +639,82 @@ fn palette_reveals_the_exact_issue_without_changing_a_compatible_pr_search() {
         "target issue is off screen at {y}"
     );
 }
+
+#[test]
+fn sidebar_search_separates_active_and_settled_with_status_filter_pills() {
+    let mut state = AppState::new_with_fixtures();
+    let mut active_hit = test_thread("sr-active", "proj-t3code", "Slack alert hook");
+    active_hit.settled_at = None;
+    let mut settled_hit = test_thread("sr-settled", "proj-t3code", "Old Slack webhook");
+    settled_hit.settled_at = Some("2026-12-20T00:00:00Z".into());
+    state.threads.push(active_hit);
+    state.threads.push(settled_hit);
+
+    let mut rt = runtime(state);
+    command(&mut rt, 'f', true);
+    press(&mut rt, Key::Text("slack".into()));
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadSearchResults {
+            query: "slack".into(),
+            matches: vec![
+                ThreadSearchMatch {
+                    thread_id: "sr-settled".into(),
+                    source: "agent".into(),
+                    snippet: "Old slack snippet".into(),
+                    quality: Some(9.0),
+                    ..Default::default()
+                },
+                ThreadSearchMatch {
+                    thread_id: "sr-active".into(),
+                    source: "user".into(),
+                    snippet: "Active slack snippet".into(),
+                    quality: Some(5.0),
+                    ..Default::default()
+                },
+            ],
+            threads: vec![],
+        });
+    });
+    settle(&mut rt);
+
+    // Active results list first, Settled second, each with its own section header & settled tag.
+    assert_eq!(rt.state.sidebar_search_ids(), ["sr-active", "sr-settled"]);
+    assert!(rt.find("search-section-active").is_some());
+    assert!(rt.find("search-section-settled").is_some());
+    assert!(rt.find("search-settled-tag/sr-settled").is_some());
+    assert!(rt.find("search-settled-tag/sr-active").is_none());
+    let (_, y_active) = rt.find("search-result/sr-active").expect("active row");
+    let (_, y_settled) = rt.find("search-result/sr-settled").expect("settled row");
+    assert!(
+        y_active < y_settled,
+        "Active results must appear above Settled ({y_active} vs {y_settled})"
+    );
+
+    // Keyboard Down steps cleanly from Active row to Settled row across section header.
+    press(&mut rt, Key::Down);
+    assert_eq!(
+        rt.state.search_cursor,
+        Some(SearchCursor::Thread("sr-settled".into()))
+    );
+
+    // Clicking Active filter shows only active results.
+    rt.click("search-filter-active");
+    settle(&mut rt);
+    assert_eq!(rt.state.search_status_filter, SearchStatusFilter::Active);
+    assert_eq!(rt.state.sidebar_search_ids(), ["sr-active"]);
+    assert!(rt.find("search-result/sr-active").is_some());
+    assert!(rt.find("search-result/sr-settled").is_none());
+
+    // Clicking Settled filter shows only settled results.
+    rt.click("search-filter-settled");
+    settle(&mut rt);
+    assert_eq!(rt.state.search_status_filter, SearchStatusFilter::Settled);
+    assert_eq!(rt.state.sidebar_search_ids(), ["sr-settled"]);
+    assert!(rt.find("search-result/sr-active").is_none());
+    assert!(rt.find("search-result/sr-settled").is_some());
+
+    // Clearing search resets the filter back to All.
+    rt.click("search-clear-btn");
+    settle(&mut rt);
+    assert_eq!(rt.state.search_status_filter, SearchStatusFilter::All);
+}

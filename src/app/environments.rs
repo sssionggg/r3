@@ -123,6 +123,7 @@ pub struct EnvironmentSessionData {
     pub composer_aside: Option<ComposerContent>,
     pub returned_messages: HashMap<String, ComposerContent>,
     pub composer_stashes: Vec<ComposerStashEntry>,
+    pub prompt_history: HashMap<String, Vec<String>>,
     pub side_chat_composers: HashMap<String, TextEdit>,
     pub side_chat_citations: HashMap<String, Vec<AssistantCitation>>,
     pub popout_composers: HashMap<String, TextEdit>,
@@ -307,6 +308,7 @@ impl Default for EnvironmentSessionData {
             composer_aside: None,
             returned_messages: HashMap::new(),
             composer_stashes: Vec::new(),
+            prompt_history: HashMap::new(),
             side_chat_composers: HashMap::new(),
             side_chat_citations: HashMap::new(),
             popout_composers: HashMap::new(),
@@ -1002,6 +1004,9 @@ impl AppState {
         live.composer_aside = self.composer_aside.take();
         live.returned_messages = std::mem::take(&mut self.returned_messages);
         live.composer_stashes = std::mem::take(&mut self.composer_stashes);
+        live.prompt_history = std::mem::take(&mut self.prompt_history);
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
         live.side_chat_composers = std::mem::take(&mut self.side_chat_composers);
         live.side_chat_citations = std::mem::take(&mut self.side_chat_citations);
         live.popout_composers = std::mem::take(&mut self.popout_composers);
@@ -1240,6 +1245,9 @@ impl AppState {
         self.composer_aside = live.composer_aside;
         self.returned_messages = live.returned_messages;
         self.composer_stashes = live.composer_stashes;
+        self.prompt_history = live.prompt_history;
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
         self.side_chat_composers = live.side_chat_composers;
         self.side_chat_citations = live.side_chat_citations;
         self.popout_composers = live.popout_composers;

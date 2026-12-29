@@ -346,7 +346,7 @@ pub(super) fn elsewhere_search_row(
         let age = format_relative_time_at(thread.display_activity_timestamp(), now_secs);
         let strong = highlighted || (!settled && it.server.reach == Reach::Live);
         let emphasized = highlighted || it.unseen || has_status_label(thread, it.ask);
-        let top = row()
+        let mut top = row()
             .w_full()
             .gap(6.0)
             .center_y()
@@ -357,14 +357,38 @@ pub(super) fn elsewhere_search_row(
                     .font(if emphasized { k.ty.ui_medium } else { k.ty.ui })
                     .color(if strong { c.text_strong } else { c.text_muted })
                     .truncate(),
-            )
-            .child(num(age, k.ty.small, c.text_faint));
+            );
+        if settled {
+            top = top.child(
+                row()
+                    .gap(3.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(icon(&crate::ui::theme::ICON_CHECK_CIRCLE, 11.0).color(c.text_faint))
+                    .child(num(age, k.ty.small, c.text_faint)),
+            );
+        } else {
+            if thread.needs_attention() {
+                top = top.child(status_dot(c.warning.fg));
+            } else if thread.is_working_or_waiting() {
+                top = top.child(status_dot(c.text_accent));
+            }
+            top = top.child(num(age, k.ty.small, c.text_faint));
+        }
         let mut where_it_is = format!("{project} · {}", place_name(it.server));
         if settled {
             where_it_is.push_str(" · Settled");
         }
         let words = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(top).child(
-            text(where_it_is).w_full().font(k.ty.small).color(c.text_muted).truncate(),
+            text(where_it_is)
+                .w_full()
+                .font(k.ty.small)
+                .color(if settled && !highlighted {
+                    c.text_faint
+                } else {
+                    c.text_muted
+                })
+                .truncate(),
         );
         wired(row(), it, k)
             .a11y_selected(highlighted)

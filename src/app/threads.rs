@@ -1146,6 +1146,7 @@ impl AppState {
         self.draft_thread_pr_links.remove(thread_id);
         self.composer_drafts.remove(thread_id);
         self.composer_citation_drafts.remove(thread_id);
+        self.prompt_history.remove(thread_id);
         self.thread_scroll_positions.borrow_mut().remove(thread_id);
         self.nav_history.retain(|entry| match entry {
             NavEntry::Thread(id) => id != thread_id,

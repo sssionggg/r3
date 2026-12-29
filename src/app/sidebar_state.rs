@@ -15,6 +15,24 @@ use crate::protocol::{
 };
 
 const MAX_GROUP_UNDO_STEPS: usize = 50;
+pub const NEW_GROUP_INPUT_KEY: &str = "new-group-input";
+pub const MAX_THREAD_GROUP_NAME_CHARS: usize = 80;
+
+/// The name being typed for a new sidebar group, while its dialog is open.
+pub struct NewGroupDialog {
+    pub thread_id: String,
+    pub input: TextEdit,
+}
+
+/// What submitting the New Group dialog would do for the current typed name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewGroupResolution {
+    Empty,
+    TooLong,
+    AlreadyMember(crate::protocol::ThreadGroup),
+    JoinExisting(crate::protocol::ThreadGroup),
+    CreateNew(String),
+}
 
 fn push_capped<T>(stack: &mut Vec<T>, item: T, max_len: usize) {
     stack.push(item);
@@ -954,6 +972,7 @@ impl AppState {
         self.remember_search_query(&current);
         self.search = TextEdit::new("");
         self.search_cursor = None;
+        self.search_status_filter = SearchStatusFilter::All;
         self.search_history_open = false;
         self.reset_thread_search_state(false);
     }
@@ -1069,23 +1088,54 @@ impl AppState {
         self.flashed_item.take_if(|(_, until)| now >= *until).is_some()
     }
 
-    /// The threads a search in the list finds, those of the open server first.
-    pub fn sidebar_search_ids(&self) -> Vec<String> {
+    pub fn set_search_status_filter(&mut self, filter: SearchStatusFilter) {
+        if self.search_status_filter != filter {
+            self.search_status_filter = filter;
+            self.search_cursor = None;
+        }
+    }
+
+    /// The threads a search in the list finds, partitioned into `(active, settled)` while
+    /// preserving relevance order within each group and listing the open server first.
+    pub fn sidebar_search_partitioned_ids(&self) -> (Vec<String>, Vec<String>) {
         let here = self.sidebar_search_results();
-        let mut ids: Vec<String> = Vec::with_capacity(here.len());
+        let mut active: Vec<String> = Vec::new();
+        let mut settled: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::with_capacity(here.len());
         for (t, _) in &here {
             seen.insert(t.id.as_str());
-            ids.push(t.id.clone());
+            if t.is_settled() || t.is_archived() {
+                settled.push(t.id.clone());
+            } else {
+                active.push(t.id.clone());
+            }
         }
         if !self.other_servers.list().is_empty() {
             for found in self.search_elsewhere() {
                 if seen.insert(found.thread.id.as_str()) {
-                    ids.push(found.thread.id.clone());
+                    if found.thread.is_settled() || found.thread.is_archived() {
+                        settled.push(found.thread.id.clone());
+                    } else {
+                        active.push(found.thread.id.clone());
+                    }
                 }
             }
         }
-        ids
+        (active, settled)
+    }
+
+    /// The visible threads a search in the list finds in display order (Active first, then Settled,
+    /// filtered by `search_status_filter`).
+    pub fn sidebar_search_ids(&self) -> Vec<String> {
+        let (mut active, settled) = self.sidebar_search_partitioned_ids();
+        match self.search_status_filter {
+            SearchStatusFilter::All => {
+                active.extend(settled);
+                active
+            }
+            SearchStatusFilter::Active => active,
+            SearchStatusFilter::Settled => settled,
+        }
     }
 
     pub fn search_result_index(&self, results: &[String]) -> usize {
@@ -1945,7 +1995,7 @@ impl AppState {
             .remove(&format!("pinned:{group_id}"));
     }
 
-    pub(super) fn group_label(group: &crate::protocol::ThreadGroup) -> &str {
+    pub fn group_label(group: &crate::protocol::ThreadGroup) -> &str {
         let name = group.name.trim();
         if name.is_empty() { "group" } else { name }
     }
@@ -3051,6 +3101,86 @@ impl AppState {
         }
     }
 
+    pub fn resolve_new_group_name(&self, thread_id: &str, raw: &str) -> NewGroupResolution {
+        let name = raw.trim();
+        if name.is_empty() {
+            return NewGroupResolution::Empty;
+        }
+        if name.chars().count() > MAX_THREAD_GROUP_NAME_CHARS {
+            return NewGroupResolution::TooLong;
+        }
+        if let Some(current) = self
+            .thread_by_id(thread_id)
+            .and_then(|t| t.group.as_deref())
+            .filter(|g| g.name.trim().eq_ignore_ascii_case(name))
+        {
+            return NewGroupResolution::AlreadyMember(current.clone());
+        }
+        if let Some(existing) = self
+            .existing_thread_groups()
+            .into_iter()
+            .find(|g| g.name.trim().eq_ignore_ascii_case(name))
+        {
+            return NewGroupResolution::JoinExisting(existing);
+        }
+        NewGroupResolution::CreateNew(name.to_owned())
+    }
+
+    /// Asks for a name to create a new sidebar group for `thread_id` (works from any sidebar
+    /// section, including Working / Snoozed / Settled shelves and Classic mode).
+    pub fn open_new_group_dialog(&mut self, thread_id: String) {
+        if !self.can("orchestration:operate") {
+            return;
+        }
+        if !self
+            .thread_by_id(&thread_id)
+            .is_some_and(|t| !t.is_archived())
+        {
+            return;
+        }
+        self.close_group_menu();
+        self.close_thread_context_menu();
+        self.sidebar_snooze_menu_thread = None;
+        self.open_modal(ActiveModal::NewGroup);
+        let mut input = TextEdit::new("");
+        input.focused = true;
+        self.new_group_dialog = Some(NewGroupDialog { thread_id, input });
+    }
+
+    /// The field of the New Group dialog. It only draws while the dialog is open.
+    pub fn new_group_input(&mut self) -> &mut TextEdit {
+        &mut self
+            .new_group_dialog
+            .get_or_insert_with(|| NewGroupDialog {
+                thread_id: String::new(),
+                input: TextEdit::new(""),
+            })
+            .input
+    }
+
+    /// Creates (or joins an exact-name match of) the group typed in the New Group dialog.
+    pub fn submit_new_group_dialog(&mut self, tx: &mut Tx) {
+        let Some(asked) = self.new_group_dialog.as_ref() else {
+            return;
+        };
+        let thread_id = asked.thread_id.clone();
+        let group = match self.resolve_new_group_name(&thread_id, &asked.input.text) {
+            NewGroupResolution::JoinExisting(existing) => existing,
+            NewGroupResolution::CreateNew(name) => crate::protocol::ThreadGroup {
+                id: format!("grp-{}", Uuid::new_v4()),
+                name,
+            },
+            NewGroupResolution::Empty
+            | NewGroupResolution::TooLong
+            | NewGroupResolution::AlreadyMember(_) => return,
+        };
+        self.close_modals();
+        self.expand_group_sections(&group.id);
+        self.set_thread_group_by_id(&thread_id, Some(group));
+        self.apply_pending_layout_effects(tx);
+    }
+
+    #[cfg(test)]
     pub fn create_new_group_for_thread(&mut self, thread_id: &str) {
         let seed_name = self
             .thread_by_id(thread_id)
