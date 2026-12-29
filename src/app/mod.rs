@@ -84,8 +84,8 @@ pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use master_feed::{
     MasterCompactTab, MasterComposerMode, MasterFeedEntry, MasterFeedKind, MasterFeedState,
-    MasterLaunchDraft, MasterPeekTarget, MasterRightTab, MasterStreamFilter, MasterStreamRef,
-    NeedsYouSlot, PrFlipKind,
+    MasterPeekTarget, MasterRightTab, MasterStreamFilter, MasterStreamRef, NeedsYouSlot,
+    PrFlipKind,
 };
 pub use master_thread::{
     MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,

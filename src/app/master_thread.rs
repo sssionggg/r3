@@ -641,7 +641,7 @@ impl AppState {
             return;
         }
         // Pressing `⌘.` while on the full Master page steps back to the active work thread with the
-        // companion chatbox open in Master mode (never carrying an invisible Reply/NewWork mode).
+        // companion chatbox open in Master mode (never carrying an invisible Reply mode).
         if self.active_tab == WorkspaceTab::Master {
             self.reset_master_composer_mode();
             self.switch_tab(WorkspaceTab::Chat);
@@ -1968,20 +1968,6 @@ impl AppState {
             }
             return true;
         }
-        if ev.is_command('n')
-            && ev.mods.shift
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && (self.active_tab == WorkspaceTab::Master || in_popout)
-        {
-            if !tx.key_repeat() {
-                self.enter_master_new_work_mode();
-                if !in_popout {
-                    self.apply_pending_layout_effects(tx);
-                }
-            }
-            return true;
-        }
         if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
             self.toggle_master_model_picker();
             if !in_popout {
@@ -2022,22 +2008,18 @@ impl AppState {
             }
             return true;
         }
-        // `⌘↩` branches on composer mode first: in `+ New work` launches & opens, in `↪ Reply`
-        // submits to the worker (never Master), and in `✦ Master` queues when busy or sends.
+        // `⌘↩` branches on composer mode first: in `↪ Reply` submits to the worker (never Master),
+        // and in `Master` queues when busy or sends.
         if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
-            match self.master_feed.composer_mode.clone() {
-                super::MasterComposerMode::NewWork(draft) => {
-                    self.submit_master_new_work(draft, true, tx);
-                    return true;
+            if matches!(
+                self.master_feed.composer_mode,
+                super::MasterComposerMode::ReplyThread(_)
+            ) {
+                self.submit_master_message(tx);
+                if !in_popout {
+                    self.apply_pending_layout_effects(tx);
                 }
-                super::MasterComposerMode::ReplyThread(_) => {
-                    self.submit_master_message(tx);
-                    if !in_popout {
-                        self.apply_pending_layout_effects(tx);
-                    }
-                    return true;
-                }
-                super::MasterComposerMode::Master => {}
+                return true;
             }
             let queue_instead = self.is_master_busy() && self.home_master_thread_id().is_some();
             if queue_instead {
@@ -2105,6 +2087,11 @@ impl AppState {
              Use T3 Code's orchestration tools (t3_thread_list, t3_thread_read, t3_thread_launch, \
              t3_thread_send, t3_thread_organize) when asked to open, find, rank, organize, or pass \
              context between threads.\n\
+             When the user gives you an actionable coding, debugging, review, or investigation task \
+             without asking you to handle it inline, proactively dispatch a new worktree thread via \
+             t3_thread_launch using the matching project and linked environment from context (unless \
+             the target repo is genuinely ambiguous, in which case ask briefly before launching), \
+             and link the launched thread.\n\
              For ambiguous destructive or consequential requests (merge, archive, delete, reply) without \
              explicit thread references, name the exact candidate threads and confirm before acting.\n",
         );
@@ -2431,66 +2418,6 @@ impl AppState {
         self.dispatch_master_text(raw_text, Vec::new(), Vec::new(), false, tx)
     }
 
-    /// Shared preflight + commit helper for `+ New work` (Enter, ⌘Enter, and `/new <prompt>`),
-    /// ensuring typed text, uploads, and chips are NEVER cleared until launch succeeds.
-    fn submit_master_new_work(
-        &mut self,
-        draft: super::MasterLaunchDraft,
-        open_after: bool,
-        tx: &mut Tx,
-    ) -> bool {
-        let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
-        self.submit_master_new_work_with_prompt(draft, raw_text, open_after, tx)
-    }
-
-    fn submit_master_new_work_with_prompt(
-        &mut self,
-        draft: super::MasterLaunchDraft,
-        prompt: String,
-        open_after: bool,
-        tx: &mut Tx,
-    ) -> bool {
-        if self.has_uploading_master_attachments() {
-            self.set_notice_banner("Waiting for attachments to finish uploading…");
-            return false;
-        }
-        let target_env = draft
-            .env_id
-            .as_deref()
-            .map(super::master_feed::norm_env_id)
-            .unwrap_or_else(|| self.home_master_env_id());
-        if !self.verify_master_attachments_for_env(&target_env) {
-            return false;
-        }
-        let ready_attachments: Vec<ChatAttachmentSummary> = self
-            .master
-            .attachments
-            .iter()
-            .filter_map(ComposerAttachment::to_summary)
-            .collect();
-        if prompt.is_empty() && ready_attachments.is_empty() {
-            return false;
-        }
-        let attached = self.master.attached_threads.clone();
-        let ok = self.launch_work_from_master(
-            draft,
-            prompt,
-            ready_attachments,
-            attached,
-            open_after,
-            tx,
-        );
-        if ok {
-            for att in self.master.attachments.drain(..) {
-                self.master_feed.attachment_envs.remove(&att.local_id);
-            }
-            self.master.attached_threads.clear();
-            self.master.input = crate::composer_md::new_edit("");
-            self.master_feed.frozen_visible_refs = None;
-        }
-        ok
-    }
-
     pub fn submit_master_message(&mut self, tx: &mut Tx) -> bool {
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
         // `/clear` ALWAYS resets Master completely — even if attachments are staged, a launch is
@@ -2504,76 +2431,46 @@ impl AppState {
             tx.focus(key, false);
             return false;
         }
-        // Deterministic `/new` or `/work` shortcut launches a work thread at 0 Master tokens.
-        if raw_text.eq_ignore_ascii_case("/new") || raw_text.eq_ignore_ascii_case("/work") {
-            self.master.input = crate::composer_md::new_edit("");
-            self.enter_master_new_work_mode();
-            let key = self.master_input_key_for(tx);
-            tx.focus(key, false);
-            return false;
-        }
-        if let Some(rest) = raw_text
-            .strip_prefix("/new ")
-            .or_else(|| raw_text.strip_prefix("/work "))
+        // Dispatch directly to the targeted worker thread when `↪ Reply` mode is active.
+        if let super::MasterComposerMode::ReplyThread(target) =
+            self.master_feed.composer_mode.clone()
         {
-            let prompt = rest.trim().to_owned();
-            if !prompt.is_empty() {
-                let draft = match &self.master_feed.composer_mode {
-                    super::MasterComposerMode::NewWork(d) => d.clone(),
-                    _ => super::MasterLaunchDraft {
-                        env_id: Some(self.home_master_env_id()),
-                        use_worktree: self.new_thread_worktree,
-                        runtime_mode: Some(self.new_thread_runtime_mode.clone()),
-                        ..Default::default()
-                    },
-                };
-                return self.submit_master_new_work_with_prompt(draft, prompt, false, tx);
+            if self.has_uploading_master_attachments() {
+                self.set_notice_banner("Waiting for attachments to finish uploading…");
+                return false;
             }
-        }
-        // Dispatch based on explicit Master Composer destination mode (`NewWork` / `ReplyThread`).
-        match self.master_feed.composer_mode.clone() {
-            super::MasterComposerMode::NewWork(draft) => {
-                return self.submit_master_new_work_with_prompt(draft, raw_text, false, tx);
+            if !self.verify_master_attachments_for_env(&target.env_id) {
+                return false;
             }
-            super::MasterComposerMode::ReplyThread(target) => {
-                if self.has_uploading_master_attachments() {
-                    self.set_notice_banner("Waiting for attachments to finish uploading…");
-                    return false;
-                }
-                if !self.verify_master_attachments_for_env(&target.env_id) {
-                    return false;
-                }
-                let ready_attachments: Vec<ChatAttachmentSummary> = self
-                    .master
-                    .attachments
-                    .iter()
-                    .filter_map(ComposerAttachment::to_summary)
-                    .collect();
-                if raw_text.is_empty() && ready_attachments.is_empty() {
-                    return false;
-                }
-                let attached = self.master.attached_threads.clone();
-                let ok = self.send_master_direct_reply_inner(
-                    &target.env_id,
-                    &target.thread_id,
-                    raw_text,
-                    ready_attachments,
-                    attached,
-                    target.active_run_id.as_deref(),
-                    target.steer,
-                    true,
-                );
-                if ok {
-                    for att in self.master.attachments.drain(..) {
-                        self.master_feed.attachment_envs.remove(&att.local_id);
-                    }
-                    self.master.attached_threads.clear();
-                    self.master.input = crate::composer_md::new_edit("");
-                    self.master_feed.frozen_visible_refs = None;
-                }
-                return ok;
+            let ready_attachments: Vec<ChatAttachmentSummary> = self
+                .master
+                .attachments
+                .iter()
+                .filter_map(ComposerAttachment::to_summary)
+                .collect();
+            if raw_text.is_empty() && ready_attachments.is_empty() {
+                return false;
             }
-            super::MasterComposerMode::Master => {}
+            let attached = self.master.attached_threads.clone();
+            let ok = self.send_master_direct_reply_inner(
+                &target.env_id,
+                &target.thread_id,
+                raw_text,
+                ready_attachments,
+                attached,
+                target.active_run_id.as_deref(),
+                target.steer,
+                true,
+            );
+            if ok {
+                for att in self.master.attachments.drain(..) {
+                    self.master_feed.attachment_envs.remove(&att.local_id);
+                }
+                self.master.attached_threads.clear();
+                self.master.input = crate::composer_md::new_edit("");
+                self.master_feed.frozen_visible_refs = None;
+            }
+            return ok;
         }
         let home_env = self.home_master_env_id();
         if !self.is_home_master_available()

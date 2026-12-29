@@ -4,7 +4,7 @@
 //!
 //! Left column: Ambient Live Bar + Morning Recap pill + Virtualized interleaved stream (Home
 //! Master conversation turns, `ThreadGroup` batch cards, Finished/Failed/Plan/PR/Launch cards,
-//! muted settled receipts) + Unified Mode Composer (`✦ Master` | `+ New work` | `↪ Reply`).
+//! muted settled receipts) + clean Master Composer (with conditional `↪ Reply` banner).
 //! Right column: Hover-frozen `Needs you (N)` rail with inline expandable verified approvals &
 //! inline questions, tabbed seamlessly with live `Peek` (Thread / Diff / Morning Recap).
 
@@ -26,8 +26,8 @@ use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
     Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DIFF, ICON_SHIELD,
-    ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status, h_hairline, is_dark, loading_spinner,
-    pressable, scroll_pane, small_button, status_dot, v_hairline,
+    ICON_SPARK, TabStop as _, centered_status, h_hairline, is_dark, loading_spinner, pressable,
+    scroll_pane, small_button, status_dot, v_hairline,
 };
 use crate::ui::timeline;
 
@@ -318,14 +318,17 @@ fn master_header_bar(
         ))
         .child(filter_btn("master-filter-chat", "Chat", MasterStreamFilter::Chat));
 
-    let new_work_btn = small_button("master-header-new-work", "+ New work", ButtonVariant::Outline)
-        .on_press(|s: &mut AppState, tx: &mut Tx| {
-            s.enter_master_new_work_mode();
-            if !crate::app::in_popout_window(tx) {
-                s.apply_pending_layout_effects(tx);
-            }
-        })
-        .build(k);
+    let new_thread_btn =
+        small_button("master-header-new-thread", "+ New thread", ButtonVariant::Outline)
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.start_new_draft_thread();
+                if crate::app::in_popout_window(tx) {
+                    tx.focus_window("main");
+                } else {
+                    s.apply_pending_layout_effects(tx);
+                }
+            })
+            .build(k);
 
     let mut bar = row()
         .key("master-home-header")
@@ -344,7 +347,7 @@ fn master_header_bar(
     if !compact {
         bar = bar.child(filters);
     }
-    bar = bar.child(new_work_btn);
+    bar = bar.child(new_thread_btn);
     if !in_popout {
         bar = bar.child(
             small_button("master-home-popout", "Float", ButtonVariant::Ghost)
@@ -1145,8 +1148,8 @@ fn render_starter_empty(k: &Kit) -> El {
             true,
         ),
         (
-            "Start a new work thread in background",
-            "/new",
+            "Launch a work thread for a task",
+            "Start a new worktree thread to ",
             false,
         ),
         (
@@ -1176,7 +1179,7 @@ fn render_starter_empty(k: &Kit) -> El {
                 ),
         )
         .child(
-            text("Completed work, batches, and PR updates stream here at zero token cost. Use + New work to launch threads directly, or ask Master to coordinate across servers.")
+            text("Completed work, batches, and PR updates stream here at zero token cost. Drop any task here to have Master launch and coordinate threads across servers.")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap(),
@@ -1209,9 +1212,7 @@ fn render_starter_empty(k: &Kit) -> El {
             k,
         )
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            if prompt_str == "/new" {
-                s.enter_master_new_work_mode();
-            } else if auto {
+            if auto {
                 s.submit_master_prompt(&prompt_str, tx);
             } else {
                 s.prefill_master_prompt(&prompt_str, false, tx);
@@ -2444,277 +2445,57 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
     }
 }
 
-/// Mode strip + Launch Bar / Reply Target Banner mounted directly above Master's composer area.
-fn master_composer_mode_header(s: &AppState, k: &Kit) -> El {
+/// Direct-reply banner mounted above Master's composer ONLY when `↪ Reply` mode is active.
+/// In default `Master` mode this returns `None` so the composer stays clean with zero extra chrome.
+fn master_reply_banner(s: &AppState, k: &Kit) -> Option<El> {
+    let MasterComposerMode::ReplyThread(target) = &s.master_feed.composer_mode else {
+        return None;
+    };
     let c = &k.c;
-    let mode = &s.master_feed.composer_mode;
-    let is_master = matches!(mode, MasterComposerMode::Master);
-    let is_new = matches!(mode, MasterComposerMode::NewWork(_));
-    let is_reply = matches!(mode, MasterComposerMode::ReplyThread(_));
-
-    let mode_btn = |key: &'static str, lbl: &'static str, active: bool| {
+    let env_label = s.env_label_for(&target.env_id);
+    let can_steer = target.active_run_id.is_some();
+    Some(
         row()
-            .key(key)
-            .role("button")
-            .tab_stop(k)
-            .label(lbl)
-            .h(22.0)
-            .px(8.0)
-            .radius(5.0)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(if active { c.bg_accent } else { c.layer_02 })
-            .hover_fill(if active { c.bg_accent } else { c.layer_03 })
-            .child(
-                text(lbl)
-                    .font(k.ty.small_medium)
-                    .color(if active {
-                        Color::WHITE
-                    } else {
-                        c.text_base
-                    })
-                    .nowrap(),
-            )
-    };
-
-    let hint = match mode {
-        MasterComposerMode::Master => format!(
-            "Home: {} · delta context",
-            s.env_label_for(&s.home_master_env_id())
-        ),
-        MasterComposerMode::NewWork(_) => "Enter: background · ⌘Enter: open · 0 Master tokens".to_owned(),
-        MasterComposerMode::ReplyThread(_) => "Direct thread send · 0 Master tokens".to_owned(),
-    };
-
-    let mut top = col().w_full().gap(6.0).child(
-        row()
-            .key("master-composer-modes")
+            .key("master-reply-banner")
             .w_full()
-            .gap(5.0)
+            .px(9.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(7.0)
             .center_y()
+            .fill(c.success.fg.alpha(0.11))
+            .border(1.0, c.success.fg.alpha(0.32))
             .child(
-                mode_btn("master-mode-master", "✦ Master", is_master).on_press(
-                    |s: &mut AppState| s.reset_master_composer_mode(),
-                ),
+                text(format!("Replying directly to {} · {env_label}", target.title))
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small_medium)
+                    .color(c.text_strong)
+                    .truncate(),
             )
-            .child(
-                mode_btn("master-mode-new", "+ New work", is_new).on_press(|s: &mut AppState| {
-                    s.enter_master_new_work_mode();
-                }),
-            )
-            .children(is_reply.then(|| mode_btn("master-mode-reply", "↪ Reply", true)))
-            .child(el().grow(1.0))
-            .child(text(hint).font(k.ty.small).color(c.text_faint).nowrap()),
-    );
-
-    match mode {
-        MasterComposerMode::NewWork(draft) => {
-            let target_env = draft
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| s.home_master_env_id());
-            let env_label = s.env_label_for(&target_env);
-            let projects = s.projects_in_env(&target_env);
-            let resolved_proj = draft
-                .project_id
-                .as_deref()
-                .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
-                .or_else(|| {
-                    projects
-                        .iter()
-                        .find(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
-                });
-            let proj_name = resolved_proj
-                .map(|p| single_line_title(&p.title))
-                .unwrap_or_else(|| "No project".to_owned());
-            let is_focused_env = norm_env_id(&s.environment.environment_id) == target_env;
-            let base_label = if draft.use_worktree {
-                let br = draft
-                    .base_ref
-                    .as_deref()
-                    .filter(|b| !b.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if is_focused_env && let Some(p) = resolved_proj {
-                            s.resolve_worktree_base_ref(&p.id, None, None)
-                        } else {
-                            "HEAD".to_owned()
-                        }
-                    });
-                format!("Worktree · {br}")
-            } else {
-                "Shared checkout".to_owned()
-            };
-            let perm_label = match draft.runtime_mode.as_deref().unwrap_or("full-access") {
-                "full-access" => "Full access",
-                "auto-accept-edits" | "auto" => "Auto-accept",
-                _ => "Supervised",
-            };
-
-            let bar = row()
-                .key("master-launch-bar")
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .gap(6.0)
-                .radius(7.0)
-                .center_y()
-                .scroll_x()
-                .scroll_x_wheel(true)
-                .scroll_edge_fade(SCROLL_FADE)
-                .fill(c.layer_01)
-                .border(1.0, c.bg_accent.alpha(0.35))
-                .child(
-                    small_button("master-launch-env", format!("Env: {env_label}"), ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            // Cycle through connected live environments.
-                            let mut envs = vec![norm_env_id(&s.environment.environment_id)];
-                            for o in s.other_servers.list() {
-                                if o.reach == crate::app::Reach::Live {
-                                    let id = norm_env_id(&o.id);
-                                    if !envs.contains(&id) {
-                                        envs.push(id);
-                                    }
-                                }
-                            }
-                            if let MasterComposerMode::NewWork(ref mut d) =
-                                s.master_feed.composer_mode
-                            {
-                                let cur = d
-                                    .env_id
-                                    .as_deref()
-                                    .map(norm_env_id)
-                                    .unwrap_or_else(|| envs[0].clone());
-                                let idx = envs.iter().position(|e| e == &cur).unwrap_or(0);
-                                let next = envs[(idx + 1) % envs.len()].clone();
-                                d.env_id = Some(next);
-                                d.project_id = None;
-                                d.base_ref = None;
-                            }
-                            s.master_feed.bump();
-                        })
-                        .build(k),
+            .children(can_steer.then(|| {
+                small_button(
+                    "master-reply-steer-toggle",
+                    if target.steer { "Steer active run" } else { "Queue after run" },
+                    ButtonVariant::Outline,
                 )
-                .child(
-                    small_button(
-                        "master-launch-project",
-                        format!("Repo: {proj_name}"),
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| {
-                        let env = match &s.master_feed.composer_mode {
-                            MasterComposerMode::NewWork(d) => d
-                                .env_id
-                                .as_deref()
-                                .map(norm_env_id)
-                                .unwrap_or_else(|| s.home_master_env_id()),
-                            _ => return,
-                        };
-                        let projs: Vec<String> = s
-                            .projects_in_env(&env)
-                            .into_iter()
-                            .filter(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
-                            .map(|p| p.id)
-                            .collect();
-                        if projs.is_empty() {
-                            return;
-                        }
-                        if let MasterComposerMode::NewWork(ref mut d) = s.master_feed.composer_mode
-                        {
-                            let idx = d
-                                .project_id
-                                .as_deref()
-                                .and_then(|cur| projs.iter().position(|id| id == cur))
-                                .unwrap_or(0);
-                            d.project_id = Some(projs[(idx + 1) % projs.len()].clone());
-                            d.base_ref = None;
-                        }
-                        s.master_feed.bump();
-                    })
+                .on_press(|s: &mut AppState| {
+                    if let MasterComposerMode::ReplyThread(ref mut t) =
+                        s.master_feed.composer_mode
+                    {
+                        t.steer = !t.steer;
+                    }
+                    s.master_feed.bump();
+                })
+                .build(k)
+            }))
+            .child(
+                small_button("master-reply-cancel", "Esc ✕", ButtonVariant::Ghost)
+                    .on_press(|s: &mut AppState| s.reset_master_composer_mode())
                     .build(k),
-                )
-                .child(
-                    small_button("master-launch-worktree", base_label, ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            if let MasterComposerMode::NewWork(ref mut d) =
-                                s.master_feed.composer_mode
-                            {
-                                d.use_worktree = !d.use_worktree;
-                            }
-                            s.master_feed.bump();
-                        })
-                        .build(k),
-                )
-                .child(
-                    small_button("master-launch-perm", perm_label, ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            if let MasterComposerMode::NewWork(ref mut d) =
-                                s.master_feed.composer_mode
-                            {
-                                let next = if d.runtime_mode.as_deref() == Some("full-access") {
-                                    "approval-required"
-                                } else {
-                                    "full-access"
-                                };
-                                d.runtime_mode = Some(next.to_owned());
-                            }
-                            s.master_feed.bump();
-                        })
-                        .build(k),
-                );
-            top = top.child(bar);
-        }
-        MasterComposerMode::ReplyThread(target) => {
-            let env_label = s.env_label_for(&target.env_id);
-            let can_steer = target.active_run_id.is_some();
-            let banner = row()
-                .key("master-reply-banner")
-                .w_full()
-                .px(9.0)
-                .py(5.0)
-                .gap(8.0)
-                .radius(7.0)
-                .center_y()
-                .fill(c.success.fg.alpha(0.11))
-                .border(1.0, c.success.fg.alpha(0.32))
-                .child(
-                    text(format!("Replying directly to {} · {env_label}", target.title))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_strong)
-                        .truncate(),
-                )
-                .children(can_steer.then(|| {
-                    small_button(
-                        "master-reply-steer-toggle",
-                        if target.steer { "Steer active run" } else { "Queue after run" },
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| {
-                        if let MasterComposerMode::ReplyThread(ref mut t) =
-                            s.master_feed.composer_mode
-                        {
-                            t.steer = !t.steer;
-                        }
-                        s.master_feed.bump();
-                    })
-                    .build(k)
-                }))
-                .child(
-                    small_button("master-reply-cancel", "Esc ✕", ButtonVariant::Ghost)
-                        .on_press(|s: &mut AppState| s.reset_master_composer_mode())
-                        .build(k),
-                );
-            top = top.child(banner);
-        }
-        MasterComposerMode::Master => {}
-    }
-
-    top
+            ),
+    )
 }
 
 /// Full-page Option D Split Rail Master Control Center (`WorkspaceTab::Master`), also shared by
@@ -2753,7 +2534,7 @@ pub fn master_home_workspace(
         .gap(6.0)
         .shrink_by(0.0)
         .fill(c.bg_base)
-        .child(master_composer_mode_header(s, k))
+        .children(master_reply_banner(s, k))
         .child(master_composer_area(s, input_key, (left_w - 28.0).max(220.0), k));
 
     let left_col = col()

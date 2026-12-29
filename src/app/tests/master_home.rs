@@ -7,9 +7,8 @@ use super::harness::{live, mount_sized, settle_frames, sized, test_thread};
 use super::*;
 use crate::client::{ClientCommand, ClientEvent, RuntimeKey, RuntimeResponse};
 use crate::protocol::{
-    ApprovalRequestItem, CachedThreadPage, ModelSelection, PeerLinkSummary,
-    PendingRuntimeRequestSummary, ProjectShell, PullRequestEntry, ThreadShell, TimelineItem,
-    UserInputOption, UserInputQuestion,
+    ApprovalRequestItem, CachedThreadPage, PeerLinkSummary, PendingRuntimeRequestSummary,
+    ProjectShell, PullRequestEntry, ThreadShell, TimelineItem, UserInputOption, UserInputQuestion,
 };
 use crate::storage::AlertWhen;
 
@@ -28,7 +27,8 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     assert!(wide.find("master-home-split").is_some());
     assert!(wide.find("master-split-div").is_some());
     assert!(wide.find("master-needs-you-rail").is_some());
-    assert!(wide.find("master-composer-modes").is_some());
+    assert!(wide.find("master-header-new-thread").is_some());
+    assert!(wide.find("master-reply-banner").is_none());
     assert!(wide.duplicate_keys().is_empty());
 
     // Switch right rail to Peek and back, toggle filter chips, and open Working popover.
@@ -427,43 +427,10 @@ fn master_phase2_cross_server_inline_approval_launch_reply_and_peer_link_guard()
     assert!(r_thr.pending_runtime_request.is_none());
     assert_eq!(r_thr.status, "idle");
 
-    // 4. Deterministic 0-token multi-model batch launch on remote server.
+    // 4. Mount Master Control Center and verify direct Reply + Steer checks active_run_id
+    // (rejects stale run, succeeds on live run).
     let mut rt = mount_sized(state, 1280.0, 800.0);
     while rx_remote.try_recv().is_ok() {}
-    rt.update(|s, tx| {
-        let draft = MasterLaunchDraft {
-            env_id: Some("env-remote".to_owned()),
-            project_id: Some("proj-remote".to_owned()),
-            use_worktree: true,
-            base_ref: Some("origin/main".to_owned()),
-            model_selection: None,
-            runtime_mode: Some("approval-required".to_owned()),
-            batch_models: vec![
-                ModelSelection::new("codex", "gpt-6.3-astra"),
-                ModelSelection::new("claude-code", "claude-opus-5-6"),
-            ],
-        };
-        assert!(s.launch_work_from_master(
-            draft,
-            "Audit auth middleware".to_owned(),
-            Vec::new(),
-            Vec::new(),
-            false,
-            tx,
-        ));
-    });
-    let mut launched_groups = Vec::new();
-    while let Ok(cmd) = rx_remote.try_recv() {
-        if let ClientCommand::LaunchThread(req) = cmd {
-            assert!(req.background);
-            assert_eq!(req.project_id, "proj-remote");
-            launched_groups.push(req.group.map(|g| g.id));
-        }
-    }
-    assert_eq!(launched_groups.len(), 2, "Batch launch must dispatch one thread per model");
-    assert!(launched_groups[0].is_some() && launched_groups[0] == launched_groups[1]);
-
-    // 5. Direct reply with Steer checks active_run_id (rejects stale run, succeeds on live run).
     assert!(
         !rt.state.send_master_direct_reply(
             "env-remote",
@@ -754,10 +721,17 @@ fn master_stream_work_news_coalescing_pr_flips_and_delta_context() {
         crate::custom::fences::strip_context(&format!("Follow up\n\n{delta_ctx}")),
         "Follow up"
     );
+    assert!(
+        delta_ctx.contains("proactively dispatch a new worktree thread via t3_thread_launch"),
+        "Master context must instruct proactive worktree thread dispatch for actionable tasks"
+    );
 
-    // 4. Switching to companion chatbox via ⌘. resets Reply/NewWork mode so hidden modes never fire.
-    state.enter_master_new_work_mode();
-    assert!(matches!(state.master_feed.composer_mode, MasterComposerMode::NewWork(_)));
+    // 4. Switching to companion chatbox via ⌘. resets Reply mode so hidden modes never fire.
+    state.enter_master_reply_mode("env-home".to_owned(), "t-worker".to_owned());
+    assert!(matches!(
+        state.master_feed.composer_mode,
+        MasterComposerMode::ReplyThread(_)
+    ));
     state.toggle_master_chatbox();
     assert!(
         matches!(state.master_feed.composer_mode, MasterComposerMode::Master),

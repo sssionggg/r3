@@ -1,22 +1,21 @@
 #![forbid(unsafe_code)]
 
 //! App-global Master Control Center stream, Option D Split Rail state, inline approval expansion,
-//! waiting-thread prefetch queue, deterministic `+ New work` / `↪ Reply` composer modes, PR/CI
-//! high-signal flip detection, and metadata-only local journal (`master-stream.json`).
+//! waiting-thread prefetch queue, direct `↪ Reply` composer mode, PR/CI high-signal flip
+//! detection, and metadata-only local journal (`master-stream.json`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::attention::AttentionItem;
 use super::work_news::{EnvThreadKey, Why};
 use super::{ActiveModal, AppState, Reach, WorkspaceTab};
 use crate::client::ClientCommand;
 use crate::protocol::{
-    ModelSelection, PullRequestEntry, ThreadShell, TimelineItem, is_runtime_request_pending,
-    parse_iso8601_utc_ms, single_line_title,
+    PullRequestEntry, ThreadShell, TimelineItem, is_runtime_request_pending, parse_iso8601_utc_ms,
+    single_line_title,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -162,18 +161,6 @@ pub struct MasterFeedEntry {
 struct PersistedMasterStream {
     #[serde(default)]
     entries: Vec<MasterFeedEntry>,
-    #[serde(default)]
-    spawned_threads: HashMap<String, MasterSpawnMeta>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MasterSpawnMeta {
-    pub env_id: String,
-    pub thread_id: String,
-    pub batch_id: Option<String>,
-    pub group_id: Option<String>,
-    pub group_name: Option<String>,
-    pub spawned_at_ms: i64,
 }
 
 /// Frozen snapshot of a visible stream row captured on the user's first keystroke into Master.
@@ -185,18 +172,6 @@ pub struct MasterStreamRef {
     pub kind_label: String,
     pub pr_number: Option<u64>,
     pub happened_ms: i64,
-}
-
-/// Configuration for deterministic 0-token thread launches directly from Master.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MasterLaunchDraft {
-    pub env_id: Option<String>,
-    pub project_id: Option<String>,
-    pub use_worktree: bool,
-    pub base_ref: Option<String>,
-    pub model_selection: Option<ModelSelection>,
-    pub runtime_mode: Option<String>,
-    pub batch_models: Vec<ModelSelection>,
 }
 
 /// Target for direct 0-token reply/steer to any work thread on any connected server.
@@ -213,7 +188,6 @@ pub struct MasterReplyTarget {
 pub enum MasterComposerMode {
     #[default]
     Master,
-    NewWork(MasterLaunchDraft),
     ReplyThread(MasterReplyTarget),
 }
 
@@ -259,7 +233,6 @@ impl PrSignalSnapshot {
 /// focusing another server).
 pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
-    pub spawned_threads: HashMap<String, MasterSpawnMeta>,
     pub filter: MasterStreamFilter,
     pub right_tab: MasterRightTab,
     pub compact_tab: MasterCompactTab,
@@ -303,7 +276,6 @@ impl Default for MasterFeedState {
     fn default() -> Self {
         Self {
             entries: TrackedVec::default(),
-            spawned_threads: HashMap::new(),
             filter: MasterStreamFilter::All,
             right_tab: MasterRightTab::NeedsYou,
             compact_tab: MasterCompactTab::Stream,
@@ -342,7 +314,6 @@ impl MasterFeedState {
             && let Some(saved) = load_json_from::<PersistedMasterStream>(&path)
         {
             st.entries = TrackedVec::from(saved.entries);
-            st.spawned_threads = saved.spawned_threads;
             st.prune(now_epoch_ms());
         }
         st
@@ -385,19 +356,7 @@ impl MasterFeedState {
                     e
                 })
                 .collect();
-            let spawned_threads: HashMap<String, MasterSpawnMeta> = self
-                .spawned_threads
-                .iter()
-                .map(|(k, v)| {
-                    let mut clean = v.clone();
-                    clean.group_name = None;
-                    (k.clone(), clean)
-                })
-                .collect();
-            let payload = PersistedMasterStream {
-                entries,
-                spawned_threads,
-            };
+            let payload = PersistedMasterStream { entries };
             if let Ok(bytes) = serde_json::to_vec(&payload)
                 && write_private_atomic(&path, &bytes).is_ok()
             {
@@ -410,7 +369,6 @@ impl MasterFeedState {
     /// a subsequent flush never re-persists cleared journal data).
     pub fn clear_all(&mut self) {
         self.entries = TrackedVec::default();
-        self.spawned_threads.clear();
         self.seeded_envs.clear();
         self.pr_seeded_envs.clear();
         self.pr_snapshots.clear();
@@ -435,7 +393,6 @@ impl MasterFeedState {
         let env = norm_env_id(env_id);
         let before = self.entries.len();
         self.entries.retain(|e| e.env_id != env);
-        self.spawned_threads.retain(|_, m| m.env_id != env);
         self.seeded_envs.remove(&env);
         self.pr_seeded_envs.remove(&env);
         self.pr_snapshots.retain(|(e, _, _), _| e != &env);
@@ -451,16 +408,10 @@ impl MasterFeedState {
         ) {
             self.peek_target = None;
         }
-        match &self.composer_mode {
-            MasterComposerMode::ReplyThread(t) if t.env_id == env => {
-                self.composer_mode = MasterComposerMode::Master;
-            }
-            MasterComposerMode::NewWork(d)
-                if d.env_id.as_deref().map(norm_env_id).as_deref() == Some(env.as_str()) =>
-            {
-                self.composer_mode = MasterComposerMode::Master;
-            }
-            _ => {}
+        if let MasterComposerMode::ReplyThread(t) = &self.composer_mode
+            && t.env_id == env
+        {
+            self.composer_mode = MasterComposerMode::Master;
         }
         if self.entries.len() != before {
             self.mark_dirty();
@@ -478,8 +429,6 @@ impl MasterFeedState {
             next.shrink_to_fit();
             self.entries = TrackedVec::from(next);
         }
-        self.spawned_threads
-            .retain(|_, m| m.spawned_at_ms >= cutoff);
     }
 
     pub fn is_approval_expanded(&self, stable_key: &str, is_first_pending: bool) -> bool {
@@ -499,46 +448,6 @@ impl MasterFeedState {
         }
         self.bump();
     }
-
-    pub fn record_launch(
-        &mut self,
-        env_id: &str,
-        thread_id: &str,
-        batch_id: Option<String>,
-        group_id: Option<String>,
-        group_name: Option<String>,
-        after_master_msg_id: Option<String>,
-    ) {
-        let env = norm_env_id(env_id);
-        let now_ms = now_epoch_ms();
-        let meta = MasterSpawnMeta {
-            env_id: env.clone(),
-            thread_id: thread_id.to_owned(),
-            batch_id: batch_id.clone(),
-            group_id: group_id.clone(),
-            group_name: group_name.clone(),
-            spawned_at_ms: now_ms,
-        };
-        self.spawned_threads
-            .insert(format!("{env}/{thread_id}"), meta);
-        let entry = MasterFeedEntry {
-            id: format!("launch/{env}/{thread_id}/{}", Uuid::new_v4()),
-            env_id: env,
-            thread_id: thread_id.to_owned(),
-            kind: MasterFeedKind::Launched {
-                batch_id,
-                group_id,
-                group_name,
-            },
-            happened_ms: now_ms,
-            after_master_msg_id,
-            disclosed_to_master: false,
-            superseded: false,
-        };
-        self.entries.push(entry);
-        self.prune(now_ms);
-        self.mark_dirty();
-    }
 }
 
 pub(crate) fn forget_master_stream_env_on_disk(env_id: &str) {
@@ -546,10 +455,9 @@ pub(crate) fn forget_master_stream_env_on_disk(env_id: &str) {
     if let Some(path) = app_file_path(MASTER_STREAM_FILE)
         && let Some(mut saved) = load_json_from::<PersistedMasterStream>(&path)
     {
-        let before = saved.entries.len() + saved.spawned_threads.len();
+        let before = saved.entries.len();
         saved.entries.retain(|e| e.env_id != env);
-        saved.spawned_threads.retain(|_, m| m.env_id != env);
-        if saved.entries.len() + saved.spawned_threads.len() != before
+        if saved.entries.len() != before
             && let Ok(bytes) = serde_json::to_vec(&saved)
         {
             let _ = write_private_atomic(&path, &bytes);
@@ -1101,14 +1009,9 @@ impl AppState {
     }
 
     /// Returns the active target environment ID for the Master composer (used to route attachments
-    /// and preflight authorization consistently across `Master`, `NewWork`, and `ReplyThread`).
+    /// and preflight authorization consistently across `Master` and `ReplyThread`).
     pub fn master_active_target_env(&self) -> String {
         match &self.master_feed.composer_mode {
-            MasterComposerMode::NewWork(draft) => draft
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| self.home_master_env_id()),
             MasterComposerMode::ReplyThread(target) => norm_env_id(&target.env_id),
             MasterComposerMode::Master => self.home_master_env_id(),
         }
@@ -1389,32 +1292,6 @@ impl AppState {
 
     pub fn master_set_filter(&mut self, filter: MasterStreamFilter) {
         self.master_feed.filter = filter;
-        self.master_feed.bump();
-    }
-
-    /// Enters deterministic `+ New work` composer mode inside Master (0 tokens).
-    pub fn enter_master_new_work_mode(&mut self) {
-        let env_id = self.home_master_env_id();
-        let default_proj = self
-            .projects_in_env(&env_id)
-            .into_iter()
-            .find(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
-            .map(|p| p.id.clone());
-        let draft = match &self.master_feed.composer_mode {
-            MasterComposerMode::NewWork(existing) => existing.clone(),
-            _ => MasterLaunchDraft {
-                env_id: Some(env_id),
-                project_id: default_proj,
-                use_worktree: self.new_thread_worktree,
-                base_ref: None,
-                model_selection: self.master.pending_model_selection.clone(),
-                runtime_mode: Some(self.new_thread_runtime_mode.clone()),
-                batch_models: Vec::new(),
-            },
-        };
-        self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
-        self.master.input.focused = true;
-        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
         self.master_feed.bump();
     }
 
