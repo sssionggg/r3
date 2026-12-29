@@ -2120,6 +2120,19 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if ev.is_command('n')
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && s.is_master_page_active()
+        && !s.is_terminal_focused()
+    {
+        if !tx.key_repeat() {
+            s.enter_master_new_work_mode();
+            s.apply_pending_layout_effects(tx);
+        }
+        return true;
+    }
     if ev.is_command('p') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if s.on_threads_page() {
             s.toggle_pin_active_thread();
@@ -2559,6 +2572,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+    }
+    // Master Control Center single-key triage (`j`/`k`/`Down`/`Up` peek, `r` reply, `e` settle, `Enter` open).
+    if s.handle_master_triage_key(ev, tx) {
+        return true;
     }
     // Pending composer question digit shortcuts (`1`-`9` when unfocused, `⌥1`-`⌥9` anywhere).
     if !s.is_any_text_input_focused() && s.handle_pending_question_shortcut(ev, tx, false) {

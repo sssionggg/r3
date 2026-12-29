@@ -7,8 +7,9 @@ use super::harness::{live, mount_sized, settle_frames, sized, test_thread};
 use super::*;
 use crate::client::{ClientCommand, ClientEvent, RuntimeKey, RuntimeResponse};
 use crate::protocol::{
-    ApprovalRequestItem, CachedThreadPage, PeerLinkSummary, PendingRuntimeRequestSummary,
-    ProjectShell, PullRequestEntry, ThreadShell, TimelineItem, UserInputOption, UserInputQuestion,
+    ApprovalRequestItem, CachedThreadPage, ModelSelection, PeerLinkSummary,
+    PendingRuntimeRequestSummary, ProjectShell, PullRequestEntry, ThreadGroup, ThreadShell,
+    TimelineItem, UserInputOption, UserInputQuestion,
 };
 use crate::storage::AlertWhen;
 
@@ -27,8 +28,18 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     assert!(wide.find("master-home-split").is_some());
     assert!(wide.find("master-split-div").is_some());
     assert!(wide.find("master-needs-you-rail").is_some());
-    assert!(wide.find("master-header-new-thread").is_some());
+    assert!(wide.find("master-header-new-work").is_some());
+    assert!(wide.find("master-launch-bar").is_none());
     assert!(wide.find("master-reply-banner").is_none());
+    assert!(wide.duplicate_keys().is_empty());
+
+    // Clicking on-demand + New work slides in the launch bar; Esc cancel hides it back to zero chrome.
+    wide.click("master-header-new-work");
+    settle_frames(&mut wide, 2);
+    assert!(wide.find("master-launch-bar").is_some());
+    wide.click("master-launch-cancel");
+    settle_frames(&mut wide, 2);
+    assert!(wide.find("master-launch-bar").is_none());
     assert!(wide.duplicate_keys().is_empty());
 
     // Switch right rail to Peek and back, toggle filter chips, and open Working popover.
@@ -427,10 +438,43 @@ fn master_phase2_cross_server_inline_approval_launch_reply_and_peer_link_guard()
     assert!(r_thr.pending_runtime_request.is_none());
     assert_eq!(r_thr.status, "idle");
 
-    // 4. Mount Master Control Center and verify direct Reply + Steer checks active_run_id
-    // (rejects stale run, succeeds on live run).
+    // 4. Deterministic 0-token multi-model batch launch on remote server via on-demand + New work.
     let mut rt = mount_sized(state, 1280.0, 800.0);
     while rx_remote.try_recv().is_ok() {}
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-remote".to_owned()),
+            project_id: Some("proj-remote".to_owned()),
+            use_worktree: true,
+            base_ref: Some("origin/main".to_owned()),
+            model_selection: None,
+            runtime_mode: Some("approval-required".to_owned()),
+            batch_models: vec![
+                ModelSelection::new("codex", "gpt-6.3-astra"),
+                ModelSelection::new("claude-code", "claude-opus-5-6"),
+            ],
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Audit auth middleware".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+    });
+    let mut launched_groups = Vec::new();
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            assert!(req.background);
+            assert_eq!(req.project_id, "proj-remote");
+            launched_groups.push(req.group.map(|g| g.id));
+        }
+    }
+    assert_eq!(launched_groups.len(), 2, "Batch launch must dispatch one thread per model");
+    assert!(launched_groups[0].is_some() && launched_groups[0] == launched_groups[1]);
+
+    // 5. Direct reply with Steer checks active_run_id (rejects stale run, succeeds on live run).
     assert!(
         !rt.state.send_master_direct_reply(
             "env-remote",
@@ -753,4 +797,167 @@ fn master_home_startup_default_and_persisted_roundtrip() {
             .expect("explicit persisted JSON");
     assert!(!disabled.master_home_mode);
     assert_eq!(disabled.primary_master_env_id.as_deref(), Some("env-a"));
+}
+
+#[test]
+fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.switch_tab(WorkspaceTab::Master);
+
+    // 1. Threads in a sidebar folder (`ThreadGroup`) must NOT collapse into a confusing Batch card.
+    let folder = ThreadGroup {
+        id: "folder-r3".to_owned(),
+        name: "R3 Client".to_owned(),
+    };
+    let mut t1 = test_thread("t-f1", "proj-t3code", "Deploy AMM quality service");
+    t1.group = Some(Box::new(folder.clone()));
+    let mut t2 = test_thread("t-f2", "proj-t3code", "ULTLA_ALT address review");
+    t2.group = Some(Box::new(folder));
+    let mut t_settled = test_thread("t-settled", "proj-t3code", "Custom ALTs for V0 sizing");
+    t_settled.settled_at = Some("2026-12-29T05:00:00Z".into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.threads.push(t_settled);
+
+    // Populate a cached AssistantMessage for t-f2 even when `latest_visible_message` is None.
+    state.cached_thread_pages.insert(
+        "t-f2".to_owned(),
+        Arc::new(CachedThreadPage {
+            snapshot_sequence: 1,
+            items: vec![TimelineItem::AssistantMessage {
+                id: "m-1".to_owned(),
+                message_id: "m-1".to_owned(),
+                text: "## Summary\n- Confirmed **all 9.3 KB** ALT lookup entries serialize cleanly.".to_owned(),
+                streaming: false,
+                timestamp: "2026-12-29T05:00:00Z".to_owned(),
+                meta: None,
+            }],
+            ..CachedThreadPage::default()
+        }),
+    );
+
+    let now_ms = 1_798_520_000_000i64;
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-f1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-f1".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r1".to_owned()),
+            count: 1,
+            group_id: Some("folder-r3".to_owned()),
+            group_name: Some("R3 Client".to_owned()),
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-f2".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-f2".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r2".to_owned()),
+            count: 3,
+            group_id: Some("folder-r3".to_owned()),
+            group_name: Some("R3 Client".to_owned()),
+        },
+        happened_ms: now_ms - 30_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    // Two entries for the SAME settled thread + a merged PR must deduplicate into one QuietBundle.
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-s1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-settled".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("rs1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 20_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-s2".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-settled".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("rs2".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 10_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-pr-merged".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "pr:sssionggg/r3:25".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "sssionggg/r3".to_owned(),
+            number: 25,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+
+    // 2. Lazy preview prefetch fetches only `t-f1` (since `t-f2` already has cached items).
+    while rx.try_recv().is_ok() {}
+    state.prefetch_recent_master_previews();
+    let mut prefetched = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+            prefetched.push(tid);
+        }
+    }
+    assert_eq!(prefetched, vec!["t-f1".to_owned()]);
+    // Calling again is a no-op because `t-f1` was already marked for this stamp.
+    state.prefetch_recent_master_previews();
+    assert!(rx.try_recv().is_err());
+
+    // 3. Render Calm Inbox and verify individual cards (no folder batch), quiet bundle toggle,
+    // click-to-peek, and j/k triage stepping.
+    let mut rt = sized(state, 1440.0, 860.0);
+    assert!(rt.find("master-event-peek/ev-f1").is_some());
+    assert!(rt.find("master-event-peek/ev-f2").is_some());
+    assert!(rt.find("master-quiet-toggle/tail/q0").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Clicking the card peeks `t-f2`, and clicking quiet bundle expands it cleanly.
+    rt.click("master-event-peek/ev-f2");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.peek_target,
+        Some(MasterPeekTarget::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-f2".to_owned(),
+        })
+    );
+    rt.click("master-quiet-toggle/tail/q0");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.expanded_quiet_bundles.contains("tail/q0"));
+    assert!(rt.duplicate_keys().is_empty());
+
+    // `step_master_peek` cycles between actionable cards (`t-f2` -> `t-f1`).
+    assert!(rt.state.step_master_peek(-1).is_some());
+    assert_eq!(
+        rt.state.master_feed.peek_target,
+        Some(MasterPeekTarget::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-f1".to_owned(),
+        })
+    );
 }

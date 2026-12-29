@@ -3768,6 +3768,7 @@ impl AppState {
                 self.master.switch_menu_open = false;
                 self.close_master_popout();
                 self.ensure_master_subscribed();
+                self.prefetch_recent_master_previews();
                 self.master.input.focused = true;
                 self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                 self.master.pending_scroll_bottom = true;

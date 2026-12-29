@@ -4,19 +4,28 @@
 //! - Inline verified approval decisions across focused and pooled servers (`decide_inline_approval`)
 //! - Inline user-input answers across focused and pooled servers (`choose_inline_answer`,
 //!   `submit_inline_user_input`)
+//! - Deterministic 0-token background work-thread & multi-model batch launching
+//!   (`launch_work_from_master`)
 //! - Direct 0-token worker replies & run-verified steering (`send_master_direct_reply`)
 //! - Cross-server plan implementation, settle/snooze, stop, open, and peer-link-validated
 //!   "Ask Master" context attachment.
 
+use std::time::Instant;
+
 use rune::Tx;
 use uuid::Uuid;
 
-use super::master_feed::{MasterComposerMode, norm_env_id};
+use super::composer_state::derive_title_seed;
+use super::master_feed::{MasterComposerMode, MasterLaunchDraft, norm_env_id};
 use super::requests::QuestionDraft;
-use super::{AppState, WorkspaceTab};
-use crate::client::{ClientCommand, ComposerKind, MessageDraft, RuntimeKey, RuntimeResponse};
+use super::threads::OptimisticThreadSpec;
+use super::{AppState, InFlightLaunch, WorkspaceTab};
+use crate::client::{
+    ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft, RuntimeKey, RuntimeResponse,
+};
 use crate::protocol::{
-    ChatAttachmentSummary, ThreadShell, TimelineItem, is_runtime_request_pending, single_line_title,
+    ChatAttachmentSummary, ModelSelection, ThreadGroup, ThreadShell, TimelineItem,
+    is_runtime_request_pending, now_iso8601_utc, single_line_title,
 };
 
 impl AppState {
@@ -406,6 +415,245 @@ impl AppState {
         }
         self.set_notice_banner(format!("{notice} · {server_label}"));
         self.master_feed.bump();
+    }
+
+    /// Launches a new top-level work thread (or multi-model batch fan-out) deterministically at
+    /// 0 Master tokens from the on-demand `+ New work` composer banner.
+    pub fn launch_work_from_master(
+        &mut self,
+        draft: MasterLaunchDraft,
+        raw_text: String,
+        attachments: Vec<ChatAttachmentSummary>,
+        attached_threads: Vec<(String, String, String)>,
+        open_after: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let prompt = raw_text.trim().to_owned();
+        if prompt.is_empty() && attachments.is_empty() {
+            return false;
+        }
+        let target_env = draft
+            .env_id
+            .as_deref()
+            .map(norm_env_id)
+            .unwrap_or_else(|| self.home_master_env_id());
+        if !self.can_operate_in_env(&target_env) {
+            self.set_error_banner(format!(
+                "Cannot launch work on {} right now.",
+                self.env_label_for(&target_env)
+            ));
+            return false;
+        }
+
+        let projects = self.projects_in_env(&target_env);
+        let project = if let Some(pid) = draft.project_id.as_deref() {
+            projects
+                .iter()
+                .find(|p| p.id == pid && p.archived_at.is_none())
+                .cloned()
+        } else {
+            projects
+                .iter()
+                .find(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
+                .cloned()
+        };
+        let Some(project) = project else {
+            self.set_error_banner("Select or add an active project on that server before launching work.");
+            return false;
+        };
+
+        // Authorize attached context threads against the actual launch destination server.
+        let authorized_context: Vec<(String, String, String)> = attached_threads
+            .into_iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to(&target_env, aenv))
+            .collect();
+
+        let is_focused = norm_env_id(&self.environment.environment_id) == target_env;
+        let use_worktree = draft.use_worktree && !self.is_project_scratch(&project);
+        let base_ref = if use_worktree {
+            draft.base_ref.clone().or_else(|| {
+                if is_focused {
+                    Some(self.resolve_worktree_base_ref(&project.id, None, None))
+                } else {
+                    Some("HEAD".to_owned())
+                }
+            })
+        } else {
+            None
+        };
+        let runtime_mode = draft
+            .runtime_mode
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.new_thread_runtime_mode.clone());
+        let title_seed = derive_title_seed(&prompt, &attachments, 60)
+            .unwrap_or_else(|| "New thread".to_owned());
+
+        let models: Vec<ModelSelection> = if !draft.batch_models.is_empty() {
+            draft.batch_models.clone()
+        } else {
+            vec![
+                draft
+                    .model_selection
+                    .clone()
+                    .filter(|m| !m.model.trim().is_empty())
+                    .unwrap_or_else(|| self.master_model_selection()),
+            ]
+        };
+
+        let is_batch = models.len() > 1;
+        let batch_id = is_batch.then(|| format!("batch-{}", Uuid::new_v4()));
+        let group = is_batch.then(|| ThreadGroup {
+            id: format!("grp-{}", Uuid::new_v4()),
+            name: derive_title_seed(&prompt, &attachments, 52)
+                .unwrap_or_else(|| "Parallel batch".to_owned()),
+        });
+        let anchor = self.latest_master_turn_anchor();
+        let mut first_id: Option<String> = None;
+
+        for (idx, ms) in models.into_iter().enumerate() {
+            let tid = self.new_local_thread_id();
+            let msg_id = Uuid::new_v4().to_string();
+            if idx == 0 {
+                first_id = Some(tid.clone());
+            }
+            let bg = !(open_after && idx == 0);
+            if is_focused {
+                self.spawn_optimistic_thread(OptimisticThreadSpec {
+                    id: tid.clone(),
+                    project_id: project.id.clone(),
+                    title: title_seed.clone(),
+                    generate_title: true,
+                    model_selection: ms,
+                    runtime_mode: runtime_mode.clone(),
+                    interaction_mode: "default".to_owned(),
+                    use_worktree,
+                    worktree_base_ref: base_ref.clone(),
+                    branch: None,
+                    worktree_path: None,
+                    group: group.clone(),
+                    lineage: None,
+                    link_pr: None,
+                    msg_id,
+                    shown_prompt: prompt.clone(),
+                    draft: MessageDraft {
+                        composer: ComposerKind::Main,
+                        text: prompt.clone(),
+                        attachments: attachments.clone(),
+                        context_threads: authorized_context.clone(),
+                        fresh_context: false,
+                    },
+                    background: bg,
+                });
+            } else {
+                let now = now_iso8601_utc();
+                let thr = ThreadShell {
+                    id: tid.clone(),
+                    project_id: project.id.clone(),
+                    title: title_seed.clone(),
+                    model_selection: Box::new(ms.clone()),
+                    runtime_mode: runtime_mode.clone(),
+                    interaction_mode: "default".to_owned(),
+                    group: group.clone().map(Box::new),
+                    status: "starting".to_owned(),
+                    item_count: 1,
+                    updated_at: now.clone(),
+                    created_at: now,
+                    ..ThreadShell::default()
+                };
+                if let Some(other) = self.other_servers.get_mut_pub(&target_env) {
+                    other.threads.insert(0, thr);
+                    other.live.background_launched_threads.insert(tid.clone());
+                    other
+                        .live
+                        .optimistic_running_threads
+                        .insert(tid.clone(), Instant::now());
+                    other.live.in_flight_launches.insert(
+                        tid.clone(),
+                        InFlightLaunch {
+                            was_draft: true,
+                            was_forked_worktree: false,
+                            use_worktree,
+                            worktree_base_ref: base_ref.clone(),
+                            link_pr: None,
+                            restore_title: Some(("New thread".to_owned(), title_seed.clone())),
+                            draft: MessageDraft {
+                                composer: ComposerKind::Main,
+                                text: prompt.clone(),
+                                attachments: attachments.clone(),
+                                context_threads: authorized_context.clone(),
+                                fresh_context: false,
+                            },
+                        },
+                    );
+                }
+                let sent = self.send_to_env(
+                    &target_env,
+                    ClientCommand::LaunchThread(Box::new(LaunchThreadRequest {
+                        thread_id: Some(tid.clone()),
+                        reuse_existing_thread: false,
+                        project_id: project.id.clone(),
+                        title: title_seed.clone(),
+                        generate_title: true,
+                        model_selection: ms,
+                        runtime_mode: runtime_mode.clone(),
+                        interaction_mode: "default".to_owned(),
+                        use_worktree,
+                        worktree_base_ref: base_ref.clone(),
+                        group: group.clone(),
+                        initial_prompt: Some(prompt.clone()),
+                        initial_message_id: Some(msg_id),
+                        attachments: attachments.clone(),
+                        context_threads: authorized_context.clone(),
+                        link_pr: None,
+                        background: true,
+                    })),
+                );
+                if !sent {
+                    if let Some(other) = self.other_servers.get_mut_pub(&target_env) {
+                        other.threads.retain(|t| t.id != tid);
+                        other.live.background_launched_threads.remove(&tid);
+                        other.live.optimistic_running_threads.remove(&tid);
+                        other.live.in_flight_launches.remove(&tid);
+                    }
+                    self.set_error_banner(format!(
+                        "Could not reach {} to launch work.",
+                        self.env_label_for(&target_env)
+                    ));
+                    return false;
+                }
+            }
+            self.master_feed.record_launch(
+                &target_env,
+                &tid,
+                batch_id.clone(),
+                group.as_ref().map(|g| g.id.clone()),
+                group.as_ref().map(|g| g.name.clone()),
+                anchor.clone(),
+            );
+        }
+
+        self.master_feed.composer_mode = MasterComposerMode::Master;
+        self.master_feed.bump();
+        if open_after && let Some(fid) = first_id {
+            if is_focused {
+                self.select_launching_thread(&fid);
+                self.switch_tab(WorkspaceTab::Chat);
+            } else {
+                let _ = self.focus_environment(&target_env, Some(fid));
+                self.switch_tab(WorkspaceTab::Chat);
+            }
+            self.apply_pending_layout_effects(tx);
+        } else {
+            let env_label = self.env_label_for(&target_env);
+            let msg = if is_batch {
+                format!("Started parallel batch on {env_label}")
+            } else {
+                format!("Started “{title_seed}” in background · {env_label}")
+            };
+            self.set_notice_banner(msg);
+        }
+        true
     }
 
     /// Sends a direct 0-token follow-up (or run-verified steer) to any work thread on any server

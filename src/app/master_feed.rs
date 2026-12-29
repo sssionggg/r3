@@ -1,21 +1,23 @@
 #![forbid(unsafe_code)]
 
 //! App-global Master Control Center stream, Option D Split Rail state, inline approval expansion,
-//! waiting-thread prefetch queue, direct `↪ Reply` composer mode, PR/CI high-signal flip
-//! detection, and metadata-only local journal (`master-stream.json`).
+//! waiting-thread & preview prefetch queue, on-demand `+ New work` / `↪ Reply` composer banners,
+//! keyboard triage (`j`/`k`/`r`/`e`/`Enter`), PR/CI high-signal flip detection, and metadata-only
+//! local journal (`master-stream.json`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::attention::AttentionItem;
 use super::work_news::{EnvThreadKey, Why};
 use super::{ActiveModal, AppState, Reach, WorkspaceTab};
 use crate::client::ClientCommand;
 use crate::protocol::{
-    PullRequestEntry, ThreadShell, TimelineItem, is_runtime_request_pending, parse_iso8601_utc_ms,
-    single_line_title,
+    ModelSelection, PullRequestEntry, ThreadShell, TimelineItem, is_runtime_request_pending,
+    parse_iso8601_utc_ms, single_line_title,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -174,6 +176,18 @@ pub struct MasterStreamRef {
     pub happened_ms: i64,
 }
 
+/// Configuration for deterministic 0-token thread launches via the on-demand `+ New work` bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MasterLaunchDraft {
+    pub env_id: Option<String>,
+    pub project_id: Option<String>,
+    pub use_worktree: bool,
+    pub base_ref: Option<String>,
+    pub model_selection: Option<ModelSelection>,
+    pub runtime_mode: Option<String>,
+    pub batch_models: Vec<ModelSelection>,
+}
+
 /// Target for direct 0-token reply/steer to any work thread on any connected server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MasterReplyTarget {
@@ -188,6 +202,7 @@ pub struct MasterReplyTarget {
 pub enum MasterComposerMode {
     #[default]
     Master,
+    NewWork(MasterLaunchDraft),
     ReplyThread(MasterReplyTarget),
 }
 
@@ -239,6 +254,12 @@ pub struct MasterFeedState {
     pub peek_target: Option<MasterPeekTarget>,
     pub composer_mode: MasterComposerMode,
     pub working_popover_open: bool,
+    /// User-dragged right split rail width (`None` uses smart responsive width).
+    pub split_rail_width: Option<f32>,
+    /// Expanded collapsed-receipt (`QuietBundle`) IDs in the Calm Inbox stream.
+    pub expanded_quiet_bundles: HashSet<String>,
+    /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
+    preview_prefetched: HashSet<(String, String, String)>,
     /// Inline expanded approvals (explicitly toggled open by the user).
     pub expanded_approvals: HashSet<String>,
     /// Inline collapsed approvals (explicitly collapsed so auto-expand doesn't fight the user).
@@ -282,6 +303,9 @@ impl Default for MasterFeedState {
             peek_target: None,
             composer_mode: MasterComposerMode::Master,
             working_popover_open: false,
+            split_rail_width: None,
+            expanded_quiet_bundles: HashSet::new(),
+            preview_prefetched: HashSet::new(),
             expanded_approvals: HashSet::new(),
             collapsed_approvals: HashSet::new(),
             needs_you_hover_frozen: false,
@@ -378,6 +402,8 @@ impl MasterFeedState {
         self.attachment_envs.clear();
         self.expanded_approvals.clear();
         self.collapsed_approvals.clear();
+        self.expanded_quiet_bundles.clear();
+        self.preview_prefetched.clear();
         self.needs_you_hover_frozen = false;
         self.frozen_needs_you_keys.clear();
         self.frozen_visible_refs = None;
@@ -400,6 +426,7 @@ impl MasterFeedState {
         self.prefetch_in_flight.retain(|(e, _)| e != &env);
         self.prefetch_retries.retain(|(e, _), _| e != &env);
         self.attachment_envs.retain(|_, e| e != &env);
+        self.preview_prefetched.retain(|(e, _, _)| e != &env);
         self.frozen_visible_refs = None;
         if matches!(
             &self.peek_target,
@@ -408,10 +435,16 @@ impl MasterFeedState {
         ) {
             self.peek_target = None;
         }
-        if let MasterComposerMode::ReplyThread(t) = &self.composer_mode
-            && t.env_id == env
-        {
-            self.composer_mode = MasterComposerMode::Master;
+        match &self.composer_mode {
+            MasterComposerMode::ReplyThread(t) if t.env_id == env => {
+                self.composer_mode = MasterComposerMode::Master;
+            }
+            MasterComposerMode::NewWork(d)
+                if d.env_id.as_deref().map(norm_env_id).as_deref() == Some(env.as_str()) =>
+            {
+                self.composer_mode = MasterComposerMode::Master;
+            }
+            _ => {}
         }
         if self.entries.len() != before {
             self.mark_dirty();
@@ -447,6 +480,43 @@ impl MasterFeedState {
             self.expanded_approvals.insert(stable_key);
         }
         self.bump();
+    }
+
+    pub fn toggle_quiet_bundle(&mut self, id: String) {
+        if !self.expanded_quiet_bundles.remove(&id) {
+            self.expanded_quiet_bundles.insert(id);
+        }
+        self.bump();
+    }
+
+    pub fn record_launch(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        batch_id: Option<String>,
+        group_id: Option<String>,
+        group_name: Option<String>,
+        after_master_msg_id: Option<String>,
+    ) {
+        let env = norm_env_id(env_id);
+        let now_ms = now_epoch_ms();
+        let entry = MasterFeedEntry {
+            id: format!("launch/{env}/{thread_id}/{}", Uuid::new_v4()),
+            env_id: env,
+            thread_id: thread_id.to_owned(),
+            kind: MasterFeedKind::Launched {
+                batch_id,
+                group_id,
+                group_name,
+            },
+            happened_ms: now_ms,
+            after_master_msg_id,
+            disclosed_to_master: false,
+            superseded: false,
+        };
+        self.entries.push(entry);
+        self.prune(now_ms);
+        self.mark_dirty();
     }
 }
 
@@ -623,6 +693,9 @@ impl AppState {
         });
         self.master_feed.prune(now_epoch_ms());
         self.master_feed.mark_dirty();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
     }
 
     /// Seeds the Master stream once per environment on initial live shell load with unread finished,
@@ -729,6 +802,7 @@ impl AppState {
             self.master_feed.prune(now_epoch_ms());
             self.master_feed.mark_dirty();
         }
+        self.prefetch_recent_master_previews();
     }
 
     /// Detects high-signal PR/CI flips (`ChecksFailed`, `ReadyToMerge`, `ChangesRequested`,
@@ -783,6 +857,7 @@ impl AppState {
             self.master_feed.prune(now_epoch_ms());
             self.master_feed.mark_dirty();
         }
+        self.prefetch_recent_master_previews();
     }
 
     fn find_thread_for_pr(&self, env_id: &str, repo: &str, number: u64) -> Option<String> {
@@ -844,6 +919,97 @@ impl AppState {
         }
         self.master_feed.prefetch_queue.push_back(key);
         self.drain_master_waiting_prefetches();
+    }
+
+    /// Lazily prefetches bounded snapshots for up to 6 recent unhandled Finished / PlanReady /
+    /// Failed stream cards that lack both a loaded timeline and a shell message preview so cards
+    /// display rich 2-line human takeaways automatically without manual clicks.
+    pub(crate) fn prefetch_recent_master_previews(&mut self) {
+        let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+        for entry in self.master_feed.entries.iter().rev() {
+            if to_fetch.len() >= 6 {
+                break;
+            }
+            if entry.superseded || matches!(entry.kind, MasterFeedKind::PrChanged { .. }) {
+                continue;
+            }
+            let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
+                continue;
+            };
+            if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() {
+                continue;
+            }
+            if !self.timeline_slice_in_env(&entry.env_id, &entry.thread_id).is_empty() {
+                continue;
+            }
+            if thr
+                .latest_visible_message
+                .as_deref()
+                .is_some_and(|m| !m.text.trim().is_empty())
+            {
+                continue;
+            }
+            let env = norm_env_id(&entry.env_id);
+            let stamp = thr
+                .latest_run_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&thr.updated_at)
+                .to_owned();
+            let dedup = (env.clone(), entry.thread_id.clone(), stamp);
+            if self.master_feed.preview_prefetched.contains(&dedup)
+                || to_fetch.iter().any(|(e, t, _)| e == &env && t == &entry.thread_id)
+            {
+                continue;
+            }
+            to_fetch.push(dedup);
+        }
+        for (env, tid, stamp) in to_fetch {
+            self.master_feed
+                .preview_prefetched
+                .insert((env.clone(), tid.clone(), stamp));
+            self.enqueue_master_waiting_prefetch(&env, &tid);
+        }
+    }
+
+    /// Returns cached `(additions, deletions)` diff stats for a thread when available from its
+    /// linked pull request metadata or loaded git diff patch (zero extra RPC cost).
+    pub fn thread_diff_stats_in_env(&self, env_id: &str, thread_id: &str) -> Option<(usize, usize)> {
+        let env = norm_env_id(env_id);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if let Some(thr) = self.thread_in_env(&env, thread_id)
+            && let Some(linked) = thr.active_pull_requests().into_iter().next()
+        {
+            let prs: &[PullRequestEntry] = if is_focused {
+                self.pull_requests.as_slice()
+            } else {
+                self.other_servers
+                    .get(&env)
+                    .map(|o| o.live.pull_requests.as_slice())
+                    .unwrap_or(&[])
+            };
+            if let Some(pr) = prs.iter().find(|p| {
+                p.number == linked.number && p.repository.eq_ignore_ascii_case(&linked.repository)
+            }) && (pr.additions > 0 || pr.deletions > 0)
+            {
+                return Some((pr.additions as usize, pr.deletions as usize));
+            }
+        }
+        if is_focused && let Some(patch) = self.thread_diffs.get(thread_id) {
+            let mut adds = 0usize;
+            let mut dels = 0usize;
+            for line in patch.lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    adds += 1;
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    dels += 1;
+                }
+            }
+            if adds > 0 || dels > 0 {
+                return Some((adds, dels));
+            }
+        }
+        None
     }
 
     pub(crate) fn finish_master_waiting_prefetch(&mut self, env_id: &str, thread_id: &str) {
@@ -1009,9 +1175,14 @@ impl AppState {
     }
 
     /// Returns the active target environment ID for the Master composer (used to route attachments
-    /// and preflight authorization consistently across `Master` and `ReplyThread`).
+    /// and preflight authorization consistently across `Master`, `NewWork`, and `ReplyThread`).
     pub fn master_active_target_env(&self) -> String {
         match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => draft
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| self.home_master_env_id()),
             MasterComposerMode::ReplyThread(target) => norm_env_id(&target.env_id),
             MasterComposerMode::Master => self.home_master_env_id(),
         }
@@ -1293,6 +1464,190 @@ impl AppState {
     pub fn master_set_filter(&mut self, filter: MasterStreamFilter) {
         self.master_feed.filter = filter;
         self.master_feed.bump();
+    }
+
+    /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
+    pub fn enter_master_new_work_mode(&mut self) {
+        let env_id = self.home_master_env_id();
+        let default_proj = self
+            .projects_in_env(&env_id)
+            .into_iter()
+            .find(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
+            .map(|p| p.id.clone());
+        let draft = match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(existing) => existing.clone(),
+            _ => MasterLaunchDraft {
+                env_id: Some(env_id),
+                project_id: default_proj,
+                use_worktree: self.new_thread_worktree,
+                base_ref: None,
+                model_selection: self.master.pending_model_selection.clone(),
+                runtime_mode: Some(self.new_thread_runtime_mode.clone()),
+                batch_models: Vec::new(),
+            },
+        };
+        self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
+        self.master.input.focused = true;
+        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+        self.master_feed.bump();
+    }
+
+    /// Ordered `(env_id, thread_id, row_key)` list of visible actionable stream cards for `j`/`k`
+    /// keyboard triage in the Calm Inbox stream.
+    pub fn master_triage_targets(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for entry in self.master_feed.entries.iter() {
+            if entry.superseded {
+                continue;
+            }
+            if matches!(
+                entry.kind,
+                MasterFeedKind::PrChanged {
+                    change: PrFlipKind::Merged,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
+                continue;
+            };
+            if self.is_master_entry_handled(entry) && (thr.is_settled() || thr.is_archived()) {
+                continue;
+            }
+            let env = norm_env_id(&entry.env_id);
+            if seen.insert((env.clone(), entry.thread_id.clone())) {
+                out.push((
+                    env,
+                    entry.thread_id.clone(),
+                    format!("master-event/{}", entry.id),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Steps the Peek selection through visible Master stream cards (`+1` = down / `j`, `-1` = up / `k`),
+    /// returning the target virtual row key to scroll into view.
+    pub fn step_master_peek(&mut self, delta: isize) -> Option<String> {
+        let targets = self.master_triage_targets();
+        if targets.is_empty() {
+            return None;
+        }
+        let current = match &self.master_feed.peek_target {
+            Some(
+                MasterPeekTarget::Thread { env_id, thread_id }
+                | MasterPeekTarget::Diff { env_id, thread_id },
+            ) => targets
+                .iter()
+                .position(|(e, t, _)| e == env_id && t == thread_id),
+            _ => None,
+        };
+        let next_idx = match current {
+            Some(idx) => {
+                let len = targets.len() as isize;
+                ((idx as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    targets.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+        let (env, tid, row_key) = targets[next_idx].clone();
+        self.master_peek_thread(env, tid);
+        Some(row_key)
+    }
+
+    /// Handles single-key Master Control Center triage (`j`/`k`/`Down`/`Up` to peek cards, `r` to
+    /// reply directly, `e` to settle & advance, `Enter` to open) when no text input is focused.
+    pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+        if !self.is_master_page_active()
+            || self.is_any_text_input_focused()
+            || self.is_terminal_focused()
+            || self.master_feed.working_popover_open
+            || self.master.switch_menu_open
+            || self.is_master_model_picker_open()
+            || ev.mods.cmd
+            || ev.mods.ctrl
+            || ev.mods.alt
+        {
+            return false;
+        }
+        let peek_pair = match &self.master_feed.peek_target {
+            Some(
+                MasterPeekTarget::Thread { env_id, thread_id }
+                | MasterPeekTarget::Diff { env_id, thread_id },
+            ) => Some((env_id.clone(), thread_id.clone())),
+            _ => None,
+        };
+        match ev.key {
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "j" => {
+                if let Some(row) = self.step_master_peek(1) {
+                    tx.scroll_into_view(row);
+                }
+                true
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "k" => {
+                if let Some(row) = self.step_master_peek(-1) {
+                    tx.scroll_into_view(row);
+                }
+                true
+            }
+            rune::Key::Down if !ev.mods.shift => {
+                if let Some(row) = self.step_master_peek(1) {
+                    tx.scroll_into_view(row);
+                }
+                true
+            }
+            rune::Key::Up if !ev.mods.shift => {
+                if let Some(row) = self.step_master_peek(-1) {
+                    tx.scroll_into_view(row);
+                }
+                true
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
+                if let Some((env, tid)) = peek_pair {
+                    self.enter_master_reply_mode(env, tid);
+                    self.apply_pending_layout_effects(tx);
+                    return true;
+                }
+                false
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
+                if let Some((env, tid)) = peek_pair {
+                    let targets = self.master_triage_targets();
+                    let next_target = targets
+                        .iter()
+                        .position(|(e, t, _)| e == &env && t == &tid)
+                        .and_then(|idx| {
+                            targets
+                                .get(idx + 1)
+                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                        })
+                        .map(|(e, t, _)| (e.clone(), t.clone()));
+                    self.settle_from_master(&env, &tid);
+                    if let Some((ne, nt)) = next_target {
+                        self.master_peek_thread(ne, nt);
+                    }
+                    return true;
+                }
+                false
+            }
+            rune::Key::Enter if !ev.mods.shift => {
+                if let Some((env, tid)) = peek_pair {
+                    if !tx.key_repeat() {
+                        self.open_thread_from_master(&env, &tid, tx);
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Retasks the Master composer to send a direct 0-token follow-up (or steer) to `(env_id, thread_id)`.
