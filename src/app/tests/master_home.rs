@@ -902,13 +902,27 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-pr-merged".to_owned(),
         env_id: "env-home".to_owned(),
-        thread_id: "pr:sssionggg/r3:25".to_owned(),
+        thread_id: "t-settled".to_owned(),
         kind: MasterFeedKind::PrChanged {
             repository: "sssionggg/r3".to_owned(),
             number: 25,
             change: PrFlipKind::Merged,
         },
         happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-pr-merged-remote-dup".to_owned(),
+        env_id: "env-remote".to_owned(),
+        thread_id: "pr:sssionggg/r3:25".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "sssionggg/r3".to_owned(),
+            number: 25,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now_ms - 4_000,
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
@@ -949,15 +963,44 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     rt.click("master-quiet-toggle/tail/q0");
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.expanded_quiet_bundles.contains("tail/q0"));
+    assert!(
+        rt.find("master-quiet-undo/tail/q0/ev-pr-merged").is_none(),
+        "Merged PR receipts must never show an Undo button even when linked to a settled thread"
+    );
+    assert!(
+        rt.find("master-quiet-open/tail/q0/ev-pr-merged").is_some(),
+        "Merged PR linked to a real thread should offer Open instead of Undo"
+    );
+    assert!(
+        rt.find("master-quiet-open/tail/q0/ev-pr-merged-remote-dup").is_none(),
+        "Same merged PR across multiple servers must deduplicate into one row"
+    );
     assert!(rt.duplicate_keys().is_empty());
 
-    // `step_master_peek` cycles between actionable cards (`t-f2` -> `t-f1`).
-    assert!(rt.state.step_master_peek(-1).is_some());
+    // `step_master_peek` walks exact visual order (`t-f1` above `t-f2`) and clamps cleanly at edges.
+    assert_eq!(
+        rt.state.step_master_peek(1),
+        None,
+        "Pressing j at the bottom card must clamp instead of wrapping to the top"
+    );
+    assert_eq!(
+        rt.state.step_master_peek(-1).as_deref(),
+        Some("master-event-peek/ev-f1")
+    );
     assert_eq!(
         rt.state.master_feed.peek_target,
         Some(MasterPeekTarget::Thread {
             env_id: "env-home".to_owned(),
             thread_id: "t-f1".to_owned(),
         })
+    );
+    assert_eq!(
+        rt.state.step_master_peek(-1),
+        None,
+        "Pressing k at the top card must clamp instead of wrapping to the bottom"
+    );
+    assert_eq!(
+        rt.state.step_master_peek(1).as_deref(),
+        Some("master-event-peek/ev-f2")
     );
 }

@@ -139,7 +139,7 @@ fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
                 }
             }
             let c = chars[i];
-            if c != '*' && c != '`' && c != '_' {
+            if c != '*' && c != '`' {
                 cleaned.push(c);
             }
             i += 1;
@@ -898,24 +898,27 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
             if pending.is_empty() {
                 return;
             }
-            // Deduplicate settled threads by `(env_id, thread_id)` and merged PRs by
-            // `(env_id, repo, number)`, keeping the latest timestamp so the same settled thread
-            // NEVER appears twice.
+            // Deduplicate settled threads by `(env_id, thread_id)` and merged PRs globally by
+            // `(repo, number)` (preferring entries linked to a real thread, then latest timestamp)
+            // so the same settled thread or GitHub PR merge across servers NEVER appears twice.
             let mut deduped: Vec<MasterFeedEntry> = Vec::new();
             let mut seen_keys: HashMap<String, usize> = HashMap::new();
             for item in pending.drain(..) {
                 let dkey = match &item.kind {
                     MasterFeedKind::PrChanged {
                         repository, number, ..
-                    } => format!(
-                        "pr/{}/{}/{number}",
-                        norm_env_id(&item.env_id),
-                        repository.to_ascii_lowercase()
-                    ),
+                    } => format!("pr/{}/{number}", repository.to_ascii_lowercase()),
                     _ => format!("thr/{}/{}", norm_env_id(&item.env_id), item.thread_id),
                 };
                 if let Some(&idx) = seen_keys.get(&dkey) {
-                    if item.happened_ms >= deduped[idx].happened_ms {
+                    let prev_has_thr = s
+                        .thread_in_env(&deduped[idx].env_id, &deduped[idx].thread_id)
+                        .is_some();
+                    let next_has_thr = s.thread_in_env(&item.env_id, &item.thread_id).is_some();
+                    if (next_has_thr && !prev_has_thr)
+                        || (next_has_thr == prev_has_thr
+                            && item.happened_ms >= deduped[idx].happened_ms)
+                    {
                         deduped[idx] = item;
                     }
                 } else {
@@ -1023,12 +1026,21 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
                     turn_entries.extend(list);
                 }
             }
+            turn_entries.sort_by(|a, b| {
+                a.happened_ms
+                    .cmp(&b.happened_ms)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             push_entries_band(&mut rows, &id, turn_entries, true, false);
         }
     }
 
     let mut tail: Vec<&MasterFeedEntry> = by_anchor.into_values().flatten().collect();
-    tail.sort_by_key(|e| e.happened_ms);
+    tail.sort_by(|a, b| {
+        a.happened_ms
+            .cmp(&b.happened_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let has_rows = !rows.is_empty();
     push_entries_band(&mut rows, "tail", tail, has_rows, true);
 
@@ -1036,6 +1048,52 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
         rows.push(MasterVirtualRow::StarterEmpty);
     }
     rows
+}
+
+/// Returns `(env_id, thread_id, element_key)` in the EXACT top-to-bottom visual order rendered by
+/// `master_virtual_stream`, so `j` / `k` keyboard triage walks cards deterministically.
+pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for row in build_master_virtual_rows(s) {
+        match row {
+            MasterVirtualRow::EventCard { entry } => {
+                if s.thread_in_env(&entry.env_id, &entry.thread_id).is_none() {
+                    continue;
+                }
+                let env = norm_env_id(&entry.env_id);
+                if seen.insert((env.clone(), entry.thread_id.clone())) {
+                    out.push((
+                        env,
+                        entry.thread_id,
+                        format!("master-event-peek/{}", entry.id),
+                    ));
+                }
+            }
+            MasterVirtualRow::BatchGroup {
+                band_id,
+                env_id,
+                member_ids,
+                ..
+            } => {
+                let env = norm_env_id(&env_id);
+                for tid in member_ids.into_iter().take(6) {
+                    if s.thread_in_env(&env, &tid).is_none() {
+                        continue;
+                    }
+                    if seen.insert((env.clone(), tid.clone())) {
+                        out.push((
+                            env.clone(),
+                            tid.clone(),
+                            format!("master-batch-member/{band_id}/{env_id}/{tid}"),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1345,7 +1403,8 @@ fn render_quiet_bundle(
                     }
                 }
             };
-            let is_settled = thr.is_some_and(ThreadShell::is_settled);
+            let is_settled = !matches!(entry.kind, MasterFeedKind::PrChanged { .. })
+                && thr.is_some_and(ThreadShell::is_settled);
             let mut item_row = row()
                 .w_full()
                 .gap(8.0)
@@ -1419,14 +1478,12 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
         .filter(|p| !p.is_empty());
 
     let (dot_col, badge_text, badge_fg, badge_bg) = match &entry.kind {
-        MasterFeedKind::Finished { count, .. } => {
-            let lbl = if *count > 1 {
-                format!("Finished ×{count}")
-            } else {
-                "Finished".to_owned()
-            };
-            (c.success.fg, lbl, c.success.fg, c.success.fg.alpha(0.14))
-        }
+        MasterFeedKind::Finished { .. } => (
+            c.success.fg,
+            "Finished".to_owned(),
+            c.success.fg,
+            c.success.fg.alpha(0.14),
+        ),
         MasterFeedKind::Failed { .. } => (
             c.danger.fg,
             "Failed".to_owned(),

@@ -1492,44 +1492,15 @@ impl AppState {
         self.master_feed.bump();
     }
 
-    /// Ordered `(env_id, thread_id, row_key)` list of visible actionable stream cards for `j`/`k`
-    /// keyboard triage in the Calm Inbox stream.
+    /// Ordered `(env_id, thread_id, element_key)` list of visible stream cards matching exact
+    /// top-to-bottom visual order in `master_virtual_stream`.
     pub fn master_triage_targets(&self) -> Vec<(String, String, String)> {
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        for entry in self.master_feed.entries.iter() {
-            if entry.superseded {
-                continue;
-            }
-            if matches!(
-                entry.kind,
-                MasterFeedKind::PrChanged {
-                    change: PrFlipKind::Merged,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
-                continue;
-            };
-            if self.is_master_entry_handled(entry) && (thr.is_settled() || thr.is_archived()) {
-                continue;
-            }
-            let env = norm_env_id(&entry.env_id);
-            if seen.insert((env.clone(), entry.thread_id.clone())) {
-                out.push((
-                    env,
-                    entry.thread_id.clone(),
-                    format!("master-event/{}", entry.id),
-                ));
-            }
-        }
-        out
+        crate::ui::master_home::visible_master_triage_targets(self)
     }
 
     /// Steps the Peek selection through visible Master stream cards (`+1` = down / `j`, `-1` = up / `k`),
-    /// returning the target virtual row key to scroll into view.
+    /// clamping cleanly at the top and bottom edges without teleporting, and returning the
+    /// rendered card element key to scroll into view.
     pub fn step_master_peek(&mut self, delta: isize) -> Option<String> {
         let targets = self.master_triage_targets();
         if targets.is_empty() {
@@ -1539,21 +1510,27 @@ impl AppState {
             Some(
                 MasterPeekTarget::Thread { env_id, thread_id }
                 | MasterPeekTarget::Diff { env_id, thread_id },
-            ) => targets
-                .iter()
-                .position(|(e, t, _)| e == env_id && t == thread_id),
+            ) => {
+                let cur_env = norm_env_id(env_id);
+                targets
+                    .iter()
+                    .position(|(e, t, _)| e == &cur_env && t == thread_id)
+            }
             _ => None,
         };
         let next_idx = match current {
             Some(idx) => {
-                let len = targets.len() as isize;
-                ((idx as isize + delta).rem_euclid(len)) as usize
+                let candidate = idx.checked_add_signed(delta)?;
+                if candidate >= targets.len() {
+                    return None;
+                }
+                candidate
             }
             None => {
                 if delta >= 0 {
-                    targets.len() - 1
-                } else {
                     0
+                } else {
+                    targets.len() - 1
                 }
             }
         };
