@@ -3,6 +3,8 @@
 mod command_output;
 mod density;
 mod markdown;
+#[cfg(test)]
+pub(crate) use markdown::message_image_tile_size;
 pub(crate) mod mermaid;
 mod items;
 pub(crate) mod requests;
@@ -1310,9 +1312,7 @@ fn render_sticky_prompt_bar(
         return None;
     }
 
-    let cleaned = crate::protocol::assistant_citations_to_plain_text(
-        &crate::protocol::clean_user_message_text(body),
-    );
+    let cleaned = crate::protocol::plain_user_message_text(body);
     let compact = cleaned
         .lines()
         .map(str::trim)

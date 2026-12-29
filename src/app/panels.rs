@@ -2884,6 +2884,63 @@ impl AppState {
 
     /// Navigates to a parsed T3 Code thread link (`t3-thread://v1/...`, `t3-thread://v2/...`, or
     /// hosted `/threads/{env}/{thread}`), matching Electron's `MarkdownThreadLink` behavior.
+    /// Opens a clickable `t3-context://v1/thread/...` pill from a sent user message, stacking it
+    /// as a Slide-Over Sheet when in HQ or navigating directly when in normal chat. Also recovers
+    /// legacy sanitized `thread_<clean_id>` references (where colons became `-`) cleanly.
+    pub fn open_user_thread_ref(
+        &mut self,
+        environment_id: Option<String>,
+        thread_id: String,
+        label: &str,
+        alt_open: bool,
+    ) {
+        let sanitize = |raw: &str| -> String {
+            raw.chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                        ch
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        };
+        let mut resolved_env = environment_id;
+        let mut resolved_tid = thread_id;
+        let check_env = resolved_env
+            .clone()
+            .unwrap_or_else(|| crate::app::master_feed::norm_env_id(&self.environment.environment_id));
+        if self.thread_in_env(&check_env, &resolved_tid).is_none() {
+            let clean_target = sanitize(&resolved_tid);
+            if let Some(found) = self
+                .threads_in_env(&check_env)
+                .iter()
+                .find(|t| sanitize(&t.id) == clean_target)
+                .or_else(|| {
+                    let trimmed = label.trim();
+                    (!trimmed.is_empty()).then(|| {
+                        self.threads_in_env(&check_env)
+                            .iter()
+                            .find(|t| crate::protocol::single_line_title(&t.title) == trimmed)
+                    })?
+                })
+            {
+                resolved_tid = found.id.clone();
+                if resolved_env.is_none() {
+                    resolved_env = Some(check_env);
+                }
+            }
+        }
+        self.open_thread_link(
+            crate::protocol::ParsedThreadLink {
+                environment_id: resolved_env,
+                thread_id: resolved_tid,
+                hosted: false,
+            },
+            alt_open,
+        );
+    }
+
     pub fn open_thread_link(&mut self, link: crate::protocol::ParsedThreadLink, alt_open: bool) {
         let candidates = link.candidates();
         if self.is_same_env_link(link.environment_id.as_deref()) {

@@ -3155,53 +3155,94 @@ fn render_top_sheet_contents(
                 ));
             }
 
-            header = header
-                .child(
-                    small_button(
-                        "master-sheet-mode-chat",
-                        "Chat",
-                        if !is_diff {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Ghost
-                        },
-                    )
-                    .on_press(move |s: &mut AppState| {
-                        if let Some(layer) = s.master_feed.sheet_stack.last_mut()
-                            && let MasterSheetKind::Thread {
-                                ref mut show_diff, ..
-                            } = layer.kind
-                        {
-                            *show_diff = false;
-                            s.master_feed.bump();
-                        } else {
-                            s.master_peek_thread(t_env.clone(), t_tid.clone());
-                        }
+            let diff_stats = (!is_remote)
+                .then(|| s.thread_diff_stats_in_env(env_id, thread_id))
+                .flatten();
+            if !is_remote && (is_diff || diff_stats.is_some()) {
+                let mut diff_btn = row()
+                    .key("master-sheet-diff-toggle")
+                    .role("button")
+                    .tab_stop(k)
+                    .label(if is_diff {
+                        "Return to thread chat"
+                    } else {
+                        "View thread diff"
                     })
-                    .build(k),
-                )
-                .child(
-                    small_button(
-                        "master-sheet-mode-diff",
-                        "Diff",
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if is_diff {
+                        c.bg_accent.alpha(0.16)
+                    } else {
+                        c.layer_02
+                    })
+                    .border(
+                        1.0,
                         if is_diff {
-                            ButtonVariant::Contrast
+                            c.bg_accent.alpha(0.45)
                         } else {
-                            ButtonVariant::Ghost
+                            c.border_weak
                         },
                     )
-                    .on_press(move |s: &mut AppState| {
-                        if let Some(layer) = s.master_feed.sheet_stack.last_mut()
-                            && let MasterSheetKind::Thread {
-                                ref mut show_diff, ..
-                            } = layer.kind
-                        {
-                            *show_diff = true;
-                        }
-                        s.master_peek_diff(d_env.clone(), d_tid.clone());
+                    .hover_fill(if is_diff {
+                        c.bg_accent.alpha(0.22)
+                    } else {
+                        c.layer_03
                     })
-                    .build(k),
-                );
+                    .on_press(move |s: &mut AppState| {
+                        if is_diff {
+                            if let Some(layer) = s.master_feed.sheet_stack.last_mut()
+                                && let MasterSheetKind::Thread {
+                                    ref mut show_diff, ..
+                                } = layer.kind
+                            {
+                                *show_diff = false;
+                                s.master_feed.bump();
+                            } else {
+                                s.master_peek_thread(t_env.clone(), t_tid.clone());
+                            }
+                        } else {
+                            if let Some(layer) = s.master_feed.sheet_stack.last_mut()
+                                && let MasterSheetKind::Thread {
+                                    ref mut show_diff, ..
+                                } = layer.kind
+                            {
+                                *show_diff = true;
+                            }
+                            s.master_peek_diff(d_env.clone(), d_tid.clone());
+                        }
+                    });
+                if is_diff {
+                    diff_btn = diff_btn.child(
+                        text("← Chat")
+                            .font(k.ty.small_medium)
+                            .color(c.text_accent)
+                            .nowrap(),
+                    );
+                } else if let Some((adds, dels)) = diff_stats {
+                    if adds > 0 {
+                        diff_btn = diff_btn.child(
+                            text(format!("+{adds}"))
+                                .font(k.ty.small_medium)
+                                .color(c.success.fg)
+                                .nowrap(),
+                        );
+                    }
+                    if dels > 0 {
+                        diff_btn = diff_btn.child(
+                            text(format!("-{dels}"))
+                                .font(k.ty.small_medium)
+                                .color(c.danger.fg)
+                                .nowrap(),
+                        );
+                    }
+                }
+                header = header.child(diff_btn);
+            }
 
             if show_steppers {
                 header = header

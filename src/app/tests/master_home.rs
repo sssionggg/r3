@@ -755,6 +755,10 @@ fn master_stream_work_news_coalescing_pr_flips_and_delta_context() {
         delta_ctx.contains("proactively dispatch a new worktree thread via t3_thread_launch"),
         "Master context must instruct proactive worktree thread dispatch for actionable tasks"
     );
+    assert!(
+        delta_ctx.contains("Do NOT read repository files"),
+        "HQ context must keep HQ focused on fast coordination rather than deep codebase reading"
+    );
 
     // 4. Switching to companion chatbox via ⌘. resets Reply mode so hidden modes never fire.
     state.enter_master_reply_mode("env-home".to_owned(), "t-worker".to_owned());
@@ -1162,4 +1166,170 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         y_old < y_t1 && y_t1 < y_since_1 && y_since_1 < y_mid && y_mid < y_t2 && y_t2 < y_since_2 && y_since_2 < y_new,
         "Expected strictly chronological order old({y_old}) < t1({y_t1}) < since1({y_since_1}) < mid({y_mid}) < t2({y_t2}) < since2({y_since_2}) < new({y_new})"
     );
+}
+
+#[test]
+fn hq_defaults_to_lightweight_coordination_effort_and_respects_manual_override() {
+    let mut state = AppState::new_with_fixtures();
+    // Simulate a coding default set to `xhigh` reasoning effort on gpt-5.4.
+    let mut xhigh = ModelSelection::new("codex", "gpt-5.4");
+    xhigh.set_option_value("reasoningEffort", serde_json::Value::String("xhigh".to_owned()));
+    state.persisted.last_model_selection = Some(xhigh.clone());
+
+    // Automatic HQ default should downgrade reasoningEffort to `low` for fast coordination.
+    let hq_default = state.master_model_selection();
+    assert_eq!(hq_default.model, "gpt-5.4");
+    assert_eq!(
+        hq_default.option_str("reasoningEffort"),
+        Some("low"),
+        "HQ default should use lightweight `low` effort instead of inheriting coding `xhigh`"
+    );
+
+    // Explicit manual override on HQ must still be respected verbatim.
+    state.master.pending_model_selection = Some(xhigh);
+    assert_eq!(
+        state.master_model_selection().option_str("reasoningEffort"),
+        Some("xhigh")
+    );
+}
+
+#[test]
+fn sheet_diff_pill_composer_strip_separation_and_detached_user_message_bubble() {
+    use crate::protocol::{
+        ChatAttachmentSummary, UserThreadRef, extract_user_thread_refs, plain_user_message_text,
+        resolve_thread_context_links,
+    };
+
+    // 1. Thread context resolution, extraction, and clean plain copy text.
+    let raw = "[Master thread as control center](t3-context://v1/thread/thread_thr-ctrl-1)\n\nthe message here can be better designed";
+    let ctx = serde_json::json!({
+        "records": [{
+            "version": 1,
+            "kind": "thread",
+            "contextId": "thread_thr-ctrl-1",
+            "environmentId": "env-home",
+            "threadId": "thr:ctrl:1",
+            "title": "Master thread as control center",
+        }]
+    });
+    let resolved = resolve_thread_context_links(raw, Some(&ctx));
+    let (refs, rest) = extract_user_thread_refs(&resolved);
+    assert_eq!(
+        refs,
+        vec![UserThreadRef {
+            label: "Master thread as control center".to_owned(),
+            environment_id: Some("env-home".to_owned()),
+            thread_id: "thr:ctrl:1".to_owned(),
+        }]
+    );
+    assert_eq!(rest, "the message here can be better designed");
+    assert_eq!(
+        plain_user_message_text(&resolved),
+        "the message here can be better designed"
+    );
+
+    // 2. Aspect-ratio-preserving image preview sizing (no hardcoded 144x96 crop).
+    let (wide_w, wide_h) = crate::ui::timeline::message_image_tile_size(Some([2400, 800]));
+    assert_eq!((wide_w, wide_h), (280.0, 93.0));
+    let (tall_w, tall_h) = crate::ui::timeline::message_image_tile_size(Some([600, 1200]));
+    assert_eq!((tall_w, tall_h), (78.0, 156.0));
+
+    // 3. Rendered UI checks: Slide-Over Sheet conditional diff pill, separated composer strip rows,
+    // and detached media + clickable thread pill above user-bubble.
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.switch_tab(WorkspaceTab::Master);
+
+    state.threads.push(test_thread("t-hq", "proj-t3code", "HQ"));
+    state.threads.push(test_thread(
+        "thr:ctrl:1",
+        "proj-t3code",
+        "Master thread as control center",
+    ));
+    state.threads.push(test_thread("t-nodiff", "proj-t3code", "Investigation only"));
+    state.set_master_thread("t-hq".to_owned());
+
+    // Stage BOTH an attachment and an attached thread in HQ composer.
+    state.master.attached_threads.push((
+        "env-home".to_owned(),
+        "thr:ctrl:1".to_owned(),
+        "Master thread as control center".to_owned(),
+    ));
+    state.master.attachments.push(crate::app::types::ComposerAttachment {
+        local_id: "att-local-1".to_owned(),
+        kind: "image".to_owned(),
+        name: "screenshot-1.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 12_345,
+        preview: None,
+        raw_bytes: None,
+        status: crate::app::types::ComposerAttachmentStatus::Ready("srv-att-1".to_owned()),
+    });
+
+    // Sent HQ user message with an attachment + attached thread ref + body text.
+    state.timelines.insert(
+        "t-hq".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-sent-1".to_owned(),
+            message_id: "u-sent-1".to_owned(),
+            text: resolved,
+            attachments: vec![ChatAttachmentSummary {
+                kind: "image".to_owned(),
+                id: "srv-att-1".to_owned(),
+                name: "screenshot-1.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 12_345,
+            }],
+            timestamp: "2026-12-29T07:00:00Z".to_owned(),
+            automation: None,
+        }],
+    );
+
+    let mut rt = sized(state, 1280.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Composer attachment strip separates files row and threads row vertically.
+    let files_pos = rt.find("master-attachments-files").expect("files row");
+    let threads_pos = rt.find("master-attachments-threads").expect("threads row");
+    assert!(
+        files_pos.1 < threads_pos.1,
+        "Files strip (y={}) must sit in its own row above thread chips (y={})",
+        files_pos.1,
+        threads_pos.1
+    );
+
+    // Sent message detaches attachments & clickable thread ref ABOVE the text bubble.
+    let att_pos = rt.find("user-msg-attachments/u-sent-1").expect("detached attachments");
+    let ref_pos = rt.find("user-msg-thread-refs/u-sent-1").expect("detached thread refs");
+    let bubble_pos = rt.find("user-bubble").expect("text bubble");
+    assert!(
+        att_pos.1 < ref_pos.1 && ref_pos.1 < bubble_pos.1,
+        "Expected detached attachments ({}) < thread pills ({}) < text bubble ({})",
+        att_pos.1,
+        ref_pos.1,
+        bubble_pos.1
+    );
+
+    // Clicking the thread pill inside HQ opens it as a Slide-Over Sheet layer.
+    rt.click("user-thread-ref/u-sent-1/0");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "thr:ctrl:1"))
+    );
+    // No diff changes yet -> NO permanent Chat/Diff buttons and NO diff toggle pill.
+    assert!(rt.find("master-sheet-mode-chat").is_none());
+    assert!(rt.find("master-sheet-mode-diff").is_none());
+    assert!(rt.find("master-sheet-diff-toggle").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Once the focused thread has actual diff changes, the conditional `+N -M` toggle appears.
+    rt.state.thread_diffs.insert(
+        "thr:ctrl:1".to_owned(),
+        "--- a/foo.rs\n+++ b/foo.rs\n@@ -1 +1 @@\n-old\n+new\n+more\n".to_owned(),
+    );
+    rt.state.master_feed.bump();
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-sheet-diff-toggle").is_some());
+    assert!(rt.duplicate_keys().is_empty());
 }

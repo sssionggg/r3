@@ -3602,15 +3602,12 @@ impl AppState {
         self.save_persisted();
     }
 
-    pub fn model_option_descriptors_for_thread(
+    pub fn model_option_descriptors_for_selection(
         &self,
-        thread: Option<&ThreadShell>,
+        selection: &ModelSelection,
     ) -> Vec<ProviderOptionDescriptor> {
-        let Some(active) = thread else {
-            return Vec::new();
-        };
-        let inst = active.model_selection.provider_label();
-        let slug = active.model_selection.model.as_str();
+        let inst = selection.provider_label();
+        let slug = selection.model.as_str();
         let Some(prov) = self
             .providers
             .iter()
@@ -3633,6 +3630,16 @@ impl AppState {
             return profile.clone();
         }
         Vec::new()
+    }
+
+    pub fn model_option_descriptors_for_thread(
+        &self,
+        thread: Option<&ThreadShell>,
+    ) -> Vec<ProviderOptionDescriptor> {
+        let Some(active) = thread else {
+            return Vec::new();
+        };
+        self.model_option_descriptors_for_selection(&active.model_selection)
     }
 
     pub fn active_model_option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {

@@ -17,11 +17,12 @@ use crate::app::{AppState, DetailStatus, RollbackTarget, open_external_url};
 use crate::client::RuntimeKey;
 use crate::protocol::{
     AssistantCitation, AutomationPrompt, LineNote, ThreadShell, TimelineItem, ToolActivityKind,
-    UserMessageSegment, assistant_citation_label, assistant_citations_to_plain_text,
+    UserMessageSegment, UserThreadRef, assistant_citation_label, assistant_citations_to_plain_text,
     clean_user_message_text, collapse_single_line, collapse_whitespace, create_assistant_citation,
-    format_subagent_elapsed, format_work_duration, is_runtime_request_pending,
-    is_subagent_status_active, is_subagent_status_settled, parse_iso8601_utc_secs,
-    split_line_notes, split_message_with_citations,
+    extract_user_thread_refs, format_subagent_elapsed, format_work_duration,
+    is_runtime_request_pending, is_subagent_status_active, is_subagent_status_settled,
+    parse_iso8601_utc_secs, plain_user_message_text, split_line_notes,
+    split_message_with_citations,
 };
 use crate::ui::theme::{
     ICON_ALARM_CLOCK, ICON_ALERT, ICON_ARROW_RIGHT, ICON_BRAIN, ICON_CHECK, ICON_CHECKPOINT,
@@ -131,7 +132,41 @@ pub(super) fn lightbox_image_tile(
         .child(
             el().size(w, h)
                 .radius(9.0)
-                .pixels_fit(img.pixels(), SurfaceFit::Fill),
+                .pixels_fit(img.pixels(), SurfaceFit::Fit),
+        )
+}
+
+/// Calm, clickable thread reference pill rendered detached above a sent user message bubble.
+fn render_user_thread_ref_chip(item_id: &str, idx: usize, tref: &UserThreadRef, k: &Kit) -> El {
+    let c = &k.c;
+    let env = tref.environment_id.clone();
+    let tid = tref.thread_id.clone();
+    let lbl = tref.label.clone();
+    row()
+        .key(format!("user-thread-ref/{item_id}/{idx}"))
+        .role("button")
+        .tab_stop(k)
+        .label(format!("Open referenced thread {}", tref.label))
+        .h(26.0)
+        .px(9.0)
+        .gap(5.0)
+        .radius(8.0)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .hover_fill(c.layer_02)
+        .on_press(move |s: &mut AppState| {
+            s.open_user_thread_ref(env.clone(), tid.clone(), &lbl, false);
+        })
+        .child(icon(&ICON_COMPOSE, 12.0).color(c.bg_accent))
+        .child(
+            text(tref.label.clone())
+                .max_w(260.0)
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .truncate(),
         )
 }
 
@@ -724,6 +759,7 @@ fn render_automation_message_row(
     id: &str,
     auto: &AutomationPrompt,
     notes: &[LineNote],
+    thread_refs: &[UserThreadRef],
     cleaned: &str,
     attachments: &[crate::protocol::ChatAttachmentSummary],
     clock_time: &str,
@@ -821,6 +857,18 @@ fn render_automation_message_row(
             }
             att_row = att_row.child(el().grow(1.0));
             body_col = body_col.child(att_row);
+        }
+        if !thread_refs.is_empty() {
+            let mut refs_row = row()
+                .key(format!("user-msg-thread-refs/{id}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap();
+            for (idx, tref) in thread_refs.iter().enumerate() {
+                refs_row = refs_row.child(render_user_thread_ref_chip(id, idx, tref, k));
+            }
+            body_col = body_col.child(refs_row);
         }
         for (idx, note) in notes.iter().enumerate() {
             body_col = body_col.child(sent_line_note(
@@ -959,9 +1007,7 @@ fn render_automation_message_row(
                     if let Some(body) =
                         lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
                     {
-                        let copy_text =
-                            assistant_citations_to_plain_text(&clean_user_message_text(body));
-                        tx.copy(copy_text);
+                        tx.copy(plain_user_message_text(body));
                         s.mark_message_copied(copy_id.clone());
                     }
                 })
@@ -1004,7 +1050,8 @@ pub(super) fn render_timeline_item_content(
             automation,
         } => {
             let (notes, typed) = split_line_notes(body);
-            let cleaned = clean_user_message_text(&typed);
+            let (thread_refs, without_threads) = extract_user_thread_refs(&typed);
+            let cleaned = clean_user_message_text(&without_threads);
             let is_hovered = s.hovered_timeline_item.as_deref() == Some(id.as_str());
             let is_steered = s.steered_message_ids.contains(id)
                 || s.steered_message_ids.contains(message_id);
@@ -1019,6 +1066,7 @@ pub(super) fn render_timeline_item_content(
                     id,
                     auto,
                     &notes,
+                    &thread_refs,
                     &cleaned,
                     attachments,
                     &clock_time,
@@ -1036,90 +1084,13 @@ pub(super) fn render_timeline_item_content(
             // Quotes and quoted lines sit in a wide card.
             let is_card = !notes.is_empty()
                 || segments.iter().any(|seg| matches!(seg, UserMessageSegment::Citation(_)));
+            let has_bubble_body = !notes.is_empty() || !segments.is_empty();
 
             let bubble_max_w = if is_card { 540.0 } else { 580.0 };
             let bubble_px = if is_card { 12.0 } else { 15.0 };
             let bubble_md_w = (feed.width.min(bubble_max_w) - 2.0 * bubble_px).max(160.0);
-            let mut bubble = col()
-                .key("user-bubble")
-                .shrink()
-                .min_w(0.0)
-                .max_w(bubble_max_w)
-                .px(bubble_px)
-                .py(bubble_padding(s))
-                .gap(8.0)
-                .radius(if is_card { 13.0 } else { 16.0 })
-                .fill(c.layer_02);
-            if is_card {
-                bubble = bubble.border(1.0, c.border_weak.alpha(0.55));
-            }
-            if !attachments.is_empty() {
-                let mut att_row = row()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .scroll_x()
-                    .scroll_edge_fade(SCROLL_FADE);
-                for att in attachments {
-                    att_row = att_row.child(render_message_attachment_chip(s, att, k));
-                }
-                att_row = att_row.child(el().grow(1.0));
-                bubble = bubble.child(att_row);
-            }
-            let find = FindTerm::for_item(s, id);
-            for (idx, note) in notes.iter().enumerate() {
-                bubble = bubble.child(sent_line_note(
-                    s,
-                    owner.as_deref(),
-                    (id, idx),
-                    note,
-                    find.as_ref(),
-                    bubble_md_w,
-                    k,
-                ));
-            }
-            if !segments.is_empty() {
-                let mut cit_idx = 0usize;
-                for (seg_idx, seg) in segments.into_iter().enumerate() {
-                    match seg {
-                        UserMessageSegment::Citation(citation) => {
-                            bubble = bubble.child(render_user_citation_embed(
-                                s,
-                                owner.as_deref(),
-                                id,
-                                cit_idx,
-                                &citation,
-                                find.as_ref(),
-                                bubble_md_w,
-                                k,
-                            ));
-                            cit_idx += 1;
-                        }
-                        UserMessageSegment::Text(seg_text) => {
-                            if seg_text.trim().is_empty() {
-                                continue;
-                            }
-                            // Text between quotes has code of its own.
-                            let md_key = if seg_idx == 0 {
-                                id.clone()
-                            } else {
-                                format!("{id}-s{seg_idx}")
-                            };
-                            bubble = bubble.child(user_text_or_markdown(
-                                s,
-                                owner.as_deref(),
-                                MarkdownId { item: id, key: &md_key },
-                                None,
-                                &seg_text,
-                                find.as_ref(),
-                                bubble_md_w,
-                                k,
-                            ));
-                        }
-                    }
-                }
-            }
 
-            let mut stack = col().shrink().min_w(0.0).items_end().gap(4.0);
+            let mut stack = col().shrink().min_w(0.0).items_end().gap(6.0);
             if is_steered {
                 stack = stack.child(
                     row()
@@ -1129,6 +1100,38 @@ pub(super) fn render_timeline_item_content(
                         .center_y()
                         .child(text("↪ Steer").font(k.ty.small).color(c.text_faint)),
                 );
+            }
+            // Detached right-aligned media & file attachments sit cleanly above the text bubble.
+            if !attachments.is_empty() {
+                let mut att_row = row()
+                    .key(format!("user-msg-attachments/{id}"))
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(bubble_max_w)
+                    .gap(8.0)
+                    .items_end()
+                    .justify_end()
+                    .scroll_x()
+                    .scroll_edge_fade(SCROLL_FADE);
+                for att in attachments {
+                    att_row = att_row.child(render_message_attachment_chip(s, att, k));
+                }
+                stack = stack.child(att_row);
+            }
+            // Detached clickable thread reference pills sit cleanly above the text bubble.
+            if !thread_refs.is_empty() {
+                let mut refs_row = row()
+                    .key(format!("user-msg-thread-refs/{id}"))
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(bubble_max_w)
+                    .gap(6.0)
+                    .justify_end()
+                    .flex_wrap();
+                for (idx, tref) in thread_refs.iter().enumerate() {
+                    refs_row = refs_row.child(render_user_thread_ref_chip(id, idx, tref, k));
+                }
+                stack = stack.child(refs_row);
             }
 
             // Hover-revealed timestamp + Copy footer (fixed compact height so hover causes zero reflow).
@@ -1160,9 +1163,7 @@ pub(super) fn render_timeline_item_content(
                         if let Some(body) =
                             lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
                         {
-                            let copy_text =
-                                assistant_citations_to_plain_text(&clean_user_message_text(body));
-                            tx.copy(copy_text);
+                            tx.copy(plain_user_message_text(body));
                             s.mark_message_copied(copy_id.clone());
                         }
                     })
@@ -1170,9 +1171,80 @@ pub(super) fn render_timeline_item_content(
                         if copied { c.success.fg } else { c.text_faint },
                     )),
             );
-            // Beside the bubble, so the hidden footer leaves no empty line under it.
-            let beside = row().shrink().min_w(0.0).gap(4.0).items_end();
-            stack = stack.child(beside.child(meta_row).child(bubble));
+
+            if has_bubble_body {
+                let mut bubble = col()
+                    .key("user-bubble")
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(bubble_max_w)
+                    .px(bubble_px)
+                    .py(bubble_padding(s))
+                    .gap(8.0)
+                    .radius(if is_card { 13.0 } else { 16.0 })
+                    .fill(c.layer_02);
+                if is_card {
+                    bubble = bubble.border(1.0, c.border_weak.alpha(0.55));
+                }
+                let find = FindTerm::for_item(s, id);
+                for (idx, note) in notes.iter().enumerate() {
+                    bubble = bubble.child(sent_line_note(
+                        s,
+                        owner.as_deref(),
+                        (id, idx),
+                        note,
+                        find.as_ref(),
+                        bubble_md_w,
+                        k,
+                    ));
+                }
+                if !segments.is_empty() {
+                    let mut cit_idx = 0usize;
+                    for (seg_idx, seg) in segments.into_iter().enumerate() {
+                        match seg {
+                            UserMessageSegment::Citation(citation) => {
+                                bubble = bubble.child(render_user_citation_embed(
+                                    s,
+                                    owner.as_deref(),
+                                    id,
+                                    cit_idx,
+                                    &citation,
+                                    find.as_ref(),
+                                    bubble_md_w,
+                                    k,
+                                ));
+                                cit_idx += 1;
+                            }
+                            UserMessageSegment::Text(seg_text) => {
+                                if seg_text.trim().is_empty() {
+                                    continue;
+                                }
+                                // Text between quotes has code of its own.
+                                let md_key = if seg_idx == 0 {
+                                    id.clone()
+                                } else {
+                                    format!("{id}-s{seg_idx}")
+                                };
+                                bubble = bubble.child(user_text_or_markdown(
+                                    s,
+                                    owner.as_deref(),
+                                    MarkdownId { item: id, key: &md_key },
+                                    None,
+                                    &seg_text,
+                                    find.as_ref(),
+                                    bubble_md_w,
+                                    k,
+                                ));
+                            }
+                        }
+                    }
+                }
+                // Beside the bubble, so the hidden footer leaves no empty line under it.
+                let beside = row().shrink().min_w(0.0).gap(4.0).items_end();
+                stack = stack.child(beside.child(meta_row).child(bubble));
+            } else {
+                stack = stack.child(meta_row);
+            }
 
             track_timeline_hover(
                 row()

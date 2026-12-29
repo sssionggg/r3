@@ -357,6 +357,44 @@ impl AppState {
             .or_else(|| self.draft_project(None))
     }
 
+    /// Applies lightweight coordination-focused reasoning defaults (`low` / `minimal` / off)
+    /// when launching a new HQ thread so HQ stays fast and responsive instead of inheriting
+    /// `xhigh` coding effort. Explicit user model/effort picks are always respected.
+    fn with_hq_coordination_effort(&self, mut sel: ModelSelection) -> ModelSelection {
+        for desc in self.model_option_descriptors_for_selection(&sel) {
+            let id_lc = desc.id.to_ascii_lowercase();
+            let lbl_lc = desc.label.to_ascii_lowercase();
+            if id_lc.contains("fast") || id_lc.contains("speed") || id_lc.contains("tier") {
+                continue;
+            }
+            let is_reasoning = desc.role.as_deref() == Some("reasoning")
+                || id_lc.contains("reason")
+                || id_lc.contains("effort")
+                || id_lc.contains("think")
+                || id_lc.contains("thought")
+                || lbl_lc.contains("effort")
+                || lbl_lc.contains("thinking");
+            if !is_reasoning {
+                continue;
+            }
+            if desc.kind == "boolean" {
+                sel.set_option_value(&desc.id, serde_json::Value::Bool(false));
+            } else if desc.kind == "select" && !desc.options.is_empty() {
+                let chosen = ["low", "minimal", "none", "off"]
+                    .iter()
+                    .find_map(|pref| {
+                        desc.options
+                            .iter()
+                            .find(|o| o.id.eq_ignore_ascii_case(pref))
+                            .map(|o| o.id.as_str())
+                    })
+                    .unwrap_or(desc.options[0].id.as_str());
+                sel.set_option_value(&desc.id, serde_json::Value::String(chosen.to_owned()));
+            }
+        }
+        sel
+    }
+
     pub fn master_model_selection(&self) -> ModelSelection {
         if let Some(thr) = self.master_thread() {
             return (*thr.model_selection).clone();
@@ -365,7 +403,7 @@ impl AppState {
             return sel.clone();
         }
         if let Some(proj) = self.master_default_project() {
-            return self.preferred_new_thread_model(proj);
+            return self.with_hq_coordination_effort(self.preferred_new_thread_model(proj));
         }
         let base = self
             .persisted
@@ -379,7 +417,7 @@ impl AppState {
             })
             .or_else(|| self.available_models().into_iter().next().map(|(_, sel)| sel))
             .unwrap_or_else(|| ModelSelection::new("claude-code", "claude-sonnet-4-6"));
-        self.resolve_sticky_model_selection(base, None)
+        self.with_hq_coordination_effort(self.resolve_sticky_model_selection(base, None))
     }
 
     pub fn master_interaction_mode(&self) -> &str {
@@ -1093,7 +1131,10 @@ impl AppState {
     }
 
     pub fn attach_thread_to_master(&mut self, thread_id: &str) {
-        if self.is_master_thread(thread_id) || self.draft_threads.contains(thread_id) {
+        if self.is_master_thread(thread_id)
+            || self.home_master_thread_id() == Some(thread_id)
+            || self.draft_threads.contains(thread_id)
+        {
             return;
         }
         let focused = self.master_env_key();
@@ -1151,8 +1192,31 @@ impl AppState {
         tx.focus(key, false);
     }
 
+    fn is_hq_mention_excluded(&self, thr: &ThreadShell) -> bool {
+        let focused_env = self.master_env_key();
+        if self.is_master_on(&focused_env, &thr.id)
+            || self.focused_master_thread_id() == Some(thr.id.as_str())
+            || self.home_master_thread_id() == Some(thr.id.as_str())
+        {
+            return true;
+        }
+        if let super::MasterComposerMode::ReplyThread(ref target) = self.master_feed.composer_mode
+            && super::master_feed::norm_env_id(&target.env_id) == focused_env
+            && target.thread_id == thr.id
+        {
+            return true;
+        }
+        // Hide prior unbound HQ/Master scratch threads (`title == "Master" | "HQ"` under
+        // "No project") so old `/clear`d HQ sessions never clutter `@` mentions.
+        let title = thr.title.trim();
+        let is_no_project = self
+            .project_for(&thr.project_id)
+            .is_none_or(|p| self.is_project_scratch(p) || p.title.eq_ignore_ascii_case("no project"));
+        (title.eq_ignore_ascii_case("master") || title.eq_ignore_ascii_case("hq")) && is_no_project
+    }
+
     pub fn master_mention_candidates(&self) -> Vec<&ThreadShell> {
-        let master_id = self.master_thread_id();
+        let focused_env = self.master_env_key();
         let query = master_at_query(&self.master.input)
             .map(|(_, _, q)| q.trim().to_ascii_lowercase())
             .unwrap_or_default();
@@ -1164,8 +1228,10 @@ impl AppState {
                     && thr.is_listed()
                     && !thr.is_archived()
                     && !self.draft_threads.contains(&thr.id)
-                    && master_id != Some(thr.id.as_str())
-                    && !self.master.attached_threads.iter().any(|(_, id, _)| id == &thr.id)
+                    && !self.is_hq_mention_excluded(thr)
+                    && !self.master.attached_threads.iter().any(|(e, id, _)| {
+                        super::master_feed::norm_env_id(e) == focused_env && id == &thr.id
+                    })
             })
             .filter(|thr| {
                 if query.is_empty() {
@@ -1184,10 +1250,12 @@ impl AppState {
                     0
                 } else if t.is_busy() {
                     1
-                } else if !t.is_settled() {
+                } else if !t.is_settled() && !t.is_snoozed() {
                     2
-                } else {
+                } else if t.is_snoozed() {
                     3
+                } else {
+                    4
                 }
             };
             rank(a)
@@ -2100,18 +2168,15 @@ impl AppState {
         let mut out = String::with_capacity(1024);
         out.push_str(MASTER_CONTEXT_OPEN);
         out.push_str(
-            "\nYou are the user's Master Thread orchestrator inside r3 (a desktop client for T3 Code).\n\
+            "\nYou are the user's HQ coordinator inside r3 (a desktop client for T3 Code).\n\
              The user sees only their own message above; this block is injected automatically by r3.\n\
-             Use T3 Code's orchestration tools (t3_thread_list, t3_thread_read, t3_thread_launch, \
-             t3_thread_send, t3_thread_organize) when asked to open, find, rank, organize, or pass \
-             context between threads.\n\
-             When the user gives you an actionable coding, debugging, review, or investigation task \
-             without asking you to handle it inline, proactively dispatch a new worktree thread via \
-             t3_thread_launch using the matching project and linked environment from context (unless \
-             the target repo is genuinely ambiguous, in which case ask briefly before launching), \
-             and link the launched thread.\n\
-             For ambiguous destructive or consequential requests (merge, archive, delete, reply) without \
-             explicit thread references, name the exact candidate threads and confirm before acting.\n",
+             Your role is fast, lightweight coordination — NOT deep engineering, design analysis, or codebase investigation.\n\
+             - Do NOT read repository files, grep codebases, edit files, or run build/test/shell commands in HQ unless the user explicitly asks you to inspect code here.\n\
+             - Use T3 Code's orchestration tools (t3_thread_list, t3_thread_read, t3_thread_send, t3_thread_launch, t3_thread_organize) to route tasks, pass feedback/context between threads, check status, rank priorities, and settle/archive/organize threads.\n\
+             - When the user references an existing thread (via @ or clearly from context) with feedback, a design/code question, or a follow-up change, route or forward it to that thread via t3_thread_send (or briefly confirm first only if destructive or ambiguous) instead of researching the codebase yourself.\n\
+             - When the user gives you an actionable coding, debugging, design, review, or investigation task without asking you to handle it inline, proactively dispatch a new worktree thread via t3_thread_launch using the matching project and linked environment from context (unless the target repo is genuinely ambiguous, in which case ask briefly before launching), and link the launched thread.\n\
+             - Keep replies brief, direct, and action-oriented (1-4 lines plus clickable thread links).\n\
+             - For ambiguous destructive or consequential requests (merge, archive, delete, reply) without explicit thread references, name the exact candidate threads and confirm before acting.\n",
         );
         let home_env = self.home_master_env_id();
         let env_id = sanitize_master_meta(&home_env);
@@ -3002,7 +3067,9 @@ impl AppState {
             .master
             .pending_model_selection
             .take()
-            .unwrap_or_else(|| self.preferred_new_thread_model(&project));
+            .unwrap_or_else(|| {
+                self.with_hq_coordination_effort(self.preferred_new_thread_model(&project))
+            });
         let runtime_mode = self
             .master
             .pending_runtime_mode

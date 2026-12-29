@@ -341,6 +341,68 @@ fn master_at_mention_filters_and_attaches_thread() {
     assert_eq!(rt.state.master.attached_threads[0].1, "t-mention-target");
 }
 
+#[test]
+fn master_at_mention_excludes_hq_threads_and_differentiates_settled_rows() {
+    let mut state = AppState::new_with_fixtures();
+    state.scratch_workspace_root = Some("/tmp/scratch-mention".to_owned());
+    state.projects.push(ProjectShell {
+        id: "proj-scratch-mention".to_owned(),
+        title: "No project".to_owned(),
+        workspace_root: "/tmp/scratch-mention".to_owned(),
+        ..ProjectShell::default()
+    });
+    // Bound HQ thread + prior unbound Master/HQ scratch threads must never appear in `@` mentions.
+    state.threads.push(test_thread("t-hq-bound", "proj-scratch-mention", "HQ"));
+    state.threads.push(test_thread("t-old-master", "proj-scratch-mention", "Master"));
+    state.threads.push(test_thread("t-old-hq", "proj-scratch-mention", "HQ"));
+    state.set_master_thread("t-hq-bound".to_owned());
+
+    // Legitimate active + settled repo threads with "Master" in their title MUST appear,
+    // with active sorted first and settled differentiated cleanly.
+    let mut t_active = test_thread("t-real-active", "proj-t3code", "Master thread as control center");
+    t_active.updated_at = "2026-12-29T05:00:00Z".to_owned();
+    let mut t_settled = test_thread("t-real-settled", "proj-t3code", "Master Thread orchestration");
+    t_settled.updated_at = "2026-12-29T06:00:00Z".to_owned();
+    t_settled.settled_at = Some("2026-12-29T06:00:00Z".into());
+    state.threads.push(t_active);
+    state.threads.push(t_settled);
+
+    let mut rt = sized(state, 1280.0, 800.0);
+    rt.update(|s, tx| {
+        s.open_master_chatbox();
+        s.master.input = crate::composer_md::new_edit("@Master");
+        s.master_input_changed(tx);
+    });
+    settle_frames(&mut rt, 2);
+
+    let ids: Vec<String> = rt
+        .state
+        .master_mention_candidates()
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect();
+    assert_eq!(ids, vec!["t-real-active".to_owned(), "t-real-settled".to_owned()]);
+    assert!(rt.find("master-mention/t-hq-bound").is_none());
+    assert!(rt.find("master-mention/t-old-master").is_none());
+    assert!(rt.find("master-mention/t-old-hq").is_none());
+    assert!(rt.find("master-mention-section-div/settled").is_some());
+    assert!(rt.find("master-mention-state/t-real-settled").is_some());
+    assert!(rt.find("master-mention-state/t-real-active").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Searching `@HQ` must also exclude both bound and prior unbound HQ scratch threads.
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("@HQ");
+        s.master_input_changed(tx);
+    });
+    assert!(
+        rt.state
+            .master_mention_candidates()
+            .iter()
+            .all(|t| t.id != "t-hq-bound" && t.id != "t-old-hq")
+    );
+}
+
 fn real_main_runtime(state: AppState, w: f32, h: f32) -> Runtime<AppState> {
     let mut rt = sized(state, w, h);
     rt.set_window_key(Some("main"));

@@ -26,12 +26,12 @@ use crate::ui::composer::{
     render_run_stop, round_action_icon_btn, side_chat_model_picker_popover, typing_card,
 };
 use crate::ui::theme::{
-    Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
-    ICON_FILE, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE, ICON_PAPERCLIP, ICON_PLUS, ICON_PR,
-    ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE, TabStop as _, centered_status,
-    close_icon_btn, elevate_floating, elevate_overlay, h_hairline, h_rule, icon_tile,
-    icon_tooltip, is_dark, loading_spinner, meta_medium_font, neutral_selection_fill, pressable,
-    scroll_pane, selection_fill, status_dot, voice_listening_pill,
+    Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    ICON_COMPOSE, ICON_FILE, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE, ICON_PAPERCLIP, ICON_PLUS,
+    ICON_PR, ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE, TabStop as _,
+    centered_status, close_icon_btn, elevate_floating, elevate_overlay, h_hairline, h_rule,
+    icon_tile, icon_tooltip, is_dark, loading_spinner, meta_medium_font, neutral_selection_fill,
+    pressable, scroll_pane, selection_fill, status_dot, voice_listening_pill,
 };
 use crate::ui::timeline;
 
@@ -68,54 +68,77 @@ fn attached_chips_strip(s: &AppState, can_operate: bool, k: &Kit) -> Option<El> 
         return None;
     }
     let c = &k.c;
-    let mut strip = row()
-        .key("master-attachments")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .scroll_x()
-        .scroll_x_wheel(true)
-        .scroll_edge_fade(SCROLL_FADE);
-    for (env, tid, title) in &s.master.attached_threads {
-        let rm_env = env.clone();
-        let rm_id = tid.clone();
-        let chip = row()
-            .key(format!("master-attach/{env}/{tid}"))
-            .h(22.0)
-            .pl(7.0)
-            .pr(4.0)
-            .gap(4.0)
-            .radius(6.0)
+    let mut container = col().key("master-attachments").w_full().gap(6.0);
+
+    // Keep tall image/file thumbnails on their own horizontal strip so compact thread pills never
+    // float awkwardly in mid-air next to 64px screenshot tiles.
+    if !s.master.attachments.is_empty() {
+        let mut media_row = row()
+            .key("master-attachments-files")
+            .w_full()
+            .gap(6.0)
             .center_y()
-            .shrink_by(0.0)
-            .fill(c.bg_accent.alpha(0.12))
-            .border(1.0, c.bg_accent.alpha(0.32))
-            .child(
-                text(format!("@{title}"))
-                    .max_w(168.0)
-                    .font(k.ty.small_medium)
-                    .color(c.text_accent)
-                    .truncate(),
-            )
-            .child(
-                close_icon_btn(16.0, "Remove referenced thread", k)
-                    .key(format!("master-attach-rm/{env}/{tid}"))
-                    .on_press(move |s: &mut AppState| {
-                        s.remove_master_attachment_in_env(&rm_env, &rm_id);
-                    }),
-            );
-        strip = strip.child(chip);
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE);
+        for att in &s.master.attachments {
+            media_row = media_row.child(render_attachment_chip(
+                att,
+                can_operate,
+                Some(MASTER_ATTACHMENT_TARGET),
+                k,
+            ));
+        }
+        media_row = media_row.child(el().grow(1.0));
+        container = container.child(media_row);
     }
-    for att in &s.master.attachments {
-        strip = strip.child(render_attachment_chip(
-            att,
-            can_operate,
-            Some(MASTER_ATTACHMENT_TARGET),
-            k,
-        ));
+
+    if !s.master.attached_threads.is_empty() {
+        let mut threads_row = row()
+            .key("master-attachments-threads")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .scroll_x()
+            .scroll_x_wheel(true)
+            .scroll_edge_fade(SCROLL_FADE);
+        for (env, tid, title) in &s.master.attached_threads {
+            let rm_env = env.clone();
+            let rm_id = tid.clone();
+            let chip = row()
+                .key(format!("master-attach/{env}/{tid}"))
+                .h(26.0)
+                .pl(8.0)
+                .pr(4.0)
+                .gap(5.0)
+                .radius(7.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .child(icon(&ICON_COMPOSE, 12.0).color(c.bg_accent))
+                .child(
+                    text(title.clone())
+                        .max_w(220.0)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(
+                    close_icon_btn(16.0, "Remove referenced thread", k)
+                        .key(format!("master-attach-rm/{env}/{tid}"))
+                        .hover_fill(c.layer_03)
+                        .on_press(move |s: &mut AppState| {
+                            s.remove_master_attachment_in_env(&rm_env, &rm_id);
+                        }),
+                );
+            threads_row = threads_row.child(chip);
+        }
+        threads_row = threads_row.child(el().grow(1.0));
+        container = container.child(threads_row);
     }
-    strip = strip.child(el().grow(1.0));
-    Some(strip)
+
+    Some(container)
 }
 
 /// Floating command / skill / PR autocomplete popover directly above the Master composer card
@@ -316,20 +339,69 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                 .color(c.text_muted),
         );
     } else {
+        let has_active = candidates
+            .iter()
+            .any(|t| !t.is_settled() && !t.is_snoozed());
+        let has_snoozed = candidates.iter().any(|t| t.is_snoozed());
+        let mut inserted_settled_div = false;
         let mut rows = col().w_full().gap(2.0);
         for (idx, thr) in candidates.into_iter().enumerate() {
+            let settled = thr.is_settled();
+            let snoozed = thr.is_snoozed();
+            let inactive = settled || snoozed;
+            if has_active && inactive && !inserted_settled_div {
+                inserted_settled_div = true;
+                let section_lbl = if has_snoozed {
+                    "Settled & snoozed"
+                } else {
+                    "Settled"
+                };
+                rows = rows.child(
+                    row()
+                        .key("master-mention-section-div/settled")
+                        .w_full()
+                        .px(6.0)
+                        .pt(4.0)
+                        .pb(2.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(section_lbl)
+                                .font(k.ty.small_medium)
+                                .color(c.text_faint)
+                                .nowrap(),
+                        )
+                        .child(
+                            h_hairline(k)
+                                .key("master-mention-section-line-div/settled")
+                                .grow(1.0),
+                        ),
+                );
+            }
+
             let tid = thr.id.clone();
             let title = single_line_title(&thr.title);
             let proj = s
                 .project_for(&thr.project_id)
                 .map(|p| p.title.as_str())
                 .unwrap_or("No project");
-            let dot_col = if thr.needs_attention() {
-                c.warning.fg
+            let leading = if settled {
+                icon(&ICON_CHECK, 10.5).color(c.text_faint)
+            } else if snoozed {
+                status_dot(c.text_faint)
+            } else if thr.needs_attention() {
+                status_dot(c.warning.fg)
             } else if thr.is_busy() {
-                c.text_accent
+                status_dot(c.text_accent)
             } else {
-                c.success.fg
+                status_dot(c.success.fg)
+            };
+            let state_badge = if settled {
+                Some("Settled")
+            } else if snoozed {
+                Some("Snoozed")
+            } else {
+                None
             };
             let active = idx == selected;
             let row_el = row()
@@ -352,16 +424,31 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.pick_master_mention(&tid, tx);
                 })
-                .child(status_dot(dot_col))
+                .child(leading)
                 .child(
                     text(title)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
+                        .font(if inactive {
+                            k.ty.small
+                        } else {
+                            k.ty.small_medium
+                        })
+                        .color(if inactive { c.text_muted } else { c.text_base })
                         .truncate(),
                 )
+                .children(state_badge.map(|lbl| {
+                    row()
+                        .key(format!("master-mention-state/{}", thr.id))
+                        .h(18.0)
+                        .px(5.0)
+                        .radius(4.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .fill(c.layer_02)
+                        .child(text(lbl).font(k.ty.small).color(c.text_faint).nowrap())
+                }))
                 .child(
                     text(proj.to_owned())
                         .max_w(90.0)
@@ -372,7 +459,7 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
             rows = rows.child(row_el);
         }
         list = list.child(
-            rows.max_h(168.0)
+            rows.max_h(220.0)
                 .scroll(ScrollSpec { stick_bottom: false }),
         );
     }
@@ -556,14 +643,25 @@ pub(crate) fn master_composer_area(
     let input_k = flush_textarea_kit(k);
     let input_decos = crate::composer_md::composer_decorations(&s.master.input, &input_k);
     let input_strikes = input_decos.strikes;
+    let placeholder = match &s.master_feed.composer_mode {
+        crate::app::MasterComposerMode::ReplyThread(target) => {
+            format!("Reply directly to {}…", target.title)
+        }
+        crate::app::MasterComposerMode::NewWork(_) => {
+            "New work thread prompt… (↩ background, ⌘↩ open)".to_owned()
+        }
+        crate::app::MasterComposerMode::Master => {
+            if plan_mode {
+                "Describe what you want to plan…".to_owned()
+            } else {
+                "Ask HQ… @ threads, # PRs, $ skills, / commands".to_owned()
+            }
+        }
+    };
     let input = TextArea::new(&s.master.input)
         .plain()
         .width(None)
-        .placeholder(if plan_mode {
-            "Describe what you want to plan…"
-        } else {
-            "Ask HQ… @ threads, # PRs, $ skills, / commands"
-        })
+        .placeholder(placeholder)
         .auto_grow(1, 7)
         .max_height(180.0)
         .scroll_bar(true)
@@ -1293,7 +1391,7 @@ pub fn mount_master_chatbox(
             }
         } else {
             pill = pill.child(
-                text("Master")
+                text("HQ")
                     .font(k.ty.ui_medium)
                     .color(c.text_strong)
                     .nowrap(),
@@ -1378,7 +1476,7 @@ pub fn mount_master_chatbox(
             .on_press(|s: &mut AppState| s.toggle_master_switch_menu())
             .child(title_badge)
             .child(
-                text("Master")
+                text("HQ")
                     .font(k.ty.ui_medium)
                     .color(c.text_strong)
                     .nowrap(),
@@ -1394,7 +1492,7 @@ pub fn mount_master_chatbox(
             .shrink_by(0.0)
             .child(title_badge)
             .child(
-                text("Master")
+                text("HQ")
                     .font(k.ty.ui_medium)
                     .color(c.text_strong)
                     .nowrap(),
