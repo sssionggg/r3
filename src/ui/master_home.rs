@@ -2739,6 +2739,7 @@ fn render_master_sheet_overlay(
     s: &AppState,
     slots: &[NeedsYouSlot],
     stage_w: f32,
+    in_popout: bool,
     k: &Kit,
 ) -> Option<El> {
     let stack = &s.master_feed.sheet_stack;
@@ -2847,7 +2848,8 @@ fn render_master_sheet_overlay(
         }
     };
 
-    let sheet_inner = render_top_sheet_contents(s, top, slots, depth, back_label, sheet_w, k);
+    let sheet_inner =
+        render_top_sheet_contents(s, top, slots, depth, back_label, sheet_w, in_popout, k);
     let top_sheet = elevate_overlay(
         col()
             .key("master-sheet-top")
@@ -2864,6 +2866,7 @@ fn render_master_sheet_overlay(
     Some(overlay.child(top_sheet))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_top_sheet_contents(
     s: &AppState,
     top: &MasterSheetLayer,
@@ -2871,6 +2874,7 @@ fn render_top_sheet_contents(
     depth: usize,
     back_label: String,
     sheet_w: f32,
+    in_popout: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -3122,6 +3126,24 @@ fn render_top_sheet_contents(
                     );
             }
 
+            let is_settled = thr.is_some_and(ThreadShell::is_settled);
+            let settle_label = if depth == 1 && has_next {
+                "✓ Settle & Next"
+            } else {
+                "✓ Settle"
+            };
+            if !is_settled {
+                header = header.child(
+                    small_button(
+                        "master-sheet-settle-next",
+                        settle_label,
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| s.settle_and_advance_master_sheet())
+                    .build(k),
+                );
+            }
+
             header = header
                 .child(
                     small_button("master-sheet-ask", "Ask Master", ButtonVariant::Outline)
@@ -3146,9 +3168,32 @@ fn render_top_sheet_contents(
                         .build(k),
                 );
 
-            // If this stacked thread has a pending approval/question/plan, surface its verified
-            // inline card right at the top of the sheet body.
             let focused_env = norm_env_id(&s.environment.environment_id);
+            let use_native_thread = !in_popout
+                && focused_env == cur_env
+                && s.selected_thread.as_deref() == Some(thread_id.as_str());
+
+            // Focused-server threads render the 100% REAL native r3 `timeline::chat_workspace`
+            // (full Markdown, syntax highlighting, tool calls, reasoning, inline approvals, and
+            // full native composer) or `diff_view::diff_workspace` — zero custom thread view!
+            if use_native_thread {
+                let native_body = if is_diff {
+                    crate::ui::diff_view::diff_workspace(s, k)
+                } else {
+                    timeline::chat_workspace(s, sheet_w, false, k)
+                };
+                return col()
+                    .key(format!("master-sheet/{env_id}/{thread_id}"))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(header)
+                    .child(h_hairline(k).key("master-sheet-header-div"))
+                    .child(native_body);
+            }
+
+            // Remote-server (or HUD popout) threads still use native r3 timeline Markdown/tool
+            // rendering via `append_timeline_items_plain` + direct reply composer (never raw text).
             let sheet_attention: Vec<&AttentionItem> = slots
                 .iter()
                 .filter_map(|sl| match sl {
@@ -3164,8 +3209,7 @@ fn render_top_sheet_contents(
 
             let body_w = (sheet_w - 32.0).max(240.0);
             let content = if is_diff {
-                let is_focused = focused_env == cur_env;
-                let diff_raw = is_focused
+                let diff_raw = (focused_env == cur_env)
                     .then(|| s.thread_diffs.get(thread_id))
                     .flatten();
                 let mut dcol = col()
@@ -3197,14 +3241,10 @@ fn render_top_sheet_contents(
                     );
                 } else {
                     dcol = dcol.child(
-                        text(if is_focused {
-                            "Loading diff…"
-                        } else {
-                            "Diff preview is available after opening this remote thread."
-                        })
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap(),
+                        text("Diff view is available after opening this remote thread.")
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .wrap(),
                     );
                 }
                 scroll_pane(
@@ -3215,7 +3255,6 @@ fn render_top_sheet_contents(
                 )
             } else {
                 let items = s.timeline_slice_in_env(env_id, thread_id);
-                let is_focused = focused_env == cur_env;
                 let body = if items.is_empty() {
                     let loading = s
                         .master_feed
@@ -3232,66 +3271,19 @@ fn render_top_sheet_contents(
                         None,
                         k,
                     )
-                } else if is_focused && s.timelines.contains_key(thread_id) {
-                    timeline::peek_turns(
-                        s,
-                        thread_id,
-                        items,
-                        "master-sheet-scroll",
-                        body_w,
-                        k,
-                    )
                 } else {
-                    let mut msgs = col().w_full().gap(10.0);
-                    for item in items.iter().rev().take(20).rev() {
-                        match item {
-                            TimelineItem::UserMessage { text: body, .. } => {
-                                msgs = msgs.child(
-                                    col()
-                                        .w_full()
-                                        .px(11.0)
-                                        .py(9.0)
-                                        .radius(k.radius.md)
-                                        .fill(c.layer_02)
-                                        .child(
-                                            text(body.clone())
-                                                .font(k.ty.ui)
-                                                .color(c.text_strong)
-                                                .wrap_anywhere()
-                                                .selectable(true),
-                                        ),
-                                );
-                            }
-                            TimelineItem::AssistantMessage { text: body, .. }
-                                if !body.trim().is_empty() =>
-                            {
-                                msgs = msgs.child(
-                                    col()
-                                        .w_full()
-                                        .px(11.0)
-                                        .py(9.0)
-                                        .radius(k.radius.md)
-                                        .fill(c.layer_01)
-                                        .border(1.0, c.border_weak)
-                                        .child(
-                                            text(body.clone())
-                                                .font(k.ty.ui)
-                                                .color(c.text_base)
-                                                .wrap_anywhere()
-                                                .selectable(true),
-                                        ),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    msgs
+                    let chat_k = timeline::chat_kit(s, k);
+                    let feed = col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(timeline::message_gap(s).min(10.0));
+                    timeline::append_timeline_items_plain(feed, s, items, thr, body_w, &chat_k)
                 };
                 let mut scroll_col = col()
                     .key("master-sheet-scroll")
                     .w_full()
-                    .px(14.0)
-                    .py(12.0)
+                    .px(16.0)
+                    .py(14.0)
                     .gap(10.0)
                     .scroll(ScrollSpec { stick_bottom: true })
                     .scroll_anchor();
@@ -3302,7 +3294,6 @@ fn render_top_sheet_contents(
                 scroll_pane("master-sheet-scroll-area", "master-sheet-scroll", scroll_col, k)
             };
 
-            // Dedicated direct reply composer owned exclusively by this stacked thread sheet.
             let input_k = flush_textarea_kit(k);
             let reply_area = TextArea::new(&top.reply_input)
                 .plain()
@@ -3327,12 +3318,6 @@ fn render_top_sheet_contents(
                 .key("master-sheet-reply-input");
 
             let can_send = !top.reply_input.text.trim().is_empty() && s.can_operate_in_env(env_id);
-            let is_settled = thr.is_some_and(ThreadShell::is_settled);
-            let settle_label = if depth == 1 && has_next {
-                "✓ Settle & Next"
-            } else {
-                "✓ Settle"
-            };
 
             let composer_row = row()
                 .key("master-sheet-reply-composer")
@@ -3366,15 +3351,6 @@ fn render_top_sheet_contents(
                             s.master_feed.bump();
                         }
                     })
-                    .build(k)
-                }))
-                .children((!is_settled).then(|| {
-                    small_button(
-                        "master-sheet-settle-next",
-                        settle_label,
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| s.settle_and_advance_master_sheet())
                     .build(k)
                 }))
                 .child(
@@ -3707,7 +3683,7 @@ pub fn master_home_workspace(
         .grow(1.0)
         .min_h(0.0)
         .child(base_col)
-        .children(render_master_sheet_overlay(s, &slots, stage_w, k));
+        .children(render_master_sheet_overlay(s, &slots, stage_w, in_popout, k));
 
     col()
         .key(if in_popout {

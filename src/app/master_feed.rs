@@ -1421,9 +1421,25 @@ impl AppState {
         }
     }
 
+    /// Returns whether the topmost Master Slide-Over Sheet is currently showing a native
+    /// focused-server thread (`timeline::chat_workspace` / `diff_view::diff_workspace`).
+    pub fn is_master_focused_thread_sheet_open(&self) -> bool {
+        self.is_master_page_active()
+            && self.master_top_sheet_thread().is_some_and(|(env, tid)| {
+                norm_env_id(env) == norm_env_id(&self.environment.environment_id)
+                    && self.selected_thread.as_deref() == Some(tid)
+            })
+    }
+
     fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused && self.thread_by_id(thread_id).is_some() {
+            // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
+            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`.
+            self.load_thread_for_master_sheet(thread_id.to_owned());
+        }
         if show_diff
-            && norm_env_id(&self.environment.environment_id) == env
+            && is_focused
             && !self.thread_diffs.contains_key(thread_id)
         {
             let cwd = self.thread_by_id(thread_id).and_then(|t| {
@@ -1444,8 +1460,25 @@ impl AppState {
                 last_turn: 0,
             });
         }
-        if self.timeline_slice_in_env(env, thread_id).is_empty() {
+        if !is_focused && self.timeline_slice_in_env(env, thread_id).is_empty() {
             self.enqueue_master_waiting_prefetch(env, thread_id);
+        }
+    }
+
+    fn sync_top_master_sheet_native_thread(&mut self) {
+        if let Some((env, tid, show_diff)) = self.master_feed.sheet_stack.last().and_then(|layer| {
+            match &layer.kind {
+                MasterSheetKind::Thread {
+                    env_id,
+                    thread_id,
+                    show_diff,
+                } => Some((env_id.clone(), thread_id.clone(), *show_diff)),
+                MasterSheetKind::Recap => None,
+            }
+        }) {
+            self.hydrate_master_sheet_target(&env, &tid, show_diff);
+        } else {
+            self.composer.focused = false;
         }
     }
 
@@ -1545,6 +1578,7 @@ impl AppState {
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
         if self.master_feed.sheet_stack.pop().is_some() {
+            self.sync_top_master_sheet_native_thread();
             self.master_feed.bump();
             true
         } else {
@@ -1556,6 +1590,7 @@ impl AppState {
     pub fn pop_master_sheet_to(&mut self, keep_len: usize) {
         if self.master_feed.sheet_stack.len() > keep_len {
             self.master_feed.sheet_stack.truncate(keep_len);
+            self.sync_top_master_sheet_native_thread();
             self.master_feed.bump();
         }
     }
@@ -1564,6 +1599,7 @@ impl AppState {
     pub fn close_all_master_sheets(&mut self) {
         if !self.master_feed.sheet_stack.is_empty() {
             self.master_feed.sheet_stack.clear();
+            self.composer.focused = false;
             self.master_feed.bump();
         }
     }
@@ -1746,10 +1782,15 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
                 if top_pair.is_some() {
-                    if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                        top.reply_input.focused = true;
+                    if self.is_master_focused_thread_sheet_open() {
+                        self.composer.focused = true;
+                        tx.focus("composer-input", false);
+                    } else {
+                        if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                            top.reply_input.focused = true;
+                        }
+                        tx.focus("master-sheet-reply-input", false);
                     }
-                    tx.focus("master-sheet-reply-input", false);
                     return true;
                 }
                 false

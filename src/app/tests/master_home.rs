@@ -958,7 +958,12 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     settle_frames(&mut rt, 2);
     assert!(rt.find("master-sheet-stack").is_some());
     assert!(rt.find("master-sheet-top").is_some());
-    assert!(rt.find("master-sheet-reply-input").is_some());
+    assert!(
+        rt.find("composer-input").is_some(),
+        "Focused-server Slide-Over Sheet must embed the real native r3 thread (`chat_workspace` + native composer)"
+    );
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-f2"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
         Some(("env-home", "t-f2"))

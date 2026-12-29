@@ -1157,6 +1157,17 @@ impl AppState {
     }
 
     pub fn select_thread(&mut self, thread_id: String) {
+        self.select_thread_inner(thread_id, true);
+    }
+
+    /// Loads and subscribes `thread_id` into the native Chat/Diff state (`selected_thread`,
+    /// `timelines`, `composer`, `thread_diffs`) without leaving `WorkspaceTab::Master`, so the
+    /// Master Slide-Over Sheet renders the real native `timeline::chat_workspace` & `diff_workspace`.
+    pub(crate) fn load_thread_for_master_sheet(&mut self, thread_id: String) {
+        self.select_thread_inner(thread_id, false);
+    }
+
+    fn select_thread_inner(&mut self, thread_id: String, switch_to_chat_tab: bool) {
         if self.is_master_thread(&thread_id) {
             // Single active Master surface: opening Master in main closes the docked chatbox.
             self.master.open = false;
@@ -1177,12 +1188,37 @@ impl AppState {
             self.threads.push(hit.clone());
         }
         let was_other_tab = self.active_tab != WorkspaceTab::Chat;
-        self.active_tab = WorkspaceTab::Chat;
+        if switch_to_chat_tab {
+            self.active_tab = WorkspaceTab::Chat;
+        } else {
+            self.master.input.focused = false;
+        }
         if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
-            if was_other_tab {
-                self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id));
+            if switch_to_chat_tab {
+                if was_other_tab {
+                    self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id));
+                }
+                self.request_focus_composer();
+            } else {
+                // Ensure the thread's timeline is hydrated/subscribed even if cold-trimmed while on Master.
+                let is_local_draft = self.draft_threads.contains(&thread_id);
+                if !is_local_draft && !self.timelines.contains_key(&thread_id) {
+                    let cached_seq = self.try_hydrate_thread_from_cache(&thread_id);
+                    if self.connection.is_live() {
+                        if !self.timelines.contains_key(&thread_id) {
+                            self.loading_threads.insert(thread_id.clone());
+                        }
+                        self.send_live(if let Some(after_sequence) = cached_seq {
+                            ClientCommand::SelectThreadWithCursor {
+                                thread_id,
+                                after_sequence: Some(after_sequence),
+                            }
+                        } else {
+                            ClientCommand::SelectThread(thread_id)
+                        });
+                    }
+                }
             }
-            self.request_focus_composer();
             return;
         }
         self.close_thread_card_popover();
@@ -1214,7 +1250,9 @@ impl AppState {
         self.composer_menu_index = 0;
         self.composer_menu_dismissed_text = None;
 
-        self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id.clone()));
+        if switch_to_chat_tab {
+            self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id.clone()));
+        }
         self.selected_thread = Some(thread_id.clone());
         self.clear_active_tooltip();
         self.dismiss_pr_link_hover_card();
@@ -1273,7 +1311,9 @@ impl AppState {
         }
         self.sync_worktree_setup_subscription(&thread_id);
         self.sync_prompt_suggestion_subscription();
-        self.request_focus_composer();
+        if switch_to_chat_tab {
+            self.request_focus_composer();
+        }
         self.sync_right_panel_pane();
         self.item_details.clear_in_diff();
         self.mark_diff_dirty();

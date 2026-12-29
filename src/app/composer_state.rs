@@ -1497,7 +1497,10 @@ impl AppState {
                 tx.focus(format!("side-chat-input/{tid}"), false);
             }
             _ => {
-                if self.active_tab == WorkspaceTab::Chat && !self.is_right_panel_maximized() {
+                if (self.active_tab == WorkspaceTab::Chat
+                    || self.is_master_focused_thread_sheet_open())
+                    && !self.is_right_panel_maximized()
+                {
                     self.composer.focused = true;
                     tx.focus("composer-input", false);
                 }
@@ -1670,7 +1673,8 @@ impl AppState {
     }
 
     pub fn is_any_text_input_focused(&self) -> bool {
-        let on_chat = self.active_tab == WorkspaceTab::Chat;
+        let on_chat =
+            self.active_tab == WorkspaceTab::Chat || self.is_master_focused_thread_sheet_open();
         let on_prs = self.active_tab == WorkspaceTab::PullRequests;
         (on_chat && self.composer.focused)
             || self.citation_editor.is_some()

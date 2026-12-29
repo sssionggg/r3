@@ -2475,31 +2475,6 @@ pub(super) fn popout_turns(
     feed_w: f32,
     k: &Kit,
 ) -> El {
-    popout_turns_inner(s, thread_id, items, scroll_key, feed_w, false, k)
-}
-
-/// Restricted variant of `popout_turns` for Master Peek (never mounts inline secret inputs and
-/// namespaces turn keys to avoid colliding with Master's own stream).
-pub(super) fn peek_turns(
-    s: &AppState,
-    thread_id: &str,
-    items: &[TimelineItem],
-    scroll_key: &str,
-    feed_w: f32,
-    k: &Kit,
-) -> El {
-    popout_turns_inner(s, thread_id, items, scroll_key, feed_w, true, k)
-}
-
-fn popout_turns_inner(
-    s: &AppState,
-    thread_id: &str,
-    items: &[TimelineItem],
-    scroll_key: &str,
-    feed_w: f32,
-    restricted: bool,
-    k: &Kit,
-) -> El {
     let items_struct_rev = s.timelines.get(thread_id).map(|v| {
         if v.last()
             .is_some_and(|it| !matches!(it, TimelineItem::UserMessage { .. }))
@@ -2518,7 +2493,7 @@ fn popout_turns_inner(
         Some(thread_id),
         scroll_key.to_owned(),
         feed_w,
-        restricted,
+        false,
         chat_kit(s, k),
     )
 }
