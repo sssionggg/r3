@@ -590,6 +590,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_done_open: bool,
     pr_page_load_wait: Option<f64>,
     pr_page_load_at: Option<f64>,
+    pub(crate) pr_hover_prefetch_pending: Option<(Option<String>, String)>,
+    pub(crate) pr_hover_prefetch_at: Option<f64>,
     pub pr_page_invalidating: bool,
     pub pr_detail_invalidating: bool,
     pub pr_page_detail_refresh_key: Option<String>,
@@ -1003,6 +1005,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub prs_scroll_restore_guard: Rc<RefCell<Option<usize>>>,
     pub pending_restore_prs_scroll: Option<(usize, f32)>,
     pub pr_last_refreshed_at: Option<Instant>,
+    pub pr_done_last_refreshed_at: Option<Instant>,
+    pub prs_loaded_once: bool,
+    pub issue_last_refreshed_at: Option<Instant>,
+    pub issues_loaded_once: bool,
+    pub issue_detail_loaded_at: HashMap<String, Instant>,
+    pub(crate) last_user_activity_at: Instant = Instant::now(),
     pub pr_follow: pr_follow::PullRequestFollow,
     /// Tracks active PR quick-fix/review fork threads (`(repo_lower, pr_number) -> thread_id`)
     /// so PR views link straight to the opened fork instead of re-suggesting the quick fix.
@@ -1079,6 +1087,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_refresh_epoch_started: u64,
     pub pr_refresh_expected_batches: usize,
     pub pr_refresh_received_batches: usize,
+    pub pr_refresh_includes_done: bool = true,
     pub pr_refresh_seen_keys: HashSet<(String, u64)>,
     /// Why some of the last refresh could not load.
     pub pr_refresh_error: Option<String>,
@@ -2233,6 +2242,14 @@ impl AppState {
         self.diff_load = DiffLoad::Settled;
         self.pull_requests.clear();
         self.issues.clear();
+        self.pr_last_refreshed_at = None;
+        self.pr_done_last_refreshed_at = None;
+        self.prs_loaded_once = false;
+        self.issue_last_refreshed_at = None;
+        self.issues_loaded_once = false;
+        self.issue_detail_loaded_at.clear();
+        self.pr_hover_prefetch_pending = None;
+        self.pr_hover_prefetch_at = None;
         self.reset_pr_refreshes();
         self.pr_follow = Default::default();
         self.reset_automations(same_environment);
@@ -3065,9 +3082,14 @@ impl AppState {
         let _ = rune::taskbar::set_app_badge(target);
     }
 
+    pub fn note_user_activity(&mut self) {
+        self.last_user_activity_at = Instant::now();
+    }
+
     pub fn handle_window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         if focused {
+            self.last_user_activity_at = Instant::now();
             self.main_window_hidden = false;
             self.see_threads_on_screen();
             // The user may have been in System Settings.
@@ -3121,6 +3143,7 @@ impl AppState {
     pub fn handle_reopen(&mut self, has_visible: bool, tx: &mut rune::Tx) -> bool {
         let was_hidden = std::mem::take(&mut self.main_window_hidden);
         self.window_focused = true;
+        self.last_user_activity_at = Instant::now();
         self.sync_dock_badge();
         if has_visible && !was_hidden {
             tx.focus_window("main");

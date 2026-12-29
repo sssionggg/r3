@@ -426,9 +426,16 @@ pub struct OpenPullRequestView {
     pub stack_error: Option<String>,
     pub error: Option<String>,
     pub detail: Option<PullRequestDetail>,
+    pub detail_loaded_at: Option<Instant>,
     pub stack: Option<PullRequestStack>,
     pub activity: Option<PullRequestActivity>,
+    pub activity_loaded_at: Option<Instant>,
     pub activity_error: Option<String>,
+    /// Marked when `PullRequestsChanged` or an explicit action invalidated cached detail.
+    pub invalidated: bool,
+    /// `true` while this cached view only came from a passive hover prefetch (suppresses eager
+    /// `pullRequests.stack` RPCs until the user opens the PR or an action rechecks it).
+    pub prefetched_only: bool,
     /// How many of the comments show before "Show more".
     pub comments_shown: usize,
     pub diff: Option<PrDiffMeta>,
@@ -486,9 +493,13 @@ impl OpenPullRequestView {
             stack_error: None,
             error: None,
             detail: None,
+            detail_loaded_at: None,
             stack: None,
             activity: None,
+            activity_loaded_at: None,
             activity_error: None,
+            invalidated: false,
+            prefetched_only: false,
             comments_shown: Self::COMMENTS_PAGE,
             diff: None,
             diff_error: None,

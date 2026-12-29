@@ -2125,3 +2125,216 @@ fn unified_prs_and_issues_merge_dedup_filter_by_server_and_route_rpcs() {
         "starting a thread from a pooled issue should focus its owning environment"
     );
 }
+
+#[test]
+fn multi_env_deduplicates_shared_repos_and_scopes_pr_change_events() {
+    use crate::protocol::{PullRequestRefresh, RepositoryIdentity};
+
+    let (mut rt, local_sent) = two_live_environments();
+
+    let repo_id = |key: &str| {
+        Some(Box::new(RepositoryIdentity {
+            canonical_key: key.to_owned(),
+            provider: Some("github".to_owned()),
+        }))
+    };
+
+    // Give LOCAL two repos (acme/shared + acme/local) and STUDIO two repos (acme/shared +
+    // acme/studio). In "All servers" mode, LOCAL owns acme/shared so STUDIO only queries
+    // acme/studio for PRs and excludes p-studio-shared for issues.
+    rt.update(|s, _| {
+        s.projects = vec![
+            ProjectShell {
+                id: "p-local-shared".to_owned(),
+                title: "shared".to_owned(),
+                workspace_root: "/work/shared".to_owned(),
+                repository_identity: repo_id("github.com/acme/shared"),
+                ..Default::default()
+            },
+            ProjectShell {
+                id: "p-local-only".to_owned(),
+                title: "local-only".to_owned(),
+                workspace_root: "/work/local-only".to_owned(),
+                repository_identity: repo_id("github.com/acme/local"),
+                ..Default::default()
+            },
+        ]
+        .into();
+        if let Some(studio) = s.other_servers.get_mut_pub(STUDIO_ID) {
+            studio.projects = vec![
+                ProjectShell {
+                    id: "p-studio-shared".to_owned(),
+                    title: "shared".to_owned(),
+                    workspace_root: "/studio/shared".to_owned(),
+                    repository_identity: repo_id("github.com/ACME/SHARED"),
+                    ..Default::default()
+                },
+                ProjectShell {
+                    id: "p-studio-only".to_owned(),
+                    title: "studio-only".to_owned(),
+                    workspace_root: "/studio/only".to_owned(),
+                    repository_identity: repo_id("github.com/acme/studio"),
+                    ..Default::default()
+                },
+            ];
+        }
+        s.active_tab = WorkspaceTab::PullRequests;
+        s.pr_issues_subtab = 0;
+        s.pr_filter_env_id = None;
+    });
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+
+    rt.update(|s, _| s.refresh_prs_and_issues());
+    let local_cmds = commands(&local_sent);
+    let studio_cmds = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+
+    // Every PR list batch uses limit 99 (so server delta cache stays enabled).
+    let local_pr_loads: Vec<_> = local_cmds
+        .iter()
+        .filter_map(|c| match c {
+            ClientCommand::LoadPullRequests {
+                state,
+                project_ids,
+                limit,
+                ..
+            } => Some((state.as_str(), project_ids.clone(), *limit)),
+            _ => None,
+        })
+        .collect();
+    let studio_pr_loads: Vec<_> = studio_cmds
+        .iter()
+        .filter_map(|c| match c {
+            ClientCommand::LoadPullRequests {
+                state,
+                project_ids,
+                limit,
+                ..
+            } => Some((state.as_str(), project_ids.clone(), *limit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(local_pr_loads.len(), 3);
+    assert!(local_pr_loads.iter().all(|(_, ids, lim)| {
+        *lim == 99 && ids == &vec!["p-local-shared".to_owned(), "p-local-only".to_owned()]
+    }));
+    assert_eq!(studio_pr_loads.len(), 3);
+    assert!(
+        studio_pr_loads
+            .iter()
+            .all(|(_, ids, lim)| *lim == 99 && ids == &vec!["p-studio-only".to_owned()]),
+        "STUDIO must skip shared repo already owned by LOCAL: {studio_pr_loads:?}"
+    );
+    // First PR-page refresh pre-warms unloaded issues once (with cross-env dedup), and a second
+    // PR-subtab refresh sends 0 LoadIssues even when the repo has 0 issues.
+    assert!(local_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::LoadIssues { exclude_project_ids, .. } if exclude_project_ids.is_empty()
+    )));
+    assert!(studio_cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::LoadIssues { exclude_project_ids, .. }
+            if exclude_project_ids == &vec!["p-studio-shared".to_owned()]
+    )));
+    rt.update(|s, _| s.refresh_prs_and_issues());
+    assert!(
+        !commands(&local_sent).iter().any(|c| matches!(c, ClientCommand::LoadIssues { .. })),
+        "subsequent PR-subtab refreshes must not re-query empty issues on LOCAL"
+    );
+    assert!(
+        !commands(&rt.state.other_servers.wires[STUDIO_ID].0)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadIssues { .. })),
+        "subsequent PR-subtab refreshes must not re-query empty issues on STUDIO"
+    );
+
+    // Issues refresh excludes p-studio-shared on STUDIO.
+    rt.update(|s, _| s.refresh_issues());
+    let local_issues = commands(&local_sent);
+    let studio_issues = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+    assert!(local_issues.iter().any(|c| matches!(
+        c,
+        ClientCommand::LoadIssues { exclude_project_ids, .. } if exclude_project_ids.is_empty()
+    )));
+    assert!(studio_issues.iter().any(|c| matches!(
+        c,
+        ClientCommand::LoadIssues { exclude_project_ids, .. }
+            if exclude_project_ids == &vec!["p-studio-shared".to_owned()]
+    )));
+
+    // When STUDIO only has the shared repo (100% covered by LOCAL), STUDIO gets 0 PR & 0 Issue RPCs
+    // in All-servers mode, and gets queried when explicitly selected via set_pr_filter_env.
+    rt.update(|s, _| {
+        if let Some(studio) = s.other_servers.get_mut_pub(STUDIO_ID) {
+            studio.projects.retain(|p| p.id == "p-studio-shared");
+        }
+    });
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    rt.update(|s, _| {
+        s.refresh_prs_and_issues();
+        s.refresh_issues();
+    });
+    assert!(
+        commands(&rt.state.other_servers.wires[STUDIO_ID].0).is_empty(),
+        "fully-covered pooled server must receive 0 PR/issue RPCs in All-servers mode"
+    );
+    commands(&local_sent);
+    rt.update(|s, _| s.set_pr_filter_env(Some(STUDIO_ID.to_owned())));
+    let studio_scoped = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+    assert!(
+        studio_scoped.iter().any(|c| matches!(
+            c,
+            ClientCommand::LoadPullRequests { project_ids, .. }
+                if project_ids == &vec!["p-studio-shared".to_owned()]
+        )),
+        "filtering specifically to STUDIO must query its shared repo: {studio_scoped:?}"
+    );
+
+    // Off-tab PullRequestsChanged on STUDIO refreshes ONLY STUDIO with state == "open" (0 calls to
+    // LOCAL, 0 merged/closed calls).
+    rt.update(|s, _| {
+        s.pr_filter_env_id = None;
+        if let Some(studio) = s.other_servers.get_mut_pub(STUDIO_ID) {
+            studio.projects.push(ProjectShell {
+                id: "p-studio-only".to_owned(),
+                title: "studio-only".to_owned(),
+                workspace_root: "/studio/only".to_owned(),
+                repository_identity: repo_id("github.com/acme/studio"),
+                ..Default::default()
+            });
+        }
+        s.active_tab = WorkspaceTab::Chat;
+        let ev = PullRequestRefresh::from_wire(&serde_json::json!({
+            "revision": 7,
+            "reason": "mutation",
+            "scope": { "reference": { "projectId": "p-studio-only", "repository": "acme/studio", "number": 300 } }
+        }))
+        .unwrap();
+        s.pull_requests_changed_in_env(Some(STUDIO_ID), &ev);
+    });
+    forget(&local_sent);
+    forget(&rt.state.other_servers.wires[STUDIO_ID].0);
+    let future = std::time::Instant::now() + std::time::Duration::from_secs(130);
+    rt.update(|s, tx| {
+        s.poll_pull_requests(future, tx);
+    });
+    assert!(
+        commands(&local_sent).is_empty(),
+        "PullRequestsChanged on STUDIO must never refresh LOCAL"
+    );
+    let studio_off_tab = commands(&rt.state.other_servers.wires[STUDIO_ID].0);
+    assert_eq!(
+        studio_off_tab
+            .iter()
+            .filter(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state == "open"))
+            .count(),
+        1
+    );
+    assert!(
+        !studio_off_tab
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state != "open")),
+        "off-tab list refresh must only fetch open PRs: {studio_off_tab:?}"
+    );
+}

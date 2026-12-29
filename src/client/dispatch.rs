@@ -237,6 +237,7 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 session.clear_stream_tracking(&req_id);
                 let was_interrupted = session.interrupted_req_ids.remove(&req_id);
                 let pending = session.pending_rpcs.remove(&req_id);
+                let coalesced = session.clear_in_flight_read(&req_id);
                 session.outbox.settle(&req_id);
                 let was_config_sub = session.config_sub_id.as_deref() == Some(req_id.as_str());
                 if was_config_sub {
@@ -289,7 +290,14 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                             );
                         }
                         if let Some(p) = pending {
-                            handle_rpc_success(session, p, val, sink);
+                            if coalesced.is_empty() {
+                                handle_rpc_success(session, p, val, sink);
+                            } else {
+                                handle_rpc_success(session, p, val.clone(), sink);
+                                for extra in coalesced {
+                                    handle_rpc_success(session, extra, val.clone(), sink);
+                                }
+                            }
                         }
                     }
                     Some("Failure") => {
@@ -303,6 +311,18 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                             was_terminal_sub,
                             sink,
                         );
+                        for extra in coalesced {
+                            handle_rpc_failure(
+                                session,
+                                &req_id,
+                                was_interrupted,
+                                Some(extra),
+                                exit,
+                                false,
+                                false,
+                                sink,
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1713,13 +1733,16 @@ pub(super) fn handle_rpc_success(
             merge,
             refresh_epoch,
         } => {
-            // Follow up to 2 continuation pages (~300 open PRs) when GitHub's 100-row search
-            // cap truncates an `"open"` listing so open PRs aren't silently cut off.
-            const MAX_OPEN_PR_CONTINUATION_PAGES: u8 = 2;
+            // Only auto-continue pagination during an active PR-page refresh (`refresh_epoch > 0`)
+            // so quiet background/connect/palette refreshes never chain multiple GitHub search
+            // queries; cap global searches at 1 continuation page (~198 open PRs) and single-project
+            // searches at 2 pages.
+            let max_continuation_pages: u8 = if project_id.is_some() { 2 } else { 1 };
             let event = match serde_json::from_value::<PullRequestListResult>(val) {
                 Ok(result) => {
                     let next_page = (state == "open"
-                        && page < MAX_OPEN_PR_CONTINUATION_PAGES
+                        && refresh_epoch > 0
+                        && page < max_continuation_pages
                         && result.truncated
                         && !result.next_cursors.is_empty())
                     .then(|| {

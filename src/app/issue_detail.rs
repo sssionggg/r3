@@ -2,6 +2,8 @@
 
 //! The issue open beside the list on the Issues page, read only.
 
+use std::time::{Duration, Instant};
+
 use rune::{TextEdit, Tx};
 
 use super::{AppState, WorkspaceTab, open_external_url};
@@ -19,6 +21,8 @@ const KEPT: usize = 40;
 /// Byte budget across cached issue details (body + comments).
 const MAX_ISSUE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ISSUE_GEN_ENTRIES: usize = 128;
+/// Reopening a cached issue within this window reuses it without hitting the forge again.
+const ISSUE_DETAIL_FRESH_SECS: u64 = 60;
 
 fn issue_detail_bytes(detail: &IssueDetail) -> usize {
     detail.body.len()
@@ -103,6 +107,7 @@ impl AppState {
     }
 
     pub fn open_issue_in_env(&mut self, env_id: Option<String>, issue: &IssueEntry) {
+        self.note_user_activity();
         let target_env = self.normalize_env_id(env_id.as_deref());
         if self.issue_view.as_ref().is_some_and(|v| {
             v.key == issue_key(issue)
@@ -136,10 +141,33 @@ impl AppState {
 
     /// Reads the open issue again, past what the server remembers of it when `fresh`.
     pub fn load_open_issue(&mut self, fresh: bool) {
-        let env_id = self
-            .issue_view
-            .as_ref()
-            .and_then(|v| v.environment_id.clone());
+        let (env_id, view_key) = match self.issue_view.as_ref() {
+            Some(v) => (v.environment_id.clone(), v.key.clone()),
+            None => return,
+        };
+        if fresh {
+            self.clear_issue_rate_limit(env_id.as_deref());
+        } else if self.issue_details.contains_key(&view_key) {
+            let now = Instant::now();
+            let loaded_at = if self.is_focused_env(env_id.as_deref()) {
+                self.issue_detail_loaded_at.get(&view_key).copied()
+            } else {
+                env_id
+                    .as_deref()
+                    .and_then(|eid| self.other_servers.get(eid))
+                    .and_then(|s| s.live.issue_detail_loaded_at.get(&view_key).copied())
+            };
+            let is_fresh = loaded_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < Duration::from_secs(ISSUE_DETAIL_FRESH_SECS)
+            });
+            if is_fresh || self.is_issue_env_rate_limited(env_id.as_deref(), now) {
+                if let Some(view) = self.issue_view.as_mut() {
+                    view.loading = false;
+                    view.error = None;
+                }
+                return;
+            }
+        }
         let live = self.env_is_live(env_id.as_deref())
             && if self.is_focused_env(env_id.as_deref()) {
                 self.bridge.is_some()
@@ -244,6 +272,15 @@ impl AppState {
             listed.state = detail.summary.state.clone();
             listed.title.clone_from(&detail.summary.title);
         }
+        self.clear_issue_rate_limit(env_id);
+        let now = Instant::now();
+        if self.is_focused_env(env_id) {
+            self.issue_detail_loaded_at.insert(key.clone(), now);
+        } else if let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+        {
+            server.live.issue_detail_loaded_at.insert(key.clone(), now);
+        }
         if view_matches && let Some(view) = self.issue_view.as_mut() {
             view.loading = false;
             view.error = None;
@@ -268,6 +305,7 @@ impl AppState {
             {
                 total_bytes = total_bytes.saturating_sub(issue_detail_bytes(&removed));
                 self.issue_detail_latest_gen.remove(&evict);
+                self.issue_detail_loaded_at.remove(&evict);
             }
         }
     }
@@ -283,6 +321,7 @@ impl AppState {
         generation: u64,
         error: String,
     ) {
+        self.note_issue_rate_limit_error(env_id, &error);
         if let Some(&latest) = self.issue_detail_latest_gen.get(key)
             && generation != 0
             && generation < latest

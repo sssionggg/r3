@@ -2986,12 +2986,13 @@ fn latest_ux_and_github_pr_batch_regressions() {
         id: "proj-zero-prs".to_owned(),
         title: "orders-sdk".to_owned(),
         workspace_root: "/tmp/orders-sdk".to_owned(),
+        repository_identity: None,
         default_model_selection: None,
         pinned_at: None,
         archived_at: None,
         created_at: "2026-12-18T00:00:00Z".to_owned(),
         updated_at: "2026-12-18T00:00:00Z".to_owned(),
-        scripts: Vec::new(),
+        scripts: Box::default(),
     });
     // Add 46 active threads + 1 deep settled thread so settled threads beyond rank 40 remain searchable in Cmd+K.
     for i in 0..46 {
@@ -3378,12 +3379,13 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
             id: "proj-extra-swap".to_owned(),
             title: "billing-api".to_owned(),
             workspace_root: "/tmp/billing-api".to_owned(),
+            repository_identity: None,
             default_model_selection: None,
             pinned_at: None,
             archived_at: None,
             created_at: "2026-12-18T00:00:00Z".to_owned(),
             updated_at: "2026-12-18T00:00:00Z".to_owned(),
-            scripts: Vec::new(),
+            scripts: Box::default(),
         });
         s.pr_refresh_epoch = 10;
         s.pr_refresh_expected_batches = 2;

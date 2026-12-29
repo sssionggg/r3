@@ -122,8 +122,8 @@ fn lists_are_read_again_at_a_calm_pace() {
     apply(&mut rt, about(1, "turn-pushed"));
     assert_eq!(asked(&mut rt, &sent, 10.0), ["lists"]);
     apply(&mut rt, about(1, "turn-pushed"));
-    assert_eq!(asked(&mut rt, &sent, 60.0), Vec::<&str>::new(), "only a count shows here");
-    assert_eq!(asked(&mut rt, &sent, 80.0), ["lists"]);
+    assert_eq!(asked(&mut rt, &sent, 110.0), Vec::<&str>::new(), "only a count shows here");
+    assert_eq!(asked(&mut rt, &sent, 135.0), ["lists"]);
 }
 
 #[test]
@@ -139,9 +139,9 @@ fn running_checks_are_followed_while_the_user_looks() {
     assert_eq!(active(&rt).detail.as_ref().unwrap().checks[0].status, "failure");
     let listed = rt.state.pull_requests.iter().find(|p| p.number == 3795).unwrap();
     assert_eq!(listed.checks_state.as_deref(), Some("failing"));
-    assert_eq!(asked(&mut rt, &sent, 70.0), ["view"], "a minute has gone by");
-    assert_eq!(asked(&mut rt, &sent, 130.0), Vec::<&str>::new(), "the checks have ended");
-    assert_eq!(asked(&mut rt, &sent, 140.0), ["view"]);
+    assert_eq!(asked(&mut rt, &sent, 70.0), ["view"], "checks settled so detail refreshes once");
+    assert_eq!(asked(&mut rt, &sent, 240.0), Vec::<&str>::new(), "calm 180s interval after checks end");
+    assert_eq!(asked(&mut rt, &sent, 255.0), ["view"]);
 
     rt.update(|s, _| s.window_focused = false);
     assert_eq!(asked(&mut rt, &sent, 900.0), Vec::<&str>::new(), "nobody is looking");
@@ -166,7 +166,8 @@ fn a_host_that_keeps_checks_with_the_rest_is_not_asked_for_them() {
     let (mut rt, sent) = drawer_with("pending");
     checks_read(&mut rt, json!(null));
     assert_eq!(asked(&mut rt, &sent, 50.0), Vec::<&str>::new());
-    assert_eq!(asked(&mut rt, &sent, 70.0), ["view"]);
+    assert_eq!(asked(&mut rt, &sent, 170.0), Vec::<&str>::new());
+    assert_eq!(asked(&mut rt, &sent, 185.0), ["view"]);
 }
 
 #[test]
@@ -248,9 +249,10 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
 
     let t0 = Instant::now();
 
-    // Before the 60s cadence, no duplicate summary poll fires.
+    // Before the 180s cadence, no duplicate summary poll fires.
     rt.update(|s, tx| {
-        s.poll_pull_requests(t0 + Duration::from_secs(30), tx);
+        s.poll_pull_requests(t0 + Duration::from_secs(60), tx);
+        s.poll_pull_requests(t0 + Duration::from_secs(170), tx);
     });
     let polled_early: Vec<u64> = commands(&sent)
         .into_iter()
@@ -261,12 +263,12 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
         .collect();
     assert!(
         polled_early.is_empty(),
-        "linked PR summary poll must respect 60s cadence: {polled_early:?}"
+        "linked PR summary poll must respect 180s cadence: {polled_early:?}"
     );
 
-    // After 60s, non-merged linked PRs are polled again.
+    // After 180s, non-merged linked PRs are polled again.
     rt.update(|s, tx| {
-        s.poll_pull_requests(t0 + Duration::from_secs(61), tx);
+        s.poll_pull_requests(t0 + Duration::from_secs(185), tx);
     });
     let polled_next: Vec<u64> = commands(&sent)
         .into_iter()
@@ -277,7 +279,7 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
         .collect();
     assert!(
         polled_next.contains(&553) && polled_next.contains(&550),
-        "linked PR summary poll should repeat after 60s: {polled_next:?}"
+        "linked PR summary poll should repeat after 180s: {polled_next:?}"
     );
 
     // Fresh summary reports #553 is now merged: updates thread snapshot + workspace card counts.
@@ -359,9 +361,10 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
         "workspace card must move #550 to closed and protect merged #553 from stale regression"
     );
 
-    // Once merged, #553 is no longer polled on subsequent ticks.
+    // Once merged or closed, #553, #550, and #101 are no longer polled even while user is active.
     rt.update(|s, tx| {
-        s.poll_pull_requests(t0 + Duration::from_secs(180), tx);
+        s.last_user_activity_at = t0 + Duration::from_secs(360);
+        s.poll_pull_requests(t0 + Duration::from_secs(375), tx);
     });
     let polled_after: Vec<u64> = commands(&sent)
         .into_iter()
@@ -371,7 +374,432 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
         })
         .collect();
     assert!(
-        !polled_after.contains(&553) && !polled_after.contains(&101),
-        "merged PRs #553 and #101 must stop being polled: {polled_after:?}"
+        !polled_after.contains(&553)
+            && !polled_after.contains(&550)
+            && !polled_after.contains(&101),
+        "terminal PRs #553, #550, and #101 must stop being polled: {polled_after:?}"
+    );
+}
+
+#[test]
+fn rate_limit_backoff_pauses_polling_and_recovers_on_manual_refresh() {
+    use crate::app::pr_follow::{is_rate_limit_error, parse_rate_limit_retry_at};
+
+    assert!(is_rate_limit_error("GitHub API rate limit exceeded. Retry at 2030-01-01T00:00:00Z."));
+    assert!(is_rate_limit_error("HTTP 429 Too Many Requests"));
+    assert!(is_rate_limit_error("secondary rate-limit / abuse detection triggered"));
+    assert!(!is_rate_limit_error("Network timeout"));
+
+    let now = Instant::now();
+    let fallback = parse_rate_limit_retry_at("GitHub rate limit hit", now, 0).unwrap();
+    assert!(fallback >= now + Duration::from_secs(120));
+    let escalated = parse_rate_limit_retry_at("GitHub rate limit hit", now, 1).unwrap();
+    assert!(escalated >= now + Duration::from_secs(300));
+
+    let (mut rt, sent) = drawer_with("pending");
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailFailed {
+            key: PR.to_owned(),
+            error: "GitHub API rate limit exceeded".to_owned(),
+        },
+    );
+    commands(&sent);
+
+    // During the 120s rate-limit backoff, neither checks nor detail nor event-driven lists fire.
+    apply(&mut rt, about(1, "turn-pushed"));
+    assert_eq!(asked(&mut rt, &sent, 60.0), Vec::<&str>::new());
+    assert_eq!(asked(&mut rt, &sent, 110.0), Vec::<&str>::new());
+
+    // Manual refresh clears the backoff immediately so explicit user retries always work.
+    rt.update(|s, _| s.refresh_active_pr_detail());
+    let manual = commands(&sent);
+    assert!(
+        manual
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestDetail { fresh: true, .. })),
+        "manual refresh must bypass and clear rate-limit backoff"
+    );
+    assert!(!rt.state.is_pr_env_rate_limited(None, Instant::now()));
+}
+
+#[test]
+fn idle_inactivity_pauses_periodic_polling_until_user_activity() {
+    let (mut rt, sent) = drawer_with("success");
+    let t0 = Instant::now();
+    // Simulate 6 minutes passing with zero user interaction (> 5 min IDLE_POLL_PAUSE).
+    assert_eq!(
+        asked_at(&mut rt, &sent, t0 + Duration::from_secs(360)),
+        Vec::<&str>::new(),
+        "periodic PR detail polling must pause after 5 minutes of inactivity"
+    );
+    // Any user activity resumes polling on the next tick.
+    rt.update(|s, _| s.last_user_activity_at = t0 + Duration::from_secs(361));
+    assert_eq!(
+        asked_at(&mut rt, &sent, t0 + Duration::from_secs(362)),
+        ["view"],
+        "user activity must resume overdue periodic PR polling"
+    );
+}
+
+#[test]
+fn hover_prefetch_skips_background_stacks_and_reuses_fresh_detail() {
+    use super::integrity::on_tab;
+    use crate::protocol::PullRequestCapabilities;
+
+    let (mut rt, sent) = on_tab(WorkspaceTab::PullRequests);
+    let pr_key = rt.state.pull_requests[0].key();
+    let pr_entry = rt.state.pull_requests[0].clone();
+    // Ensure pr_key is not already active/cached.
+    rt.update(|s, _| {
+        s.active_pr_view = None;
+        s.cached_pr_views.clear();
+        s.pr_page_key = None;
+    });
+    commands(&sent);
+
+    // Fast cursor sweep (< 50ms) across a PR row fires 0 RPCs (no sweep storm).
+    rt.update(|s, tx| {
+        s.on_pr_row_hover(None, &pr_key, true, tx);
+        s.poll_pr_page(1.0, tx);
+        s.poll_pr_page(1.03, tx);
+        s.on_pr_row_hover(None, &pr_key, false, tx);
+        s.poll_pr_page(1.20, tx);
+    });
+    assert!(
+        commands(&sent).is_empty(),
+        "fast cursor sweep (< 50ms) across PR rows must fire 0 RPCs"
+    );
+
+    // Dwelling >= 50ms fires 1 lightweight detail prefetch (`include_activity: false, fresh: false`).
+    rt.update(|s, tx| {
+        s.on_pr_row_hover(None, &pr_key, true, tx);
+        s.poll_pr_page(2.0, tx);
+        s.poll_pr_page(2.06, tx);
+    });
+    let prefetched = commands(&sent);
+    assert_eq!(
+        prefetched
+            .iter()
+            .filter(|c| matches!(
+                c,
+                ClientCommand::LoadPullRequestDetail {
+                    include_activity: false,
+                    fresh: false,
+                    ..
+                }
+            ))
+            .count(),
+        1,
+        "50ms hover dwell must send 1 detail prefetch: {prefetched:?}"
+    );
+
+    // Delivering detail with `stacks: true` for a background hover prefetch must NOT cascade
+    // `LoadPullRequestStack`.
+    let mut loaded = detail(&pr_key, may_all());
+    loaded.capabilities = Some(PullRequestCapabilities {
+        stacks: Some(true),
+        ..Default::default()
+    });
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestDetailLoaded {
+            key: pr_key.clone(),
+            detail: loaded,
+        },
+    );
+    let after_prefetch_load = commands(&sent);
+    assert!(
+        !after_prefetch_load
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestStack { .. })),
+        "background hover prefetch must not cascade LoadPullRequestStack: {after_prefetch_load:?}"
+    );
+
+    // Opening that freshly-prefetched PR reuses detail (0 LoadPullRequestDetail), and lazily loads
+    // activity + stack once.
+    rt.update(|s, tx| {
+        s.open_pull_request_entry_in_env(None, &pr_entry);
+        s.poll_pr_page(3.0, tx);
+        s.poll_pr_page(3.05, tx);
+    });
+    let on_open = commands(&sent);
+    assert!(
+        !on_open
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestDetail { .. })),
+        "opening freshly-prefetched PR must reuse cached detail: {on_open:?}"
+    );
+    assert!(
+        on_open
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestActivity { .. })),
+        "opening prefetched PR must load missing activity: {on_open:?}"
+    );
+    assert!(
+        on_open
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestStack { .. })),
+        "opening prefetched PR must now load stack: {on_open:?}"
+    );
+
+    // Switching away and back within 60s fires 0 network calls.
+    rt.update(|s, tx| {
+        if let Some(prev) = s.active_pr_view.take() {
+            s.cache_pr_view(prev);
+        }
+        s.open_pull_request_entry_in_env(None, &pr_entry);
+        s.poll_pr_page(4.0, tx);
+        s.poll_pr_page(4.05, tx);
+    });
+    assert!(
+        commands(&sent).is_empty(),
+        "reopening a fresh cached PR within 60s must fire 0 RPCs"
+    );
+
+    // A PullRequestsChanged event invalidates the cached PR so reopening it revalidates.
+    rt.update(|s, _| {
+        if let Some(prev) = s.active_pr_view.take() {
+            s.cache_pr_view(prev);
+        }
+    });
+    let change = refresh(json!({
+        "revision": 9,
+        "reason": "mutation",
+        "scope": {
+            "reference": {
+                "projectId": pr_entry.project_id,
+                "repository": pr_entry.repository,
+                "number": pr_entry.number,
+            }
+        }
+    }));
+    apply(&mut rt, change);
+    rt.update(|s, tx| {
+        s.open_pull_request_entry_in_env(None, &pr_entry);
+        s.poll_pr_page(5.0, tx);
+        s.poll_pr_page(5.05, tx);
+    });
+    let after_invalidation = commands(&sent);
+    assert!(
+        after_invalidation
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestDetail { fresh: true, .. })),
+        "reopening an invalidated cached PR must revalidate: {after_invalidation:?}"
+    );
+}
+
+#[test]
+fn connect_palette_filters_issues_and_link_previews_avoid_redundant_github_calls() {
+    use super::harness::{live, runtime, settle};
+    use crate::protocol::{IssueDetail, IssueEntry, IssueState};
+
+    let (mut state, sent) = live();
+    state.active_tab = WorkspaceTab::Chat;
+    state.pull_requests.clear();
+    state.issues.clear();
+    state.prs_loaded_once = false;
+    state.issues_loaded_once = false;
+    commands(&sent);
+
+    // 1. Connected while on Chat warms open PRs (limit 99) and open issues once.
+    state.apply_event(ClientEvent::Connected {
+        base_url: "http://127.0.0.1:3773".to_owned(),
+        bearer_token: String::new(),
+        descriptor: Box::new(state.environment.clone()),
+        ws_live: true,
+        paired_over_https: false,
+        via_t3_connect: false,
+    });
+    let on_connect = commands(&sent);
+    assert_eq!(
+        on_connect
+            .iter()
+            .filter(|c| matches!(c, ClientCommand::LoadPullRequests { state, limit: 99, .. } if state == "open"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        on_connect
+            .iter()
+            .filter(|c| matches!(c, ClientCommand::LoadIssues { state, .. } if state == "open"))
+            .count(),
+        1,
+        "Connected must pre-warm open issues once: {on_connect:?}"
+    );
+
+    // 2. Opening CommandPalette does NOT re-fetch already-loaded PRs or issues (even when empty).
+    let mut rt = runtime(state);
+    rt.update(|s, _| s.open_modal(ActiveModal::CommandPalette));
+    assert!(
+        commands(&sent)
+            .iter()
+            .all(|c| !matches!(c, ClientCommand::LoadIssues { .. } | ClientCommand::LoadPullRequests { .. })),
+        "opening CommandPalette must not re-fetch PRs or issues once loaded"
+    );
+    rt.update(|s, _| s.close_modals());
+
+    // 3. On PR subtab 0: project filter sends ONLY 1 open PR fetch (no merged/closed, no issues),
+    // and set_pr_filter_state sends LoadIssues ONLY (no PR refresh).
+    rt.update(|s, _| {
+        s.active_tab = WorkspaceTab::PullRequests;
+        s.pr_issues_subtab = 0;
+    });
+    commands(&sent);
+    rt.update(|s, _| s.toggle_pr_filter_project("proj-t3code".to_owned()));
+    let on_proj = commands(&sent);
+    assert_eq!(
+        on_proj
+            .iter()
+            .filter(|c| matches!(c, ClientCommand::LoadPullRequests { state, limit: 99, .. } if state == "open"))
+            .count(),
+        1
+    );
+    assert!(
+        !on_proj.iter().any(|c| matches!(c, ClientCommand::LoadIssues { .. })
+            || matches!(c, ClientCommand::LoadPullRequests { state, .. } if state != "open")),
+        "PR project filter must not fetch merged/closed PRs or issues: {on_proj:?}"
+    );
+
+    rt.update(|s, _| s.set_pr_filter_state("closed"));
+    let on_state = commands(&sent);
+    assert!(
+        on_state.iter().any(|c| matches!(c, ClientCommand::LoadIssues { .. })),
+        "set_pr_filter_state must refresh issues"
+    );
+    assert!(
+        !on_state.iter().any(|c| matches!(c, ClientCommand::LoadPullRequests { .. })),
+        "set_pr_filter_state must never refresh pull requests: {on_state:?}"
+    );
+
+    // 4. refresh_pr_page on Issues subtab 1 refreshes Issues directly without InvalidatePullRequests.
+    rt.update(|s, _| {
+        s.pr_issues_subtab = 1;
+        s.refresh_pr_page();
+    });
+    let on_issue_refresh = commands(&sent);
+    assert!(on_issue_refresh.iter().any(|c| matches!(c, ClientCommand::LoadIssues { .. })));
+    assert!(
+        !on_issue_refresh
+            .iter()
+            .any(|c| matches!(c, ClientCommand::InvalidatePullRequests { .. })),
+        "refreshing Issues subtab must not invalidate server PR caches"
+    );
+
+    // 5. refresh_pr_page on PR subtab 0 suppresses the self-triggered invalidate echo.
+    rt.update(|s, _| {
+        s.pr_issues_subtab = 0;
+        s.refresh_pr_page();
+    });
+    commands(&sent);
+    apply(
+        &mut rt,
+        refresh(json!({ "revision": 5, "reason": "invalidate", "scope": {} })),
+    );
+    assert_eq!(
+        asked(&mut rt, &sent, 20.0),
+        Vec::<&str>::new(),
+        "self-triggered invalidate echo must not queue a duplicate list reload"
+    );
+
+    // 6. Reopening a cached IssueDetail within 60s reuses it without calling LoadIssueDetail.
+    let issue = IssueEntry {
+        project_id: "proj-t3code".to_owned(),
+        tracker: "github".to_owned(),
+        host: "github.com".to_owned(),
+        scope: "acme/shop".to_owned(),
+        key: "88".to_owned(),
+        display_key: "#88".to_owned(),
+        title: "Avoid rate limits".to_owned(),
+        state: IssueState {
+            category: "open".to_owned(),
+            name: "Open".to_owned(),
+        },
+        ..IssueEntry::default()
+    };
+    let ikey = crate::app::issue_detail::issue_key(&issue);
+    rt.update(|s, _| s.open_issue(&issue));
+    let first_issue_loads: Vec<_> = commands(&sent)
+        .into_iter()
+        .filter(|c| matches!(c, ClientCommand::LoadIssueDetail { .. }))
+        .collect();
+    assert_eq!(first_issue_loads.len(), 1);
+    let generation = rt.state.issue_view.as_ref().unwrap().generation;
+    apply(
+        &mut rt,
+        ClientEvent::IssueDetailLoaded {
+            key: ikey,
+            generation,
+            detail: Box::new(IssueDetail {
+                summary: issue.clone(),
+                body: "Details".to_owned(),
+                ..IssueDetail::default()
+            }),
+        },
+    );
+    rt.update(|s, _| {
+        s.close_issue();
+        s.open_issue(&issue);
+    });
+    assert!(
+        !commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadIssueDetail { .. })),
+        "reopening a fresh IssueDetail within 60s must reuse cache"
+    );
+    rt.update(|s, _| s.refresh_open_issue());
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadIssueDetail { fresh: true, .. })),
+        "explicit refresh_open_issue must bypass cache"
+    );
+
+    // 7. Inline markdown PR link hover immediately prefetches unknown PRs on hover enter, while
+    // skipping preview RPCs for PRs already present in memory.
+    let known_pr = PullRequestEntry {
+        project_id: "proj-t3code".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/known".to_owned(),
+        number: 77,
+        title: "Already in list".to_owned(),
+        url: "https://github.com/acme/known/pull/77".to_owned(),
+        state: "open".to_owned(),
+        ..Default::default()
+    };
+    rt.update(|s, _| {
+        s.pull_requests.push(known_pr);
+    });
+    settle(&mut rt);
+    commands(&sent);
+    // Hovering an unknown PR immediately requests its preview before the card opens.
+    rt.update(|s, tx| {
+        s.handle_markdown_link_hover(
+            Some("https://github.com/acme/unknown/pull/99"),
+            Some([10.0, 10.0, 40.0, 16.0]),
+            tx,
+        );
+    });
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestPreview { number: 99, .. })),
+        "hovering an unknown PR link must immediately prefetch its preview"
+    );
+    // Hovering an already-known PR fires 0 preview RPCs.
+    rt.update(|s, tx| {
+        s.handle_markdown_link_hover(
+            Some("https://github.com/acme/known/pull/77"),
+            Some([10.0, 10.0, 40.0, 16.0]),
+            tx,
+        );
+        s.poll_pr_link_hover_card(2.0, tx);
+        s.poll_pr_link_hover_card(2.3, tx);
+    });
+    assert!(
+        !commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestPreview { number: 77, .. })),
+        "PR already present in pull_requests list must not fire LoadPullRequestPreview"
     );
 }
