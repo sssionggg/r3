@@ -410,7 +410,7 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
                 row()
                     .key("master-switch-open-main")
                     .role("button")
-                    .label("Open Master as main thread")
+                    .label("Open HQ as main thread")
                     .w_full()
                     .h(30.0)
                     .px(8.0)
@@ -433,7 +433,7 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
                 row()
                     .key("master-switch-fresh")
                     .role("button")
-                    .label("Start fresh Master thread")
+                    .label("Start fresh HQ thread")
                     .w_full()
                     .h(30.0)
                     .px(8.0)
@@ -442,7 +442,7 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
                     .center_y()
                     .child(icon(&ICON_PLUS, 13.0).color(c.icon_muted))
                     .child(
-                        text("Start fresh Master thread")
+                        text("Start fresh HQ thread")
                             .font(k.ty.small_medium)
                             .color(c.text_base),
                     ),
@@ -481,7 +481,7 @@ fn starter_prompts_list(k: &Kit) -> El {
                         .center_y()
                         .child(icon(&ICON_SPARK, 14.0).color(c.text_accent))
                         .child(
-                            text("Master Thread")
+                            text("HQ")
                                 .font(k.ty.ui_medium)
                                 .color(c.text_strong),
                         ),
@@ -562,7 +562,7 @@ pub(crate) fn master_composer_area(
         .placeholder(if plan_mode {
             "Describe what you want to plan…"
         } else {
-            "Ask Master… @ threads, # PRs, $ skills, / commands"
+            "Ask HQ… @ threads, # PRs, $ skills, / commands"
         })
         .auto_grow(1, 7)
         .max_height(180.0)
@@ -624,13 +624,13 @@ pub(crate) fn master_composer_area(
     let show_run_controls = is_busy && !stop_only;
 
     let (send_icon, send_label) = if stop_only {
-        (&ICON_STOP, "Stop Master")
+        (&ICON_STOP, "Stop HQ")
     } else if has_uploading {
         (&ICON_SEND, "Waiting for attachments to upload")
     } else if is_busy {
-        (&ICON_SEND, "Send now to steer Master")
+        (&ICON_SEND, "Send now to steer HQ")
     } else {
-        (&ICON_SEND, "Send to Master")
+        (&ICON_SEND, "Send to HQ")
     };
     let send_btn = round_action_icon_btn(
         "master-send-btn",
@@ -817,7 +817,7 @@ pub(crate) fn master_composer_area(
             "master-stop-btn",
             RoundAction::Stop,
             &ICON_STOP,
-            ("Stop Master", None),
+            ("Stop HQ", None),
             !can_operate,
             |s: &mut AppState| s.interrupt_master_thread(),
             k,
@@ -999,9 +999,9 @@ pub fn sidebar_master_dock(s: &AppState, k: &Kit) -> El {
         .role("button")
         .tab_stop(k)
         .label(if open {
-            "Minimize Master chatbox"
+            "Minimize HQ chatbox"
         } else {
-            "Open Master chatbox"
+            "Open HQ chatbox"
         })
         .w_full()
         .h(34.0)
@@ -1031,7 +1031,7 @@ pub fn sidebar_master_dock(s: &AppState, k: &Kit) -> El {
                 }),
         )
         .child(
-            text("Master")
+            text("HQ")
                 .font(k.ty.ui_medium)
                 .color(c.text_strong)
                 .nowrap(),
@@ -1093,7 +1093,7 @@ pub(crate) fn master_timeline_stage(
                 feed = feed.child(
                     centered_status(
                         Some(loading_spinner(14.0, c.text_muted)),
-                        "Loading Master Thread…",
+                        "Loading HQ…",
                         None,
                         None,
                         k,
@@ -1111,7 +1111,7 @@ pub(crate) fn master_timeline_stage(
         feed = feed.child(
             centered_status(
                 Some(loading_spinner(14.0, c.text_accent)),
-                "Starting Master Thread…",
+                "Starting HQ…",
                 Some("Preparing workspace on server."),
                 None,
                 k,
@@ -1259,7 +1259,7 @@ pub fn mount_master_chatbox(
             .key("master-dock-pill")
             .role("button")
             .tab_stop(k)
-            .label("Open Master chatbox")
+            .label("Open HQ chatbox")
             .h(34.0)
             .px(if compact_orb { 8.0 } else { 10.0 })
             .gap(6.0)
@@ -1366,7 +1366,7 @@ pub fn mount_master_chatbox(
             .key("master-chatbox-switch")
             .role("button")
             .tab_stop(k)
-            .label("Master Thread options")
+            .label("HQ options")
             .h(26.0)
             .px(6.0)
             .gap(5.0)
@@ -1404,16 +1404,16 @@ pub fn mount_master_chatbox(
     let expand_btn = icon_tooltip(
         IconButton::new(if expanded { &ICON_MINIMIZE } else { &ICON_MAXIMIZE })
             .label(if expanded {
-                "Restore Master size"
+                "Restore HQ size"
             } else {
-                "Expand Master"
+                "Expand HQ"
             })
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::GhostMuted)
             .on_press(|s: &mut AppState| s.toggle_master_expanded())
             .build(k),
         "master-chatbox-expand",
-        if expanded { "Restore size" } else { "Expand Master" },
+        if expanded { "Restore size" } else { "Expand HQ" },
         None,
         Placement::Bottom,
     );
@@ -1466,7 +1466,7 @@ pub fn mount_master_chatbox(
 
     let minimize_btn = icon_tooltip(
         IconButton::new(&ICON_CHEVRON_DOWN)
-            .label("Minimize Master")
+            .label("Minimize HQ")
             .control_size(ControlSize::Small)
             .variant(IconButtonVariant::GhostMuted)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
@@ -1475,7 +1475,7 @@ pub fn mount_master_chatbox(
             })
             .build(k),
         "master-chatbox-minimize",
-        "Minimize Master",
+        "Minimize HQ",
         Some("⌘."),
         Placement::Bottom,
     );
@@ -1516,7 +1516,7 @@ pub fn mount_master_chatbox(
     let card = col()
         .key("master-chatbox")
         .role("region")
-        .label("Master Thread chatbox")
+        .label("HQ chatbox")
         .w(width)
         .h(height)
         .radius(k.radius.lg)
@@ -1548,7 +1548,7 @@ pub fn mount_master_chatbox(
     let right_grip = el()
         .key("master-chatbox-resize-right")
         .role("separator")
-        .label("Resize Master width (double-click to reset)")
+        .label("Resize HQ width (double-click to reset)")
         .w(6.0)
         .pin(None, Some(10.0), Some(-6.0), Some(10.0))
         .cursor(Cursor::ResizeEw)
@@ -1584,7 +1584,7 @@ pub fn mount_master_chatbox(
     let top_grip = el()
         .key("master-chatbox-resize-top")
         .role("separator")
-        .label("Resize Master height (double-click to reset)")
+        .label("Resize HQ height (double-click to reset)")
         .h(6.0)
         .pin(Some(10.0), Some(-6.0), Some(10.0), None)
         .cursor(Cursor::ResizeNs)
@@ -1620,7 +1620,7 @@ pub fn mount_master_chatbox(
     let corner_grip = el()
         .key("master-chatbox-resize-corner")
         .role("separator")
-        .label("Resize Master chatbox (double-click to reset)")
+        .label("Resize HQ chatbox (double-click to reset)")
         .size(12.0, 12.0)
         .pin(None, Some(-6.0), Some(-6.0), None)
         .cursor(Cursor::ResizeNesw)

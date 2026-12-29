@@ -248,7 +248,7 @@ fn master_launches_background_thread_with_context_and_reuses_it() {
     }
     let req = launched_req.expect("LaunchThread command dispatched");
     assert_eq!(req.thread_id.as_deref(), Some(master_id.as_str()));
-    assert_eq!(req.title, "Master");
+    assert_eq!(req.title, "HQ");
     assert!(!req.generate_title);
     assert_eq!(req.context_threads.len(), 2);
     let sent_prompt = req.initial_prompt.as_deref().unwrap_or("");

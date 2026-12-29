@@ -65,7 +65,7 @@ impl AppState {
                 losses.push("the comment you’re writing on a quote".to_owned());
             }
             if has_master_draft {
-                losses.push("unsent Master Thread message".to_owned());
+                losses.push("unsent HQ message".to_owned());
             }
         } else if has_drafts || has_master_draft || self.citation_editor.is_some() {
             losses.push("unsent drafts and any attached files or citations".to_owned());

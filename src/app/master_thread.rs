@@ -401,7 +401,7 @@ impl AppState {
     pub fn master_synthetic_shell(&self) -> ThreadShell {
         ThreadShell {
             id: MASTER_MODEL_TARGET.to_owned(),
-            title: "Master".to_owned(),
+            title: "HQ".to_owned(),
             model_selection: Box::new(self.master_model_selection()),
             runtime_mode: self.master_runtime_mode().to_owned(),
             interaction_mode: self.master_interaction_mode().to_owned(),
@@ -755,7 +755,7 @@ impl AppState {
 
         let spec = rune::SharedWindowSpec::new(
             crate::ui::popout::MASTER_POPOUT_KEY,
-            "Master — r3",
+            "HQ — r3",
             (760.0, 680.0),
             crate::ui::popout::popout_thread_view,
         )
@@ -927,7 +927,7 @@ impl AppState {
             );
         }
         self.unbind_master_thread_inner();
-        self.set_notice_banner("Next Master message will start a fresh Master Thread.");
+        self.set_notice_banner("Next HQ message will start a fresh HQ thread.");
     }
 
     /// `/clear` in Master: unbinds the current Master thread cleanly, cancels any pending launch
@@ -1019,7 +1019,7 @@ impl AppState {
                 pending.attachments,
                 pending.context_threads,
             );
-            self.set_notice_banner("Cancelled starting Master Thread.");
+            self.set_notice_banner("Cancelled starting HQ.");
             return;
         }
         let home_env = self.home_master_env_id();
@@ -1054,7 +1054,7 @@ impl AppState {
     /// Current workspace view summary injected into Master's hidden context snapshot.
     pub fn master_viewing_label(&self) -> String {
         match self.active_tab {
-            WorkspaceTab::Master => "Master Control Center".to_owned(),
+            WorkspaceTab::Master => "HQ".to_owned(),
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
                 if let Some(thr) = self.active_thread() {
                     let title = single_line_title(&thr.title);
@@ -1101,7 +1101,7 @@ impl AppState {
             let remote_lbl = self.env_label_for(&focused);
             let home_lbl = self.env_label_for(&self.home_master_env_id());
             self.set_error_banner(format!(
-                "{remote_lbl} is not peer-linked to your Home Master ({home_lbl}). Link the servers in Settings → Environments before sharing foreign thread context."
+                "{remote_lbl} is not peer-linked to your Home HQ ({home_lbl}). Link the servers in Settings → Environments before sharing foreign thread context."
             ));
             return;
         }
@@ -1123,7 +1123,7 @@ impl AppState {
             return;
         };
         if self.is_master_thread(&tid) {
-            self.set_notice_banner("The open thread is already Master.");
+            self.set_notice_banner("The open thread is already HQ.");
             return;
         }
         self.attach_thread_to_master(&tid);
@@ -1300,8 +1300,8 @@ impl AppState {
                 // provider `/clear` command.
                 seen.insert("clear".to_owned());
                 let core_builtins: &[(&str, &str, bool)] = &[
-                    ("clear", "Clear Master and start fresh", false),
-                    ("model", "Switch response model for Master", false),
+                    ("clear", "Clear HQ and start fresh", false),
+                    ("model", "Switch response model for HQ", false),
                     ("ui", "Change how r3 itself looks and works", true),
                 ];
                 for &(name, desc, inserts_prefix) in core_builtins {
@@ -1366,9 +1366,9 @@ impl AppState {
                 }
 
                 let app_shortcuts: &[(&str, &str)] = &[
-                    ("plan", "Switch Master to Plan mode"),
-                    ("build", "Switch Master to Build mode"),
-                    ("stop", "Stop the active Master turn"),
+                    ("plan", "Switch HQ to Plan mode"),
+                    ("build", "Switch HQ to Build mode"),
+                    ("stop", "Stop the active HQ turn"),
                     ("usage", "Open Usage & Cost summary"),
                     ("prs", "Open pull requests and issues"),
                     ("diff", "Open workspace Diff in the right panel"),
@@ -2584,7 +2584,7 @@ impl AppState {
             || self.master.pending_launch.is_some()
         {
             if !self.is_home_master_available() {
-                self.set_error_banner("Home Master server is currently unavailable.");
+                self.set_error_banner("Home HQ server is currently unavailable.");
             }
             return false;
         }
@@ -2711,7 +2711,7 @@ impl AppState {
                     project_id: project.id.clone(),
                     thread_id: Some(tid.clone()),
                     reuse_existing_thread: false,
-                    title: "Master".to_owned(),
+                    title: "HQ".to_owned(),
                     generate_title: false,
                     model_selection: model_selection.clone(),
                     runtime_mode: runtime_mode.clone(),
@@ -2741,7 +2741,7 @@ impl AppState {
                             ThreadShell {
                                 id: tid.clone(),
                                 project_id: project.id.clone(),
-                                title: "Master".to_owned(),
+                                title: "HQ".to_owned(),
                                 model_selection: Box::new(model_selection),
                                 runtime_mode,
                                 interaction_mode,
@@ -2787,7 +2787,7 @@ impl AppState {
             if restore_on_no_project {
                 self.restore_master_prompt_and_attachments(raw_text, attachments, attached);
             }
-            self.set_notice_banner("Home Master server is offline or has no projects.");
+            self.set_notice_banner("Home HQ server is offline or has no projects.");
             return false;
         }
 
@@ -2834,7 +2834,7 @@ impl AppState {
         if restore_on_no_project {
             self.restore_master_prompt_and_attachments(raw_text, attachments, attached);
         }
-        self.set_notice_banner("Add a project first before starting Master.");
+        self.set_notice_banner("Add a project first before starting HQ.");
         false
     }
 
@@ -3049,7 +3049,7 @@ impl AppState {
         self.spawn_optimistic_thread(OptimisticThreadSpec {
             id: tid,
             project_id: project.id,
-            title: "Master".to_owned(),
+            title: "HQ".to_owned(),
             generate_title: false,
             model_selection,
             runtime_mode,
@@ -3144,7 +3144,7 @@ impl AppState {
                 p.context_threads,
             );
             self.set_error_banner(
-                "Could not prepare scratch folder for Master Thread. Please try again.",
+                "Could not prepare scratch folder for HQ. Please try again.",
             );
             return true;
         }

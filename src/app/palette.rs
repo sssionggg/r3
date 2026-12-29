@@ -558,14 +558,14 @@ impl AppState {
                 "Register a workspace folder on the connected server", None, OpenModal(ActiveModal::AddProject)),
         ]);
 
-        // Master Thread orchestrator actions
-        b.push_group("Master", &[
-            cmd("cmd-master-toggle", "Ask Master / Toggle Master chatbox",
-                "Open or minimize the floating Master Thread chatbox", Some("⌘."), ToggleMasterChatbox),
-            cmd("cmd-master-popout", "Float Master in separate window",
-                "Pop out Master Thread into a live-synced floating HUD window", None, PopOutMasterThread),
-            cmd("cmd-master-fresh", "Start fresh Master thread",
-                "Start a fresh Master Thread on your next message", None, StartFreshMasterThread),
+        // HQ orchestrator actions
+        b.push_group("HQ", &[
+            cmd("cmd-master-toggle", "Ask HQ / Toggle HQ chatbox",
+                "Open or minimize the floating HQ chatbox", Some("⌘."), ToggleMasterChatbox),
+            cmd("cmd-master-popout", "Float HQ in separate window",
+                "Pop out HQ into a live-synced floating HUD window", None, PopOutMasterThread),
+            cmd("cmd-master-fresh", "Start fresh HQ thread",
+                "Start a fresh HQ thread on your next message", None, StartFreshMasterThread),
         ]);
 
         // Active thread actions (Electron CommandPalette parity)

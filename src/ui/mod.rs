@@ -239,7 +239,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
     let can_back = s.can_navigate_back();
     let can_forward = s.can_navigate_forward();
     let hub_title = match s.active_tab {
-        WorkspaceTab::Master => Some(("Master".to_owned(), false)),
+        WorkspaceTab::Master => Some(("HQ".to_owned(), false)),
         WorkspaceTab::PullRequests => Some(("Pull requests & issues".to_owned(), false)),
         WorkspaceTab::Automations => Some(("Automations".to_owned(), false)),
         WorkspaceTab::Usage => Some(("Usage".to_owned(), false)),

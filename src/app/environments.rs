@@ -448,7 +448,7 @@ impl EnvironmentSessionData {
         if !keeps_drafts && has_drafts {
             losses.push("unsent drafts".to_owned());
         } else if has_master_draft {
-            losses.push("unsent Master Thread message".to_owned());
+            losses.push("unsent HQ message".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
             || !self.pr_comment.text.trim().is_empty()

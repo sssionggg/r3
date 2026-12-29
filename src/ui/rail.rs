@@ -173,7 +173,7 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             with_count(
                 tile(
                     &ICON_SPARK,
-                    "Master",
+                    "HQ",
                     !disconnected && s.active_tab == WorkspaceTab::Master,
                     k,
                 ),
@@ -183,7 +183,7 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
                 s.open_master_home(tx);
             }),
             "rail-master",
-            "Master Control Center",
+            "HQ",
             Some("⌘0"),
             beside,
         );

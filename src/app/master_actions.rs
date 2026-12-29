@@ -927,7 +927,7 @@ impl AppState {
             let remote_lbl = self.env_label_for(&env);
             let home_lbl = self.env_label_for(&self.home_master_env_id());
             self.set_error_banner(format!(
-                "{remote_lbl} is not peer-linked to your Home Master ({home_lbl}). Link the servers in Settings → Environments before sharing foreign thread context."
+                "{remote_lbl} is not peer-linked to your Home HQ ({home_lbl}). Link the servers in Settings → Environments before sharing foreign thread context."
             ));
             return;
         }
@@ -954,7 +954,7 @@ impl AppState {
             let remote_lbl = self.env_label_for(&env);
             let home_lbl = self.env_label_for(&self.home_master_env_id());
             self.set_error_banner(format!(
-                "{remote_lbl} is not peer-linked to your Home Master ({home_lbl})."
+                "{remote_lbl} is not peer-linked to your Home HQ ({home_lbl})."
             ));
             return;
         }

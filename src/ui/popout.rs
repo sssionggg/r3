@@ -54,7 +54,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
             .key("popout-master-switch")
             .role("button")
             .tab_stop(k)
-            .label("Master Thread options")
+            .label("HQ options")
             .h(26.0)
             .px(6.0)
             .gap(6.0)
@@ -67,7 +67,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
             .on_press(|s: &mut AppState| s.toggle_master_switch_menu())
             .child(title_badge)
             .child(
-                text("Master")
+                text("HQ")
                     .font(k.ty.ui_medium)
                     .color(c.text_strong)
                     .nowrap(),
@@ -83,7 +83,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
             .shrink_by(0.0)
             .child(title_badge)
             .child(
-                text("Master")
+                text("HQ")
                     .font(k.ty.ui_medium)
                     .color(c.text_strong)
                     .nowrap(),

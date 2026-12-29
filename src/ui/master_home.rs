@@ -307,18 +307,18 @@ fn master_header_bar(
                     icon(&ICON_SPARK, 12.0).color(c.text_accent)
                 }),
         )
-        .child(
-            text("Master")
+        .children(in_popout.then(|| {
+            text("HQ")
                 .font(k.ty.ui_medium)
                 .color(c.text_strong)
-                .nowrap(),
-        )
+                .nowrap()
+        }))
         .child(
             row()
                 .key("master-home-env-pill")
                 .role("button")
                 .tab_stop(k)
-                .label(format!("Home Master server: {home_label}"))
+                .label(format!("HQ server: {home_label}"))
                 .h(20.0)
                 .px(7.0)
                 .radius(5.0)
@@ -754,12 +754,59 @@ fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
     Some(strip)
 }
 
-/// Builds the merged virtual rows for the Master left-hand stream.
+/// Tolerance for multi-server clock skew when validating an explicit `after_master_msg_id` anchor.
+const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
+
+struct TurnSpanInfo {
+    start: usize,
+    end: usize,
+    id: String,
+    sort_ms: i64,
+    has_timestamp: bool,
+}
+
+fn turn_span_timestamp(slice: &[TimelineItem]) -> (Option<i64>, bool) {
+    if let Some(TimelineItem::UserMessage { id, timestamp, .. }) = slice.first() {
+        if let Some(ms) = crate::protocol::parse_iso8601_utc_ms(timestamp) {
+            return (Some(ms), true);
+        }
+        // Optimistic local user message (`timestamp == "now"` / `local-...`) was just submitted:
+        // keep it strictly after all already-recorded historical stream cards until the server
+        // assigns its authoritative ISO-8601 timestamp.
+        if id.starts_with("local-") || timestamp.eq_ignore_ascii_case("now") {
+            return (Some(i64::MAX), true);
+        }
+    }
+    for item in slice {
+        match item {
+            TimelineItem::UserMessage { timestamp, .. }
+            | TimelineItem::AssistantMessage { timestamp, .. } => {
+                if let Some(ms) = crate::protocol::parse_iso8601_utc_ms(timestamp) {
+                    return (Some(ms), true);
+                }
+            }
+            other => {
+                let (started, updated) = other.work_timestamps();
+                if let Some(ms) = started
+                    .and_then(crate::protocol::parse_iso8601_utc_ms)
+                    .or_else(|| updated.and_then(crate::protocol::parse_iso8601_utc_ms))
+                {
+                    return (Some(ms), true);
+                }
+            }
+        }
+    }
+    (None, false)
+}
+
+/// Builds the merged virtual rows for the HQ stream in chronological order (oldest at top, newest
+/// chat turns and newly completed work at the bottom above the composer).
 fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
     let filter = s.master_feed.filter;
     let show_chat = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Chat);
     let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
-    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let now_ms = s.adjusted_epoch_ms();
+    let now_sec = now_ms.div_euclid(1000);
 
     let mut rows = Vec::new();
     if show_events && let Some(notice) = s.recaps.notice.as_ref() {
@@ -781,7 +828,7 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
     let master_items = s.home_master_timeline_slice();
 
     // Collect server LaunchNotice `(env_id, thread_id)` pairs so we deduplicate local finished
-    // cards that already have an authoritative Master LaunchNotice follow-up in the transcript.
+    // cards that already have an authoritative HQ LaunchNotice follow-up in the transcript.
     let mut launch_notice_threads: HashSet<(String, String)> = HashSet::new();
     for item in master_items {
         if let TimelineItem::Notice {
@@ -798,19 +845,44 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
         }
     }
 
-    // Partition Master turns by `UserMessage` boundaries.
-    let mut turn_spans: Vec<(usize, usize, String)> = Vec::new();
-    if show_chat && !master_items.is_empty() {
+    // Partition HQ turns by `UserMessage` boundaries and resolve monotonic timestamps so older
+    // unanchored/seeded work cards appear ABOVE newer chat turns rather than below them.
+    let mut raw_spans: Vec<(usize, usize, String, Option<i64>, bool)> = Vec::new();
+    if show_chat && home_tid.is_some() && !master_items.is_empty() {
         let mut start = 0usize;
         let mut current_id = master_items[0].id().to_owned();
         for (idx, item) in master_items.iter().enumerate() {
             if idx > 0 && matches!(item, TimelineItem::UserMessage { .. }) {
-                turn_spans.push((start, idx, current_id));
+                let (raw_ms, has_ts) = turn_span_timestamp(&master_items[start..idx]);
+                raw_spans.push((start, idx, current_id, raw_ms, has_ts));
                 start = idx;
                 current_id = item.id().to_owned();
             }
         }
-        turn_spans.push((start, master_items.len(), current_id));
+        let (raw_ms, has_ts) = turn_span_timestamp(&master_items[start..]);
+        raw_spans.push((start, master_items.len(), current_id, raw_ms, has_ts));
+    }
+
+    let mut prev_ms = i64::MIN;
+    let mut turn_spans: Vec<TurnSpanInfo> = Vec::with_capacity(raw_spans.len());
+    for idx in 0..raw_spans.len() {
+        let (start, end, ref id, raw_ms, has_timestamp) = raw_spans[idx];
+        let resolved = match raw_ms {
+            Some(ms) => ms,
+            None => raw_spans[idx + 1..]
+                .iter()
+                .find_map(|(_, _, _, ms, _)| ms.filter(|&m| m < i64::MAX))
+                .unwrap_or(if prev_ms > i64::MIN { prev_ms } else { now_ms }),
+        };
+        let sort_ms = resolved.max(prev_ms);
+        prev_ms = sort_ms;
+        turn_spans.push(TurnSpanInfo {
+            start,
+            end,
+            id: id.clone(),
+            sort_ms,
+            has_timestamp,
+        });
     }
 
     let visible_entries: Vec<&MasterFeedEntry> = if show_events {
@@ -836,24 +908,6 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
     } else {
         Vec::new()
     };
-
-    let mut by_anchor: HashMap<Option<&str>, Vec<&MasterFeedEntry>> = HashMap::new();
-    let known_turn_anchors: HashSet<&str> = master_items
-        .iter()
-        .filter_map(|it| match it {
-            TimelineItem::UserMessage { id, .. } | TimelineItem::AssistantMessage { id, .. } => {
-                Some(id.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    for entry in visible_entries {
-        let anchor = entry
-            .after_master_msg_id
-            .as_deref()
-            .filter(|id| known_turn_anchors.contains(*id));
-        by_anchor.entry(anchor).or_default().push(entry);
-    }
 
     let is_quiet_entry = |entry: &MasterFeedEntry| -> bool {
         if matches!(
@@ -1006,40 +1060,89 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
         flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
     };
 
-    if let Some(ref mtid) = home_tid {
+    if let Some(ref mtid) = home_tid
+        && !turn_spans.is_empty()
+    {
+        let mut item_to_turn_idx: HashMap<&str, usize> = HashMap::new();
+        for (t_idx, span) in turn_spans.iter().enumerate() {
+            for item in &master_items[span.start..span.end] {
+                if matches!(
+                    item,
+                    TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
+                ) {
+                    item_to_turn_idx.insert(item.id(), t_idx);
+                }
+            }
+        }
+
+        let mut pre_entries: Vec<&MasterFeedEntry> = Vec::new();
+        let mut post_turn: Vec<Vec<&MasterFeedEntry>> = vec![Vec::new(); turn_spans.len()];
+        for entry in visible_entries {
+            // Historical `seed/` cards always position purely by `happened_ms`. Live events honor
+            // their explicit turn anchor unless their timestamp predates that turn beyond clock skew.
+            let anchored_idx = if entry.id.starts_with("seed/") {
+                None
+            } else {
+                entry
+                    .after_master_msg_id
+                    .as_deref()
+                    .and_then(|id| item_to_turn_idx.get(id).copied())
+                    .filter(|&t_idx| {
+                        let span = &turn_spans[t_idx];
+                        !(span.has_timestamp
+                            && span.sort_ms < i64::MAX
+                            && entry.happened_ms.saturating_add(ANCHOR_CLOCK_SKEW_MS)
+                                < span.sort_ms)
+                    })
+            };
+
+            if let Some(t_idx) = anchored_idx {
+                post_turn[t_idx].push(entry);
+            } else {
+                let slot = turn_spans.partition_point(|span| span.sort_ms <= entry.happened_ms);
+                if slot == 0 {
+                    pre_entries.push(entry);
+                } else {
+                    post_turn[slot - 1].push(entry);
+                }
+            }
+        }
+
+        pre_entries.sort_by(|a, b| {
+            a.happened_ms
+                .cmp(&b.happened_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        push_entries_band(&mut rows, "pre", pre_entries, false, true);
+
         let total_turns = turn_spans.len();
-        for (idx, (start, end, id)) in turn_spans.into_iter().enumerate() {
+        for (idx, (span, mut band)) in turn_spans.into_iter().zip(post_turn).enumerate() {
+            let is_last = idx + 1 == total_turns;
             rows.push(MasterVirtualRow::MasterTurn {
                 env_id: home_env.clone(),
                 thread_id: mtid.clone(),
-                start,
-                end,
-                id: id.clone(),
-                is_last: idx + 1 == total_turns,
+                start: span.start,
+                end: span.end,
+                id: span.id.clone(),
+                is_last,
             });
-            let mut turn_entries = Vec::new();
-            for item in &master_items[start..end] {
-                if let Some(list) = by_anchor.remove(&Some(item.id())) {
-                    turn_entries.extend(list);
-                }
-            }
-            turn_entries.sort_by(|a, b| {
+            band.sort_by(|a, b| {
                 a.happened_ms
                     .cmp(&b.happened_ms)
                     .then_with(|| a.id.cmp(&b.id))
             });
-            push_entries_band(&mut rows, &id, turn_entries, true, false);
+            let band_id = if is_last { "tail" } else { span.id.as_str() };
+            push_entries_band(&mut rows, band_id, band, true, is_last);
         }
+    } else {
+        let mut tail = visible_entries;
+        tail.sort_by(|a, b| {
+            a.happened_ms
+                .cmp(&b.happened_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        push_entries_band(&mut rows, "tail", tail, false, true);
     }
-
-    let mut tail: Vec<&MasterFeedEntry> = by_anchor.into_values().flatten().collect();
-    tail.sort_by(|a, b| {
-        a.happened_ms
-            .cmp(&b.happened_ms)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let has_rows = !rows.is_empty();
-    push_entries_band(&mut rows, "tail", tail, has_rows, true);
 
     if rows.is_empty() {
         rows.push(MasterVirtualRow::StarterEmpty);
@@ -1204,7 +1307,7 @@ fn render_batch_card(
     let mut actions = row().gap(6.0).pt(4.0).center_y().child(
         small_button(
             format!("master-batch-ask/{band_id}/{env_id}/{group_id}"),
-            "Ask Master",
+            "Ask HQ",
             ButtonVariant::Outline,
         )
         .on_press(move |s: &mut AppState| s.ask_master_about_batch(&ask_env, &ask_gid))
@@ -1678,7 +1781,7 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
             .child(
                 small_button(
                     format!("master-event-ask/{}", entry.id),
-                    "Ask Master",
+                    "Ask HQ",
                     ButtonVariant::Outline,
                 )
                 .on_press(move |s: &mut AppState| {
@@ -1785,13 +1888,13 @@ fn render_starter_empty(k: &Kit) -> El {
                 .center_y()
                 .child(icon(&ICON_SPARK, 14.0).color(c.text_accent))
                 .child(
-                    text("Master Control Center")
+                    text("HQ")
                         .font(k.ty.ui_medium)
                         .color(c.text_strong),
                 ),
         )
         .child(
-            text("Completed work, batches, and PR updates stream here at zero token cost. Drop any task here to have Master launch and coordinate threads across servers.")
+            text("Completed work, batches, and PR updates stream here at zero token cost. Drop any task here to have HQ launch and coordinate threads across servers.")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap(),
@@ -2761,7 +2864,7 @@ fn render_master_sheet_overlay(
     let mut scrim = row()
         .key("master-sheet-scrim")
         .role("button")
-        .label("Return to Master")
+        .label("Return to HQ")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(if dark { 0.50 } else { 0.24 }))
         .cursor(Cursor::Pointer)
@@ -2781,7 +2884,7 @@ fn render_master_sheet_overlay(
                         .fill(c.layer_01.alpha(0.92))
                         .border(1.0, c.border_muted)
                         .child(
-                            text("← Master")
+                            text("← HQ")
                                 .font(k.ty.small_medium)
                                 .color(c.text_base)
                                 .nowrap(),
@@ -2827,7 +2930,7 @@ fn render_master_sheet_overlay(
     }
 
     let back_label = if depth <= 1 {
-        "← Master".to_owned()
+        "← HQ".to_owned()
     } else {
         let prev = &stack[depth - 2];
         let prev_name = match &prev.kind {
@@ -2939,7 +3042,7 @@ fn render_top_sheet_contents(
                         .gap(12.0)
                         .child(text(headline).font(k.ty.ui_medium).color(c.text_strong))
                         .child(
-                            text("Review yesterday's completed work, active pull requests, and time split without leaving Master.")
+                            text("Review yesterday's completed work, active pull requests, and time split without leaving HQ.")
                                 .font(k.ty.small)
                                 .color(c.text_muted)
                                 .wrap(),
@@ -3146,7 +3249,7 @@ fn render_top_sheet_contents(
 
             header = header
                 .child(
-                    small_button("master-sheet-ask", "Ask Master", ButtonVariant::Outline)
+                    small_button("master-sheet-ask", "Ask HQ", ButtonVariant::Outline)
                         .on_press(move |s: &mut AppState| {
                             s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
                             s.close_all_master_sheets();
@@ -3724,7 +3827,7 @@ pub fn sidebar_master_home(s: &AppState, k: &Kit) -> El {
         .key("sidebar-master-home")
         .role("button")
         .tab_stop(k)
-        .label("Open Master Control Center")
+        .label("Open HQ")
         .w_full()
         .h(34.0)
         .px(8.0)
@@ -3752,7 +3855,7 @@ pub fn sidebar_master_home(s: &AppState, k: &Kit) -> El {
                 }),
         )
         .child(
-            text("Master")
+            text("HQ")
                 .font(k.ty.ui_medium)
                 .color(c.text_strong)
                 .nowrap(),

@@ -457,7 +457,7 @@ impl AppState {
     /// so macOS Mission Control, App Exposé, Stage Manager, and window previews show project + title.
     pub fn resolved_window_title(&self) -> String {
         match self.active_tab {
-            WorkspaceTab::Master => "Master — r3".to_owned(),
+            WorkspaceTab::Master => "HQ — r3".to_owned(),
             WorkspaceTab::PullRequests => "Pull requests — r3".to_owned(),
             WorkspaceTab::Automations => "Automations — r3".to_owned(),
             WorkspaceTab::Usage => "Usage — r3".to_owned(),
@@ -505,7 +505,7 @@ impl AppState {
             self.window_title_cache_key = None;
         }
         let unchanged = match self.active_tab {
-            WorkspaceTab::Master => self.last_window_title == "Master — r3",
+            WorkspaceTab::Master => self.last_window_title == "HQ — r3",
             WorkspaceTab::PullRequests => self.last_window_title == "Pull requests — r3",
             WorkspaceTab::Automations => self.last_window_title == "Automations — r3",
             WorkspaceTab::Usage => self.last_window_title == "Usage — r3",

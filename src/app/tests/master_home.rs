@@ -1013,3 +1013,153 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(rt.find("master-sheet-stack").is_none());
 }
+
+#[test]
+fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.switch_tab(WorkspaceTab::Master);
+
+    // Create HQ thread + three work threads.
+    let hq = test_thread("t-hq", "proj-t3code", "HQ");
+    let t_old = test_thread("t-old", "proj-t3code", "Deploy AMM quality service");
+    let t_mid = test_thread("t-mid", "proj-t3code", "Fix auth race");
+    let t_new = test_thread("t-new", "proj-t3code", "Usage chart polish");
+    state.threads.push(hq);
+    state.threads.push(t_old);
+    state.threads.push(t_mid);
+    state.threads.push(t_new);
+    state.set_master_thread("t-hq".to_owned());
+
+    let t1_ms = crate::protocol::parse_iso8601_utc_ms("2026-12-29T05:00:00Z").unwrap();
+    let old_ms = t1_ms - 13 * 3_600_000;
+    let mid_ms = t1_ms + 30 * 60_000;
+    let t2_ms = t1_ms + 60 * 60_000;
+    let new_ms = t2_ms + 5 * 60_000;
+
+    // 1. Historical unanchored card (13h ago) + brand-new optimistic local HQ message ("now"):
+    // the new HQ chat turn MUST render BELOW the 13h-old card, never at the top above SINCE THEN.
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "seed/env-home/t-old/1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-old".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r-old".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: old_ms,
+        // Even a stale persisted anchor on a `seed/` entry must not pull it below newer chat turns.
+        after_master_msg_id: Some("u-turn-2".to_owned()),
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    state.timelines.insert(
+        "t-hq".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "local-msg-1".to_owned(),
+            message_id: "msg-1".to_owned(),
+            text: "so, every update will show up here?".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "now".to_owned(),
+            automation: None,
+        }],
+    );
+
+    let mut rt = sized(state, 1280.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+    let old_pos = rt
+        .find("master-event/seed/env-home/t-old/1")
+        .expect("13h-old seeded card should render");
+    let local_turn_pos = rt
+        .find("master-turn/local-msg-1")
+        .expect("brand-new local HQ turn should render");
+    assert!(
+        old_pos.1 < local_turn_pos.1,
+        "13h-old finished card (y={}) must sit ABOVE the brand-new HQ chat turn (y={})",
+        old_pos.1,
+        local_turn_pos.1
+    );
+    assert!(
+        rt.find("master-since-div/tail").is_none(),
+        "No SINCE THEN divider should appear when nothing happened after the newest turn"
+    );
+
+    // 2. Multi-turn server timeline + events before Turn 1, between Turn 1 & Turn 2, and after Turn 2.
+    rt.state.timelines.insert(
+        "t-hq".to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-turn-1".to_owned(),
+                message_id: "u-turn-1".to_owned(),
+                text: "First HQ check-in".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-29T05:00:00Z".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-turn-1".to_owned(),
+                message_id: "a-turn-1".to_owned(),
+                text: "All clear.".to_owned(),
+                streaming: false,
+                timestamp: "2026-12-29T05:00:10Z".to_owned(),
+                meta: None,
+            },
+            TimelineItem::UserMessage {
+                id: "u-turn-2".to_owned(),
+                message_id: "u-turn-2".to_owned(),
+                text: "Second HQ check-in".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-29T06:00:00Z".to_owned(),
+                automation: None,
+            },
+        ],
+    );
+    rt.state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-mid".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-mid".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r-mid".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: mid_ms,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    rt.state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-new".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-new".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r-new".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: new_ms,
+        after_master_msg_id: Some("u-turn-2".to_owned()),
+        disclosed_to_master: false,
+        superseded: false,
+    });
+    rt.state.master_feed.bump();
+    settle_frames(&mut rt, 2);
+
+    assert!(rt.duplicate_keys().is_empty());
+    let y_old = rt.find("master-event/seed/env-home/t-old/1").expect("old card").1;
+    let y_t1 = rt.find("master-turn/u-turn-1").expect("turn 1").1;
+    let y_since_1 = rt.find("master-since-div/u-turn-1").expect("since turn 1").1;
+    let y_mid = rt.find("master-event/ev-mid").expect("mid card").1;
+    let y_t2 = rt.find("master-turn/u-turn-2").expect("turn 2").1;
+    let y_since_2 = rt.find("master-since-div/tail").expect("since turn 2").1;
+    let y_new = rt.find("master-event/ev-new").expect("new card").1;
+
+    assert!(
+        y_old < y_t1 && y_t1 < y_since_1 && y_since_1 < y_mid && y_mid < y_t2 && y_t2 < y_since_2 && y_since_2 < y_new,
+        "Expected strictly chronological order old({y_old}) < t1({y_t1}) < since1({y_since_1}) < mid({y_mid}) < t2({y_t2}) < since2({y_since_2}) < new({y_new})"
+    );
+}

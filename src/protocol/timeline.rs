@@ -593,8 +593,9 @@ impl TimelineItem {
         let is_running = matches!(status.as_str(), "in_progress" | "running" | "pending");
         let started_at_opt = first_str(obj, &["startedAt", "createdAt"]).map(str::to_owned);
         let updated_at_opt =
-            first_str(obj, &["completedAt", "updatedAt", "startedAt"]).map(str::to_owned);
-        let timestamp = updated_at_opt.clone().unwrap_or_default();
+            first_str(obj, &["completedAt", "updatedAt", "startedAt", "createdAt"])
+                .map(str::to_owned);
+        let mut timestamp = updated_at_opt.clone().unwrap_or_default();
 
         match kind {
             "user_message" => {
@@ -624,6 +625,13 @@ impl TimelineItem {
                     if created_by.is_none() && !msg.created_by.is_empty() {
                         created_by = Some(msg.created_by.clone());
                     }
+                    if timestamp.is_empty() {
+                        timestamp = if !msg.created_at.is_empty() {
+                            msg.created_at.clone()
+                        } else {
+                            msg.updated_at.clone()
+                        };
+                    }
                 }
                 let text = lower_line_notes(strip_context(&text), context);
                 let (text, automation) = resolve_automation_prompt(
@@ -645,10 +653,19 @@ impl TimelineItem {
             "assistant_message" => {
                 let message_id = str_or(obj, "messageId", &id);
                 let mut text = str_or(obj, "text", "");
-                if text.is_empty()
+                if (text.is_empty() || timestamp.is_empty())
                     && let Some(msg) = find_message(&message_id)
                 {
-                    text = msg.text.clone();
+                    if text.is_empty() {
+                        text = msg.text.clone();
+                    }
+                    if timestamp.is_empty() {
+                        timestamp = if !msg.updated_at.is_empty() {
+                            msg.updated_at.clone()
+                        } else {
+                            msg.created_at.clone()
+                        };
+                    }
                 }
                 let streaming = bool_opt(obj, "streaming").unwrap_or(status == "in_progress");
                 let phase = str_opt(obj, "phase");

@@ -1087,11 +1087,11 @@ pub(super) fn mount_settings(
             let conversations = settings_card(
                 vec![
                     settings_row(
-                        "Open Master on launch",
-                        "Start directly in the Master Control Center (⌘0) with your live stream and Needs You rail.",
+                        "Open HQ on launch",
+                        "Start directly in HQ (⌘0) with your live stream and inline Needs You actions.",
                         toggle(
                             "toggle-master-home-mode",
-                            "Open Master on launch",
+                            "Open HQ on launch",
                             s.persisted.master_home_mode,
                             AppState::toggle_master_home_mode,
                             k,

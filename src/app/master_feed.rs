@@ -770,7 +770,6 @@ impl AppState {
             return;
         }
 
-        let anchor = self.latest_master_turn_anchor();
         let mut added = false;
         let mut candidates: Vec<&ThreadShell> = threads
             .iter()
@@ -825,13 +824,15 @@ impl AppState {
                 None
             };
             if let Some(kind) = kind {
+                // Historical seeded cards carry no turn anchor so the HQ stream interleaves them
+                // purely by their real `happened_ms` relative to HQ chat turns.
                 self.master_feed.entries.push(MasterFeedEntry {
                     id: format!("seed/{env}/{}/{happened_ms}", thr.id),
                     env_id: env.clone(),
                     thread_id: thr.id.clone(),
                     kind,
                     happened_ms,
-                    after_master_msg_id: anchor.clone(),
+                    after_master_msg_id: None,
                     disclosed_to_master: false,
                     superseded: false,
                 });
