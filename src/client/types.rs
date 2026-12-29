@@ -1127,6 +1127,7 @@ pub enum ClientCommand {
     LoadIssues {
         state: String,
         project_id: Option<String>,
+        exclude_project_ids: Vec<String>,
         limit: usize,
         merge: bool,
         refresh_epoch: u64,

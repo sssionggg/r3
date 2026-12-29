@@ -1157,6 +1157,7 @@ impl AppState {
     }
 
     pub fn select_thread(&mut self, thread_id: String) {
+        self.note_user_activity();
         if self.is_master_thread(&thread_id) {
             // Single active Master surface: opening Master in main closes the docked chatbox.
             self.master.open = false;

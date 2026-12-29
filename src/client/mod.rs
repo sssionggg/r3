@@ -545,6 +545,10 @@ pub(super) struct Session {
     pub(super) pr_refresh_sub_id: Option<String>,
     pub(super) last_pr_refresh: Option<PullRequestRefresh>,
     pub(super) pending_rpcs: HashMap<String, PendingRpc>,
+    /// Canonical read-dedupe key (`"<method>\0<json>"`) -> primary in-flight `req_id`.
+    pub(super) in_flight_read_keys: HashMap<String, String>,
+    /// Additional waiters coalesced onto an identical in-flight read `req_id`.
+    pub(super) coalesced_reads: HashMap<String, Vec<PendingRpc>>,
     outbox: Outbox,
     /// Stream request IDs that we intentionally interrupted; their subsequent Failure(Interrupt) Exit is expected.
     pub(super) interrupted_req_ids: HashSet<String>,
@@ -652,6 +656,8 @@ impl Session {
     pub(super) fn reset_ws_transport_state(&mut self) {
         self.fail_awaited();
         self.drain_orphaned_rpcs();
+        self.in_flight_read_keys.clear();
+        self.coalesced_reads.clear();
         self.frame_assembler.reset();
         self.byte_windowed_reqs.clear();
         self.acked_chunks_by_req.clear();
@@ -781,6 +787,75 @@ impl Session {
             self.pending_rpcs.insert(req_id.clone(), p);
         }
         Ok(req_id)
+    }
+
+    pub(super) fn clear_in_flight_read(&mut self, req_id: &str) -> Vec<PendingRpc> {
+        self.in_flight_read_keys.retain(|_, id| id != req_id);
+        self.coalesced_reads.remove(req_id).unwrap_or_default()
+    }
+
+    pub(super) fn invalidate_in_flight_pr_reads(&mut self) {
+        self.in_flight_read_keys
+            .retain(|key, _| !key.starts_with("pullRequests."));
+    }
+
+    fn read_dedupe_key(method: &str, payload: &Value) -> String {
+        format!("{method}\0{payload}")
+    }
+
+    fn should_record_coalesced_waiter(pending: &PendingRpc) -> bool {
+        matches!(
+            pending,
+            PendingRpc::PullRequests { .. }
+                | PendingRpc::Issues { .. }
+                | PendingRpc::IssueDetail { .. }
+                | PendingRpc::PullRequestFilesViewed { .. }
+                | PendingRpc::PullRequestArtifacts { .. }
+        )
+    }
+
+    /// Sends a read RPC unless an identical (or strictly fresher) read is already in flight on
+    /// this session, in which case `pending` is coalesced onto the existing request.
+    pub(super) fn call_deduped_read(
+        &mut self,
+        prefix: &str,
+        method: &str,
+        payload: Value,
+        pending: PendingRpc,
+    ) -> Result<bool, String> {
+        let key = Self::read_dedupe_key(method, &payload);
+        let existing_id = self
+            .in_flight_read_keys
+            .get(&key)
+            .cloned()
+            .or_else(|| {
+                // If an `allowStale: false` (fresh) read of the same PR detail/activity is already
+                // in flight, a concurrent `allowStale: true` read can safely share its answer.
+                if matches!(method, "pullRequests.detail" | "pullRequests.activity")
+                    && payload.get("allowStale").and_then(Value::as_bool) == Some(true)
+                {
+                    let mut fresh_payload = payload.clone();
+                    fresh_payload["allowStale"] = Value::Bool(false);
+                    let fresh_key = Self::read_dedupe_key(method, &fresh_payload);
+                    self.in_flight_read_keys.get(&fresh_key).cloned()
+                } else {
+                    None
+                }
+            });
+        if let Some(primary_id) = existing_id
+            && self.pending_rpcs.contains_key(&primary_id)
+        {
+            if Self::should_record_coalesced_waiter(&pending) {
+                self.coalesced_reads
+                    .entry(primary_id)
+                    .or_default()
+                    .push(pending);
+            }
+            return Ok(false);
+        }
+        let req_id = self.call_rpc(prefix, method, payload, Some(pending))?;
+        self.in_flight_read_keys.insert(key, req_id);
+        Ok(true)
     }
 
     pub(super) fn call_rpc_ref(

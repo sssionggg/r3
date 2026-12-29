@@ -119,8 +119,10 @@ fn scripts_in(val: &Value) -> Option<Vec<ProjectScript>> {
 }
 
 /// Reads a project's own scripts, leaving out those this version doesn't know how to read.
-pub fn read_scripts<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<ProjectScript>, D::Error> {
-    Value::deserialize(from).map(|val| scripts_in(&val).unwrap_or_default())
+pub fn read_scripts<'de, D: Deserializer<'de>>(
+    from: D,
+) -> Result<Box<[ProjectScript]>, D::Error> {
+    Value::deserialize(from).map(|val| scripts_in(&val).unwrap_or_default().into_boxed_slice())
 }
 
 /// Where the server's settings keep the scripts of all projects.

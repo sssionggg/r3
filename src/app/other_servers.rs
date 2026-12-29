@@ -880,7 +880,16 @@ impl AppState {
                 let mut follow_next: Option<Box<ClientCommand>> = None;
                 let mut batch_error: Option<String> = None;
                 let mut list_non_empty = false;
+                let mut keep_rate_limit = false;
                 if let Some(server) = self.other_servers.get_mut(id) {
+                    server.live.prs_loaded_once = true;
+                    keep_rate_limit = refresh_epoch > 0
+                        && refresh_epoch == server.live.pr_refresh_epoch
+                        && server
+                            .live
+                            .pr_refresh_error
+                            .as_deref()
+                            .is_some_and(super::pr_follow::is_rate_limit_error);
                     for (host, viewer) in res.viewers {
                         server.live.pr_viewers.insert(host, viewer);
                     }
@@ -947,8 +956,13 @@ impl AppState {
                                     batch_error = Some(err);
                                 } else {
                                     let seen = &server.live.pr_refresh_seen_keys;
+                                    let includes_done = server.live.pr_refresh_includes_done;
                                     server.live.pull_requests.retain(|pr| {
-                                        seen.contains(&(pr.repository.to_ascii_lowercase(), pr.number))
+                                        (!includes_done && !pr.state.eq_ignore_ascii_case("open"))
+                                            || seen.contains(&(
+                                                pr.repository.to_ascii_lowercase(),
+                                                pr.number,
+                                            ))
                                     });
                                 }
                             }
@@ -971,6 +985,9 @@ impl AppState {
                         bridge.send(*next);
                     }
                 }
+                if !keep_rate_limit {
+                    self.clear_pr_rate_limit(Some(id));
+                }
                 if let Some(err) = batch_error
                     && (list_non_empty || self.any_env_has_prs())
                     && self.active_tab == super::WorkspaceTab::PullRequests
@@ -984,6 +1001,7 @@ impl AppState {
                 return;
             }
             ClientEvent::PullRequestsFailed { refresh_epoch, error } => {
+                self.note_pr_rate_limit_error(Some(id), &error);
                 let mut report_error: Option<String> = None;
                 if let Some(server) = self.other_servers.get_mut(id)
                     && refresh_epoch > 0
@@ -1019,22 +1037,17 @@ impl AppState {
                         self.reload_active_pr_detail_fresh();
                     }
                 } else {
-                    self.refresh_pooled_pull_requests(id);
-                    if self.pr_issues_subtab == 1
-                        || self
-                            .other_servers
-                            .get(id)
-                            .is_some_and(|o| o.live.issues.is_empty())
-                    {
+                    if self.pr_issues_subtab == 1 {
                         self.refresh_pooled_issues(id);
-                    }
-                    if self.pr_issues_subtab == 0
-                        && self
+                    } else {
+                        self.refresh_pooled_pull_requests_opts(id, true, true, false);
+                        if self
                             .active_pr_view
                             .as_ref()
                             .is_some_and(|v| v.environment_id.as_deref() == Some(id))
-                    {
-                        self.reload_active_pr_detail_fresh();
+                        {
+                            self.reload_active_pr_detail_fresh();
+                        }
                     }
                 }
                 return;
@@ -1160,10 +1173,14 @@ impl AppState {
                     if refresh_epoch == server.live.issue_refresh_epoch {
                         server.live.issue_refresh_settled = refresh_epoch;
                     }
+                    server.live.issues_loaded_once = true;
+                    server.live.issue_last_refreshed_at = Some(Instant::now());
                 }
+                self.clear_issue_rate_limit(Some(id));
                 return;
             }
             ClientEvent::IssuesFailed { refresh_epoch, error } => {
+                self.note_issue_rate_limit_error(Some(id), &error);
                 let mut report = false;
                 if let Some(server) = self.other_servers.get_mut(id)
                     && refresh_epoch > 0
@@ -1287,9 +1304,6 @@ impl AppState {
                     cat.machine_kind = Some(mk);
                 }
                 self.remember_server_name(id, &label);
-                if ws_live {
-                    self.prime_pooled_prs_and_issues(id);
-                }
                 return;
             }
             ClientEvent::RouteUpgraded {
@@ -2229,7 +2243,10 @@ impl AppState {
                 server.live.older_settled_error = None;
                 server.live.older_settled_cursor = None;
                 server.live.older_settled_cursor_scope = None;
-                prime_prs = server.reach == Reach::Live && server.live.pull_requests.is_empty();
+                prime_prs = server.reach == Reach::Live
+                    && !server.live.prs_loaded_once
+                    && server.live.pr_refresh_epoch == 0
+                    && server.live.pull_requests.is_empty();
                 None
             }
             ClientEvent::ThreadUpdated(thread) => {
