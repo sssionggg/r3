@@ -123,6 +123,7 @@ pub struct EnvironmentSessionData {
     pub composer_aside: Option<ComposerContent>,
     pub returned_messages: HashMap<String, ComposerContent>,
     pub composer_stashes: Vec<ComposerStashEntry>,
+    pub prompt_history: HashMap<String, Vec<String>>,
     pub side_chat_composers: HashMap<String, TextEdit>,
     pub side_chat_citations: HashMap<String, Vec<AssistantCitation>>,
     pub popout_composers: HashMap<String, TextEdit>,
@@ -138,9 +139,13 @@ pub struct EnvironmentSessionData {
     pub secret_field_inputs: HashMap<(String, String), TextEdit>,
     pub pull_requests: TrackedVec<PullRequestEntry>,
     pub pr_viewers: HashMap<String, String>,
+    pub pr_last_refreshed_at: Option<Instant>,
+    pub pr_done_last_refreshed_at: Option<Instant>,
+    pub prs_loaded_once: bool,
     pub pr_refresh_epoch: u64,
     pub pr_refresh_expected_batches: usize,
     pub pr_refresh_received_batches: usize,
+    pub pr_refresh_includes_done: bool,
     pub pr_refresh_seen_keys: HashSet<(String, u64)>,
     pub pr_refresh_error: Option<String>,
     pub pr_reply: TextEdit,
@@ -149,11 +154,14 @@ pub struct EnvironmentSessionData {
     pub pr_reviews: PrReviews,
     pub pr_quick_fix_threads: HashMap<(String, u64), String>,
     pub issues: TrackedVec<IssueEntry>,
+    pub issue_last_refreshed_at: Option<Instant>,
+    pub issues_loaded_once: bool,
     pub issue_refresh_epoch: u64,
     pub issue_refresh_epoch_started: u64,
     pub issue_refresh_settled: u64,
     pub issue_refresh_error: Option<String>,
     pub issue_details: HashMap<String, IssueDetail>,
+    pub issue_detail_loaded_at: HashMap<String, Instant>,
     pub issue_detail_order: VecDeque<String>,
     pub workflows: WorkflowRunsSnapshot,
     pub workflows_feed: FeedState,
@@ -307,6 +315,7 @@ impl Default for EnvironmentSessionData {
             composer_aside: None,
             returned_messages: HashMap::new(),
             composer_stashes: Vec::new(),
+            prompt_history: HashMap::new(),
             side_chat_composers: HashMap::new(),
             side_chat_citations: HashMap::new(),
             popout_composers: HashMap::new(),
@@ -322,9 +331,13 @@ impl Default for EnvironmentSessionData {
             secret_field_inputs: HashMap::new(),
             pull_requests: TrackedVec::default(),
             pr_viewers: HashMap::new(),
+            pr_last_refreshed_at: None,
+            pr_done_last_refreshed_at: None,
+            prs_loaded_once: false,
             pr_refresh_epoch: 0,
             pr_refresh_expected_batches: 0,
             pr_refresh_received_batches: 0,
+            pr_refresh_includes_done: true,
             pr_refresh_seen_keys: HashSet::new(),
             pr_refresh_error: None,
             pr_reply: TextEdit::default(),
@@ -333,11 +346,14 @@ impl Default for EnvironmentSessionData {
             pr_reviews: PrReviews::default(),
             pr_quick_fix_threads: HashMap::new(),
             issues: TrackedVec::default(),
+            issue_last_refreshed_at: None,
+            issues_loaded_once: false,
             issue_refresh_epoch: 0,
             issue_refresh_epoch_started: 0,
             issue_refresh_settled: 0,
             issue_refresh_error: None,
             issue_details: HashMap::new(),
+            issue_detail_loaded_at: HashMap::new(),
             issue_detail_order: VecDeque::new(),
             workflows: WorkflowRunsSnapshot::default(),
             workflows_feed: FeedState::default(),
@@ -1001,6 +1017,9 @@ impl AppState {
         live.composer_aside = self.composer_aside.take();
         live.returned_messages = std::mem::take(&mut self.returned_messages);
         live.composer_stashes = std::mem::take(&mut self.composer_stashes);
+        live.prompt_history = std::mem::take(&mut self.prompt_history);
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
         live.side_chat_composers = std::mem::take(&mut self.side_chat_composers);
         live.side_chat_citations = std::mem::take(&mut self.side_chat_citations);
         live.popout_composers = std::mem::take(&mut self.popout_composers);
@@ -1017,13 +1036,20 @@ impl AppState {
         live.secret_field_inputs = std::mem::take(&mut self.secret_field_inputs);
         live.pull_requests = std::mem::take(&mut self.pull_requests);
         live.pr_viewers = std::mem::take(&mut self.pr_viewers);
+        live.pr_last_refreshed_at = self.pr_last_refreshed_at.take();
+        live.pr_done_last_refreshed_at = self.pr_done_last_refreshed_at.take();
+        live.pr_refresh_includes_done = std::mem::replace(&mut self.pr_refresh_includes_done, true);
+        live.prs_loaded_once = std::mem::take(&mut self.prs_loaded_once);
         live.pr_reply = std::mem::take(&mut self.pr_reply);
         live.pr_comment = std::mem::take(&mut self.pr_comment);
         live.pr_reply_drafts = std::mem::take(&mut self.pr_reply_drafts);
         live.pr_reviews = std::mem::take(&mut self.pr_reviews);
         live.pr_quick_fix_threads = std::mem::take(&mut self.pr_quick_fix_threads);
         live.issues = std::mem::take(&mut self.issues);
+        live.issue_last_refreshed_at = self.issue_last_refreshed_at.take();
+        live.issues_loaded_once = std::mem::take(&mut self.issues_loaded_once);
         live.issue_details = std::mem::take(&mut self.issue_details);
+        live.issue_detail_loaded_at = std::mem::take(&mut self.issue_detail_loaded_at);
         live.issue_detail_order = std::mem::take(&mut self.issue_detail_order);
         live.workflows = std::mem::take(&mut self.workflows);
         live.workflows_feed = std::mem::take(&mut self.workflows_feed);
@@ -1239,6 +1265,9 @@ impl AppState {
         self.composer_aside = live.composer_aside;
         self.returned_messages = live.returned_messages;
         self.composer_stashes = live.composer_stashes;
+        self.prompt_history = live.prompt_history;
+        self.prompt_history_cursor = None;
+        self.prompt_history_saved_draft.clear();
         self.side_chat_composers = live.side_chat_composers;
         self.side_chat_citations = live.side_chat_citations;
         self.popout_composers = live.popout_composers;
@@ -1256,13 +1285,20 @@ impl AppState {
         self.secret_field_inputs = live.secret_field_inputs;
         self.pull_requests = live.pull_requests;
         self.pr_viewers = live.pr_viewers;
+        self.pr_last_refreshed_at = live.pr_last_refreshed_at;
+        self.pr_done_last_refreshed_at = live.pr_done_last_refreshed_at;
+        self.pr_refresh_includes_done = live.pr_refresh_includes_done;
+        self.prs_loaded_once = live.prs_loaded_once;
         self.pr_reply = live.pr_reply;
         self.pr_comment = live.pr_comment;
         self.pr_reply_drafts = live.pr_reply_drafts;
         self.pr_reviews = live.pr_reviews;
         self.pr_quick_fix_threads = live.pr_quick_fix_threads;
         self.issues = live.issues;
+        self.issue_last_refreshed_at = live.issue_last_refreshed_at;
+        self.issues_loaded_once = live.issues_loaded_once;
         self.issue_details = live.issue_details;
+        self.issue_detail_loaded_at = live.issue_detail_loaded_at;
         self.issue_detail_order = live.issue_detail_order;
         self.workflows = live.workflows;
         self.workflows_feed = live.workflows_feed;

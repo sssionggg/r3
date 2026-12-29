@@ -7,6 +7,14 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Freshness window for merged/closed PR history lists (5 min) so open-PR refreshes don't
+/// re-query closed/merged history 3x on every focus or event.
+pub(super) const PR_DONE_STALE_SECS: u64 = 300;
+/// Freshness window for the Issues list (60 s; upstream `issues.list` has no server cache).
+pub(super) const ISSUE_VIEW_STALE_SECS: u64 = 60;
+/// Freshness window for reopening a cached PR detail view without re-hitting GitHub.
+const PR_DETAIL_FRESH_SECS: u64 = 60;
+
 /// Cached O(1) lookup tables for PR project resolution and catch-all detection so PR page renders
 /// stay O(P) instead of rescanning `pull_requests` inside nested loops.
 pub(crate) struct PrProjectIndex {
@@ -1590,18 +1598,89 @@ impl AppState {
         env_id: Option<String>,
         pr: ResolvedThreadPr,
     ) {
+        self.note_user_activity();
         let is_new = self.show_pr_view_in_env(thread_id, env_id, pr);
-        let failed = self
-            .active_pr_view
-            .as_ref()
-            .is_some_and(|v| v.detail.is_none() && !v.loading);
-        if is_new || failed {
+        if is_new {
             self.request_active_pr_detail(false);
         } else {
-            // Reopening a cached PR tab: silently revalidate fresh detail/activity in the
-            // background (`fresh: true`) so stale mergeability/conflicts/review state
-            // updates immediately without flashing a loading screen.
-            self.request_active_pr_detail(true);
+            self.activate_active_pr_view(true);
+        }
+    }
+
+    /// Ensures the active PR view has fresh detail, activity, stack (when supported), and review
+    /// guide — reusing cached detail when it is fresh (< 60 s) or merged and not invalidated.
+    fn activate_active_pr_view(&mut self, revalidate_when_stale: bool) {
+        let Some(view) = self.active_pr_view.as_ref() else {
+            return;
+        };
+        if !view.can_load() {
+            return;
+        }
+        let env_id = view.environment_id.clone();
+        if !self.env_is_live(env_id.as_deref()) {
+            return;
+        }
+        let now = Instant::now();
+        let has_detail = view.detail.is_some();
+        let is_merged = view
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"));
+        let fresh_enough = has_detail
+            && !view.invalidated
+            && (is_merged
+                || view.detail_loaded_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) < Duration::from_secs(PR_DETAIL_FRESH_SECS)
+                }));
+        let backed_off = self.is_pr_env_rate_limited(env_id.as_deref(), now);
+
+        if fresh_enough || (has_detail && backed_off) {
+            let key = view.key.clone();
+            let loaded_at = view.detail_loaded_at.unwrap_or(now);
+            if self.pr_follow.last_view_read_key() != Some(key.as_str()) {
+                self.pr_follow.reads_view(&key, loaded_at);
+            }
+            if !backed_off {
+                self.ensure_active_pr_activity_loaded();
+                self.ensure_active_pr_stack_loaded();
+                if self.env_review_guides_enabled(env_id.as_deref()) {
+                    self.ensure_active_pr_review_guide_loaded();
+                }
+            }
+            return;
+        }
+
+        if has_detail {
+            let fresh = (revalidate_when_stale || view.invalidated) && !is_merged;
+            self.request_active_pr_detail(fresh);
+        } else {
+            self.request_active_pr_detail(false);
+        }
+    }
+
+    fn ensure_active_pr_stack_loaded(&mut self) {
+        let env_id = self
+            .active_pr_view
+            .as_ref()
+            .and_then(|v| v.environment_id.clone());
+        if !self.env_is_live(env_id.as_deref()) {
+            return;
+        }
+        let cmd = self.active_pr_view.as_mut().and_then(|view| {
+            let supports_stacks = view
+                .detail
+                .as_ref()
+                .and_then(|d| d.capabilities.as_ref())
+                .is_some_and(|c| c.stacks == Some(true));
+            if supports_stacks && !view.stack_requested && view.can_load() {
+                view.stack_requested = true;
+                Some(pr_cmd!(view, LoadPullRequestStack))
+            } else {
+                None
+            }
+        });
+        if let Some(cmd) = cmd {
+            self.send_to_pr_env(env_id.as_deref(), cmd);
         }
     }
 
@@ -1627,9 +1706,10 @@ impl AppState {
         if let Some(prev) = self.active_pr_view.take() {
             self.cache_pr_view(prev);
         }
-        if let Some(cached) = self.take_cached_pr_view(&key)
+        if let Some(mut cached) = self.take_cached_pr_view(&key)
             && self.same_view_env(cached.environment_id.as_deref(), target_env.as_deref())
         {
+            cached.prefetched_only = false;
             self.active_pr_view = Some(cached);
             return false;
         }
@@ -1691,6 +1771,7 @@ impl AppState {
     /// Reloads fresh detail, activity, stack, and (when viewing Files or previously loaded) diff
     /// for the active pull request directly from its host (`fresh: true`).
     pub fn refresh_active_pr_detail(&mut self) {
+        self.note_user_activity();
         self.start_refresh_spin(RefreshTarget::PrDetail, false);
         self.reload_active_pr_detail_fresh();
     }
@@ -1712,6 +1793,7 @@ impl AppState {
             .active_pr_view
             .as_ref()
             .and_then(|v| v.environment_id.clone());
+        self.clear_pr_rate_limit(env_id.as_deref());
         let mut fetch_stack: Option<ClientCommand> = None;
         let mut reload_diff = on_files_tab;
         if let Some(view) = self.active_pr_view.as_mut() {
@@ -1771,6 +1853,9 @@ impl AppState {
         pr: ResolvedThreadPr,
         wait: f64,
     ) {
+        self.note_user_activity();
+        self.pr_hover_prefetch_pending = None;
+        self.pr_hover_prefetch_at = None;
         self.clear_active_tooltip();
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;
@@ -1778,6 +1863,47 @@ impl AppState {
         self.show_pr_view_in_env(None, env_id, pr);
         self.pr_page_key = self.active_pr_view.as_ref().map(|v| v.key.clone());
         self.pr_page_load_wait = Some(wait);
+    }
+
+    /// Toggles the Finished (`merged`/`closed`) section on the Pull Requests list and lazily loads
+    /// done PRs if only open PRs have been fetched so far.
+    pub fn toggle_pr_done_open(&mut self) {
+        self.note_user_activity();
+        self.pr_done_open = !self.pr_done_open;
+        if self.pr_done_open && self.pr_done_last_refreshed_at.is_none() {
+            self.refresh_pull_requests_opts(true, true, true);
+        }
+    }
+
+    /// Schedules or cancels a 50 ms hover-intent detail prefetch for a PR queue row so fast cursor
+    /// sweeps across rows don't burst `pullRequests.detail` RPCs while deliberate hovers warm
+    /// immediately before click.
+    pub fn on_pr_row_hover(
+        &mut self,
+        env_id: Option<String>,
+        key: &str,
+        hovered: bool,
+        tx: &mut Tx,
+    ) {
+        let norm_env = self.normalize_env_id(env_id.as_deref());
+        if hovered {
+            if !self.env_is_live(norm_env.as_deref())
+                || self.is_pr_env_rate_limited(norm_env.as_deref(), Instant::now())
+                || self
+                    .pr_view(key)
+                    .is_some_and(|v| self.same_view_env(v.environment_id.as_deref(), norm_env.as_deref()))
+            {
+                return;
+            }
+            self.pr_hover_prefetch_pending = Some((norm_env, key.to_owned()));
+            self.pr_hover_prefetch_at = None;
+            tx.wake_after(Duration::from_millis(50));
+        } else if self.pr_hover_prefetch_pending.as_ref().is_some_and(|(e, k)| {
+            k == key && self.same_view_env(e.as_deref(), norm_env.as_deref())
+        }) {
+            self.pr_hover_prefetch_pending = None;
+            self.pr_hover_prefetch_at = None;
+        }
     }
 
     /// Puts the page's own pull request back in view, or the first one that's waiting.
@@ -1863,6 +1989,7 @@ impl AppState {
     }
 
     pub fn set_pr_page_tab(&mut self, tab: PrViewTab) {
+        self.note_user_activity();
         self.pr_page_tab = tab;
         self.close_pr_reply();
         match tab {
@@ -1882,6 +2009,7 @@ impl AppState {
 
     /// Reads the lists again, and the open pull request from its host.
     pub fn refresh_pr_page(&mut self) {
+        self.note_user_activity();
         self.start_refresh_spin(RefreshTarget::PrPage, false);
         self.pr_page_load_wait = None;
         self.pr_page_load_at = None;
@@ -1903,19 +2031,34 @@ impl AppState {
             })
             .map(|o| o.id.clone())
             .collect();
+        // On the Issues subtab, refresh Issues directly without wiping server-side PR caches.
+        if self.pr_issues_subtab == 1 {
+            if focused_included {
+                self.clear_issue_rate_limit(None);
+            }
+            for eid in &pooled_ids {
+                self.clear_issue_rate_limit(Some(eid));
+            }
+            self.refresh_issues();
+            return;
+        }
+        let now = Instant::now();
         let mut any_invalidated = false;
-        if focused_included
-            && self.send_live(ClientCommand::InvalidatePullRequests {
+        if focused_included {
+            self.clear_pr_rate_limit(None);
+            if self.send_live(ClientCommand::InvalidatePullRequests {
                 project_id: None,
                 host: None,
                 repository: None,
                 number: None,
-            })
-        {
-            self.pr_page_invalidating = true;
-            any_invalidated = true;
+            }) {
+                self.pr_page_invalidating = true;
+                self.pr_follow.suppress_invalidate_echo(None, now);
+                any_invalidated = true;
+            }
         }
         for eid in pooled_ids {
+            self.clear_pr_rate_limit(Some(&eid));
             if self.send_to_env(
                 &eid,
                 ClientCommand::InvalidatePullRequests {
@@ -1925,22 +2068,19 @@ impl AppState {
                     number: None,
                 },
             ) {
+                self.pr_follow.suppress_invalidate_echo(Some(&eid), now);
                 any_invalidated = true;
             }
         }
         if any_invalidated {
-            if self.pr_issues_subtab == 0
-                && let Some(view) = self.active_pr_view.as_mut()
-            {
+            if let Some(view) = self.active_pr_view.as_mut() {
                 self.pr_page_detail_refresh_key = Some(view.key.clone());
                 view.error = None;
             }
             return;
         }
         self.refresh_prs_and_issues();
-        if self.pr_issues_subtab == 0 {
-            self.reload_active_pr_detail_fresh();
-        }
+        self.reload_active_pr_detail_fresh();
     }
 
     /// Scrolls the diff to the first open review comment, or lists them when none sits on a line.
@@ -1964,6 +2104,33 @@ impl AppState {
 
     pub fn poll_pr_page(&mut self, t: f64, tx: &mut Tx) -> bool {
         let mut dirty = self.poll_refresh_spins(t, tx);
+        if let Some((env_opt, key)) = self.pr_hover_prefetch_pending.as_ref() {
+            let invalid = self.active_tab != WorkspaceTab::PullRequests
+                || self.pr_issues_subtab != 0
+                || !self.env_is_live(env_opt.as_deref())
+                || self.is_pr_env_rate_limited(env_opt.as_deref(), Instant::now())
+                || self.pr_view(key).is_some_and(|v| {
+                    self.same_view_env(v.environment_id.as_deref(), env_opt.as_deref())
+                });
+            if invalid {
+                self.pr_hover_prefetch_pending = None;
+                self.pr_hover_prefetch_at = None;
+            } else if let Some(fire_at) = self.pr_hover_prefetch_at {
+                if t >= fire_at {
+                    if let Some((env_opt, key)) = self.pr_hover_prefetch_pending.take() {
+                        self.pr_hover_prefetch_at = None;
+                        if let Some(entry) = self.find_env_pr_in(env_opt.as_deref(), &key) {
+                            self.prefetch_pull_request_entry_in_env(env_opt, &entry);
+                        }
+                    }
+                } else {
+                    tx.wake_after(Duration::from_secs_f64((fire_at - t).max(0.005)));
+                }
+            } else {
+                self.pr_hover_prefetch_at = Some(t + 0.05);
+                tx.wake_after(Duration::from_millis(50));
+            }
+        }
         if let Some(wait) = self.pr_page_load_wait.take() {
             self.pr_page_load_at = Some(t + wait);
         }
@@ -1973,7 +2140,7 @@ impl AppState {
             } else {
                 self.pr_page_load_at = None;
                 if self.active_tab == WorkspaceTab::PullRequests {
-                    self.request_active_pr_detail(false);
+                    self.activate_active_pr_view(false);
                     if self.pr_page_tab == PrViewTab::Files {
                         self.ensure_active_pr_diff_loaded();
                     }
@@ -2677,7 +2844,8 @@ impl AppState {
         if let Some(view) = self.pr_view_for_env_mut(target_env.as_deref(), &key) {
             view.loading = true;
             view.error = None;
-            // The stack is read again once the details are there.
+            view.prefetched_only = !fresh;
+            // The stack is read again once the details are there (skipped for hover prefetches).
             view.stack_requested = false;
             view.stack_loaded = false;
             view.stack_error = None;
@@ -2761,6 +2929,7 @@ impl AppState {
         env_id: Option<String>,
         pr: ResolvedThreadPr,
     ) {
+        self.note_user_activity();
         self.dismiss_pr_hover_card();
         if thread_id.is_none() && self.active_tab == WorkspaceTab::PullRequests {
             self.pr_issues_subtab = 0;
@@ -3133,16 +3302,17 @@ impl AppState {
     }
 
     /// Prefetches a lightweight `pullRequests.preview` for an inline Markdown PR link if not yet
-    /// cached or in-flight.
+    /// cached, known locally, rate-limited, or in-flight.
     fn request_pr_link_preview(&mut self, host: &str, repository: &str, number: u64) {
         let key = format!("{repository}#{number}");
         if self.pr_link_previews.contains_key(&key)
             || self.pr_link_preview_in_flight.contains(&key)
             || self.pr_link_preview_failed.contains(&key)
+            || self.resolve_pr_link_preview(repository, number).is_some()
         {
             return;
         }
-        if !self.connection.is_live() {
+        if !self.connection.is_live() || self.is_pr_env_rate_limited(None, Instant::now()) {
             return;
         }
         let project_id = self.resolve_project_id_for_pr_repo(repository, number);
@@ -3783,6 +3953,7 @@ impl AppState {
     }
 
     pub fn switch_tab(&mut self, tab: WorkspaceTab) {
+        self.note_user_activity();
         self.clear_active_tooltip();
         if tab == WorkspaceTab::Diff {
             self.open_right_panel_diff();
@@ -3828,6 +3999,8 @@ impl AppState {
         if tab != WorkspaceTab::PullRequests {
             self.pr_search_query.focused = false;
             self.pr_reply.focused = false;
+            self.pr_hover_prefetch_pending = None;
+            self.pr_hover_prefetch_at = None;
         }
         if let Some(next_nav) = self.current_nav_entry() {
             self.record_nav_transition(prev_nav, next_nav);
@@ -3881,6 +4054,7 @@ impl AppState {
     }
 
     pub fn set_pr_issues_subtab(&mut self, subtab: usize) {
+        self.note_user_activity();
         if self.pr_issues_subtab == subtab {
             return;
         }
@@ -3889,7 +4063,18 @@ impl AppState {
         self.pr_sort_menu_open = false;
         self.pr_confirm_merge = None;
         self.pr_merge_menu = None;
+        if subtab != 0 {
+            self.pr_hover_prefetch_pending = None;
+            self.pr_hover_prefetch_at = None;
+        }
         self.sync_pr_page();
+        if self.active_tab == WorkspaceTab::PullRequests {
+            if subtab == 1 {
+                self.refresh_issues_if_stale();
+            } else {
+                self.refresh_prs_and_issues_if_stale();
+            }
+        }
         let saved_y = self
             .prs_scroll_positions
             .borrow()
@@ -3902,91 +4087,149 @@ impl AppState {
 
     pub fn refresh_prs_and_issues_if_stale(&mut self) {
         const PR_VIEW_STALE_SECS: u64 = 60;
-        let has_cached = self.any_env_has_prs() || self.any_env_has_issues();
-        let missing_pooled = self.other_servers.list().iter().any(|o| {
-            o.reach == super::Reach::Live
-                && o.bridge.is_some()
-                && self
-                    .pr_filter_env_id
-                    .as_deref()
-                    .is_none_or(|eid| eid == o.id)
-                && o.live.pull_requests.is_empty()
-                && o.live.pr_refresh_epoch == 0
-        });
-        let is_fresh = self
-            .pr_last_refreshed_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(PR_VIEW_STALE_SECS));
-        if has_cached && is_fresh && !missing_pooled {
+        if self.pr_issues_subtab == 1 {
+            self.refresh_issues_if_stale();
             return;
         }
-        self.refresh_prs_and_issues();
-    }
-
-    pub fn refresh_prs_and_issues(&mut self) {
-        self.refresh_pull_requests();
-        if self.pr_issues_subtab == 1 || !self.any_env_has_issues() {
-            self.refresh_issues();
-        }
-    }
-
-    pub(super) fn refresh_pull_requests(&mut self) {
         let focused_included = self
             .pr_filter_env_id
             .as_deref()
             .is_none_or(|eid| self.is_focused_env(Some(eid)));
-        if focused_included && self.connection.is_live() && self.bridge.is_some() {
-            self.pr_follow.reads_lists(Instant::now());
-            self.pr_last_refreshed_at = Some(Instant::now());
-            // Fetch open PRs separately from merged/closed — both globally (scoped to tracked
-            // workspace projects so archived/untracked repos never eat the 99-row search cap)
-            // and per selected project — so busy repos' merged/closed history never starves open PRs.
-            self.pr_refresh_epoch = self.pr_refresh_epoch.saturating_add(1);
-            let pr_epoch = self.pr_refresh_epoch;
-            let tracked_ids = self.tracked_pr_project_ids();
-            let focused_env_id = self.environment.environment_id.clone();
-            let active_projs: Vec<String> = self
-                .pr_filter_project_ids
-                .iter()
-                .filter_map(|key| {
-                    let (owner, pid) = self.env_for_project_filter_key(key)?;
-                    (owner == focused_env_id).then_some(pid)
-                })
-                .collect();
-            let single_matches_tracked = active_projs.len() == 1
-                && tracked_ids.len() == 1
-                && active_projs[0] == tracked_ids[0];
-            let global_batches = if single_matches_tracked { 0 } else { 3 };
-            self.pr_refresh_expected_batches = global_batches + active_projs.len() * 3;
-            self.pr_refresh_received_batches = 0;
-            self.pr_refresh_seen_keys.clear();
-            self.pr_refresh_error = None;
-            if !single_matches_tracked {
-                for (state, limit) in [("open", 99), ("merged", 40), ("closed", 25)] {
-                    self.send_live(ClientCommand::LoadPullRequests {
-                        state: state.to_owned(),
-                        project_id: None,
-                        project_ids: tracked_ids.clone(),
-                        limit,
-                        cursors: HashMap::new(),
-                        page: 0,
-                        merge: true,
-                        refresh_epoch: pr_epoch,
-                    });
-                }
-            }
-            for pid in active_projs {
-                for (state, limit) in [("open", 99), ("merged", 40), ("closed", 20)] {
-                    self.send_live(ClientCommand::LoadPullRequests {
-                        state: state.to_owned(),
-                        project_id: Some(pid.clone()),
-                        project_ids: Vec::new(),
-                        limit,
-                        cursors: HashMap::new(),
-                        page: 0,
-                        merge: true,
-                        refresh_epoch: pr_epoch,
-                    });
-                }
+        let now = Instant::now();
+        let focused_needs_open = focused_included
+            && self.connection.is_live()
+            && self.bridge.is_some()
+            && !self.is_pr_env_rate_limited(None, now)
+            && (!self.prs_loaded_once
+                || self
+                    .pr_last_refreshed_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(PR_VIEW_STALE_SECS)));
+        let focused_needs_done_only = !focused_needs_open
+            && focused_included
+            && self.connection.is_live()
+            && self.bridge.is_some()
+            && !self.is_pr_env_rate_limited(None, now)
+            && self.pr_done_last_refreshed_at.is_none();
+        if focused_needs_open {
+            self.refresh_focused_pull_requests_opts(true, true, false, true);
+        } else if focused_needs_done_only {
+            // Startup quiet fetch loaded open PRs < 60 s ago; only fetch merged/closed now.
+            self.refresh_focused_pull_requests_opts(false, true, true, true);
+        }
+        let pooled_ids: Vec<String> = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && o.bridge.is_some()
+                    && self
+                        .pr_filter_env_id
+                        .as_deref()
+                        .is_none_or(|eid| eid == o.id)
+                    && (!o.live.prs_loaded_once
+                        || o.live
+                            .pr_last_refreshed_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(PR_VIEW_STALE_SECS)))
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for eid in pooled_ids {
+            self.refresh_pooled_pull_requests_opts(&eid, true, false, true);
+        }
+        // Pre-warm issues once for any participating env that has not loaded them yet so the
+        // first visit to the Issues subtab is instant (without re-fetching empty repos on later
+        // PR refreshes).
+        self.warm_unloaded_issues(now);
+    }
+
+    /// Loads issues once for any participating live environment that hasn't loaded them yet,
+    /// respecting rate-limit backoff and cross-env repository deduplication.
+    fn warm_unloaded_issues(&mut self, now: Instant) {
+        let focused_included = self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        if focused_included
+            && !self.issues_loaded_once
+            && self.connection.is_live()
+            && self.bridge.is_some()
+            && !self.is_issue_env_rate_limited(None, now)
+        {
+            self.refresh_focused_issues();
+        }
+        let pooled_unloaded: Vec<String> = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && o.bridge.is_some()
+                    && self
+                        .pr_filter_env_id
+                        .as_deref()
+                        .is_none_or(|eid| eid == o.id)
+                    && !o.live.issues_loaded_once
+                    && !self.is_issue_env_rate_limited(Some(&o.id), now)
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for eid in pooled_unloaded {
+            self.refresh_pooled_issues(&eid);
+        }
+    }
+
+    pub fn refresh_issues_if_stale(&mut self) {
+        let now = Instant::now();
+        let focused_included = self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        if focused_included
+            && self.connection.is_live()
+            && self.bridge.is_some()
+            && !self.is_issue_env_rate_limited(None, now)
+            && (!self.issues_loaded_once
+                || self
+                    .issue_last_refreshed_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(ISSUE_VIEW_STALE_SECS)))
+        {
+            self.refresh_focused_issues();
+        }
+        let pooled_ids: Vec<String> = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && o.bridge.is_some()
+                    && self
+                        .pr_filter_env_id
+                        .as_deref()
+                        .is_none_or(|eid| eid == o.id)
+                    && !self.is_issue_env_rate_limited(Some(&o.id), now)
+                    && (!o.live.issues_loaded_once
+                        || o.live.issue_last_refreshed_at.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(ISSUE_VIEW_STALE_SECS)
+                        }))
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for eid in pooled_ids {
+            self.refresh_pooled_issues(&eid);
+        }
+    }
+
+    pub fn refresh_prs_and_issues(&mut self) {
+        // Explicit / manual refresh clears rate-limit backoff and forces done PRs so Retry works.
+        let focused_included = self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        if focused_included {
+            self.clear_pr_rate_limit(None);
+            if self.pr_issues_subtab == 1 {
+                self.clear_issue_rate_limit(None);
             }
         }
         let pooled_ids: Vec<String> = self
@@ -4003,13 +4246,221 @@ impl AppState {
             })
             .map(|o| o.id.clone())
             .collect();
-        if !pooled_ids.is_empty() {
-            self.pr_follow.reads_lists(Instant::now());
-            self.pr_last_refreshed_at = Some(Instant::now());
+        for eid in &pooled_ids {
+            self.clear_pr_rate_limit(Some(eid));
+            if self.pr_issues_subtab == 1 {
+                self.clear_issue_rate_limit(Some(eid));
+            }
         }
+        self.refresh_pull_requests_opts(true, true, false);
+        if self.pr_issues_subtab == 1 {
+            self.refresh_issues();
+        } else {
+            self.warm_unloaded_issues(Instant::now());
+        }
+    }
+
+    pub(super) fn refresh_pull_requests_for_env(&mut self, env_id: Option<&str>, force_done: bool) {
+        if self.is_focused_env(env_id) {
+            self.refresh_focused_pull_requests_opts(true, true, force_done, true);
+        } else if let Some(eid) = env_id {
+            self.refresh_pooled_pull_requests_opts(eid, true, force_done, true);
+        }
+    }
+
+    pub(super) fn refresh_open_pull_requests_for_env(&mut self, env_id: Option<&str>) {
+        if self.is_focused_env(env_id) {
+            self.refresh_focused_pull_requests_opts(true, false, false, true);
+        } else if let Some(eid) = env_id {
+            self.refresh_pooled_pull_requests_opts(eid, false, false, true);
+        }
+    }
+
+    pub(super) fn refresh_pull_requests_opts(
+        &mut self,
+        include_done: bool,
+        force_done: bool,
+        respect_backoff: bool,
+    ) {
+        let focused_included = self
+            .pr_filter_env_id
+            .as_deref()
+            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        if focused_included {
+            self.refresh_focused_pull_requests_opts(true, include_done, force_done, respect_backoff);
+        }
+        let pooled_ids: Vec<String> = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && o.bridge.is_some()
+                    && self
+                        .pr_filter_env_id
+                        .as_deref()
+                        .is_none_or(|eid| eid == o.id)
+            })
+            .map(|o| o.id.clone())
+            .collect();
         for eid in pooled_ids {
-            self.refresh_pooled_pull_requests(&eid);
+            self.refresh_pooled_pull_requests_opts(&eid, include_done, force_done, respect_backoff);
         }
+    }
+
+    /// Dispatches a PR list refresh for the focused environment.
+    /// Always uses `limit: 99` so the server's 3× cheaper delta-search cache stays active, skips
+    /// merged/closed when fresh (`PR_DONE_STALE_SECS`), only queries `"open"` per selected project
+    /// when a global batch also runs, and respects cross-env repo deduplication.
+    pub(super) fn refresh_focused_pull_requests_opts(
+        &mut self,
+        include_open: bool,
+        include_done: bool,
+        force_done: bool,
+        respect_backoff: bool,
+    ) {
+        if !self.connection.is_live() || self.bridge.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if respect_backoff && self.is_pr_env_rate_limited(None, now) {
+            return;
+        }
+        let assigned = self.assigned_pr_projects_for_env(None);
+        let focused_env_id = self.environment.environment_id.clone();
+        let active_projs: Vec<String> = self
+            .pr_filter_project_ids
+            .iter()
+            .filter_map(|key| {
+                let (owner, pid) = self.env_for_project_filter_key(key)?;
+                (owner == focused_env_id).then_some(pid)
+            })
+            .collect();
+        if assigned.is_none() && active_projs.is_empty() {
+            self.prs_loaded_once = true;
+            self.pr_last_refreshed_at = Some(now);
+            self.pr_refresh_expected_batches = 0;
+            self.pr_refresh_received_batches = 0;
+            self.pr_refresh_error = None;
+            self.pr_follow.reads_lists(now);
+            return;
+        }
+        let done_stale = self
+            .pr_done_last_refreshed_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(PR_DONE_STALE_SECS));
+        let fetch_done = force_done || (include_done && done_stale);
+        let mut global_states: Vec<&'static str> = Vec::with_capacity(3);
+        if include_open {
+            global_states.push("open");
+        }
+        if fetch_done {
+            global_states.push("merged");
+            global_states.push("closed");
+        }
+        if global_states.is_empty() {
+            return;
+        }
+        let single_matches_tracked = match assigned.as_deref() {
+            Some([only]) => active_projs.len() == 1 && active_projs[0] == *only,
+            _ => false,
+        };
+        let run_global = assigned.is_some() && !single_matches_tracked;
+        let per_proj_states: Vec<&'static str> = if run_global {
+            if include_open {
+                vec!["open"]
+            } else {
+                Vec::new()
+            }
+        } else {
+            global_states.clone()
+        };
+        let global_batches = if run_global { global_states.len() } else { 0 };
+        self.pr_follow.reads_lists(now);
+        self.prs_loaded_once = true;
+        if include_open {
+            self.pr_last_refreshed_at = Some(now);
+        }
+        if fetch_done {
+            self.pr_done_last_refreshed_at = Some(now);
+        }
+        // Only run an epoch-settling batch when `open` is included; a done-only top-up merges
+        // merged/closed PRs without pruning already-fresh open PRs.
+        let pr_epoch = if include_open {
+            self.pr_refresh_epoch = self.pr_refresh_epoch.saturating_add(1);
+            self.pr_refresh_expected_batches =
+                global_batches + active_projs.len() * per_proj_states.len();
+            self.pr_refresh_received_batches = 0;
+            self.pr_refresh_seen_keys.clear();
+            self.pr_refresh_error = None;
+            self.pr_refresh_includes_done = fetch_done;
+            self.pr_refresh_epoch
+        } else {
+            0
+        };
+        if run_global && let Some(tracked_ids) = assigned {
+            for &state in &global_states {
+                self.send_live(ClientCommand::LoadPullRequests {
+                    state: state.to_owned(),
+                    project_id: None,
+                    project_ids: tracked_ids.clone(),
+                    limit: 99,
+                    cursors: HashMap::new(),
+                    page: 0,
+                    merge: true,
+                    refresh_epoch: pr_epoch,
+                });
+            }
+        }
+        for pid in active_projs {
+            for &state in &per_proj_states {
+                self.send_live(ClientCommand::LoadPullRequests {
+                    state: state.to_owned(),
+                    project_id: Some(pid.clone()),
+                    project_ids: Vec::new(),
+                    limit: 99,
+                    cursors: HashMap::new(),
+                    page: 0,
+                    merge: true,
+                    refresh_epoch: pr_epoch,
+                });
+            }
+        }
+    }
+
+    fn refresh_focused_issues(&mut self) {
+        if !self.connection.is_live() || self.bridge.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let focused_env_id = self.environment.environment_id.clone();
+        let mut projects = self.pr_filter_project_ids.iter().filter_map(|key| {
+            let (owner, pid) = self.env_for_project_filter_key(key)?;
+            (owner == focused_env_id).then_some(pid)
+        });
+        let project_id = projects.next().filter(|_| projects.next().is_none());
+        let exclude_project_ids = if project_id.is_some() {
+            Some(Vec::new())
+        } else {
+            self.excluded_issue_projects_for_env(None)
+        };
+        let Some(exclude_project_ids) = exclude_project_ids else {
+            self.issues_loaded_once = true;
+            self.issue_last_refreshed_at = Some(now);
+            self.issue_refresh_error = None;
+            return;
+        };
+        self.issue_refresh_epoch = self.issue_refresh_epoch.saturating_add(1);
+        self.issue_refresh_error = None;
+        self.issues_loaded_once = true;
+        self.issue_last_refreshed_at = Some(now);
+        self.send_live(ClientCommand::LoadIssues {
+            state: self.pr_filter_state.clone(),
+            project_id,
+            exclude_project_ids,
+            limit: 99,
+            merge: true,
+            refresh_epoch: self.issue_refresh_epoch,
+        });
     }
 
     /// Loads the issues that the filters ask for, in place of the ones shown.
@@ -4018,22 +4469,8 @@ impl AppState {
             .pr_filter_env_id
             .as_deref()
             .is_none_or(|eid| self.is_focused_env(Some(eid)));
-        if focused_included && self.connection.is_live() && self.bridge.is_some() {
-            self.issue_refresh_epoch = self.issue_refresh_epoch.saturating_add(1);
-            self.issue_refresh_error = None;
-            let focused_env_id = self.environment.environment_id.clone();
-            let mut projects = self.pr_filter_project_ids.iter().filter_map(|key| {
-                let (owner, pid) = self.env_for_project_filter_key(key)?;
-                (owner == focused_env_id).then_some(pid)
-            });
-            let project_id = projects.next().filter(|_| projects.next().is_none());
-            self.send_live(ClientCommand::LoadIssues {
-                state: self.pr_filter_state.clone(),
-                project_id,
-                limit: 99,
-                merge: true,
-                refresh_epoch: self.issue_refresh_epoch,
-            });
+        if focused_included {
+            self.refresh_focused_issues();
         }
         let pooled_ids: Vec<String> = self
             .other_servers
@@ -4093,8 +4530,11 @@ impl AppState {
             return;
         }
         let seen = &self.pr_refresh_seen_keys;
-        self.pull_requests
-            .retain(|pr| seen.contains(&(pr.repository.to_ascii_lowercase(), pr.number)));
+        let includes_done = self.pr_refresh_includes_done;
+        self.pull_requests.retain(|pr| {
+            (!includes_done && !pr.state.eq_ignore_ascii_case("open"))
+                || seen.contains(&(pr.repository.to_ascii_lowercase(), pr.number))
+        });
     }
 
     /// Forgets the refreshes under way, whose answers a new connection will not bring.
@@ -4107,8 +4547,10 @@ impl AppState {
     }
 
     pub fn set_pr_filter_state(&mut self, state: &str) {
+        self.note_user_activity();
         self.pr_filter_state = state.to_owned();
-        self.refresh_prs_and_issues();
+        // State filter ("open"/"closed"/"all") applies exclusively to Issues, never Pull Requests.
+        self.refresh_issues();
     }
 
     pub fn set_pr_filter_author(&mut self, filter: PrAuthorFilter) {
@@ -4153,60 +4595,98 @@ impl AppState {
         self.pr_project_menu_open = !self.pr_project_menu_open;
     }
 
+    fn mark_issues_stale_for_filter_change(&mut self) {
+        self.issue_last_refreshed_at = None;
+        for o in self.other_servers.list_mut() {
+            o.live.issue_last_refreshed_at = None;
+        }
+    }
+
+    fn mark_prs_stale_for_filter_change(&mut self) {
+        self.pr_last_refreshed_at = None;
+        for o in self.other_servers.list_mut() {
+            o.live.pr_last_refreshed_at = None;
+        }
+    }
+
     pub fn clear_pr_filter_projects(&mut self) {
+        self.note_user_activity();
         let was_filtered = !self.pr_filter_project_ids.is_empty();
         self.pr_filter_project_ids.clear();
         self.pr_project_menu_open = false;
         if was_filtered {
-            // They can have been loaded for one project alone.
-            self.refresh_issues();
+            if self.pr_issues_subtab == 1 {
+                // They can have been loaded for one project alone.
+                self.refresh_issues();
+                self.mark_prs_stale_for_filter_change();
+            } else {
+                self.mark_issues_stale_for_filter_change();
+            }
         }
     }
 
     pub fn clear_all_pr_filters(&mut self) {
+        self.note_user_activity();
         let env_was_filtered = self.pr_filter_env_id.take().is_some();
+        let projects_were_filtered = !self.pr_filter_project_ids.is_empty();
         self.pr_filter_project_ids.clear();
         self.pr_filter_author = PrAuthorFilter::All;
         self.pr_filter_status = PrStatusFilter::Any;
         self.pr_project_menu_open = false;
         if env_was_filtered {
             self.refresh_prs_and_issues_if_stale();
+        } else if projects_were_filtered {
+            if self.pr_issues_subtab == 1 {
+                self.refresh_issues();
+                self.mark_prs_stale_for_filter_change();
+            } else {
+                self.mark_issues_stale_for_filter_change();
+            }
         }
     }
 
     pub fn toggle_pr_filter_project(&mut self, project_id: String) {
+        self.note_user_activity();
         let added = !self.pr_filter_project_ids.remove(&project_id);
         if added {
             self.pr_filter_project_ids.insert(project_id.clone());
-        } else if self.pr_filter_project_ids.is_empty() {
-            self.refresh_issues();
         }
-        // When selecting a workspace project, fetch open PRs in their own unstarved batch
-        // (separate from merged/closed history) so busy repos always surface all open PRs.
+        if self.pr_issues_subtab == 1 {
+            self.mark_prs_stale_for_filter_change();
+            if added {
+                if let Some((owner_env, raw_pid)) = self.env_for_project_filter_key(&project_id) {
+                    self.send_to_pr_env(
+                        Some(owner_env.as_str()),
+                        ClientCommand::LoadIssues {
+                            state: self.pr_filter_state.clone(),
+                            project_id: Some(raw_pid),
+                            exclude_project_ids: Vec::new(),
+                            limit: 99,
+                            merge: true,
+                            refresh_epoch: 0,
+                        },
+                    );
+                }
+            } else if self.pr_filter_project_ids.is_empty() {
+                self.refresh_issues();
+            }
+            return;
+        }
+        // Pull Requests subtab: never query `issues.list`, and fetch only `"open"` PRs for the
+        // newly selected project (avoiding redundant merged/closed queries).
+        self.mark_issues_stale_for_filter_change();
         if added
             && let Some((owner_env, raw_pid)) = self.env_for_project_filter_key(&project_id)
         {
-            for (state, limit) in [("open", 99), ("merged", 40), ("closed", 20)] {
-                self.send_to_pr_env(
-                    Some(owner_env.as_str()),
-                    ClientCommand::LoadPullRequests {
-                        state: state.to_owned(),
-                        project_id: Some(raw_pid.clone()),
-                        project_ids: Vec::new(),
-                        limit,
-                        cursors: HashMap::new(),
-                        page: 0,
-                        merge: true,
-                        refresh_epoch: 0,
-                    },
-                );
-            }
             self.send_to_pr_env(
                 Some(owner_env.as_str()),
-                ClientCommand::LoadIssues {
-                    state: self.pr_filter_state.clone(),
+                ClientCommand::LoadPullRequests {
+                    state: "open".to_owned(),
                     project_id: Some(raw_pid),
+                    project_ids: Vec::new(),
                     limit: 99,
+                    cursors: HashMap::new(),
+                    page: 0,
                     merge: true,
                     refresh_epoch: 0,
                 },
@@ -4835,8 +5315,17 @@ impl AppState {
                 }
             }
             WorkspaceTab::PullRequests => {
-                if self.any_pr_refresh_error().is_some() || self.any_issue_refresh_error().is_some() {
-                    self.refresh_prs_and_issues();
+                let now = Instant::now();
+                if self.pr_issues_subtab == 1 {
+                    if self.any_issue_refresh_error().is_some()
+                        && !self.is_issue_env_rate_limited(None, now)
+                    {
+                        self.refresh_issues();
+                    }
+                } else if self.any_pr_refresh_error().is_some()
+                    && !self.is_pr_env_rate_limited(None, now)
+                {
+                    self.refresh_pull_requests_opts(true, false, true);
                 }
             }
             WorkspaceTab::Automations

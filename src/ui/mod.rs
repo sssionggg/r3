@@ -1249,7 +1249,15 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
         // Leave the sticky prompt and its fade clear when a sticky prompt is visible.
         let has_sticky = s.selected_thread.is_some()
             && s.visible_user_prompts.iter().any(|k| k.starts_with("passed/"));
-        let prompt = if has_sticky { 42.0 } else { 0.0 };
+        let prompt = if has_sticky {
+            if s.sticky_prompt_expanded_turn.is_some() {
+                160.0
+            } else {
+                82.0
+            }
+        } else {
+            0.0
+        };
         let top = below_panel_top.map_or(toolbar + prompt, |more| toolbar * 2.0 + more)
             + 10.0
             + find_offset;

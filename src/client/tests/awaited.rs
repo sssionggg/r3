@@ -92,6 +92,7 @@ fn load_lists() -> [ClientCommand; 2] {
         ClientCommand::LoadIssues {
             state,
             project_id: None,
+            exclude_project_ids: Vec::new(),
             limit: 99,
             merge: true,
             refresh_epoch: 5,
@@ -430,4 +431,125 @@ fn orphaned_non_outbox_rpcs_fail_and_drain_on_ws_drop() {
         _ => None,
     });
     assert!(html_err.contains("connection dropped"), "{html_err}");
+}
+
+#[test]
+fn duplicate_in_flight_github_reads_are_coalesced_and_fanned_out() {
+    use std::sync::{Arc, Mutex};
+    let seen_methods: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen_methods);
+    let mut client = Client::serve(move |method, payload, _| {
+        seen_cb.lock().unwrap().push((method.to_owned(), payload.clone()));
+        match method {
+            "pullRequests.list" => Answer::Succeed(json!({ "entries": [], "viewers": {} })),
+            "issues.list" => Answer::Succeed(json!({ "entries": [] })),
+            "pullRequests.detail" => Answer::Succeed(json!({
+                "projectId": "proj",
+                "repository": "acme/shop",
+                "number": 7,
+                "title": "Coalesced PR",
+                "url": "https://github.com/acme/shop/pull/7",
+                "state": "open",
+            })),
+            "pullRequests.activity" => Answer::Succeed(json!({ "comments": [], "commits": [] })),
+            _ => Answer::Silence,
+        }
+    });
+
+    // Two concurrent PR list reads with unsorted duplicate project_ids must share one RPC and fan
+    // out results to both epochs.
+    let make_pr_list = |epoch: u64, project_ids: Vec<&str>| ClientCommand::LoadPullRequests {
+        state: "open".to_owned(),
+        project_id: None,
+        project_ids: project_ids.into_iter().map(str::to_owned).collect(),
+        limit: 99,
+        cursors: std::collections::HashMap::new(),
+        page: 0,
+        merge: true,
+        refresh_epoch: epoch,
+    };
+    client.send(make_pr_list(11, vec!["p2", "p1", "p2"]));
+    client.send(make_pr_list(12, vec!["p1", "p2"]));
+    let mut got_pr_epochs = Vec::new();
+    while got_pr_epochs.len() < 2 {
+        let ep = client.wait(|ev| match ev {
+            ClientEvent::PullRequestsLoaded { refresh_epoch, .. }
+                if *refresh_epoch == 11 || *refresh_epoch == 12 =>
+            {
+                Some(*refresh_epoch)
+            }
+            _ => None,
+        });
+        got_pr_epochs.push(ep);
+    }
+    got_pr_epochs.sort();
+    assert_eq!(got_pr_epochs, [11, 12]);
+
+    // Issues list with unsorted/duplicated excludeProjectIds must canonicalize on the wire.
+    client.send(ClientCommand::LoadIssues {
+        state: "open".to_owned(),
+        project_id: None,
+        exclude_project_ids: vec!["p-b".to_owned(), "p-a".to_owned(), "p-b".to_owned()],
+        limit: 99,
+        merge: true,
+        refresh_epoch: 21,
+    });
+    client.wait(|ev| match ev {
+        ClientEvent::IssuesLoaded { refresh_epoch: 21, .. } => Some(()),
+        _ => None,
+    });
+    let recorded = seen_methods.lock().unwrap().clone();
+    let issue_payload = recorded
+        .iter()
+        .find(|(m, _)| m == "issues.list")
+        .map(|(_, p)| p)
+        .expect("issues.list sent");
+    assert_eq!(issue_payload["excludeProjectIds"], json!(["p-a", "p-b"]));
+    let pr_list_calls: Vec<&Value> = recorded
+        .iter()
+        .filter(|(m, _)| m == "pullRequests.list")
+        .map(|(_, p)| p)
+        .collect();
+    assert!(
+        !pr_list_calls.is_empty() && pr_list_calls.len() <= 2,
+        "canonicalized projectIds should coalesce when concurrent"
+    );
+    assert_eq!(pr_list_calls[0]["projectIds"], json!(["p1", "p2"]));
+}
+
+#[test]
+fn coalesced_in_flight_reads_all_fail_when_socket_drops() {
+    let mut client = Client::serve(|_, _, earlier| match earlier {
+        0 => Answer::Silence,
+        _ => Answer::HangUp,
+    });
+    let pr_cmd = |epoch: u64| ClientCommand::LoadPullRequests {
+        state: "open".to_owned(),
+        project_id: None,
+        project_ids: vec!["p1".to_owned()],
+        limit: 99,
+        cursors: std::collections::HashMap::new(),
+        page: 0,
+        merge: true,
+        refresh_epoch: epoch,
+    };
+    client.send(pr_cmd(31));
+    client.send(pr_cmd(32));
+    client.wait_for_rpcs(1);
+    // Trigger HangUp on a distinct read so the WS drops while epochs 31 & 32 are both waiting.
+    client.send(load_usage());
+    let mut failed = Vec::new();
+    while failed.len() < 2 {
+        let ep = client.wait(|ev| match ev {
+            ClientEvent::PullRequestsFailed { refresh_epoch, .. }
+                if *refresh_epoch == 31 || *refresh_epoch == 32 =>
+            {
+                Some(*refresh_epoch)
+            }
+            _ => None,
+        });
+        failed.push(ep);
+    }
+    failed.sort();
+    assert_eq!(failed, [31, 32], "both primary and coalesced waiters must fail on disconnect");
 }

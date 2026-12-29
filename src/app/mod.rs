@@ -130,7 +130,10 @@ pub const POPOUT_WINDOW_CHROME: rune::Chrome = rune::Chrome {
 pub use rename::{group_rename_key, thread_rename_key};
 pub use requests::{QuestionDraft, RuntimeRequests};
 pub use sidebar_index::{SidebarFolders, SidebarIndex};
-pub use sidebar_state::{latest_settled_first, latest_working_first, next_to_wake_first};
+pub use sidebar_state::{
+    MAX_THREAD_GROUP_NAME_CHARS, NEW_GROUP_INPUT_KEY, NewGroupDialog, NewGroupResolution,
+    latest_settled_first, latest_working_first, next_to_wake_first,
+};
 pub use snooze::{
     CustomSnooze, SNOOZE_INPUT_KEY, SnoozeError, SnoozeTarget, describe_wake, parse_snooze_spec,
 };
@@ -595,6 +598,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_done_open: bool,
     pr_page_load_wait: Option<f64>,
     pr_page_load_at: Option<f64>,
+    pub(crate) pr_hover_prefetch_pending: Option<(Option<String>, String)>,
+    pub(crate) pr_hover_prefetch_at: Option<f64>,
     pub pr_page_invalidating: bool,
     pub pr_detail_invalidating: bool,
     pub pr_page_detail_refresh_key: Option<String>,
@@ -696,6 +701,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub sidebar_snooze_menu_thread: Option<String>,
     /// The time being typed for a snooze, while its dialog is open.
     pub custom_snooze: Option<CustomSnooze>,
+    /// The name being typed for a new group, while its dialog is open.
+    pub new_group_dialog: Option<NewGroupDialog>,
     /// The time typed for the last one, offered again in the menus.
     pub last_custom_snooze: Option<String>,
     /// A thread that moved in the list, until its row has been scrolled to.
@@ -861,6 +868,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     /// scrolled past the top edge). Used to pin the active turn's prompt at the top while scrolled
     /// deep into its response.
     pub visible_user_prompts: HashSet<String>,
+    /// Turn ID whose sticky prompt banner is currently expanded inline to show all lines.
+    pub sticky_prompt_expanded_turn: Option<String>,
     /// The turn last jumped to from the minimap, until the user scrolls away from it.
     pub minimap_active_turn_id: Option<String>,
     pub minimap_jumped_at: Option<Instant>,
@@ -905,7 +914,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_find_history_hops: u8,
     pending_scroll_to_find_match: bool,
     // Composer prompt history (`↑`/`↓`) & Draft Stash
-    pub prompt_history: Vec<String>,
+    /// Per-thread prompt history (`↑`/`↓`), isolated by thread ID and merged with each thread's
+    /// loaded timeline messages and queued runs.
+    pub prompt_history: HashMap<String, Vec<String>>,
     pub prompt_history_cursor: Option<usize>,
     pub prompt_history_saved_draft: String,
     pub composer_stashes: Vec<ComposerStashEntry>,
@@ -1007,6 +1018,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub prs_scroll_restore_guard: Rc<RefCell<Option<usize>>>,
     pub pending_restore_prs_scroll: Option<(usize, f32)>,
     pub pr_last_refreshed_at: Option<Instant>,
+    pub pr_done_last_refreshed_at: Option<Instant>,
+    pub prs_loaded_once: bool,
+    pub issue_last_refreshed_at: Option<Instant>,
+    pub issues_loaded_once: bool,
+    pub issue_detail_loaded_at: HashMap<String, Instant>,
+    pub(crate) last_user_activity_at: Instant = Instant::now(),
     pub pr_follow: pr_follow::PullRequestFollow,
     /// Tracks active PR quick-fix/review fork threads (`(repo_lower, pr_number) -> thread_id`)
     /// so PR views link straight to the opened fork instead of re-suggesting the quick fix.
@@ -1030,6 +1047,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     // Sidebar search history & server-side context search
     pub search_history_open: bool,
     pub search_cursor: Option<SearchCursor>,
+    pub search_status_filter: SearchStatusFilter,
     pub thread_search_last_dispatched: String,
     pub thread_search_pending: bool,
     pub thread_search_matches: HashMap<String, ThreadSearchMatch>,
@@ -1082,6 +1100,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_refresh_epoch_started: u64,
     pub pr_refresh_expected_batches: usize,
     pub pr_refresh_received_batches: usize,
+    pub pr_refresh_includes_done: bool = true,
     pub pr_refresh_seen_keys: HashSet<(String, u64)>,
     /// Why some of the last refresh could not load.
     pub pr_refresh_error: Option<String>,
@@ -2125,6 +2144,8 @@ impl AppState {
             // makes the previous server's attachments and references unusable.
             self.forget_server_drafts();
             self.prompt_history.clear();
+            self.prompt_history_cursor = None;
+            self.prompt_history_saved_draft.clear();
             self.attachment_previews.clear();
             self.attachment_preview_order.clear();
             self.attachment_raw_bytes.clear();
@@ -2137,6 +2158,10 @@ impl AppState {
             self.terminals = Terminals::default();
             *self.browser = Browser::default();
             self.custom_snooze = None;
+            self.new_group_dialog = None;
+            if self.active_modal == ActiveModal::NewGroup {
+                self.active_modal = ActiveModal::None;
+            }
             self.guest_share_urls.clear();
             self.revoking_guest_shares.clear();
             self.pending_guest_share = None;
@@ -2240,6 +2265,14 @@ impl AppState {
         self.diff_load = DiffLoad::Settled;
         self.pull_requests.clear();
         self.issues.clear();
+        self.pr_last_refreshed_at = None;
+        self.pr_done_last_refreshed_at = None;
+        self.prs_loaded_once = false;
+        self.issue_last_refreshed_at = None;
+        self.issues_loaded_once = false;
+        self.issue_detail_loaded_at.clear();
+        self.pr_hover_prefetch_pending = None;
+        self.pr_hover_prefetch_at = None;
         self.reset_pr_refreshes();
         self.pr_follow = Default::default();
         self.reset_automations(same_environment);
@@ -3070,9 +3103,14 @@ impl AppState {
         let _ = rune::taskbar::set_app_badge(target);
     }
 
+    pub fn note_user_activity(&mut self) {
+        self.last_user_activity_at = Instant::now();
+    }
+
     pub fn handle_window_focus(&mut self, focused: bool) {
         self.window_focused = focused;
         if focused {
+            self.last_user_activity_at = Instant::now();
             self.main_window_hidden = false;
             self.see_threads_on_screen();
             // The user may have been in System Settings.
@@ -3127,6 +3165,7 @@ impl AppState {
     pub fn handle_reopen(&mut self, has_visible: bool, tx: &mut rune::Tx) -> bool {
         let was_hidden = std::mem::take(&mut self.main_window_hidden);
         self.window_focused = true;
+        self.last_user_activity_at = Instant::now();
         self.sync_dock_badge();
         if has_visible && !was_hidden {
             tx.focus_window("main");

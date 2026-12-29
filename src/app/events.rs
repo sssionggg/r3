@@ -971,26 +971,41 @@ impl AppState {
                 self.save_persisted();
 
                 // Quietly fetch open PRs (scoped to tracked projects, limit 99, unstarved by
-                // merged/closed history) plus open issues so the sidebar PR badge and Cmd+K stay live.
-                if ws_live {
-                    let project_ids = self.tracked_pr_project_ids();
-                    self.send_live(ClientCommand::LoadPullRequests {
-                        state: "open".to_owned(),
-                        project_id: None,
-                        project_ids,
-                        limit: 99,
-                        cursors: HashMap::new(),
-                        page: 0,
-                        merge: true,
-                        refresh_epoch: 0,
-                    });
-                    self.send_live(ClientCommand::LoadIssues {
-                        state: "open".to_owned(),
-                        project_id: None,
-                        limit: 50,
-                        merge: true,
-                        refresh_epoch: 0,
-                    });
+                // merged/closed history) plus open issues when off the PRs tab so the sidebar
+                // badge, Cmd+K, and first visit to Issues are warm immediately.
+                if ws_live && self.active_tab != WorkspaceTab::PullRequests {
+                    let now = Instant::now();
+                    if !self.is_pr_env_rate_limited(None, now) {
+                        let project_ids = self.tracked_pr_project_ids();
+                        if self.send_live(ClientCommand::LoadPullRequests {
+                            state: "open".to_owned(),
+                            project_id: None,
+                            project_ids,
+                            limit: 99,
+                            cursors: HashMap::new(),
+                            page: 0,
+                            merge: true,
+                            refresh_epoch: 0,
+                        }) {
+                            self.prs_loaded_once = true;
+                            self.pr_last_refreshed_at = Some(now);
+                            self.pr_follow.reads_lists(now);
+                        }
+                    }
+                    if !self.is_issue_env_rate_limited(None, now)
+                        && let Some(exclude_project_ids) = self.excluded_issue_projects_for_env(None)
+                        && self.send_live(ClientCommand::LoadIssues {
+                            state: "open".to_owned(),
+                            project_id: None,
+                            exclude_project_ids,
+                            limit: 50,
+                            merge: true,
+                            refresh_epoch: 0,
+                        })
+                    {
+                        self.issues_loaded_once = true;
+                        self.issue_last_refreshed_at = Some(now);
+                    }
                 }
                 if self.active_modal == ActiveModal::Settings {
                     self.send_live(ClientCommand::SubscribeAuthAccess);
@@ -3412,6 +3427,20 @@ impl AppState {
                 refresh_epoch,
                 next_page,
             } => {
+                let now = Instant::now();
+                self.prs_loaded_once = true;
+                let keep_rate_limit = refresh_epoch > 0
+                    && refresh_epoch == self.pr_refresh_epoch
+                    && self
+                        .pr_refresh_error
+                        .as_deref()
+                        .is_some_and(super::pr_follow::is_rate_limit_error);
+                if !keep_rate_limit {
+                    self.clear_pr_rate_limit(None);
+                }
+                for entry in &res.entries {
+                    self.pr_follow.note_pr_fresh(&entry.key(), now);
+                }
                 if !res.viewers.is_empty() {
                     for (host, viewer) in res.viewers {
                         self.pr_viewers.insert(host, viewer);
@@ -3519,6 +3548,7 @@ impl AppState {
                 }
             }
             ClientEvent::PullRequestsFailed { refresh_epoch, error } => {
+                self.note_pr_rate_limit_error(None, &error);
                 if refresh_epoch > 0 && refresh_epoch == self.pr_refresh_epoch {
                     self.pr_refresh_error.get_or_insert(error);
                     self.settle_pr_batch(refresh_epoch);
@@ -3532,9 +3562,17 @@ impl AppState {
                     }
                 } else {
                     self.pr_page_invalidating = false;
-                    self.refresh_prs_and_issues();
-                    if self.pr_issues_subtab == 0 {
-                        self.reload_active_pr_detail_fresh();
+                    if self.pr_issues_subtab == 1 {
+                        self.refresh_issues();
+                    } else {
+                        self.refresh_focused_pull_requests_opts(true, true, true, false);
+                        if self
+                            .active_pr_view
+                            .as_ref()
+                            .is_some_and(|v| self.is_focused_env(v.environment_id.as_deref()))
+                        {
+                            self.reload_active_pr_detail_fresh();
+                        }
                     }
                 }
             }
@@ -3645,6 +3683,9 @@ impl AppState {
                 if refresh_epoch == self.issue_refresh_epoch {
                     self.issue_refresh_settled = refresh_epoch;
                 }
+                self.issues_loaded_once = true;
+                self.issue_last_refreshed_at = Some(Instant::now());
+                self.clear_issue_rate_limit(None);
                 self.persist_warm_cache();
             }
             ClientEvent::IssueDetailLoaded { key, generation, detail } => {
@@ -3671,6 +3712,7 @@ impl AppState {
                 self.finish_thread_issue_link(&thread_id, linked, result);
             }
             ClientEvent::IssuesFailed { refresh_epoch, error } => {
+                self.note_issue_rate_limit_error(None, &error);
                 if refresh_epoch > 0 && refresh_epoch == self.issue_refresh_epoch {
                     self.issue_refresh_settled = refresh_epoch;
                     // With nothing to list, the list says it itself.
@@ -3967,6 +4009,10 @@ impl AppState {
         key: String,
         summary: PullRequestEntry,
     ) {
+        self.clear_pr_rate_limit(env_id);
+        if self.is_focused_env(env_id) {
+            self.pr_follow.note_pr_fresh(&key, Instant::now());
+        }
         let apply_to_list = |list: &mut crate::tracked::TrackedVec<PullRequestEntry>| {
             for entry in list.iter_mut() {
                 if entry.number == summary.number
@@ -4230,11 +4276,21 @@ impl AppState {
         self.cache_pr_link_preview(key.clone(), preview_seed);
         self.pr_link_preview_in_flight.remove(&key);
         self.pr_link_preview_failed.remove(&key);
+        self.clear_pr_rate_limit(env_id);
+        let now = Instant::now();
+        if self.is_focused_env(env_id) {
+            self.pr_follow.note_pr_fresh(&key, now);
+        }
+        let is_active = self.active_pr_view.as_ref().is_some_and(|v| {
+            v.key == key && self.same_view_env(v.environment_id.as_deref(), env_id)
+        });
         let mut fetch_stack: Option<ClientCommand> = None;
         let mut reload_diff_for_active = false;
         if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
             view.loading = false;
             view.error = None;
+            view.detail_loaded_at = Some(now);
+            view.invalidated = false;
             let stale_for_view = view.detail.as_ref().is_some_and(|old| {
                 is_stale_pr_update(&old.state, &old.updated_at, &detail.state, &detail.updated_at)
             });
@@ -4257,7 +4313,12 @@ impl AppState {
                 {
                     view.merge_method = method;
                 }
-                if supports_stacks && (pushed || !view.stack_requested) {
+                // Only fetch stack metadata for actively open PRs or explicit merge rechecks —
+                // never cascade stack RPCs from passive hover prefetches.
+                if (is_active || !view.prefetched_only)
+                    && supports_stacks
+                    && (pushed || !view.stack_requested)
+                {
                     view.stack_requested = true;
                     if pushed {
                         view.stack_loaded = false;
@@ -4281,29 +4342,20 @@ impl AppState {
                 }
             }
         }
-        if reload_diff_for_active
-            && self
-                .active_pr_view
-                .as_ref()
-                .is_some_and(|v| v.key == key && self.same_view_env(v.environment_id.as_deref(), env_id))
-        {
+        if reload_diff_for_active && is_active {
             self.ensure_active_pr_diff_loaded();
         }
         if let Some(cmd) = fetch_stack {
             self.send_to_pr_env(env_id, cmd);
         }
-        if self.env_review_guides_enabled(env_id)
-            && self
-                .active_pr_view
-                .as_ref()
-                .is_some_and(|v| v.key == key && self.same_view_env(v.environment_id.as_deref(), env_id))
-        {
+        if self.env_review_guides_enabled(env_id) && is_active {
             self.ensure_active_pr_review_guide_loaded();
         }
         self.reconcile_pr_merge_ui();
     }
 
     pub(super) fn handle_pr_detail_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        self.note_pr_rate_limit_error(env_id, &error);
         if self.pr_page_detail_refresh_key.as_deref() == Some(key.as_str()) {
             self.pr_page_detail_refresh_key = None;
         }
@@ -4329,6 +4381,7 @@ impl AppState {
     }
 
     pub(super) fn handle_pr_stack_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        self.note_pr_rate_limit_error(env_id, &error);
         if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
             view.stack_requested = false;
             view.stack_loaded = false;
@@ -4342,15 +4395,19 @@ impl AppState {
         key: String,
         activity: crate::protocol::PullRequestActivity,
     ) {
+        self.clear_pr_rate_limit(env_id);
+        let now = Instant::now();
         if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
             view.activity = Some(activity);
             view.activity_requested = true;
             view.activity_error = None;
+            view.activity_loaded_at = Some(now);
         }
         self.place_pr_comments(&key);
     }
 
     pub(super) fn handle_pr_activity_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        self.note_pr_rate_limit_error(env_id, &error);
         if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
             view.activity_requested = false;
             view.activity_error = Some(error);
@@ -4385,6 +4442,7 @@ impl AppState {
     }
 
     pub(super) fn handle_pr_diff_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
+        self.note_pr_rate_limit_error(env_id, &error);
         if let Some(view) = self.pr_view_for_env_mut(env_id, &key) {
             view.diff_requested = false;
             view.diff_error = Some(error);
@@ -4477,14 +4535,20 @@ impl AppState {
                 fresh: true,
             }
         });
+        let now = Instant::now();
+        let had_summary = summary.is_some();
+        let is_merge_action = done.as_deref() == Some("merge");
         if let Some(reload) = reload {
+            self.pr_follow.reads_view(&key, now);
             self.send_to_pr_env(env_id, reload);
         }
-        if !done.is_some_and(|action| action.contains(':')) {
+        if !done.is_some_and(|action| action.contains(':')) && (!had_summary || is_merge_action) {
+            let env_key = self.env_follow_key(env_id);
             let project_ids = match env_id {
                 Some(eid) if !self.is_focused_env(Some(eid)) => self.tracked_pr_project_ids_in_env(eid),
                 _ => self.tracked_pr_project_ids(),
             };
+            self.pr_follow.reads_lists_for_env(env_key.as_deref(), now);
             self.send_to_pr_env(
                 env_id,
                 ClientCommand::LoadPullRequests {

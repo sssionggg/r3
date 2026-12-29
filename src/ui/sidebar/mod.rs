@@ -26,18 +26,17 @@ use rune_kit::{
 };
 
 use crate::app::{
-    ActiveModal, AppState, SearchCursor, SidebarDropTarget, SidebarFolders, SidebarIndex,
-    SidebarListSection, SidebarThreadDrag, ThreadElsewhere, ThreadFilter, latest_settled_first,
-    latest_working_first, next_to_wake_first, step_selection,
+    ActiveModal, AppState, SearchCursor, SearchStatusFilter, SidebarDropTarget, SidebarFolders,
+    SidebarIndex, SidebarListSection, SidebarThreadDrag, ThreadElsewhere, ThreadFilter,
+    latest_settled_first, latest_working_first, next_to_wake_first, step_selection,
 };
 use crate::protocol::{ThreadPrBadge, ThreadShell};
 use crate::ui::custom::{list_row, memo};
 use crate::ui::theme::{
-    Button, CONTROL_H_MD, FastHasher, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY, ICON_CLOSE,
-    ICON_COMPOSE,
-    ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, SCROLL_FADE, TabStop as _,
-    close_icon_btn, h_hairline, hash_unordered, icon_tile, icon_tooltip, is_dark, loading_spinner,
-    meta_font, meta_medium_font, num, pr_look, project_hue, status_dot,
+    Button, CONTROL_H_MD, FastHasher, ICON_CHECK_CIRCLE, ICON_CHEVRON_DOWN, ICON_CLOCK_HISTORY,
+    ICON_CLOSE, ICON_COMPOSE, ICON_LIST_FILTER, ICON_PLUS, ICON_SEARCH, SCROLL_FADE,
+    TabStop as _, close_icon_btn, h_hairline, hash_unordered, icon_tile, icon_tooltip, is_dark,
+    loading_spinner, meta_font, meta_medium_font, num, pr_look, project_hue, status_dot,
 };
 
 
@@ -655,12 +654,29 @@ pub(super) fn build_lab_sidebar(
             Extra(usize),
             Elsewhere,
         }
+        #[derive(Clone, Copy)]
+        enum SearchVRow {
+            SectionHeader {
+                key: &'static str,
+                label: &'static str,
+                count: usize,
+                settled: bool,
+                divider: bool,
+            },
+            Result {
+                id_idx: usize,
+                loc: SearchRowLoc,
+            },
+        }
         struct CachedSearchList {
             query: String,
             scoped_project: Option<String>,
+            filter: SearchStatusFilter,
             revs: (u64, u64, u64, u64),
+            active_count: usize,
+            settled_count: usize,
             ids: Rc<Vec<String>>,
-            locs: Rc<Vec<SearchRowLoc>>,
+            vrows: Rc<Vec<SearchVRow>>,
             project_titles: Rc<HashMap<String, String>>,
             key_ver: u64,
         }
@@ -674,6 +690,7 @@ pub(super) fn build_lab_sidebar(
             for t in &s.thread_search_extra_threads {
                 t.id.hash(&mut eh);
                 t.updated_at.hash(&mut eh);
+                t.is_settled().hash(&mut eh);
             }
             hash_unordered(
                 s.thread_search_matches.len(),
@@ -701,144 +718,286 @@ pub(super) fn build_lab_sidebar(
             eh.finish()
         };
         let query_trimmed = s.search.text.trim();
+        let filter = s.search_status_filter;
         let revs = (
             s.threads.rev(),
             s.projects.rev(),
             s.other_servers.rev(),
             search_extras_hash,
         );
-        let (ids_rc, locs_rc, project_titles, key_ver) = SEARCH_LIST_CACHE.with_borrow_mut(|slot| {
-            if let Some(hit) = slot.as_ref()
-                && hit.revs == revs
-                && hit.query == query_trimmed
-                && hit.scoped_project == s.scoped_project_id
-            {
-                return (
-                    Rc::clone(&hit.ids),
-                    Rc::clone(&hit.locs),
-                    Rc::clone(&hit.project_titles),
-                    hit.key_ver,
-                );
-            }
-            let match_ids = s.sidebar_search_ids();
-            let mut key_ver_h = FastHasher::new();
-            let mut result_slot: HashMap<&str, usize> = HashMap::with_capacity(match_ids.len());
-            for (idx, id) in match_ids.iter().enumerate() {
-                id.hash(&mut key_ver_h);
-                result_slot.insert(id.as_str(), idx);
-            }
-            let key_ver = key_ver_h.finish();
-            let count = match_ids.len();
-            let mut locs = vec![SearchRowLoc::Elsewhere; count];
-            for (i, t) in s.threads.iter().enumerate() {
-                if let Some(&slot_idx) = result_slot.get(t.id.as_str()) {
-                    locs[slot_idx] = SearchRowLoc::Thread(i);
-                }
-            }
-            for (i, t) in s.thread_search_extra_threads.iter().enumerate() {
-                if let Some(&slot_idx) = result_slot.get(t.id.as_str())
-                    && matches!(locs[slot_idx], SearchRowLoc::Elsewhere)
+        let (active_count, settled_count, ids_rc, vrows_rc, project_titles, key_ver) =
+            SEARCH_LIST_CACHE.with_borrow_mut(|slot| {
+                if let Some(hit) = slot.as_ref()
+                    && hit.revs == revs
+                    && hit.query == query_trimmed
+                    && hit.scoped_project == s.scoped_project_id
+                    && hit.filter == filter
                 {
-                    locs[slot_idx] = SearchRowLoc::Extra(i);
+                    return (
+                        hit.active_count,
+                        hit.settled_count,
+                        Rc::clone(&hit.ids),
+                        Rc::clone(&hit.vrows),
+                        Rc::clone(&hit.project_titles),
+                        hit.key_ver,
+                    );
                 }
-            }
-            let project_titles: Rc<HashMap<String, String>> = Rc::new(
-                s.projects
-                    .iter()
-                    .map(|p| (p.id.clone(), p.title.clone()))
-                    .collect(),
-            );
-            let ids_rc = Rc::new(match_ids);
-            let locs_rc = Rc::new(locs);
-            *slot = Some(CachedSearchList {
-                query: query_trimmed.to_owned(),
-                scoped_project: s.scoped_project_id.clone(),
-                revs,
-                ids: Rc::clone(&ids_rc),
-                locs: Rc::clone(&locs_rc),
-                project_titles: Rc::clone(&project_titles),
-                key_ver,
+                let (mut active_ids, settled_ids) = s.sidebar_search_partitioned_ids();
+                let active_count = active_ids.len();
+                let settled_count = settled_ids.len();
+                let match_ids = match filter {
+                    SearchStatusFilter::All => {
+                        active_ids.extend(settled_ids);
+                        active_ids
+                    }
+                    SearchStatusFilter::Active => active_ids,
+                    SearchStatusFilter::Settled => settled_ids,
+                };
+                let mut key_ver_h = FastHasher::new();
+                filter.hash(&mut key_ver_h);
+                active_count.hash(&mut key_ver_h);
+                settled_count.hash(&mut key_ver_h);
+                let mut result_slot: HashMap<&str, usize> = HashMap::with_capacity(match_ids.len());
+                for (idx, id) in match_ids.iter().enumerate() {
+                    id.hash(&mut key_ver_h);
+                    result_slot.insert(id.as_str(), idx);
+                }
+                let key_ver = key_ver_h.finish();
+                let count = match_ids.len();
+                let mut locs = vec![SearchRowLoc::Elsewhere; count];
+                for (i, t) in s.threads.iter().enumerate() {
+                    if let Some(&slot_idx) = result_slot.get(t.id.as_str()) {
+                        locs[slot_idx] = SearchRowLoc::Thread(i);
+                    }
+                }
+                for (i, t) in s.thread_search_extra_threads.iter().enumerate() {
+                    if let Some(&slot_idx) = result_slot.get(t.id.as_str())
+                        && matches!(locs[slot_idx], SearchRowLoc::Elsewhere)
+                    {
+                        locs[slot_idx] = SearchRowLoc::Extra(i);
+                    }
+                }
+                let mut vrows = Vec::with_capacity(count + 2);
+                match filter {
+                    SearchStatusFilter::All => {
+                        if active_count > 0 {
+                            vrows.push(SearchVRow::SectionHeader {
+                                key: "search-section-active",
+                                label: "Active",
+                                count: active_count,
+                                settled: false,
+                                divider: false,
+                            });
+                            for (id_idx, &loc) in locs[..active_count].iter().enumerate() {
+                                vrows.push(SearchVRow::Result { id_idx, loc });
+                            }
+                        }
+                        if settled_count > 0 {
+                            vrows.push(SearchVRow::SectionHeader {
+                                key: "search-section-settled",
+                                label: "Settled",
+                                count: settled_count,
+                                settled: true,
+                                divider: active_count > 0,
+                            });
+                            for (offset, &loc) in locs[active_count..].iter().enumerate() {
+                                vrows.push(SearchVRow::Result {
+                                    id_idx: active_count + offset,
+                                    loc,
+                                });
+                            }
+                        }
+                    }
+                    SearchStatusFilter::Active | SearchStatusFilter::Settled => {
+                        for (id_idx, &loc) in locs.iter().enumerate() {
+                            vrows.push(SearchVRow::Result { id_idx, loc });
+                        }
+                    }
+                }
+                let project_titles: Rc<HashMap<String, String>> = Rc::new(
+                    s.projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.title.clone()))
+                        .collect(),
+                );
+                let ids_rc = Rc::new(match_ids);
+                let vrows_rc = Rc::new(vrows);
+                *slot = Some(CachedSearchList {
+                    query: query_trimmed.to_owned(),
+                    scoped_project: s.scoped_project_id.clone(),
+                    filter,
+                    revs,
+                    active_count,
+                    settled_count,
+                    ids: Rc::clone(&ids_rc),
+                    vrows: Rc::clone(&vrows_rc),
+                    project_titles: Rc::clone(&project_titles),
+                    key_ver,
+                });
+                (active_count, settled_count, ids_rc, vrows_rc, project_titles, key_ver)
             });
-            (ids_rc, locs_rc, project_titles, key_ver)
-        });
+        let total_matches = active_count + settled_count;
         let results = ids_rc.as_slice();
-        if s.thread_search_pending || !results.is_empty() {
-            let summary = if s.thread_search_pending {
-                "Searching messages…".to_owned()
-            } else if results.len() == 1 {
-                "1 result".to_owned()
+        if s.thread_search_pending || total_matches > 0 {
+            if s.thread_search_pending {
+                let status = row()
+                    .key("sidebar-search-pending")
+                    .w_full()
+                    .px(8.0)
+                    .py(2.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(loading_spinner(11.5, c.text_muted))
+                    .child(
+                        text("Searching messages…")
+                            .grow(1.0)
+                            .shrink()
+                            .truncate()
+                            .font(k.ty.small_medium)
+                            .color(c.text_muted),
+                    );
+                sb = sb.header(status);
             } else {
-                format!("{} results", results.len())
-            };
-            let mut status = row()
-                .key(if s.thread_search_pending {
-                    "sidebar-search-pending"
-                } else {
-                    "search-summary"
-                })
-                .w_full()
-                .px(8.0)
-                .py(2.0)
-                .gap(6.0)
-                .center_y()
-                .children(s.thread_search_pending.then(|| loading_spinner(11.5, c.text_muted)))
-                .child(
-                    text(summary)
+                let filter_pill = |key: &'static str,
+                                   label: &'static str,
+                                   count: usize,
+                                   target: SearchStatusFilter| {
+                    let active = filter == target;
+                    row()
+                        .key(key)
+                        .role("button")
+                        .label(format!("Show {label} search results ({count})"))
+                        .a11y_selected(active)
                         .grow(1.0)
                         .shrink()
-                        .truncate()
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted),
-                );
-            if s.search.focused
-                && !results.is_empty()
-                && !s.thread_search_pending
-                && width >= 245.0
-            {
-                status = status.child(
-                    text("↑↓ Move   ↩ Open")
-                        .font(k.ty.small)
-                        .color(c.text_faint),
-                );
+                        .min_w(0.0)
+                        .h(22.0)
+                        .px(6.0)
+                        .gap(4.0)
+                        .radius(6.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
+                        .hover_fill(if active { c.layer_02 } else { c.layer_02.alpha(0.5) })
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.set_search_status_filter(target);
+                            tx.scroll_to_y("lab-sidebar-body", 0.0);
+                        })
+                        .child(
+                            text(label)
+                                .font(if active { k.ty.small_medium } else { k.ty.small })
+                                .color(if active { c.text_strong } else { c.text_muted })
+                                .truncate(),
+                        )
+                        .child(
+                            num(
+                                count.to_string(),
+                                k.ty.small,
+                                if active { c.text_muted } else { c.text_faint },
+                            )
+                            .shrink_by(0.0),
+                        )
+                };
+                let bar = row()
+                    .key("search-summary")
+                    .w_full()
+                    .px(2.0)
+                    .py(2.0)
+                    .gap(2.0)
+                    .radius(8.0)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_weak)
+                    .center_y()
+                    .child(filter_pill(
+                        "search-filter-all",
+                        "All",
+                        total_matches,
+                        SearchStatusFilter::All,
+                    ))
+                    .child(filter_pill(
+                        "search-filter-active",
+                        "Active",
+                        active_count,
+                        SearchStatusFilter::Active,
+                    ))
+                    .child(filter_pill(
+                        "search-filter-settled",
+                        "Settled",
+                        settled_count,
+                        SearchStatusFilter::Settled,
+                    ));
+                sb = sb.header(bar);
             }
-            sb = sb.header(status);
         }
         if let Some(error) = s.thread_search_error.as_deref() {
             list_body = list_body.child(render_search_error(error, k));
         }
         if results.is_empty() && !s.thread_search_pending {
-            // Without the messages searched, all that is known is that no title matches.
-            let (title, hint) = if s.thread_search_error.is_some() {
-                ("No matching titles", "Threads that only mention it in a message aren’t listed.")
+            if total_matches > 0 {
+                let empty_label = match filter {
+                    SearchStatusFilter::Active => "No active matches",
+                    SearchStatusFilter::Settled => "No settled matches",
+                    SearchStatusFilter::All => "No matching threads",
+                };
+                list_body = list_body.child(
+                    col()
+                        .w_full()
+                        .px(10.0)
+                        .py(16.0)
+                        .gap(8.0)
+                        .child(
+                            text(empty_label)
+                                .font(k.ty.small_medium)
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            Button::new(format!("Show all ({total_matches})"))
+                                .control_size(ControlSize::Small)
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                    s.set_search_status_filter(SearchStatusFilter::All);
+                                    tx.scroll_to_y("lab-sidebar-body", 0.0);
+                                })
+                                .build(k)
+                                .key("search-filter-reset"),
+                        ),
+                );
             } else {
-                (
-                    "No matching threads",
-                    "Try a different search or press Esc to return to your threads.",
-                )
-            };
-            list_body = list_body.child(
-                col()
-                    .w_full()
-                    .px(10.0)
-                    .py(16.0)
-                    .gap(6.0)
-                    .child(
-                        text(title)
-                            .font(k.ty.small_medium)
-                            .color(c.text_muted),
+                // Without the messages searched, all that is known is that no title matches.
+                let (title, hint) = if s.thread_search_error.is_some() {
+                    ("No matching titles", "Threads that only mention it in a message aren’t listed.")
+                } else {
+                    (
+                        "No matching threads",
+                        "Try a different search or press Esc to return to your threads.",
                     )
-                    .child(
-                        text(hint)
-                            .font(k.ty.small)
-                            .color(c.text_faint)
-                            .wrap(),
-                    ),
-            );
+                };
+                list_body = list_body.child(
+                    col()
+                        .w_full()
+                        .px(10.0)
+                        .py(16.0)
+                        .gap(6.0)
+                        .child(
+                            text(title)
+                                .font(k.ty.small_medium)
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            text(hint)
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .wrap(),
+                        ),
+                );
+            }
         } else {
             let cursor = s.search.focused.then(|| s.search_result_index(results));
-            let count = ids_rc.len();
+            let row_count = vrows_rc.len();
             let ids_key = Rc::clone(&ids_rc);
             let ids_build = Rc::clone(&ids_rc);
+            let vrows_key = Rc::clone(&vrows_rc);
+            let vrows_build = Rc::clone(&vrows_rc);
             let k_cloned = crate::ui::custom::base_kit_rc(k);
             let search_vlist = col()
                 .key("sidebar-search-vlist")
@@ -852,48 +1011,100 @@ pub(super) fn build_lab_sidebar(
                 .virtual_fill(rune::VirtualFill::Lazy)
                 .virtual_rows_version(key_ver)
                 .virtual_rows(
-                    count,
+                    row_count,
                     48.0,
-                    move |_st: &AppState, i| Cow::Owned(format!("search-result/{}", ids_key[i])),
-                    move |st: &AppState, i| {
-                        let tid = &ids_build[i];
-                        let thr = match locs_rc[i] {
-                            SearchRowLoc::Thread(idx) => st
-                                .threads
-                                .get(idx)
-                                .filter(|t| &t.id == tid)
-                                .or_else(|| st.threads.iter().find(|t| &t.id == tid)),
-                            SearchRowLoc::Extra(idx) => st
-                                .thread_search_extra_threads
-                                .get(idx)
-                                .filter(|t| &t.id == tid)
-                                .or_else(|| {
-                                    st.thread_search_extra_threads
-                                        .iter()
-                                        .find(|t| &t.id == tid)
-                                }),
-                            SearchRowLoc::Elsewhere => None,
-                        };
-                        let Some(thr) = thr else {
-                            let found = st.other_servers.find_thread(tid);
-                            let found = found.and_then(|(o, _)| st.thread_elsewhere(&o.id, tid));
-                            let Some(found) = found else { return el() };
-                            let lit = cursor == Some(i);
-                            let row = elsewhere_search_row(st, &found, lit, now_secs, &k_cloned);
-                            return list_row("sidebar-search-vlist", &format!("search-result/{tid}"), row);
-                        };
-                        let m = st.thread_search_matches.get(tid);
-                        let proj_hint = project_titles.get(&thr.project_id).map(String::as_str);
-                        let row = render_search_result_row(
-                            st,
-                            thr,
-                            m,
-                            proj_hint,
-                            cursor == Some(i),
-                            now_secs,
-                            &k_cloned,
-                        );
-                        list_row("sidebar-search-vlist", &format!("search-result/{tid}"), row)
+                    move |_st: &AppState, i| match vrows_key[i] {
+                        SearchVRow::SectionHeader { key, .. } => Cow::Borrowed(key),
+                        SearchVRow::Result { id_idx, .. } => {
+                            Cow::Owned(format!("search-result/{}", ids_key[id_idx]))
+                        }
+                    },
+                    move |st: &AppState, i| match vrows_build[i] {
+                        SearchVRow::SectionHeader {
+                            key,
+                            label,
+                            count,
+                            settled,
+                            divider,
+                        } => {
+                            let c = &k_cloned.c;
+                            let mut hdr_row = row()
+                                .w_full()
+                                .px(8.0)
+                                .pt(if divider { 6.0 } else { 4.0 })
+                                .pb(2.0)
+                                .gap(5.0)
+                                .center_y();
+                            if settled {
+                                hdr_row = hdr_row
+                                    .child(icon(&ICON_CHECK_CIRCLE, 11.0).color(c.text_faint));
+                            } else {
+                                hdr_row = hdr_row.child(status_dot(c.success.fg));
+                            }
+                            hdr_row = hdr_row
+                                .child(
+                                    text(label)
+                                        .font(meta_medium_font(&k_cloned))
+                                        .color(if settled { c.text_faint } else { c.text_muted }),
+                                )
+                                .child(num(count.to_string(), meta_font(&k_cloned), c.text_faint));
+                            let header_el = if divider {
+                                col()
+                                    .key(key)
+                                    .w_full()
+                                    .pt(4.0)
+                                    .child(h_hairline(&k_cloned).key("search-section-div"))
+                                    .child(hdr_row)
+                            } else {
+                                hdr_row.key(key)
+                            };
+                            list_row("sidebar-search-vlist", key, header_el)
+                        }
+                        SearchVRow::Result { id_idx, loc } => {
+                            let tid = &ids_build[id_idx];
+                            let thr = match loc {
+                                SearchRowLoc::Thread(idx) => st
+                                    .threads
+                                    .get(idx)
+                                    .filter(|t| &t.id == tid)
+                                    .or_else(|| st.threads.iter().find(|t| &t.id == tid)),
+                                SearchRowLoc::Extra(idx) => st
+                                    .thread_search_extra_threads
+                                    .get(idx)
+                                    .filter(|t| &t.id == tid)
+                                    .or_else(|| {
+                                        st.thread_search_extra_threads
+                                            .iter()
+                                            .find(|t| &t.id == tid)
+                                    }),
+                                SearchRowLoc::Elsewhere => None,
+                            };
+                            let Some(thr) = thr else {
+                                let found = st.other_servers.find_thread(tid);
+                                let found =
+                                    found.and_then(|(o, _)| st.thread_elsewhere(&o.id, tid));
+                                let Some(found) = found else { return el() };
+                                let lit = cursor == Some(id_idx);
+                                let row = elsewhere_search_row(st, &found, lit, now_secs, &k_cloned);
+                                return list_row(
+                                    "sidebar-search-vlist",
+                                    &format!("search-result/{tid}"),
+                                    row,
+                                );
+                            };
+                            let m = st.thread_search_matches.get(tid);
+                            let proj_hint = project_titles.get(&thr.project_id).map(String::as_str);
+                            let row = render_search_result_row(
+                                st,
+                                thr,
+                                m,
+                                proj_hint,
+                                cursor == Some(id_idx),
+                                now_secs,
+                                &k_cloned,
+                            );
+                            list_row("sidebar-search-vlist", &format!("search-result/{tid}"), row)
+                        }
                     },
                 );
             list_body = list_body.child(search_vlist);
@@ -1894,6 +2105,7 @@ pub(super) fn sidebar_memo_version_with_data(
     s.can_organize_threads().hash(&mut h);
     s.search.hash(&mut h);
     s.search_cursor.hash(&mut h);
+    s.search_status_filter.hash(&mut h);
     s.search_history_open.hash(&mut h);
     s.thread_search_pending.hash(&mut h);
     s.thread_search_last_dispatched.hash(&mut h);

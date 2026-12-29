@@ -53,6 +53,7 @@ const PROTECTED: &[(&str, &str)] = &[
     ("wf-def-*", ACCESS),
     ("confirm-*", ASKS),
     ("snooze-until*", ASKS),
+    ("new-group*", ASKS),
     ("file-changed-on-disk", ASKS),
     ("terminal-end-*", ASKS),
     ("terminal-link", TRUST),

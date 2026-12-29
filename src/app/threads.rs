@@ -1146,6 +1146,7 @@ impl AppState {
         self.draft_thread_pr_links.remove(thread_id);
         self.composer_drafts.remove(thread_id);
         self.composer_citation_drafts.remove(thread_id);
+        self.prompt_history.remove(thread_id);
         self.thread_scroll_positions.borrow_mut().remove(thread_id);
         self.nav_history.retain(|entry| match entry {
             NavEntry::Thread(id) => id != thread_id,
@@ -1168,6 +1169,7 @@ impl AppState {
     }
 
     fn select_thread_inner(&mut self, thread_id: String, switch_to_chat_tab: bool) {
+        self.note_user_activity();
         if self.is_master_thread(&thread_id) {
             // Single active Master surface: opening Master in main closes the docked chatbox.
             self.master.open = false;
@@ -1265,6 +1267,7 @@ impl AppState {
         self.minimap_scrubbing = false;
         self.minimap_visible_turns.clear();
         self.visible_user_prompts.clear();
+        self.sticky_prompt_expanded_turn = None;
         self.minimap_active_turn_id = None;
         let saved_scroll = self.thread_scroll_positions.borrow().get(&thread_id).copied();
         let turn_count = self

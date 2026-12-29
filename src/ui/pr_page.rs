@@ -220,16 +220,8 @@ fn queue_row(
             .gap(9.0)
             .radius(8.0)
             .on_hover_change(move |s: &mut AppState, over, tx| {
-                if over {
-                    tx.defer_hover_enter(std::time::Duration::from_millis(120));
-                    let env_opt = (!hover_env.is_empty()).then_some(hover_env.as_str());
-                    if let Some(entry) = s.find_env_pr_in(env_opt, &hover_key) {
-                        s.prefetch_pull_request_entry_in_env(
-                            env_opt.map(str::to_owned),
-                            &entry,
-                        );
-                    }
-                }
+                let env_opt = (!hover_env.is_empty()).then(|| hover_env.clone());
+                s.on_pr_row_hover(env_opt, &hover_key, over, tx);
             })
             .on_press(move |s: &mut AppState| {
                 let env_opt = (!open_env.is_empty()).then_some(open_env.as_str());
@@ -641,7 +633,7 @@ pub(crate) fn queue(s: &AppState, w: f32, k: &Kit) -> El {
                 .gap(6.0)
                 .center_y()
                 .cursor(Cursor::Pointer)
-                .on_press(|s: &mut AppState| s.pr_done_open = !s.pr_done_open)
+                .on_press(|s: &mut AppState| s.toggle_pr_done_open())
                 .child(
                     icon(if shown { &ICON_CHEVRON_DOWN } else { &ICON_CHEVRON_RIGHT }, 10.5)
                         .color(c.text_muted),

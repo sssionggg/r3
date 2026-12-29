@@ -1519,6 +1519,15 @@ impl ModelSelection {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryIdentity {
+    #[serde(default)]
+    pub canonical_key: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectShell {
@@ -1526,6 +1535,8 @@ pub struct ProjectShell {
     pub title: String,
     #[serde(default)]
     pub workspace_root: String,
+    #[serde(default)]
+    pub repository_identity: Option<Box<RepositoryIdentity>>,
     #[serde(default)]
     pub default_model_selection: Option<Box<ModelSelection>>,
     #[serde(default)]
@@ -1539,7 +1550,7 @@ pub struct ProjectShell {
     /// The scripts that came with it. The server's settings can name others:
     /// [`ScriptSettings::scripts_of`].
     #[serde(default, deserialize_with = "read_scripts")]
-    pub scripts: Vec<ProjectScript>,
+    pub scripts: Box<[ProjectScript]>,
 }
 
 const LATEST_VISIBLE_MESSAGE_MAX_CHARS: usize = 512;

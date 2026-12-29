@@ -795,7 +795,7 @@ fn main_composer_fenced_triggers_history_shortcuts_tab_and_html_only_paste() {
 
     // 3. Recalling a prompt from history, editing it with ⌘B, then pressing Down must NOT wipe it.
     rt.update(|s, _| {
-        s.prompt_history.push("keep this prompt".to_owned());
+        s.record_prompt_history("keep this prompt");
         s.composer = new_edit("");
         s.composer.focused = true;
     });

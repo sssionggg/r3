@@ -35,12 +35,16 @@ rail-shell
             new-thread-btn
              icon
             search-summary
+             search-filter-all
+             search-filter-active
+             search-filter-settled
            sidebar-body
             lab-sidebar-scroll-stage
              lab-sidebar-scroll-wrap
               lab-sidebar-body
                sidebar-unified-list
                 sidebar-search-vlist
+                 search-section-active
                  search-result/*
                   search-pr/*
                 sidebar-active-vlist
@@ -356,6 +360,8 @@ rail-shell
                   work-group/*
                  item/*
                   msg-steer/*
+                  user-msg-attachments/*
+                   msg-att/*
                   md/*
                    md/*
                     b0
@@ -415,7 +421,6 @@ rail-shell
                   msg-meta/*
                    msg-copy/*
                   user-bubble
-                   msg-att/*
                   todo-toggle/*
                  subagents-block/*
                   item/*
@@ -436,6 +441,8 @@ rail-shell
             timeline-sticky-prompt-wrap
              timeline-sticky-prompt-strip
               timeline-sticky-prompt
+               timeline-sticky-prompt-expand
+               timeline-sticky-prompt-jump
              timeline-sticky-prompt-fade
             timeline-minimap
              timeline-minimap-ticks

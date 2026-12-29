@@ -2379,6 +2379,8 @@ pub(super) fn commit_connected_session(
         pr_refresh_sub_id: None,
         last_pr_refresh: None,
         pending_rpcs: HashMap::new(),
+        in_flight_read_keys: HashMap::new(),
+        coalesced_reads: HashMap::new(),
         outbox: Outbox::new(sink.clone()),
         interrupted_req_ids: HashSet::new(),
         queued_run_ids: HashSet::new(),

@@ -235,7 +235,7 @@ fn everything_in_the_message_box_stays_with_its_thread() {
 #[test]
 fn a_recalled_prompt_does_not_replace_the_draft_of_a_thread_left() {
     let (mut state, _sent) = live();
-    state.prompt_history = vec!["Sent before".to_owned()];
+    state.record_prompt_history("Sent before");
     write(&mut state, "My draft");
     state.composer.set_selection(0, 0);
     assert!(state.prompt_history_step(-1));

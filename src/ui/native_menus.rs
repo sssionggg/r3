@@ -359,7 +359,7 @@ pub fn open_thread_context_menu(
             }
             "popout" => s.pop_out_thread(&tid, tx),
             "group:new" => {
-                s.create_new_group_for_thread(&tid);
+                s.open_new_group_dialog(tid);
                 s.apply_pending_layout_effects(tx);
             }
             "ungroup" => {

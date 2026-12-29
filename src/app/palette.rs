@@ -412,9 +412,12 @@ impl AppState {
                 self.palette_query.focused = true;
                 self.palette_selected_idx = 0;
                 self.pending_focus_key = Some("palette-search-input".to_owned());
-                if self.pull_requests.is_empty() {
+                if !self.prs_loaded_once
+                    && self.pull_requests.is_empty()
+                    && !self.is_pr_env_rate_limited(None, std::time::Instant::now())
+                {
                     let project_ids = self.tracked_pr_project_ids();
-                    self.send_live(ClientCommand::LoadPullRequests {
+                    if self.send_live(ClientCommand::LoadPullRequests {
                         state: "open".to_owned(),
                         project_id: None,
                         project_ids,
@@ -423,22 +426,33 @@ impl AppState {
                         page: 0,
                         merge: true,
                         refresh_epoch: 0,
-                    });
+                    }) {
+                        self.prs_loaded_once = true;
+                        self.pr_last_refreshed_at = Some(std::time::Instant::now());
+                    }
                 }
-                if self.issues.is_empty() {
-                    self.send_live(ClientCommand::LoadIssues {
+                if !self.issues_loaded_once
+                    && self.issues.is_empty()
+                    && !self.is_issue_env_rate_limited(None, std::time::Instant::now())
+                    && let Some(exclude_project_ids) = self.excluded_issue_projects_for_env(None)
+                    && self.send_live(ClientCommand::LoadIssues {
                         state: "open".to_owned(),
                         project_id: None,
+                        exclude_project_ids,
                         limit: 50,
                         merge: true,
                         refresh_epoch: 0,
-                    });
+                    })
+                {
+                    self.issues_loaded_once = true;
+                    self.issue_last_refreshed_at = Some(std::time::Instant::now());
                 }
             }
             ActiveModal::ReviewApproval
             | ActiveModal::PreparingScratch
             | ActiveModal::ApprovalsInbox
             | ActiveModal::CustomSnooze
+            | ActiveModal::NewGroup
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
@@ -507,6 +521,7 @@ impl AppState {
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
         self.custom_snooze = None;
+        self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
         self.draft_hero_base_menu_open = false;
         self.draft_hero_base_search = TextEdit::new("");
@@ -787,6 +802,21 @@ impl AppState {
         if scope == PaletteScope::Files {
             self.ensure_file_index();
             self.look_for_files();
+        } else if scope == PaletteScope::Issues
+            && !self.issues_loaded_once
+            && self.issues.is_empty()
+            && !self.is_issue_env_rate_limited(None, std::time::Instant::now())
+            && self.send_live(ClientCommand::LoadIssues {
+                state: "open".to_owned(),
+                project_id: None,
+                exclude_project_ids: Vec::new(),
+                limit: 50,
+                merge: true,
+                refresh_epoch: 0,
+            })
+        {
+            self.issues_loaded_once = true;
+            self.issue_last_refreshed_at = Some(std::time::Instant::now());
         }
         tx.focus("palette-search-input", false);
         tx.scroll_to_y("palette-scroll", 0.0);
@@ -1602,6 +1632,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::ReviewApproval
         | ActiveModal::ApprovalsInbox
         | ActiveModal::CustomSnooze
+        | ActiveModal::NewGroup
         | ActiveModal::Wrapped
         | ActiveModal::Recap(_) => {}
     }
@@ -1777,6 +1808,7 @@ fn active_find_surface(s: &AppState, tx: &Tx) -> FindSurface {
 }
 
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    s.note_user_activity();
     // A dismissal consumes the key and cancels any earlier confirmation.
     if ev.key == Key::Escape && tx.key_repeat() {
         return true;
@@ -1805,6 +1837,9 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key == Key::Escape {
         if s.draft_hero_env_menu_open {
             s.draft_hero_env_menu_open = false;
+            return true;
+        }
+        if s.sticky_prompt_expanded_turn.take().is_some() {
             return true;
         }
         if s.citation_editor.is_some() {

@@ -13,7 +13,8 @@ use crate::protocol::{
 };
 use crate::ui::custom::memo;
 use crate::ui::theme::{
-    Button, ICON_ALERT_TRIANGLE, ICON_CLOCK_HISTORY, ICON_SEARCH, close_icon_btn, is_dark,
+    Button, ICON_ALERT_TRIANGLE, ICON_CHECK_CIRCLE, ICON_CLOCK_HISTORY, ICON_SEARCH,
+    close_icon_btn, is_dark, status_dot,
 };
 
 
@@ -306,7 +307,24 @@ pub(super) fn render_search_result_row(
             );
         }
 
-        line_one = line_one.child(text(age).font(k.ty.small).color(c.text_faint));
+        if settled {
+            line_one = line_one.child(
+                row()
+                    .key(format!("search-settled-tag/{}", thread.id))
+                    .gap(3.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .child(icon(&ICON_CHECK_CIRCLE, 11.0).color(c.text_faint))
+                    .child(text(age).font(k.ty.small).color(c.text_faint)),
+            );
+        } else {
+            if thread.needs_attention() {
+                line_one = line_one.child(status_dot(c.warning.fg));
+            } else if thread.is_working_or_waiting() {
+                line_one = line_one.child(status_dot(c.text_accent));
+            }
+            line_one = line_one.child(text(age).font(k.ty.small).color(c.text_faint));
+        }
 
         let mut content_col = col()
             .grow(1.0)
@@ -318,10 +336,20 @@ pub(super) fn render_search_result_row(
         if let Some(m) = search_match
             && !m.snippet.trim().is_empty()
         {
-            let (who_label, who_color) = if m.source == "user" {
+            let (who_label, base_who_color) = if m.source == "user" {
                 ("You: ", c.info.fg)
             } else {
                 ("Agent: ", c.success.fg)
+            };
+            let who_color = if settled && !selected {
+                base_who_color.alpha(0.7)
+            } else {
+                base_who_color
+            };
+            let hit_color = if settled && !selected {
+                c.text_base
+            } else {
+                c.text_strong
             };
             let mut snippet = who_label.to_owned();
             let mut spans = vec![Span::new(0, snippet.len()).color(who_color)];
@@ -329,14 +357,18 @@ pub(super) fn render_search_result_row(
                 let start = snippet.len();
                 snippet.push_str(&segment);
                 if hit {
-                    spans.push(Span::new(start, snippet.len()).color(c.text_strong).bold());
+                    spans.push(Span::new(start, snippet.len()).color(hit_color).bold());
                 }
             }
             content_col = content_col.child(
                 text(snippet)
                     .w_full()
                     .font(k.ty.small)
-                    .color(c.text_muted)
+                    .color(if settled && !selected {
+                        c.text_faint
+                    } else {
+                        c.text_muted
+                    })
                     .spans(spans)
                     .truncate(),
             );
@@ -352,7 +384,11 @@ pub(super) fn render_search_result_row(
                 text(context)
                     .w_full()
                     .font(k.ty.small)
-                    .color(c.text_muted)
+                    .color(if settled && !selected {
+                        c.text_faint
+                    } else {
+                        c.text_muted
+                    })
                     .truncate(),
             );
         }

@@ -58,9 +58,9 @@ use crate::ui::composer::{attach_composer_file_drop, composer, composer_popover}
 use crate::ui::theme::{
     Button, ICON_BRANCH, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP,
     ICON_COMPOSE, ICON_COPY, ICON_MIC, ICON_MONITOR, ICON_PAPERCLIP, ICON_QUOTE, ICON_SEARCH,
-    ICON_TERMINAL, centered_status, close_icon_btn, elevate_raised, h_hairline, hash_unordered,
-    icon_tile, is_dark, loading_spinner, meta_font, pr_look, project_hue, scroll_pane,
-    small_button, v_rule, voice_listening_pill,
+    ICON_TERMINAL, TabStop as _, centered_status, close_icon_btn, elevate_raised, h_hairline,
+    hash_unordered, icon_tile, icon_tooltip, is_dark, loading_spinner, pr_look,
+    project_hue, scroll_pane, small_button, v_rule, voice_listening_pill,
 };
 
 pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
@@ -1208,18 +1208,24 @@ fn append_active_timeline_slice(
     container
 }
 
-const STICKY_PROMPT_H: f32 = 28.0;
-const STICKY_PROMPT_PAD: (f32, f32) = (4.0, 3.0);
+/// Vertical breathing room `(above, below)` around the pinned sticky prompt card.
+const STICKY_PROMPT_PAD: (f32, f32) = (12.0, 10.0);
+/// Intersection top band used by `observed_user_prompt` so jumping back to a 1-line turn cleanly
+/// brings the bubble below this threshold and hides the sticky card without oscillating.
+const STICKY_PROMPT_INTERSECT_BAND: f32 = 42.0;
+const STICKY_PROMPT_FADE_H: f32 = 10.0;
+const STICKY_PROMPT_COLLAPSED_LINES: usize = 2;
+const STICKY_PROMPT_LONG_LINE_CHARS: usize = 95;
+const STICKY_PROMPT_EXPANDED_MAX_H: f32 = 220.0;
 
 /// Room the Find bar takes above the sticky prompt.
 fn sticky_prompt_top(s: &AppState) -> f32 {
     if s.thread_find_open { 44.0 } else { 0.0 }
 }
 
-/// How much of the top of the timeline the sticky prompt covers.
+/// How much of the top of the timeline must be cleared before a user prompt pins at the top.
 fn sticky_prompt_band(s: &AppState) -> f32 {
-    let (above, below) = STICKY_PROMPT_PAD;
-    sticky_prompt_top(s) + above + STICKY_PROMPT_H + below
+    sticky_prompt_top(s) + STICKY_PROMPT_INTERSECT_BAND
 }
 
 /// What `visible_user_prompts` holds for a prompt that is all the way under the
@@ -1313,80 +1319,103 @@ fn render_sticky_prompt_bar(
     }
 
     let cleaned = crate::protocol::plain_user_message_text(body);
-    let compact = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if compact.is_empty() && attachments.is_empty() && automation.is_none() {
-        return None;
-    }
-
-    let c = &k.c;
-    let display_text = if let Some(auto) = automation.as_deref() {
+    let lines: Vec<String> = if let Some(auto) = automation.as_deref() {
         let summary = automation_summary_text(s, auto, &cleaned);
-        if summary.is_empty() {
+        vec![if summary.is_empty() {
             "Automation".to_owned()
         } else {
             format!("Automation · {summary}")
-        }
-    } else if compact.is_empty() {
-        if attachments.len() == 1 {
-            attachments[0].name.clone()
-        } else {
-            format!("{} attachments", attachments.len())
-        }
+        }]
     } else {
-        compact
+        let preserved: Vec<String> = cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if preserved.is_empty() {
+            if attachments.is_empty() {
+                return None;
+            }
+            vec![if attachments.len() == 1 {
+                attachments[0].name.clone()
+            } else {
+                format!("{} attachments", attachments.len())
+            }]
+        } else {
+            preserved
+        }
+    };
+
+    let c = &k.c;
+    let full_preview = lines.join("\n");
+    let hidden_lines = lines.len().saturating_sub(STICKY_PROMPT_COLLAPSED_LINES);
+    let has_long_visible_line = lines
+        .iter()
+        .take(STICKY_PROMPT_COLLAPSED_LINES)
+        .any(|l| l.chars().count() > STICKY_PROMPT_LONG_LINE_CHARS);
+    let can_expand = automation.is_none() && (hidden_lines > 0 || has_long_visible_line);
+    let expanded =
+        can_expand && s.sticky_prompt_expanded_turn.as_deref() == Some(id.as_str());
+    let prompt_font = rune::TextStyle {
+        size: k.text_size(12.5),
+        line_height: k.text_size(18.0),
+        ..k.ty.ui
     };
     let jump_turn_id = id.clone();
     let ground = c.bg_deep;
 
-    let pill = row()
-        .key("timeline-sticky-prompt")
-        .role("button")
-        .label(format!("Jump to prompt: {display_text}"))
-        .w_full()
-        .max_w(crate::ui::custom::chat_column_w())
-        .h(STICKY_PROMPT_H)
-        .px(10.0)
-        .gap(8.0)
-        .radius(k.radius.sm)
-        .center_y()
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak)
-        .cursor(Cursor::Pointer)
-        .hover_fill(c.layer_02)
-        .wheel_passes_below()
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            let inset = if s.thread_find_open {
-                56.0
-            } else {
-                crate::app::MINIMAP_JUMP_TOP
-            };
-            s.minimap_active_turn_id = Some(jump_turn_id.clone());
-            s.minimap_jumped_at = Some(std::time::Instant::now());
-            tx.scroll_key_to(format!("turn/{jump_turn_id}"), inset);
-        })
-        .child(
-            el().w(2.0)
-                .h(11.0)
-                .radius(1.0)
-                .shrink_by(0.0)
-                .fill(c.bg_accent.alpha(0.75)),
-        )
-        .child(
-            text(display_text.clone())
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .font(meta_font(k))
-                .color(c.text_muted)
-                .truncate()
-                .help_when_truncated(display_text),
-        );
-    let mut pill = elevate_raised(pill, k);
+    let text_block = if expanded {
+        let est_wrapped_lines: usize = lines
+            .iter()
+            .map(|l| (l.chars().count() / 68).max(1))
+            .sum();
+        let est_h = est_wrapped_lines as f32 * 21.0;
+        let mut expanded_col = col()
+            .key("timeline-sticky-prompt-expanded")
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(3.0);
+        if est_h > STICKY_PROMPT_EXPANDED_MAX_H {
+            expanded_col = expanded_col
+                .h(STICKY_PROMPT_EXPANDED_MAX_H)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                });
+        }
+        for line in &lines {
+            expanded_col = expanded_col.child(
+                text(line.clone())
+                    .w_full()
+                    .font(prompt_font)
+                    .color(c.text_base)
+                    .wrap(),
+            );
+        }
+        expanded_col
+    } else {
+        let mut collapsed_col = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0);
+        for line in lines.iter().take(STICKY_PROMPT_COLLAPSED_LINES) {
+            collapsed_col = collapsed_col.child(
+                text(line.clone())
+                    .font(prompt_font)
+                    .color(c.text_base)
+                    .truncate()
+                    .help_when_truncated(full_preview.clone()),
+            );
+        }
+        collapsed_col
+    };
+
+    let mut actions = row().gap(6.0).center_y().shrink_by(0.0);
+    if lines.len() > 1 || expanded {
+        actions = actions.pt(1.0);
+    }
 
     if !attachments.is_empty() && !cleaned.trim().is_empty() {
         let count_lbl = if attachments.len() == 1 {
@@ -1394,24 +1423,155 @@ fn render_sticky_prompt_bar(
         } else {
             format!("{} files", attachments.len())
         };
-        pill = pill.child(
+        actions = actions.child(
             row()
-                .h(17.0)
-                .px(5.0)
-                .gap(3.0)
-                .radius(4.0)
+                .h(22.0)
+                .px(6.0)
+                .gap(3.5)
+                .radius(6.0)
                 .center_y()
                 .shrink_by(0.0)
-                .fill(c.layer_03)
-                .child(icon(&ICON_PAPERCLIP, 10.0).color(c.text_muted))
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .child(icon(&ICON_PAPERCLIP, 10.5).color(c.text_muted))
                 .child(text(count_lbl).font(k.ty.small).color(c.text_muted)),
         );
     }
 
-    pill = pill.child(
-        icon(&ICON_CHEVRON_UP, 11.5)
-            .color(c.text_faint)
-            .shrink_by(0.0),
+    if can_expand {
+        let toggle_label = if expanded {
+            "Less".to_owned()
+        } else if hidden_lines == 1 {
+            "+1 line".to_owned()
+        } else if hidden_lines > 1 {
+            format!("+{hidden_lines} lines")
+        } else {
+            "More".to_owned()
+        };
+        let toggle_turn_id = id.clone();
+        actions = actions.child(
+            row()
+                .key("timeline-sticky-prompt-expand")
+                .role("button")
+                .tab_stop(k)
+                .label(if expanded {
+                    "Collapse pinned prompt"
+                } else {
+                    "Expand full pinned prompt"
+                })
+                .h(22.0)
+                .px(7.0)
+                .radius(6.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_02)
+                .hover_fill(c.layer_03)
+                .border(1.0, c.border_weak)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| {
+                    if s.sticky_prompt_expanded_turn.as_deref() == Some(toggle_turn_id.as_str()) {
+                        s.sticky_prompt_expanded_turn = None;
+                    } else {
+                        s.sticky_prompt_expanded_turn = Some(toggle_turn_id.clone());
+                    }
+                })
+                .child(
+                    text(toggle_label)
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                ),
+        );
+    }
+
+    let jump_btn_turn_id = id.clone();
+    actions = actions.child(icon_tooltip(
+        row()
+            .role("button")
+            .tab_stop(k)
+            .label("Jump to prompt")
+            .size(22.0, 22.0)
+            .radius(6.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(c.layer_02)
+            .hover_fill(c.layer_03)
+            .border(1.0, c.border_weak)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let inset = if s.thread_find_open {
+                    56.0
+                } else {
+                    crate::app::MINIMAP_JUMP_TOP
+                };
+                s.sticky_prompt_expanded_turn = None;
+                s.minimap_active_turn_id = Some(jump_btn_turn_id.clone());
+                s.minimap_jumped_at = Some(std::time::Instant::now());
+                tx.scroll_key_to(format!("turn/{jump_btn_turn_id}"), inset);
+            })
+            .child(icon(&ICON_CHEVRON_UP, 11.5).color(c.text_muted)),
+        "timeline-sticky-prompt-jump",
+        "Jump to prompt",
+        None,
+        Placement::Bottom,
+    ));
+
+    let single_line = lines.len() == 1 && !expanded;
+    let mut pill = row()
+        .key("timeline-sticky-prompt")
+        .role("button")
+        .label(format!("Jump to prompt: {full_preview}"))
+        .w_full()
+        .max_w(crate::ui::custom::chat_column_w())
+        .px(14.0)
+        .py(10.0)
+        .gap(11.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak);
+    pill = if single_line {
+        pill.center_y()
+    } else {
+        pill.items_stretch()
+    };
+    if !expanded {
+        pill = pill
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .wheel_passes_below()
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let inset = if s.thread_find_open {
+                    56.0
+                } else {
+                    crate::app::MINIMAP_JUMP_TOP
+                };
+                s.sticky_prompt_expanded_turn = None;
+                s.minimap_active_turn_id = Some(jump_turn_id.clone());
+                s.minimap_jumped_at = Some(std::time::Instant::now());
+                tx.scroll_key_to(format!("turn/{jump_turn_id}"), inset);
+            });
+    }
+    let accent = if single_line {
+        el().w(2.5)
+            .h(16.0)
+            .radius(1.5)
+            .shrink_by(0.0)
+            .fill(c.bg_accent.alpha(0.85))
+    } else {
+        el().w(2.5)
+            .min_h(16.0)
+            .my(2.0)
+            .radius(1.5)
+            .shrink_by(0.0)
+            .fill(c.bg_accent.alpha(0.85))
+    };
+    let actions_slot = if single_line {
+        actions
+    } else {
+        col().shrink_by(0.0).child(actions)
+    };
+    pill = elevate_raised(
+        pill.child(accent).child(text_block).child(actions_slot),
+        k,
     );
 
     Some(
@@ -1435,7 +1595,7 @@ fn render_sticky_prompt_bar(
             .child(
                 el().key("timeline-sticky-prompt-fade")
                     .w_full()
-                    .h(8.0)
+                    .h(STICKY_PROMPT_FADE_H)
                     .gradient(ground, ground.alpha(0.0))
                     .wheel_passes_below(),
             ),

@@ -29,7 +29,7 @@ use crate::t3_connect::{
     relay_list_environments,
 };
 
-use super::awaited::request;
+use super::awaited::{request, request_deduped};
 use super::browser_files;
 use super::browser_stream::BrowserStream;
 use super::dispatch::handle_ws_message;
@@ -335,6 +335,17 @@ fn call_session_rpc(
 ) {
     if let Some(s) = session.as_mut() {
         let _ = s.call_rpc(prefix, method, payload, pending);
+    }
+}
+
+fn call_session_deduped_read(
+    session: &mut Option<Session>,
+    (prefix, method): (&str, &str),
+    payload: Value,
+    pending: PendingRpc,
+) {
+    if let Some(s) = session.as_mut() {
+        let _ = s.call_deduped_read(prefix, method, payload, pending);
     }
 }
 
@@ -3693,12 +3704,14 @@ pub(super) fn worker_loop(
                     if project_id.as_deref().is_some_and(|p| !p.trim().is_empty()) {
                         insert_non_empty_str(&mut payload, "projectId", project_id.clone());
                     } else if !project_ids.is_empty() {
-                        let bounded: Vec<&str> = project_ids
+                        let mut bounded: Vec<&str> = project_ids
                             .iter()
                             .map(|id| id.trim())
                             .filter(|id| !id.is_empty())
-                            .take(100)
                             .collect();
+                        bounded.sort_unstable();
+                        bounded.dedup();
+                        bounded.truncate(100);
                         if bounded.len() == 1 {
                             payload["projectId"] = json!(bounded[0]);
                         } else if !bounded.is_empty() {
@@ -3708,7 +3721,7 @@ pub(super) fn worker_loop(
                     if !cursors.is_empty() {
                         payload["cursors"] = json!(cursors);
                     }
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("prs", "pullRequests.list"),
                         payload,
@@ -3730,6 +3743,9 @@ pub(super) fn worker_loop(
                     repository,
                     number,
                 } => {
+                    if let Some(s) = session.as_mut() {
+                        s.invalidate_in_flight_pr_reads();
+                    }
                     let (payload, detail_only_key) = match (project_id, repository, number) {
                         (Some(pid), Some(repo), Some(num))
                             if !pid.trim().is_empty() && !repo.trim().is_empty() && num > 0 =>
@@ -3757,7 +3773,7 @@ pub(super) fn worker_loop(
                     let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, true);
                     payload["allowStale"] = Value::Bool(!fresh);
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("pr-detail", "pullRequests.detail"),
                         payload.clone(),
@@ -3765,7 +3781,7 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                     if include_activity {
-                        request(
+                        request_deduped(
                             session.as_mut(),
                             ("pr-act", "pullRequests.activity"),
                             payload,
@@ -3781,11 +3797,11 @@ pub(super) fn worker_loop(
                     number,
                 } => {
                     let (key, payload) = pr_ref_payload(project_id, host, repository, number, true);
-                    call_session_rpc(
+                    call_session_deduped_read(
                         &mut session,
                         ("pr-checks", "pullRequests.checks"),
                         payload,
-                        Some(PendingRpc::PullRequestChecks { key }),
+                        PendingRpc::PullRequestChecks { key },
                     );
                 }
                 ClientCommand::LoadPullRequestStack {
@@ -3795,11 +3811,11 @@ pub(super) fn worker_loop(
                     number,
                 } => {
                     let (key, payload) = pr_ref_payload(project_id, host, repository, number, true);
-                    call_session_rpc(
+                    call_session_deduped_read(
                         &mut session,
                         ("pr-stack", "pullRequests.stack"),
                         payload,
-                        Some(PendingRpc::PullRequestStack { key }),
+                        PendingRpc::PullRequestStack { key },
                     );
                 }
                 ClientCommand::LoadPullRequestPreview {
@@ -3811,11 +3827,11 @@ pub(super) fn worker_loop(
                     let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, true);
                     payload["allowStale"] = Value::Bool(true);
-                    call_session_rpc(
+                    call_session_deduped_read(
                         &mut session,
                         ("pr-preview", "pullRequests.preview"),
                         payload,
-                        Some(PendingRpc::PullRequestPreview { key }),
+                        PendingRpc::PullRequestPreview { key },
                     );
                 }
                 ClientCommand::LoadPullRequestSummary {
@@ -3826,11 +3842,11 @@ pub(super) fn worker_loop(
                 } => {
                     let (key, payload) =
                         pr_ref_payload(project_id, host, repository, number, true);
-                    call_session_rpc(
+                    call_session_deduped_read(
                         &mut session,
                         ("pr-summary", "pullRequests.summary"),
                         payload,
-                        Some(PendingRpc::PullRequestSummary { key }),
+                        PendingRpc::PullRequestSummary { key },
                     );
                 }
                 ClientCommand::LoadPullRequestActivity {
@@ -3843,7 +3859,7 @@ pub(super) fn worker_loop(
                     let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, true);
                     payload["allowStale"] = Value::Bool(!fresh);
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("pr-act", "pullRequests.activity"),
                         payload,
@@ -4061,7 +4077,7 @@ pub(super) fn worker_loop(
                 } => {
                     let (key, payload) =
                         pr_ref_payload(project_id, host, repository, number, false);
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("pr-viewed", "pullRequests.filesViewed"),
                         payload,
@@ -4174,7 +4190,7 @@ pub(super) fn worker_loop(
                         pr_ref_payload(project_id, host, repository, number, false);
                     payload["page"] = json!(page.max(1));
                     insert_non_empty_str(&mut payload, "headSha", head_sha);
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("pr-artifacts", "pullRequests.artifacts"),
                         payload,
@@ -4252,6 +4268,7 @@ pub(super) fn worker_loop(
                 ClientCommand::LoadIssues {
                     state,
                     project_id,
+                    exclude_project_ids,
                     limit,
                     merge,
                     refresh_epoch,
@@ -4260,8 +4277,22 @@ pub(super) fn worker_loop(
                         "state": state,
                         "limit": limit.clamp(1, 200),
                     });
-                    insert_non_empty_str(&mut payload, "projectId", project_id);
-                    request(
+                    if project_id.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+                        insert_non_empty_str(&mut payload, "projectId", project_id);
+                    } else if !exclude_project_ids.is_empty() {
+                        let mut excluded: Vec<&str> = exclude_project_ids
+                            .iter()
+                            .map(|id| id.trim())
+                            .filter(|id| !id.is_empty())
+                            .collect();
+                        excluded.sort_unstable();
+                        excluded.dedup();
+                        excluded.truncate(1000);
+                        if !excluded.is_empty() {
+                            payload["excludeProjectIds"] = json!(excluded);
+                        }
+                    }
+                    request_deduped(
                         session.as_mut(),
                         ("issues", "issues.list"),
                         payload,
@@ -4295,7 +4326,7 @@ pub(super) fn worker_loop(
                     if fresh {
                         payload["refresh"] = Value::Bool(true);
                     }
-                    request(
+                    request_deduped(
                         session.as_mut(),
                         ("issue-detail", "issues.detail"),
                         payload,
