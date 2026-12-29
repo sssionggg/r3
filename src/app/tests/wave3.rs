@@ -1067,3 +1067,230 @@ fn issue_detail_isolates_hosts_projects_races_offline_reconnect_and_narrow_pr_cm
     settle(&mut rt);
     assert!(rt.state.pr_search_query.focused, "narrow PR Cmd+F must keep focus in pr-search-input");
 }
+
+#[test]
+fn working_shelf_new_group_dialog_creates_and_assigns_group() {
+    let (mut state, sent) = live();
+    state.working_shelf_enabled = true;
+    state.working_shelf_open = true;
+    {
+        let t = state.thread_by_id_mut(QUIET).expect("quiet thread");
+        t.pinned_at = None;
+        t.settled_at = None;
+        t.snoozed_until = None;
+        t.group = None;
+        t.status = "running".to_owned();
+    }
+    let mut rt = runtime(state);
+    assert!(
+        rt.state.partition_lab_threads().working.iter().any(|t| t.id == QUIET),
+        "thread must be in Working shelf"
+    );
+
+    open_menu(&mut rt, QUIET);
+    let menu = rt.popup_menu().expect("native thread menu");
+    let group_sub =
+        super::harness::popup_submenu(menu, "Add to group").expect("Add to group submenu");
+    assert!(super::harness::popup_has_item(group_sub, "group:new"));
+    commands(&sent);
+    super::harness::pick_popup(&mut rt, "group:new");
+
+    assert_eq!(rt.state.active_modal, ActiveModal::NewGroup);
+    assert!(rt.state.new_group_dialog.is_some());
+    assert!(
+        commands(&sent).is_empty(),
+        "opening New group dialog must not create a stray group before submit"
+    );
+
+    // Empty Enter keeps the dialog open and sends nothing.
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::NewGroup);
+    assert!(commands(&sent).is_empty());
+
+    // Typing a group name and pressing Enter creates and assigns the group.
+    type_in(&mut rt, "  Perf Sprint  ");
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.state.new_group_dialog.is_none());
+
+    let group_cmds: Vec<_> = commands(&sent)
+        .into_iter()
+        .filter_map(|c| match c {
+            ClientCommand::SetThreadGroup { thread_id, group } => Some((thread_id, group)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(group_cmds.len(), 1, "{group_cmds:?}");
+    assert_eq!(group_cmds[0].0, QUIET);
+    let created = group_cmds[0].1.as_ref().expect("created group");
+    assert_eq!(created.name, "Perf Sprint");
+    assert_eq!(
+        rt.state.thread_by_id(QUIET).and_then(|t| t.group.as_ref()).map(|g| g.name.as_str()),
+        Some("Perf Sprint")
+    );
+    assert!(
+        rt.state.notice_banner.as_deref().is_some_and(|n| n.contains("Perf Sprint")),
+        "toast should confirm the new group: {:?}",
+        rt.state.notice_banner
+    );
+    assert!(says(&rt, "Perf Sprint"), "Working shelf card should display the new group context");
+}
+
+#[test]
+fn new_group_dialog_cancel_existing_match_validation_and_disconnect() {
+    let (mut state, sent) = live();
+    let existing_group = crate::protocol::ThreadGroup {
+        id: "grp-existing-relay".to_owned(),
+        name: "Relay".to_owned(),
+    };
+    state.thread_by_id_mut(PINNED).unwrap().group = Some(Box::new(existing_group.clone()));
+    state.thread_by_id_mut(QUIET).unwrap().group = None;
+    state.thread_by_id_mut(QUIET).unwrap().status = "running".to_owned();
+    state.working_shelf_enabled = true;
+    state.working_shelf_open = true;
+
+    let mut rt = runtime(state);
+
+    // 1. Escape and Cancel must close cleanly without sending SetThreadGroup.
+    for by_key in [true, false] {
+        commands(&sent);
+        rt.update(|s, _| s.open_new_group_dialog(QUIET.to_owned()));
+        settle(&mut rt);
+        assert_eq!(rt.state.active_modal, ActiveModal::NewGroup);
+        type_in(&mut rt, "Aborted Group");
+        if by_key {
+            key(&mut rt, Key::Escape);
+        } else {
+            click(&mut rt, "new-group-cancel");
+        }
+        assert_eq!(rt.state.active_modal, ActiveModal::None);
+        assert!(rt.state.new_group_dialog.is_none());
+        assert!(commands(&sent).is_empty(), "cancel/escape must send no commands");
+        assert!(rt.state.thread_by_id(QUIET).unwrap().group.is_none());
+    }
+
+    // 2. Typing > 80 chars shows warning and blocks submit.
+    rt.update(|s, _| s.open_new_group_dialog(QUIET.to_owned()));
+    settle(&mut rt);
+    type_in(&mut rt, &"x".repeat(81));
+    assert!(says(&rt, "80 characters or fewer"));
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::NewGroup);
+    assert!(commands(&sent).is_empty());
+
+    // 3. Typing an existing group's name (case-insensitively) joins it rather than duplicating.
+    press(&mut rt, Key::Command('a'), Mods { cmd: true, ..Mods::default() });
+    type_in(&mut rt, "relay");
+    assert!(says(&rt, "Matches existing group"));
+    click(&mut rt, "new-group-submit");
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    let assigned = rt.state.thread_by_id(QUIET).unwrap().group.as_deref().cloned();
+    assert_eq!(assigned.as_ref().map(|g| g.id.as_str()), Some("grp-existing-relay"));
+    assert_eq!(assigned.as_ref().map(|g| g.name.as_str()), Some("Relay"));
+
+    // 4. Typing the thread's own current group name reports AlreadyMember and blocks submit.
+    commands(&sent);
+    rt.update(|s, _| s.open_new_group_dialog(QUIET.to_owned()));
+    settle(&mut rt);
+    type_in(&mut rt, "Relay");
+    assert!(says(&rt, "Already in"));
+    key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::NewGroup);
+    assert!(commands(&sent).is_empty());
+
+    // 5. Protected keys and server disconnect cleanup.
+    assert!(crate::custom::protect::is_protected("new-group-submit"));
+    assert!(crate::custom::protect::is_protected("new-group-input"));
+    rt.update(|s, _| s.disconnect_from_server());
+    assert!(rt.state.new_group_dialog.is_none());
+    assert_ne!(rt.state.active_modal, ActiveModal::NewGroup);
+
+    // 6. Works in Classic sidebar and Settled shelf too (neither has inline group headers).
+    let (mut classic, classic_sent) = live();
+    classic.boring_sidebar_enabled = true;
+    classic.thread_by_id_mut(QUIET).unwrap().group = None;
+    classic.set_thread_settled(QUIET, true);
+    let mut crt = runtime(classic);
+    commands(&classic_sent);
+    crt.update(|s, _| s.open_new_group_dialog(QUIET.to_owned()));
+    settle(&mut crt);
+    type_in(&mut crt, "Settled Classic Group");
+    key(&mut crt, Key::Enter);
+    assert_eq!(crt.state.active_modal, ActiveModal::None);
+    assert_eq!(
+        crt.state.thread_by_id(QUIET).and_then(|t| t.group.as_ref()).map(|g| g.name.as_str()),
+        Some("Settled Classic Group")
+    );
+}
+
+#[test]
+fn prompt_history_is_per_thread_recalls_loaded_turns_and_skips_automations() {
+    let mut state = AppState::new_with_fixtures();
+    // Prepare two distinct threads with clean timelines.
+    state.timelines.insert(
+        QUIET.to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "q-u1".to_owned(),
+                message_id: "q-u1".to_owned(),
+                text: "Loaded prompt from quiet thread".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-29T00:00:00Z".to_owned(),
+                automation: None,
+            },
+            TimelineItem::UserMessage {
+                id: "q-auto".to_owned(),
+                message_id: "q-auto".to_owned(),
+                text: "Scheduled cron body".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-29T00:01:00Z".to_owned(),
+                automation: Some(Box::new(crate::protocol::AutomationPrompt {
+                    scheduled_task_id: Some("task-nightly".to_owned()),
+                })),
+            },
+        ],
+    );
+    state.timelines.insert(PINNED.to_owned(), Vec::new());
+
+    // 1. Send prompts in QUIET; verify Up recalls loaded + sent without duplicates and skips automation.
+    state.select_thread(QUIET.to_owned());
+    state.composer = crate::composer_md::new_edit("Fresh prompt on quiet");
+    assert!(state.submit_composer());
+    assert_eq!(
+        state.active_thread_prompt_history(),
+        vec![
+            "Loaded prompt from quiet thread".to_owned(),
+            "Fresh prompt on quiet".to_owned(),
+        ]
+    );
+    assert!(state.prompt_history_step(-1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "Fresh prompt on quiet");
+    assert!(state.prompt_history_step(-1));
+    assert_eq!(
+        crate::composer_md::to_markdown(&state.composer),
+        "Loaded prompt from quiet thread"
+    );
+
+    // 2. Switch to PINNED (which has no messages): Up must NOT recall QUIET's prompts!
+    state.select_thread(PINNED.to_owned());
+    assert!(state.prompt_history_cursor.is_none());
+    assert!(state.active_thread_prompt_history().is_empty());
+    assert!(!state.prompt_history_step(-1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "");
+
+    // 3. Send a prompt in PINNED; verify PINNED only sees PINNED's prompt and QUIET is unaffected.
+    state.composer = crate::composer_md::new_edit("Pinned-only prompt");
+    assert!(state.submit_composer());
+    assert!(state.prompt_history_step(-1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "Pinned-only prompt");
+    // Pressing Up again stays on Pinned-only prompt (never crosses into QUIET).
+    assert!(state.prompt_history_step(-1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "Pinned-only prompt");
+    assert!(state.prompt_history_step(1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "");
+
+    // 4. Switching back to QUIET still recalls QUIET's own history only.
+    state.select_thread(QUIET.to_owned());
+    assert!(state.prompt_history_step(-1));
+    assert_eq!(crate::composer_md::to_markdown(&state.composer), "Fresh prompt on quiet");
+}

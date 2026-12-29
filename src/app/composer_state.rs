@@ -877,7 +877,7 @@ impl AppState {
             id: format!("grp-{}", Uuid::new_v4()),
             name: group_name,
         };
-        self.record_prompt_history(&prompt);
+        let raw_fanout_prompt = prompt.clone();
         let (prompt, sent) = self.message_for_agents(prompt);
         let title_seed = derive_title_seed(&prompt, &attachments, 60)
             .unwrap_or_else(|| "New thread".to_owned());
@@ -888,6 +888,7 @@ impl AppState {
         let mut first_id: Option<String> = None;
         for (idx, ms) in models.into_iter().enumerate() {
             let id = self.new_local_thread_id();
+            self.record_prompt_history_for_thread(&id, &raw_fanout_prompt);
             let msg_id = Uuid::new_v4().to_string();
             let worktree_base_ref = Some(self.resolve_worktree_base_ref(&project.id, None, None));
             if idx == 0 {
@@ -1209,7 +1210,7 @@ impl AppState {
         }
         let text = self.take_message_text(&raw_text);
         let context_threads = std::mem::take(&mut self.composer_context_threads);
-        self.record_prompt_history(&text);
+        self.record_prompt_history_for_thread(&tid, &text);
         let msg_id = Uuid::new_v4().to_string();
         let (text, sent) = self.message_for_agent(&tid, &msg_id, Words::User(text), false);
         self.composer_drafts.remove(&tid);
@@ -1983,18 +1984,110 @@ impl AppState {
         self.pending_scroll_to_find_match = true;
     }
 
-    pub fn record_prompt_history(&mut self, prompt: &str) {
+    pub(crate) fn recallable_prompt_text(raw: &str) -> Option<String> {
         // Comments on a diff were about that diff.
-        let (_, prompt) = crate::protocol::split_line_notes(prompt);
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return;
+        let (_, typed) = crate::protocol::split_line_notes(raw);
+        let cleaned = crate::protocol::clean_user_message_text(&typed);
+        let plain = if cleaned.contains("t3-citation://") {
+            crate::protocol::split_message_with_citations(&cleaned)
+                .into_iter()
+                .filter_map(|seg| match seg {
+                    crate::protocol::UserMessageSegment::Text(t) => Some(t),
+                    crate::protocol::UserMessageSegment::Citation(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            cleaned
+        };
+        let trimmed = plain.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub(crate) fn merge_thread_prompt_history(
+        &self,
+        thread_id: &str,
+        recorded: &[String],
+    ) -> Vec<String> {
+        let mut entries = Vec::new();
+        let push_dedup = |out: &mut Vec<String>, prompt: String| {
+            if out.last().map(String::as_str) != Some(prompt.as_str()) {
+                out.push(prompt);
+            }
+        };
+        if let Some(items) = self.timelines.get(thread_id) {
+            for item in items.iter() {
+                if let TimelineItem::UserMessage {
+                    text,
+                    automation: None,
+                    ..
+                } = item
+                    && let Some(prompt) = Self::recallable_prompt_text(text)
+                {
+                    push_dedup(&mut entries, prompt);
+                }
+            }
         }
-        if self.prompt_history.last().map(String::as_str) != Some(trimmed) {
-            self.prompt_history.push(trimmed.to_owned());
-            if self.prompt_history.len() > 50 {
-                let excess = self.prompt_history.len() - 50;
-                self.prompt_history.drain(0..excess);
+        if let Some(queued) = self.queued_runs.get(thread_id) {
+            for run in queued {
+                if let Some(prompt) = Self::recallable_prompt_text(&run.text) {
+                    push_dedup(&mut entries, prompt);
+                }
+            }
+        }
+        if recorded.is_empty() {
+            return entries;
+        }
+        if entries.is_empty() {
+            for entry in recorded {
+                push_dedup(&mut entries, entry.clone());
+            }
+            return entries;
+        }
+        if entries.len() >= recorded.len() && entries.windows(recorded.len()).any(|w| w == recorded)
+        {
+            return entries;
+        }
+        let max_overlap = entries.len().min(recorded.len());
+        let overlap = (1..=max_overlap)
+            .rev()
+            .find(|&k| entries[entries.len() - k..] == recorded[..k])
+            .unwrap_or(0);
+        for entry in &recorded[overlap..] {
+            push_dedup(&mut entries, entry.clone());
+        }
+        entries
+    }
+
+    pub fn active_thread_prompt_history(&self) -> Vec<String> {
+        let Some(tid) = self.selected_thread.as_deref() else {
+            return Vec::new();
+        };
+        let recorded = self
+            .prompt_history
+            .get(tid)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        self.merge_thread_prompt_history(tid, recorded)
+    }
+
+    #[cfg(test)]
+    pub fn record_prompt_history(&mut self, prompt: &str) {
+        if let Some(tid) = self.selected_thread.clone() {
+            self.record_prompt_history_for_thread(&tid, prompt);
+        }
+    }
+
+    pub fn record_prompt_history_for_thread(&mut self, thread_id: &str, prompt: &str) {
+        let Some(cleaned) = Self::recallable_prompt_text(prompt) else {
+            return;
+        };
+        let history = self.prompt_history.entry(thread_id.to_owned()).or_default();
+        if history.last().map(String::as_str) != Some(cleaned.as_str()) {
+            history.push(cleaned);
+            if history.len() > 50 {
+                let excess = history.len() - 50;
+                history.drain(0..excess);
             }
         }
     }
@@ -2005,9 +2098,10 @@ impl AppState {
     }
 
     /// Steps backward (`direction < 0`, Up arrow) or forward (`direction > 0`, Down arrow)
-    /// through previously sent prompts while preserving any in-progress draft.
+    /// through previously sent prompts in the active thread while preserving any in-progress draft.
     pub fn prompt_history_step(&mut self, direction: isize) -> bool {
-        if self.prompt_history.is_empty() {
+        let entries = self.active_thread_prompt_history();
+        if entries.is_empty() {
             return false;
         }
         if direction < 0 {
@@ -2021,19 +2115,20 @@ impl AppState {
                         return false;
                     }
                     self.prompt_history_saved_draft = crate::composer_md::to_markdown(&self.composer);
-                    let idx = self.prompt_history.len() - 1;
+                    let idx = entries.len() - 1;
                     self.prompt_history_cursor = Some(idx);
-                    let entry = self.prompt_history[idx].clone();
+                    let entry = entries[idx].clone();
                     self.set_composer_from_history(&entry);
                     true
                 }
                 Some(idx) => {
+                    let idx = idx.min(entries.len() - 1);
                     let next = idx.saturating_sub(1);
                     if next == idx {
                         return true;
                     }
                     self.prompt_history_cursor = Some(next);
-                    let entry = self.prompt_history[next].clone();
+                    let entry = entries[next].clone();
                     self.set_composer_from_history(&entry);
                     true
                 }
@@ -2042,10 +2137,10 @@ impl AppState {
             let Some(idx) = self.prompt_history_cursor else {
                 return false;
             };
-            if idx + 1 < self.prompt_history.len() {
+            if idx + 1 < entries.len() {
                 let next = idx + 1;
                 self.prompt_history_cursor = Some(next);
-                let entry = self.prompt_history[next].clone();
+                let entry = entries[next].clone();
                 self.set_composer_from_history(&entry);
             } else {
                 self.prompt_history_cursor = None;
@@ -3289,7 +3384,7 @@ impl AppState {
         }
         self.composer_drafts.remove(&thread_id);
         self.composer_citation_drafts.remove(&thread_id);
-        self.record_prompt_history(&text);
+        self.record_prompt_history_for_thread(&thread_id, &text);
         let msg_id = if self.connection.is_live() {
             Uuid::new_v4().to_string()
         } else {

@@ -1414,8 +1414,17 @@ impl AppState {
         self.master.menu_dismissed_text = None;
     }
 
+    pub fn master_prompt_history_entries(&self) -> Vec<String> {
+        if let Some(tid) = self.master_thread_id() {
+            self.merge_thread_prompt_history(tid, &self.master.prompt_history)
+        } else {
+            self.master.prompt_history.clone()
+        }
+    }
+
     pub fn master_prompt_history_step(&mut self, direction: isize) -> bool {
-        if self.master.prompt_history.is_empty() {
+        let entries = self.master_prompt_history_entries();
+        if entries.is_empty() {
             return false;
         }
         if direction < 0 {
@@ -1429,19 +1438,20 @@ impl AppState {
                     }
                     self.master.prompt_history_saved_draft =
                         crate::composer_md::to_markdown(&self.master.input);
-                    let idx = self.master.prompt_history.len() - 1;
+                    let idx = entries.len() - 1;
                     self.master.prompt_history_cursor = Some(idx);
-                    let entry = self.master.prompt_history[idx].clone();
+                    let entry = entries[idx].clone();
                     self.set_master_input_from_history(&entry);
                     true
                 }
                 Some(idx) => {
+                    let idx = idx.min(entries.len() - 1);
                     let next = idx.saturating_sub(1);
                     if next == idx {
                         return true;
                     }
                     self.master.prompt_history_cursor = Some(next);
-                    let entry = self.master.prompt_history[next].clone();
+                    let entry = entries[next].clone();
                     self.set_master_input_from_history(&entry);
                     true
                 }
@@ -1450,10 +1460,10 @@ impl AppState {
             let Some(idx) = self.master.prompt_history_cursor else {
                 return false;
             };
-            if idx + 1 < self.master.prompt_history.len() {
+            if idx + 1 < entries.len() {
                 let next = idx + 1;
                 self.master.prompt_history_cursor = Some(next);
-                let entry = self.master.prompt_history[next].clone();
+                let entry = entries[next].clone();
                 self.set_master_input_from_history(&entry);
             } else {
                 self.master.prompt_history_cursor = None;

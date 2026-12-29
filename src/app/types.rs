@@ -1324,6 +1324,8 @@ pub enum ActiveModal {
     ApprovalsInbox,
     /// Typing a time to snooze until.
     CustomSnooze,
+    /// Naming a new sidebar group for a thread.
+    NewGroup,
     /// Linking one environment to another (`peerLinks.link`).
     LinkEnvironment,
     /// Linking several environments together in a mesh (`Link several…`).
@@ -1351,6 +1353,14 @@ pub(super) struct PendingScratch {
 pub enum SearchCursor {
     Recent(usize),
     Thread(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum SearchStatusFilter {
+    #[default]
+    All,
+    Active,
+    Settled,
 }
 
 /// The first row is implicitly selected until the user moves the cursor.

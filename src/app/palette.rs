@@ -439,6 +439,7 @@ impl AppState {
             | ActiveModal::PreparingScratch
             | ActiveModal::ApprovalsInbox
             | ActiveModal::CustomSnooze
+            | ActiveModal::NewGroup
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
@@ -507,6 +508,7 @@ impl AppState {
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
         self.custom_snooze = None;
+        self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
         self.draft_hero_base_menu_open = false;
         self.draft_hero_base_search = TextEdit::new("");
@@ -1602,6 +1604,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::ReviewApproval
         | ActiveModal::ApprovalsInbox
         | ActiveModal::CustomSnooze
+        | ActiveModal::NewGroup
         | ActiveModal::Wrapped
         | ActiveModal::Recap(_) => {}
     }

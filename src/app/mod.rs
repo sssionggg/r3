@@ -122,7 +122,10 @@ pub const POPOUT_WINDOW_CHROME: rune::Chrome = rune::Chrome {
 pub use rename::{group_rename_key, thread_rename_key};
 pub use requests::{QuestionDraft, RuntimeRequests};
 pub use sidebar_index::{SidebarFolders, SidebarIndex};
-pub use sidebar_state::{latest_settled_first, latest_working_first, next_to_wake_first};
+pub use sidebar_state::{
+    MAX_THREAD_GROUP_NAME_CHARS, NEW_GROUP_INPUT_KEY, NewGroupDialog, NewGroupResolution,
+    latest_settled_first, latest_working_first, next_to_wake_first,
+};
 pub use snooze::{
     CustomSnooze, SNOOZE_INPUT_KEY, SnoozeError, SnoozeTarget, describe_wake, parse_snooze_spec,
 };
@@ -688,6 +691,8 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub sidebar_snooze_menu_thread: Option<String>,
     /// The time being typed for a snooze, while its dialog is open.
     pub custom_snooze: Option<CustomSnooze>,
+    /// The name being typed for a new group, while its dialog is open.
+    pub new_group_dialog: Option<NewGroupDialog>,
     /// The time typed for the last one, offered again in the menus.
     pub last_custom_snooze: Option<String>,
     /// A thread that moved in the list, until its row has been scrolled to.
@@ -899,7 +904,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub thread_find_history_hops: u8,
     pending_scroll_to_find_match: bool,
     // Composer prompt history (`↑`/`↓`) & Draft Stash
-    pub prompt_history: Vec<String>,
+    /// Per-thread prompt history (`↑`/`↓`), isolated by thread ID and merged with each thread's
+    /// loaded timeline messages and queued runs.
+    pub prompt_history: HashMap<String, Vec<String>>,
     pub prompt_history_cursor: Option<usize>,
     pub prompt_history_saved_draft: String,
     pub composer_stashes: Vec<ComposerStashEntry>,
@@ -1019,6 +1026,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     // Sidebar search history & server-side context search
     pub search_history_open: bool,
     pub search_cursor: Option<SearchCursor>,
+    pub search_status_filter: SearchStatusFilter,
     pub thread_search_last_dispatched: String,
     pub thread_search_pending: bool,
     pub thread_search_matches: HashMap<String, ThreadSearchMatch>,
@@ -2104,6 +2112,8 @@ impl AppState {
             // makes the previous server's attachments and references unusable.
             self.forget_server_drafts();
             self.prompt_history.clear();
+            self.prompt_history_cursor = None;
+            self.prompt_history_saved_draft.clear();
             self.attachment_previews.clear();
             self.attachment_preview_order.clear();
             self.attachment_raw_bytes.clear();
@@ -2116,6 +2126,10 @@ impl AppState {
             self.terminals = Terminals::default();
             *self.browser = Browser::default();
             self.custom_snooze = None;
+            self.new_group_dialog = None;
+            if self.active_modal == ActiveModal::NewGroup {
+                self.active_modal = ActiveModal::None;
+            }
             self.guest_share_urls.clear();
             self.revoking_guest_shares.clear();
             self.pending_guest_share = None;
