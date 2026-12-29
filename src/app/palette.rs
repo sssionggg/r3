@@ -1823,6 +1823,9 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.active_modal == ActiveModal::None {
+            if s.is_master_page_active() && s.pop_master_sheet() {
+                return true;
+            }
             let right_panel_kind = s.visible_right_panel_kind();
             if s.files_find.open
                 && right_panel_kind == Some(RightPanelSurfaceKind::Files)

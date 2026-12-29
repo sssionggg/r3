@@ -1716,7 +1716,8 @@ impl AppState {
             || self.renaming_thread.is_some()
             || self.sidebar_thread_menu.is_some()
             || self.has_blocking_modal()
-            || (self.is_master_surface_visible() && self.master.input.focused)
+            || (self.is_master_surface_visible()
+                && (self.master.input.focused || self.master_feed.is_sheet_reply_focused()))
             || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
     }
 

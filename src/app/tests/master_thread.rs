@@ -63,7 +63,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-home-workspace").is_some());
-    assert!(rt.find("master-home-split").is_some());
+    assert!(rt.find("master-home-stage-root").is_some());
     assert!(rt.find("sidebar-shell").is_some());
     assert!(rt.duplicate_keys().is_empty());
 }

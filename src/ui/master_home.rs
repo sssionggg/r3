@@ -1,40 +1,43 @@
 #![forbid(unsafe_code)]
 
-//! Option D Split Rail + Option A ("Calm Inbox") Master Control Center UI (`WorkspaceTab::Master`)
-//! and shared HUD layout.
+//! Stackable Calm Inbox Master Control Center UI (`WorkspaceTab::Master`) and shared HUD layout.
 //!
-//! Left column: Ambient Live Bar + Live Working Strip + centered comfortable-measure virtualized
-//! stream (Home Master conversation turns, gentle time headers, active-batch cards, Calm Inbox
-//! cards with 2-line previews + diff stats + click-to-Peek + active accent bar, folded quiet
-//! receipt bundles) + zero-chrome Master Composer (with on-demand `+ New work` / `↪ Reply` banners).
-//! Right column: Resizable split rail hosting hover-frozen `Needs you (N)` (with warm active
-//! overview when clear) tabbed seamlessly with wide live `Peek` (Thread / Diff / Morning Recap).
+//! Base canvas (full width, no permanent right panel):
+//! - Ambient Live Bar + Compact Live Working Strip + Inline `Needs you` section (only rendered
+//!   when > 0 approvals/questions/plans need you, with hover-freeze protection) + centered
+//!   virtualized Calm Inbox stream + zero-chrome Master Composer (with on-demand `+ New work` bar).
+//!
+//! Stacked Slide-Over Sheet layer (pulled in from the right on top of Master):
+//! - Clicking any card, live chip, or `t3-thread://` link slides the thread in as an elevated
+//!   sheet over a dimmed clickable Master left strip (`← Master` / `Esc` pops back, supports
+//!   multi-layer stacking, `‹`/`›` stepping, `✓ Settle & Next`, and a dedicated direct composer).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{ButtonVariant, ControlSize, Kit};
+use rune::{Color, Cursor, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{
     AppState, AttentionItem, AttentionKind, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
-    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterCompactTab, MasterComposerMode,
-    MasterFeedEntry, MasterFeedKind, MasterPeekTarget, MasterRightTab, MasterStreamFilter,
-    NeedsYouSlot, master_feed::norm_env_id,
+    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode, MasterFeedEntry,
+    MasterFeedKind, MasterSheetKind, MasterSheetLayer, MasterStreamFilter, NeedsYouSlot,
+    master_feed::norm_env_id,
 };
 use crate::protocol::{ThreadShell, TimelineItem, single_line_title};
+use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
-    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DIFF, ICON_SHIELD,
-    ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status, h_hairline, is_dark, loading_spinner,
-    pressable, scroll_pane, small_button, status_dot, v_hairline,
+    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_SHIELD, ICON_SPARK,
+    SCROLL_FADE, TabStop as _, centered_status, elevate_overlay, h_hairline, is_dark,
+    loading_spinner, pressable, scroll_pane, small_button, status_dot,
 };
 use crate::ui::timeline;
 
-const SPLIT_MIN_W: f32 = 760.0;
-const STREAM_MAX_W: f32 = 820.0;
+const COMPACT_HEADER_W: f32 = 760.0;
+const STREAM_MAX_W: f32 = 840.0;
 
 #[derive(Clone)]
 enum MasterVirtualRow {
@@ -242,19 +245,8 @@ fn master_card_preview(s: &AppState, entry: &MasterFeedEntry, thr: Option<&Threa
 }
 
 fn is_peeked_thread(s: &AppState, env_id: &str, thread_id: &str) -> bool {
-    s.master_feed.right_tab == MasterRightTab::Peek
-        && matches!(
-            &s.master_feed.peek_target,
-            Some(
-                MasterPeekTarget::Thread {
-                    env_id: pe,
-                    thread_id: pt,
-                } | MasterPeekTarget::Diff {
-                    env_id: pe,
-                    thread_id: pt,
-                }
-            ) if norm_env_id(pe) == norm_env_id(env_id) && pt == thread_id
-        )
+    s.master_top_sheet_thread()
+        .is_some_and(|(pe, pt)| norm_env_id(pe) == norm_env_id(env_id) && pt == thread_id)
 }
 
 fn format_age_bucket(happened_ms: i64, now_sec: i64) -> String {
@@ -434,7 +426,12 @@ fn master_header_bar(
             },
         )
         .on_press(|s: &mut AppState| {
-            s.master_set_right_tab(MasterRightTab::NeedsYou);
+            s.close_all_master_sheets();
+            s.master_set_filter(if s.master_feed.filter == MasterStreamFilter::Actionable {
+                MasterStreamFilter::All
+            } else {
+                MasterStreamFilter::Actionable
+            });
         })
         .child(status_dot(if needs_count > 0 {
             c.warning.fg
@@ -1712,6 +1709,7 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
     }
 
     let inner = col()
+        .key(format!("master-event-body/{}", entry.id))
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -1744,7 +1742,12 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
                 c.border_weak
             },
         )
-        .children(peeked.then(|| el().w(3.0).shrink_by(0.0).fill(c.bg_accent)))
+        .children(peeked.then(|| {
+            el().key(format!("master-event-accent/{}", entry.id))
+                .w(3.0)
+                .shrink_by(0.0)
+                .fill(c.bg_accent)
+        }))
         .child(inner)
 }
 
@@ -2032,13 +2035,15 @@ fn master_virtual_stream(
     attach_master_stage_popovers(stage, s, scroll_key_jump, true, k)
 }
 
-/// Renders one live inline-actionable card inside the Option D Right Split Rail (`Needs you`).
+/// Renders one live inline-actionable card (`Needs you` inline section OR inside a stacked sheet).
 fn render_needs_you_card(
     s: &AppState,
     item: &AttentionItem,
     is_first_approval: bool,
+    in_sheet: bool,
     k: &Kit,
 ) -> El {
+    let pfx = if in_sheet { "master-ask-sheet" } else { "master-ask" };
     let c = &k.c;
     let focused_env = norm_env_id(&s.environment.environment_id);
     let env_id = norm_env_id(item.resolved_env_id(&focused_env));
@@ -2082,10 +2087,10 @@ fn render_needs_you_card(
 
     let mut card = col()
         .key(match item.kind {
-            AttentionKind::Approval => format!("master-ask-approval/{stable_key}"),
-            AttentionKind::Question => format!("master-ask-question/{stable_key}"),
-            AttentionKind::PlanReady => format!("master-ask-plan/{stable_key}"),
-            _ => format!("master-ask-item/{stable_key}"),
+            AttentionKind::Approval => format!("{pfx}-approval/{stable_key}"),
+            AttentionKind::Question => format!("{pfx}-question/{stable_key}"),
+            AttentionKind::PlanReady => format!("{pfx}-plan/{stable_key}"),
+            _ => format!("{pfx}-item/{stable_key}"),
         })
         .w_full()
         .px(10.0)
@@ -2202,7 +2207,7 @@ fn render_needs_you_card(
                                 })
                                 .build(k)
                                 .key(format!(
-                                    "master-ask-decide/{stable_key}/{decision}/{review_rev:x}"
+                                    "{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"
                                 ));
                             let mut choice_row = row().w_full().gap(6.0).center_y().child(btn);
                             if let Some(warning) = option.and_then(|o| o.warning.as_deref()) {
@@ -2251,7 +2256,7 @@ fn render_needs_you_card(
                                     })
                                     .build(k)
                                     .key(format!(
-                                        "master-ask-decide/{stable_key}/{decision}/{review_rev:x}"
+                                        "{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"
                                     )),
                             );
                         }
@@ -2266,20 +2271,20 @@ fn render_needs_you_card(
                             .gap(6.0)
                             .center_y()
                             .child(el().grow(1.0))
-                            .child(
+                            .children((!in_sheet).then(|| {
                                 small_button(
-                                    format!("master-ask-peek/{stable_key}"),
-                                    "Peek",
+                                    format!("{pfx}-peek/{stable_key}"),
+                                    "View thread",
                                     ButtonVariant::Ghost,
                                 )
                                 .on_press(move |s: &mut AppState| {
                                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                                 })
-                                .build(k),
-                            )
+                                .build(k)
+                            }))
                             .child(
                                 small_button(
-                                    format!("master-ask-collapse/{stable_key}"),
+                                    format!("{pfx}-collapse/{stable_key}"),
                                     "Hide",
                                     ButtonVariant::Ghost,
                                 )
@@ -2309,7 +2314,7 @@ fn render_needs_you_card(
                                 .center_y()
                                 .child(
                                     small_button(
-                                        format!("master-ask-expand/{stable_key}"),
+                                        format!("{pfx}-expand/{stable_key}"),
                                         "Inspect command ▾",
                                         ButtonVariant::Contrast,
                                     )
@@ -2319,17 +2324,17 @@ fn render_needs_you_card(
                                     })
                                     .build(k),
                                 )
-                                .child(
+                                .children((!in_sheet).then(|| {
                                     small_button(
-                                        format!("master-ask-peek/{stable_key}"),
-                                        "Peek",
+                                        format!("{pfx}-peek/{stable_key}"),
+                                        "View thread",
                                         ButtonVariant::Ghost,
                                     )
                                     .on_press(move |s: &mut AppState| {
                                         s.master_peek_thread(p_env.clone(), p_tid.clone());
                                     })
-                                    .build(k),
-                                ),
+                                    .build(k)
+                                })),
                         );
                 }
             } else {
@@ -2343,7 +2348,7 @@ fn render_needs_you_card(
                     )
                     .child(
                         small_button(
-                            format!("master-ask-open/{stable_key}"),
+                            format!("{pfx}-open/{stable_key}"),
                             "Open thread",
                             ButtonVariant::Outline,
                         )
@@ -2403,7 +2408,7 @@ fn render_needs_you_card(
                                     );
                                 })
                                 .build(k)
-                                .key(format!("master-ask-qopt/{stable_key}/{idx}")),
+                                .key(format!("{pfx}-qopt/{stable_key}/{idx}")),
                         );
                     }
                     card = card.child(opts);
@@ -2416,20 +2421,20 @@ fn render_needs_you_card(
                             .w_full()
                             .gap(6.0)
                             .center_y()
-                            .child(
+                            .children((!in_sheet).then(|| {
                                 small_button(
-                                    format!("master-ask-peek/{stable_key}"),
-                                    "Peek",
+                                    format!("{pfx}-peek/{stable_key}"),
+                                    "View thread",
                                     ButtonVariant::Ghost,
                                 )
                                 .on_press(move |s: &mut AppState| {
                                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                                 })
-                                .build(k),
-                            )
+                                .build(k)
+                            }))
                             .child(
                                 small_button(
-                                    format!("master-ask-open/{stable_key}"),
+                                    format!("{pfx}-open/{stable_key}"),
                                     "Open",
                                     ButtonVariant::Ghost,
                                 )
@@ -2459,7 +2464,7 @@ fn render_needs_you_card(
                                 .center_y()
                                 .child(
                                     small_button(
-                                        format!("master-ask-open/{stable_key}"),
+                                        format!("{pfx}-open/{stable_key}"),
                                         "Open to answer",
                                         ButtonVariant::Contrast,
                                     )
@@ -2468,17 +2473,17 @@ fn render_needs_you_card(
                                     })
                                     .build(k),
                                 )
-                                .child(
+                                .children((!in_sheet).then(|| {
                                     small_button(
-                                        format!("master-ask-peek/{stable_key}"),
-                                        "Peek",
+                                        format!("{pfx}-peek/{stable_key}"),
+                                        "View thread",
                                         ButtonVariant::Ghost,
                                     )
                                     .on_press(move |s: &mut AppState| {
                                         s.master_peek_thread(p_env.clone(), p_tid.clone());
                                     })
-                                    .build(k),
-                                ),
+                                    .build(k)
+                                })),
                         );
                 }
             } else {
@@ -2492,7 +2497,7 @@ fn render_needs_you_card(
                     )
                     .child(
                         small_button(
-                            format!("master-ask-open/{stable_key}"),
+                            format!("{pfx}-open/{stable_key}"),
                             "Open to answer",
                             ButtonVariant::Outline,
                         )
@@ -2524,7 +2529,7 @@ fn render_needs_you_card(
                         .center_y()
                         .child(
                             small_button(
-                                format!("master-ask-impl/{stable_key}"),
+                                format!("{pfx}-impl/{stable_key}"),
                                 "Implement plan",
                                 ButtonVariant::Contrast,
                             )
@@ -2533,20 +2538,20 @@ fn render_needs_you_card(
                             })
                             .build(k),
                         )
-                        .child(
+                        .children((!in_sheet).then(|| {
                             small_button(
-                                format!("master-ask-peek/{stable_key}"),
-                                "Peek",
+                                format!("{pfx}-peek/{stable_key}"),
+                                "View thread",
                                 ButtonVariant::Outline,
                             )
                             .on_press(move |s: &mut AppState| {
                                 s.master_peek_thread(p_env.clone(), p_tid.clone());
                             })
-                            .build(k),
-                        )
+                            .build(k)
+                        }))
                         .child(
                             small_button(
-                                format!("master-ask-open/{stable_key}"),
+                                format!("{pfx}-open/{stable_key}"),
                                 "Open",
                                 ButtonVariant::Ghost,
                             )
@@ -2598,7 +2603,7 @@ fn render_needs_you_card(
                         .center_y()
                         .child(
                             small_button(
-                                format!("master-ask-open/{stable_key}"),
+                                format!("{pfx}-open/{stable_key}"),
                                 open_label,
                                 ButtonVariant::Outline,
                             )
@@ -2607,10 +2612,10 @@ fn render_needs_you_card(
                             })
                             .build(k),
                         )
-                        .children((item.kind != AttentionKind::Workflow).then(|| {
+                        .children((!in_sheet && item.kind != AttentionKind::Workflow).then(|| {
                             small_button(
-                                format!("master-ask-peek/{stable_key}"),
-                                "Peek",
+                                format!("{pfx}-peek/{stable_key}"),
+                                "View thread",
                                 ButtonVariant::Ghost,
                             )
                             .on_press(move |s: &mut AppState| {
@@ -2625,80 +2630,47 @@ fn render_needs_you_card(
     card
 }
 
-/// Option D Right Split Rail: live `Needs you` queue (hover-frozen) tabbed with live `Peek`.
-fn master_split_rail(
+/// Inline hover-frozen `Needs you (N)` section rendered at the top of Master's full-width canvas
+/// ONLY when >= 1 approval, question, plan, or failure needs user attention. Completely absent
+/// when `All clear` so zero canvas space is wasted.
+fn master_inline_needs_you_section(
     s: &AppState,
     slots: &[NeedsYouSlot],
     live_count: usize,
-    rail_w: f32,
     k: &Kit,
-) -> El {
+) -> Option<El> {
+    if slots.is_empty() {
+        return None;
+    }
     let solid = crate::ui::custom::kit::solid(k);
     let k = &solid;
     let c = &k.c;
-    let active_tab = s.master_feed.right_tab;
 
-    let tab_btn = |key: &'static str, lbl: String, tab: MasterRightTab| {
-        let active = active_tab == tab;
-        row()
-            .key(key)
-            .role("button")
-            .tab_stop(k)
-            .label(lbl.clone())
-            .h(26.0)
-            .px(9.0)
-            .radius(6.0)
-            .center()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
-            .border(
-                1.0,
-                if active {
-                    c.border_weak
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .hover_fill(c.layer_02)
-            .on_press(move |s: &mut AppState| s.master_set_right_tab(tab))
-            .child(
-                text(lbl)
-                    .font(k.ty.small_medium)
-                    .color(if active { c.text_strong } else { c.text_muted })
-                    .nowrap(),
-            )
-    };
-
-    let tab_bar = row()
-        .key("master-rail-tabs")
+    let mut inner = col()
+        .key("master-needs-you-section")
         .w_full()
-        .h(38.0)
-        .px(10.0)
-        .gap(4.0)
-        .center_y()
-        .shrink_by(0.0)
-        .fill(c.bg_deep)
-        .child(tab_btn(
-            "master-rail-tab-needs",
-            format!("Needs you ({live_count})"),
-            MasterRightTab::NeedsYou,
-        ))
-        .child(tab_btn(
-            "master-rail-tab-peek",
-            "Peek".to_owned(),
-            MasterRightTab::Peek,
-        ))
-        .child(el().grow(1.0))
-        .children((active_tab == MasterRightTab::Peek).then(|| {
-            text("J / K to browse")
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .nowrap()
-        }))
-        .children(
-            (active_tab == MasterRightTab::NeedsYou && s.master_feed.needs_you_hover_frozen).then(
-                || {
+        .max_w(STREAM_MAX_W)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(k.radius.lg)
+        .fill(c.warning.fg.alpha(0.05))
+        .border(1.0, c.warning.fg.alpha(0.28))
+        .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(status_dot(c.warning.fg))
+                .child(
+                    text(format!("Needs you ({live_count})"))
+                        .font(k.ty.small_medium)
+                        .color(c.warning.fg)
+                        .nowrap(),
+                )
+                .child(el().grow(1.0))
+                .children(s.master_feed.needs_you_hover_frozen.then(|| {
                     row()
                         .gap(4.0)
                         .center_y()
@@ -2709,177 +2681,201 @@ fn master_split_rail(
                                 .color(c.text_faint)
                                 .nowrap(),
                         )
-                },
-            ),
+                })),
         );
 
-    let body = match active_tab {
-        MasterRightTab::NeedsYou => render_needs_you_list(s, slots, k),
-        MasterRightTab::Peek => render_peek_panel(s, (rail_w - 24.0).max(220.0), k),
-    };
-
-    col()
-        .key("master-needs-you-rail")
-        .w(rail_w)
-        .h_full()
-        .min_h(0.0)
-        .shrink_by(0.0)
-        .fill(c.bg_base)
-        .child(tab_bar)
-        .child(h_hairline(k).key("master-rail-tabs-div"))
-        .child(body)
-}
-
-fn render_needs_you_list(s: &AppState, slots: &[NeedsYouSlot], k: &Kit) -> El {
-    let c = &k.c;
-    let mut list = col()
-        .key("master-needs-you-scroll")
-        .w_full()
-        .px(10.0)
-        .py(10.0)
-        .gap(8.0);
-    if slots.is_empty() {
-        let working = s.master_working_threads();
-        let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-        let latest_triage = s.master_triage_targets().into_iter().next_back();
-        list = list.child(centered_status(
-            Some(icon(&ICON_CHECK, 16.0).color(c.success.fg)),
-            "All clear",
-            Some("No approvals, questions, or plans waiting across your connected servers."),
-            latest_triage.map(|(env, tid, _)| {
-                small_button(
-                    "master-clear-peek-latest",
-                    "Peek latest finished →",
-                    ButtonVariant::Outline,
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.master_peek_thread(env.clone(), tid.clone());
-                })
-                .build(k)
-            }),
-            k,
-        ));
-        if !working.is_empty() {
-            let mut active_box = col()
-                .w_full()
-                .px(10.0)
-                .py(9.0)
-                .gap(5.0)
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
-                .child(
-                    text(format!("Active right now ({})", working.len()))
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted),
-                );
-            for (env_id, env_label, thr) in working.into_iter().take(5) {
-                let title = single_line_title(&thr.title);
-                let elapsed = crate::protocol::parse_iso8601_utc_ms(&thr.updated_at)
-                    .map(|ms| format_age_bucket(ms, now_sec))
-                    .unwrap_or_else(|| "now".to_owned());
-                let p_env = env_id.clone();
-                let p_tid = thr.id.clone();
-                active_box = active_box.child(
+    let mut seen_first_approval = false;
+    for slot in slots {
+        match slot {
+            NeedsYouSlot::Live(item) => {
+                let is_first_approval =
+                    if item.kind == AttentionKind::Approval && !seen_first_approval {
+                        seen_first_approval = true;
+                        true
+                    } else {
+                        false
+                    };
+                inner = inner.child(render_needs_you_card(s, item, is_first_approval, false, k));
+            }
+            NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
+                inner = inner.child(
                     row()
-                        .key(format!("master-clear-live/{env_id}/{}", thr.id))
-                        .role("button")
-                        .tab_stop(k)
-                        .label(format!("Peek running {title}"))
+                        .key(format!("master-ask-resolved/{stable_key}"))
                         .w_full()
-                        .px(6.0)
-                        .py(4.0)
+                        .h(44.0)
+                        .px(10.0)
                         .gap(6.0)
-                        .radius(5.0)
+                        .radius(k.radius.md)
                         .center_y()
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(c.layer_02)
-                        .on_press(move |s: &mut AppState| {
-                            s.master_peek_thread(p_env.clone(), p_tid.clone());
-                        })
-                        .child(status_dot(c.text_accent))
+                        .fill(c.layer_01.alpha(0.5))
+                        .border(1.0, c.border_weak)
+                        .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
                         .child(
-                            text(title)
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .font(k.ty.small_medium)
-                                .color(c.text_strong)
-                                .truncate(),
-                        )
-                        .child(
-                            text(format!("{env_label} · {elapsed}"))
+                            text("Handled")
                                 .font(k.ty.small)
                                 .color(c.text_faint)
                                 .nowrap(),
                         ),
                 );
             }
-            list = list.child(active_box);
-        }
-    } else {
-        let mut seen_first_approval = false;
-        for slot in slots {
-            match slot {
-                NeedsYouSlot::Live(item) => {
-                    let is_first_approval =
-                        if item.kind == AttentionKind::Approval && !seen_first_approval {
-                            seen_first_approval = true;
-                            true
-                        } else {
-                            false
-                        };
-                    list = list.child(render_needs_you_card(s, item, is_first_approval, k));
-                }
-                NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
-                    // Preserve occupied slot height while hovered so remaining approvals never
-                    // slide upward under the user's pointer.
-                    list = list.child(
-                        row()
-                            .key(format!("master-ask-resolved/{stable_key}"))
-                            .w_full()
-                            .h(48.0)
-                            .px(10.0)
-                            .gap(6.0)
-                            .radius(k.radius.md)
-                            .center_y()
-                            .fill(c.layer_01.alpha(0.5))
-                            .border(1.0, c.border_weak)
-                            .child(icon(&ICON_CHECK, 12.0).color(c.success.fg))
-                            .child(
-                                text("Handled")
-                                    .font(k.ty.small)
-                                    .color(c.text_faint)
-                                    .nowrap(),
-                            ),
-                    );
-                }
-            }
         }
     }
-    scroll_pane(
-        "master-needs-you-scroll-area",
-        "master-needs-you-scroll",
-        list.scroll(ScrollSpec { stick_bottom: false }),
-        k,
+
+    Some(
+        col()
+            .w_full()
+            .px(16.0)
+            .pt(8.0)
+            .items_center()
+            .shrink_by(0.0)
+            .child(inner),
     )
-    .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
 }
 
-fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
+/// Renders the elevated stackable Slide-Over Sheet overlay pulled in from the right on top of
+/// Master (Direction 1). Clicking the dimmed left Master strip, an underlying stacked sheet edge,
+/// `← Back`, or pressing `Esc` pops back cleanly.
+fn render_master_sheet_overlay(
+    s: &AppState,
+    slots: &[NeedsYouSlot],
+    stage_w: f32,
+    k: &Kit,
+) -> Option<El> {
+    let stack = &s.master_feed.sheet_stack;
+    let top = stack.last()?;
+    let solid = crate::ui::custom::kit::solid(k);
+    let k = &solid;
     let c = &k.c;
-    let Some(target) = s.master_feed.peek_target.as_ref() else {
-        return centered_status(
-            Some(icon(&ICON_DIFF, 16.0).color(c.text_faint)),
-            "Select any card to peek",
-            Some("Click any card or press J / K to inspect its conversation and diff right here without leaving Master."),
-            None,
-            k,
+    let depth = stack.len();
+    let dark = is_dark(k);
+
+    let sheet_w = if stage_w >= 860.0 {
+        (stage_w * 0.78).clamp(560.0, 1040.0).round()
+    } else {
+        (stage_w * 0.92).clamp(280.0, stage_w.max(280.0)).round()
+    };
+    let margin = if stage_w >= 760.0 { 10.0 } else { 6.0 };
+
+    // Dimmed Master peek backdrop on the left — click anywhere on it to return straight to Master.
+    let mut scrim = row()
+        .key("master-sheet-scrim")
+        .role("button")
+        .label("Return to Master")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(if dark { 0.50 } else { 0.24 }))
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState| s.close_all_master_sheets());
+    if stage_w - sheet_w >= 110.0 {
+        scrim = scrim.child(
+            col()
+                .pt(14.0)
+                .pl(12.0)
+                .child(
+                    row()
+                        .h(26.0)
+                        .px(9.0)
+                        .gap(5.0)
+                        .radius(13.0)
+                        .center_y()
+                        .fill(c.layer_01.alpha(0.92))
+                        .border(1.0, c.border_muted)
+                        .child(
+                            text("← Master")
+                                .font(k.ty.small_medium)
+                                .color(c.text_base)
+                                .nowrap(),
+                        ),
+                ),
         );
+    }
+
+    let mut overlay = el()
+        .key("master-sheet-stack")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(scrim);
+
+    // Visible peeking edges for any underlying stacked sheets (when depth >= 2).
+    for (idx, under) in stack[..depth - 1].iter().enumerate() {
+        let levels_below = (depth - 1 - idx) as f32;
+        let under_w = (sheet_w + levels_below * 22.0).min((stage_w - 28.0).max(sheet_w));
+        let inset_y = margin + levels_below * 6.0;
+        let under_title = match &under.kind {
+            MasterSheetKind::Thread {
+                env_id, thread_id, ..
+            } => s
+                .thread_in_env(env_id, thread_id)
+                .map(|t| single_line_title(&t.title))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Thread".to_owned()),
+            MasterSheetKind::Recap => "Morning recap".to_owned(),
+        };
+        let keep_len = idx + 1;
+        overlay = overlay.child(
+            el()
+                .key(format!("master-sheet-under/{idx}"))
+                .role("button")
+                .label(format!("Return to {under_title}"))
+                .pin(None, Some(inset_y), Some(margin), Some(inset_y))
+                .w(under_w)
+                .radius(12.0)
+                .fill(c.bg_deep)
+                .border(1.0, c.border_weak)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| s.pop_master_sheet_to(keep_len)),
+        );
+    }
+
+    let back_label = if depth <= 1 {
+        "← Master".to_owned()
+    } else {
+        let prev = &stack[depth - 2];
+        let prev_name = match &prev.kind {
+            MasterSheetKind::Thread {
+                env_id, thread_id, ..
+            } => s
+                .thread_in_env(env_id, thread_id)
+                .map(|t| single_line_title(&t.title))
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "Back".to_owned()),
+            MasterSheetKind::Recap => "Recap".to_owned(),
+        };
+        let short: String = prev_name.chars().take(18).collect();
+        if prev_name.chars().count() > 18 {
+            format!("← {short}…")
+        } else {
+            format!("← {prev_name}")
+        }
     };
 
-    match target {
-        MasterPeekTarget::Recap => {
+    let sheet_inner = render_top_sheet_contents(s, top, slots, depth, back_label, sheet_w, k);
+    let top_sheet = elevate_overlay(
+        col()
+            .key("master-sheet-top")
+            .pin(None, Some(margin), Some(margin), Some(margin))
+            .w(sheet_w)
+            .radius(12.0)
+            .clip_rounded(12.0)
+            .fill(c.bg_base)
+            .border(1.0, c.border_muted)
+            .child(sheet_inner),
+        k,
+    );
+
+    Some(overlay.child(top_sheet))
+}
+
+fn render_top_sheet_contents(
+    s: &AppState,
+    top: &MasterSheetLayer,
+    slots: &[NeedsYouSlot],
+    depth: usize,
+    back_label: String,
+    sheet_w: f32,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    match &top.kind {
+        MasterSheetKind::Recap => {
             let notice = s.recaps.notice.as_ref();
             let headline = if notice.is_some_and(|n| n.weekly) {
                 "Weekly & daily recap".to_owned()
@@ -2891,148 +2887,299 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
             } else {
                 crate::app::RecapKind::Daily
             };
-            col()
-                .key("master-peek-recap")
+            let header = row()
                 .w_full()
-                .grow(1.0)
+                .h(44.0)
                 .px(12.0)
-                .py(12.0)
-                .gap(10.0)
-                .child(text(headline).font(k.ty.ui_medium).color(c.text_strong))
+                .gap(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_01)
                 .child(
-                    text("Review yesterday's completed work, active pull requests, and time split without leaving Master.")
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap(),
-                )
-                .child(
-                    small_button("master-peek-recap-open", "Open full recap", ButtonVariant::Contrast)
-                        .on_press(move |s: &mut AppState| {
-                            s.open_modal(crate::app::ActiveModal::Recap(kind));
+                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| {
+                            s.pop_master_sheet();
                         })
                         .build(k),
                 )
+                .child(icon(&ICON_SPARK, 13.0).color(c.text_accent))
+                .child(
+                    text(headline.clone())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                )
+                .child(
+                    small_button("master-sheet-close", "Esc ✕", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| {
+                            s.pop_master_sheet();
+                        })
+                        .build(k),
+                );
+            col()
+                .key("master-sheet-recap")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(header)
+                .child(h_hairline(k).key("master-sheet-header-div"))
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .px(18.0)
+                        .py(18.0)
+                        .gap(12.0)
+                        .child(text(headline).font(k.ty.ui_medium).color(c.text_strong))
+                        .child(
+                            text("Review yesterday's completed work, active pull requests, and time split without leaving Master.")
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap(),
+                        )
+                        .child(
+                            small_button(
+                                "master-sheet-recap-open",
+                                "Open full recap",
+                                ButtonVariant::Contrast,
+                            )
+                            .on_press(move |s: &mut AppState| {
+                                s.open_modal(crate::app::ActiveModal::Recap(kind));
+                            })
+                            .build(k),
+                        ),
+                )
         }
-        MasterPeekTarget::Thread { env_id, thread_id }
-        | MasterPeekTarget::Diff { env_id, thread_id } => {
-            let is_diff = matches!(target, MasterPeekTarget::Diff { .. });
+        MasterSheetKind::Thread {
+            env_id,
+            thread_id,
+            show_diff,
+        } => {
+            let is_diff = *show_diff;
             let thr = s.thread_in_env(env_id, thread_id);
             let title = thr
                 .map(|t| single_line_title(&t.title))
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Thread".to_owned());
+            let proj = thr
+                .map(|t| s.project_title_in_env(env_id, &t.project_id))
+                .filter(|p| !p.is_empty());
             let env_label = s.env_label_for(env_id);
-            let r_env = env_id.clone();
-            let r_tid = thread_id.clone();
+            let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(env_id);
+            let active_run = thr
+                .and_then(|t| t.active_run_id.as_deref())
+                .filter(|id| !id.is_empty())
+                .is_some();
+            let busy = thr.is_some_and(ThreadShell::is_working_or_waiting);
+            let waiting = thr.is_some_and(ThreadShell::is_waiting_on_user);
+            let dot_col = if waiting {
+                c.warning.fg
+            } else if busy {
+                c.text_accent
+            } else {
+                c.success.fg
+            };
+
+            let targets = s.master_triage_targets();
+            let cur_env = norm_env_id(env_id);
+            let cur_idx = targets
+                .iter()
+                .position(|(e, t, _)| e == &cur_env && t == thread_id);
+            let show_steppers = depth == 1 && targets.len() >= 2 && cur_idx.is_some();
+            let has_prev = cur_idx.is_some_and(|i| i > 0);
+            let has_next = cur_idx.is_some_and(|i| i + 1 < targets.len());
+
+            let t_env = env_id.clone();
+            let t_tid = thread_id.clone();
+            let d_env = env_id.clone();
+            let d_tid = thread_id.clone();
             let a_env = env_id.clone();
             let a_tid = thread_id.clone();
             let a_title = title.clone();
             let o_env = env_id.clone();
             let o_tid = thread_id.clone();
-            let t_env = env_id.clone();
-            let t_tid = thread_id.clone();
-            let d_env = env_id.clone();
-            let d_tid = thread_id.clone();
 
-            let header = col()
+            let mut header = row()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
+                .h(44.0)
+                .px(12.0)
                 .gap(6.0)
+                .center_y()
+                .shrink_by(0.0)
                 .fill(c.layer_01)
                 .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text(title)
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .font(k.ty.ui_medium)
-                                .color(c.text_strong)
-                                .truncate(),
-                        )
-                        .child(chip_pill(env_label, c.text_muted, c.layer_02, k)),
+                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| {
+                            s.pop_master_sheet();
+                        })
+                        .build(k),
                 )
+                .child(status_dot(dot_col))
                 .child(
-                    row()
-                        .w_full()
-                        .gap(5.0)
-                        .center_y()
-                        .child(
-                            small_button(
-                                "master-peek-mode-chat",
-                                "Chat",
-                                if !is_diff {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::Ghost
-                                },
-                            )
-                            .on_press(move |s: &mut AppState| {
-                                s.master_peek_thread(t_env.clone(), t_tid.clone());
-                            })
-                            .build(k),
-                        )
-                        .child(
-                            small_button(
-                                "master-peek-mode-diff",
-                                "Diff",
-                                if is_diff {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::Ghost
-                                },
-                            )
-                            .on_press(move |s: &mut AppState| {
-                                s.master_peek_diff(d_env.clone(), d_tid.clone());
-                            })
-                            .build(k),
-                        )
-                        .child(el().grow(1.0))
-                        .child(
-                            small_button("master-peek-reply", "Reply", ButtonVariant::Outline)
-                                .on_press(move |s: &mut AppState| {
-                                    s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            small_button("master-peek-ask", "Ask", ButtonVariant::Outline)
-                                .on_press(move |s: &mut AppState| {
-                                    s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            small_button("master-peek-open", "Open", ButtonVariant::Ghost)
-                                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                    s.open_thread_from_master(&o_env, &o_tid, tx);
-                                })
-                                .build(k),
-                        ),
+                    text(title.clone())
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong)
+                        .truncate(),
                 );
 
+            if let Some(p) = proj {
+                header = header.child(chip_pill(p, c.text_muted, c.layer_02, k));
+            }
+            if is_remote {
+                header = header.child(chip_pill(
+                    env_label,
+                    c.text_accent,
+                    c.bg_accent.alpha(0.14),
+                    k,
+                ));
+            }
+            if depth >= 2 {
+                header = header.child(chip_pill(
+                    format!("Layer {depth}"),
+                    c.text_accent,
+                    c.bg_accent.alpha(0.14),
+                    k,
+                ));
+            }
+
+            header = header
+                .child(
+                    small_button(
+                        "master-sheet-mode-chat",
+                        "Chat",
+                        if !is_diff {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(layer) = s.master_feed.sheet_stack.last_mut()
+                            && let MasterSheetKind::Thread {
+                                ref mut show_diff, ..
+                            } = layer.kind
+                        {
+                            *show_diff = false;
+                            s.master_feed.bump();
+                        } else {
+                            s.master_peek_thread(t_env.clone(), t_tid.clone());
+                        }
+                    })
+                    .build(k),
+                )
+                .child(
+                    small_button(
+                        "master-sheet-mode-diff",
+                        "Diff",
+                        if is_diff {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Ghost
+                        },
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        if let Some(layer) = s.master_feed.sheet_stack.last_mut()
+                            && let MasterSheetKind::Thread {
+                                ref mut show_diff, ..
+                            } = layer.kind
+                        {
+                            *show_diff = true;
+                        }
+                        s.master_peek_diff(d_env.clone(), d_tid.clone());
+                    })
+                    .build(k),
+                );
+
+            if show_steppers {
+                header = header
+                    .child(
+                        Button::new("‹")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!has_prev)
+                            .on_press(|s: &mut AppState| {
+                                let _ = s.step_master_peek(-1);
+                            })
+                            .build(k)
+                            .key("master-sheet-prev"),
+                    )
+                    .child(
+                        Button::new("›")
+                            .control_size(ControlSize::Small)
+                            .variant(ButtonVariant::Outline)
+                            .disabled(!has_next)
+                            .on_press(|s: &mut AppState| {
+                                let _ = s.step_master_peek(1);
+                            })
+                            .build(k)
+                            .key("master-sheet-next"),
+                    );
+            }
+
+            header = header
+                .child(
+                    small_button("master-sheet-ask", "Ask Master", ButtonVariant::Outline)
+                        .on_press(move |s: &mut AppState| {
+                            s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
+                            s.close_all_master_sheets();
+                        })
+                        .build(k),
+                )
+                .child(
+                    small_button("master-sheet-open", "↗", ButtonVariant::Ghost)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_thread_from_master(&o_env, &o_tid, tx);
+                        })
+                        .build(k),
+                )
+                .child(
+                    small_button("master-sheet-close", "Esc ✕", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| {
+                            s.pop_master_sheet();
+                        })
+                        .build(k),
+                );
+
+            // If this stacked thread has a pending approval/question/plan, surface its verified
+            // inline card right at the top of the sheet body.
+            let focused_env = norm_env_id(&s.environment.environment_id);
+            let sheet_attention: Vec<&AttentionItem> = slots
+                .iter()
+                .filter_map(|sl| match sl {
+                    NeedsYouSlot::Live(item)
+                        if norm_env_id(item.resolved_env_id(&focused_env)) == cur_env
+                            && item.thread_id == *thread_id =>
+                    {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            let body_w = (sheet_w - 32.0).max(240.0);
             let content = if is_diff {
-                let is_focused =
-                    norm_env_id(&s.environment.environment_id) == norm_env_id(env_id);
+                let is_focused = focused_env == cur_env;
                 let diff_raw = is_focused
                     .then(|| s.thread_diffs.get(thread_id))
                     .flatten();
                 let mut dcol = col()
-                    .key("master-peek-diff-scroll")
+                    .key("master-sheet-diff-scroll")
                     .w_full()
-                    .px(10.0)
-                    .py(10.0)
-                    .gap(6.0);
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(8.0);
                 if let Some(patch) = diff_raw {
-                    let preview: String = patch.lines().take(80).collect::<Vec<_>>().join("\n");
+                    let preview: String = patch.lines().take(200).collect::<Vec<_>>().join("\n");
                     dcol = dcol.child(
                         el().w_full()
-                            .px(8.0)
-                            .py(8.0)
+                            .px(10.0)
+                            .py(10.0)
                             .radius(k.radius.sm)
                             .fill(c.bg_deep)
                             .border(1.0, c.border_weak)
@@ -3061,24 +3208,23 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
                     );
                 }
                 scroll_pane(
-                    "master-peek-diff-area",
-                    "master-peek-diff-scroll",
+                    "master-sheet-diff-area",
+                    "master-sheet-diff-scroll",
                     dcol.scroll(ScrollSpec { stick_bottom: false }),
                     k,
                 )
             } else {
                 let items = s.timeline_slice_in_env(env_id, thread_id);
-                let is_focused =
-                    norm_env_id(&s.environment.environment_id) == norm_env_id(env_id);
+                let is_focused = focused_env == cur_env;
                 let body = if items.is_empty() {
                     let loading = s
                         .master_feed
                         .prefetch_in_flight
-                        .contains(&(norm_env_id(env_id), thread_id.clone()));
+                        .contains(&(cur_env.clone(), thread_id.clone()));
                     centered_status(
                         loading.then(|| loading_spinner(13.0, c.text_muted)),
                         if loading {
-                            "Loading thread preview…"
+                            "Loading thread…"
                         } else {
                             "No messages loaded yet"
                         },
@@ -3091,27 +3237,28 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
                         s,
                         thread_id,
                         items,
-                        "master-peek-scroll",
-                        peek_w,
+                        "master-sheet-scroll",
+                        body_w,
                         k,
                     )
                 } else {
-                    let mut msgs = col().w_full().gap(8.0);
-                    for item in items.iter().rev().take(12).rev() {
+                    let mut msgs = col().w_full().gap(10.0);
+                    for item in items.iter().rev().take(20).rev() {
                         match item {
                             TimelineItem::UserMessage { text: body, .. } => {
                                 msgs = msgs.child(
                                     col()
                                         .w_full()
-                                        .px(8.0)
-                                        .py(8.0)
-                                        .radius(k.radius.sm)
+                                        .px(11.0)
+                                        .py(9.0)
+                                        .radius(k.radius.md)
                                         .fill(c.layer_02)
                                         .child(
                                             text(body.clone())
-                                                .font(k.ty.small)
+                                                .font(k.ty.ui)
                                                 .color(c.text_strong)
-                                                .wrap_anywhere(),
+                                                .wrap_anywhere()
+                                                .selectable(true),
                                         ),
                                 );
                             }
@@ -3121,16 +3268,17 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
                                 msgs = msgs.child(
                                     col()
                                         .w_full()
-                                        .px(8.0)
-                                        .py(8.0)
-                                        .radius(k.radius.sm)
+                                        .px(11.0)
+                                        .py(9.0)
+                                        .radius(k.radius.md)
                                         .fill(c.layer_01)
                                         .border(1.0, c.border_weak)
                                         .child(
                                             text(body.clone())
-                                                .font(k.ty.small)
+                                                .font(k.ty.ui)
                                                 .color(c.text_base)
-                                                .wrap_anywhere(),
+                                                .wrap_anywhere()
+                                                .selectable(true),
                                         ),
                                 );
                             }
@@ -3139,29 +3287,118 @@ fn render_peek_panel(s: &AppState, peek_w: f32, k: &Kit) -> El {
                     }
                     msgs
                 };
-                scroll_pane(
-                    "master-peek-scroll-area",
-                    "master-peek-scroll",
-                    col()
-                        .key("master-peek-scroll")
-                        .w_full()
-                        .px(10.0)
-                        .py(10.0)
-                        .scroll(ScrollSpec { stick_bottom: true })
-                        .scroll_anchor()
-                        .child(body),
-                    k,
-                )
+                let mut scroll_col = col()
+                    .key("master-sheet-scroll")
+                    .w_full()
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(10.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .scroll_anchor();
+                for att in sheet_attention {
+                    scroll_col = scroll_col.child(render_needs_you_card(s, att, true, true, k));
+                }
+                scroll_col = scroll_col.child(body);
+                scroll_pane("master-sheet-scroll-area", "master-sheet-scroll", scroll_col, k)
             };
 
+            // Dedicated direct reply composer owned exclusively by this stacked thread sheet.
+            let input_k = flush_textarea_kit(k);
+            let reply_area = TextArea::new(&top.reply_input)
+                .plain()
+                .width(None)
+                .placeholder(format!("Reply directly to {title}…"))
+                .auto_grow(1, 5)
+                .max_height(120.0)
+                .scroll_bar(true)
+                .on_edit(|s: &mut AppState| s.master_feed.top_sheet_reply_edit_mut())
+                .on_key_preview(|s: &mut AppState, ev, _| {
+                    if ev.key == Key::Escape {
+                        return s.pop_master_sheet();
+                    }
+                    false
+                })
+                .on_submit(|s: &mut AppState, _| {
+                    s.submit_master_sheet_reply();
+                })
+                .build(&input_k)
+                .grow(1.0)
+                .min_w(0.0)
+                .key("master-sheet-reply-input");
+
+            let can_send = !top.reply_input.text.trim().is_empty() && s.can_operate_in_env(env_id);
+            let is_settled = thr.is_some_and(ThreadShell::is_settled);
+            let settle_label = if depth == 1 && has_next {
+                "✓ Settle & Next"
+            } else {
+                "✓ Settle"
+            };
+
+            let composer_row = row()
+                .key("master-sheet-reply-composer")
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_01)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(4.0)
+                        .radius(k.radius.md)
+                        .fill(c.bg_deep)
+                        .border(1.0, c.border_weak)
+                        .child(reply_area),
+                )
+                .children(active_run.then(|| {
+                    small_button(
+                        "master-sheet-reply-steer",
+                        if top.steer { "Steer" } else { "Queue" },
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| {
+                        if let Some(layer) = s.master_feed.sheet_stack.last_mut() {
+                            layer.steer = !layer.steer;
+                            s.master_feed.bump();
+                        }
+                    })
+                    .build(k)
+                }))
+                .children((!is_settled).then(|| {
+                    small_button(
+                        "master-sheet-settle-next",
+                        settle_label,
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| s.settle_and_advance_master_sheet())
+                    .build(k)
+                }))
+                .child(
+                    Button::new("Send")
+                        .control_size(ControlSize::Small)
+                        .variant(ButtonVariant::Contrast)
+                        .disabled(!can_send)
+                        .on_press(|s: &mut AppState| {
+                            s.submit_master_sheet_reply();
+                        })
+                        .build(k)
+                        .key("master-sheet-reply-send"),
+                );
+
             col()
-                .key(format!("master-peek/{env_id}/{thread_id}"))
+                .key(format!("master-sheet/{env_id}/{thread_id}"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .child(header)
-                .child(h_hairline(k).key("master-peek-header-div"))
+                .child(h_hairline(k).key("master-sheet-header-div"))
                 .child(content)
+                .child(h_hairline(k).key("master-sheet-composer-div"))
+                .child(composer_row)
         }
     }
 }
@@ -3406,8 +3643,8 @@ fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
     }
 }
 
-/// Full-page Option D Split Rail + Option A ("Calm Inbox") Master Control Center
-/// (`WorkspaceTab::Master`), also shared by the upgraded detached Floating Master HUD window.
+/// Full-width Calm Inbox Master Control Center (`WorkspaceTab::Master`) with Stackable Slide-Over
+/// Sheets pulled in from the right on top of Master (also shared by the detached Master HUD).
 pub fn master_home_workspace(
     s: &AppState,
     stage_w: f32,
@@ -3415,22 +3652,8 @@ pub fn master_home_workspace(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let wide = stage_w >= SPLIT_MIN_W;
-    let default_rail_w = match s.master_feed.right_tab {
-        MasterRightTab::Peek => (stage_w * 0.44).clamp(380.0, 620.0).round(),
-        MasterRightTab::NeedsYou => (stage_w * 0.38).clamp(340.0, 480.0).round(),
-    };
-    let rail_w = if wide {
-        s.master_feed
-            .split_rail_width
-            .unwrap_or(default_rail_w)
-            .clamp(320.0, (stage_w - 360.0).max(320.0))
-            .round()
-    } else {
-        0.0
-    };
-    let left_w = (stage_w - rail_w - if wide { 6.0 } else { 0.0 }).max(280.0);
-    let content_w = (left_w - 32.0).clamp(240.0, STREAM_MAX_W);
+    let compact_header = stage_w < COMPACT_HEADER_W;
+    let content_w = (stage_w - 32.0).clamp(240.0, STREAM_MAX_W);
     let scroll_key = if in_popout {
         MASTER_POPOUT_SCROLL_KEY.to_owned()
     } else {
@@ -3441,6 +3664,12 @@ pub fn master_home_workspace(
     } else {
         MASTER_INPUT_KEY
     };
+
+    let slots = s.master_needs_you_slots();
+    let needs_count = slots
+        .iter()
+        .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
+        .count();
 
     let composer_inner = col()
         .w_full()
@@ -3460,132 +3689,25 @@ pub fn master_home_workspace(
         .fill(c.bg_base)
         .child(composer_inner);
 
-    let left_col = col()
+    let base_col = col()
         .key("master-home-stream-col")
+        .w_full()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
+        .children(master_inline_needs_you_section(s, &slots, needs_count, k))
         .child(master_virtual_stream(s, content_w, scroll_key, k))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);
 
-    let slots = s.master_needs_you_slots();
-    let needs_count = slots
-        .iter()
-        .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
-        .count();
-
-    let split_handle = row()
-        .key("master-split-div")
-        .role("separator")
-        .label("Resize Master split")
-        .w(6.0)
-        .shrink_by(0.0)
-        .items_stretch()
-        .center()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.border_focus.alpha(0.45))
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(move |s: &mut AppState, drag, _| {
-            if drag.phase == rune::Phase::Down {
-                if drag.clicks == 2 {
-                    s.master_feed.split_rail_width = None;
-                    s.master_feed.bump();
-                }
-                drag.data = rail_w;
-            } else if drag.dx != 0.0 {
-                let next = (drag.data - drag.dx).clamp(320.0, (stage_w - 360.0).max(320.0));
-                s.master_feed.split_rail_width = Some(next.round());
-                s.master_feed.bump();
-            }
-        })
-        .child(v_hairline(k).key("master-split-line-div"));
-
-    let body = if wide {
-        row()
-            .key("master-home-split")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(left_col)
-            .child(split_handle)
-            .child(master_split_rail(s, &slots, needs_count, rail_w, k))
-    } else {
-        // On narrow windows (<760px) and compact floating HUDs, provide a full-capability
-        // `Stream | Needs you (N) | Peek` tab switcher so every approval (with hover-freeze) and
-        // Peek/Diff/Recap remain reachable and scrollable.
-        let compact_tab = s.master_feed.compact_tab;
-        let c_tab_btn = |key: &'static str, lbl: String, tab: MasterCompactTab| {
-            let active = compact_tab == tab;
-            row()
-                .key(key)
-                .role("button")
-                .tab_stop(k)
-                .label(lbl.clone())
-                .h(26.0)
-                .px(9.0)
-                .radius(6.0)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(if active { c.layer_02 } else { Color::TRANSPARENT })
-                .border(
-                    1.0,
-                    if active {
-                        c.border_weak
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
-                .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState| s.master_set_compact_tab(tab))
-                .child(
-                    text(lbl)
-                        .font(k.ty.small_medium)
-                        .color(if active { c.text_strong } else { c.text_muted })
-                        .nowrap(),
-                )
-        };
-        let compact_tabs = row()
-            .key("master-compact-tabs")
-            .w_full()
-            .h(36.0)
-            .px(10.0)
-            .gap(4.0)
-            .center_y()
-            .shrink_by(0.0)
-            .fill(c.bg_deep)
-            .child(c_tab_btn(
-                "master-compact-tab-stream",
-                "Stream".to_owned(),
-                MasterCompactTab::Stream,
-            ))
-            .child(c_tab_btn(
-                "master-compact-tab-needs",
-                format!("Needs you ({needs_count})"),
-                MasterCompactTab::NeedsYou,
-            ))
-            .child(c_tab_btn(
-                "master-compact-tab-peek",
-                "Peek".to_owned(),
-                MasterCompactTab::Peek,
-            ));
-        let solid = crate::ui::custom::kit::solid(k);
-        let compact_pane = match compact_tab {
-            MasterCompactTab::Stream => left_col,
-            MasterCompactTab::NeedsYou => render_needs_you_list(s, &slots, &solid),
-            MasterCompactTab::Peek => render_peek_panel(s, (stage_w - 24.0).max(220.0), &solid),
-        };
-        col()
-            .key("master-home-compact")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(compact_tabs)
-            .child(h_hairline(k).key("master-compact-tabs-div"))
-            .child(compact_pane)
-    };
+    let stage = col()
+        .key("master-home-stage-root")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(base_col)
+        .children(render_master_sheet_overlay(s, &slots, stage_w, k));
 
     col()
         .key(if in_popout {
@@ -3597,9 +3719,9 @@ pub fn master_home_workspace(
         .h_full()
         .min_h(0.0)
         .fill(c.bg_base)
-        .child(master_header_bar(s, in_popout, !wide, needs_count, k))
+        .child(master_header_bar(s, in_popout, compact_header, needs_count, k))
         .child(h_hairline(k).key("master-home-header-div"))
-        .child(body)
+        .child(stage)
 }
 
 /// Pinned top-of-sidebar Master Home entry (`sidebar-master-home`), replacing the old bottom

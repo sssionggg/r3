@@ -51,21 +51,6 @@ pub enum MasterStreamFilter {
     Chat,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MasterRightTab {
-    #[default]
-    NeedsYou,
-    Peek,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MasterCompactTab {
-    #[default]
-    Stream,
-    NeedsYou,
-    Peek,
-}
-
 #[derive(Clone, Debug)]
 pub enum NeedsYouSlot {
     Live(AttentionItem),
@@ -73,10 +58,56 @@ pub enum NeedsYouSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum MasterPeekTarget {
-    Thread { env_id: String, thread_id: String },
-    Diff { env_id: String, thread_id: String },
+pub enum MasterSheetKind {
+    Thread {
+        env_id: String,
+        thread_id: String,
+        show_diff: bool,
+    },
     Recap,
+}
+
+/// One stacked Slide-Over Sheet pulled in from the right on top of Master Control Center.
+/// Each thread sheet owns its own direct reply input so replying to a stacked thread never
+/// collides with Master's composer underneath.
+#[derive(Clone, Debug)]
+pub struct MasterSheetLayer {
+    pub kind: MasterSheetKind,
+    pub reply_input: rune::TextEdit,
+    pub steer: bool,
+}
+
+impl MasterSheetLayer {
+    pub fn thread(env_id: String, thread_id: String, show_diff: bool) -> Self {
+        Self {
+            kind: MasterSheetKind::Thread {
+                env_id,
+                thread_id,
+                show_diff,
+            },
+            reply_input: crate::composer_md::new_edit(""),
+            steer: true,
+        }
+    }
+
+    pub fn recap() -> Self {
+        Self {
+            kind: MasterSheetKind::Recap,
+            reply_input: crate::composer_md::new_edit(""),
+            steer: false,
+        }
+    }
+
+    pub fn matches_thread(&self, env_id: &str, thread_id: &str) -> bool {
+        matches!(
+            &self.kind,
+            MasterSheetKind::Thread {
+                env_id: e,
+                thread_id: t,
+                ..
+            } if norm_env_id(e) == norm_env_id(env_id) && t == thread_id
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -249,13 +280,12 @@ impl PrSignalSnapshot {
 pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
     pub filter: MasterStreamFilter,
-    pub right_tab: MasterRightTab,
-    pub compact_tab: MasterCompactTab,
-    pub peek_target: Option<MasterPeekTarget>,
+    /// Stack of Slide-Over Sheets pulled in from the right on top of Master (empty = base Master).
+    pub sheet_stack: Vec<MasterSheetLayer>,
+    /// Fallback edit buffer used only if a deferred text-edit callback fires after the sheet pops.
+    fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
     pub working_popover_open: bool,
-    /// User-dragged right split rail width (`None` uses smart responsive width).
-    pub split_rail_width: Option<f32>,
     /// Expanded collapsed-receipt (`QuietBundle`) IDs in the Calm Inbox stream.
     pub expanded_quiet_bundles: HashSet<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
@@ -298,12 +328,10 @@ impl Default for MasterFeedState {
         Self {
             entries: TrackedVec::default(),
             filter: MasterStreamFilter::All,
-            right_tab: MasterRightTab::NeedsYou,
-            compact_tab: MasterCompactTab::Stream,
-            peek_target: None,
+            sheet_stack: Vec::new(),
+            fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
             working_popover_open: false,
-            split_rail_width: None,
             expanded_quiet_bundles: HashSet::new(),
             preview_prefetched: HashSet::new(),
             expanded_approvals: HashSet::new(),
@@ -409,7 +437,7 @@ impl MasterFeedState {
         self.frozen_visible_refs = None;
         self.last_full_snapshot_msg_count = None;
         self.last_compaction_count = 0;
-        self.peek_target = None;
+        self.sheet_stack.clear();
         self.composer_mode = MasterComposerMode::Master;
         self.dirty = false;
         self.bump();
@@ -428,13 +456,12 @@ impl MasterFeedState {
         self.attachment_envs.retain(|_, e| e != &env);
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
         self.frozen_visible_refs = None;
-        if matches!(
-            &self.peek_target,
-            Some(MasterPeekTarget::Thread { env_id: e, .. } | MasterPeekTarget::Diff { env_id: e, .. })
-                if e == &env
-        ) {
-            self.peek_target = None;
-        }
+        self.sheet_stack.retain(|layer| {
+            !matches!(
+                &layer.kind,
+                MasterSheetKind::Thread { env_id: e, .. } if norm_env_id(e) == env
+            )
+        });
         match &self.composer_mode {
             MasterComposerMode::ReplyThread(t) if t.env_id == env => {
                 self.composer_mode = MasterComposerMode::Master;
@@ -487,6 +514,19 @@ impl MasterFeedState {
             self.expanded_quiet_bundles.insert(id);
         }
         self.bump();
+    }
+
+    pub fn is_sheet_reply_focused(&self) -> bool {
+        self.sheet_stack
+            .last()
+            .is_some_and(|layer| layer.reply_input.focused)
+    }
+
+    pub fn top_sheet_reply_edit_mut(&mut self) -> &mut rune::TextEdit {
+        self.sheet_stack
+            .last_mut()
+            .map(|layer| &mut layer.reply_input)
+            .unwrap_or(&mut self.fallback_sheet_edit)
     }
 
     pub fn record_launch(
@@ -1371,37 +1411,22 @@ impl AppState {
         refs
     }
 
-    /// Switches the Option D Right Split Rail to Peek a specific thread, diff, or Morning Recap.
-    pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
-        let env = norm_env_id(&env_id);
-        self.master_feed.peek_target = Some(MasterPeekTarget::Thread {
-            env_id: env.clone(),
-            thread_id: thread_id.clone(),
-        });
-        self.master_feed.right_tab = MasterRightTab::Peek;
-        self.master_feed.compact_tab = MasterCompactTab::Peek;
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
-        if self.timeline_slice_in_env(&env, &thread_id).is_empty() {
-            self.enqueue_master_waiting_prefetch(&env, &thread_id);
+    /// Returns `(env_id, thread_id)` of the topmost stacked thread sheet, if any.
+    pub fn master_top_sheet_thread(&self) -> Option<(&str, &str)> {
+        match &self.master_feed.sheet_stack.last()?.kind {
+            MasterSheetKind::Thread {
+                env_id, thread_id, ..
+            } => Some((env_id.as_str(), thread_id.as_str())),
+            MasterSheetKind::Recap => None,
         }
-        self.master_feed.bump();
     }
 
-    pub fn master_peek_diff(&mut self, env_id: String, thread_id: String) {
-        let env = norm_env_id(&env_id);
-        self.master_feed.peek_target = Some(MasterPeekTarget::Diff {
-            env_id: env.clone(),
-            thread_id: thread_id.clone(),
-        });
-        self.master_feed.right_tab = MasterRightTab::Peek;
-        self.master_feed.compact_tab = MasterCompactTab::Peek;
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
-        if norm_env_id(&self.environment.environment_id) == env
-            && !self.thread_diffs.contains_key(&thread_id)
+    fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
+        if show_diff
+            && norm_env_id(&self.environment.environment_id) == env
+            && !self.thread_diffs.contains_key(thread_id)
         {
-            let cwd = self.thread_by_id(&thread_id).and_then(|t| {
+            let cwd = self.thread_by_id(thread_id).and_then(|t| {
                 t.worktree_path
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
@@ -1413,52 +1438,209 @@ impl AppState {
                     .map(str::to_owned)
             });
             self.send_live(ClientCommand::LoadThreadDiff {
-                thread_id: thread_id.clone(),
+                thread_id: thread_id.to_owned(),
                 scope: crate::protocol::DiffScope::default(),
                 cwd,
                 last_turn: 0,
             });
         }
-        if self.timeline_slice_in_env(&env, &thread_id).is_empty() {
-            self.enqueue_master_waiting_prefetch(&env, &thread_id);
+        if self.timeline_slice_in_env(env, thread_id).is_empty() {
+            self.enqueue_master_waiting_prefetch(env, thread_id);
         }
-        self.master_feed.bump();
     }
 
-    pub fn master_peek_recap(&mut self) {
-        self.master_feed.peek_target = Some(MasterPeekTarget::Recap);
-        self.master_feed.right_tab = MasterRightTab::Peek;
-        self.master_feed.compact_tab = MasterCompactTab::Peek;
+    /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
+    pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
+        let env = norm_env_id(&env_id);
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        if let Some(top) = self.master_feed.sheet_stack.last_mut()
+            && top.matches_thread(&env, &thread_id)
+        {
+            if let MasterSheetKind::Thread {
+                ref mut show_diff, ..
+            } = top.kind
+            {
+                *show_diff = false;
+            }
+        } else {
+            self.master_feed.sheet_stack.clear();
+            self.master_feed
+                .sheet_stack
+                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
+        }
+        self.hydrate_master_sheet_target(&env, &thread_id, false);
         self.master_feed.bump();
     }
 
-    pub fn master_set_right_tab(&mut self, tab: MasterRightTab) {
-        self.master_feed.right_tab = tab;
-        self.master_feed.compact_tab = match tab {
-            MasterRightTab::NeedsYou => MasterCompactTab::NeedsYou,
-            MasterRightTab::Peek => MasterCompactTab::Peek,
+    /// Pushes a thread as the NEXT stacked Slide-Over Sheet layer on top of any already-open sheet
+    /// (up to 4 layers deep; clicking an already-stacked thread brings it cleanly to the top).
+    pub fn push_master_sheet_thread(&mut self, env_id: String, thread_id: String) {
+        let env = norm_env_id(&env_id);
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        if let Some(pos) = self
+            .master_feed
+            .sheet_stack
+            .iter()
+            .position(|layer| layer.matches_thread(&env, &thread_id))
+        {
+            let mut existing = self.master_feed.sheet_stack.remove(pos);
+            if let MasterSheetKind::Thread {
+                ref mut show_diff, ..
+            } = existing.kind
+            {
+                *show_diff = false;
+            }
+            self.master_feed.sheet_stack.push(existing);
+        } else {
+            if self.master_feed.sheet_stack.len() >= 4 {
+                self.master_feed.sheet_stack.remove(0);
+            }
+            self.master_feed
+                .sheet_stack
+                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
+        }
+        self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.master_feed.bump();
+    }
+
+    /// Opens a thread's Diff view in a Slide-Over Sheet (or switches the current sheet to Diff).
+    pub fn master_peek_diff(&mut self, env_id: String, thread_id: String) {
+        let env = norm_env_id(&env_id);
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        if let Some(top) = self.master_feed.sheet_stack.last_mut()
+            && top.matches_thread(&env, &thread_id)
+        {
+            if let MasterSheetKind::Thread {
+                ref mut show_diff, ..
+            } = top.kind
+            {
+                *show_diff = true;
+            }
+        } else {
+            self.master_feed.sheet_stack.clear();
+            self.master_feed
+                .sheet_stack
+                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), true));
+        }
+        self.hydrate_master_sheet_target(&env, &thread_id, true);
+        self.master_feed.bump();
+    }
+
+    /// Opens Morning Recap in a Slide-Over Sheet on top of Master.
+    pub fn master_peek_recap(&mut self) {
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        self.master_feed.sheet_stack.clear();
+        self.master_feed.sheet_stack.push(MasterSheetLayer::recap());
+        self.master_feed.bump();
+    }
+
+    /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
+    pub fn pop_master_sheet(&mut self) -> bool {
+        if self.master_feed.sheet_stack.pop().is_some() {
+            self.master_feed.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pops stacked sheets down to `keep_len` layers (`0` returns straight to base Master).
+    pub fn pop_master_sheet_to(&mut self, keep_len: usize) {
+        if self.master_feed.sheet_stack.len() > keep_len {
+            self.master_feed.sheet_stack.truncate(keep_len);
+            self.master_feed.bump();
+        }
+    }
+
+    /// Dismisses all stacked Slide-Over Sheets and returns cleanly to Master Control Center.
+    pub fn close_all_master_sheets(&mut self) {
+        if !self.master_feed.sheet_stack.is_empty() {
+            self.master_feed.sheet_stack.clear();
+            self.master_feed.bump();
+        }
+    }
+
+    /// Submits the topmost Slide-Over Sheet's dedicated direct reply composer to that thread at
+    /// 0 Master tokens without altering Master's own composer or leaving the sheet.
+    pub fn submit_master_sheet_reply(&mut self) -> bool {
+        let Some((env_id, thread_id, raw_text, steer)) = self.master_feed.sheet_stack.last().and_then(
+            |layer| match &layer.kind {
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => Some((
+                    env_id.clone(),
+                    thread_id.clone(),
+                    crate::composer_md::to_markdown(&layer.reply_input)
+                        .trim()
+                        .to_owned(),
+                    layer.steer,
+                )),
+                MasterSheetKind::Recap => None,
+            },
+        ) else {
+            return false;
         };
-        if tab != MasterRightTab::NeedsYou {
-            self.master_feed.needs_you_hover_frozen = false;
-            self.master_feed.frozen_needs_you_keys.clear();
+        if raw_text.is_empty() {
+            return false;
         }
-        self.master_feed.bump();
+        let active_run_id = self
+            .thread_in_env(&env_id, &thread_id)
+            .and_then(|t| t.active_run_id.as_deref())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let ok = self.send_master_direct_reply_inner(
+            &env_id,
+            &thread_id,
+            raw_text,
+            Vec::new(),
+            Vec::new(),
+            active_run_id.as_deref(),
+            steer,
+            false,
+        );
+        if ok && let Some(top) = self.master_feed.sheet_stack.last_mut() {
+            top.reply_input = crate::composer_md::new_edit("");
+            self.master_feed.bump();
+        }
+        ok
     }
 
-    pub fn master_set_compact_tab(&mut self, tab: MasterCompactTab) {
-        self.master_feed.compact_tab = tab;
-        match tab {
-            MasterCompactTab::NeedsYou => self.master_feed.right_tab = MasterRightTab::NeedsYou,
-            MasterCompactTab::Peek => self.master_feed.right_tab = MasterRightTab::Peek,
-            MasterCompactTab::Stream => {}
+    /// Settles the thread shown in the topmost Slide-Over Sheet and smoothly advances Layer 1 to
+    /// the next stream card (or pops back to Master if no cards remain).
+    pub fn settle_and_advance_master_sheet(&mut self) {
+        let Some((env, tid)) = self
+            .master_top_sheet_thread()
+            .map(|(e, t)| (e.to_owned(), t.to_owned()))
+        else {
+            return;
+        };
+        let targets = self.master_triage_targets();
+        let cur_env = norm_env_id(&env);
+        let next_target = targets
+            .iter()
+            .position(|(e, t, _)| e == &cur_env && t == &tid)
+            .and_then(|idx| {
+                targets
+                    .get(idx + 1)
+                    .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+            })
+            .map(|(e, t, _)| (e.clone(), t.clone()));
+        self.settle_from_master(&env, &tid);
+        if self.master_feed.sheet_stack.len() > 1 {
+            let _ = self.pop_master_sheet();
+        } else if let Some((ne, nt)) = next_target {
+            self.master_peek_thread(ne, nt);
+        } else {
+            self.close_all_master_sheets();
         }
-        if tab != MasterCompactTab::NeedsYou {
-            self.master_feed.needs_you_hover_frozen = false;
-            self.master_feed.frozen_needs_you_keys.clear();
-        }
-        self.master_feed.bump();
     }
 
     pub fn master_set_filter(&mut self, filter: MasterStreamFilter) {
@@ -1468,6 +1650,7 @@ impl AppState {
 
     /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
     pub fn enter_master_new_work_mode(&mut self) {
+        self.close_all_master_sheets();
         let env_id = self.home_master_env_id();
         let default_proj = self
             .projects_in_env(&env_id)
@@ -1498,26 +1681,19 @@ impl AppState {
         crate::ui::master_home::visible_master_triage_targets(self)
     }
 
-    /// Steps the Peek selection through visible Master stream cards (`+1` = down / `j`, `-1` = up / `k`),
-    /// clamping cleanly at the top and bottom edges without teleporting, and returning the
-    /// rendered card element key to scroll into view.
+    /// Steps the topmost Slide-Over Sheet to the previous (`-1`) or next (`+1`) visible stream card
+    /// in exact top-to-bottom visual order, clamping cleanly at the edges without wrapping.
     pub fn step_master_peek(&mut self, delta: isize) -> Option<String> {
         let targets = self.master_triage_targets();
         if targets.is_empty() {
             return None;
         }
-        let current = match &self.master_feed.peek_target {
-            Some(
-                MasterPeekTarget::Thread { env_id, thread_id }
-                | MasterPeekTarget::Diff { env_id, thread_id },
-            ) => {
-                let cur_env = norm_env_id(env_id);
-                targets
-                    .iter()
-                    .position(|(e, t, _)| e == &cur_env && t == thread_id)
-            }
-            _ => None,
-        };
+        let current = self.master_top_sheet_thread().and_then(|(env_id, thread_id)| {
+            let cur_env = norm_env_id(env_id);
+            targets
+                .iter()
+                .position(|(e, t, _)| e == &cur_env && t == thread_id)
+        });
         let next_idx = match current {
             Some(idx) => {
                 let candidate = idx.checked_add_signed(delta)?;
@@ -1539,10 +1715,12 @@ impl AppState {
         Some(row_key)
     }
 
-    /// Handles single-key Master Control Center triage (`j`/`k`/`Down`/`Up` to peek cards, `r` to
-    /// reply directly, `e` to settle & advance, `Enter` to open) when no text input is focused.
+    /// Handles keyboard triage ONLY while a Slide-Over Sheet is open and no text input is focused
+    /// (`j`/`k` or `[`/`]` step prev/next sheet, `r` focuses sheet reply input, `e` runs Settle &
+    /// Next, `Enter` opens full-screen).
     pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         if !self.is_master_page_active()
+            || self.master_feed.sheet_stack.is_empty()
             || self.is_any_text_input_focused()
             || self.is_terminal_focused()
             || self.master_feed.working_popover_open
@@ -1554,68 +1732,37 @@ impl AppState {
         {
             return false;
         }
-        let peek_pair = match &self.master_feed.peek_target {
-            Some(
-                MasterPeekTarget::Thread { env_id, thread_id }
-                | MasterPeekTarget::Diff { env_id, thread_id },
-            ) => Some((env_id.clone(), thread_id.clone())),
-            _ => None,
-        };
+        let top_pair = self
+            .master_top_sheet_thread()
+            .map(|(e, t)| (e.to_owned(), t.to_owned()));
         match ev.key {
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "j" => {
-                if let Some(row) = self.step_master_peek(1) {
-                    tx.scroll_into_view(row);
-                }
+            rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "j" || ch == "]") => {
+                let _ = self.step_master_peek(1);
                 true
             }
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "k" => {
-                if let Some(row) = self.step_master_peek(-1) {
-                    tx.scroll_into_view(row);
-                }
-                true
-            }
-            rune::Key::Down if !ev.mods.shift => {
-                if let Some(row) = self.step_master_peek(1) {
-                    tx.scroll_into_view(row);
-                }
-                true
-            }
-            rune::Key::Up if !ev.mods.shift => {
-                if let Some(row) = self.step_master_peek(-1) {
-                    tx.scroll_into_view(row);
-                }
+            rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "k" || ch == "[") => {
+                let _ = self.step_master_peek(-1);
                 true
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
-                if let Some((env, tid)) = peek_pair {
-                    self.enter_master_reply_mode(env, tid);
-                    self.apply_pending_layout_effects(tx);
+                if top_pair.is_some() {
+                    if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                        top.reply_input.focused = true;
+                    }
+                    tx.focus("master-sheet-reply-input", false);
                     return true;
                 }
                 false
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
-                if let Some((env, tid)) = peek_pair {
-                    let targets = self.master_triage_targets();
-                    let next_target = targets
-                        .iter()
-                        .position(|(e, t, _)| e == &env && t == &tid)
-                        .and_then(|idx| {
-                            targets
-                                .get(idx + 1)
-                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                        })
-                        .map(|(e, t, _)| (e.clone(), t.clone()));
-                    self.settle_from_master(&env, &tid);
-                    if let Some((ne, nt)) = next_target {
-                        self.master_peek_thread(ne, nt);
-                    }
+                if top_pair.is_some() {
+                    self.settle_and_advance_master_sheet();
                     return true;
                 }
                 false
             }
             rune::Key::Enter if !ev.mods.shift => {
-                if let Some((env, tid)) = peek_pair {
+                if let Some((env, tid)) = top_pair {
                     if !tx.key_repeat() {
                         self.open_thread_from_master(&env, &tid, tx);
                     }

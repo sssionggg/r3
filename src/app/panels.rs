@@ -2892,11 +2892,27 @@ impl AppState {
                 .find(|cid| self.resolve_local_thread_link(None, cid).is_some())
                 .cloned()
                 .unwrap_or_else(|| candidates[0].clone());
+            // When clicking a thread link inside Master Control Center (or inside an open
+            // Slide-Over Sheet), stack it right on top as the next slide-over layer instead of
+            // tearing away from Master (`⌥`-click still jumps to full Chat tab).
+            if self.is_master_page_active() && !alt_open && self.thread_by_id(&resolved).is_some() {
+                let env = crate::app::master_feed::norm_env_id(&self.environment.environment_id);
+                self.push_master_sheet_thread(env, resolved);
+                return;
+            }
             self.open_resolved_thread_in_current_env(resolved, alt_open);
             return;
         }
         let target_env = link.environment_id.as_deref().unwrap_or_default();
         let target_tid = candidates[0].clone();
+        if self.is_master_page_active()
+            && !alt_open
+            && !target_env.is_empty()
+            && self.thread_in_env(target_env, &target_tid).is_some()
+        {
+            self.push_master_sheet_thread(target_env.to_owned(), target_tid);
+            return;
+        }
         if !target_env.is_empty() && self.focus_environment(target_env, Some(target_tid.clone())) {
             return;
         }

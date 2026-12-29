@@ -18,16 +18,15 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);
 
-    // Wide desktop (>= 760px): Option D Split Rail with left stream + right Needs You / Peek rail.
+    // Wide desktop: full-width Calm Inbox Master canvas (no permanent right panel).
     let mut wide = sized(state, 1280.0, 800.0);
     assert_eq!(wide.state.active_tab, WorkspaceTab::Master);
     assert!(wide.find("rail-master").is_some());
     assert!(wide.find("sidebar-master-home").is_some());
     assert!(wide.find("master-home-workspace").is_some());
     assert!(wide.find("master-home-header").is_some());
-    assert!(wide.find("master-home-split").is_some());
-    assert!(wide.find("master-split-div").is_some());
-    assert!(wide.find("master-needs-you-rail").is_some());
+    assert!(wide.find("master-home-stage-root").is_some());
+    assert!(wide.find("master-sheet-stack").is_none());
     assert!(wide.find("master-header-new-work").is_some());
     assert!(wide.find("master-launch-bar").is_none());
     assert!(wide.find("master-reply-banner").is_none());
@@ -42,32 +41,19 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     assert!(wide.find("master-launch-bar").is_none());
     assert!(wide.duplicate_keys().is_empty());
 
-    // Switch right rail to Peek and back, toggle filter chips, and open Working popover.
-    wide.click("master-rail-tab-peek");
-    settle_frames(&mut wide, 2);
-    assert_eq!(wide.state.master_feed.right_tab, MasterRightTab::Peek);
-    assert!(wide.duplicate_keys().is_empty());
-
-    wide.click("master-rail-tab-needs");
+    // Open Working popover cleanly.
     wide.click("master-ambient-working");
     settle_frames(&mut wide, 2);
     assert!(wide.state.master_feed.working_popover_open);
     assert!(wide.find("master-working-popover").is_some());
     assert!(wide.duplicate_keys().is_empty());
 
-    // Narrow window (< 760px): collapses into compact switcher (Stream | Needs you | Peek).
+    // Narrow window (< 760px): same unified stackable layout with compact header.
     let mut narrow_state = AppState::new_with_fixtures();
     narrow_state.switch_tab(WorkspaceTab::Master);
-    let mut narrow = sized(narrow_state, 640.0, 700.0);
-    assert!(narrow.find("master-home-compact").is_some());
-    assert!(narrow.find("master-compact-tabs").is_some());
-    assert!(narrow.find("master-home-split").is_none());
-    narrow.click("master-compact-tab-needs");
-    settle_frames(&mut narrow, 2);
-    assert_eq!(narrow.state.master_feed.compact_tab, MasterCompactTab::NeedsYou);
-    narrow.click("master-compact-tab-peek");
-    settle_frames(&mut narrow, 2);
-    assert_eq!(narrow.state.master_feed.compact_tab, MasterCompactTab::Peek);
+    let narrow = sized(narrow_state, 640.0, 700.0);
+    assert!(narrow.find("master-home-workspace").is_some());
+    assert!(narrow.find("master-home-stage-root").is_some());
     assert!(narrow.duplicate_keys().is_empty());
 }
 
@@ -950,16 +936,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     assert!(rt.find("master-quiet-toggle/tail/q0").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
-    // Clicking the card peeks `t-f2`, and clicking quiet bundle expands it cleanly.
-    rt.click("master-event-peek/ev-f2");
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.peek_target,
-        Some(MasterPeekTarget::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-f2".to_owned(),
-        })
-    );
+    // Clicking the card slides in Layer 1 on top of Master; clicking quiet bundle expands cleanly.
     rt.click("master-quiet-toggle/tail/q0");
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.expanded_quiet_bundles.contains("tail/q0"));
@@ -977,30 +954,57 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert!(rt.duplicate_keys().is_empty());
 
+    rt.click("master-event-peek/ev-f2");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(rt.find("master-sheet-top").is_some());
+    assert!(rt.find("master-sheet-reply-input").is_some());
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-f2"))
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
     // `step_master_peek` walks exact visual order (`t-f1` above `t-f2`) and clamps cleanly at edges.
     assert_eq!(
         rt.state.step_master_peek(1),
         None,
-        "Pressing j at the bottom card must clamp instead of wrapping to the top"
+        "Pressing next at the bottom card must clamp instead of wrapping to the top"
     );
     assert_eq!(
         rt.state.step_master_peek(-1).as_deref(),
         Some("master-event-peek/ev-f1")
     );
     assert_eq!(
-        rt.state.master_feed.peek_target,
-        Some(MasterPeekTarget::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-f1".to_owned(),
-        })
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-f1"))
     );
     assert_eq!(
         rt.state.step_master_peek(-1),
         None,
-        "Pressing k at the top card must clamp instead of wrapping to the bottom"
+        "Pressing prev at the top card must clamp instead of wrapping to the bottom"
     );
     assert_eq!(
         rt.state.step_master_peek(1).as_deref(),
         Some("master-event-peek/ev-f2")
     );
+
+    // Stacking Layer 2 on top renders the peeking underlying sheet edge and pops cleanly layer by layer.
+    rt.state
+        .push_master_sheet_thread("env-home".to_owned(), "t-f1".to_owned());
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(rt.find("master-sheet-under/0").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+    rt.click("master-sheet-back");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-f2"))
+    );
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(rt.find("master-sheet-stack").is_none());
 }

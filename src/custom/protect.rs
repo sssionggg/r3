@@ -34,6 +34,7 @@ const PROTECTED: &[(&str, &str)] = &[
     ("master-ask*", ASKS),
     ("master-home-env-pill", TRUST),
     ("master-reply-*", TRUST),
+    ("master-sheet-reply*", TRUST),
     ("master-launch-*", ACCESS),
     ("master-working-stop/*", ASKS),
     ("master-event-impl/*", ASKS),
@@ -145,6 +146,7 @@ pub fn may_hold_protected(key: &str) -> bool {
     key.starts_with("timeline-turns/")
         || key.starts_with("master-stream/")
         || key.starts_with("master-needs-you")
+        || key.starts_with("master-sheet")
 }
 
 /// Why `pattern` can't be customized, when it names a protected element. A wider pattern may still
@@ -214,6 +216,7 @@ mod tests {
             "master-ask/item",
             "master-home-env-pill",
             "master-reply-banner",
+            "master-sheet-reply-input",
             "master-launch-perm",
             "master-launch-project",
             "master-launch-worktree",
