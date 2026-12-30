@@ -188,6 +188,19 @@ pub struct MasterFeedEntry {
     /// Whether a newer entry for the same `(env_id, thread_id)` superseded this card.
     #[serde(default)]
     pub superseded: bool,
+    /// Whether the user explicitly dismissed this card from HQ without settling the thread.
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+impl MasterFeedEntry {
+    pub fn is_active(&self) -> bool {
+        !self.superseded && !self.dismissed
+    }
+
+    pub fn is_unlinked_pr(&self) -> bool {
+        self.thread_id.starts_with("pr:") && matches!(self.kind, MasterFeedKind::PrChanged { .. })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -315,6 +328,9 @@ pub struct MasterFeedState {
     seeded_envs: HashSet<String>,
     /// Last known PR high-signal states for emitting real transitions only.
     pr_snapshots: HashMap<(String, String, u64), PrSignalSnapshot>,
+    /// Global last known PR states keyed by `(repo_lower, number)` to suppress duplicate flips
+    /// when multiple connected servers observe the same GitHub repository.
+    pr_global_snapshots: HashMap<(String, u64), PrSignalSnapshot>,
     pr_seeded_envs: HashSet<String>,
     /// Local counter for monotonic ordering & memo invalidation.
     pub rev: u64,
@@ -347,6 +363,7 @@ impl Default for MasterFeedState {
             attachment_envs: HashMap::new(),
             seeded_envs: HashSet::new(),
             pr_snapshots: HashMap::new(),
+            pr_global_snapshots: HashMap::new(),
             pr_seeded_envs: HashSet::new(),
             rev: 0,
             dirty: false,
@@ -424,6 +441,7 @@ impl MasterFeedState {
         self.seeded_envs.clear();
         self.pr_seeded_envs.clear();
         self.pr_snapshots.clear();
+        self.pr_global_snapshots.clear();
         self.prefetch_queue.clear();
         self.prefetch_in_flight.clear();
         self.prefetch_retries.clear();
@@ -482,7 +500,8 @@ impl MasterFeedState {
 
     fn prune(&mut self, now_ms: i64) {
         let cutoff = now_ms.saturating_sub(FEED_RETENTION_MS);
-        self.entries.retain(|e| e.happened_ms >= cutoff);
+        self.entries
+            .retain(|e| e.happened_ms >= cutoff && !e.is_unlinked_pr());
         if self.entries.len() > MAX_FEED_ENTRIES {
             let drop_n = self.entries.len() - MAX_FEED_ENTRIES;
             let mut next = self.entries.as_slice()[drop_n..].to_vec();
@@ -553,6 +572,7 @@ impl MasterFeedState {
             after_master_msg_id,
             disclosed_to_master: false,
             superseded: false,
+            dismissed: false,
         };
         self.entries.push(entry);
         self.prune(now_ms);
@@ -649,7 +669,7 @@ impl AppState {
             ..
         } = new_kind
             && let Some(existing) = self.master_feed.entries.iter_mut().rev().find(|e| {
-                !e.superseded
+                e.is_active()
                     && e.env_id == key.env_id
                     && e.thread_id == key.thread_id
                     && e.after_master_msg_id == anchor
@@ -707,7 +727,7 @@ impl AppState {
         for e in self.master_feed.entries.iter_mut() {
             if e.env_id == key.env_id
                 && e.thread_id == key.thread_id
-                && !e.superseded
+                && e.is_active()
                 && !matches!(e.kind, MasterFeedKind::PrChanged { .. })
             {
                 e.superseded = true;
@@ -730,6 +750,7 @@ impl AppState {
             after_master_msg_id: anchor,
             disclosed_to_master: false,
             superseded: false,
+            dismissed: false,
         });
         self.master_feed.prune(now_epoch_ms());
         self.master_feed.mark_dirty();
@@ -787,12 +808,27 @@ impl AppState {
         seeded.reverse();
 
         for thr in seeded {
-            if self
-                .master_feed
-                .entries
-                .iter()
-                .any(|e| !e.superseded && e.env_id == env && e.thread_id == thr.id)
-            {
+            let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
+            let happened_ms = thr
+                .latest_run_completed_at
+                .as_deref()
+                .and_then(parse_iso8601_utc_ms)
+                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                .unwrap_or_else(now_epoch_ms);
+            let seed_id = format!("seed/{env}/{}/{happened_ms}", thr.id);
+            if self.master_feed.entries.iter().any(|e| {
+                e.env_id == env
+                    && e.thread_id == thr.id
+                    && (e.is_active()
+                        || (e.dismissed
+                            && (e.id == seed_id
+                                || run_id.as_deref().is_some_and(|rid| match &e.kind {
+                                    MasterFeedKind::Finished { run_id: Some(r), .. }
+                                    | MasterFeedKind::Failed { run_id: Some(r) }
+                                    | MasterFeedKind::PlanReady { run_id: Some(r) } => r == rid,
+                                    _ => false,
+                                }))))
+            }) {
                 continue;
             }
             let unread = if is_focused {
@@ -802,13 +838,6 @@ impl AppState {
             } else {
                 false
             };
-            let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
-            let happened_ms = thr
-                .latest_run_completed_at
-                .as_deref()
-                .and_then(parse_iso8601_utc_ms)
-                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
-                .unwrap_or_else(now_epoch_ms);
             let kind = if thr.has_actionable_plan() {
                 Some(MasterFeedKind::PlanReady { run_id })
             } else if thr.needs_attention() {
@@ -827,7 +856,7 @@ impl AppState {
                 // Historical seeded cards carry no turn anchor so the HQ stream interleaves them
                 // purely by their real `happened_ms` relative to HQ chat turns.
                 self.master_feed.entries.push(MasterFeedEntry {
-                    id: format!("seed/{env}/{}/{happened_ms}", thr.id),
+                    id: seed_id,
                     env_id: env.clone(),
                     thread_id: thr.id.clone(),
                     kind,
@@ -835,6 +864,7 @@ impl AppState {
                     after_master_msg_id: None,
                     disclosed_to_master: false,
                     superseded: false,
+                    dismissed: false,
                 });
                 added = true;
             }
@@ -847,17 +877,24 @@ impl AppState {
     }
 
     /// Detects high-signal PR/CI flips (`ChecksFailed`, `ReadyToMerge`, `ChangesRequested`,
-    /// `Merged`) and emits cards into the Master stream. Never fires on the initial PR load.
+    /// `Merged`) for PRs linked to active threads and emits deduplicated, self-superseding entries
+    /// into the Master stream. Never fires on the initial PR load or for unlinked org PRs.
     pub(super) fn observe_master_pr_changes(&mut self, env_id: &str, prs: &[PullRequestEntry]) {
         let env = norm_env_id(env_id);
         let first_load = self.master_feed.pr_seeded_envs.insert(env.clone());
         let anchor = self.latest_master_turn_anchor();
         let mut added = false;
+        let mut changed_existing = false;
 
         for pr in prs {
-            let key = (env.clone(), pr.repository.clone(), pr.number);
+            let repo_lower = pr.repository.to_ascii_lowercase();
+            let key = (env.clone(), repo_lower.clone(), pr.number);
             let next = PrSignalSnapshot::from_entry(pr);
             let prev = self.master_feed.pr_snapshots.insert(key, next);
+            let global_prev = self
+                .master_feed
+                .pr_global_snapshots
+                .insert((repo_lower.clone(), pr.number), next);
             if first_load {
                 continue;
             }
@@ -873,14 +910,73 @@ impl AppState {
             } else {
                 None
             };
-            let Some(change) = flip else { continue };
-            let thread_id = self
-                .find_thread_for_pr(&env, &pr.repository, pr.number)
-                .unwrap_or_else(|| format!("pr:{}:{}", pr.repository, pr.number));
+            let Some(change) = flip else {
+                // If an earlier non-merged PR flip is no longer true live (e.g. CI recovered or PR
+                // closed), bump so the stream immediately drops the now-stale card.
+                if prev != next
+                    && self.master_feed.entries.iter().any(|e| {
+                        e.is_active()
+                            && matches!(
+                                &e.kind,
+                                MasterFeedKind::PrChanged {
+                                    repository,
+                                    number,
+                                    change,
+                                } if *number == pr.number
+                                    && repository.eq_ignore_ascii_case(&pr.repository)
+                                    && !matches!(change, PrFlipKind::Merged)
+                            )
+                    })
+                {
+                    changed_existing = true;
+                }
+                continue;
+            };
+            // Suppress cross-server duplicates when another connected server already observed this
+            // exact PR state transition.
+            if let Some(gp) = global_prev {
+                let already_global = match change {
+                    PrFlipKind::Merged => gp.merged,
+                    PrFlipKind::ChecksFailed => gp.checks_failed,
+                    PrFlipKind::ChangesRequested => gp.changes_requested,
+                    PrFlipKind::ReadyToMerge => gp.ready_to_merge,
+                };
+                if already_global {
+                    continue;
+                }
+            }
+            // Only surface PRs linked to a real thread (never unlinked org PRs that belong in the
+            // dedicated PRs tab). Non-merged flips require a non-settled, non-archived thread.
+            let allow_settled = matches!(change, PrFlipKind::Merged);
+            let Some((owner_env, thread_id)) =
+                self.find_thread_for_pr_any_env(&env, &pr.repository, pr.number, allow_settled)
+            else {
+                continue;
+            };
+            // Supersede any prior active `PrChanged` entry for this `(repository, number)` across
+            // all environments so CI failed → Ready to merge → Merged never stacks cards.
+            for e in self.master_feed.entries.iter_mut() {
+                if !e.superseded
+                    && matches!(
+                        &e.kind,
+                        MasterFeedKind::PrChanged {
+                            repository,
+                            number,
+                            ..
+                        } if *number == pr.number
+                            && repository.eq_ignore_ascii_case(&pr.repository)
+                    )
+                {
+                    e.superseded = true;
+                }
+            }
             let now_ms = now_epoch_ms();
             self.master_feed.entries.push(MasterFeedEntry {
-                id: format!("pr/{env}/{}/{}/{:?}/{now_ms}", pr.repository, pr.number, change),
-                env_id: env.clone(),
+                id: format!(
+                    "pr/{owner_env}/{}/{}/{:?}/{now_ms}",
+                    pr.repository, pr.number, change
+                ),
+                env_id: owner_env,
                 thread_id,
                 kind: MasterFeedKind::PrChanged {
                     repository: pr.repository.clone(),
@@ -891,34 +987,196 @@ impl AppState {
                 after_master_msg_id: anchor.clone(),
                 disclosed_to_master: false,
                 superseded: false,
+                dismissed: false,
             });
             added = true;
         }
         if added {
             self.master_feed.prune(now_epoch_ms());
             self.master_feed.mark_dirty();
+        } else if changed_existing {
+            self.master_feed.bump();
         }
         self.prefetch_recent_master_previews();
     }
 
-    fn find_thread_for_pr(&self, env_id: &str, repo: &str, number: u64) -> Option<String> {
-        let is_focused = norm_env_id(&self.environment.environment_id) == norm_env_id(env_id);
-        let threads: &[ThreadShell] = if is_focused {
-            self.threads.as_slice()
-        } else {
-            self.other_servers
-                .get(env_id)
-                .map(|o| o.threads.as_slice())
-                .unwrap_or(&[])
-        };
-        threads
-            .iter()
-            .find(|t| {
-                t.active_pull_requests()
+    fn find_thread_for_pr_in_slice(
+        threads: &[ThreadShell],
+        repo: &str,
+        number: u64,
+        allow_settled: bool,
+    ) -> Option<String> {
+        let matches_pr = |t: &&ThreadShell| {
+            t.deleted_at.is_none()
+                && !t.is_archived()
+                && (allow_settled || !t.is_settled())
+                && t.active_pull_requests()
                     .iter()
                     .any(|p| p.number == number && p.repository.eq_ignore_ascii_case(repo))
-            })
+        };
+        // Prefer an active (non-settled) thread first even when `allow_settled` is true.
+        threads
+            .iter()
+            .find(|t| matches_pr(t) && !t.is_settled())
+            .or_else(|| threads.iter().find(|t| matches_pr(t)))
             .map(|t| t.id.clone())
+    }
+
+    fn find_thread_for_pr_any_env(
+        &self,
+        preferred_env: &str,
+        repo: &str,
+        number: u64,
+        allow_settled: bool,
+    ) -> Option<(String, String)> {
+        let pref = norm_env_id(preferred_env);
+        let focused = norm_env_id(&self.environment.environment_id);
+        let check_env = |env: &str| -> Option<String> {
+            if env == focused {
+                Self::find_thread_for_pr_in_slice(
+                    self.threads.as_slice(),
+                    repo,
+                    number,
+                    allow_settled,
+                )
+            } else {
+                self.other_servers.get(env).and_then(|o| {
+                    Self::find_thread_for_pr_in_slice(
+                        o.threads.as_slice(),
+                        repo,
+                        number,
+                        allow_settled,
+                    )
+                })
+            }
+        };
+        if let Some(tid) = check_env(&pref) {
+            return Some((pref, tid));
+        }
+        if pref != focused
+            && let Some(tid) = check_env(&focused)
+        {
+            return Some((focused, tid));
+        }
+        for other in self.other_servers.list() {
+            let oid = norm_env_id(&other.id);
+            if oid == pref || oid == focused || other.reach != Reach::Live {
+                continue;
+            }
+            if let Some(tid) = Self::find_thread_for_pr_in_slice(
+                other.threads.as_slice(),
+                repo,
+                number,
+                allow_settled,
+            ) {
+                return Some((oid, tid));
+            }
+        }
+        None
+    }
+
+    /// Looks up the freshest loaded `PullRequestEntry` for `(repo, number)` across the owning env
+    /// first, then the focused env and live pooled servers.
+    pub fn live_pr_entry(
+        &self,
+        env_id: &str,
+        repo: &str,
+        number: u64,
+    ) -> Option<&PullRequestEntry> {
+        let env = norm_env_id(env_id);
+        let focused = norm_env_id(&self.environment.environment_id);
+        let matches = |p: &&PullRequestEntry| {
+            p.number == number && p.repository.eq_ignore_ascii_case(repo)
+        };
+        if env == focused {
+            if let Some(pr) = self.pull_requests.iter().find(matches) {
+                return Some(pr);
+            }
+        } else if let Some(pr) = self
+            .other_servers
+            .get(&env)
+            .and_then(|o| o.live.pull_requests.iter().find(matches))
+        {
+            return Some(pr);
+        }
+        if env != focused
+            && let Some(pr) = self.pull_requests.iter().find(matches)
+        {
+            return Some(pr);
+        }
+        for other in self.other_servers.list() {
+            if norm_env_id(&other.id) == env {
+                continue;
+            }
+            if let Some(pr) = other.live.pull_requests.iter().find(matches) {
+                return Some(pr);
+            }
+        }
+        None
+    }
+
+    /// Returns whether a non-merged `PrChanged` entry no longer matches the live PR state (for
+    /// example, a `ReadyToMerge` PR that has since been merged/closed or a `ChecksFailed` PR whose
+    /// CI is now passing). Returns `false` if the PR list is not currently loaded in memory.
+    pub fn is_pr_entry_stale(&self, entry: &MasterFeedEntry) -> bool {
+        let MasterFeedKind::PrChanged {
+            repository,
+            number,
+            change,
+        } = &entry.kind
+        else {
+            return false;
+        };
+        if matches!(change, PrFlipKind::Merged) {
+            return false;
+        }
+        let Some(pr) = self.live_pr_entry(&entry.env_id, repository, *number) else {
+            return false;
+        };
+        let snap = PrSignalSnapshot::from_entry(pr);
+        let is_open = pr.state.eq_ignore_ascii_case("open");
+        match change {
+            PrFlipKind::ReadyToMerge => !snap.ready_to_merge,
+            PrFlipKind::ChecksFailed => !is_open || !snap.checks_failed,
+            PrFlipKind::ChangesRequested => !is_open || !snap.changes_requested,
+            PrFlipKind::Merged => false,
+        }
+    }
+
+    /// Dismisses a batch of stream entries (e.g. a coalesced PR card or a quiet bundle) from HQ
+    /// without settling or modifying the underlying threads.
+    pub fn dismiss_master_entries(&mut self, entry_ids: &[String]) {
+        if entry_ids.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for e in self.master_feed.entries.iter_mut() {
+            if !e.dismissed && entry_ids.iter().any(|id| id == &e.id) {
+                e.dismissed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_dirty();
+        }
+    }
+
+    /// Sweeps all non-blocking stream history cards from HQ without settling threads or clearing
+    /// HQ chat turns / live `Needs you` blockers.
+    pub fn clear_master_stream(&mut self) {
+        let mut changed = false;
+        for e in self.master_feed.entries.iter_mut() {
+            if e.is_active() {
+                e.dismissed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.master_feed.expanded_quiet_bundles.clear();
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_dirty();
+        }
     }
 
     /// Checks whether `thread`'s current pending runtime request is already hydrated in memory.
@@ -971,7 +1229,7 @@ impl AppState {
             if to_fetch.len() >= 6 {
                 break;
             }
-            if entry.superseded || matches!(entry.kind, MasterFeedKind::PrChanged { .. }) {
+            if !entry.is_active() || matches!(entry.kind, MasterFeedKind::PrChanged { .. }) {
                 continue;
             }
             let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
@@ -1327,11 +1585,19 @@ impl AppState {
         out
     }
 
-    /// Returns whether an entry is already handled (settled, archived, snoozed, or visited after
-    /// its completion timestamp) via authoritative server-synced `ThreadShell` state.
+    /// Returns whether an entry is already handled (settled, archived, snoozed, dismissed, stale,
+    /// or visited after its completion timestamp) via authoritative server-synced `ThreadShell` state.
     pub fn is_master_entry_handled(&self, entry: &MasterFeedEntry) -> bool {
+        if !entry.is_active() || entry.is_unlinked_pr() {
+            return true;
+        }
         let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
-            return matches!(entry.kind, MasterFeedKind::Finished { .. } | MasterFeedKind::Failed { .. });
+            return matches!(
+                entry.kind,
+                MasterFeedKind::Finished { .. }
+                    | MasterFeedKind::Failed { .. }
+                    | MasterFeedKind::PrChanged { .. }
+            );
         };
         if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() || thr.is_snoozed() {
             return true;
@@ -1351,7 +1617,10 @@ impl AppState {
                 }
             }
             MasterFeedKind::Failed { .. } => !thr.needs_attention(),
-            MasterFeedKind::PrChanged { change, .. } => matches!(change, PrFlipKind::Merged),
+            MasterFeedKind::PrChanged { change, .. } => {
+                matches!(change, PrFlipKind::Merged | PrFlipKind::ReadyToMerge)
+                    || self.is_pr_entry_stale(entry)
+            }
         }
     }
 
@@ -1373,7 +1642,12 @@ impl AppState {
     pub(crate) fn current_visible_master_refs(&self) -> Vec<MasterStreamRef> {
         let mut refs = Vec::new();
         for entry in self.master_feed.entries.iter().rev() {
-            if entry.superseded {
+            if !entry.is_active()
+                || entry.is_unlinked_pr()
+                || self.is_pr_entry_stale(entry)
+                || (matches!(entry.kind, MasterFeedKind::PrChanged { .. })
+                    && self.thread_in_env(&entry.env_id, &entry.thread_id).is_none())
+            {
                 continue;
             }
             if refs.len() >= 10 {

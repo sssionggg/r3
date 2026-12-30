@@ -906,6 +906,64 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    /// Opens a pull request directly from an HQ quiet strip or PR alert card into the PRs tab.
+    pub fn open_pr_from_master(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        self.close_all_master_sheets();
+        let env = norm_env_id(env_id);
+        let target_env = if norm_env_id(&self.environment.environment_id) == env {
+            None
+        } else {
+            Some(env.clone())
+        };
+        let resolved = if let Some(entry) = self.live_pr_entry(&env, repository, number) {
+            crate::ui::prs_issues_view::make_resolved_pr_link(entry)
+        } else if let Some(pr) = thread_id
+            .and_then(|tid| self.thread_in_env(&env, tid))
+            .and_then(|thr| {
+                thr.active_pull_requests()
+                    .into_iter()
+                    .find(|p| p.number == number && p.repository.eq_ignore_ascii_case(repository))
+            })
+        {
+            pr
+        } else {
+            let project_id = thread_id
+                .and_then(|tid| self.thread_in_env(&env, tid))
+                .map(|thr| thr.project_id.clone())
+                .unwrap_or_default();
+            crate::protocol::ResolvedThreadPr {
+                project_id,
+                host: Some("github.com".to_owned()),
+                repository: repository.to_owned(),
+                number,
+                url: format!("https://github.com/{repository}/pull/{number}"),
+                state: None,
+                is_draft: false,
+                title: None,
+                head_branch: None,
+                base_branch: None,
+                checks_state: None,
+                review_decision: None,
+                additions: None,
+                deletions: None,
+            }
+        };
+        self.switch_tab(WorkspaceTab::PullRequests);
+        self.open_thread_pr_in_env(None, target_env, resolved);
+        if super::in_popout_window(tx) {
+            tx.focus_window("main");
+        } else {
+            self.apply_pending_layout_effects(tx);
+        }
+    }
+
     /// Opens a work thread on either the focused server or a pooled server in `WorkspaceTab::Chat`.
     pub fn open_thread_from_master(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.close_all_master_sheets();

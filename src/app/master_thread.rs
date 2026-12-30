@@ -2435,7 +2435,9 @@ impl AppState {
                 .iter()
                 .rev()
                 .filter(|e| {
-                    !e.superseded
+                    e.is_active()
+                        && !e.is_unlinked_pr()
+                        && !self.is_pr_entry_stale(e)
                         && !e.disclosed_to_master
                         && self.is_env_peer_linked_to_home(&e.env_id)
                 })
@@ -2920,12 +2922,12 @@ impl AppState {
             .master_feed
             .entries
             .iter()
-            .filter(|e| !e.superseded && !e.disclosed_to_master)
+            .filter(|e| e.is_active() && !e.disclosed_to_master)
             .map(|e| e.env_id.clone())
             .filter(|env| self.is_env_peer_linked_to_home(env))
             .collect();
         for e in self.master_feed.entries.iter_mut() {
-            if !e.superseded && linked_envs.contains(&e.env_id) {
+            if e.is_active() && linked_envs.contains(&e.env_id) {
                 e.disclosed_to_master = true;
             }
         }
@@ -3109,7 +3111,7 @@ impl AppState {
         self.master_feed.last_full_snapshot_msg_count = Some(1);
         self.master_feed.frozen_visible_refs = None;
         for e in self.master_feed.entries.iter_mut() {
-            if !e.superseded {
+            if e.is_active() {
                 e.disclosed_to_master = true;
             }
         }

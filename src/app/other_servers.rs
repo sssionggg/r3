@@ -1001,6 +1001,11 @@ impl AppState {
                 if let Some(prs) = self
                     .other_servers
                     .get(id)
+                    .filter(|s| {
+                        s.live.pr_refresh_expected_batches == 0
+                            || s.live.pr_refresh_received_batches
+                                >= s.live.pr_refresh_expected_batches
+                    })
                     .map(|s| s.live.pull_requests.as_slice().to_vec())
                 {
                     self.observe_master_pr_changes(id, &prs);

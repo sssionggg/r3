@@ -638,8 +638,18 @@ fn master_stream_work_news_coalescing_pr_flips_and_delta_context() {
         finished_entries[0].kind
     );
 
-    // 2. PR high-signal flips: silent on initial load, detects real `"changes-requested"`,
-    //    `ChecksFailed`, and `Merged`, and never marks closed PRs `ReadyToMerge`.
+    // 2. PR high-signal flips: silent on initial load, drops unlinked org PRs, detects real
+    //    `"changes-requested"`, `ChecksFailed`, and `Merged` on linked threads, and supersedes
+    //    older flips for the same PR so cards never stack.
+    if let Some(t) = state.threads.iter_mut().find(|t| t.id == "t-worker") {
+        t.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/r3".to_owned(),
+            number: 99,
+            url: "https://github.com/acme/r3/pull/99".to_owned(),
+            ..Default::default()
+        });
+    }
     let mut pr = PullRequestEntry {
         number: 99,
         title: "Cache refactor".to_owned(),
@@ -648,7 +658,15 @@ fn master_stream_work_news_coalescing_pr_flips_and_delta_context() {
         checks_state: Some("passing".to_owned()),
         ..Default::default()
     };
-    state.observe_master_pr_changes("env-home", std::slice::from_ref(&pr));
+    let mut unlinked_pr = PullRequestEntry {
+        number: 2260,
+        title: "Org infra bump".to_owned(),
+        repository: "acme/infra-ops".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        ..Default::default()
+    };
+    state.observe_master_pr_changes("env-home", &[pr.clone(), unlinked_pr.clone()]);
     assert!(
         state
             .master_feed
@@ -658,35 +676,74 @@ fn master_stream_work_news_coalescing_pr_flips_and_delta_context() {
         "Initial PR load must not spam PR flip cards"
     );
     pr.review_decision = Some("changes-requested".to_owned());
-    state.observe_master_pr_changes("env-home", std::slice::from_ref(&pr));
-    assert!(state.master_feed.entries.iter().any(|e| matches!(
-        e.kind,
-        MasterFeedKind::PrChanged {
-            number: 99,
-            change: PrFlipKind::ChangesRequested,
-            ..
-        }
-    )));
+    unlinked_pr.review_decision = Some("approved".to_owned());
+    state.observe_master_pr_changes("env-home", &[pr.clone(), unlinked_pr.clone()]);
+    assert!(
+        state.master_feed.entries.iter().all(|e| !matches!(
+            e.kind,
+            MasterFeedKind::PrChanged { number: 2260, .. }
+        )),
+        "Unlinked org PRs must never enter HQ"
+    );
+    assert!(state.master_feed.entries.iter().any(|e| {
+        e.is_active()
+            && matches!(
+                e.kind,
+                MasterFeedKind::PrChanged {
+                    number: 99,
+                    change: PrFlipKind::ChangesRequested,
+                    ..
+                }
+            )
+    }));
     pr.checks_state = Some("failing".to_owned());
     state.observe_master_pr_changes("env-home", std::slice::from_ref(&pr));
-    assert!(state.master_feed.entries.iter().any(|e| matches!(
-        e.kind,
-        MasterFeedKind::PrChanged {
-            number: 99,
-            change: PrFlipKind::ChecksFailed,
-            ..
-        }
-    )));
+    assert!(state.master_feed.entries.iter().any(|e| {
+        e.is_active()
+            && matches!(
+                e.kind,
+                MasterFeedKind::PrChanged {
+                    number: 99,
+                    change: PrFlipKind::ChecksFailed,
+                    ..
+                }
+            )
+    }));
+    assert_eq!(
+        state
+            .master_feed
+            .entries
+            .iter()
+            .filter(|e| e.is_active()
+                && matches!(e.kind, MasterFeedKind::PrChanged { number: 99, .. }))
+            .count(),
+        1,
+        "New PR flip must supersede older flips for the same PR"
+    );
     pr.state = "merged".to_owned();
     state.observe_master_pr_changes("env-home", std::slice::from_ref(&pr));
-    assert!(state.master_feed.entries.iter().any(|e| matches!(
-        e.kind,
-        MasterFeedKind::PrChanged {
-            number: 99,
-            change: PrFlipKind::Merged,
-            ..
-        }
-    )));
+    assert!(state.master_feed.entries.iter().any(|e| {
+        e.is_active()
+            && matches!(
+                e.kind,
+                MasterFeedKind::PrChanged {
+                    number: 99,
+                    change: PrFlipKind::Merged,
+                    ..
+                }
+            )
+    }));
+    assert_eq!(
+        state
+            .master_feed
+            .entries
+            .iter()
+            .filter(|e| e.is_active()
+                && matches!(e.kind, MasterFeedKind::PrChanged { number: 99, .. }))
+            .count(),
+        1,
+        "Merged flip must supersede earlier ChecksFailed entry for PR #99"
+    );
 
     // 3. First-keystroke frozen refs + no `"Open thread:"` on WorkspaceTab::Master + delta shrink
     //    + nested-tag injection sanitization & no raw group_name in delta.
@@ -842,6 +899,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-f2".to_owned(),
@@ -857,6 +915,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     // Two entries for the SAME settled thread + a merged PR must deduplicate into one QuietBundle.
     state.master_feed.entries.push(MasterFeedEntry {
@@ -873,6 +932,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-s2".to_owned(),
@@ -888,6 +948,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-pr-merged".to_owned(),
@@ -902,6 +963,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-pr-merged-remote-dup".to_owned(),
@@ -916,6 +978,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
 
     // 2. Lazy preview prefetch fetches only `t-f1` (since `t-f2` already has cached items).
@@ -1058,6 +1121,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         after_master_msg_id: Some("u-turn-2".to_owned()),
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     state.timelines.insert(
         "t-hq".to_owned(),
@@ -1134,6 +1198,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         after_master_msg_id: None,
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     rt.state.master_feed.entries.push(MasterFeedEntry {
         id: "ev-new".to_owned(),
@@ -1149,6 +1214,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         after_master_msg_id: Some("u-turn-2".to_owned()),
         disclosed_to_master: false,
         superseded: false,
+        dismissed: false,
     });
     rt.state.master_feed.bump();
     settle_frames(&mut rt, 2);
@@ -1555,4 +1621,219 @@ fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
     assert_eq!(pop.state.selected_thread.as_deref(), Some("t-home-side-sec"));
     assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
     assert!(pop.state.master_feed.sheet_stack.is_empty());
+}
+
+#[test]
+fn master_option_a_pr_denoising_grouping_and_dismiss() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    // Clear default demo threads so the Needs You section doesn't squeeze the stream viewport.
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut thr = test_thread("t-review", "proj-t3code", "Whole-repo review and PR fixes");
+    for num in 249..=255u64 {
+        thr.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/quote-engine".to_owned(),
+            number: num,
+            url: format!("https://github.com/acme/quote-engine/pull/{num}"),
+            ..Default::default()
+        });
+    }
+    state.threads.push(thr);
+
+    let mut fin_thr = test_thread("t-fin", "proj-t3code", "Query scan cost estimate");
+    fin_thr.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    state.threads.push(fin_thr);
+
+    // Populate live pull requests so freshness checks & Open PR resolve cleanly.
+    for num in 249..=253u64 {
+        state.pull_requests.push(PullRequestEntry {
+            number: num,
+            title: format!("Fix #{num}"),
+            repository: "acme/quote-engine".to_owned(),
+            state: "open".to_owned(),
+            review_decision: Some("approved".to_owned()),
+            checks_state: Some("passing".to_owned()),
+            ..Default::default()
+        });
+    }
+    for num in 254..=255u64 {
+        state.pull_requests.push(PullRequestEntry {
+            number: num,
+            title: format!("Broken CI #{num}"),
+            repository: "acme/quote-engine".to_owned(),
+            state: "open".to_owned(),
+            checks_state: Some("failing".to_owned()),
+            ..Default::default()
+        });
+    }
+
+    let now_ms = 1_798_607_500_000i64;
+    // 1. Five ReadyToMerge PRs for the same thread must fold into ONE quiet strip (not 5 cards).
+    for (idx, num) in (249..=253u64).enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-ready-{num}"),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-review".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/quote-engine".to_owned(),
+                number: num,
+                change: PrFlipKind::ReadyToMerge,
+            },
+            happened_ms: now_ms + idx as i64 * 1000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    // 2. Pre-existing persisted unlinked org PR (#2260) must be filtered out completely.
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-orphan-2260".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "pr:acme/infra-ops:2260".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/infra-ops".to_owned(),
+            number: 2260,
+            change: PrFlipKind::ReadyToMerge,
+        },
+        happened_ms: now_ms + 6_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    // 3. Two ChecksFailed PRs (#254, #255) on the same thread must coalesce into ONE card with
+    //    clickable PR chips.
+    for (idx, num) in [254u64, 255].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-ci-{num}"),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-review".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/quote-engine".to_owned(),
+                number: num,
+                change: PrFlipKind::ChecksFailed,
+            },
+            happened_ms: now_ms + 10_000 + idx as i64 * 1000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    // 4. One normal Finished thread card.
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-fin-1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-fin".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-fin-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms + 20_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Unlinked #2260 never renders.
+    assert!(rt.find("master-event/ev-orphan-2260").is_none());
+    // 5 ReadyToMerge PRs folded into 1 quiet strip, NOT individual EventCards.
+    for num in 249..=253u64 {
+        assert!(
+            rt.find(&format!("master-event/ev-ready-{num}")).is_none(),
+            "ReadyToMerge PR #{num} must fold into the quiet strip, not render a full card"
+        );
+    }
+    assert!(rt.find("master-quiet-toggle/tail/q0").is_some());
+    assert!(rt.find("master-quiet-dismiss/tail/q0").is_some());
+    assert!(rt.find("master-header-clear").is_some());
+
+    // 2 ChecksFailed PRs coalesced into ONE card (anchored on newest `ev-ci-255`) with both chips.
+    assert!(rt.find("master-event/ev-ci-254").is_none());
+    assert!(rt.find("master-event/ev-ci-255").is_some());
+    assert!(rt.find("master-event-pr/ev-ci-255/254").is_some());
+    assert!(rt.find("master-event-pr/ev-ci-255/255").is_some());
+
+    // Clicking a coalesced PR chip navigates directly to that PR in the PRs tab.
+    rt.click("master-event-pr/ev-ci-255/254");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert!(
+        rt.state
+            .active_pr_view
+            .as_ref()
+            .is_some_and(|v| v.key.ends_with("#254")),
+        "Clicking PR #254 chip must open PR #254"
+    );
+
+    // Expanding the quiet strip exposes Open PR buttons; clicking Open PR navigates to PRs tab.
+    rt.state.switch_tab(WorkspaceTab::Master);
+    settle_frames(&mut rt, 2);
+    rt.click("master-quiet-toggle/tail/q0");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-quiet-open-pr/tail/q0/ev-ready-249").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+    rt.click("master-quiet-open-pr/tail/q0/ev-ready-249");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert!(
+        rt.state
+            .active_pr_view
+            .as_ref()
+            .is_some_and(|v| v.key.ends_with("#249")),
+        "Clicking Open PR in quiet strip must open PR #249"
+    );
+
+    // Return to HQ; verify per-card dismiss hides card WITHOUT settling the underlying thread.
+    rt.state.switch_tab(WorkspaceTab::Master);
+    settle_frames(&mut rt, 2);
+    rt.click("master-event-dismiss/ev-fin-1");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-event/ev-fin-1").is_none());
+    assert!(
+        !rt.state
+            .thread_by_id("t-fin")
+            .expect("t-fin exists")
+            .is_settled(),
+        "Dismissing an HQ card must NOT settle the underlying thread"
+    );
+
+    // Stale ChecksFailed PRs auto-vanish when live PR checks flip back to passing.
+    for pr in rt.state.pull_requests.iter_mut() {
+        if pr.number == 254 || pr.number == 255 {
+            pr.checks_state = Some("passing".to_owned());
+        }
+    }
+    rt.state.master_feed.bump();
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-event/ev-ci-255").is_none(),
+        "Once CI recovers, stale ChecksFailed PR card must auto-clear"
+    );
+
+    // Clicking Clear sweeps remaining quiet strip without settling threads, then hides Clear.
+    assert!(rt.find("master-header-clear").is_some());
+    rt.click("master-header-clear");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-quiet-toggle/tail/q0").is_none());
+    assert!(rt.find("master-header-clear").is_none());
+    assert!(
+        !rt.state
+            .thread_by_id("t-review")
+            .expect("t-review exists")
+            .is_settled(),
+        "Clear must never settle underlying threads"
+    );
+    assert!(rt.duplicate_keys().is_empty());
 }

@@ -71,11 +71,45 @@ enum MasterVirtualRow {
     },
     EventCard {
         entry: MasterFeedEntry,
+        grouped_prs: Vec<(String, String, u64)>,
+        dismiss_ids: Vec<String>,
     },
     QuietBundle {
         id: String,
         entries: Vec<MasterFeedEntry>,
+        dismiss_ids: Vec<String>,
     },
+}
+
+/// Formats sorted PR numbers compactly (e.g. `#249–#253` for 3+ consecutive PRs, or
+/// `#249, #251, #255 +2 more` otherwise).
+fn format_pr_numbers(nums: &[u64]) -> String {
+    let mut sorted: Vec<u64> = nums.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    match sorted.as_slice() {
+        [] => String::new(),
+        [only] => format!("#{only}"),
+        [a, b] => format!("#{a}, #{b}"),
+        many => {
+            let is_consecutive = many.windows(2).all(|w| w[1] == w[0] + 1);
+            if is_consecutive {
+                format!("#{}–#{}", many[0], many[many.len() - 1])
+            } else if many.len() <= 3 {
+                many.iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                let head = many[..3]
+                    .iter()
+                    .map(|n| format!("#{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{head} +{} more", many.len() - 3)
+            }
+        }
+    }
 }
 
 impl MasterVirtualRow {
@@ -87,7 +121,7 @@ impl MasterVirtualRow {
             Self::SinceThenDivider { id } => format!("master-since-div/{id}"),
             Self::TimeSection { id, .. } => format!("master-time-div/{id}"),
             Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
-            Self::EventCard { entry } => format!("master-event/{}", entry.id),
+            Self::EventCard { entry, .. } => format!("master-event/{}", entry.id),
             Self::QuietBundle { id, .. } => format!("master-quiet/{id}"),
         }
     }
@@ -279,6 +313,7 @@ fn master_header_bar(
     in_popout: bool,
     compact: bool,
     needs_count: usize,
+    has_clearable_stream: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -521,6 +556,13 @@ fn master_header_bar(
 
     if !compact {
         bar = bar.child(filters);
+    }
+    if has_clearable_stream {
+        bar = bar.child(
+            small_button("master-header-clear", "Clear", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.clear_master_stream())
+                .build(k),
+        );
     }
     bar = bar.child(new_work_btn);
     if !in_popout {
@@ -890,8 +932,17 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
             .entries
             .iter()
             .filter(|e| {
-                if e.superseded {
+                if !e.is_active() {
                     return false;
+                }
+                if matches!(e.kind, MasterFeedKind::PrChanged { .. }) {
+                    // Never show unlinked org PRs or stale non-merged PR cards in HQ.
+                    if e.is_unlinked_pr()
+                        || s.thread_in_env(&e.env_id, &e.thread_id).is_none()
+                        || s.is_pr_entry_stale(e)
+                    {
+                        return false;
+                    }
                 }
                 if show_chat
                     && matches!(e.kind, MasterFeedKind::Finished { .. })
@@ -913,7 +964,7 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
         if matches!(
             entry.kind,
             MasterFeedKind::PrChanged {
-                change: crate::app::PrFlipKind::Merged,
+                change: crate::app::PrFlipKind::Merged | crate::app::PrFlipKind::ReadyToMerge,
                 ..
             }
         ) {
@@ -953,8 +1004,10 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
             // `(repo, number)` (preferring entries linked to a real thread, then latest timestamp)
             // so the same settled thread or GitHub PR merge across servers NEVER appears twice.
             let mut deduped: Vec<MasterFeedEntry> = Vec::new();
+            let mut dismiss_ids: Vec<String> = Vec::new();
             let mut seen_keys: HashMap<String, usize> = HashMap::new();
             for item in pending.drain(..) {
+                dismiss_ids.push(item.id.clone());
                 let dkey = match &item.kind {
                     MasterFeedKind::PrChanged {
                         repository, number, ..
@@ -962,14 +1015,30 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
                     _ => format!("thr/{}/{}", norm_env_id(&item.env_id), item.thread_id),
                 };
                 if let Some(&idx) = seen_keys.get(&dkey) {
+                    let prev_merged = matches!(
+                        deduped[idx].kind,
+                        MasterFeedKind::PrChanged {
+                            change: crate::app::PrFlipKind::Merged,
+                            ..
+                        }
+                    );
+                    let next_merged = matches!(
+                        item.kind,
+                        MasterFeedKind::PrChanged {
+                            change: crate::app::PrFlipKind::Merged,
+                            ..
+                        }
+                    );
                     let prev_has_thr = s
                         .thread_in_env(&deduped[idx].env_id, &deduped[idx].thread_id)
                         .is_some();
                     let next_has_thr = s.thread_in_env(&item.env_id, &item.thread_id).is_some();
-                    if (next_has_thr && !prev_has_thr)
-                        || (next_has_thr == prev_has_thr
-                            && item.happened_ms >= deduped[idx].happened_ms)
-                    {
+                    let replace = (next_merged && !prev_merged)
+                        || (next_merged == prev_merged
+                            && ((next_has_thr && !prev_has_thr)
+                                || (next_has_thr == prev_has_thr
+                                    && item.happened_ms >= deduped[idx].happened_ms)));
+                    if replace {
                         deduped[idx] = item;
                     }
                 } else {
@@ -983,13 +1052,98 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
                 rows.push(MasterVirtualRow::QuietBundle {
                     id,
                     entries: deduped,
+                    dismiss_ids,
                 });
             }
         };
 
-        for entry in entries {
+        // Coalesce active PR alert cards (`CI failed`, `Changes requested`) to at most 1 card per
+        // `(env_id, thread_id, change)` in this band, deduplicating globally by `(repo, number)`.
+        #[derive(Clone)]
+        struct PrAlertGroupAcc {
+            primary: MasterFeedEntry,
+            prs: Vec<(String, String, u64)>,
+            dismiss_ids: Vec<String>,
+        }
+        let mut pr_alert_groups: HashMap<(String, String, crate::app::PrFlipKind), PrAlertGroupAcc> =
+            HashMap::new();
+        let mut pr_alert_last_idx: HashMap<(String, String, crate::app::PrFlipKind), usize> =
+            HashMap::new();
+        let mut seen_pr_global: HashSet<(String, u64)> = HashSet::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if is_quiet_entry(entry) {
+                continue;
+            }
+            if let MasterFeedKind::PrChanged {
+                repository,
+                number,
+                change,
+            } = &entry.kind
+            {
+                let gkey = (
+                    norm_env_id(&entry.env_id),
+                    entry.thread_id.clone(),
+                    *change,
+                );
+                let pr_key = (repository.to_ascii_lowercase(), *number);
+                let acc = pr_alert_groups
+                    .entry(gkey.clone())
+                    .or_insert_with(|| PrAlertGroupAcc {
+                        primary: (*entry).clone(),
+                        prs: Vec::new(),
+                        dismiss_ids: Vec::new(),
+                    });
+                acc.dismiss_ids.push(entry.id.clone());
+                if entry.happened_ms >= acc.primary.happened_ms {
+                    acc.primary = (*entry).clone();
+                }
+                if seen_pr_global.insert(pr_key) {
+                    acc.prs
+                        .push((entry.id.clone(), repository.clone(), *number));
+                }
+                pr_alert_last_idx.insert(gkey, idx);
+            }
+        }
+        for acc in pr_alert_groups.values_mut() {
+            acc.prs.sort_by_key(|(_, _, n)| *n);
+        }
+
+        for (idx, entry) in entries.into_iter().enumerate() {
             if is_quiet_entry(entry) {
                 pending_quiet.push(entry.clone());
+                continue;
+            }
+            if let MasterFeedKind::PrChanged { change, .. } = &entry.kind {
+                let gkey = (
+                    norm_env_id(&entry.env_id),
+                    entry.thread_id.clone(),
+                    *change,
+                );
+                if pr_alert_last_idx.get(&gkey).copied() != Some(idx) {
+                    continue;
+                }
+                let Some(acc) = pr_alert_groups.remove(&gkey) else {
+                    continue;
+                };
+                if acc.prs.is_empty() {
+                    continue;
+                }
+                flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
+                if add_time_sections {
+                    let bucket = time_section_label(acc.primary.happened_ms, now_sec);
+                    if last_time_bucket != Some(bucket) {
+                        last_time_bucket = Some(bucket);
+                        rows.push(MasterVirtualRow::TimeSection {
+                            id: format!("{band_id}/{bucket}"),
+                            label: bucket,
+                        });
+                    }
+                }
+                rows.push(MasterVirtualRow::EventCard {
+                    entry: acc.primary,
+                    grouped_prs: acc.prs,
+                    dismiss_ids: acc.dismiss_ids,
+                });
                 continue;
             }
             flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
@@ -1054,7 +1208,9 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
                 }
             }
             rows.push(MasterVirtualRow::EventCard {
+                dismiss_ids: vec![entry.id.clone()],
                 entry: entry.clone(),
+                grouped_prs: Vec::new(),
             });
         }
         flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
@@ -1157,7 +1313,7 @@ pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for row in build_master_virtual_rows(s) {
         match row {
-            MasterVirtualRow::EventCard { entry } => {
+            MasterVirtualRow::EventCard { entry, .. } => {
                 if s.thread_in_env(&entry.env_id, &entry.thread_id).is_none() {
                     continue;
                 }
@@ -1377,93 +1533,184 @@ fn render_batch_card(
         .child(actions)
 }
 
-/// Renders a folded quiet receipt bundle (deduplicated settled threads & merged PRs) as one calm
-/// expandable line so handled items never flood the stream with bordered boxes.
+/// Renders a folded quiet receipt bundle (deduplicated ready-to-merge PRs, merged PRs, and
+/// settled threads) as one calm expandable line so routine updates never flood HQ with full cards.
 fn render_quiet_bundle(
     s: &AppState,
     bundle_id: &str,
     entries: &[MasterFeedEntry],
+    dismiss_ids: &[String],
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let expanded = s.master_feed.expanded_quiet_bundles.contains(bundle_id);
 
-    let mut labels: Vec<String> = Vec::new();
-    for entry in entries.iter().take(3) {
-        let lbl = match &entry.kind {
-            MasterFeedKind::PrChanged { number, .. } => format!("PR #{number} merged"),
+    let mut ready_nums: Vec<u64> = Vec::new();
+    let mut ready_threads: HashSet<(String, String)> = HashSet::new();
+    let mut merged_nums: Vec<u64> = Vec::new();
+    let mut settled_titles: Vec<String> = Vec::new();
+
+    for entry in entries {
+        match &entry.kind {
+            MasterFeedKind::PrChanged {
+                number,
+                change: crate::app::PrFlipKind::ReadyToMerge,
+                ..
+            } => {
+                ready_nums.push(*number);
+                ready_threads.insert((norm_env_id(&entry.env_id), entry.thread_id.clone()));
+            }
+            MasterFeedKind::PrChanged {
+                number,
+                change: crate::app::PrFlipKind::Merged,
+                ..
+            } => {
+                merged_nums.push(*number);
+            }
             _ => {
                 let t = s
                     .thread_in_env(&entry.env_id, &entry.thread_id)
                     .map(|t| single_line_title(&t.title))
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| "Thread".to_owned());
-                format!("{t} settled")
+                settled_titles.push(t);
             }
-        };
-        labels.push(lbl);
+        }
     }
-    let summary_tail = if entries.len() > 3 {
-        format!("{} +{} more", labels.join(", "), entries.len() - 3)
-    } else {
-        labels.join(", ")
-    };
-    let count_lbl = if entries.len() == 1 {
-        "1 quiet update".to_owned()
-    } else {
-        format!("{} quiet updates", entries.len())
-    };
+
+    let (count_lbl, summary_tail) =
+        if !ready_nums.is_empty() && merged_nums.is_empty() && settled_titles.is_empty() {
+            let n = ready_nums.len();
+            let count = if n == 1 {
+                "1 PR ready to merge".to_owned()
+            } else {
+                format!("{n} PRs ready to merge")
+            };
+            let range = format_pr_numbers(&ready_nums);
+            let tail = if ready_threads.len() == 1
+                && let Some((env, tid)) = ready_threads.iter().next()
+                && let Some(title) = s
+                    .thread_in_env(env, tid)
+                    .map(|t| single_line_title(&t.title))
+                    .filter(|t| !t.is_empty())
+            {
+                format!("{range} · {title}")
+            } else {
+                range
+            };
+            (count, tail)
+        } else if ready_nums.is_empty() && !merged_nums.is_empty() && settled_titles.is_empty() {
+            let n = merged_nums.len();
+            let count = if n == 1 {
+                "1 PR merged".to_owned()
+            } else {
+                format!("{n} PRs merged")
+            };
+            (count, format_pr_numbers(&merged_nums))
+        } else {
+            let count = if entries.len() == 1 {
+                "1 quiet update".to_owned()
+            } else {
+                format!("{} quiet updates", entries.len())
+            };
+            let mut parts: Vec<String> = Vec::new();
+            if !ready_nums.is_empty() {
+                let n = ready_nums.len();
+                let lbl = if n == 1 { "PR ready" } else { "PRs ready" };
+                parts.push(format!("{n} {lbl} ({})", format_pr_numbers(&ready_nums)));
+            }
+            if !merged_nums.is_empty() {
+                let n = merged_nums.len();
+                let lbl = if n == 1 { "PR merged" } else { "PRs merged" };
+                parts.push(format!("{n} {lbl} ({})", format_pr_numbers(&merged_nums)));
+            }
+            for title in settled_titles.iter().take(2) {
+                parts.push(format!("{title} settled"));
+            }
+            if settled_titles.len() > 2 {
+                parts.push(format!("+{} more", settled_titles.len() - 2));
+            }
+            (count, parts.join(", "))
+        };
 
     let toggle_id = bundle_id.to_owned();
+    let d_ids = dismiss_ids.to_vec();
     let header = row()
-        .key(format!("master-quiet-toggle/{bundle_id}"))
-        .role("button")
-        .tab_stop(k)
-        .label(format!("Toggle {count_lbl}"))
         .w_full()
-        .px(10.0)
-        .py(7.0)
-        .gap(7.0)
         .radius(k.radius.sm)
         .center_y()
-        .cursor(Cursor::Pointer)
         .fill(c.layer_01.alpha(0.55))
-        .hover_fill(c.layer_02.alpha(0.7))
         .border(1.0, c.border_weak)
-        .on_press(move |s: &mut AppState| s.master_feed.toggle_quiet_bundle(toggle_id.clone()))
-        .child(icon(&ICON_CHECK, 11.0).color(c.success.fg))
         .child(
-            text(count_lbl)
-                .font(k.ty.small_medium)
-                .color(c.text_base)
-                .nowrap(),
-        )
-        .child(
-            text(format!("· {summary_tail}"))
+            row()
+                .key(format!("master-quiet-toggle/{bundle_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Toggle {count_lbl}"))
                 .grow(1.0)
-                .shrink()
                 .min_w(0.0)
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .truncate(),
+                .px(10.0)
+                .py(7.0)
+                .gap(7.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02.alpha(0.7))
+                .on_press(move |s: &mut AppState| {
+                    s.master_feed.toggle_quiet_bundle(toggle_id.clone());
+                })
+                .child(icon(&ICON_CHECK, 11.0).color(c.success.fg))
+                .child(
+                    text(count_lbl)
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .nowrap(),
+                )
+                .child(
+                    text(format!("· {summary_tail}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    text(if expanded { "Hide" } else { "Show" })
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .nowrap(),
+                )
+                .child(
+                    icon(
+                        if expanded {
+                            &ICON_CHEVRON_UP
+                        } else {
+                            &ICON_CHEVRON_DOWN
+                        },
+                        10.0,
+                    )
+                    .color(c.text_faint),
+                ),
         )
         .child(
-            text(if expanded { "Hide" } else { "Show" })
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .nowrap(),
-        )
-        .child(
-            icon(
-                if expanded {
-                    &ICON_CHEVRON_UP
-                } else {
-                    &ICON_CHEVRON_DOWN
-                },
-                10.0,
-            )
-            .color(c.text_faint),
+            row()
+                .key(format!("master-quiet-dismiss/{bundle_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label("Dismiss quiet updates")
+                .size(24.0, 24.0)
+                .mr(4.0)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState| {
+                    s.dismiss_master_entries(&d_ids);
+                })
+                .child(icon(&ICON_CLOSE, 10.0).color(c.text_faint)),
         );
 
     let mut wrap = col().w_full().gap(4.0).child(header);
@@ -1481,7 +1728,34 @@ fn render_quiet_bundle(
             let thr = s.thread_in_env(&entry.env_id, &entry.thread_id);
             let env_label = s.env_label_for(&entry.env_id);
             let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&entry.env_id);
+            let is_ready_pr = matches!(
+                entry.kind,
+                MasterFeedKind::PrChanged {
+                    change: crate::app::PrFlipKind::ReadyToMerge,
+                    ..
+                }
+            );
             let row_text = match &entry.kind {
+                MasterFeedKind::PrChanged {
+                    repository,
+                    number,
+                    change: crate::app::PrFlipKind::ReadyToMerge,
+                } => {
+                    let pr_title = s
+                        .live_pr_entry(&entry.env_id, repository, *number)
+                        .map(|p| single_line_title(&p.title))
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| {
+                            thr.map(|t| single_line_title(&t.title))
+                                .filter(|t| !t.is_empty())
+                        });
+                    match (pr_title, is_remote) {
+                        (Some(t), true) => format!("PR #{number} · {t} · {env_label}"),
+                        (Some(t), false) => format!("PR #{number} · {t}"),
+                        (None, true) => format!("PR #{number} ready · {repository} · {env_label}"),
+                        (None, false) => format!("PR #{number} ready · {repository}"),
+                    }
+                }
                 MasterFeedKind::PrChanged {
                     repository, number, ..
                 } => {
@@ -1505,22 +1779,48 @@ fn render_quiet_bundle(
             };
             let is_settled = !matches!(entry.kind, MasterFeedKind::PrChanged { .. })
                 && thr.is_some_and(ThreadShell::is_settled);
+            let lead_icon = if is_ready_pr {
+                status_dot(c.success.fg)
+            } else {
+                icon(&ICON_CHECK, 10.5).color(c.text_faint)
+            };
             let mut item_row = row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(icon(&ICON_CHECK, 10.5).color(c.text_faint))
+                .child(lead_icon)
                 .child(
                     text(row_text)
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .font(k.ty.small)
-                        .color(c.text_muted)
+                        .color(if is_ready_pr { c.text_base } else { c.text_muted })
                         .truncate(),
                 )
                 .child(text(age).font(k.ty.small).color(c.text_faint).nowrap());
-            if is_settled {
+            if let MasterFeedKind::PrChanged {
+                repository,
+                number,
+                change: crate::app::PrFlipKind::ReadyToMerge,
+            } = &entry.kind
+            {
+                let o_env = entry.env_id.clone();
+                let o_repo = repository.clone();
+                let o_num = *number;
+                let o_tid = entry.thread_id.clone();
+                item_row = item_row.child(
+                    small_button(
+                        format!("master-quiet-open-pr/{bundle_id}/{}", entry.id),
+                        "Open PR",
+                        ButtonVariant::Ghost,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                    })
+                    .build(k),
+                );
+            } else if is_settled {
                 let u_env = entry.env_id.clone();
                 let u_tid = entry.thread_id.clone();
                 item_row = item_row.child(
@@ -1554,7 +1854,13 @@ fn render_quiet_bundle(
     wrap
 }
 
-fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
+fn render_event_card(
+    s: &AppState,
+    entry: &MasterFeedEntry,
+    grouped_prs: &[(String, String, u64)],
+    dismiss_ids: &[String],
+    k: &Kit,
+) -> El {
     let c = &k.c;
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let age = format_age_bucket(entry.happened_ms, now_sec);
@@ -1563,6 +1869,13 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
     let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&entry.env_id);
     let has_real_thread = thr.is_some();
     let peeked = has_real_thread && is_peeked_thread(s, &entry.env_id, &entry.thread_id);
+    let is_pr_alert = matches!(
+        entry.kind,
+        MasterFeedKind::PrChanged {
+            change: crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested,
+            ..
+        }
+    );
 
     let title = thr
         .map(|t| single_line_title(&t.title))
@@ -1614,36 +1927,44 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
                 )
             }
         }
-        MasterFeedKind::PrChanged { number, change, .. } => (
-            match change {
-                crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested => {
-                    c.warning.fg
-                }
-                _ => c.success.fg,
-            },
-            format!("PR #{number} · {}", change.label()),
-            match change {
-                crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested => {
-                    c.warning.fg
-                }
-                _ => c.success.fg,
-            },
-            match change {
-                crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested => {
-                    c.warning.fg.alpha(0.14)
-                }
-                _ => c.success.fg.alpha(0.14),
-            },
-        ),
+        MasterFeedKind::PrChanged { number, change, .. } => {
+            let badge = if grouped_prs.len() > 1 {
+                format!("{} · {} PRs", change.label(), grouped_prs.len())
+            } else {
+                format!("PR #{number} · {}", change.label())
+            };
+            (
+                match change {
+                    crate::app::PrFlipKind::ChecksFailed
+                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg,
+                    _ => c.success.fg,
+                },
+                badge,
+                match change {
+                    crate::app::PrFlipKind::ChecksFailed
+                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg,
+                    _ => c.success.fg,
+                },
+                match change {
+                    crate::app::PrFlipKind::ChecksFailed
+                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg.alpha(0.14),
+                    _ => c.success.fg.alpha(0.14),
+                },
+            )
+        }
     };
 
-    let excerpt = master_card_preview(s, entry, thr);
+    let excerpt = if is_pr_alert && !grouped_prs.is_empty() {
+        String::new()
+    } else {
+        master_card_preview(s, entry, thr)
+    };
     let diff_stats = has_real_thread
         .then(|| s.thread_diff_stats_in_env(&entry.env_id, &entry.thread_id))
         .flatten();
 
-    // Calm Row 1: dot + bold title + single crisp status badge + optional diff stat + age.
-    let mut header = row()
+    // Calm Row 1 left (clickable to peek): dot + bold title + status badge + optional diff stat.
+    let mut title_row = row()
         .w_full()
         .gap(7.0)
         .center_y()
@@ -1660,7 +1981,7 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
         .child(el().grow(1.0));
 
     if let Some((adds, dels)) = diff_stats {
-        header = header.child(
+        title_row = title_row.child(
             row()
                 .h(18.0)
                 .px(6.0)
@@ -1683,11 +2004,10 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
                 ),
         );
     }
-    header = header.child(text(age).font(k.ty.small).color(c.text_faint).nowrap());
 
-    // Clickable upper card body (title + 2-line preview) opens Peek immediately without interfering
-    // with the action buttons in the footer row below.
-    let mut clickable_top = col().w_full().gap(5.0).child(header);
+    // Clickable upper card body (title + 2-line preview) opens Peek without interfering with the
+    // top-right dismiss button, clickable PR chips, or footer actions.
+    let mut clickable_top = col().grow(1.0).min_w(0.0).gap(5.0).child(title_row);
     if !excerpt.is_empty() {
         clickable_top = clickable_top.child(
             text(excerpt)
@@ -1709,6 +2029,96 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
                 s.master_peek_thread(p_env.clone(), p_tid.clone());
             });
     }
+
+    let d_ids = if dismiss_ids.is_empty() {
+        vec![entry.id.clone()]
+    } else {
+        dismiss_ids.to_vec()
+    };
+    let top_right = row()
+        .gap(4.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(text(age).font(k.ty.small).color(c.text_faint).nowrap())
+        .child(
+            row()
+                .key(format!("master-event-dismiss/{}", entry.id))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Dismiss {title} from HQ"))
+                .size(20.0, 20.0)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState| s.dismiss_master_entries(&d_ids))
+                .child(icon(&ICON_CLOSE, 10.0).color(c.text_faint)),
+        );
+
+    let top_cluster = row()
+        .w_full()
+        .gap(6.0)
+        .items_start()
+        .child(clickable_top)
+        .child(top_right);
+
+    // Compact clickable PR chips for coalesced or single PR alerts (`CI failed` / `Changes requested`).
+    let pr_chips_row = if is_pr_alert && !grouped_prs.is_empty() {
+        let mut chips = row().w_full().gap(6.0).flex_wrap();
+        for (_eid, repo, num) in grouped_prs.iter().take(6) {
+            let live_title = s
+                .live_pr_entry(&entry.env_id, repo, *num)
+                .map(|p| single_line_title(&p.title))
+                .filter(|t| !t.is_empty());
+            let chip_lbl = if grouped_prs.len() == 1
+                && let Some(t) = live_title
+            {
+                format!("PR #{num} · {t}")
+            } else {
+                format!("PR #{num}")
+            };
+            let o_env = entry.env_id.clone();
+            let o_repo = repo.clone();
+            let o_num = *num;
+            let o_tid = entry.thread_id.clone();
+            chips = chips.child(
+                row()
+                    .key(format!("master-event-pr/{}/{num}", entry.id))
+                    .role("button")
+                    .tab_stop(k)
+                    .label(format!("Open PR #{num}"))
+                    .h(22.0)
+                    .px(7.0)
+                    .radius(4.5)
+                    .center_y()
+                    .cursor(Cursor::Pointer)
+                    .fill(c.bg_base)
+                    .hover_fill(c.layer_02)
+                    .border(1.0, c.warning.fg.alpha(0.38))
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                    })
+                    .child(
+                        text(chip_lbl)
+                            .font(k.ty.small.mono())
+                            .color(c.warning.fg)
+                            .truncate(),
+                    ),
+            );
+        }
+        if grouped_prs.len() > 6 {
+            chips = chips.child(
+                text(format!("+{} more", grouped_prs.len() - 6))
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .nowrap(),
+            );
+        }
+        Some(chips)
+    } else {
+        None
+    };
 
     // Quiet metadata line on the left of the footer (repo · PR #N · remote server), avoiding
     // conflicting PR badges on `PrChanged` events.
@@ -1819,8 +2229,17 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
         .px(12.0)
         .py(10.0)
         .gap(5.0)
-        .child(clickable_top)
+        .child(top_cluster)
+        .children(pr_chips_row)
         .child(footer);
+
+    let left_accent = if peeked {
+        Some((3.0, c.bg_accent))
+    } else if is_pr_alert {
+        Some((2.5, c.warning.fg.alpha(0.85)))
+    } else {
+        None
+    };
 
     row()
         .w_full()
@@ -1845,11 +2264,11 @@ fn render_event_card(s: &AppState, entry: &MasterFeedEntry, k: &Kit) -> El {
                 c.border_weak
             },
         )
-        .children(peeked.then(|| {
+        .children(left_accent.map(|(w, fill_col)| {
             el().key(format!("master-event-accent/{}", entry.id))
-                .w(3.0)
+                .w(w)
                 .shrink_by(0.0)
-                .fill(c.bg_accent)
+                .fill(fill_col)
         }))
         .child(inner)
 }
@@ -1944,11 +2363,12 @@ fn render_starter_empty(k: &Kit) -> El {
 /// Virtualized interleaved Master stream (Left column of Option D).
 fn master_virtual_stream(
     s: &AppState,
+    rows: Vec<MasterVirtualRow>,
     feed_w: f32,
     scroll_key: String,
     k: &Kit,
 ) -> El {
-    let rows = Rc::new(build_master_virtual_rows(s));
+    let rows = Rc::new(rows);
     let row_count = rows.len();
     let rows_key = Rc::clone(&rows);
     let rows_build = Rc::clone(&rows);
@@ -2082,10 +2502,16 @@ fn master_virtual_stream(
                         *happened_ms,
                         &k_rc,
                     ),
-                    MasterVirtualRow::EventCard { entry } => render_event_card(st, entry, &k_rc),
-                    MasterVirtualRow::QuietBundle { id, entries } => {
-                        render_quiet_bundle(st, id, entries, &k_rc)
-                    }
+                    MasterVirtualRow::EventCard {
+                        entry,
+                        grouped_prs,
+                        dismiss_ids,
+                    } => render_event_card(st, entry, grouped_prs, dismiss_ids, &k_rc),
+                    MasterVirtualRow::QuietBundle {
+                        id,
+                        entries,
+                        dismiss_ids,
+                    } => render_quiet_bundle(st, id, entries, dismiss_ids, &k_rc),
                 };
                 custom::list_row("master-stream/", &row_key, built)
             },
@@ -3799,6 +4225,15 @@ pub fn master_home_workspace(
         .iter()
         .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
         .count();
+    let stream_rows = build_master_virtual_rows(s);
+    let has_clearable_stream = stream_rows.iter().any(|r| {
+        matches!(
+            r,
+            MasterVirtualRow::EventCard { .. }
+                | MasterVirtualRow::QuietBundle { .. }
+                | MasterVirtualRow::BatchGroup { .. }
+        )
+    });
 
     let composer_inner = col()
         .w_full()
@@ -3826,7 +4261,7 @@ pub fn master_home_workspace(
         .h_full()
         .min_h(0.0)
         .children(master_inline_needs_you_section(s, &slots, needs_count, k))
-        .child(master_virtual_stream(s, content_w, scroll_key, k))
+        .child(master_virtual_stream(s, stream_rows, content_w, scroll_key, k))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);
 
@@ -3848,7 +4283,14 @@ pub fn master_home_workspace(
         .h_full()
         .min_h(0.0)
         .fill(c.bg_base)
-        .child(master_header_bar(s, in_popout, compact_header, needs_count, k))
+        .child(master_header_bar(
+            s,
+            in_popout,
+            compact_header,
+            needs_count,
+            has_clearable_stream,
+            k,
+        ))
         .child(h_hairline(k).key("master-home-header-div"))
         .child(stage)
 }
