@@ -25,6 +25,7 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     assert!(wide.find("sidebar-master-home").is_some());
     assert!(wide.find("master-home-workspace").is_some());
     assert!(wide.find("master-home-header").is_some());
+    assert!(wide.find("master-filter-group").is_none());
     assert!(wide.find("master-home-stage-root").is_some());
     assert!(wide.find("master-sheet-stack").is_none());
     assert!(wide.find("master-header-new-work").is_some());

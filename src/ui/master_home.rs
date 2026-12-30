@@ -23,8 +23,7 @@ use crate::app::{
     AppState, AttentionItem, AttentionKind, HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState,
     HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY,
     MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
-    MasterSheetKind, MasterSheetLayer, MasterStreamFilter, NeedsYouSlot,
-    master_feed::norm_env_id,
+    MasterSheetKind, MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
 };
 use crate::protocol::{ThreadShell, TimelineItem, plain_user_message_text, single_line_title};
 use crate::ui::composer::flush_textarea_kit;
@@ -38,7 +37,6 @@ use crate::ui::theme::{
 };
 use crate::ui::timeline;
 
-const COMPACT_HEADER_W: f32 = 760.0;
 const STREAM_MAX_W: f32 = 840.0;
 const ROW_LEAD_GUTTER_W: f32 = 12.0;
 const ROW_LEAD_GAP: f32 = 6.0;
@@ -383,7 +381,6 @@ fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit) -> El {
 fn master_header_bar(
     s: &AppState,
     in_popout: bool,
-    compact: bool,
     show_live_chips: bool,
     needs_count: usize,
     live: &[HqLiveItem],
@@ -392,7 +389,6 @@ fn master_header_bar(
     let c = &k.c;
     let home_env = s.home_master_env_id();
     let home_label = s.env_label_for(&home_env);
-    let filter = s.master_feed.filter;
     let is_busy = s.is_master_busy();
     let working_count = live.len();
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
@@ -507,19 +503,16 @@ fn master_header_bar(
             .color(c.text_faint),
         );
 
-    // Ambient Needs You pill
-    let needs_pill = row()
+    // Ambient Needs You pill (status indicator when clear; closes open sheets to reveal inline
+    // Needs You cards when attention items are waiting).
+    let mut needs_pill = row()
         .key("master-ambient-needs")
-        .role("button")
-        .tab_stop(k)
-        .label(format!("{needs_count} need you"))
         .h(24.0)
         .px(8.0)
         .gap(5.0)
         .radius(12.0)
         .center_y()
         .shrink_by(0.0)
-        .cursor(Cursor::Pointer)
         .fill(if needs_count > 0 {
             c.warning.fg.alpha(0.14)
         } else {
@@ -533,16 +526,6 @@ fn master_header_bar(
                 c.border_weak
             },
         )
-        .on_press(|s: &mut AppState, tx: &mut Tx| {
-            tx.instant();
-            s.close_all_master_sheets();
-            s.master_set_filter(if s.master_feed.filter == MasterStreamFilter::Actionable {
-                MasterStreamFilter::All
-            } else {
-                MasterStreamFilter::Actionable
-            });
-            s.focus_active_master_composer_in_window(tx);
-        })
         .child(status_dot(if needs_count > 0 {
             c.warning.fg
         } else {
@@ -562,51 +545,17 @@ fn master_header_bar(
             })
             .nowrap(),
         );
-
-    let filter_btn = |key: &'static str, lbl: &'static str, f: MasterStreamFilter| {
-        let active = filter == f;
-        row()
-            .key(key)
+    if needs_count > 0 {
+        needs_pill = needs_pill
             .role("button")
             .tab_stop(k)
-            .label(lbl)
-            .h(22.0)
-            .px(7.0)
-            .radius(5.0)
-            .center()
-            .shrink_by(0.0)
+            .label(format!("{needs_count} need you"))
             .cursor(Cursor::Pointer)
-            .fill(if active { c.layer_03 } else { Color::TRANSPARENT })
-            .hover_fill(if active { c.layer_03 } else { c.layer_02 })
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                tx.instant();
-                s.master_set_filter(f);
-            })
-            .child(
-                text(lbl)
-                    .font(k.ty.small_medium)
-                    .color(if active { c.text_strong } else { c.text_muted })
-                    .nowrap(),
-            )
-    };
-
-    let filters = row()
-        .key("master-filter-group")
-        .px(2.0)
-        .py(2.0)
-        .gap(2.0)
-        .radius(7.0)
-        .center_y()
-        .shrink_by(0.0)
-        .fill(c.bg_base)
-        .border(1.0, c.border_weak)
-        .child(filter_btn("master-filter-all", "All", MasterStreamFilter::All))
-        .child(filter_btn(
-            "master-filter-actionable",
-            "Actionable",
-            MasterStreamFilter::Actionable,
-        ))
-        .child(filter_btn("master-filter-chat", "Chat", MasterStreamFilter::Chat));
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.close_all_master_sheets();
+                s.focus_active_master_composer_in_window(tx);
+            });
+    }
 
     let new_work_btn =
         small_button("master-header-new-work", "+ New work", ButtonVariant::Outline)
@@ -713,12 +662,7 @@ fn master_header_bar(
         }
     }
 
-    bar = bar.child(needs_pill).child(el().grow(1.0));
-
-    if !compact {
-        bar = bar.child(filters);
-    }
-    bar = bar.child(new_work_btn);
+    bar = bar.child(needs_pill).child(el().grow(1.0)).child(new_work_btn);
     if !in_popout {
         bar = bar.child(
             small_button("master-home-popout", "Float", ButtonVariant::Ghost)
@@ -858,12 +802,10 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
 
 /// Converts the unified `HqProjection` into virtualized hairline rows for `master_virtual_stream`.
 fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<MasterVirtualRow> {
-    let filter = s.master_feed.filter;
-    let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let mut rows = Vec::new();
 
-    if show_events && let Some(notice) = s.recaps.notice.as_ref() {
+    if let Some(notice) = s.recaps.notice.as_ref() {
         let kind_lbl = if notice.weekly { "Weekly & daily" } else { "Daily" };
         let headline = if notice.threads > 0 {
             format!(
@@ -884,9 +826,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
 
     for band in &proj.bands {
         if let Some(ref span) = band.turn {
-            let folded = filter != MasterStreamFilter::Chat
-                && !span.is_last
-                && !s.master_feed.expanded_turns.contains(&span.id);
+            let folded = !span.is_last && !s.master_feed.expanded_turns.contains(&span.id);
             rows.push(MasterVirtualRow::MasterTurn {
                 span: span.clone(),
                 folded,
@@ -2543,8 +2483,7 @@ fn master_virtual_stream(
                         col().w_full().py(4.0).child(render_starter_empty(&k_rc))
                     }
                     MasterVirtualRow::MasterTurn { span, folded } => {
-                        let can_fold = !span.is_last
-                            && st.master_feed.filter != MasterStreamFilter::Chat;
+                        let can_fold = !span.is_last;
                         if can_fold {
                             let mut turn_row = col()
                                 .w_full()
@@ -4647,7 +4586,6 @@ pub fn master_home_workspace(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let compact_header = stage_w < COMPACT_HEADER_W;
     let content_w = (stage_w - 32.0).clamp(240.0, STREAM_MAX_W);
     let scroll_key = if in_popout {
         MASTER_POPOUT_SCROLL_KEY.to_owned()
@@ -4733,7 +4671,6 @@ pub fn master_home_workspace(
         .child(master_header_bar(
             s,
             in_popout,
-            compact_header,
             show_live_chips,
             needs_count,
             &proj.live,

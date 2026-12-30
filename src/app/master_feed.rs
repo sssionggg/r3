@@ -43,14 +43,6 @@ pub(crate) fn norm_env_id(env_id: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MasterStreamFilter {
-    #[default]
-    All,
-    Actionable,
-    Chat,
-}
-
 #[derive(Clone, Debug)]
 pub enum NeedsYouSlot {
     Live(AttentionItem),
@@ -472,7 +464,6 @@ pub struct HqProjection {
 /// focusing another server).
 pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
-    pub filter: MasterStreamFilter,
     /// Stack of Slide-Over Sheets pulled in from the right on top of Master (empty = base Master).
     pub sheet_stack: Vec<MasterSheetLayer>,
     /// Whether the right-hand Thread Details card is shown on stacked HQ Slide-Over Sheets
@@ -487,8 +478,8 @@ pub struct MasterFeedState {
     /// Expanded unified receipt drawers keyed by stable band ID (`"pre"`, `"tail"`, or turn ID).
     pub expanded_receipt_bands: HashSet<String>,
     /// Older HQ chat turns explicitly expanded by the user from their default 1-line summary bar.
-    /// All turns except the latest collapse by default in `All` / `Actionable` so the stream stays
-    /// focused while keeping the latest turn full.
+    /// All turns except the latest collapse by default so the stream stays focused while keeping
+    /// the latest turn full.
     pub expanded_turns: HashSet<String>,
     /// Currently hovered thread row `(env_id, thread_id)` for hover-revealed action dock.
     pub hovered_row_key: Option<(String, String)>,
@@ -547,7 +538,6 @@ impl Default for MasterFeedState {
     fn default() -> Self {
         Self {
             entries: TrackedVec::default(),
-            filter: MasterStreamFilter::All,
             sheet_stack: Vec::new(),
             sheet_details_open: true,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
@@ -2306,9 +2296,6 @@ impl AppState {
     pub fn project_hq_stream(&self) -> HqProjection {
         const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
 
-        let filter = self.master_feed.filter;
-        let show_chat = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Chat);
-        let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
         let now_ms = self.adjusted_epoch_ms();
 
         let working = self.master_working_threads();
@@ -2366,7 +2353,7 @@ impl AppState {
         }
 
         let mut raw_spans: Vec<(usize, usize, String, Option<i64>, bool)> = Vec::new();
-        if show_chat && home_tid.is_some() && !master_items.is_empty() {
+        if home_tid.is_some() && !master_items.is_empty() {
             let mut start = 0usize;
             let mut current_id = master_items[0].id().to_owned();
             for (idx, item) in master_items.iter().enumerate() {
@@ -2429,234 +2416,228 @@ impl AppState {
         let mut thread_accs: HashMap<(String, String), ThreadAcc> = HashMap::new();
         let mut raw_receipts: Vec<(HqReceiptItem, Option<String>, bool)> = Vec::new();
 
-        if show_events {
-            for e in self.master_feed.entries.iter() {
-                if !e.is_active() {
-                    continue;
-                }
-                let env = norm_env_id(&e.env_id);
-                if matches!(e.kind, MasterFeedKind::PrChanged { .. })
-                    && (e.is_unlinked_pr()
-                        || self.thread_in_env(&env, &e.thread_id).is_none()
-                        || self.is_pr_entry_stale(e))
-                {
-                    continue;
-                }
+        for e in self.master_feed.entries.iter() {
+            if !e.is_active() {
+                continue;
+            }
+            let env = norm_env_id(&e.env_id);
+            if matches!(e.kind, MasterFeedKind::PrChanged { .. })
+                && (e.is_unlinked_pr()
+                    || self.thread_in_env(&env, &e.thread_id).is_none()
+                    || self.is_pr_entry_stale(e))
+            {
+                continue;
+            }
 
-                // 1. Merged PRs always go to band receipts.
-                if let MasterFeedKind::PrChanged {
-                    repository,
-                    number,
-                    change: PrFlipKind::Merged,
-                } = &e.kind
-                {
-                    if filter != MasterStreamFilter::Actionable {
-                        raw_receipts.push((
-                            HqReceiptItem {
-                                entry_id: e.id.clone(),
-                                env_id: env,
-                                thread_id: e.thread_id.clone(),
-                                happened_ms: e.happened_ms,
-                                merged_pr: Some((repository.clone(), *number)),
-                            },
-                            e.after_master_msg_id.clone(),
-                            e.id.starts_with("seed/"),
-                        ));
-                    }
-                    continue;
-                }
+            // 1. Merged PRs always go to band receipts.
+            if let MasterFeedKind::PrChanged {
+                repository,
+                number,
+                change: PrFlipKind::Merged,
+            } = &e.kind
+            {
+                raw_receipts.push((
+                    HqReceiptItem {
+                        entry_id: e.id.clone(),
+                        env_id: env,
+                        thread_id: e.thread_id.clone(),
+                        happened_ms: e.happened_ms,
+                        merged_pr: Some((repository.clone(), *number)),
+                    },
+                    e.after_master_msg_id.clone(),
+                    e.id.starts_with("seed/"),
+                ));
+                continue;
+            }
 
-                let Some(thr) = self.thread_in_env(&env, &e.thread_id) else {
-                    continue;
-                };
-                if thr.deleted_at.is_some() || thr.is_snoozed() {
-                    continue;
-                }
+            let Some(thr) = self.thread_in_env(&env, &e.thread_id) else {
+                continue;
+            };
+            if thr.deleted_at.is_some() || thr.is_snoozed() {
+                continue;
+            }
 
-                // 2. Settled / archived threads always go to band receipts.
-                if thr.is_settled() || thr.is_archived() {
-                    if filter != MasterStreamFilter::Actionable {
-                        raw_receipts.push((
-                            HqReceiptItem {
-                                entry_id: e.id.clone(),
-                                env_id: env,
-                                thread_id: e.thread_id.clone(),
-                                happened_ms: e.happened_ms,
-                                merged_pr: None,
-                            },
-                            e.after_master_msg_id.clone(),
-                            e.id.starts_with("seed/"),
-                        ));
-                    }
-                    continue;
-                }
+            // 2. Settled / archived threads always go to band receipts.
+            if thr.is_settled() || thr.is_archived() {
+                raw_receipts.push((
+                    HqReceiptItem {
+                        entry_id: e.id.clone(),
+                        env_id: env,
+                        thread_id: e.thread_id.clone(),
+                        happened_ms: e.happened_ms,
+                        merged_pr: None,
+                    },
+                    e.after_master_msg_id.clone(),
+                    e.id.starts_with("seed/"),
+                ));
+                continue;
+            }
 
-                // 3. Active thread row consolidation (1 Thread = 1 Row). Threads already in the
-                //    feed that start running again stay in place with `is_running: true` so the
-                //    layout never jumps by yanking/re-inserting rows mid-session.
-                let is_ready_only = matches!(
-                    e.kind,
-                    MasterFeedKind::PrChanged {
-                        change: PrFlipKind::ReadyToMerge,
-                        ..
-                    }
-                );
-                let is_seed = e.id.starts_with("seed/");
-                let key = (env.clone(), e.thread_id.clone());
-                let acc = thread_accs.entry(key).or_insert_with(|| ThreadAcc {
-                    env_id: env.clone(),
-                    thread_id: e.thread_id.clone(),
-                    pr_flips: Vec::new(),
-                    finish_count: 0,
-                    sort_ms: e.happened_ms,
-                    has_meaningful_ts: !is_ready_only,
-                    anchor: e.after_master_msg_id.clone(),
-                    is_seeded: is_seed,
-                    primary_entry_id: e.id.clone(),
-                    entry_ids: Vec::new(),
-                    batch_group_id: None,
-                    batch_group_name: None,
-                });
-                acc.entry_ids.push(e.id.clone());
-                if !is_seed {
-                    acc.is_seeded = false;
+            // 3. Active thread row consolidation (1 Thread = 1 Row). Threads already in the
+            //    feed that start running again stay in place with `is_running: true` so the
+            //    layout never jumps by yanking/re-inserting rows mid-session.
+            let is_ready_only = matches!(
+                e.kind,
+                MasterFeedKind::PrChanged {
+                    change: PrFlipKind::ReadyToMerge,
+                    ..
                 }
-                // Only meaningful events (runs, failures, plans, PR alerts) move a row's timestamp/
-                // band; ReadyToMerge updates the existing row in place without yanking it.
-                if !is_ready_only {
-                    if !acc.has_meaningful_ts || e.happened_ms >= acc.sort_ms {
-                        acc.sort_ms = e.happened_ms;
-                        acc.anchor = e.after_master_msg_id.clone();
-                        acc.primary_entry_id = e.id.clone();
-                    }
-                    acc.has_meaningful_ts = true;
-                } else if !acc.has_meaningful_ts && e.happened_ms >= acc.sort_ms {
+            );
+            let is_seed = e.id.starts_with("seed/");
+            let key = (env.clone(), e.thread_id.clone());
+            let acc = thread_accs.entry(key).or_insert_with(|| ThreadAcc {
+                env_id: env.clone(),
+                thread_id: e.thread_id.clone(),
+                pr_flips: Vec::new(),
+                finish_count: 0,
+                sort_ms: e.happened_ms,
+                has_meaningful_ts: !is_ready_only,
+                anchor: e.after_master_msg_id.clone(),
+                is_seeded: is_seed,
+                primary_entry_id: e.id.clone(),
+                entry_ids: Vec::new(),
+                batch_group_id: None,
+                batch_group_name: None,
+            });
+            acc.entry_ids.push(e.id.clone());
+            if !is_seed {
+                acc.is_seeded = false;
+            }
+            // Only meaningful events (runs, failures, plans, PR alerts) move a row's timestamp/
+            // band; ReadyToMerge updates the existing row in place without yanking it.
+            if !is_ready_only {
+                if !acc.has_meaningful_ts || e.happened_ms >= acc.sort_ms {
                     acc.sort_ms = e.happened_ms;
                     acc.anchor = e.after_master_msg_id.clone();
                     acc.primary_entry_id = e.id.clone();
                 }
-
-                match &e.kind {
-                    MasterFeedKind::Finished { count, .. } => {
-                        acc.finish_count = acc.finish_count.max(*count);
-                    }
-                    MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {}
-                    MasterFeedKind::Launched {
-                        batch_id: Some(_),
-                        group_id: Some(gid),
-                        group_name,
-                    } => {
-                        acc.batch_group_id = Some(gid.clone());
-                        if acc.batch_group_name.is_none() {
-                            acc.batch_group_name = group_name.clone();
-                        }
-                    }
-                    MasterFeedKind::Launched { .. } => {}
-                    MasterFeedKind::PrChanged {
-                        repository,
-                        number,
-                        change,
-                    } => {
-                        acc.pr_flips.push((repository.clone(), *number, *change));
-                    }
-                }
+                acc.has_meaningful_ts = true;
+            } else if !acc.has_meaningful_ts && e.happened_ms >= acc.sort_ms {
+                acc.sort_ms = e.happened_ms;
+                acc.anchor = e.after_master_msg_id.clone();
+                acc.primary_entry_id = e.id.clone();
             }
 
-            // Reconcile live inbox shells against the journal so HQ and the sidebar never drift:
-            // any active inbox thread currently showing `✓ Done` (unread completion), `Plan ready`,
-            // or `Failed` that lacks an active journal entry (e.g., created on another device,
-            // finished during sleep/reconnect, marked unread, or past startup limits) always
-            // surfaces in HQ unless the user explicitly hid this exact completion.
-            let is_dismissed_for = |env: &str, thr: &ThreadShell, completed_ms: i64| -> bool {
-                if super::read_state::is_marked_unread(thr) {
+            match &e.kind {
+                MasterFeedKind::Finished { count, .. } => {
+                    acc.finish_count = acc.finish_count.max(*count);
+                }
+                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {}
+                MasterFeedKind::Launched {
+                    batch_id: Some(_),
+                    group_id: Some(gid),
+                    group_name,
+                } => {
+                    acc.batch_group_id = Some(gid.clone());
+                    if acc.batch_group_name.is_none() {
+                        acc.batch_group_name = group_name.clone();
+                    }
+                }
+                MasterFeedKind::Launched { .. } => {}
+                MasterFeedKind::PrChanged {
+                    repository,
+                    number,
+                    change,
+                } => {
+                    acc.pr_flips.push((repository.clone(), *number, *change));
+                }
+            }
+        }
+
+        // Reconcile live inbox shells against the journal so HQ and the sidebar never drift:
+        // any active inbox thread currently showing `✓ Done` (unread completion), `Plan ready`,
+        // or `Failed` that lacks an active journal entry (e.g., created on another device,
+        // finished during sleep/reconnect, marked unread, or past startup limits) always
+        // surfaces in HQ unless the user explicitly hid this exact completion.
+        let is_dismissed_for = |env: &str, thr: &ThreadShell, completed_ms: i64| -> bool {
+            if super::read_state::is_marked_unread(thr) {
+                return false;
+            }
+            let run_id = thr.latest_run_id.as_deref();
+            self.master_feed.entries.iter().any(|e| {
+                if !e.dismissed || e.env_id != env || e.thread_id != thr.id {
                     return false;
                 }
-                let run_id = thr.latest_run_id.as_deref();
-                self.master_feed.entries.iter().any(|e| {
-                    if !e.dismissed || e.env_id != env || e.thread_id != thr.id {
-                        return false;
-                    }
-                    match &e.kind {
-                        MasterFeedKind::Finished { run_id: entry_run, .. }
-                        | MasterFeedKind::Failed { run_id: entry_run }
-                        | MasterFeedKind::PlanReady { run_id: entry_run } => {
-                            if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
-                                er == tr
-                            } else {
-                                e.happened_ms >= completed_ms
-                            }
+                match &e.kind {
+                    MasterFeedKind::Finished { run_id: entry_run, .. }
+                    | MasterFeedKind::Failed { run_id: entry_run }
+                    | MasterFeedKind::PlanReady { run_id: entry_run } => {
+                        if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
+                            er == tr
+                        } else {
+                            e.happened_ms >= completed_ms
                         }
-                        _ => false,
                     }
-                })
-            };
+                    _ => false,
+                }
+            })
+        };
 
-            let focused_env_norm = norm_env_id(&self.environment.environment_id);
-            let mut reconcile_thread = |env: &str, thr: &ThreadShell, is_unread_live: bool| {
-                if thr.deleted_at.is_some()
-                    || !thr.is_listed()
-                    || !thr.is_in_inbox()
-                    || thr.is_settled()
-                    || thr.is_archived()
-                    || thr.is_snoozed()
-                    || self.is_master_on(env, &thr.id)
-                    || thr.is_waiting_on_user()
-                    || self.draft_threads.contains(&thr.id)
-                {
-                    return;
-                }
-                let key = (env.to_owned(), thr.id.clone());
-                if thread_accs.contains_key(&key) {
-                    return;
-                }
-                let is_actionable = thr.has_actionable_plan()
-                    || (thr.needs_attention() && !thr.is_busy());
-                let completed_at = thr
-                    .latest_result_completed_at()
-                    .or(thr.latest_run_completed_at.as_deref());
-                if !is_actionable && !(is_unread_live && completed_at.is_some()) {
-                    return;
-                }
-                let completed_ms = completed_at
-                    .and_then(parse_iso8601_utc_ms)
-                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
-                    .unwrap_or(now_ms);
-                if is_dismissed_for(env, thr, completed_ms) {
-                    return;
-                }
-                let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
-                thread_accs.insert(
-                    key,
-                    ThreadAcc {
-                        env_id: env.to_owned(),
-                        thread_id: thr.id.clone(),
-                        pr_flips: Vec::new(),
-                        finish_count: 1,
-                        sort_ms: completed_ms,
-                        has_meaningful_ts: true,
-                        anchor: None,
-                        is_seeded: true,
-                        primary_entry_id: live_id.clone(),
-                        entry_ids: vec![live_id],
-                        batch_group_id: None,
-                        batch_group_name: None,
-                    },
-                );
-            };
-
-            for thr in self.threads.iter() {
-                let unread = self.is_thread_unread(thr);
-                reconcile_thread(&focused_env_norm, thr, unread);
+        let focused_env_norm = norm_env_id(&self.environment.environment_id);
+        let mut reconcile_thread = |env: &str, thr: &ThreadShell, is_unread_live: bool| {
+            if thr.deleted_at.is_some()
+                || !thr.is_listed()
+                || !thr.is_in_inbox()
+                || thr.is_settled()
+                || thr.is_archived()
+                || thr.is_snoozed()
+                || self.is_master_on(env, &thr.id)
+                || thr.is_waiting_on_user()
+                || self.draft_threads.contains(&thr.id)
+            {
+                return;
             }
-            for other in self.other_servers.list() {
-                if other.reach != Reach::Live {
-                    continue;
-                }
-                let env = norm_env_id(&other.id);
-                for thr in other.threads.iter() {
-                    let unread = self.is_unseen_elsewhere(other, thr);
-                    reconcile_thread(&env, thr, unread);
-                }
+            let key = (env.to_owned(), thr.id.clone());
+            if thread_accs.contains_key(&key) {
+                return;
+            }
+            let is_actionable = thr.has_actionable_plan()
+                || (thr.needs_attention() && !thr.is_busy());
+            let completed_at = thr
+                .latest_result_completed_at()
+                .or(thr.latest_run_completed_at.as_deref());
+            if !is_actionable && !(is_unread_live && completed_at.is_some()) {
+                return;
+            }
+            let completed_ms = completed_at
+                .and_then(parse_iso8601_utc_ms)
+                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                .unwrap_or(now_ms);
+            if is_dismissed_for(env, thr, completed_ms) {
+                return;
+            }
+            let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
+            thread_accs.insert(
+                key,
+                ThreadAcc {
+                    env_id: env.to_owned(),
+                    thread_id: thr.id.clone(),
+                    pr_flips: Vec::new(),
+                    finish_count: 1,
+                    sort_ms: completed_ms,
+                    has_meaningful_ts: true,
+                    anchor: None,
+                    is_seeded: true,
+                    primary_entry_id: live_id.clone(),
+                    entry_ids: vec![live_id],
+                    batch_group_id: None,
+                    batch_group_name: None,
+                },
+            );
+        };
+
+        for thr in self.threads.iter() {
+            let unread = self.is_thread_unread(thr);
+            reconcile_thread(&focused_env_norm, thr, unread);
+        }
+        for other in self.other_servers.list() {
+            if other.reach != Reach::Live {
+                continue;
+            }
+            let env = norm_env_id(&other.id);
+            for thr in other.threads.iter() {
+                let unread = self.is_unseen_elsewhere(other, thr);
+                reconcile_thread(&env, thr, unread);
             }
         }
 
@@ -2704,12 +2685,6 @@ impl AppState {
                 batch_group_id: acc.batch_group_id,
                 batch_group_name: acc.batch_group_name,
             };
-            if filter == MasterStreamFilter::Actionable
-                && row.level == HqRowLevel::Read
-                && !row.has_ready_pr()
-            {
-                continue;
-            }
             all_rows.push(row);
         }
 
@@ -3487,11 +3462,6 @@ impl AppState {
         } else {
             self.close_all_master_sheets();
         }
-    }
-
-    pub fn master_set_filter(&mut self, filter: MasterStreamFilter) {
-        self.master_feed.filter = filter;
-        self.master_feed.bump();
     }
 
     /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).

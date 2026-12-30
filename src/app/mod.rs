@@ -85,7 +85,7 @@ pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use master_feed::{
     HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
     HqRowLevel, HqThreadRow, HqTurnSpan, MasterComposerMode, MasterFeedEntry, MasterFeedKind,
-    MasterFeedState, MasterLaunchDraft, MasterSheetKind, MasterSheetLayer, MasterStreamFilter,
+    MasterFeedState, MasterLaunchDraft, MasterSheetKind, MasterSheetLayer,
     MasterStreamRef, NeedsYouSlot,
 };
 #[cfg(test)]
