@@ -95,6 +95,55 @@ fn tool_activity_icon(kind: &ToolActivityKind) -> &'static Icon {
     }
 }
 
+pub(super) fn image_loading_placeholder(
+    key: String,
+    title: String,
+    w: f32,
+    h: f32,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    col()
+        .key(key)
+        .size(w, h)
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(10.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .clip_rounded(10.0)
+        .center()
+        .child(loading_spinner(14.0, c.text_muted))
+        .child(
+            text(title)
+                .max_w((w - 24.0).max(40.0))
+                .font(meta_font(k))
+                .color(c.text_faint)
+                .truncate(),
+        )
+}
+
+/// Reserved height for a lazy `FileChange` preview well before `TurnItemLoaded` arrives (or while
+/// re-fetching after LRU eviction), matching the 24-line preview cap + optional footer bar so
+/// async diff arrival does not jolt rows below it mid-scroll.
+fn reserved_file_change_shape(
+    s: &AppState,
+    id: &str,
+    additions: usize,
+    deletions: usize,
+) -> Option<(usize, bool)> {
+    if let Some(cached) = s.item_details.diff_preview_shape(id) {
+        return (cached.0 > 0).then_some(cached);
+    }
+    let changed = additions.saturating_add(deletions);
+    if changed == 0 {
+        return None;
+    }
+    let shown = changed.min(DIFF_PREVIEW_SHOWN_LINES);
+    Some((shown, changed > DIFF_PREVIEW_SHOWN_LINES))
+}
+
 pub(super) fn lightbox_image_tile(
     key: String,
     open_key: String,
@@ -1613,19 +1662,51 @@ pub(super) fn render_timeline_item_content(
                         ),
                     );
                 }
-            } else if let Some(detail) = s.item_details.get(id) {
-                match &detail.status {
-                    DetailStatus::Failed(error) => {
+            } else {
+                let status = s.item_details.get(id).map(|d| &d.status);
+                match status {
+                    Some(DetailStatus::Failed(error)) => {
                         card = card
                             .child(h_hairline(k))
                             .child(detail_failed("Couldn’t load the change.", error, id, k));
                     }
-                    DetailStatus::Loading => {
-                        card = card
-                            .child(h_hairline(k))
-                            .child(disclosure_note("Loading the change…", k));
+                    Some(DetailStatus::Loading) => {
+                        let reserved = diff_from
+                            .as_ref()
+                            .and_then(|_| reserved_file_change_shape(s, id, *additions, *deletions));
+                        if let Some((est_lines, est_more)) = reserved {
+                            let line_h = mono_small(k).line_height + 1.0;
+                            let well_h = 16.0 + (est_lines as f32) * line_h;
+                            card = card.child(h_hairline(k)).child(
+                                disclosure_well(k)
+                                    .min_h(well_h)
+                                    .child(disclosure_note("Loading the change…", k)),
+                            );
+                            if est_more {
+                                card = card.child(h_hairline(k)).child(disclosure_bar(30.0));
+                            }
+                        } else {
+                            card = card
+                                .child(h_hairline(k))
+                                .child(disclosure_note("Loading the change…", k));
+                        }
                     }
-                    DetailStatus::Unasked | DetailStatus::Live | DetailStatus::Loaded => {}
+                    None | Some(DetailStatus::Unasked) => {
+                        if diff_from.is_some()
+                            && let Some((est_lines, est_more)) =
+                                reserved_file_change_shape(s, id, *additions, *deletions)
+                        {
+                            let line_h = mono_small(k).line_height + 1.0;
+                            let well_h = 16.0 + (est_lines as f32) * line_h;
+                            card = card
+                                .child(h_hairline(k))
+                                .child(disclosure_well(k).min_h(well_h));
+                            if est_more {
+                                card = card.child(h_hairline(k)).child(disclosure_bar(30.0));
+                            }
+                        }
+                    }
+                    Some(DetailStatus::Live | DetailStatus::Loaded) => {}
                 }
             }
             let mut card =
@@ -1690,9 +1771,6 @@ pub(super) fn render_timeline_item_content(
             let mut block = col().key(format!("item/{id}")).w_full().gap(6.0).child(row_el);
             if let Some(path) = viewed_image_path.as_deref()
                 && let Some(tid) = owner.as_deref().or(s.selected_thread.as_deref())
-                && let Some(img) = s
-                    .attachment_previews
-                    .get(&AppState::media_preview_key(tid, path))
             {
                 let open_key = AppState::media_preview_key(tid, path);
                 let open_name = std::path::Path::new(path)
@@ -1700,18 +1778,31 @@ pub(super) fn render_timeline_item_content(
                     .and_then(|n| n.to_str())
                     .unwrap_or(path)
                     .to_owned();
-                block = block.child(
-                    lightbox_image_tile(
-                        format!("tool-img/{id}"),
-                        open_key,
-                        open_name,
-                        img,
-                        280.0,
-                        176.0,
-                        k,
-                    )
-                    .ml(TEXT_INSET + LEAD_W + LEAD_GAP),
-                );
+                if let Some(img) = s.attachment_previews.get(&open_key) {
+                    block = block.child(
+                        lightbox_image_tile(
+                            format!("tool-img/{id}"),
+                            open_key,
+                            open_name,
+                            img,
+                            280.0,
+                            176.0,
+                            k,
+                        )
+                        .ml(TEXT_INSET + LEAD_W + LEAD_GAP),
+                    );
+                } else if s.requested_asset_previews.contains(&open_key) {
+                    block = block.child(
+                        image_loading_placeholder(
+                            format!("tool-img/{id}"),
+                            open_name,
+                            280.0,
+                            176.0,
+                            k,
+                        )
+                        .ml(TEXT_INSET + LEAD_W + LEAD_GAP),
+                    );
+                }
             }
             block
         }
@@ -1830,12 +1921,12 @@ pub(super) fn render_timeline_item_content(
                             .build(k),
                         )
                 } else {
-                    html_placeholder(frame_h.min(220.0), is_loaded)
+                    html_placeholder(frame_h.max(120.0), is_loaded)
                         .key(format!("html-webview/{attachment_id}"))
                         .native_view(&v.slot)
                 }
             } else {
-                html_placeholder(120.0, false)
+                html_placeholder(frame_h.max(120.0), false)
             };
 
             col()
@@ -3320,17 +3411,19 @@ pub(super) fn render_active_work_summary_group(
     if !expanded
         && let Some(tid) = feed.thread_id().or(s.selected_thread.as_deref())
     {
-        let mut read_imgs: Vec<(&str, &rune::Image)> = Vec::new();
+        let mut read_imgs: Vec<(&str, Option<&rune::Image>)> = Vec::new();
         for item in group_items {
             if let TimelineItem::ToolCall {
                 viewed_image_path: Some(path),
                 ..
             } = item
-                && let Some(img) = s
-                    .attachment_previews
-                    .get(&AppState::media_preview_key(tid, path))
             {
-                read_imgs.push((path.as_str(), img));
+                let key = AppState::media_preview_key(tid, path);
+                if let Some(img) = s.attachment_previews.get(&key) {
+                    read_imgs.push((path.as_str(), Some(img)));
+                } else if s.requested_asset_previews.contains(&key) {
+                    read_imgs.push((path.as_str(), None));
+                }
             }
         }
         if !read_imgs.is_empty() {
@@ -3343,15 +3436,25 @@ pub(super) fn render_active_work_summary_group(
                     .and_then(|n| n.to_str())
                     .unwrap_or(path)
                     .to_owned();
-                img_stack = img_stack.child(lightbox_image_tile(
-                    format!("read-img/{group_id}/{idx}"),
-                    open_key,
-                    open_name,
-                    img,
-                    320.0,
-                    200.0,
-                    k,
-                ));
+                let tile = match img {
+                    Some(img) => lightbox_image_tile(
+                        format!("read-img/{group_id}/{idx}"),
+                        open_key,
+                        open_name,
+                        img,
+                        320.0,
+                        200.0,
+                        k,
+                    ),
+                    None => image_loading_placeholder(
+                        format!("read-img/{group_id}/{idx}"),
+                        open_name,
+                        320.0,
+                        200.0,
+                        k,
+                    ),
+                };
+                img_stack = img_stack.child(tile);
             }
             section = section.child(img_stack);
         }

@@ -71,11 +71,37 @@ impl ItemDetail {
 pub struct ItemDetails {
     by_item: crate::tracked::TrackedMap<String, ItemDetail>,
     order: VecDeque<String>,
+    /// Last known `(shown_preview_lines, has_more)` per diff item, retained across payload
+    /// eviction so scrolling back to an evicted `FileChange` reserves its exact card height.
+    preview_shapes: std::collections::HashMap<String, (u16, bool)>,
+    preview_shape_order: VecDeque<String>,
 }
+
+const MAX_PREVIEW_SHAPES: usize = 2048;
 
 impl ItemDetails {
     pub fn get(&self, item_id: &str) -> Option<&ItemDetail> {
         self.by_item.get(item_id)
+    }
+
+    pub fn diff_preview_shape(&self, item_id: &str) -> Option<(usize, bool)> {
+        self.preview_shapes
+            .get(item_id)
+            .map(|&(lines, more)| (usize::from(lines), more))
+    }
+
+    fn record_preview_shape(&mut self, item_id: &str, lines: usize, has_more: bool) {
+        let clamped = u16::try_from(lines).unwrap_or(u16::MAX);
+        if self.preview_shapes.insert(item_id.to_owned(), (clamped, has_more)).is_none() {
+            self.preview_shape_order.push_back(item_id.to_owned());
+            while self.preview_shapes.len() > MAX_PREVIEW_SHAPES {
+                if let Some(evict) = self.preview_shape_order.pop_front() {
+                    self.preview_shapes.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -89,8 +115,21 @@ impl ItemDetails {
     }
 
     pub(super) fn forget_thread(&mut self, thread_id: &str) {
+        let removed_ids: Vec<String> = self
+            .by_item
+            .iter()
+            .filter(|(_, detail)| detail.thread_id == thread_id)
+            .map(|(id, _)| id.clone())
+            .collect();
         self.by_item.retain(|_, detail| detail.thread_id != thread_id);
         self.order.retain(|id| self.by_item.contains_key(id));
+        for id in &removed_ids {
+            self.preview_shapes.remove(id);
+        }
+        if !removed_ids.is_empty() {
+            self.preview_shape_order
+                .retain(|id| self.preview_shapes.contains_key(id));
+        }
     }
 
     pub(super) fn prune_closed(&mut self, max_closed: usize, max_closed_bytes: usize) {
@@ -137,6 +176,8 @@ impl AppState {
     pub(super) fn forget_item_details(&mut self) {
         self.item_details.by_item.clear();
         self.item_details.order.clear();
+        self.item_details.preview_shapes.clear();
+        self.item_details.preview_shape_order.clear();
     }
 
     fn item_detail_entry(&mut self, item_id: &str, thread_id: &str) -> &mut ItemDetail {
@@ -296,6 +337,7 @@ impl AppState {
             return;
         };
         detail.revision += 1;
+        let mut recorded_shape: Option<(usize, bool)> = None;
         match result {
             Ok(Some(loaded)) => {
                 detail.status =
@@ -305,6 +347,13 @@ impl AppState {
                 detail.diff = loaded.diff;
                 detail.old = loaded.old;
                 detail.new = loaded.new;
+                if detail.diff.is_some() || detail.old.is_some() || detail.new.is_some() {
+                    recorded_shape = Some(crate::ui::timeline::diff_preview_shape(
+                        detail.old.as_deref(),
+                        detail.new.as_deref(),
+                        detail.diff.as_deref(),
+                    ));
+                }
             }
             Ok(None) => {
                 detail.status =
@@ -313,6 +362,9 @@ impl AppState {
             Err(error) => detail.status = DetailStatus::Failed(error),
         }
         let in_diff = detail.in_diff;
+        if let Some((lines, has_more)) = recorded_shape {
+            self.item_details.record_preview_shape(item_id, lines, has_more);
+        }
         self.item_details.prune_closed(MAX_CLOSED, MAX_CLOSED_BYTES);
         if in_diff {
             self.mark_diff_dirty();

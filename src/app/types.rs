@@ -1424,12 +1424,23 @@ pub(crate) fn step_selection(current: usize, len: usize, delta: isize) -> usize 
     (current.min(len - 1) as isize + delta).rem_euclid(len as isize) as usize
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedThreadScroll {
     pub offset_y: f32,
     pub max_y: f32,
     pub content_h: f32,
     pub at_bottom: bool,
+    /// Fallback chain of visible virtual-row anchors (`key` + `local_offset`) captured via
+    /// `Tx::read_anchors`, enabling exact restore even after parked virtual heights evict
+    /// (`rest()`, active trim, memory warning) or the chat column width changes.
+    pub anchors: Vec<rune::ScrollAnchor>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingThreadScrollRestore {
+    pub thread_id: String,
+    pub offset_y: f32,
+    pub anchors: Vec<rune::ScrollAnchor>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
