@@ -2585,6 +2585,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.diff_find.query.focused
             || s.is_typing_diff_note()
             || s.custom.is_typing()
+            || s.active_pr_view.as_ref().is_some_and(|v| v.message_input.focused)
             || (s.is_master_surface_visible() && s.master.input.focused)
             || s.side_chat_composers.values().any(|e| e.focused)
             || s.citation_editor.is_some()
@@ -2614,7 +2615,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // The PR editor can be mounted on the page, in the drawer, or in a Hub sheet.
-    if tx.focused() == Some("pr-thread-input") {
+    if tx.focus_within("pr-thread-input") {
         return false;
     }
     if !s.is_any_text_input_focused() && s.handle_sidebar_group_undo_key(ev, tx) {

@@ -844,6 +844,9 @@ pub fn redact_sensitive_text(input: &str) -> String {
         "\"token\": \"",
         "/api/assets/",
         "/api/attachments/upload/",
+        "/api/webhooks/",
+        "/webhooks/",
+        "/hooks/",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -872,7 +875,10 @@ pub fn redact_sensitive_text(input: &str) -> String {
         out.push_str(&input[cursor..end_of_prefix]);
         out.push_str("[REDACTED]");
         let after = &input[end_of_prefix..];
-        let stop_at_slash = matches!(marker, "/api/assets/" | "/api/attachments/upload/");
+        let stop_at_slash = matches!(
+            marker,
+            "/api/assets/" | "/api/attachments/upload/" | "/api/webhooks/" | "/webhooks/" | "/hooks/"
+        );
         let skip = after
             .find(|c: char| {
                 c.is_whitespace()
@@ -883,7 +889,34 @@ pub fn redact_sensitive_text(input: &str) -> String {
         cursor = end_of_prefix + skip;
     }
 
+    let out = redact_url_userinfo(&out);
     redact_raw_jwts(&out)
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    if !input.contains("://") || !input.contains('@') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = input[cursor..].find("://") {
+        let auth_start = cursor + rel + 3;
+        out.push_str(&input[cursor..auth_start]);
+        let rest = &input[auth_start..];
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = auth_start + auth_end;
+    }
+    out.push_str(&input[cursor..]);
+    out
 }
 
 fn is_jwt_char(b: u8) -> bool {
@@ -1042,5 +1075,22 @@ mod tests {
         for (i, change) in changes.iter().enumerate() {
             assert_ne!(same, of(change), "change {i}");
         }
+    }
+
+    #[test]
+    fn redacts_webhook_paths_and_url_userinfo_credentials() {
+        let webhook = redact_sensitive_text(
+            "POST https://studio.example.net/api/webhooks/whk_super_secret_9876/deliver failed",
+        );
+        assert!(!webhook.contains("whk_super_secret_9876"), "{webhook}");
+        assert!(webhook.contains("/api/webhooks/[REDACTED]/deliver"), "{webhook}");
+
+        let hook = redact_sensitive_text("Sent to https://hooks.internal/hooks/tok_abc123?ok=1");
+        assert!(!hook.contains("tok_abc123"), "{hook}");
+        assert!(hook.contains("/hooks/[REDACTED]?ok=1"), "{hook}");
+
+        let userinfo = redact_sensitive_text("git fetch https://ci:ghp_secretpass@github.com/acme/r3");
+        assert!(!userinfo.contains("ghp_secretpass"), "{userinfo}");
+        assert!(userinfo.contains("https://[REDACTED]@github.com/acme/r3"), "{userinfo}");
     }
 }

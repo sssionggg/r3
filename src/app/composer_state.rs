@@ -1730,6 +1730,7 @@ impl AppState {
                     || self.pr_reply.focused
                     || self.pr_reviews.is_typing()))
             || self.pr_comment.focused
+            || self.active_pr_view.as_ref().is_some_and(|v| v.message_input.focused)
             || self.issue_comment.focused
             || self.workflow_defs.editor.focused
             || self.workflow_defs.new_file_name.focused

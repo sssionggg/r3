@@ -376,33 +376,32 @@ impl AppState {
         self.read_ui_changes();
     }
 
-    /// Returns the loaded timeline slice and busy flag for a linked thread across the focused
-    /// server (live or cached) and pooled remote servers (including a remote Home Master thread).
+    /// Returns the loaded timeline slice and busy flag for a linked thread. Remote pooled
+    /// timelines are only consulted for the pinned Home Master thread on its owning environment so
+    /// unrelated servers can never shadow or spoof a local thread ID.
     fn ui_linked_thread_state<'a>(&'a self, thread: &str) -> Option<(&'a [TimelineItem], bool)> {
+        if self.home_master_thread_id() == Some(thread) {
+            let home_env = self.home_master_env_id();
+            let focused_env = crate::app::master_feed::norm_env_id(&self.environment.environment_id);
+            if home_env != focused_env {
+                let other = self.other_servers.get(&home_env)?;
+                let busy = other.thread(thread).is_some_and(ThreadShell::is_busy);
+                if let Some(items) = other.live.timelines.get(thread) {
+                    return Some((items.as_slice(), busy));
+                }
+                if let Some(page) = other.live.cached_thread_pages.get(thread) {
+                    return Some((page.items.as_slice(), busy));
+                }
+                return None;
+            }
+        }
         if let Some(items) = self.timelines.get(thread) {
             let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
             return Some((items.as_slice(), busy));
         }
-        if self.home_master_thread_id() == Some(thread) {
-            let items = self.home_master_timeline_slice();
-            if !items.is_empty() {
-                let busy = self.master_thread().is_some_and(ThreadShell::is_busy);
-                return Some((items, busy));
-            }
-        }
         if let Some(page) = self.cached_thread_pages.get(thread) {
             let busy = self.thread_by_id(thread).is_some_and(ThreadShell::is_busy);
             return Some((page.items.as_slice(), busy));
-        }
-        for other in self.other_servers.list() {
-            if let Some(items) = other.live.timelines.get(thread) {
-                let busy = other.thread(thread).is_some_and(ThreadShell::is_busy);
-                return Some((items.as_slice(), busy));
-            }
-            if let Some(page) = other.live.cached_thread_pages.get(thread) {
-                let busy = other.thread(thread).is_some_and(ThreadShell::is_busy);
-                return Some((page.items.as_slice(), busy));
-            }
         }
         None
     }
@@ -1018,15 +1017,25 @@ impl AppState {
         for w in self.providers.iter().flat_map(|p| &p.usage_limits).flat_map(|l| &l.windows) {
             (&w.label, w.used_percent.to_bits(), &w.resets_at).hash(&mut h);
         }
+        fn clip_str(s: &str, max_bytes: usize) -> &str {
+            if s.len() <= max_bytes {
+                return s;
+            }
+            let mut end = max_bytes;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            &s[..end]
+        }
         for ev in self.panel_hub_events() {
             (
-                &ev.id,
-                &ev.key,
-                &ev.source,
-                &ev.title,
-                &ev.summary,
-                &ev.badge,
-                &ev.repo,
+                clip_str(&ev.id, 128),
+                ev.key.as_deref().map(|s| clip_str(s, 160)),
+                clip_str(&ev.source, 64),
+                clip_str(&ev.title, 256),
+                ev.summary.as_deref().map(|s| clip_str(s, 512)),
+                ev.badge.as_deref().map(|s| clip_str(s, 64)),
+                ev.repo.as_deref().map(|s| clip_str(s, 160)),
                 ev.pr,
                 ev.level,
                 ev.happened_ms,
@@ -1110,30 +1119,54 @@ impl AppState {
                 })
             })
             .collect();
-        let hub_events: Vec<Value> = self
-            .panel_hub_events()
-            .into_iter()
-            .map(|ev| {
-                let level = match ev.level {
-                    CustomEventLevel::Decide => "decide",
-                    CustomEventLevel::Unread => "unread",
-                    CustomEventLevel::Receipt => "receipt",
-                };
-                json!({
-                    "id": ev.id,
-                    "key": ev.key.as_deref().map(redact_sensitive_text),
-                    "source": redact_sensitive_text(&ev.source),
-                    "title": redact_sensitive_text(&ev.title),
-                    "summary": ev.summary.as_deref().map(redact_sensitive_text),
-                    "badge": ev.badge.as_deref().map(redact_sensitive_text),
-                    "repo": ev.repo.as_deref().map(redact_sensitive_text),
-                    "pr": ev.pr,
-                    "level": level,
-                    "happenedMs": ev.happened_ms,
-                    "resolved": ev.resolved,
-                })
-            })
-            .collect();
+        let sanitize_field = |raw: &str, max_bytes: usize| -> String {
+            let mut end = raw.len().min(max_bytes);
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            redact_sensitive_text(&raw[..end])
+        };
+        let mut remaining_bytes: usize = 32 * 1024;
+        let mut hub_events: Vec<Value> = Vec::new();
+        for ev in self.panel_hub_events() {
+            let level = match ev.level {
+                CustomEventLevel::Decide => "decide",
+                CustomEventLevel::Unread => "unread",
+                CustomEventLevel::Receipt => "receipt",
+            };
+            let id = sanitize_field(&ev.id, 128);
+            let key = ev.key.as_deref().map(|s| sanitize_field(s, 160));
+            let source = sanitize_field(&ev.source, 64);
+            let title = sanitize_field(&ev.title, 256);
+            let summary = ev.summary.as_deref().map(|s| sanitize_field(s, 512));
+            let badge = ev.badge.as_deref().map(|s| sanitize_field(s, 64));
+            let repo = ev.repo.as_deref().map(|s| sanitize_field(s, 160));
+            let est = id.len()
+                + key.as_ref().map_or(0, String::len)
+                + source.len()
+                + title.len()
+                + summary.as_ref().map_or(0, String::len)
+                + badge.as_ref().map_or(0, String::len)
+                + repo.as_ref().map_or(0, String::len)
+                + 64;
+            if est > remaining_bytes && !hub_events.is_empty() {
+                break;
+            }
+            remaining_bytes = remaining_bytes.saturating_sub(est);
+            hub_events.push(json!({
+                "id": id,
+                "key": key,
+                "source": source,
+                "title": title,
+                "summary": summary,
+                "badge": badge,
+                "repo": repo,
+                "pr": ev.pr,
+                "level": level,
+                "happenedMs": ev.happened_ms,
+                "resolved": ev.resolved,
+            }));
+        }
         json!({
             "app": {
                 "page": self.custom.page.as_deref()
