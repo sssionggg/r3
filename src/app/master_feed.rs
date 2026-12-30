@@ -3466,8 +3466,23 @@ impl AppState {
 
     /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
     pub fn enter_master_new_work_mode(&mut self) {
+        self.clear_active_tooltip();
         self.master_feed.focused_row_key = None;
+        self.master_feed.working_popover_open = false;
+        self.master_feed.close_pr_picker();
+        self.master.switch_menu_open = false;
+        self.master.mention_open = false;
+        self.model_picker_open = false;
+        self.model_picker_search.focused = false;
+        self.model_picker_permissions_open = false;
+        if self.is_master_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+        }
+        self.end_rename_thread();
+        self.end_rename_group();
+        self.search_history_open = false;
         self.close_all_master_sheets();
+        self.composer.focused = false;
         let tagged = self.master.attached_projects.first().cloned();
         let env_id = tagged
             .as_ref()
@@ -3495,7 +3510,9 @@ impl AppState {
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master.input.focused = true;
-        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+        if self.is_master_page_active() {
+            self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+        }
         self.master_feed.bump();
     }
 

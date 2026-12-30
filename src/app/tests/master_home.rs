@@ -3729,3 +3729,180 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert!(rt.state.master_feed.focused_row_key.is_none());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
+    use super::harness::{command, key_ev};
+    use rune::{Key, KeyEvent, Mods, Runtime};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    let mut t1 = test_thread("t-hub-1", "proj-t3code", "First task");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-hub-2", "proj-t3code", "Second task");
+    t2.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-hub-1", "t-hub-2"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.draft_threads.is_empty());
+    assert!(rt.find("master-launch-bar").is_none());
+
+    // 1. While Hub composer is focused, Cmd+N activates + New work without leaving Hub.
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.draft_threads.is_empty());
+    assert!(matches!(
+        rt.state.master_feed.composer_mode,
+        MasterComposerMode::NewWork(_)
+    ));
+    assert!(rt.find("master-launch-bar").is_some());
+    assert!(rt.state.master.input.focused);
+    rt.key(KeyEvent::from(Key::Text("a".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master.input.text, "a");
+
+    // Esc exits + New work cleanly back to default Hub mode.
+    rt.state.master.input = crate::composer_md::new_edit("");
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(matches!(
+        rt.state.master_feed.composer_mode,
+        MasterComposerMode::Master
+    ));
+    assert!(rt.find("master-launch-bar").is_none());
+
+    // 2. While in j/k triage mode (composer unfocused), Cmd+N (including Mod+N with ctrl held as
+    //    on Windows/Linux) exits triage, activates + New work, and focuses Hub composer so typing
+    //    "j" enters text instead of stepping rows.
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master.input.focused);
+    rt.key(KeyEvent::from(Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-hub-2".to_owned()))
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('n'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.draft_threads.is_empty());
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(matches!(
+        rt.state.master_feed.composer_mode,
+        MasterComposerMode::NewWork(_)
+    ));
+    assert!(rt.find("master-launch-bar").is_some());
+    assert!(rt.state.master.input.focused);
+    rt.key(KeyEvent::from(Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master.input.text, "j");
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+
+    // 3. While a focused-server thread Slide-Over Sheet (and transient popover) is open and its
+    //    native thread composer is focused, Cmd+N dismisses the sheet & popover, stays on Hub,
+    //    activates + New work, and focuses Hub's composer.
+    rt.state.master.input = crate::composer_md::new_edit("");
+    rt.state.reset_master_composer_mode();
+    rt.state.master_peek_thread("env-home".to_owned(), "t-hub-2".to_owned());
+    rt.state.master_feed.working_popover_open = true;
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(rt.state.composer.focused);
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.draft_threads.is_empty());
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master_feed.working_popover_open);
+    assert!(!rt.state.composer.focused);
+    assert!(matches!(
+        rt.state.master_feed.composer_mode,
+        MasterComposerMode::NewWork(_)
+    ));
+    assert!(rt.find("master-launch-bar").is_some());
+    assert!(rt.state.master.input.focused);
+    rt.key(KeyEvent::from(Key::Text("x".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master.input.text, "x");
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 4. Outside Hub (WorkspaceTab::Chat, even with the companion floating Hub chatbox focused),
+    //    Cmd+N keeps opening a regular new draft thread as before.
+    rt.state.master.input = crate::composer_md::new_edit("");
+    rt.state.reset_master_composer_mode();
+    rt.state.switch_tab(WorkspaceTab::Chat);
+    rt.state.open_master_chatbox();
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_master_chatbox_visible());
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+    command(&mut rt, 'n', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_active_thread_draft_hero());
+    assert!(!rt.state.draft_threads.is_empty());
+    assert!(matches!(
+        rt.state.master_feed.composer_mode,
+        MasterComposerMode::Master
+    ));
+
+    // 5. Detached Hub HUD popout window (`popout:master`): Cmd+N activates + New work and focuses
+    //    the popout composer without touching main-window `pending_focus_key`.
+    let (pop_state, _pop_rx) = live();
+    let mut pop = Runtime::new(
+        pop_state,
+        crate::ui::popout::popout_thread_view,
+        (760.0, 680.0),
+        rune::Env::new(true, 1.0),
+    );
+    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
+    pop.on_key = Some(crate::ui::popout::handle_popout_key);
+    pop.frame(0.0);
+    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
+    pop.key(key_ev(Key::Command('n'), true, false, false));
+    settle_frames(&mut pop, 3);
+    assert!(matches!(
+        pop.state.master_feed.composer_mode,
+        MasterComposerMode::NewWork(_)
+    ));
+    assert!(pop.find("master-launch-bar").is_some());
+    assert!(pop.state.pending_focus_key.is_none());
+    pop.key(KeyEvent::from(Key::Text("p".into())));
+    settle_frames(&mut pop, 2);
+    assert_eq!(pop.state.master.input.text, "p");
+}

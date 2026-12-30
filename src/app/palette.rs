@@ -2193,9 +2193,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('n')
-        && ev.mods.shift
         && !ev.mods.alt
-        && !ev.mods.ctrl
         && s.is_master_page_active()
         && !s.is_terminal_focused()
     {

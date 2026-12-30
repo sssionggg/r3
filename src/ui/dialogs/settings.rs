@@ -641,7 +641,7 @@ const GROUPS: [(&str, Shortcuts); 5] = [
     (
         "Threads",
         &[
-            (&["⌘N", "⇧⌘N"], "New draft in the current project"),
+            (&["⌘N", "⇧⌘N"], "New draft in the current project, or New work while on Hub"),
             (&["⇧⌘O"], "New thread in a project you choose"),
             (&["⌥⌘N"], "New thread without a project, where the server allows it"),
             (&["⇧⌘F"], "Search threads and messages"),
