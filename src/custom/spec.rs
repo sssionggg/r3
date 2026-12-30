@@ -93,6 +93,9 @@ impl UiDoc {
     pub fn check(&self, errors: &mut Vec<String>) {
         self.spec.check(errors);
         for (id, source) in &self.sources {
+            if !is_valid_id(id) && !self.spec.panels.contains_key(id) {
+                errors.push(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+            }
             if source.len() > MAX_PANEL_BYTES {
                 errors.push(format!(
                     "panel \"{id}\" is {} KB; the most is {} KB",
@@ -106,6 +109,13 @@ impl UiDoc {
                 "panel \"{id}\" has no source; add a fenced block that starts ```r3-panel {id}"
             ));
         }
+    }
+
+    /// Returns `Ok(())` when the document satisfies every validation and protection check.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        self.check(&mut errors);
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
     /// Lets go of what is of no use without something that is gone: the source of a panel that

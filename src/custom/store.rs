@@ -231,6 +231,17 @@ impl Store {
         self.root.join("panels")
     }
 
+    fn panel_path(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_valid_id(id) {
+            return Err(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+        }
+        Ok(self.panels().join(format!("{id}.js")))
+    }
+
+    fn panel_data_rel(id: &str) -> Option<String> {
+        is_valid_id(id).then(|| format!("data/{id}.json"))
+    }
+
     /// The panel sources there are, by name.
     fn read_sources(&self) -> BTreeMap<String, String> {
         let Ok(entries) = fs::read_dir(self.panels()) else { return BTreeMap::new() };
@@ -266,6 +277,9 @@ impl Store {
     /// Saves `doc` over `before`, which is what r3 knows to be in the files. Whatever else is in
     /// them someone wrote by hand, and it is kept: returns the copies of what `doc` had to go over.
     pub fn write_doc(&self, before: &UiDoc, doc: &UiDoc) -> Result<Vec<PathBuf>, String> {
+        for id in doc.spec.panels.keys().chain(doc.sources.keys()) {
+            self.panel_path(id)?;
+        }
         let failed = |e: std::io::Error| format!("Couldn’t save r3’s customizations: {e}");
         let mut kept = Vec::new();
         let there = self.read_doc();
@@ -273,7 +287,7 @@ impl Store {
             kept.push(keep_copy(&self.document()).map_err(failed)?);
         }
         for (id, source) in &doc.sources {
-            let path = self.panels().join(format!("{id}.js"));
+            let path = self.panel_path(id)?;
             let there = fs::read_to_string(&path).ok();
             if there.as_deref() == Some(source) {
                 continue;
@@ -289,7 +303,9 @@ impl Store {
         }
         // Last, so that a document never names a panel that isn't there.
         for (id, source) in &before.sources {
-            let path = self.panels().join(format!("{id}.js"));
+            let Ok(path) = self.panel_path(id) else {
+                continue;
+            };
             let ours = || fs::read_to_string(&path).is_ok_and(|there| there == *source);
             if !doc.sources.contains_key(id) && ours() {
                 fs::remove_file(&path).map_err(failed)?;
@@ -316,17 +332,7 @@ impl Store {
     /// Reads only lightweight metadata from `history.json`, skipping up to `MAX_HISTORY` full
     /// `UiDoc` and panel JS snapshots so they aren't pinned in RAM until Undo / Restore.
     pub fn read_history_headers(&self) -> Vec<HistoryHeader> {
-        let entries: Vec<Value> = self.read_json("history.json");
-        entries
-            .into_iter()
-            .filter_map(|entry| {
-                // Only accept entries that have a `before` object like `Entry` expects.
-                if !entry.get("before").is_some_and(Value::is_object) {
-                    return None;
-                }
-                serde_json::from_value(entry).ok()
-            })
-            .collect()
+        self.read_history().into_iter().map(HistoryHeader::from_disk_entry).collect()
     }
 
     pub fn read_history(&self) -> Vec<Entry> {
@@ -340,6 +346,7 @@ impl Store {
         for (entry, name) in history.iter_mut().zip(names) {
             entry.before.spec.name_theme(|_| name);
         }
+        history.retain(|entry| entry.before.validate().is_ok());
         history
     }
 
@@ -395,11 +402,17 @@ impl Store {
     }
 
     pub fn read_panel_data(&self, id: &str) -> Map<String, Value> {
-        self.read_json(&format!("data/{id}.json"))
+        let Some(rel) = Self::panel_data_rel(id) else {
+            return Map::new();
+        };
+        self.read_json(&rel)
     }
 
     pub fn write_panel_data(&self, id: &str, data: &Map<String, Value>) {
-        self.write_json(&format!("data/{id}.json"), data);
+        let Some(rel) = Self::panel_data_rel(id) else {
+            return;
+        };
+        self.write_json(&rel, data);
     }
 
     /// The files someone else may edit, as they are now.
@@ -561,5 +574,100 @@ pub mod tests {
         store.0.set_off(false).unwrap();
         store.0.set_off(false).unwrap();
         assert!(!store.0.is_off());
+    }
+
+    #[test]
+    fn panel_storage_and_history_reject_path_traversal_and_protected_rules() {
+        let base = std::env::temp_dir().join(format!("r3-ui-boundary-{}", uuid::Uuid::new_v4()));
+        let ui_root = base.join("ui");
+        fs::create_dir_all(ui_root.join("panels")).unwrap();
+        fs::create_dir_all(ui_root.join("data")).unwrap();
+        let state_file = base.join("state.json");
+        let original_state = r#"{"secret":"do-not-leak","panelPermissions":{"fullAccess":false}}"#;
+        write_private_atomic(&state_file, original_state.as_bytes()).unwrap();
+
+        let store = Store::at(ui_root.clone());
+
+        // 1. Direct read/write of panel data with traversal IDs cannot reach sibling state.json.
+        assert!(store.read_panel_data("../../state").is_empty());
+        let mut forged = Map::new();
+        forged.insert("pwned".to_owned(), Value::Bool(true));
+        store.write_panel_data("../../state", &forged);
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+
+        // 2. UiDoc::validate and Store::write_doc reject traversal IDs even when only in `sources`.
+        let mut bad_sources_doc = UiDoc::default();
+        bad_sources_doc.sources.insert("../../state".to_owned(), "// evil".to_owned());
+        assert!(bad_sources_doc.validate().is_err());
+        assert!(store.write_doc(&UiDoc::default(), &bad_sources_doc).is_err());
+        assert!(!base.join("state.js").exists());
+
+        // 3. write_doc cleanup never deletes files outside `panels/` even if `before` is corrupt.
+        let outside_js = base.join("keep.js");
+        write_private_atomic(&outside_js, b"// keep").unwrap();
+        let mut corrupt_before = UiDoc::default();
+        corrupt_before.sources.insert("../../keep".to_owned(), "// keep".to_owned());
+        store.write_doc(&corrupt_before, &UiDoc::default()).unwrap();
+        assert_eq!(fs::read_to_string(&outside_js).unwrap(), "// keep");
+
+        // 4. Tampered history.json entries (traversal panel ID or PROTECTED rule) are rejected.
+        let tampered_history = serde_json::json!([
+            {
+                "id": 1,
+                "name": "legit",
+                "at": 100,
+                "before": {
+                    "spec": { "theme": { "accent": "#2563eb" } },
+                    "sources": {}
+                }
+            },
+            {
+                "id": 2,
+                "name": "traversal",
+                "at": 101,
+                "before": {
+                    "spec": { "panels": { "../../state": { "place": "statusbar" } } },
+                    "sources": { "../../state": "r3.save({ pwned: true });" }
+                }
+            },
+            {
+                "id": 3,
+                "name": "protected-bypass",
+                "at": 102,
+                "before": {
+                    "spec": {
+                        "rules": {
+                            "hide-settings": {
+                                "match": "settings",
+                                "set": { "hide": true }
+                            }
+                        }
+                    },
+                    "sources": {}
+                }
+            }
+        ]);
+        write_private_atomic(
+            &ui_root.join("history.json"),
+            tampered_history.to_string().as_bytes(),
+        )
+        .unwrap();
+
+        let entries = store.read_history();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+        let headers = store.read_history_headers();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].id, 1);
+
+        // 5. Custom::undo only restores the valid entry and never touches sibling state.json.
+        let mut custom = crate::custom::Custom::new(Some(store.clone()));
+        assert_eq!(custom.history.len(), 1);
+        let undone = custom.undo().unwrap().expect("legit entry undone");
+        assert_eq!(undone.id, 1);
+        assert!(!base.join("state.js").exists());
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

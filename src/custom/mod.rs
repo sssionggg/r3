@@ -195,6 +195,9 @@ impl Custom {
 
     /// Writes `doc` to the files and has it take the place of what is in use, which is returned.
     fn put(&mut self, doc: UiDoc) -> Result<UiDoc, String> {
+        if let Err(errors) = doc.validate() {
+            return Err(format!("That can’t be done: {}.", errors.join("; ")));
+        }
         if let Some(store) = &self.store {
             self.kept.extend(store.write_doc(&self.doc, &doc)?);
             self.stamp = store.stamp();

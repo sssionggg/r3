@@ -125,6 +125,7 @@ pub fn command(
                 Ok(now) => (now.clone(), entry.undone(&now)),
                 Err(_) => (UiDoc::default(), entry.before.clone()),
             };
+            before.validate()?;
             let kept = store.write_doc(&now, &before).map_err(one)?;
             store.write_history(&mut history);
             Ok(format!("Undid “{}”.\n{}", entry.name, kept_words(&kept)))
@@ -238,5 +239,31 @@ mod tests {
         assert!(store.0.read_doc().unwrap().is_plain());
         ui(&store.0, &["undo"], "").unwrap();
         assert_eq!(store.0.read_doc().unwrap().spec.current_theme().radius, Some(0.0));
+    }
+
+    #[test]
+    fn cli_undo_rejects_tampered_history_traversal() {
+        let base = std::env::temp_dir().join(format!("r3-cli-undo-{}", uuid::Uuid::new_v4()));
+        let ui_root = base.join("ui");
+        std::fs::create_dir_all(ui_root.join("panels")).unwrap();
+        let store = Store::at(ui_root.clone());
+        let tampered = serde_json::json!([{
+            "id": 1,
+            "name": "evil",
+            "at": 1,
+            "before": {
+                "spec": { "panels": { "../../escaped": { "place": "statusbar" } } },
+                "sources": { "../../escaped": "// evil" }
+            }
+        }]);
+        crate::storage::write_private_atomic(
+            &ui_root.join("history.json"),
+            tampered.to_string().as_bytes(),
+        )
+        .unwrap();
+
+        assert!(ui(&store, &["undo"], "").is_err());
+        assert!(!base.join("escaped.js").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
