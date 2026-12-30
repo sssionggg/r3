@@ -1175,7 +1175,7 @@ impl AppState {
 
     /// Explicitly queues the current composer draft behind the active run (`queue_after_active`).
     pub fn queue_composer_message(&mut self) -> bool {
-        if self.has_blocking_modal() {
+        if self.has_blocking_modal() || self.is_connection_offline() {
             return false;
         }
         if self.editing_queued_run.is_some() {
@@ -2261,7 +2261,10 @@ impl AppState {
     }
 
     pub fn can_send_composer(&self) -> bool {
-        if self.has_uploading_attachments() || self.has_failed_attachments() {
+        if self.has_uploading_attachments()
+            || self.has_failed_attachments()
+            || self.is_connection_offline()
+        {
             return false;
         }
         !self.composer.text.trim().is_empty()
@@ -2393,6 +2396,12 @@ impl AppState {
             None
         };
 
+        if self.is_connection_offline() && self.bridge.is_some() {
+            self.evict_attachment_cache_key(&local_id);
+            self.error_banner =
+                Some("Server is offline — reconnect before attaching files.".to_owned());
+            return;
+        }
         if !self.connection.is_live() && self.bridge.is_some() {
             self.evict_attachment_cache_key(&local_id);
             self.error_banner =
@@ -2478,11 +2487,16 @@ impl AppState {
             self.set_error_banner(super::ATTACHMENT_FILE_GONE);
             return false;
         };
+        if self.is_connection_offline() && self.bridge.is_some() {
+            self.set_error_banner("Server is offline — reconnect before retrying the upload.");
+            return false;
+        }
         if !self.connection.is_live() && self.bridge.is_some() {
             self.set_error_banner("Connect to a T3 Code server before retrying the upload.");
             return false;
         }
-        let socket_live = self.connection.is_live() && !self.connection.is_offline_or_reconnecting();
+        let socket_live =
+            self.connection.is_live() && !self.is_connection_offline_or_reconnecting();
         let next_status = if socket_live {
             ComposerAttachmentStatus::Uploading
         } else if self.connection.is_live() {
@@ -3255,6 +3269,9 @@ impl AppState {
     }
 
     pub fn can_send_popout(&self, thread_id: &str) -> bool {
+        if self.is_connection_offline() {
+            return false;
+        }
         let files = self.popout_attachments(thread_id);
         self.can("orchestration:operate")
             && files
@@ -3410,6 +3427,9 @@ impl AppState {
 
     pub fn submit_composer(&mut self) -> bool {
         if self.has_blocking_modal() {
+            return false;
+        }
+        if self.is_connection_offline() {
             return false;
         }
         if self.has_uploading_attachments() {

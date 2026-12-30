@@ -817,6 +817,15 @@ impl ConnectionState {
     }
 }
 
+/// Copy for Electron's offline / reconnecting banner shown docked above the composer (or as a
+/// floating toast on non-Chat tabs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineBannerCopy {
+    pub title: String,
+    pub description: Option<String>,
+    pub reconnecting: bool,
+}
+
 pub(crate) const ATTACHMENT_FILE_GONE: &str = "The file is no longer there. Attach it again.";
 pub(crate) const ATTACHMENT_REATTACH_ON_ENV: &str = "Re-attach file on this environment.";
 

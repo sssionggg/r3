@@ -2013,7 +2013,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     .flatten();
     let (gutter, lane) =
         card_lane.map_or((CHAT_GUTTER, CHAT_GUTTER), |lane| (STAGE_GUTTER, lane));
-    if s.is_active_thread_draft_hero() && s.can("orchestration:operate") {
+    if s.is_active_thread_draft_hero() && s.can_draft_composer() {
         return attach_composer_file_drop(
             row()
                 .key("chat-workspace")
