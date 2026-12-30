@@ -2570,6 +2570,7 @@ fn render_needs_you_card(
     item: &AttentionItem,
     is_first_approval: bool,
     in_sheet: bool,
+    in_popout: bool,
     k: &Kit,
 ) -> El {
     let pfx = if in_sheet { "master-ask-sheet" } else { "master-ask" };
@@ -3099,11 +3100,17 @@ fn render_needs_you_card(
             let jump = item.clone();
             let p_env = env_id.clone();
             let p_tid = item.thread_id.clone();
+            let slide_open_secret =
+                item.kind == AttentionKind::Secret && !in_sheet && !in_popout && !is_remote;
             let open_label = match item.kind {
                 AttentionKind::Secret => "Provide secret…",
                 AttentionKind::Workflow => "Open automations",
                 _ => "Open thread",
             };
+            let primary_env = p_env.clone();
+            let primary_tid = p_tid.clone();
+            let primary_jump = jump.clone();
+            let secondary_jump = jump.clone();
             card = card
                 .child(
                     row()
@@ -3137,18 +3144,30 @@ fn render_needs_you_card(
                                 ButtonVariant::Outline,
                             )
                             .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                s.open_attention_item(&jump, tx);
+                                if slide_open_secret {
+                                    s.master_peek_thread(primary_env.clone(), primary_tid.clone());
+                                } else {
+                                    s.open_attention_item(&primary_jump, tx);
+                                }
                             })
                             .build(k),
                         )
                         .children((!in_sheet && item.kind != AttentionKind::Workflow).then(|| {
                             small_button(
                                 format!("{pfx}-peek/{stable_key}"),
-                                "View thread",
+                                if slide_open_secret {
+                                    "Open ↗"
+                                } else {
+                                    "View thread"
+                                },
                                 ButtonVariant::Ghost,
                             )
-                            .on_press(move |s: &mut AppState| {
-                                s.master_peek_thread(p_env.clone(), p_tid.clone());
+                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                                if slide_open_secret {
+                                    s.open_attention_item(&secondary_jump, tx);
+                                } else {
+                                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                                }
                             })
                             .build(k)
                         })),
@@ -3166,6 +3185,7 @@ fn master_inline_needs_you_section(
     s: &AppState,
     slots: &[NeedsYouSlot],
     live_count: usize,
+    in_popout: bool,
     k: &Kit,
 ) -> Option<El> {
     if slots.is_empty() {
@@ -3224,7 +3244,14 @@ fn master_inline_needs_you_section(
                     } else {
                         false
                     };
-                inner = inner.child(render_needs_you_card(s, item, is_first_approval, false, k));
+                inner = inner.child(render_needs_you_card(
+                    s,
+                    item,
+                    is_first_approval,
+                    false,
+                    in_popout,
+                    k,
+                ));
             }
             NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
                 inner = inner.child(
@@ -3867,7 +3894,14 @@ fn render_top_sheet_contents(
                     .scroll(ScrollSpec { stick_bottom: true })
                     .scroll_anchor();
                 for att in sheet_attention {
-                    scroll_col = scroll_col.child(render_needs_you_card(s, att, true, true, k));
+                    scroll_col = scroll_col.child(render_needs_you_card(
+                        s,
+                        att,
+                        true,
+                        true,
+                        in_popout,
+                        k,
+                    ));
                 }
                 scroll_col = scroll_col.child(body);
                 scroll_pane("master-sheet-scroll-area", "master-sheet-scroll", scroll_col, k)
@@ -4260,7 +4294,13 @@ pub fn master_home_workspace(
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .children(master_inline_needs_you_section(s, &slots, needs_count, k))
+        .children(master_inline_needs_you_section(
+            s,
+            &slots,
+            needs_count,
+            in_popout,
+            k,
+        ))
         .child(master_virtual_stream(s, stream_rows, content_w, scroll_key, k))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);

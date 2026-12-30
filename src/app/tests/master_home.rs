@@ -1912,3 +1912,51 @@ fn settling_selected_thread_from_hq_stays_on_hq() {
         Some(("env-home", "t-three"))
     );
 }
+
+#[test]
+fn provide_secret_in_hq_expands_native_slide_over_sheet() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut sec_thr = test_thread("t-secret", "proj-t3code", "Stop repeated credential prompts");
+    sec_thr.status = "waiting".to_owned();
+    sec_thr.pending_runtime_request = Some(Box::new(
+        crate::protocol::PendingRuntimeRequestSummary {
+            request_id: "sec-hq-1".to_owned(),
+            request_kind: Some("secret".to_owned()),
+        },
+    ));
+    state.threads.push(sec_thr);
+    state.timelines.insert(
+        "t-secret".to_owned(),
+        vec![pending_secret_item("sec-hq-1", "CLICKHOUSE_PASSWORD")],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-home/t-secret/sec-hq-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Needs you secret card must render Provide secret button"
+    );
+
+    rt.click(open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Provide secret must stay on HQ and expand the Slide-Over Sheet from the right"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-secret"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(
+        rt.find("secret-input/sec-hq-1").is_some(),
+        "Expanded Slide-Over Sheet must render the native secret input directly"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
