@@ -3729,3 +3729,204 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert!(rt.state.master_feed.focused_row_key.is_none());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_slide_over_sheets_animate_from_right_push_left_on_stack_and_respect_reduced_motion() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut thr = test_thread("t-anim", "proj-t3code", "Animate sheet thread");
+    thr.pull_requests = vec![crate::protocol::ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/core-rs".to_owned(),
+        number: 4072,
+        url: "https://github.com/acme/core-rs/pull/4072".to_owned(),
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("Slide-over PR animation".to_owned()),
+            checks_state: Some("passing".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }];
+    state.threads.push(thr);
+    state.timelines.insert(
+        "t-anim".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u1".to_owned(),
+            message_id: "m1".to_owned(),
+            text: "Check PR #4072".to_owned(),
+            timestamp: "2026-04-06T12:00:00.000Z".to_owned(),
+            attachments: Vec::new(),
+            automation: None,
+        }],
+    );
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "proj-t3code".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/core-rs".to_owned(),
+        number: 4072,
+        title: "Slide-over PR animation".to_owned(),
+        url: "https://github.com/acme/core-rs/pull/4072".to_owned(),
+        state: "open".to_owned(),
+        is_draft: false,
+        head_branch: "t3/slide-anim".to_owned(),
+        base_branch: "main".to_owned(),
+        checks_state: Some("success".to_owned()),
+        additions: 24,
+        deletions: 4,
+        ..PullRequestEntry::default()
+    });
+    state.switch_tab(WorkspaceTab::Master);
+    let now_ms = state.adjusted_epoch_ms();
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "fin/env-home/t-anim".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-anim".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("r1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+
+    // 1. Click Hub row via raw pointer so Rune keeps the real frame-by-frame entrance transition.
+    let (rx, ry) = rt
+        .find("master-row-peek/env-home/t-anim")
+        .expect("Hub row visible");
+    rt.pointer_move(rx, ry);
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.step_headless(1.0 / 60.0);
+    let (enter_rect, _) = rt
+        .presented("master-sheet-layer/0")
+        .expect("Layer 1 mounted on frame 1");
+    let mut settled_rect = enter_rect;
+    for _ in 0..30 {
+        rt.step_headless(1.0 / 60.0);
+        if let Some((r, _)) = rt.presented("master-sheet-layer/0") {
+            settled_rect = r;
+        }
+    }
+    assert!(
+        enter_rect[0] > settled_rect[0] + 100.0,
+        "Layer 1 must slide in from the right edge (frame1 x={} vs settled x={})",
+        enter_rect[0],
+        settled_rect[0]
+    );
+
+    // 2. Stack PR #4072 as Layer 2 via raw pointer: Layer 2 slides in from the right while
+    //    Layer 1 stays mounted and glides smoothly left by ~22px.
+    let (px, py) = rt
+        .find("card-pr/acme/core-rs/4072")
+        .expect("PR row visible in Thread Details");
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    rt.pointer_up(px, py);
+    rt.step_headless(1.0 / 60.0);
+    let (pr_enter_rect, _) = rt
+        .presented("master-sheet-layer/1")
+        .expect("Layer 2 PR sheet mounted on frame 1");
+    let mut pr_settled_rect = pr_enter_rect;
+    let mut under_settled_rect = settled_rect;
+    for _ in 0..30 {
+        rt.step_headless(1.0 / 60.0);
+        if let Some((r, _)) = rt.presented("master-sheet-layer/1") {
+            pr_settled_rect = r;
+        }
+        if let Some((r, _)) = rt.presented("master-sheet-layer/0") {
+            under_settled_rect = r;
+        }
+    }
+    assert!(
+        pr_enter_rect[0] > pr_settled_rect[0] + 100.0,
+        "Layer 2 PR sheet must slide in from the right edge (frame1 x={} vs settled x={})",
+        pr_enter_rect[0],
+        pr_settled_rect[0]
+    );
+    assert!(
+        under_settled_rect[0] < settled_rect[0] - 15.0,
+        "Layer 1 must glide left underneath Layer 2 (before x={} vs under x={})",
+        settled_rect[0],
+        under_settled_rect[0]
+    );
+
+    // 3. Pop Layer 2 via Esc: Layer 2 exits rightward while Layer 1 glides back to resting x.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
+    let (pr_exit_rect, _) = rt
+        .presented("master-sheet-layer/1")
+        .expect("Layer 2 still animating out on exit frames");
+    assert!(
+        pr_exit_rect[0] > pr_settled_rect[0] + 20.0,
+        "Layer 2 PR sheet must slide out to the right (exit x={} vs settled x={})",
+        pr_exit_rect[0],
+        pr_settled_rect[0]
+    );
+    for _ in 0..30 {
+        rt.step_headless(1.0 / 60.0);
+    }
+    assert!(
+        rt.presented("master-sheet-layer/1").is_none(),
+        "Layer 2 must unmount once its slide-out completes"
+    );
+    let (restored_l1, _) = rt
+        .presented("master-sheet-layer/0")
+        .expect("Layer 1 restored after Layer 2 pop");
+    assert!(
+        (restored_l1[0] - settled_rect[0]).abs() < 1.0,
+        "Layer 1 must glide smoothly back to its resting x (restored={} vs resting={})",
+        restored_l1[0],
+        settled_rect[0]
+    );
+
+    // 4. Close Layer 1 via Esc: Layer 1 slides out to the right and unmounts cleanly.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.step_headless(1.0 / 60.0);
+    rt.step_headless(1.0 / 60.0);
+    let (l1_exit_rect, _) = rt
+        .presented("master-sheet-layer/0")
+        .expect("Layer 1 still sliding out to the right");
+    assert!(
+        l1_exit_rect[0] > settled_rect[0] + 20.0,
+        "Layer 1 must slide out to the right on dismiss (exit x={} vs settled x={})",
+        l1_exit_rect[0],
+        settled_rect[0]
+    );
+    for _ in 0..30 {
+        rt.step_headless(1.0 / 60.0);
+    }
+    assert!(rt.presented("master-sheet-layer/0").is_none());
+    assert!(rt.presented("master-sheet-stack").is_none());
+
+    // 5. Reduce Motion: opening Layer 1 lands directly at its resting horizontal position (no slide).
+    rt.set_system_reduced_motion(true);
+    rt.step_headless(1.0 / 60.0);
+    let (rx, ry) = rt
+        .find("master-row-peek/env-home/t-anim")
+        .expect("Hub row visible for reduced motion check");
+    rt.pointer_move(rx, ry);
+    rt.pointer_down(rx, ry);
+    rt.pointer_up(rx, ry);
+    rt.step_headless(1.0 / 60.0);
+    let (rm_rect, _) = rt
+        .presented("master-sheet-layer/0")
+        .expect("Layer 1 mounted under Reduce Motion");
+    assert!(
+        (rm_rect[0] - settled_rect[0]).abs() < 1.0,
+        "Reduce Motion must skip horizontal slide-in (rm x={} vs resting x={})",
+        rm_rect[0],
+        settled_rect[0]
+    );
+}
