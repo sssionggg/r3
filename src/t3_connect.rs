@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -503,11 +504,36 @@ pub fn is_transient_connect_error(msg: &str) -> bool {
     TRANSIENT_ERROR_NEEDLES.iter().any(|n| lower.contains(n))
 }
 
+const MAX_CONNECT_JSON_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Bound the decoded body, including gzip expansion, before parsing any HTTP JSON.
+/// The extra byte distinguishes an exact fit from a truncated, possibly valid JSON prefix.
+pub(crate) fn read_http_body_bounded(resp: ureq::Response, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("JSON response exceeded {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn read_json_bounded<T: serde::de::DeserializeOwned>(
+    resp: ureq::Response,
+    max_bytes: u64,
+) -> Result<T, String> {
+    let bytes = read_http_body_bounded(resp, max_bytes).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
+
 fn clerk_error_message(err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            if let Ok(v) = serde_json::from_str::<Value>(&body)
+            if let Ok(v) = read_json_bounded::<Value>(resp, MAX_CONNECT_JSON_BYTES)
                 && let Some(msg) = v
                     .pointer("/errors/0/long_message")
                     .or_else(|| v.pointer("/errors/0/message"))
@@ -526,8 +552,7 @@ fn clerk_error_message(err: ureq::Error) -> String {
 fn relay_error_message(action: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
-            if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if let Ok(v) = read_json_bounded::<Value>(resp, MAX_CONNECT_JSON_BYTES) {
                 let reason = v
                     .get("reason")
                     .or_else(|| v.get("message"))
@@ -669,8 +694,7 @@ pub fn clerk_start_email_sign_in(
     let agent = make_relay_http_agent(15);
     let (client_token, resp) =
         clerk_post_form(&agent, cfg, "/v1/client/sign_ins", None, &[("identifier", email)])?;
-    let body: Value = resp
-        .into_json()
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid Clerk sign-in response: {e}"))?;
 
     let sign_in_id = body
@@ -753,8 +777,7 @@ pub fn clerk_attempt_first_factor(
     let field_name = if strategy == "password" { "password" } else { "code" };
     let form = [("strategy", strategy), (field_name, secret.trim())];
     let (next_token, resp) = clerk_post_form(&agent, cfg, &path, Some(client_token), &form)?;
-    let body: Value = resp
-        .into_json()
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid Clerk verification response: {e}"))?;
 
     let status = body
@@ -808,8 +831,7 @@ pub fn clerk_attempt_second_factor(
     let path = format!("/v1/client/sign_ins/{sign_in_id}/attempt_second_factor");
     let form = [("strategy", strategy), ("code", code.trim())];
     let (next_token, resp) = clerk_post_form(&agent, cfg, &path, Some(client_token), &form)?;
-    let body: Value = resp
-        .into_json()
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid Clerk 2FA response: {e}"))?;
 
     extract_completed_account(&body, next_token, email)
@@ -838,8 +860,7 @@ pub fn clerk_mint_relay_jwt(
 
     let header_token = extract_clerk_auth_header(&resp, &account.client_token);
     let rotated = (header_token != account.client_token).then_some(header_token);
-    let body: Value = resp
-        .into_json()
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid Clerk session token response: {e}"))?;
     let jwt = body
         .get("jwt")
@@ -885,8 +906,7 @@ pub fn relay_list_environments(
         .set("Authorization", &format!("Bearer {clerk_jwt}"))
         .call()
         .map_err(|e| relay_error_message("list T3 Connect environments", e))?;
-    let body: Value = resp
-        .into_json()
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid relay environments payload: {e}"))?;
     let envs = body
         .get("environments")
@@ -921,8 +941,7 @@ pub fn relay_exchange_dpop_token(
         ])
         .map_err(|e| relay_error_message("relay DPoP token exchange", e))?;
 
-    let parsed: RelayDpopTokenResponse = resp
-        .into_json()
+    let parsed: RelayDpopTokenResponse = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid relay DPoP token response: {e}"))?;
 
     Ok(CachedRelayDpopToken {
@@ -950,7 +969,7 @@ pub fn relay_check_environment_status(
         "T3 Connect environment status",
     )
     .ok()?;
-    let body: Value = resp.into_json().ok()?;
+    let body: Value = read_json_bounded(resp, MAX_CONNECT_JSON_BYTES).ok()?;
     body.get("status").and_then(Value::as_str).map(str::to_owned)
 }
 
@@ -974,7 +993,7 @@ pub fn relay_connect_environment(
         })),
         "T3 Connect environment bootstrap",
     )?;
-    resp.into_json::<RelayConnectBootstrap>()
+    read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
         .map_err(|e| format!("Invalid relay connect response: {e}"))
 }
 
@@ -986,7 +1005,7 @@ pub fn relay_create_environment_link_challenge(
     managed_tunnels_enabled: bool,
     publish_activity: bool,
 ) -> Result<RelayEnvironmentLinkChallengeResponse, String> {
-    relay_post_bearer_json(
+    let resp = relay_post_bearer_json(
         agent,
         relay_url,
         "/v1/client/environment-link-challenges",
@@ -997,9 +1016,9 @@ pub fn relay_create_environment_link_challenge(
             "managedTunnelsEnabled": managed_tunnels_enabled,
         }),
         "create T3 Connect link challenge",
-    )?
-    .into_json()
-    .map_err(|e| format!("Invalid relay link challenge response: {e}"))
+    )?;
+    read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
+        .map_err(|e| format!("Invalid relay link challenge response: {e}"))
 }
 
 /// Submits a host-signed link proof to register the host under the signed-in T3 Connect account.
@@ -1011,7 +1030,7 @@ pub fn relay_link_environment(
     managed_tunnels_enabled: bool,
     publish_activity: bool,
 ) -> Result<RelayEnvironmentLinkResponse, String> {
-    relay_post_bearer_json(
+    let resp = relay_post_bearer_json(
         agent,
         relay_url,
         "/v1/client/environment-links",
@@ -1023,9 +1042,9 @@ pub fn relay_link_environment(
             "managedTunnelsEnabled": managed_tunnels_enabled,
         }),
         "link host to T3 Connect",
-    )?
-    .into_json()
-    .map_err(|e| format!("Invalid relay link response: {e}"))
+    )?;
+    read_json_bounded(resp, MAX_CONNECT_JSON_BYTES)
+        .map_err(|e| format!("Invalid relay link response: {e}"))
 }
 
 #[cfg(test)]

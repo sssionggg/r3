@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 #[cfg(unix)]
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -33,7 +32,8 @@ use crate::storage::{PersistedConnectHostSession, load_cached_server_config};
 use crate::t3_connect::{
     CachedRelayDpopToken, DpopKeyPair, HostCloudLinkState, PersistedCloudAccount,
     RELAY_SCOPE_CONNECT, RELAY_SCOPE_STATUS, T3ConnectConfig, clerk_mint_relay_jwt,
-    is_permanent_connect_auth_error, is_transient_connect_error, relay_connect_environment,
+    is_permanent_connect_auth_error, is_transient_connect_error, read_http_body_bounded,
+    read_json_bounded, relay_connect_environment,
     relay_create_environment_link_challenge, relay_exchange_dpop_token, relay_link_environment,
 };
 
@@ -47,30 +47,22 @@ use super::{
 /// Caps JSON response bodies read from HTTP endpoints so an untrusted server cannot exhaust memory.
 const MAX_DESCRIPTOR_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_HTTP_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SNAPSHOT_JSON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Reads a JSON response body, distinguishing retryable transport/IO read errors (`Err((true, ..))`)
 /// from non-retryable payload-size or JSON decode errors (`Err((false, ..))`).
 fn read_json_response<T: DeserializeOwned>(
     resp: ureq::Response,
-    max_bytes: Option<u64>,
+    max_bytes: u64,
     label: &str,
 ) -> Result<T, (bool, String)> {
-    let mut bytes = Vec::new();
-    let read_res = match max_bytes {
-        Some(limit) => resp
-            .into_reader()
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes),
-        None => resp.into_reader().read_to_end(&mut bytes),
-    };
-    if let Err(e) = read_res {
-        return Err((true, format!("Network error reading {label}: {e}")));
-    }
-    if let Some(limit) = max_bytes
-        && bytes.len() as u64 > limit
-    {
-        return Err((false, format!("JSON response exceeded {limit} bytes")));
-    }
+    let bytes = read_http_body_bounded(resp, max_bytes).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            (false, format!("Invalid {label}: {e}"))
+        } else {
+            (true, format!("Network error reading {label}: {e}"))
+        }
+    })?;
     serde_json::from_slice(&bytes).map_err(|e| (false, format!("Invalid {label}: {e}")))
 }
 
@@ -166,21 +158,6 @@ fn call_idempotent_http<T>(
     Err(last_err.unwrap_or_else(|| {
         IdempotentHttpError::Other(HttpCallError::Other("Network error".to_owned()))
     }))
-}
-
-fn read_json_bounded<T: DeserializeOwned>(
-    resp: ureq::Response,
-    max_bytes: u64,
-) -> Result<T, String> {
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed reading JSON response: {e}"))?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("JSON response exceeded {} bytes", max_bytes));
-    }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
 /// Builds a non-redirecting HTTP agent so `Authorization` / `DPoP` headers cannot leak off-origin.
@@ -283,6 +260,18 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
         return Err("Server base URL must not contain query parameters or fragments.".to_owned());
     }
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn is_loopback_test_relay(url: &str) -> bool {
+    cfg!(test) && url.starts_with("http://127.0.0.1:")
+}
+
+/// Check the supplied scheme before normalization can add one to a bare hostname.
+pub(super) fn t3_connect_direct_url(raw: &str) -> Result<String, String> {
+    if !raw.starts_with("https://") {
+        return Err("T3 Connect direct routes require HTTPS.".to_owned());
+    }
+    normalize_base_url(raw)
 }
 
 /// Validates an explicit WebSocket endpoint URL returned by the T3 Connect relay (or cache)
@@ -403,7 +392,8 @@ impl HttpCallError {
 pub(super) fn classify_http_error(resp: ureq::Error) -> HttpCallError {
     match resp {
         ureq::Error::Status(code, response) => {
-            let body = response.into_string().unwrap_or_default();
+            let body = read_http_body_bounded(response, MAX_DESCRIPTOR_JSON_BYTES).unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
             let trimmed = body.trim();
             let trimmed_lower = trimmed.to_ascii_lowercase();
             let looks_html = trimmed.starts_with('<')
@@ -507,7 +497,7 @@ pub(super) fn fetch_auth_session(
         auth,
         15,
         |req| req,
-        |resp| read_json_response(resp, Some(MAX_DESCRIPTOR_JSON_BYTES), "auth session response"),
+        |resp| read_json_response(resp, MAX_DESCRIPTOR_JSON_BYTES, "auth session response"),
     )
     .map_err(IdempotentHttpError::into_message)
 }
@@ -526,7 +516,12 @@ pub(super) fn post_auth_json(
         None => req.call(),
     }
     .map_err(classify_http_error)?;
-    Ok(read_json_bounded::<Value>(resp, MAX_HTTP_JSON_BYTES).unwrap_or(Value::Null))
+    let bytes = read_http_body_bounded(resp, MAX_HTTP_JSON_BYTES)
+        .map_err(|e| HttpCallError::Other(e.to_string()))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| HttpCallError::Other(format!("Invalid response: {e}")))
 }
 
 pub(super) fn fetch_descriptor(agent: &ureq::Agent, base_url: &str) -> Result<EnvironmentDescriptor, String> {
@@ -605,15 +600,14 @@ pub(super) fn exchange_dpop_bootstrap(
 
     match resp {
         Ok(ok_resp) => {
-            let parsed = ok_resp.into_json::<TokenExchangeResponse>().map_err(|e| {
-                DpopExchangeError::Transient(format!("Invalid token exchange response: {e}"))
-            })?;
+            let parsed = read_json_bounded::<TokenExchangeResponse>(ok_resp, MAX_DESCRIPTOR_JSON_BYTES)
+                .map_err(|e| DpopExchangeError::Transient(format!("Invalid token exchange response: {e}")))?;
             let ttl = Duration::from_secs(parsed.expires_in.unwrap_or(3600).max(60));
             Ok((parsed.access_token, ttl))
         }
         Err(ureq::Error::Status(code, response)) => {
-            let body = response.into_string().unwrap_or_default();
-            let detail = serde_json::from_str::<Value>(&body).ok().and_then(|v| {
+            let body = read_json_bounded::<Value>(response, MAX_DESCRIPTOR_JSON_BYTES);
+            let detail = body.ok().and_then(|v| {
                 if v.get("code").and_then(Value::as_str) == Some("connect_approval_pending") {
                     return Some(Err(DpopExchangeError::ApprovalPending));
                 }
@@ -657,7 +651,7 @@ pub(super) fn fetch_host_cloud_link_state(
         auth,
         15,
         |req| req,
-        |resp| read_json_response(resp, Some(MAX_DESCRIPTOR_JSON_BYTES), "cloud link state response"),
+        |resp| read_json_response(resp, MAX_DESCRIPTOR_JSON_BYTES, "cloud link state response"),
     )
     .map_err(IdempotentHttpError::into_message)
 }
@@ -803,7 +797,7 @@ pub(super) fn fetch_shell(
         auth,
         30,
         |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
-        |resp| read_json_response::<Value>(resp, None, "shell snapshot"),
+        |resp| read_json_response::<Value>(resp, MAX_SNAPSHOT_JSON_BYTES, "shell snapshot"),
     )
     .map_err(IdempotentHttpError::into_http_call_error)?;
     expand_shell_wire_ids_only(&mut raw);
@@ -826,7 +820,7 @@ pub(super) fn fetch_thread_at(
         15,
         |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
         |resp| {
-            read_json_response::<ThreadDetailSnapshot>(resp, None, "thread snapshot").map(
+            read_json_response::<ThreadDetailSnapshot>(resp, MAX_SNAPSHOT_JSON_BYTES, "thread snapshot").map(
                 |mut detail| {
                     detail.projection.restore_deduped_bodies();
                     detail
@@ -889,7 +883,7 @@ pub(super) fn fetch_thread_history_page_once(
         auth,
         60,
         |req| req.set(ORCHESTRATION_PROTOCOL_HEADER, ORCHESTRATION_PROTOCOL_VERSION),
-        |resp| read_json_response::<ThreadHistoryPage>(resp, None, "thread history page"),
+        |resp| read_json_response::<ThreadHistoryPage>(resp, MAX_SNAPSHOT_JSON_BYTES, "thread history page"),
     )
     .map_err(IdempotentHttpError::into_message)
 }
@@ -970,7 +964,7 @@ pub(super) fn mint_ws_ticket_at(
         |resp| {
             read_json_response::<WebSocketTicketResponse>(
                 resp,
-                Some(MAX_DESCRIPTOR_JSON_BYTES),
+                MAX_DESCRIPTOR_JSON_BYTES,
                 "wsTicket response",
             )
             .map(|r| r.ticket)
@@ -1226,7 +1220,7 @@ pub(super) fn open_websocket(
     };
 
     let mut ws_url = if let Some(explicit_ws) = ws_base_url {
-        let allow_loopback_ws = base_url.starts_with("http://");
+        let allow_loopback_ws = is_loopback_test_relay(base_url);
         let validated = normalize_ws_base_url(explicit_ws, base_url, allow_loopback_ws)
             .map_err(HttpCallError::Other)?;
         let mut parsed = Url::parse(&validated)
@@ -1583,7 +1577,7 @@ pub(super) fn try_t3_connect_upgrade(
     }
 
     if let Some(raw_direct) = direct_base_url {
-        let Ok(direct_http) = normalize_base_url(&raw_direct) else {
+        let Ok(direct_http) = t3_connect_direct_url(&raw_direct) else {
             return RouteUpgradeOutcome::Refused;
         };
         let direct_agent = build_http_agent(2, 6);
@@ -1710,7 +1704,7 @@ pub(super) fn try_t3_connect_upgrade(
     }
 
     // Relay route upgrade / failover
-    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+    let allow_loopback = is_loopback_test_relay(&cfg.relay_url);
     if let Some(cached) = cached_session {
         let now_ms = now_epoch_ms();
         let account_matches = !cached.account_id.is_empty()
@@ -1722,11 +1716,11 @@ pub(super) fn try_t3_connect_upgrade(
             && account_matches
             && still_fresh
             && let Ok(http_base_url) = normalize_base_url(&cached.http_base_url)
-            && (is_loopback_test_relay || http_base_url.starts_with("https://"))
+            && (allow_loopback || http_base_url.starts_with("https://"))
             && let Ok(ws_base_url) = normalize_ws_base_url(
                 &cached.ws_base_url,
                 &http_base_url,
-                is_loopback_test_relay,
+                allow_loopback,
             )
         {
             let fast_agent = build_http_agent(4, 20);
@@ -1862,7 +1856,7 @@ pub(super) fn try_t3_connect_route(
     // with `directEndpoint`). Verify reachability locally first so an unreachable LAN IP fails over
     // quickly without burning a relay round trip.
     if let Some(raw_direct) = direct_base_url {
-        let direct_http = match normalize_base_url(&raw_direct) {
+        let direct_http = match t3_connect_direct_url(&raw_direct) {
             Ok(u) => u,
             Err(err) => return RouteAttemptOutcome::Refused(err),
         };
@@ -2033,7 +2027,7 @@ pub(super) fn try_t3_connect_route(
         };
     }
 
-    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+    let allow_loopback = is_loopback_test_relay(&cfg.relay_url);
     if let Some(cached) = cached_session {
         let now_ms = now_epoch_ms();
         let account_matches = !cached.account_id.is_empty()
@@ -2045,11 +2039,11 @@ pub(super) fn try_t3_connect_route(
             && account_matches
             && still_fresh
             && let Ok(http_base_url) = normalize_base_url(&cached.http_base_url)
-            && (is_loopback_test_relay || http_base_url.starts_with("https://"))
+            && (allow_loopback || http_base_url.starts_with("https://"))
             && let Ok(ws_base_url) = normalize_ws_base_url(
                 &cached.ws_base_url,
                 &http_base_url,
-                is_loopback_test_relay,
+                allow_loopback,
             )
         {
             let fast_agent = build_http_agent(4, 20);
@@ -2614,6 +2608,11 @@ pub(super) fn mint_t3_connect_host_session_ex(
     sink: &EventSink,
 ) -> Result<(ureq::Agent, String, String, EnvironmentDescriptor, String, Duration), DpopExchangeError>
 {
+    let direct_endpoint = direct_endpoint
+        .map(|(agent, url)| t3_connect_direct_url(url).map(|url| (agent, url)))
+        .transpose()
+        .map_err(DpopExchangeError::Revoked)?;
+
     let relay_token = obtain_relay_dpop_token(
         relay_agent,
         cfg,
@@ -2674,8 +2673,8 @@ pub(super) fn mint_t3_connect_host_session_ex(
 
     let http_base_url = normalize_base_url(&bootstrap.endpoint.http_base_url)
         .map_err(DpopExchangeError::Revoked)?;
-    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
-    if !is_loopback_test_relay && !http_base_url.starts_with("https://") {
+    let allow_loopback = is_loopback_test_relay(&cfg.relay_url);
+    if !allow_loopback && !http_base_url.starts_with("https://") {
         return Err(DpopExchangeError::Revoked(
             "Security block: T3 Connect endpoint must use https://.".to_owned(),
         ));
@@ -2683,14 +2682,14 @@ pub(super) fn mint_t3_connect_host_session_ex(
     let ws_base_url = normalize_ws_base_url(
         &bootstrap.endpoint.ws_base_url,
         &http_base_url,
-        is_loopback_test_relay,
+        allow_loopback,
     )
     .map_err(DpopExchangeError::Revoked)?;
 
     if let Some((direct_agent, direct_http)) = direct_endpoint {
         // Post-cloud-bootstrap descriptor re-verification on the direct LAN/Tailnet endpoint
         // BEFORE exchanging the one-time bootstrap credential directly at `direct_http/oauth/token`!
-        let descriptor = fetch_descriptor(direct_agent, direct_http).map_err(|err| {
+        let descriptor = fetch_descriptor(direct_agent, &direct_http).map_err(|err| {
             DpopExchangeError::from_error_message(format!(
                 "Could not reach direct endpoint {direct_http} for {label}: {err}"
             ))
@@ -2702,7 +2701,7 @@ pub(super) fn mint_t3_connect_host_session_ex(
             )));
         }
         let (access_token, ttl) =
-            exchange_dpop_bootstrap(direct_agent, direct_http, &bootstrap.credential, dpop_key)?;
+            exchange_dpop_bootstrap(direct_agent, &direct_http, &bootstrap.credential, dpop_key)?;
         return Ok((
             direct_agent.clone(),
             http_base_url,
@@ -2786,7 +2785,7 @@ pub(super) fn connect_t3_connect_session(
         )));
     }
 
-    let is_loopback_test_relay = cfg.relay_url.starts_with("http://127.0.0.1:");
+    let allow_loopback = is_loopback_test_relay(&cfg.relay_url);
 
     // Fast path (mirrors Electron's cached `RemoteDpopAccessToken`): reuse an unexpired DPoP
     // session bound to this device's keypair to bypass Clerk + Relay on warm restarts.
@@ -2801,11 +2800,11 @@ pub(super) fn connect_t3_connect_session(
             && account_matches
             && still_fresh
             && let Ok(http_base_url) = normalize_base_url(&cached.http_base_url)
-            && (is_loopback_test_relay || http_base_url.starts_with("https://"))
+            && (allow_loopback || http_base_url.starts_with("https://"))
             && let Ok(ws_base_url) = normalize_ws_base_url(
                 &cached.ws_base_url,
                 &http_base_url,
-                is_loopback_test_relay,
+                allow_loopback,
             )
         {
             // Reuse one persistent keep-alive agent and verify the host's unauthenticated

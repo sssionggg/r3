@@ -429,8 +429,8 @@ pub fn move_route(env: &mut CatalogEnvironment, route_id: &str, delta: isize) ->
     true
 }
 
-/// Matches `t3code/routes.ts`: a paired bearer token may only travel over plain HTTP outside a
-/// tailnet when it was originally paired over plain HTTP on LAN or a public address.
+/// Only tokens originally paired over plain HTTP on LAN or a public address may be
+/// shared with another HTTP route. A server's tailnet label grants no exception.
 fn token_allows_plain_http(routes: &[CatalogRoute], cred_route_id: &str) -> bool {
     let Some(cred_route) = routes.iter().find(|r| r.id == cred_route_id) else {
         return false;
@@ -451,21 +451,21 @@ fn token_allows_plain_http(routes: &[CatalogRoute], cred_route_id: &str) -> bool
         && matches!(cred_route.kind, RouteKind::Lan | RouteKind::Public)
 }
 
-/// Returns true if connecting via `route` would send a paired bearer token in clear text over a
-/// transport it was never paired for (e.g. HTTPS/loopback/tailnet token -> plain HTTP LAN).
+/// Reject insecure direct routes before dialing, including stale or imported catalog entries.
 pub fn sends_token_in_clear(routes: &[CatalogRoute], route: &CatalogRoute) -> bool {
     match &route.auth {
-        RouteAuth::None | RouteAuth::T3Connect => false,
+        RouteAuth::None => false,
+        // Relay has no direct base URL. Its endpoints are checked separately at connection time.
+        RouteAuth::T3Connect => route
+            .base_url
+            .as_deref()
+            .is_some_and(|u| !u.starts_with("https://")),
         RouteAuth::Bearer {
             paired_over_https,
             shared_from_route_id,
             ..
         } => {
-            let is_plain_http = route
-                .base_url
-                .as_deref()
-                .is_some_and(|u| u.starts_with("http://"));
-            if !is_plain_http || route.tailscale_network {
+            if route.base_url.as_deref().is_none_or(|u| u.starts_with("https://")) {
                 return false;
             }
             if *paired_over_https {
@@ -554,6 +554,10 @@ pub fn merge_learned_routes(
         }
     };
 
+    let require_https = uses_t3_connect
+        || shared_cred_id
+            .as_deref()
+            .is_some_and(|id| !token_allows_plain_http(&env.routes, id));
     let mut reported_origins: Vec<(String, bool)> = Vec::new();
     let mut seen_origins: HashSet<String> = HashSet::new();
     let mut tailscale_origins: HashSet<String> = HashSet::new();
@@ -561,6 +565,9 @@ pub fn merge_learned_routes(
         let Some(origin) = normalize_origin(&ep.http_base_url) else {
             continue;
         };
+        if require_https && !origin.starts_with("https://") {
+            continue;
+        }
         let Ok(parsed) = Url::parse(&origin) else {
             continue;
         };
@@ -582,31 +589,22 @@ pub fn merge_learned_routes(
         .map(|r| (r.id.clone(), r.base_url.clone(), r.kind, r.tailscale_network))
         .collect();
 
-    let manual_origins: HashSet<String> = env
+    let mut known_origins: HashSet<String> = env
         .routes
         .iter()
         .filter(|r| !r.learned)
         .filter_map(|r| r.base_url.as_deref().and_then(normalize_origin))
         .collect();
 
-    let mut known_origins = manual_origins.clone();
     let mut kept: Vec<CatalogRoute> = Vec::with_capacity(env.routes.len() + reported_origins.len());
     let original_routes = env.routes.clone();
 
     for mut route in env.routes.drain(..) {
-        let origin = route.base_url.as_deref().and_then(normalize_origin);
         if !route.learned {
-            if let Some(ref o) = origin
-                && seen_origins.contains(o)
-            {
-                let is_ts = tailscale_origins.contains(o);
-                route.tailscale_network = is_ts;
-                route.kind = classify_url(o, is_ts);
-            }
             kept.push(route);
             continue;
         }
-        let Some(o) = origin else {
+        let Some(o) = route.base_url.as_deref().and_then(normalize_origin) else {
             continue;
         };
         if !seen_origins.contains(&o) || known_origins.contains(&o) {
@@ -624,14 +622,6 @@ pub fn merge_learned_routes(
 
     for (origin, is_tailnet) in reported_origins {
         if known_origins.contains(&origin) {
-            continue;
-        }
-        let is_http = origin.starts_with("http://");
-        if is_http
-            && !is_tailnet
-            && let Some(cred_id) = shared_cred_id.as_deref()
-            && !token_allows_plain_http(&original_routes, cred_id)
-        {
             continue;
         }
         let id = learned_route_id(&env.environment_id, &origin, shared_cred_id.as_deref());
@@ -800,7 +790,7 @@ pub fn build_connect_route_targets(
                                 credential: tok,
                                 auth_mode: AuthMode::BearerToken,
                                 expected_environment_id: Some(env.environment_id.clone()),
-                                require_https: paired_https && !route.tailscale_network,
+                                require_https: paired_https,
                             },
                             is_nearby: route.kind.is_nearby(),
                         });

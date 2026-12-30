@@ -25,7 +25,7 @@ use crate::t3_connect::{
     CachedRelayDpopToken, ClerkAuthStep, ClerkFactorOutcome, DpopKeyPair, PersistedCloudAccount,
     T3ConnectConfig, clerk_attempt_first_factor, clerk_attempt_second_factor,
     clerk_prepare_email_code, clerk_sign_out, clerk_start_email_sign_in,
-    is_transient_connect_error, make_relay_http_agent, relay_check_environment_status,
+    is_transient_connect_error, make_relay_http_agent, read_json_bounded, relay_check_environment_status,
     relay_list_environments,
 };
 
@@ -49,6 +49,8 @@ use super::{
     LaunchThreadRequest, PendingRpc, QueueChange, RuntimeKey, Session, SessionAuth,
     emit_thread_projection,
 };
+
+const MAX_PR_DIFF_JSON_BYTES: u64 = 32 * 1024 * 1024;
 
 type RelayCtx<'a> = (
     &'a ureq::Agent,
@@ -1330,8 +1332,10 @@ pub(super) fn worker_loop(
                     }
                 }
                 ClientCommand::SshStopPortForward { remote_port } => {
-                    let info = ssh_manager.remove_port_forward(remote_port);
-                    sink.emit(ClientEvent::SshTunnelUpdated(info));
+                    match ssh_manager.remove_port_forward(remote_port) {
+                        Ok(info) => sink.emit(ClientEvent::SshTunnelUpdated(info)),
+                        Err(err) => sink.emit(ClientEvent::SshForwardFailed(err)),
+                    }
                 }
                 ClientCommand::AttachDiscoveredLocalServer {
                     base_dir,
@@ -3577,7 +3581,7 @@ pub(super) fn worker_loop(
                                     ConnectRouteTarget::T3Connect {
                                         direct_base_url: Some(raw),
                                         ..
-                                    } => super::http::normalize_base_url(raw).ok(),
+                                    } => super::http::t3_connect_direct_url(raw).ok(),
                                     _ => None,
                                 };
                                 if let Some(url) = candidate_url
@@ -3898,8 +3902,7 @@ pub(super) fn worker_loop(
                                     req.send_json(payload).map_err(|err| err.to_string())
                                 })
                                 .and_then(|resp| {
-                                    resp.into_json::<PullRequestDiffResult>()
-                                        .map_err(|err| err.to_string())
+                                    read_json_bounded::<PullRequestDiffResult>(resp, MAX_PR_DIFF_JSON_BYTES)
                                 });
                             let event = match loaded {
                                 Ok(diff) => ClientEvent::PullRequestDiffLoaded { key, diff },

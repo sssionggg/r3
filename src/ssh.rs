@@ -707,6 +707,10 @@ fn push_ssh_opt(args: &mut Vec<String>, opt: impl Into<String>) {
     args.push(opt.into());
 }
 
+fn loopback_forward(local_port: u16, remote_port: u16) -> String {
+    format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
+}
+
 pub fn build_ssh_tunnel_args(
     target: &SshTunnelTarget,
     local_port: u16,
@@ -728,11 +732,16 @@ pub fn build_ssh_tunnel_args(
         "ServerAliveCountMax=3",
         "RemoteCommand=none",
         "RequestTTY=no",
+        "ClearAllForwardings=yes",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "PermitLocalCommand=no",
+        "Tunnel=no",
     ] {
         push_ssh_opt(&mut args, opt);
     }
     args.push("-L".to_owned());
-    args.push(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"));
+    args.push(loopback_forward(local_port, remote_port));
     if let Some(cp) = control_path {
         push_ssh_opt(
             &mut args,
@@ -817,16 +826,43 @@ fn ensure_askpass_helper(runtime_dir: &Path) -> Result<PathBuf, String> {
     set_private_mode(runtime_dir, 0o700)?;
 
     let helper_path = runtime_dir.join("ssh-askpass.sh");
-    // Read and immediately unlink the one-shot secret file so the credential can only be
-    // answered once (never replayed to a jump host or retained on disk / in ssh's environment).
-    let script = "#!/bin/sh\n\
-if [ -n \"${R3_SSH_AUTH_SECRET_FILE:-}\" ] && [ -f \"$R3_SSH_AUTH_SECRET_FILE\" ]; then\n\
-  SECRET=\"$(cat -- \"$R3_SSH_AUTH_SECRET_FILE\")\"\n\
-  rm -f -- \"$R3_SSH_AUTH_SECRET_FILE\"\n\
-  printf \"%s\\n\" \"$SECRET\"\n\
-  exit 0\n\
-fi\n\
-exit 1\n";
+    // ProxyJump children inherit askpass. Reject confirmations and unfamiliar prompts
+    // before even opening the file, so a later prompt from the intended host can use it.
+    let script = r#"#!/bin/sh
+export LC_ALL=C
+[ -z "${SSH_ASKPASS_PROMPT:-}" ] || exit 1
+[ -n "${R3_SSH_EXPECTED_HOST:-}" ] && [ -n "${R3_SSH_EXPECTED_DEST:-}" ] || exit 1
+case "${1:-}" in *[[:cntrl:]]*) exit 1 ;; esac
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+prompt=$(lower "${1:-}")
+prompt=${prompt% }
+case "$prompt" in
+  *authenticity*|*"continue connecting"*|*fingerprint*|*yes/no*|*known_hosts*|*confirm*) exit 1 ;;
+esac
+check_destination() {
+  host=$(lower "$R3_SSH_EXPECTED_HOST")
+  dest=$(lower "$R3_SSH_EXPECTED_DEST")
+  case "$1" in
+    "$host"|"$dest") return 0 ;;
+    ?*@"$host") [ "$dest" = "$host" ] && [ "${1#*@}" = "$host" ] && return 0 ;;
+  esac
+  exit 1
+}
+case "$prompt" in
+  password:|passphrase:|"enter password:"|"enter passphrase:") ;;
+  "enter passphrase for key '"*"':") ;;
+  *"'s password:"|*"'s passphrase:") check_destination "${prompt%"'s "*}" ;;
+  "("*") password:"|"("*") passphrase:")
+    target=${prompt#(}
+    check_destination "${target%") "*}" ;;
+  *) exit 1 ;;
+esac
+file=${R3_SSH_AUTH_SECRET_FILE:-}
+[ -f "$file" ] || exit 1
+secret=$(cat -- "$file") || exit 1
+rm -- "$file" || exit 1
+printf '%s\n' "$secret"
+"#;
     let needs_write = fs::read_to_string(&helper_path).ok().as_deref() != Some(script);
     if needs_write {
         fs::write(&helper_path, script)
@@ -912,9 +948,48 @@ pub enum SshTunnelStartOutcome {
     Failed(String),
 }
 
-struct PortForwardProcess {
+// OpenSSH applies ClearAllForwardings after parsing *all* arguments, including a later
+// -L. Install just the requested listener on the authenticated master via its private
+// control socket. -F none prevents the control request from loading config forwards,
+// and -O never falls back to making a new SSH connection.
+fn forward_command(
+    target: &SshTunnelTarget,
+    control_path: &Path,
+    action: &str,
     local_port: u16,
-    child: Child,
+    remote_port: u16,
+) -> Command {
+    let mut cmd = Command::new(SSH_BIN);
+    cmd.args(["-F", "none", "-S"])
+        .arg(control_path)
+        .args(["-O", action, "-L"])
+        .arg(loopback_forward(local_port, remote_port))
+        .arg("--")
+        .arg(target.destination())
+        .env_remove("T3CODE_TOKEN")
+        .env_remove("T3CODE_DEV_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn change_forward(
+    target: &SshTunnelTarget,
+    control_path: &Path,
+    action: &str,
+    local_port: u16,
+    remote_port: u16,
+) -> Result<(), String> {
+    let output = forward_command(target, control_path, action, local_port, remote_port)
+        .output()
+        .map_err(|e| format!("Failed to launch SSH {action}: {e}"))?;
+    if !output.status.success() {
+        let detail = redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
+        let detail = stderr_or_else(detail, || format!("ssh exited with {}", output.status));
+        return Err(format!("SSH {action} for remote port {remote_port} failed: {detail}"));
+    }
+    Ok(())
 }
 
 pub struct SshTunnelManager {
@@ -924,7 +999,7 @@ pub struct SshTunnelManager {
     local_port: Option<u16>,
     control_path: Option<PathBuf>,
     primary: Option<Child>,
-    forwards: HashMap<u16, PortForwardProcess>,
+    forwards: HashMap<u16, u16>, // remote port -> local port on the master
 }
 
 impl SshTunnelManager {
@@ -948,8 +1023,8 @@ impl SshTunnelManager {
         let mut forwards: Vec<SshPortForwardInfo> = self
             .forwards
             .iter()
-            .map(|(&remote_port, proc)| SshPortForwardInfo {
-                local_port: proc.local_port,
+            .map(|(&remote_port, &local_port)| SshPortForwardInfo {
+                local_port,
                 remote_port,
             })
             .collect();
@@ -971,9 +1046,7 @@ impl SshTunnelManager {
     }
 
     pub fn close_all(&mut self) {
-        for (_, mut fwd) in self.forwards.drain() {
-            kill_and_wait(&mut fwd.child);
-        }
+        self.forwards.clear();
         if let Some(mut primary) = self.primary.take() {
             kill_and_wait(&mut primary);
         }
@@ -1043,6 +1116,8 @@ impl SshTunnelManager {
             };
             cmd.env("SSH_ASKPASS", &helper)
                 .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("R3_SSH_EXPECTED_HOST", &target.host)
+                .env("R3_SSH_EXPECTED_DEST", target.destination())
                 .env("R3_SSH_AUTH_SECRET_FILE", &secret_file.path);
             if std::env::var_os("DISPLAY").is_none() {
                 cmd.env("DISPLAY", "r3");
@@ -1067,6 +1142,7 @@ impl SshTunnelManager {
             .timeout(Duration::from_millis(800))
             .build();
         let deadline = Instant::now() + SSH_READY_TIMEOUT;
+        let mut forwarding = false;
 
         loop {
             match child.try_wait() {
@@ -1098,7 +1174,17 @@ impl SshTunnelManager {
                 }
             }
 
-            if http_agent.get(&probe_url).call().is_ok() {
+            if !forwarding && control_path.exists() {
+                if let Err(err) = change_forward(
+                    &target, &control_path, "forward", local_port, target.remote_port,
+                ) {
+                    kill_and_wait(&mut child);
+                    let _ = fs::remove_file(&control_path);
+                    return SshTunnelStartOutcome::Failed(err);
+                }
+                forwarding = true;
+            }
+            if forwarding && http_agent.get(&probe_url).call().is_ok() {
                 spawn_stderr_drain(&mut child);
                 self.target = Some(target);
                 self.local_port = Some(local_port);
@@ -1130,56 +1216,25 @@ impl SshTunnelManager {
         if remote_port == 0 {
             return Err("Remote port must be between 1 and 65535.".to_owned());
         }
-        let target = self
-            .target
-            .clone()
-            .ok_or_else(|| "No active SSH tunnel to forward ports over.".to_owned())?;
-        if self.forwards.contains_key(&remote_port) {
-            return Ok(self.active_info().unwrap());
+        let (Some(target), Some(path)) = (&self.target, &self.control_path) else {
+            return Err("No active SSH tunnel to forward ports over.".to_owned());
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.forwards.entry(remote_port) {
+            let local_port = allocate_loopback_port()?;
+            change_forward(target, path, "forward", local_port, remote_port)?;
+            entry.insert(local_port);
         }
-        let local_port = allocate_loopback_port()?;
-        let args = build_ssh_tunnel_args(
-            &target,
-            local_port,
-            remote_port,
-            true,
-            self.control_path.as_deref(),
-            false,
-        );
-        let mut child = Command::new(SSH_BIN)
-            .args(&args)
-            .env_remove("T3CODE_TOKEN")
-            .env_remove("T3CODE_DEV_AUTH_TOKEN")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed to launch SSH port forward: {e}"))?;
-
-        // Give ssh a brief moment to report immediate bind/auth failures.
-        std::thread::sleep(Duration::from_millis(200));
-        if let Ok(Some(status)) = child.try_wait() {
-            let detail = stderr_or_else(drain_child_stderr(&mut child), || {
-                format!("ssh exited with {status}")
-            });
-            return Err(format!(
-                "Failed to forward remote port {remote_port}: {detail}"
-            ));
-        }
-
-        spawn_stderr_drain(&mut child);
-        self.forwards.insert(
-            remote_port,
-            PortForwardProcess { local_port, child },
-        );
         Ok(self.active_info().unwrap())
     }
 
-    pub fn remove_port_forward(&mut self, remote_port: u16) -> Option<ActiveSshTunnelInfo> {
-        if let Some(mut proc) = self.forwards.remove(&remote_port) {
-            kill_and_wait(&mut proc.child);
+    pub fn remove_port_forward(&mut self, remote_port: u16) -> Result<Option<ActiveSshTunnelInfo>, String> {
+        if let (Some(target), Some(path), Some(&local_port)) =
+            (&self.target, &self.control_path, self.forwards.get(&remote_port))
+        {
+            change_forward(target, path, "cancel", local_port, remote_port)?;
+            self.forwards.remove(&remote_port);
         }
-        self.active_info()
+        Ok(self.active_info())
     }
 }
 
@@ -1295,6 +1350,127 @@ Host gpu-1
     }
 
     #[test]
+    fn ssh_master_suppresses_config_forwards_and_control_requests_only_touch_one_port() {
+        let target = SshTunnelTarget::parse("alice@gpu.local:2222", "", "4000").unwrap();
+        let socket = Path::new("/tmp/r3-test-control");
+        for batch in [true, false] {
+            let args = build_ssh_tunnel_args(&target, 54321, 4000, batch, Some(socket), true);
+            let forward = args.iter().position(|arg| arg == "-L").unwrap();
+            for option in [
+                "ClearAllForwardings=yes", "ForwardAgent=no", "ForwardX11=no",
+                "PermitLocalCommand=no", "Tunnel=no", "ExitOnForwardFailure=yes",
+                "ConnectTimeout=10", "ServerAliveInterval=15", "ServerAliveCountMax=3",
+                "RemoteCommand=none", "RequestTTY=no",
+                if batch { "BatchMode=yes" } else { "BatchMode=no" },
+            ] {
+                assert!(args[..forward].windows(2).any(|pair| pair == ["-o", option]), "{option}");
+            }
+            assert_eq!(args[forward + 1], "127.0.0.1:54321:127.0.0.1:4000");
+        }
+        for action in ["forward", "cancel"] {
+            let command = forward_command(&target, socket, action, 54321, 4000);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args,
+                ["-F", "none", "-S", "/tmp/r3-test-control", "-O", action, "-L",
+                 "127.0.0.1:54321:127.0.0.1:4000", "--", "alice@gpu.local"]
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn openssh_effective_config_isolates_the_requested_listener() {
+        // -G only prints configuration. Supply synthetic forwards without consulting ~/.ssh.
+        let target = SshTunnelTarget::parse("alice@gpu.local", "", "4000").unwrap();
+        let socket = Path::new("/tmp/r3-test-control");
+        let master = build_ssh_tunnel_args(&target, 54321, 4000, true, Some(socket), true);
+        let effective_forwards = |cmd: &mut Command| {
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().lines()
+                .filter(|line| ["localforward ", "remoteforward ", "dynamicforward "]
+                    .iter().any(|prefix| line.starts_with(prefix)))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut config = Command::new("/usr/bin/ssh");
+        config.args([
+            "-G", "-F", "none",
+            "-o", "LocalForward=13101 127.0.0.1:13102",
+            "-o", "RemoteForward=13103 127.0.0.1:13104",
+            "-o", "DynamicForward=13105",
+        ]).args(master);
+        assert!(effective_forwards(&mut config).is_empty());
+
+        let request = forward_command(&target, socket, "forward", 54321, 4000);
+        let mut config = Command::new("/usr/bin/ssh");
+        config.arg("-G").args(request.get_args());
+        let listeners = effective_forwards(&mut config);
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].replace(['[', ']'], ""), "localforward 127.0.0.1:54321 127.0.0.1:4000");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_only_consumes_the_secret_for_matching_authentication_prompts() {
+        let manager = SshTunnelManager::new();
+        let dir = &manager.runtime_dir;
+        let helper = ensure_askpass_helper(dir).unwrap();
+        let ask = |file: &TempAskpassSecret, prompt: &str, dest: &str, hint: &str| {
+            Command::new(&helper)
+                .env("R3_SSH_AUTH_SECRET_FILE", &file.path)
+                .env("R3_SSH_EXPECTED_HOST", "gpu.local")
+                .env("R3_SSH_EXPECTED_DEST", dest)
+                .env("SSH_ASKPASS_PROMPT", hint)
+                .arg(prompt)
+                .output()
+                .unwrap()
+        };
+        let dest = "alice@gpu.local";
+        let secret = "a test passphrase $with 'quotes'";
+        let file = TempAskpassSecret::create(dir, secret).unwrap();
+        for (prompt, hint) in [
+            ("The authenticity of host 'gpu.local' can't be established.", ""),
+            ("Are you sure you want to continue connecting (yes/no)?", ""),
+            ("Enter passphrase for key 'fingerprint':", ""),
+            ("Enter passphrase for key 'known_hosts':", ""),
+            ("Password:", "confirm"),
+            ("Confirm password:", ""),
+            ("alice@jump.example's password:", ""),
+            ("alice@gpu.local.example's password:", ""),
+            ("bob@gpu.local's password:", ""),
+            ("(alice@jump.example) Password:", ""),
+            ("alice@jump.example's passphrase:", ""),
+            ("alice@gpu.local's password:\nPassword:", ""),
+            ("Verification code:", ""),
+            ("", ""),
+        ] {
+            let output = ask(&file, prompt, dest, hint);
+            assert_eq!(output.status.code(), Some(1), "{prompt}");
+            assert!(output.stdout.is_empty(), "{prompt}");
+            assert_eq!(fs::read_to_string(&file.path).unwrap(), secret);
+        }
+        for (prompt, expected) in [
+            ("alice@GPU.local's PaSsWoRd: ", dest),
+            ("(alice@gpu.local) Password:", dest),
+            ("alice@gpu.local's password:", "gpu.local"),
+            ("Password:", dest),
+            ("Enter passphrase for key '/home/alice/.ssh/id_ed25519': ", dest),
+            ("PASSPHRASE:", dest),
+        ] {
+            let file = TempAskpassSecret::create(dir, secret).unwrap();
+            let output = ask(&file, prompt, expected, "");
+            assert!(output.status.success(), "{prompt}");
+            assert_eq!(output.stdout, format!("{secret}\n").as_bytes());
+            assert!(!file.path.exists());
+            let replay = ask(&file, prompt, expected, "");
+            assert_eq!(replay.status.code(), Some(1));
+            assert!(replay.stdout.is_empty());
+        }
+    }
+
+    #[test]
     fn ssh_auth_failure_classifier_matches_openssh_messages() {
         assert!(is_ssh_auth_failure(
             "alice@host: Permission denied (publickey,password,keyboard-interactive)."
@@ -1309,14 +1485,7 @@ Host gpu-1
     fn askpass_uses_private_one_shot_secret_file_cleaned_on_drop() {
         let dir = std::env::temp_dir().join(format!("r3-ssh-askpass-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let helper = ensure_askpass_helper(&dir).expect("write askpass helper");
-        let helper_src = fs::read_to_string(&helper).unwrap();
-        assert!(
-            helper_src.contains("R3_SSH_AUTH_SECRET_FILE")
-                && helper_src.contains("rm -f")
-                && !helper_src.contains("R3_SSH_AUTH_SECRET\""),
-            "askpass helper must consume and unlink R3_SSH_AUTH_SECRET_FILE, not env secret"
-        );
+        ensure_askpass_helper(&dir).expect("write askpass helper");
 
         let secret_path = {
             let guard = TempAskpassSecret::create(&dir, "my-ssh-passphrase").unwrap();
