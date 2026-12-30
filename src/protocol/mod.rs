@@ -1747,6 +1747,8 @@ pub struct ThreadPullRequestSnapshot {
     pub checks_state: Option<String>,
     #[serde(default)]
     pub mergeability: Option<String>,
+    #[serde(default)]
+    pub rebase_required: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
@@ -1781,7 +1783,7 @@ pub struct ThreadLinkedPullRequest {
     pub url: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ResolvedThreadPr {
     pub project_id: String,
     pub host: Option<String>,
@@ -1795,6 +1797,10 @@ pub struct ResolvedThreadPr {
     pub base_branch: Option<String>,
     pub checks_state: Option<String>,
     pub review_decision: Option<String>,
+    #[serde(default)]
+    pub mergeability: Option<String>,
+    #[serde(default)]
+    pub rebase_required: Option<bool>,
     pub additions: Option<usize>,
     pub deletions: Option<usize>,
 }
@@ -2291,6 +2297,8 @@ impl ThreadShell {
                 base_branch: snap.and_then(|s| s.base_branch.clone()),
                 checks_state: snap.and_then(|s| s.checks_state.clone()),
                 review_decision: snap.and_then(|s| s.review_decision.clone()),
+                mergeability: snap.and_then(|s| s.mergeability.clone()),
+                rebase_required: snap.and_then(|s| s.rebase_required),
                 additions: snap.and_then(|s| s.additions),
                 deletions: snap.and_then(|s| s.deletions),
             });
@@ -2329,6 +2337,8 @@ impl ThreadShell {
                     base_branch: None,
                     checks_state: None,
                     review_decision: None,
+                    mergeability: None,
+                    rebase_required: None,
                     additions: None,
                     deletions: None,
                 });
@@ -2400,6 +2410,8 @@ impl ThreadShell {
                 base_branch: snap.and_then(|s| s.base_branch.clone()),
                 checks_state: snap.and_then(|s| s.checks_state.clone()),
                 review_decision: snap.and_then(|s| s.review_decision.clone()),
+                mergeability: snap.and_then(|s| s.mergeability.clone()),
+                rebase_required: snap.and_then(|s| s.rebase_required),
                 additions: snap.and_then(|s| s.additions),
                 deletions: snap.and_then(|s| s.deletions),
             };
@@ -2443,6 +2455,8 @@ impl ThreadShell {
                 base_branch: None,
                 checks_state: None,
                 review_decision: None,
+                mergeability: None,
+                rebase_required: None,
                 additions: None,
                 deletions: None,
             };

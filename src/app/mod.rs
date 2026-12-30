@@ -1106,6 +1106,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub pr_refresh_expected_batches: usize,
     pub pr_refresh_received_batches: usize,
     pub pr_refresh_includes_done: bool = true,
+    pub pr_refresh_incomplete: bool,
+    pub pr_refresh_covered_projects: Vec<String>,
+    pub pr_refresh_errored_projects: HashSet<String>,
     pub pr_refresh_seen_keys: HashSet<(String, u64)>,
     /// Why some of the last refresh could not load.
     pub pr_refresh_error: Option<String>,

@@ -2127,6 +2127,45 @@ pub(super) fn sidebar_memo_version_with_data(
         hash_thread_shell_meta(thread, &mut h);
     }
     s.project_scope_menu_open.hash(&mut h);
+    s.pull_requests
+        .cached_hash(1, |prs| {
+            let mut ph = FastHasher::new();
+            prs.len().hash(&mut ph);
+            for pr in prs {
+                pr.repository.hash(&mut ph);
+                pr.number.hash(&mut ph);
+                pr.state.hash(&mut ph);
+                pr.is_draft.hash(&mut ph);
+                pr.mergeability.hash(&mut ph);
+                pr.rebase_required.hash(&mut ph);
+            }
+            ph.finish()
+        })
+        .hash(&mut h);
+    s.master_feed.rev.hash(&mut h);
+    s.active_pr_view
+        .as_ref()
+        .map(|v| {
+            (
+                v.key.as_str(),
+                v.detail.as_ref().map(|d| (d.state.as_str(), d.is_draft)),
+                v.fallback_state.as_deref(),
+            )
+        })
+        .hash(&mut h);
+    hash_unordered(
+        s.cached_pr_views.len(),
+        s.cached_pr_views.iter(),
+        &mut h,
+        |(k, v), ch| {
+            k.hash(ch);
+            v.detail
+                .as_ref()
+                .map(|d| (d.state.as_str(), d.is_draft))
+                .hash(ch);
+            v.fallback_state.as_deref().hash(ch);
+        },
+    );
     s.selected_thread.hash(&mut h);
     s.sidebar_hovered_thread.hash(&mut h);
     s.sidebar_hovered_group.hash(&mut h);

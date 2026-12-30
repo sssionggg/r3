@@ -250,6 +250,11 @@ pub(super) fn render_search_result_row(
     };
     time_bucket.hash(&mut hasher);
     hash_thread_shell_meta(thread, &mut hasher);
+    let pr_badge = s.resolved_thread_pr_badge(None, thread);
+    pr_badge
+        .as_ref()
+        .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
+        .hash(&mut hasher);
     if let Some(m) = search_match {
         m.source.hash(&mut hasher);
         m.snippet.hash(&mut hasher);
@@ -287,7 +292,7 @@ pub(super) fn render_search_result_row(
             .center_y()
             .child(title_el);
 
-        if let Some(badge) = thread.pr_badge() {
+        if let Some(badge) = pr_badge.as_ref() {
             let look = pr_look(Some(&badge.state), false, k);
             let pr_open = badge.primary.clone();
             let tid_pr = thread.id.clone();

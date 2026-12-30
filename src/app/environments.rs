@@ -146,6 +146,9 @@ pub struct EnvironmentSessionData {
     pub pr_refresh_expected_batches: usize,
     pub pr_refresh_received_batches: usize,
     pub pr_refresh_includes_done: bool,
+    pub pr_refresh_incomplete: bool,
+    pub pr_refresh_covered_projects: Vec<String>,
+    pub pr_refresh_errored_projects: HashSet<String>,
     pub pr_refresh_seen_keys: HashSet<(String, u64)>,
     pub pr_refresh_error: Option<String>,
     pub pr_reply: TextEdit,
@@ -338,6 +341,9 @@ impl Default for EnvironmentSessionData {
             pr_refresh_expected_batches: 0,
             pr_refresh_received_batches: 0,
             pr_refresh_includes_done: true,
+            pr_refresh_incomplete: false,
+            pr_refresh_covered_projects: Vec::new(),
+            pr_refresh_errored_projects: HashSet::new(),
             pr_refresh_seen_keys: HashSet::new(),
             pr_refresh_error: None,
             pr_reply: TextEdit::default(),
@@ -1040,6 +1046,9 @@ impl AppState {
         live.pr_last_refreshed_at = self.pr_last_refreshed_at.take();
         live.pr_done_last_refreshed_at = self.pr_done_last_refreshed_at.take();
         live.pr_refresh_includes_done = std::mem::replace(&mut self.pr_refresh_includes_done, true);
+        live.pr_refresh_incomplete = std::mem::take(&mut self.pr_refresh_incomplete);
+        live.pr_refresh_covered_projects = std::mem::take(&mut self.pr_refresh_covered_projects);
+        live.pr_refresh_errored_projects = std::mem::take(&mut self.pr_refresh_errored_projects);
         live.prs_loaded_once = std::mem::take(&mut self.prs_loaded_once);
         live.pr_reply = std::mem::take(&mut self.pr_reply);
         live.pr_comment = std::mem::take(&mut self.pr_comment);
@@ -1289,6 +1298,9 @@ impl AppState {
         self.pr_last_refreshed_at = live.pr_last_refreshed_at;
         self.pr_done_last_refreshed_at = live.pr_done_last_refreshed_at;
         self.pr_refresh_includes_done = live.pr_refresh_includes_done;
+        self.pr_refresh_incomplete = live.pr_refresh_incomplete;
+        self.pr_refresh_covered_projects = live.pr_refresh_covered_projects;
+        self.pr_refresh_errored_projects = live.pr_refresh_errored_projects;
         self.prs_loaded_once = live.prs_loaded_once;
         self.pr_reply = live.pr_reply;
         self.pr_comment = live.pr_comment;

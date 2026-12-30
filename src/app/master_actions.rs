@@ -944,6 +944,8 @@ impl AppState {
                 base_branch: None,
                 checks_state: None,
                 review_decision: None,
+                mergeability: None,
+                rebase_required: None,
                 additions: None,
                 deletions: None,
             }

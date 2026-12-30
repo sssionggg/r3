@@ -1187,3 +1187,139 @@ fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
         "opening the workspace card must refresh stale open linked PR #260"
     );
 }
+
+#[test]
+fn hub_passive_open_pr_polling_and_workspace_card_dirty_and_behind_health() {
+    use super::harness::{live, runtime};
+    use crate::protocol::{
+        ProjectShell, PullRequestDetail, PullRequestEntry, ResolvedThreadPr,
+    };
+    use crate::ui::timeline::pr_health_visual;
+    use rune_kit::Kit;
+
+    let (mut state, sent) = live();
+    state.window_focused = true;
+    state.projects = vec![ProjectShell {
+        id: "p1".to_owned(),
+        title: "helm".to_owned(),
+        ..Default::default()
+    }]
+    .into();
+    state.prs_loaded_once = false;
+    state.pr_last_refreshed_at = None;
+    commands(&sent);
+
+    // 1. Workspace card `pr_health_visual` never labels DIRTY or rebase_required PRs as "Ready to merge".
+    let k = Kit::neutral(true);
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "p1".to_owned(),
+        repository: "acme/helm".to_owned(),
+        number: 701,
+        state: "open".to_owned(),
+        review_decision: Some("approved".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        mergeability: "DIRTY".to_owned(),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "p1".to_owned(),
+        repository: "acme/helm".to_owned(),
+        number: 702,
+        state: "open".to_owned(),
+        review_decision: Some("approved".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        rebase_required: Some(true),
+        ..Default::default()
+    });
+    let mut behind_view = crate::app::OpenPullRequestView::new(
+        "p1".to_owned(),
+        Some("github.com".to_owned()),
+        "acme/helm".to_owned(),
+        703,
+        "https://github.com/acme/helm/pull/703".to_owned(),
+    );
+    behind_view.detail = Some(PullRequestDetail {
+        project_id: "p1".to_owned(),
+        repository: "acme/helm".to_owned(),
+        number: 703,
+        state: "open".to_owned(),
+        review_decision: Some("approved".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        base_comparison: Some("behind".to_owned()),
+        ..Default::default()
+    });
+    state
+        .cached_pr_views
+        .insert(behind_view.key.clone(), behind_view);
+
+    let make_ref = |num: u64| ResolvedThreadPr {
+        project_id: "p1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/helm".to_owned(),
+        number: num,
+        url: format!("https://github.com/acme/helm/pull/{num}"),
+        state: Some("open".to_owned()),
+        review_decision: Some("approved".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        ..Default::default()
+    };
+    let (_, _, lbl_701) = pr_health_visual(&state, None, &make_ref(701), &k);
+    let (_, _, lbl_702) = pr_health_visual(&state, None, &make_ref(702), &k);
+    let (_, _, lbl_703) = pr_health_visual(&state, None, &make_ref(703), &k);
+    assert_eq!(lbl_701, "Conflicts", "DIRTY mergeability must show Conflicts");
+    assert_eq!(lbl_702, "Behind base", "rebase_required=true must show Behind base");
+    assert_eq!(lbl_703, "Behind base", "base_comparison=behind must show Behind base");
+
+    // 2. Switching to Hub triggers an open-only PR refresh when stale, and passive polling ticks
+    //    every 180s while focused & active (pausing when unfocused).
+    let mut rt = runtime(state);
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
+    let on_enter = commands(&sent);
+    assert!(
+        on_enter
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, refresh_epoch, .. } if state == "open" && *refresh_epoch > 0)),
+        "entering Hub when PRs are stale must trigger an epoch-tracked open-PR refresh: {on_enter:?}"
+    );
+    assert!(
+        !on_enter
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state != "open")),
+        "Hub open-PR refresh must not fetch merged/closed history"
+    );
+
+    let t0 = Instant::now();
+    rt.update(|s, tx| {
+        s.last_user_activity_at = t0 + Duration::from_secs(120);
+        s.poll_pull_requests(t0 + Duration::from_secs(120), tx);
+    });
+    assert!(
+        commands(&sent)
+            .iter()
+            .all(|c| !matches!(c, ClientCommand::LoadPullRequests { .. })),
+        "Hub passive PR poll must wait 180s"
+    );
+
+    rt.update(|s, tx| {
+        s.last_user_activity_at = t0 + Duration::from_secs(185);
+        s.poll_pull_requests(t0 + Duration::from_secs(185), tx);
+    });
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequests { state, .. } if state == "open")),
+        "Hub passive PR poll must refresh open PRs after 180s while user is active"
+    );
+
+    rt.update(|s, tx| {
+        s.window_focused = false;
+        s.poll_pull_requests(t0 + Duration::from_secs(600), tx);
+    });
+    assert!(
+        commands(&sent)
+            .iter()
+            .all(|c| !matches!(c, ClientCommand::LoadPullRequests { .. })),
+        "Hub passive PR poll must pause when window is unfocused"
+    );
+}

@@ -2365,7 +2365,8 @@ impl AppState {
                         changed_files: None,
                         review_decision: pr.review_decision,
                         checks_state: pr.checks_state,
-                        mergeability: None,
+                        mergeability: pr.mergeability,
+                        rebase_required: pr.rebase_required,
                     })),
                 },
             );

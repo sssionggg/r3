@@ -149,6 +149,7 @@ impl MasterSheetLayer {
 #[serde(rename_all = "snake_case")]
 pub enum PrFlipKind {
     ChecksFailed,
+    Conflicting,
     ReadyToMerge,
     ChangesRequested,
     Merged,
@@ -158,6 +159,7 @@ impl PrFlipKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::ChecksFailed => "CI failed",
+            Self::Conflicting => "Merge conflicts",
             Self::ReadyToMerge => "Ready to merge",
             Self::ChangesRequested => "Changes requested",
             Self::Merged => "Merged",
@@ -286,46 +288,151 @@ pub enum MasterComposerMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PrSignalSnapshot {
-    checks_failed: bool,
-    ready_to_merge: bool,
-    changes_requested: bool,
-    merged: bool,
+pub(crate) struct PrSignalSnapshot {
+    pub(crate) is_open: bool,
+    pub(crate) merged: bool,
+    pub(crate) closed: bool,
+    pub(crate) checks_failed: bool,
+    pub(crate) conflicting: bool,
+    pub(crate) changes_requested: bool,
+    pub(crate) blocked: bool,
+    pub(crate) behind: bool,
+    pub(crate) ready_to_merge: bool,
 }
 
 impl PrSignalSnapshot {
-    fn from_entry(pr: &PullRequestEntry) -> Self {
-        let merged = pr.state.eq_ignore_ascii_case("merged");
-        let is_open = pr.state.eq_ignore_ascii_case("open");
-        let checks_failed = matches!(
-            pr.checks_state.as_deref(),
-            Some("failing" | "failed" | "error" | "failure")
-        );
-        let changes_requested = matches!(
-            pr.review_decision.as_deref(),
-            Some("changes-requested" | "changes_requested" | "CHANGES_REQUESTED")
-        );
-        let approved = matches!(
-            pr.review_decision.as_deref(),
-            Some("approved" | "APPROVED")
-        );
-        let checks_green = matches!(
-            pr.checks_state.as_deref(),
-            Some("passing" | "passed" | "success" | "neutral" | "none")
-        ) || pr.checks_state.is_none();
-        let ready_to_merge = is_open && !pr.is_draft && approved && checks_green && !checks_failed;
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_fields(
+        state: Option<&str>,
+        is_draft: bool,
+        checks_state: Option<&str>,
+        review_decision: Option<&str>,
+        mergeability: Option<&str>,
+        merge_state_status: Option<&str>,
+        rebase_required: Option<bool>,
+        base_comparison: Option<&str>,
+        merge_queue: Option<&crate::protocol::PullRequestMergeQueueEntry>,
+    ) -> Self {
+        use crate::protocol::{
+            pr_is_behind, pr_mergeability_is_blocked, pr_mergeability_is_conflicting, pr_token_eq,
+        };
+        let merged = pr_token_eq(state, "merged");
+        let closed = pr_token_eq(state, "closed");
+        let is_open = !merged
+            && !closed
+            && state.is_none_or(|s| s.trim().is_empty() || pr_token_eq(Some(s), "open"));
+        let checks_failed = pr_token_eq(checks_state, "failing")
+            || pr_token_eq(checks_state, "failed")
+            || pr_token_eq(checks_state, "error")
+            || pr_token_eq(checks_state, "failure");
+        let checks_pending = pr_token_eq(checks_state, "pending")
+            || pr_token_eq(checks_state, "running")
+            || pr_token_eq(checks_state, "queued")
+            || pr_token_eq(checks_state, "in-progress")
+            || pr_token_eq(checks_state, "action-required");
+        let checks_green = checks_state.is_none_or(|s| {
+            s.trim().is_empty()
+                || pr_token_eq(Some(s), "passing")
+                || pr_token_eq(Some(s), "passed")
+                || pr_token_eq(Some(s), "success")
+                || pr_token_eq(Some(s), "neutral")
+                || pr_token_eq(Some(s), "none")
+        });
+        let changes_requested = pr_token_eq(review_decision, "changes-requested");
+        let approved = pr_token_eq(review_decision, "approved");
+        let merge_queued = merge_queue.is_some();
+        let merge_queue_unmergeable = merge_queue.is_some_and(|mq| mq.is_unmergeable());
+        let conflicting = is_open
+            && (pr_mergeability_is_conflicting(mergeability)
+                || pr_mergeability_is_conflicting(merge_state_status)
+                || merge_queue_unmergeable);
+        let blocked = is_open
+            && !conflicting
+            && (pr_mergeability_is_blocked(mergeability)
+                || pr_mergeability_is_blocked(merge_state_status));
+        let behind = is_open
+            && !conflicting
+            && !merge_queued
+            && (pr_is_behind(mergeability, rebase_required, base_comparison)
+                || pr_token_eq(merge_state_status, "behind"));
+        let ready_to_merge = is_open
+            && !is_draft
+            && approved
+            && !changes_requested
+            && checks_green
+            && !checks_failed
+            && !checks_pending
+            && !conflicting
+            && !blocked
+            && !behind
+            && !merge_queued;
         Self {
-            checks_failed,
-            ready_to_merge,
-            changes_requested,
+            is_open,
             merged,
+            closed,
+            checks_failed: is_open && checks_failed,
+            conflicting,
+            changes_requested: is_open && changes_requested,
+            blocked,
+            behind,
+            ready_to_merge,
+        }
+    }
+
+    pub(crate) fn from_entry(pr: &PullRequestEntry) -> Self {
+        Self::from_fields(
+            Some(pr.state.as_str()),
+            pr.is_draft,
+            pr.checks_state.as_deref(),
+            pr.review_decision.as_deref(),
+            Some(pr.mergeability.as_str()),
+            None,
+            pr.rebase_required,
+            None,
+            pr.merge_queue.as_deref(),
+        )
+    }
+
+    pub(crate) fn from_detail(detail: &crate::protocol::PullRequestDetail) -> Self {
+        let checks = crate::protocol::PullRequestCheck::overall(&detail.checks);
+        Self::from_fields(
+            Some(detail.state.as_str()),
+            detail.is_draft,
+            checks,
+            detail.review_decision.as_deref(),
+            Some(detail.mergeability.as_str()),
+            detail.merge_state_status.as_deref(),
+            detail.rebase_required,
+            detail.base_comparison.as_deref(),
+            detail.merge_queue.as_ref(),
+        )
+    }
+
+    pub(crate) fn hq_state(self) -> Option<HqPrState> {
+        if !self.is_open {
+            return None;
+        }
+        if self.checks_failed {
+            Some(HqPrState::ChecksFailed)
+        } else if self.conflicting {
+            Some(HqPrState::Conflicting)
+        } else if self.changes_requested {
+            Some(HqPrState::ChangesRequested)
+        } else if self.blocked {
+            Some(HqPrState::Blocked)
+        } else if self.behind {
+            Some(HqPrState::Behind)
+        } else if self.ready_to_merge {
+            Some(HqPrState::ReadyToMerge)
+        } else {
+            Some(HqPrState::Open)
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HqRowLevel {
-    /// Exception / decision required: Failed, actionable PlanReady, ChecksFailed, ChangesRequested.
+    /// Exception / decision required: Failed, actionable PlanReady, ChecksFailed, Conflicting, ChangesRequested.
     Decide,
     /// Unread finished or launched work (not visited since completion).
     Unread,
@@ -336,7 +443,10 @@ pub enum HqRowLevel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HqPrState {
     ChecksFailed,
+    Conflicting,
     ChangesRequested,
+    Blocked,
+    Behind,
     ReadyToMerge,
     Open,
 }
@@ -354,6 +464,7 @@ pub enum HqDecideReason {
     Failed,
     PlanReady,
     ChecksFailed,
+    Conflicting,
     ChangesRequested,
 }
 
@@ -396,7 +507,7 @@ impl HqThreadRow {
         self.prs.iter().find(|p| {
             matches!(
                 p.state,
-                HqPrState::ChecksFailed | HqPrState::ChangesRequested
+                HqPrState::ChecksFailed | HqPrState::Conflicting | HqPrState::ChangesRequested
             )
         })
     }
@@ -519,13 +630,16 @@ pub struct MasterFeedState {
     seeded_envs: HashSet<String>,
     /// Last known PR high-signal states for emitting real transitions only.
     pr_snapshots: HashMap<(String, String, u64), PrSignalSnapshot>,
+    /// Project ID associated with each observed PR snapshot so even when the last open PR in a
+    /// repo merges, a complete refresh of that project still detects it vanished.
+    pr_snapshot_projects: HashMap<(String, String, u64), String>,
     /// Global last known PR states keyed by `(repo_lower, number)` to suppress duplicate flips
     /// when multiple connected servers observe the same GitHub repository.
     pr_global_snapshots: HashMap<(String, u64), PrSignalSnapshot>,
-    /// PRs that were previously open in a repo's live list and disappeared on a subsequent
-    /// complete error-free open-PR refresh (i.e. merged/closed on GitHub before thread snapshots
-    /// or done-PR refreshes catch up). Keyed by `(env_id, repo_lower, number)`.
-    pr_absent_from_open: HashSet<(String, String, u64)>,
+    /// PRs absent from a complete, untruncated, error-free open-PR refresh of their covered
+    /// repository (merged or closed on GitHub before thread snapshots or done-PR refreshes catch
+    /// up). Keyed globally by `(repo_lower, number)` so shared repos stay in sync across servers.
+    pub(crate) pr_absent_from_open: HashSet<(String, u64)>,
     pr_seeded_envs: HashSet<String>,
     /// Local counter for monotonic ordering & memo invalidation.
     pub rev: u64,
@@ -566,6 +680,7 @@ impl Default for MasterFeedState {
             attachment_envs: HashMap::new(),
             seeded_envs: HashSet::new(),
             pr_snapshots: HashMap::new(),
+            pr_snapshot_projects: HashMap::new(),
             pr_global_snapshots: HashMap::new(),
             pr_absent_from_open: HashSet::new(),
             pr_seeded_envs: HashSet::new(),
@@ -590,6 +705,27 @@ impl MasterFeedState {
             st.prune(now_epoch_ms());
         }
         st
+    }
+
+    pub fn is_pr_known_merged_in_feed(&self, repo: &str, number: u64) -> bool {
+        let repo_lower = repo.to_ascii_lowercase();
+        if self
+            .pr_global_snapshots
+            .get(&(repo_lower, number))
+            .is_some_and(|s| s.merged)
+        {
+            return true;
+        }
+        self.entries.iter().any(|e| {
+            matches!(
+                &e.kind,
+                MasterFeedKind::PrChanged {
+                    repository,
+                    number: n,
+                    change: PrFlipKind::Merged,
+                } if *n == number && repository.eq_ignore_ascii_case(repo)
+            )
+        })
     }
 
     pub fn bump(&mut self) {
@@ -664,7 +800,9 @@ impl MasterFeedState {
         self.seeded_envs.clear();
         self.pr_seeded_envs.clear();
         self.pr_snapshots.clear();
+        self.pr_snapshot_projects.clear();
         self.pr_global_snapshots.clear();
+        self.pr_absent_from_open.clear();
         self.prefetch_queue.clear();
         self.prefetch_in_flight.clear();
         self.prefetch_retries.clear();
@@ -697,6 +835,7 @@ impl MasterFeedState {
         self.seeded_envs.remove(&env);
         self.pr_seeded_envs.remove(&env);
         self.pr_snapshots.retain(|(e, _, _), _| e != &env);
+        self.pr_snapshot_projects.retain(|(e, _, _), _| e != &env);
         self.prefetch_queue.retain(|(e, _)| e != &env);
         self.prefetch_in_flight.retain(|(e, _)| e != &env);
         self.prefetch_retries.retain(|(e, _), _| e != &env);
@@ -1139,11 +1278,33 @@ impl AppState {
     /// Same as `observe_master_pr_changes`, with `complete_repo_refresh` indicating a full,
     /// error-free open-PR refresh epoch so PRs that left a refreshed repository's open list
     /// immediately stop showing stale `ready` / `CI failed` pills.
+    #[cfg(test)]
     pub(super) fn observe_master_pr_changes_with_refresh(
         &mut self,
         env_id: &str,
         prs: &[PullRequestEntry],
         complete_repo_refresh: bool,
+    ) {
+        let empty_errored: HashSet<String> = HashSet::new();
+        self.observe_master_pr_changes_detailed(
+            env_id,
+            prs,
+            complete_repo_refresh,
+            &[],
+            &empty_errored,
+        );
+    }
+
+    /// Reconciles an environment's refreshed PR list with Hub's live PR signal tracker, superseding
+    /// stale flips when PRs merge, close, develop conflicts, or vanish from a complete, untruncated,
+    /// error-free open-PR refresh for their covered repositories.
+    pub(super) fn observe_master_pr_changes_detailed(
+        &mut self,
+        env_id: &str,
+        prs: &[PullRequestEntry],
+        complete_repo_refresh: bool,
+        covered_projects: &[String],
+        errored_projects: &HashSet<String>,
     ) {
         let env = norm_env_id(env_id);
         let first_load = self.master_feed.pr_seeded_envs.insert(env.clone());
@@ -1151,30 +1312,60 @@ impl AppState {
         let mut added = false;
         let mut changed_existing = false;
         let mut seen_repos: HashSet<String> = HashSet::new();
-        let mut seen_keys: HashSet<(String, u64)> = HashSet::new();
+        let mut seen_open_keys: HashSet<(String, u64)> = HashSet::new();
 
         for pr in prs {
             let repo_lower = pr.repository.to_ascii_lowercase();
-            seen_repos.insert(repo_lower.clone());
-            seen_keys.insert((repo_lower.clone(), pr.number));
+            let errored_proj =
+                !pr.project_id.is_empty() && errored_projects.contains(&pr.project_id);
+            if !errored_proj && !repo_lower.is_empty() {
+                seen_repos.insert(repo_lower.clone());
+            }
             let key = (env.clone(), repo_lower.clone(), pr.number);
+            let global_key = (repo_lower.clone(), pr.number);
+            if !pr.project_id.is_empty() {
+                self.master_feed
+                    .pr_snapshot_projects
+                    .insert(key.clone(), pr.project_id.clone());
+            }
             if pr.state.eq_ignore_ascii_case("open") {
-                self.master_feed.pr_absent_from_open.remove(&key);
+                seen_open_keys.insert(global_key.clone());
+                if self.master_feed.pr_absent_from_open.remove(&global_key) {
+                    changed_existing = true;
+                }
             }
             let next = PrSignalSnapshot::from_entry(pr);
             let prev = self.master_feed.pr_snapshots.insert(key, next);
             let global_prev = self
                 .master_feed
                 .pr_global_snapshots
-                .insert((repo_lower.clone(), pr.number), next);
+                .insert(global_key, next);
+
+            if !next.is_open && self.supersede_stale_pr_entries(&pr.repository, pr.number, next) {
+                changed_existing = true;
+            }
             if first_load {
+                if next.is_open
+                    && self.supersede_stale_pr_entries(&pr.repository, pr.number, next)
+                {
+                    changed_existing = true;
+                }
                 continue;
             }
-            let Some(prev) = prev else { continue };
+            let Some(prev) = prev else {
+                if next.is_open
+                    && self.supersede_stale_pr_entries(&pr.repository, pr.number, next)
+                {
+                    changed_existing = true;
+                }
+                continue;
+            };
             let flip = if next.merged && !prev.merged {
                 Some(PrFlipKind::Merged)
             } else if next.checks_failed && !prev.checks_failed {
                 Some(PrFlipKind::ChecksFailed)
+            } else if next.conflicting && !prev.conflicting {
+                Some(PrFlipKind::Conflicting)
             } else if next.changes_requested && !prev.changes_requested {
                 Some(PrFlipKind::ChangesRequested)
             } else if next.ready_to_merge && !prev.ready_to_merge {
@@ -1183,22 +1374,9 @@ impl AppState {
                 None
             };
             let Some(change) = flip else {
-                // If an earlier non-merged PR flip is no longer true live (e.g. CI recovered or PR
-                // closed), bump so the stream immediately drops the now-stale card.
                 if prev != next
-                    && self.master_feed.entries.iter().any(|e| {
-                        e.is_active()
-                            && matches!(
-                                &e.kind,
-                                MasterFeedKind::PrChanged {
-                                    repository,
-                                    number,
-                                    change,
-                                } if *number == pr.number
-                                    && repository.eq_ignore_ascii_case(&pr.repository)
-                                    && !matches!(change, PrFlipKind::Merged)
-                            )
-                    })
+                    && (self.supersede_stale_pr_entries(&pr.repository, pr.number, next)
+                        || self.has_active_non_merged_pr_entry(&pr.repository, pr.number))
                 {
                     changed_existing = true;
                 }
@@ -1210,105 +1388,170 @@ impl AppState {
                 let already_global = match change {
                     PrFlipKind::Merged => gp.merged,
                     PrFlipKind::ChecksFailed => gp.checks_failed,
+                    PrFlipKind::Conflicting => gp.conflicting,
                     PrFlipKind::ChangesRequested => gp.changes_requested,
                     PrFlipKind::ReadyToMerge => gp.ready_to_merge,
                 };
                 if already_global {
+                    if self.supersede_stale_pr_entries(&pr.repository, pr.number, next) {
+                        changed_existing = true;
+                    }
                     continue;
                 }
             }
-            // Only surface PRs linked to a real thread (never unlinked org PRs that belong in the
-            // dedicated PRs tab). Non-merged flips require a non-settled, non-archived thread.
-            let allow_settled = matches!(change, PrFlipKind::Merged);
-            let Some((owner_env, thread_id)) =
-                self.find_thread_for_pr_any_env(&env, &pr.repository, pr.number, allow_settled)
-            else {
-                continue;
-            };
-            // Supersede any prior active `PrChanged` entry for this `(repository, number)` across
-            // all environments so CI failed → Ready to merge → Merged never stacks cards.
-            for e in self.master_feed.entries.iter_mut() {
-                if !e.superseded
-                    && matches!(
-                        &e.kind,
-                        MasterFeedKind::PrChanged {
-                            repository,
-                            number,
-                            ..
-                        } if *number == pr.number
-                            && repository.eq_ignore_ascii_case(&pr.repository)
-                    )
-                {
-                    e.superseded = true;
+            if self.emit_master_pr_flip(&env, &pr.repository, pr.number, change, anchor.clone()) {
+                added = true;
+            } else if self.supersede_stale_pr_entries(&pr.repository, pr.number, next) {
+                changed_existing = true;
+            }
+        }
+
+        // When a complete, untruncated, error-free open-PR refresh finishes, compute every
+        // repository covered by this refresh (seen open repos + tracked project canonical repos +
+        // repos previously seen under queried projects, excluding errored projects). Any PR in a
+        // covered repo that is absent from `seen_open_keys` is no longer open on GitHub.
+        let mut verify_targets: Vec<(String, String, Option<String>, String, u64)> = Vec::new();
+        if complete_repo_refresh {
+            let mut covered_repos = seen_repos;
+            for p in self.projects_for_env(Some(&env)) {
+                if p.archived_at.is_some() || errored_projects.contains(&p.id) {
+                    continue;
+                }
+                if !covered_projects.is_empty() && !covered_projects.iter().any(|cp| cp == &p.id) {
+                    continue;
+                }
+                if let Some(repo_lower) = Self::canonical_repo_name_for_project(p) {
+                    covered_repos.insert(repo_lower);
                 }
             }
-            let now_ms = now_epoch_ms();
-            self.master_feed.entries.push(MasterFeedEntry {
-                id: format!(
-                    "pr/{owner_env}/{}/{}/{:?}/{now_ms}",
-                    pr.repository, pr.number, change
-                ),
-                env_id: owner_env,
-                thread_id,
-                kind: MasterFeedKind::PrChanged {
-                    repository: pr.repository.clone(),
-                    number: pr.number,
-                    change,
-                },
-                happened_ms: now_ms,
-                after_master_msg_id: anchor.clone(),
-                disclosed_to_master: false,
-                superseded: false,
-                dismissed: false,
-            });
-            added = true;
-        }
-        // When a complete error-free open-PR refresh finishes for a repo, any PR previously seen as
-        // open in that repo that is no longer returned by GitHub was merged or closed — expire its
-        // stale `ready` / `CI failed` / `changes` state right away.
-        if complete_repo_refresh && !seen_repos.is_empty() {
-            let vanished: Vec<(String, u64)> = self
-                .master_feed
-                .pr_snapshots
-                .iter()
-                .filter_map(|((c_env, repo_lower, num), snap)| {
-                    if c_env == &env
-                        && !snap.merged
-                        && seen_repos.contains(repo_lower)
-                        && !seen_keys.contains(&(repo_lower.clone(), *num))
-                    {
-                        Some((repo_lower.clone(), *num))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for (repo_lower, num) in vanished {
-                let abs_key = (env.clone(), repo_lower.clone(), num);
-                if self.master_feed.pr_absent_from_open.insert(abs_key.clone()) {
-                    changed_existing = true;
+            for ((c_env, repo_lower, _), pid) in &self.master_feed.pr_snapshot_projects {
+                if c_env == &env
+                    && !repo_lower.is_empty()
+                    && !errored_projects.contains(pid)
+                    && (covered_projects.is_empty()
+                        || covered_projects.iter().any(|cp| cp == pid))
+                {
+                    covered_repos.insert(repo_lower.clone());
                 }
-                if let Some(snap) = self.master_feed.pr_snapshots.get_mut(&abs_key) {
-                    snap.ready_to_merge = false;
-                    snap.checks_failed = false;
-                    snap.changes_requested = false;
-                }
-                for e in self.master_feed.entries.iter_mut() {
-                    if e.is_active()
-                        && matches!(
-                            &e.kind,
-                            MasterFeedKind::PrChanged {
-                                repository,
-                                number,
-                                change,
-                            } if *number == num
-                                && repository.eq_ignore_ascii_case(&repo_lower)
-                                && !matches!(change, PrFlipKind::Merged)
-                        )
-                    {
-                        e.superseded = true;
+            }
+
+            if !covered_repos.is_empty() {
+                // 1. PRs previously seen open in `pr_snapshots` that vanished from `seen_open_keys`.
+                let vanished: Vec<(String, u64)> = self
+                    .master_feed
+                    .pr_snapshots
+                    .iter()
+                    .filter_map(|((c_env, repo_lower, num), snap)| {
+                        if c_env == &env
+                            && snap.is_open
+                            && covered_repos.contains(repo_lower)
+                            && !seen_open_keys.contains(&(repo_lower.clone(), *num))
+                        {
+                            Some((repo_lower.clone(), *num))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for (repo_lower, num) in vanished {
+                    let abs_key = (repo_lower.clone(), num);
+                    if self.master_feed.pr_absent_from_open.insert(abs_key.clone()) {
                         changed_existing = true;
                     }
+                    let snap_key = (env.clone(), repo_lower.clone(), num);
+                    if let Some(snap) = self.master_feed.pr_snapshots.get_mut(&snap_key) {
+                        snap.is_open = false;
+                        snap.ready_to_merge = false;
+                        snap.checks_failed = false;
+                        snap.conflicting = false;
+                        snap.changes_requested = false;
+                        snap.blocked = false;
+                        snap.behind = false;
+                    }
+                    if let Some(gsnap) = self.master_feed.pr_global_snapshots.get_mut(&abs_key) {
+                        gsnap.is_open = false;
+                        gsnap.ready_to_merge = false;
+                        gsnap.checks_failed = false;
+                        gsnap.conflicting = false;
+                        gsnap.changes_requested = false;
+                        gsnap.blocked = false;
+                        gsnap.behind = false;
+                    }
+                    if self.supersede_non_merged_pr_entries(&repo_lower, num) {
+                        changed_existing = true;
+                    }
+                }
+
+                // 2. Active thread PR links whose snapshot still claims open (or unknown) for a
+                //    covered repo, yet are absent from the complete open-PR list (e.g. merged on
+                //    GitHub before r3 started). Immediately drop their stale ready/open status and
+                //    queue a bounded `pullRequests.summary` verification so GitHub's authoritative
+                //    `merged` / `closed` state syncs into thread snapshots & sidebar badges.
+                let mut absent_linked: Vec<(String, String, Option<String>, String, u64)> =
+                    Vec::new();
+                let mut seen_verify: HashSet<(String, u64)> = HashSet::new();
+                let focused_env = norm_env_id(&self.environment.environment_id);
+                let mut scan_threads = |t_env: &str, threads: &[ThreadShell]| {
+                    for thr in threads {
+                        if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() {
+                            continue;
+                        }
+                        for linked in thr.active_pull_requests() {
+                            if linked.number == 0 || linked.repository.is_empty() {
+                                continue;
+                            }
+                            let repo_lower = linked.repository.to_ascii_lowercase();
+                            if !covered_repos.contains(&repo_lower) {
+                                continue;
+                            }
+                            if seen_open_keys.contains(&(repo_lower.clone(), linked.number)) {
+                                continue;
+                            }
+                            let snap_already_done = linked.state.as_deref().is_some_and(|st| {
+                                st.eq_ignore_ascii_case("merged")
+                                    || st.eq_ignore_ascii_case("closed")
+                            });
+                            if snap_already_done {
+                                continue;
+                            }
+                            let key = (repo_lower, linked.number);
+                            if seen_verify.insert(key) {
+                                let project_id = if !linked.project_id.is_empty() {
+                                    linked.project_id
+                                } else {
+                                    thr.project_id.clone()
+                                };
+                                absent_linked.push((
+                                    t_env.to_owned(),
+                                    project_id,
+                                    linked.host,
+                                    linked.repository,
+                                    linked.number,
+                                ));
+                            }
+                        }
+                    }
+                };
+                scan_threads(&focused_env, self.threads.as_slice());
+                for other in self.other_servers.list() {
+                    if other.reach == Reach::Live {
+                        let oenv = norm_env_id(&other.id);
+                        scan_threads(&oenv, other.threads.as_slice());
+                    }
+                }
+                for (t_env, project_id, host, repo, num) in absent_linked {
+                    let repo_lower = repo.to_ascii_lowercase();
+                    if self
+                        .master_feed
+                        .pr_absent_from_open
+                        .insert((repo_lower.clone(), num))
+                    {
+                        changed_existing = true;
+                    }
+                    if self.supersede_non_merged_pr_entries(&repo_lower, num) {
+                        changed_existing = true;
+                    }
+                    verify_targets.push((t_env, project_id, host, repo, num));
                 }
             }
         }
@@ -1318,7 +1561,337 @@ impl AppState {
         } else if changed_existing {
             self.master_feed.bump();
         }
+        if !verify_targets.is_empty() {
+            self.verify_absent_linked_prs(&env, verify_targets);
+        }
         self.prefetch_recent_master_previews();
+    }
+
+    /// Dispatches bounded `LoadPullRequestSummary` checks for linked PRs absent from a complete
+    /// open-PR refresh so thread snapshots and sidebar badges quickly receive GitHub's exact
+    /// `"merged"` / `"closed"` state (or restore `"open"` if a brand-new PR was still indexing).
+    fn verify_absent_linked_prs(
+        &mut self,
+        refreshed_env: &str,
+        targets: Vec<(String, String, Option<String>, String, u64)>,
+    ) {
+        const MAX_VERIFY_PER_REFRESH: usize = 6;
+        let now = Instant::now();
+        let mut dispatched = 0usize;
+        for (owner_env, project_id, host, repository, number) in targets {
+            if dispatched >= MAX_VERIFY_PER_REFRESH {
+                break;
+            }
+            if project_id.is_empty() || repository.is_empty() || number == 0 {
+                continue;
+            }
+            let route_env = if self.env_is_live(Some(&owner_env)) {
+                owner_env
+            } else if self.env_is_live(Some(refreshed_env)) {
+                refreshed_env.to_owned()
+            } else {
+                continue;
+            };
+            if self.is_pr_env_rate_limited(Some(&route_env), now) {
+                continue;
+            }
+            let pr_key_l = crate::protocol::pr_identity_key(host.as_deref(), &repository, number)
+                .to_ascii_lowercase();
+            if self.pr_follow.linked_pr_summary_recently_read(&pr_key_l, now) {
+                continue;
+            }
+            let cmd = ClientCommand::LoadPullRequestSummary {
+                project_id,
+                host,
+                repository,
+                number,
+            };
+            if self.send_to_pr_env(Some(&route_env), cmd) {
+                self.pr_follow.mark_linked_pr_summary_read(pr_key_l, now);
+                dispatched += 1;
+            }
+        }
+    }
+
+    /// Updates Hub's PR signal state from a single authoritative `PullRequestEntry` (e.g.
+    /// `pullRequests.summary` or action summary response).
+    pub(super) fn observe_master_single_pr(&mut self, env_id: Option<&str>, pr: &PullRequestEntry) {
+        if pr.number == 0 || pr.repository.is_empty() {
+            return;
+        }
+        let next = PrSignalSnapshot::from_entry(pr);
+        self.observe_master_pr_snapshot(env_id, &pr.repository, pr.number, &pr.project_id, next);
+    }
+
+    /// Updates Hub's PR signal state from a single authoritative `PrSignalSnapshot` (e.g.
+    /// `pullRequests.detail` or `pullRequests.summary`).
+    pub(super) fn observe_master_pr_snapshot(
+        &mut self,
+        env_id: Option<&str>,
+        repository: &str,
+        number: u64,
+        project_id: &str,
+        next: PrSignalSnapshot,
+    ) {
+        if number == 0 || repository.is_empty() {
+            return;
+        }
+        let env = norm_env_id(env_id.unwrap_or(&self.environment.environment_id));
+        let repo_lower = repository.to_ascii_lowercase();
+        let key = (env.clone(), repo_lower.clone(), number);
+        let global_key = (repo_lower.clone(), number);
+        if !project_id.is_empty() {
+            self.master_feed
+                .pr_snapshot_projects
+                .insert(key.clone(), project_id.to_owned());
+        }
+        if next.is_open {
+            self.master_feed.pr_absent_from_open.remove(&global_key);
+        } else {
+            self.master_feed
+                .pr_absent_from_open
+                .insert(global_key.clone());
+        }
+        let already_merged_entry = self.master_feed.entries.iter().any(|e| {
+            matches!(
+                &e.kind,
+                MasterFeedKind::PrChanged {
+                    repository: r,
+                    number: n,
+                    change: PrFlipKind::Merged,
+                } if *n == number && r.eq_ignore_ascii_case(repository)
+            )
+        });
+        let prev = self.master_feed.pr_snapshots.insert(key, next);
+        let global_prev = self
+            .master_feed
+            .pr_global_snapshots
+            .insert(global_key, next);
+
+        let mut added = false;
+        let superseded = self.supersede_stale_pr_entries(repository, number, next);
+        if next.merged
+            && !prev.is_some_and(|p| p.merged)
+            && !global_prev.is_some_and(|gp| gp.merged)
+            && !already_merged_entry
+        {
+            let anchor = self.latest_master_turn_anchor();
+            added = self.emit_master_pr_flip(
+                &env,
+                repository,
+                number,
+                PrFlipKind::Merged,
+                anchor,
+            );
+        }
+        if added || superseded {
+            self.master_feed.prune(now_epoch_ms());
+            self.master_feed.mark_dirty();
+        } else {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Marks a PR immediately terminal (`"merged"` or `"closed"`) in Hub's feed and snapshot state
+    /// (called on r3 merge/close actions, checks terminal transitions, and merged thread snapshots).
+    pub(super) fn note_master_pr_terminal(
+        &mut self,
+        env_id: Option<&str>,
+        repository: &str,
+        number: u64,
+        state: &str,
+        emit_receipt: bool,
+    ) {
+        if number == 0 || repository.is_empty() {
+            return;
+        }
+        let merged = state.eq_ignore_ascii_case("merged");
+        let closed = state.eq_ignore_ascii_case("closed");
+        if !merged && !closed {
+            return;
+        }
+        let env = norm_env_id(env_id.unwrap_or(&self.environment.environment_id));
+        let repo_lower = repository.to_ascii_lowercase();
+        let global_key = (repo_lower.clone(), number);
+        let already_merged_entry = self.master_feed.entries.iter().any(|e| {
+            matches!(
+                &e.kind,
+                MasterFeedKind::PrChanged {
+                    repository: r,
+                    number: n,
+                    change: PrFlipKind::Merged,
+                } if *n == number && r.eq_ignore_ascii_case(repository)
+            )
+        });
+        let snap = PrSignalSnapshot {
+            is_open: false,
+            merged,
+            closed,
+            checks_failed: false,
+            conflicting: false,
+            changes_requested: false,
+            blocked: false,
+            behind: false,
+            ready_to_merge: false,
+        };
+        let prev_global_merged = self
+            .master_feed
+            .pr_global_snapshots
+            .get(&global_key)
+            .is_some_and(|s| s.merged);
+        self.master_feed
+            .pr_snapshots
+            .insert((env.clone(), repo_lower.clone(), number), snap);
+        if !prev_global_merged || merged {
+            self.master_feed
+                .pr_global_snapshots
+                .insert(global_key.clone(), snap);
+        }
+        self.master_feed.pr_absent_from_open.insert(global_key);
+        let superseded = self.supersede_non_merged_pr_entries(&repo_lower, number);
+        let mut added = false;
+        if emit_receipt && merged && !already_merged_entry && !prev_global_merged {
+            let anchor = self.latest_master_turn_anchor();
+            added = self.emit_master_pr_flip(
+                &env,
+                repository,
+                number,
+                PrFlipKind::Merged,
+                anchor,
+            );
+        }
+        if added || superseded {
+            self.master_feed.prune(now_epoch_ms());
+            self.master_feed.mark_dirty();
+        } else {
+            self.master_feed.bump();
+        }
+    }
+
+    fn has_active_non_merged_pr_entry(&self, repository: &str, number: u64) -> bool {
+        self.master_feed.entries.iter().any(|e| {
+            e.is_active()
+                && matches!(
+                    &e.kind,
+                    MasterFeedKind::PrChanged {
+                        repository: r,
+                        number: n,
+                        change,
+                    } if *n == number
+                        && r.eq_ignore_ascii_case(repository)
+                        && !matches!(change, PrFlipKind::Merged)
+                )
+        })
+    }
+
+    fn supersede_non_merged_pr_entries(&mut self, repository: &str, number: u64) -> bool {
+        let mut changed = false;
+        for e in self.master_feed.entries.iter_mut() {
+            if e.is_active()
+                && matches!(
+                    &e.kind,
+                    MasterFeedKind::PrChanged {
+                        repository: r,
+                        number: n,
+                        change,
+                    } if *n == number
+                        && r.eq_ignore_ascii_case(repository)
+                        && !matches!(change, PrFlipKind::Merged)
+                )
+            {
+                e.superseded = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn supersede_stale_pr_entries(
+        &mut self,
+        repository: &str,
+        number: u64,
+        snap: PrSignalSnapshot,
+    ) -> bool {
+        let mut changed = false;
+        for e in self.master_feed.entries.iter_mut() {
+            if !e.is_active() {
+                continue;
+            }
+            let MasterFeedKind::PrChanged {
+                repository: r,
+                number: n,
+                change,
+            } = &e.kind
+            else {
+                continue;
+            };
+            if *n != number || !r.eq_ignore_ascii_case(repository) {
+                continue;
+            }
+            let still_valid = match change {
+                PrFlipKind::Merged => true,
+                PrFlipKind::ReadyToMerge => snap.ready_to_merge,
+                PrFlipKind::Conflicting => snap.is_open && snap.conflicting,
+                PrFlipKind::ChecksFailed => snap.is_open && snap.checks_failed,
+                PrFlipKind::ChangesRequested => snap.is_open && snap.changes_requested,
+            };
+            if !still_valid {
+                e.superseded = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn emit_master_pr_flip(
+        &mut self,
+        env: &str,
+        repository: &str,
+        number: u64,
+        change: PrFlipKind,
+        anchor: Option<String>,
+    ) -> bool {
+        // Only surface PRs linked to a real thread (never unlinked org PRs that belong in the
+        // dedicated PRs tab). Non-merged flips require a non-settled, non-archived thread.
+        let allow_settled = matches!(change, PrFlipKind::Merged);
+        let Some((owner_env, thread_id)) =
+            self.find_thread_for_pr_any_env(env, repository, number, allow_settled)
+        else {
+            return false;
+        };
+        // Supersede any prior active `PrChanged` entry for this `(repository, number)` across
+        // all environments so CI failed → Conflicts → Ready to merge → Merged never stacks cards.
+        for e in self.master_feed.entries.iter_mut() {
+            if !e.superseded
+                && matches!(
+                    &e.kind,
+                    MasterFeedKind::PrChanged {
+                        repository: r,
+                        number: n,
+                        ..
+                    } if *n == number && r.eq_ignore_ascii_case(repository)
+                )
+            {
+                e.superseded = true;
+            }
+        }
+        let now_ms = now_epoch_ms();
+        self.master_feed.entries.push(MasterFeedEntry {
+            id: format!("pr/{owner_env}/{repository}/{number}/{change:?}/{now_ms}"),
+            env_id: owner_env,
+            thread_id,
+            kind: MasterFeedKind::PrChanged {
+                repository: repository.to_owned(),
+                number,
+                change,
+            },
+            happened_ms: now_ms,
+            after_master_msg_id: anchor,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+        true
     }
 
     fn find_thread_for_pr_in_slice(
@@ -1436,6 +2009,50 @@ impl AppState {
         None
     }
 
+    /// Returns `true` if `(repo, number)` is irreversibly known to be merged across any live
+    /// source in memory (PR lists, views, global snapshots, or `Merged` feed receipts).
+    pub fn is_pr_known_merged_globally(&self, repo: &str, number: u64) -> bool {
+        if number == 0 || repo.is_empty() {
+            return false;
+        }
+        if self.master_feed.is_pr_known_merged_in_feed(repo, number) {
+            return true;
+        }
+        let matches_entry = |p: &PullRequestEntry| {
+            p.number == number
+                && p.repository.eq_ignore_ascii_case(repo)
+                && p.state.eq_ignore_ascii_case("merged")
+        };
+        if self.pull_requests.iter().any(matches_entry) {
+            return true;
+        }
+        let matches_view = |v: &super::OpenPullRequestView| {
+            v.number == number
+                && v.repository.eq_ignore_ascii_case(repo)
+                && (v
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"))
+                    || v.fallback_state
+                        .as_deref()
+                        .is_some_and(|st| st.eq_ignore_ascii_case("merged")))
+        };
+        if self.active_pr_view.as_ref().is_some_and(matches_view)
+            || self.cached_pr_views.values().any(matches_view)
+        {
+            return true;
+        }
+        for other in self.other_servers.list() {
+            if other.live.pull_requests.iter().any(matches_entry)
+                || other.live.active_pr_view.as_ref().is_some_and(matches_view)
+                || other.live.cached_pr_views.values().any(matches_view)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns `true` if `(repo, number)` is known to be merged or closed from ANY authoritative
     /// source in memory: live PR list, open/cached PR views (focused + pooled servers), thread PR
     /// link snapshots, recorded `Merged` feed receipts, global PR snapshots, or absence from a
@@ -1492,31 +2109,175 @@ impl AppState {
             .master_feed
             .pr_global_snapshots
             .get(&(repo_lower.clone(), number))
-            .is_some_and(|s| s.merged)
+            .is_some_and(|s| s.merged || s.closed)
         {
             return true;
         }
-        if self.master_feed.entries.iter().any(|e| {
-            matches!(
-                &e.kind,
-                MasterFeedKind::PrChanged {
-                    repository,
-                    number: n,
-                    change: PrFlipKind::Merged,
-                } if *n == number && repository.eq_ignore_ascii_case(repo)
-            )
-        }) {
+        if self.master_feed.is_pr_known_merged_in_feed(repo, number) {
             return true;
         }
-        let env = norm_env_id(env_id);
         self.master_feed
             .pr_absent_from_open
-            .contains(&(env, repo_lower, number))
+            .contains(&(repo_lower, number))
+    }
+
+    /// Resolves the freshest live `PrSignalSnapshot` and display title for `(repo, number)` across
+    /// active/cached PR detail views, live `pull_requests` lists (focused + pooled), and thread
+    /// link snapshots. Returns `None` when the PR is merged, closed, absent from a complete open-PR
+    /// refresh, or has no live metadata in memory yet.
+    pub(super) fn resolve_live_pr_signal_in_env(
+        &self,
+        env_id: &str,
+        thr: Option<&ThreadShell>,
+        linked: Option<&crate::protocol::ResolvedThreadPr>,
+        repo: &str,
+        number: u64,
+    ) -> Option<(PrSignalSnapshot, Option<String>)> {
+        if number == 0 || repo.is_empty() {
+            return None;
+        }
+        if self.is_pr_known_closed_or_merged(env_id, thr, repo, number) {
+            return None;
+        }
+        let synthetic = linked.is_none().then(|| crate::protocol::ResolvedThreadPr {
+            project_id: thr.map(|t| t.project_id.clone()).unwrap_or_default(),
+            host: None,
+            repository: repo.to_owned(),
+            number,
+            url: String::new(),
+            state: None,
+            is_draft: false,
+            title: None,
+            head_branch: None,
+            base_branch: None,
+            checks_state: None,
+            review_decision: None,
+            mergeability: None,
+            rebase_required: None,
+            additions: None,
+            deletions: None,
+        });
+        let pr_ref = linked.or(synthetic.as_ref())?;
+        let src = self.resolve_live_thread_pr_sources_in_env(Some(env_id), thr, pr_ref);
+        let has_metadata = src.detail.is_some()
+            || src.entry.is_some()
+            || src.link_snap.is_some()
+            || linked.is_some_and(|l| {
+                l.state.is_some()
+                    || l.checks_state.is_some()
+                    || l.review_decision.is_some()
+                    || l.mergeability.is_some()
+                    || l.rebase_required.is_some()
+                    || l.is_draft
+            });
+        if !has_metadata {
+            return None;
+        }
+        let detail = src.detail;
+        let entry = src.entry;
+        let link_snap = src.link_snap;
+
+        let detail_checks = detail.and_then(|d| crate::protocol::PullRequestCheck::overall(&d.checks));
+        let entry_checks = entry.and_then(|e| e.checks_state.as_deref());
+        let checks = if src.prefer_entry {
+            entry_checks.or(detail_checks)
+        } else {
+            detail_checks.or(entry_checks)
+        }
+        .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
+        .or_else(|| linked.and_then(|l| l.checks_state.as_deref()));
+
+        let detail_review = detail.and_then(|d| d.review_decision.as_deref());
+        let entry_review = entry.and_then(|e| e.review_decision.as_deref());
+        let review = if src.prefer_entry {
+            entry_review.or(detail_review)
+        } else {
+            detail_review.or(entry_review)
+        }
+        .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
+        .or_else(|| linked.and_then(|l| l.review_decision.as_deref()));
+
+        let detail_mergeability = detail
+            .map(|d| d.mergeability.as_str())
+            .filter(|m| crate::protocol::pr_mergeability_is_known(Some(m)));
+        let entry_mergeability = entry
+            .map(|e| e.mergeability.as_str())
+            .filter(|m| crate::protocol::pr_mergeability_is_known(Some(m)));
+        let snap_mergeability = link_snap
+            .and_then(|sn| sn.mergeability.as_deref())
+            .filter(|m| crate::protocol::pr_mergeability_is_known(Some(m)));
+        let linked_mergeability = linked
+            .and_then(|l| l.mergeability.as_deref())
+            .filter(|m| crate::protocol::pr_mergeability_is_known(Some(m)));
+        let mergeability = if src.prefer_entry {
+            entry_mergeability.or(detail_mergeability)
+        } else {
+            detail_mergeability.or(entry_mergeability)
+        }
+        .or(snap_mergeability)
+        .or(linked_mergeability);
+
+        let detail_rebase = detail.and_then(|d| d.rebase_required);
+        let entry_rebase = entry.and_then(|e| e.rebase_required);
+        let rebase_required = if src.prefer_entry {
+            entry_rebase.or(detail_rebase)
+        } else {
+            detail_rebase.or(entry_rebase)
+        }
+        .or_else(|| link_snap.and_then(|sn| sn.rebase_required))
+        .or_else(|| linked.and_then(|l| l.rebase_required));
+
+        let detail_mq = detail.and_then(|d| d.merge_queue.as_ref());
+        let entry_mq = entry.and_then(|e| e.merge_queue.as_deref());
+        let merge_queue = if src.prefer_entry {
+            entry_mq.or(detail_mq)
+        } else {
+            detail_mq.or(entry_mq)
+        };
+
+        let snap = PrSignalSnapshot::from_fields(
+            src.state,
+            src.is_draft,
+            checks,
+            review,
+            mergeability,
+            detail.and_then(|d| d.merge_state_status.as_deref()),
+            rebase_required,
+            detail.and_then(|d| d.base_comparison.as_deref()),
+            merge_queue,
+        );
+        if !snap.is_open {
+            return None;
+        }
+        let detail_title = detail
+            .map(|d| d.title.as_str())
+            .filter(|t| !t.trim().is_empty());
+        let entry_title = entry
+            .map(|e| e.title.as_str())
+            .filter(|t| !t.trim().is_empty());
+        let title = if src.prefer_entry {
+            entry_title.or(detail_title)
+        } else {
+            detail_title.or(entry_title)
+        }
+        .or_else(|| {
+            link_snap
+                .and_then(|sn| sn.title.as_deref())
+                .filter(|t| !t.trim().is_empty())
+        })
+        .or_else(|| {
+            linked
+                .and_then(|l| l.title.as_deref())
+                .filter(|t| !t.trim().is_empty())
+        })
+        .map(single_line_title)
+        .filter(|t| !t.is_empty());
+        Some((snap, title))
     }
 
     /// Returns whether a non-merged `PrChanged` entry no longer matches the live PR state (for
-    /// example, a `ReadyToMerge` PR that has since been merged/closed or a `ChecksFailed` PR whose
-    /// CI is now passing).
+    /// example, a `ReadyToMerge` PR that has since been merged/closed or developed merge conflicts,
+    /// or a `ChecksFailed` PR whose CI is now passing).
     pub fn is_pr_entry_stale(&self, entry: &MasterFeedEntry) -> bool {
         let MasterFeedKind::PrChanged {
             repository,
@@ -1533,15 +2294,16 @@ impl AppState {
         if self.is_pr_known_closed_or_merged(&entry.env_id, thr, repository, *number) {
             return true;
         }
-        let Some(pr) = self.live_pr_entry(&entry.env_id, repository, *number) else {
+        let Some((snap, _)) =
+            self.resolve_live_pr_signal_in_env(&entry.env_id, thr, None, repository, *number)
+        else {
             return false;
         };
-        let snap = PrSignalSnapshot::from_entry(pr);
-        let is_open = pr.state.eq_ignore_ascii_case("open");
         match change {
             PrFlipKind::ReadyToMerge => !snap.ready_to_merge,
-            PrFlipKind::ChecksFailed => !is_open || !snap.checks_failed,
-            PrFlipKind::ChangesRequested => !is_open || !snap.changes_requested,
+            PrFlipKind::Conflicting => !snap.is_open || !snap.conflicting,
+            PrFlipKind::ChecksFailed => !snap.is_open || !snap.checks_failed,
+            PrFlipKind::ChangesRequested => !snap.is_open || !snap.changes_requested,
             PrFlipKind::Merged => false,
         }
     }
@@ -2139,8 +2901,9 @@ impl AppState {
         }
     }
 
-    /// Resolves a thread's full live PR stack (worst-first: `ChecksFailed`, `ChangesRequested`,
-    /// `ReadyToMerge`, `Open`), deduplicated by `(repo_lower, number)`.
+    /// Resolves a thread's full live PR stack (worst-first: `ChecksFailed`, `Conflicting`,
+    /// `ChangesRequested`, `Blocked`, `Behind`, `ReadyToMerge`, `Open`), deduplicated by
+    /// `(repo_lower, number)`.
     pub fn thread_pr_facts_in_env(
         &self,
         env_id: &str,
@@ -2149,87 +2912,59 @@ impl AppState {
     ) -> Vec<HqPrFact> {
         let env = norm_env_id(env_id);
         let mut by_key: HashMap<(String, u64), HqPrFact> = HashMap::new();
+        let mut live_resolved: HashSet<(String, u64)> = HashSet::new();
 
-        let classify_live = |pr: &PullRequestEntry| -> Option<HqPrState> {
-            if !pr.state.eq_ignore_ascii_case("open") {
-                return None;
-            }
-            let snap = PrSignalSnapshot::from_entry(pr);
-            if snap.checks_failed {
-                Some(HqPrState::ChecksFailed)
-            } else if snap.changes_requested {
-                Some(HqPrState::ChangesRequested)
-            } else if snap.ready_to_merge {
-                Some(HqPrState::ReadyToMerge)
-            } else {
-                Some(HqPrState::Open)
-            }
-        };
-
-        let is_focused = norm_env_id(&self.environment.environment_id) == env;
         for raw_linked in thr.active_pull_requests() {
-            let linked = if is_focused {
-                self.resolved_live_thread_pr(Some(thr), &raw_linked)
-            } else {
-                raw_linked
-            };
-            if self.is_pr_known_closed_or_merged(&env, Some(thr), &linked.repository, linked.number) {
+            if raw_linked.number == 0 || raw_linked.repository.is_empty() {
                 continue;
             }
-            let repo_lower = linked.repository.to_ascii_lowercase();
-            let key = (repo_lower, linked.number);
-            if let Some(live) = self.live_pr_entry(&env, &linked.repository, linked.number) {
-                if let Some(state) = classify_live(live) {
+            if self.is_pr_known_closed_or_merged(
+                &env,
+                Some(thr),
+                &raw_linked.repository,
+                raw_linked.number,
+            ) {
+                continue;
+            }
+            let repo_lower = raw_linked.repository.to_ascii_lowercase();
+            let key = (repo_lower, raw_linked.number);
+            if let Some((snap, title)) = self.resolve_live_pr_signal_in_env(
+                &env,
+                Some(thr),
+                Some(&raw_linked),
+                &raw_linked.repository,
+                raw_linked.number,
+            ) {
+                live_resolved.insert(key.clone());
+                if let Some(state) = snap.hq_state() {
+                    let repository = self
+                        .live_pr_entry(&env, &raw_linked.repository, raw_linked.number)
+                        .map(|e| e.repository.clone())
+                        .unwrap_or(raw_linked.repository);
                     by_key.insert(
                         key,
                         HqPrFact {
-                            repository: live.repository.clone(),
-                            number: live.number,
+                            repository,
+                            number: raw_linked.number,
                             state,
-                            title: (!live.title.trim().is_empty())
-                                .then(|| single_line_title(&live.title)),
+                            title,
                         },
                     );
                 }
             } else {
-                let is_closed_or_merged = linked.state.as_deref().is_some_and(|st| {
+                let is_closed_or_merged = raw_linked.state.as_deref().is_some_and(|st| {
                     st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed")
                 });
                 if is_closed_or_merged {
                     continue;
                 }
-                let state = if matches!(
-                    linked.checks_state.as_deref(),
-                    Some("failing" | "failed" | "error" | "failure")
-                ) {
-                    HqPrState::ChecksFailed
-                } else if matches!(
-                    linked.review_decision.as_deref(),
-                    Some("changes-requested" | "changes_requested" | "CHANGES_REQUESTED")
-                ) {
-                    HqPrState::ChangesRequested
-                } else if !linked.is_draft
-                    && matches!(
-                        linked.review_decision.as_deref(),
-                        Some("approved" | "APPROVED")
-                    )
-                    && (linked.checks_state.is_none()
-                        || matches!(
-                            linked.checks_state.as_deref(),
-                            Some("passing" | "passed" | "success" | "neutral" | "none")
-                        ))
-                {
-                    HqPrState::ReadyToMerge
-                } else {
-                    HqPrState::Open
-                };
                 by_key.insert(
                     key,
                     HqPrFact {
-                        repository: linked.repository,
-                        number: linked.number,
-                        state,
-                        title: linked
+                        repository: raw_linked.repository,
+                        number: raw_linked.number,
+                        state: HqPrState::Open,
+                        title: raw_linked
                             .title
                             .as_deref()
                             .map(single_line_title)
@@ -2248,24 +2983,30 @@ impl AppState {
                 by_key.remove(&key);
                 continue;
             }
-            if let Some(live) = self.live_pr_entry(&env, repo, *num) {
-                if let Some(state) = classify_live(live) {
+            if let Some((snap, title)) =
+                self.resolve_live_pr_signal_in_env(&env, Some(thr), None, repo, *num)
+            {
+                if let Some(state) = snap.hq_state() {
+                    let repository = self
+                        .live_pr_entry(&env, repo, *num)
+                        .map(|e| e.repository.clone())
+                        .unwrap_or_else(|| repo.clone());
                     by_key.insert(
                         key,
                         HqPrFact {
-                            repository: live.repository.clone(),
-                            number: live.number,
+                            repository,
+                            number: *num,
                             state,
-                            title: (!live.title.trim().is_empty())
-                                .then(|| single_line_title(&live.title)),
+                            title,
                         },
                     );
                 } else {
                     by_key.remove(&key);
                 }
-            } else {
+            } else if !live_resolved.contains(&key) {
                 let state = match flip {
                     PrFlipKind::ChecksFailed => HqPrState::ChecksFailed,
+                    PrFlipKind::Conflicting => HqPrState::Conflicting,
                     PrFlipKind::ChangesRequested => HqPrState::ChangesRequested,
                     PrFlipKind::ReadyToMerge => HqPrState::ReadyToMerge,
                     PrFlipKind::Merged => continue,
@@ -2307,7 +3048,14 @@ impl AppState {
             let prs = self.thread_pr_facts_in_env(&env, &thr, &[]);
             let alert_pr = prs
                 .iter()
-                .find(|p| matches!(p.state, HqPrState::ChecksFailed | HqPrState::ChangesRequested))
+                .find(|p| {
+                    matches!(
+                        p.state,
+                        HqPrState::ChecksFailed
+                            | HqPrState::Conflicting
+                            | HqPrState::ChangesRequested
+                    )
+                })
                 .map(|p| (p.number, p.state));
             live.push(HqLiveItem {
                 env_id: env,
@@ -2650,6 +3398,8 @@ impl AppState {
             let prs = self.thread_pr_facts_in_env(&acc.env_id, thr, &acc.pr_flips);
             let decide_reason = if prs.iter().any(|p| p.state == HqPrState::ChecksFailed) {
                 Some(HqDecideReason::ChecksFailed)
+            } else if prs.iter().any(|p| p.state == HqPrState::Conflicting) {
+                Some(HqDecideReason::Conflicting)
             } else if prs.iter().any(|p| p.state == HqPrState::ChangesRequested) {
                 Some(HqDecideReason::ChangesRequested)
             } else if thr.needs_attention() && !thr.is_waiting_on_user() {
@@ -2922,6 +3672,7 @@ impl AppState {
             let pr_number = row.prs.first().map(|p| p.number);
             let kind_label = match row.decide_reason {
                 Some(HqDecideReason::ChecksFailed) => "ci_failed".to_owned(),
+                Some(HqDecideReason::Conflicting) => "conflicts".to_owned(),
                 Some(HqDecideReason::ChangesRequested) => "changes_requested".to_owned(),
                 Some(HqDecideReason::Failed) => "failed".to_owned(),
                 Some(HqDecideReason::PlanReady) => "plan_ready".to_owned(),

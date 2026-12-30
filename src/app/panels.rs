@@ -95,6 +95,8 @@ macro_rules! pr_cmd {
 struct PrMutableFields<'a> {
     state: &'a mut String,
     is_draft: &'a mut bool,
+    mergeability: &'a mut String,
+    rebase_required: &'a mut Option<bool>,
     auto_merge_enabled: &'a mut Option<bool>,
     auto_merge_method: &'a mut Option<String>,
     merge_queue: &'a mut Option<PullRequestMergeQueueEntry>,
@@ -107,6 +109,18 @@ impl PrMutableFields<'_> {
             *self.state = sum.state.clone();
         }
         *self.is_draft = sum.is_draft;
+        if crate::protocol::pr_mergeability_is_known(Some(&sum.mergeability))
+            || (!sum.mergeability.is_empty() && self.mergeability.is_empty())
+        {
+            *self.mergeability = sum.mergeability.clone();
+        }
+        if sum.state.eq_ignore_ascii_case("open") {
+            if sum.rebase_required.is_some() {
+                *self.rebase_required = sum.rebase_required;
+            }
+        } else {
+            *self.rebase_required = None;
+        }
         if sum.auto_merge_enabled.is_some() {
             *self.auto_merge_enabled = sum.auto_merge_enabled;
         }
@@ -2704,6 +2718,11 @@ impl AppState {
                         }
                     }
                 }
+                if !merged_repo.is_empty() {
+                    for num in &merged_numbers {
+                        self.note_master_pr_terminal(None, &merged_repo, *num, "merged", true);
+                    }
+                }
                 let next: Option<(Option<String>, ResolvedThreadPr)> = self
                     .pr_after_merge
                     .take()
@@ -2819,6 +2838,14 @@ impl AppState {
                     for server in self.other_servers.list_mut() {
                         update_threads(&mut server.threads, &mut server.live.archived_threads);
                     }
+                    if verb == "close" {
+                        self.note_master_pr_terminal(None, &repo, num, "closed", false);
+                    } else {
+                        self.master_feed
+                            .pr_absent_from_open
+                            .remove(&(repo.to_ascii_lowercase(), num));
+                        self.master_feed.bump();
+                    }
                 }
             }
             _ => {}
@@ -2837,6 +2864,8 @@ impl AppState {
             f(&mut PrMutableFields {
                 state: &mut d.state,
                 is_draft: &mut d.is_draft,
+                mergeability: &mut d.mergeability,
+                rebase_required: &mut d.rebase_required,
                 auto_merge_enabled: &mut d.auto_merge_enabled,
                 auto_merge_method: &mut d.auto_merge_method,
                 merge_queue: &mut d.merge_queue,
@@ -2853,6 +2882,8 @@ impl AppState {
                 f(&mut PrMutableFields {
                     state: &mut e.state,
                     is_draft: &mut e.is_draft,
+                    mergeability: &mut e.mergeability,
+                    rebase_required: &mut e.rebase_required,
                     auto_merge_enabled: &mut e.auto_merge_enabled,
                     auto_merge_method: &mut e.auto_merge_method,
                     merge_queue: &mut mq,
@@ -2872,6 +2903,8 @@ impl AppState {
                     f(&mut PrMutableFields {
                         state: &mut e.state,
                         is_draft: &mut e.is_draft,
+                        mergeability: &mut e.mergeability,
+                        rebase_required: &mut e.rebase_required,
                         auto_merge_enabled: &mut e.auto_merge_enabled,
                         auto_merge_method: &mut e.auto_merge_method,
                         merge_queue: &mut mq,
@@ -2909,6 +2942,7 @@ impl AppState {
             self.pr_confirm_merge = None;
         }
         self.reconcile_pr_merge_ui();
+        self.observe_master_single_pr(None, sum);
     }
 
     /// Stores a background PR view in `cached_pr_views`, keeping full parsed diff/activity
@@ -3433,6 +3467,8 @@ impl AppState {
                     base_branch: None,
                     checks_state: None,
                     review_decision: None,
+                    mergeability: None,
+                    rebase_required: None,
                     additions: None,
                     deletions: None,
                 }
@@ -4218,6 +4254,7 @@ impl AppState {
                 self.master.switch_menu_open = false;
                 self.close_master_popout();
                 self.ensure_master_subscribed();
+                self.refresh_open_pull_requests_if_stale();
                 self.prefetch_recent_master_previews();
                 self.sync_top_master_sheet_native_thread();
                 self.master.pending_scroll_bottom = true;
@@ -4471,11 +4508,54 @@ impl AppState {
         }
     }
 
-    pub(super) fn refresh_open_pull_requests_for_env(&mut self, env_id: Option<&str>) {
-        if self.is_focused_env(env_id) {
+    /// Refreshes `"open"` PR lists across focused and live pooled environments when absent or
+    /// older than 60 s (used by Hub so PR pills never stay stale across merges/conflicts without
+    /// fetching merged/closed history or issues).
+    pub(super) fn refresh_open_pull_requests_if_stale(&mut self) {
+        const HUB_OPEN_STALE_SECS: u64 = 60;
+        let now = Instant::now();
+        let focused_stale = self.connection.is_live()
+            && self.bridge.is_some()
+            && !self.is_pr_env_rate_limited(None, now)
+            && (!self.prs_loaded_once
+                || self
+                    .pr_last_refreshed_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(HUB_OPEN_STALE_SECS)));
+        if focused_stale {
             self.refresh_focused_pull_requests_opts(true, false, false, true);
+        }
+        let pooled_ids: Vec<String> = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && o.bridge.is_some()
+                    && (!o.live.prs_loaded_once
+                        || o.live
+                            .pr_last_refreshed_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(HUB_OPEN_STALE_SECS)))
+            })
+            .map(|o| o.id.clone())
+            .collect();
+        for eid in pooled_ids {
+            self.refresh_pooled_pull_requests_opts(&eid, false, false, true);
+        }
+    }
+
+    pub(super) fn refresh_open_pull_requests_for_env(&mut self, env_id: Option<&str>) {
+        self.refresh_open_pull_requests_for_env_opts(env_id, true);
+    }
+
+    pub(super) fn refresh_open_pull_requests_for_env_opts(
+        &mut self,
+        env_id: Option<&str>,
+        respect_backoff: bool,
+    ) {
+        if self.is_focused_env(env_id) {
+            self.refresh_focused_pull_requests_opts(true, false, false, respect_backoff);
         } else if let Some(eid) = env_id {
-            self.refresh_pooled_pull_requests_opts(eid, false, false, true);
+            self.refresh_pooled_pull_requests_opts(eid, false, false, respect_backoff);
         }
     }
 
@@ -4596,6 +4676,17 @@ impl AppState {
             self.pr_refresh_seen_keys.clear();
             self.pr_refresh_error = None;
             self.pr_refresh_includes_done = fetch_done;
+            self.pr_refresh_incomplete = false;
+            self.pr_refresh_errored_projects.clear();
+            self.pr_refresh_covered_projects = {
+                let mut covered = assigned.clone().unwrap_or_default();
+                for pid in &active_projs {
+                    if !covered.iter().any(|existing| existing == pid) {
+                        covered.push(pid.clone());
+                    }
+                }
+                covered
+            };
             self.pr_refresh_epoch
         } else {
             0
@@ -4732,10 +4823,15 @@ impl AppState {
             }
             return;
         }
+        if self.pr_refresh_incomplete {
+            return;
+        }
         let seen = &self.pr_refresh_seen_keys;
         let includes_done = self.pr_refresh_includes_done;
+        let errored_projects = &self.pr_refresh_errored_projects;
         self.pull_requests.retain(|pr| {
             (!includes_done && !pr.state.eq_ignore_ascii_case("open"))
+                || (!pr.project_id.is_empty() && errored_projects.contains(&pr.project_id))
                 || seen.contains(&(pr.repository.to_ascii_lowercase(), pr.number))
         });
     }
@@ -4745,6 +4841,9 @@ impl AppState {
         self.pr_refresh_expected_batches = 0;
         self.pr_refresh_received_batches = 0;
         self.pr_refresh_error = None;
+        self.pr_refresh_incomplete = false;
+        self.pr_refresh_covered_projects.clear();
+        self.pr_refresh_errored_projects.clear();
         self.issue_refresh_settled = self.issue_refresh_epoch;
         self.issue_refresh_error = None;
     }
@@ -5837,6 +5936,8 @@ impl AppState {
             base_branch: None,
             checks_state: None,
             review_decision: None,
+            mergeability: None,
+            rebase_required: None,
             additions: None,
             deletions: None,
         })

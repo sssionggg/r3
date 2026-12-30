@@ -30,6 +30,8 @@ const RUNNING_CHECKS_AGE: Duration = Duration::from_secs(45);
 /// Passive summary refresh interval for non-terminal linked PRs on the active thread.
 const LINKED_SUMMARY_AGE: Duration = Duration::from_secs(180);
 const LINKED_SUMMARY_GAP: Duration = Duration::from_secs(10);
+/// Passive open-PR list refresh interval while actively viewing Hub (`WorkspaceTab::Master`).
+const HUB_OPEN_PR_POLL_AGE: Duration = Duration::from_secs(180);
 /// Pause periodic background polling after 5 minutes without user interaction (Electron parity).
 pub(crate) const IDLE_POLL_PAUSE: Duration = Duration::from_secs(300);
 /// Window during which a server's `reason == "invalidate"` broadcast is treated as an echo of
@@ -155,6 +157,19 @@ impl PullRequestFollow {
             self.suppress_invalidate_until.remove(env_key);
             false
         }
+    }
+
+    /// Records a linked-PR summary fetch timestamp (`linked_read`) and checks whether it is
+    /// still within `LINKED_SUMMARY_AGE` so vanished-PR verification stays bounded.
+    pub(super) fn linked_pr_summary_recently_read(&self, key_lower: &str, now: Instant) -> bool {
+        self.linked_read
+            .get(key_lower)
+            .is_some_and(|&read_at| now.saturating_duration_since(read_at) < LINKED_SUMMARY_AGE)
+    }
+
+    pub(super) fn mark_linked_pr_summary_read(&mut self, key_lower: String, now: Instant) {
+        self.linked_read.insert(key_lower.clone(), now);
+        self.linked_due.remove(&key_lower);
     }
 
     pub(super) fn note_pr_fresh(&mut self, key: &str, now: Instant) {
@@ -405,49 +420,95 @@ impl AppState {
             && now.saturating_duration_since(self.last_user_activity_at) < IDLE_POLL_PAUSE
     }
 
-    /// Reads the lists again for only the environment(s) whose server said they changed.
+    /// Reads the lists again for only the environment(s) whose server said they changed, and on
+    /// Hub (`WorkspaceTab::Master`) performs a calm 180 s open-only poll while the user is active
+    /// so externally merged or newly conflicted PRs update without manual refreshes.
     /// Off the Pull Requests tab, fetches only `"open"` PRs (never `"merged"` or `"closed"`).
     fn follow_pr_lists(&mut self, now: Instant) -> Option<Instant> {
-        if self.pr_follow.lists_due.is_empty() {
-            return None;
-        }
-        let in_sight = self.active_tab == WorkspaceTab::PullRequests;
-        let gap = if in_sight {
+        let on_pr_tab = self.active_tab == WorkspaceTab::PullRequests;
+        let on_hub = self.active_tab == WorkspaceTab::Master;
+        let gap = if on_pr_tab || on_hub {
             LISTS_GAP
         } else {
             LISTS_GAP_OUT_OF_SIGHT
         };
-        let due_entries: Vec<(Option<String>, Instant)> = self
-            .pr_follow
-            .lists_due
-            .iter()
-            .map(|(k, &v)| (k.clone(), v))
-            .collect();
         let mut ready: Vec<Option<String>> = Vec::new();
         let mut next_at: Option<Instant> = None;
-        for (env_key, due) in due_entries {
-            if let Some(backoff_until) = self.pr_follow.pr_backoff_until(env_key.as_deref(), now) {
-                let wait = due.max(backoff_until);
-                next_at = Some(next_at.map_or(wait, |n| n.min(wait)));
-                continue;
-            }
-            let at = self
+
+        if !self.pr_follow.lists_due.is_empty() {
+            let due_entries: Vec<(Option<String>, Instant)> = self
                 .pr_follow
-                .lists_read
-                .get(&env_key)
-                .map_or(due, |read| due.max(*read + gap));
-            if now >= at {
-                ready.push(env_key);
-            } else {
-                next_at = Some(next_at.map_or(at, |n| n.min(at)));
+                .lists_due
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            for (env_key, due) in due_entries {
+                if let Some(backoff_until) = self.pr_follow.pr_backoff_until(env_key.as_deref(), now)
+                {
+                    let wait = due.max(backoff_until);
+                    next_at = Some(next_at.map_or(wait, |n| n.min(wait)));
+                    continue;
+                }
+                let at = self
+                    .pr_follow
+                    .lists_read
+                    .get(&env_key)
+                    .map_or(due, |read| due.max(*read + gap));
+                if now >= at {
+                    ready.push(env_key);
+                } else {
+                    next_at = Some(next_at.map_or(at, |n| n.min(at)));
+                }
             }
         }
+
+        if on_hub && self.user_is_active_for_polling(now) {
+            let mut live_envs: Vec<(Option<String>, Option<Instant>)> = Vec::new();
+            if self.connection.is_live() && self.bridge.is_some() {
+                live_envs.push((None, self.pr_last_refreshed_at));
+            }
+            for o in self.other_servers.list() {
+                if o.reach == super::Reach::Live && o.bridge.is_some() {
+                    live_envs.push((Some(o.id.clone()), o.live.pr_last_refreshed_at));
+                }
+            }
+            for (env_key, refreshed_at) in live_envs {
+                if ready.contains(&env_key) || self.pr_follow.lists_due.contains_key(&env_key) {
+                    continue;
+                }
+                if let Some(backoff_until) = self.pr_follow.pr_backoff_until(env_key.as_deref(), now)
+                {
+                    next_at = Some(next_at.map_or(backoff_until, |n| n.min(backoff_until)));
+                    continue;
+                }
+                let last_read = self
+                    .pr_follow
+                    .lists_read
+                    .get(&env_key)
+                    .copied()
+                    .or(refreshed_at);
+                let Some(last_read) = last_read else {
+                    // Seed baseline on first passive tick (initial load is handled on connect/tab switch).
+                    self.pr_follow.lists_read.insert(env_key, now);
+                    let at = now + HUB_OPEN_PR_POLL_AGE;
+                    next_at = Some(next_at.map_or(at, |n| n.min(at)));
+                    continue;
+                };
+                let at = last_read + HUB_OPEN_PR_POLL_AGE;
+                if now >= at {
+                    ready.push(env_key);
+                } else {
+                    next_at = Some(next_at.map_or(at, |n| n.min(at)));
+                }
+            }
+        }
+
         if ready.is_empty() {
             return next_at;
         }
         for env_key in ready {
             self.pr_follow.reads_lists_for_env(env_key.as_deref(), now);
-            if in_sight {
+            if on_pr_tab {
                 self.refresh_pull_requests_for_env(env_key.as_deref(), false);
             } else {
                 self.refresh_open_pull_requests_for_env(env_key.as_deref());
@@ -752,6 +813,16 @@ impl AppState {
         let ended = !read.state.is_empty()
             && !read.state.eq_ignore_ascii_case(&detail.state)
             && !detail.state.eq_ignore_ascii_case("merged");
+        let ended_state = ended
+            .then(|| read.state.clone())
+            .filter(|st| st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed"));
+        if let Some(ref st) = ended_state {
+            detail.state = st.clone();
+            detail.is_draft = false;
+            detail.auto_merge_enabled = Some(false);
+            detail.auto_merge_method = None;
+            detail.merge_queue = None;
+        }
         let was_running = detail.checks.iter().any(|check| {
             matches!(
                 check.outcome(),
@@ -777,10 +848,72 @@ impl AppState {
                 slot @ None => *slot = Some((Instant::now(), ended)),
             }
         }
+        if let Some(ref st) = ended_state {
+            self.set_pr_terminal_state_in_env(env_id, &repository, number, st);
+            self.note_master_pr_terminal(env_id, &repository, number, st, true);
+        }
         if let Some(state) = state {
             self.set_pr_checks_state_in_env(env_id, &repository, number, state);
+            self.master_feed.bump();
         }
         self.reconcile_pr_merge_ui();
+    }
+
+    fn set_pr_terminal_state_in_env(
+        &mut self,
+        env_id: Option<&str>,
+        repository: &str,
+        number: u64,
+        state: &str,
+    ) {
+        let apply = |list: &mut crate::tracked::TrackedVec<crate::protocol::PullRequestEntry>,
+                     threads: &mut [crate::protocol::ThreadShell],
+                     archived: &mut [crate::protocol::ThreadShell]| {
+            for entry in list.iter_mut() {
+                if entry.number == number
+                    && entry.repository.eq_ignore_ascii_case(repository)
+                    && !entry.state.eq_ignore_ascii_case("merged")
+                {
+                    entry.state = state.to_owned();
+                    entry.is_draft = false;
+                    entry.auto_merge_enabled = Some(false);
+                    entry.auto_merge_method = None;
+                    entry.merge_queue = None;
+                    entry.rebase_required = None;
+                }
+            }
+            for thr in threads.iter_mut().chain(archived.iter_mut()) {
+                for link in &mut thr.pull_requests {
+                    if link.number == number && link.repository.eq_ignore_ascii_case(repository) {
+                        let snap = link.snapshot.get_or_insert_with(Default::default);
+                        if !snap
+                            .state
+                            .as_deref()
+                            .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                        {
+                            snap.state = Some(state.to_owned());
+                            snap.is_draft = Some(false);
+                            snap.rebase_required = None;
+                        }
+                    }
+                }
+            }
+        };
+        if self.is_focused_env(env_id) {
+            apply(
+                &mut self.pull_requests,
+                &mut self.threads,
+                &mut self.archived_threads,
+            );
+        } else if let Some(eid) = env_id
+            && let Some(server) = self.other_servers.get_mut_pub(eid)
+        {
+            apply(
+                &mut server.live.pull_requests,
+                &mut server.threads,
+                &mut server.live.archived_threads,
+            );
+        }
     }
 
     /// Says how the checks of a pull request are doing wherever it is listed.

@@ -17,7 +17,8 @@ use super::{AppState, OpenPullRequestView, WorkspaceTab};
 use crate::client::ClientCommand;
 use crate::protocol::{
     EnvironmentCapabilities, IssueEntry, ProjectShell, PullRequestCheck, PullRequestDetail,
-    PullRequestEntry, ResolvedThreadPr, ThreadPullRequestSnapshot, ThreadShell, single_line_title,
+    PullRequestEntry, ResolvedThreadPr, ThreadPrBadge, ThreadPullRequestSnapshot, ThreadShell,
+    pr_mergeability_is_known, single_line_title,
 };
 use crate::ui::prs_issues_view::make_resolved_pr_link;
 
@@ -1089,13 +1090,33 @@ impl AppState {
         envs
     }
 
-    fn canonical_repo_key_for_project(project: &ProjectShell) -> Option<String> {
+    pub(crate) fn canonical_repo_key_for_project(project: &ProjectShell) -> Option<String> {
         project
             .repository_identity
             .as_deref()
             .map(|id| id.canonical_key.trim())
             .filter(|k| !k.is_empty())
             .map(str::to_ascii_lowercase)
+    }
+
+    /// Extracts lowercased `owner/repo` from a `RepositoryIdentity::canonical_key` such as
+    /// `"github.com/owner/repo"` or `"owner/repo"`.
+    pub(crate) fn canonical_repo_name_for_project(project: &ProjectShell) -> Option<String> {
+        let raw = Self::canonical_repo_key_for_project(project)?;
+        let trimmed = raw.trim_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts = trimmed.splitn(3, '/');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        if let Some(rest) = parts.next()
+            && (first.contains('.') || first.contains(':') || first == "localhost")
+            && !rest.is_empty()
+        {
+            return Some(format!("{second}/{rest}"));
+        }
+        Some(trimmed.to_owned())
     }
 
     /// Whether `env_id` has at least one active tracked project sharing a `canonical_key` with
@@ -1314,6 +1335,17 @@ impl AppState {
         server.live.pr_refresh_seen_keys.clear();
         server.live.pr_refresh_error = None;
         server.live.pr_refresh_includes_done = fetch_done;
+        server.live.pr_refresh_incomplete = false;
+        server.live.pr_refresh_errored_projects.clear();
+        server.live.pr_refresh_covered_projects = {
+            let mut covered = assigned.clone().unwrap_or_default();
+            for pid in &active_projs {
+                if !covered.iter().any(|existing| existing == pid) {
+                    covered.push(pid.clone());
+                }
+            }
+            covered
+        };
         server.live.prs_loaded_once = true;
         server.live.pr_last_refreshed_at = Some(now);
         if fetch_done {
@@ -1404,10 +1436,13 @@ impl AppState {
         }
     }
 
-    /// Quietly fetches PRs and warms unloaded issues when a pooled environment receives its
-    /// project shell while the Pull Requests & Issues page is open.
+    /// Quietly fetches PRs (and warms unloaded issues on the PRs & Issues tab) when a pooled
+    /// environment receives its project shell while the Pull Requests & Issues page or Hub is open.
     pub(super) fn prime_pooled_prs_and_issues(&mut self, env_id: &str) {
-        if self.active_tab != WorkspaceTab::PullRequests {
+        if !matches!(
+            self.active_tab,
+            WorkspaceTab::PullRequests | WorkspaceTab::Master
+        ) {
             return;
         }
         let now = Instant::now();
@@ -1417,6 +1452,12 @@ impl AppState {
                     .pr_last_refreshed_at
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
         });
+        if self.active_tab == WorkspaceTab::Master {
+            if !pr_fresh {
+                self.refresh_pooled_pull_requests_opts(env_id, false, false, true);
+            }
+            return;
+        }
         if self.pr_issues_subtab == 0 && !pr_fresh {
             self.refresh_pooled_pull_requests_opts(env_id, true, false, true);
         }
@@ -1485,39 +1526,131 @@ impl AppState {
         thread: Option<&'a ThreadShell>,
         pr: &'a ResolvedThreadPr,
     ) -> LiveThreadPrSources<'a> {
-        let view = if self.active_pr_view.is_some() || !self.cached_pr_views.is_empty() {
-            let key = pr.key();
-            let focused_view = |v: &OpenPullRequestView| {
-                self.is_focused_env(v.environment_id.as_deref())
-                    && (v.key.eq_ignore_ascii_case(&key)
-                        || (v.number == pr.number
-                            && !pr.repository.is_empty()
-                            && v.repository.eq_ignore_ascii_case(&pr.repository)
-                            && match (v.host.as_deref(), pr.host.as_deref()) {
-                                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
-                                    a.eq_ignore_ascii_case(b)
-                                }
-                                _ => true,
-                            }))
-            };
+        self.resolve_live_thread_pr_sources_in_env(None, thread, pr)
+    }
+
+    /// Environment-aware version of `resolve_live_thread_pr_sources` supporting both the focused
+    /// server (`None` or focused ID) and pooled `OtherServer` environments, with cross-environment
+    /// fallback for shared repositories and merged PR views.
+    pub(crate) fn resolve_live_thread_pr_sources_in_env<'a>(
+        &'a self,
+        env_id: Option<&str>,
+        thread: Option<&'a ThreadShell>,
+        pr: &'a ResolvedThreadPr,
+    ) -> LiveThreadPrSources<'a> {
+        let want_focused = self.is_focused_env(env_id);
+        let key = pr.key();
+        let matches_pr_view = |v: &OpenPullRequestView| {
+            v.key.eq_ignore_ascii_case(&key)
+                || (v.number == pr.number
+                    && !pr.repository.is_empty()
+                    && v.repository.eq_ignore_ascii_case(&pr.repository)
+                    && match (v.host.as_deref(), pr.host.as_deref()) {
+                        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+                            a.eq_ignore_ascii_case(b)
+                        }
+                        _ => true,
+                    })
+        };
+        let matches_env_view = |v: &OpenPullRequestView| {
+            matches_pr_view(v)
+                && if want_focused {
+                    self.is_focused_env(v.environment_id.as_deref())
+                } else {
+                    !self.is_focused_env(v.environment_id.as_deref())
+                        && v.environment_id.as_deref() == env_id
+                }
+        };
+
+        let env_view = if want_focused {
+            if self.active_pr_view.is_some() || !self.cached_pr_views.is_empty() {
+                self.active_pr_view
+                    .as_ref()
+                    .filter(|v| matches_env_view(v))
+                    .or_else(|| {
+                        self.cached_pr_views
+                            .get(&key)
+                            .filter(|v| matches_env_view(v))
+                            .or_else(|| self.cached_pr_views.values().find(|v| matches_env_view(v)))
+                    })
+            } else {
+                None
+            }
+        } else {
             self.active_pr_view
                 .as_ref()
-                .filter(|v| focused_view(v))
+                .filter(|v| matches_env_view(v))
                 .or_else(|| {
                     self.cached_pr_views
                         .get(&key)
-                        .filter(|v| focused_view(v))
-                        .or_else(|| self.cached_pr_views.values().find(|v| focused_view(v)))
+                        .filter(|v| matches_env_view(v))
+                        .or_else(|| self.cached_pr_views.values().find(|v| matches_env_view(v)))
                 })
-        } else {
-            None
+                .or_else(|| {
+                    env_id
+                        .and_then(|eid| self.other_servers.get(eid))
+                        .and_then(|o| {
+                            o.live
+                                .active_pr_view
+                                .as_ref()
+                                .filter(|v| matches_pr_view(v))
+                                .or_else(|| {
+                                    o.live
+                                        .cached_pr_views
+                                        .get(&key)
+                                        .filter(|v| matches_pr_view(v))
+                                        .or_else(|| {
+                                            o.live
+                                                .cached_pr_views
+                                                .values()
+                                                .find(|v| matches_pr_view(v))
+                                        })
+                                })
+                        })
+                })
         };
+        let view = env_view.or_else(|| {
+            self.active_pr_view
+                .as_ref()
+                .filter(|v| matches_pr_view(v))
+                .or_else(|| self.cached_pr_views.values().find(|v| matches_pr_view(v)))
+                .or_else(|| {
+                    self.other_servers.list().iter().find_map(|o| {
+                        o.live
+                            .active_pr_view
+                            .as_ref()
+                            .filter(|v| matches_pr_view(v))
+                            .or_else(|| {
+                                o.live
+                                    .cached_pr_views
+                                    .values()
+                                    .find(|v| matches_pr_view(v))
+                            })
+                    })
+                })
+        });
         let detail = view.and_then(|v| v.detail.as_ref());
         let view_fallback_state = view
             .and_then(|v| v.fallback_state.as_deref())
             .filter(|st| !st.is_empty());
         let view_invalidated = view.is_some_and(|v| v.invalidated);
-        let entry = self.pr_entry_for(&pr.repository, &pr.project_id, pr.number);
+        let entry = if want_focused {
+            self.pr_entry_for(&pr.repository, &pr.project_id, pr.number)
+                .or_else(|| {
+                    (!pr.repository.is_empty()).then(|| {
+                        self.live_pr_entry(
+                            &self.environment.environment_id,
+                            &pr.repository,
+                            pr.number,
+                        )
+                    })?
+                })
+        } else {
+            let eid = env_id.unwrap_or(&self.environment.environment_id);
+            (!pr.repository.is_empty())
+                .then(|| self.live_pr_entry(eid, &pr.repository, pr.number))
+                .flatten()
+        };
         let link_snap = thread
             .into_iter()
             .flat_map(|t| t.pull_requests.iter())
@@ -1537,7 +1670,9 @@ impl AppState {
         let any_merged = is_merged(detail.map(|d| d.state.as_str()))
             || is_merged(view_fallback_state)
             || is_merged(entry.map(|e| e.state.as_str()))
-            || is_merged(snap_state);
+            || is_merged(snap_state)
+            || (!pr.repository.is_empty()
+                && self.is_pr_known_merged_globally(&pr.repository, pr.number));
 
         if any_merged {
             return LiveThreadPrSources {
@@ -1603,12 +1738,37 @@ impl AppState {
         thread: Option<&ThreadShell>,
         pr: &ResolvedThreadPr,
     ) -> ResolvedThreadPr {
+        self.resolved_live_thread_pr_in_env(None, thread, pr)
+    }
+
+    pub(crate) fn resolved_live_thread_pr_in_env(
+        &self,
+        env_id: Option<&str>,
+        thread: Option<&ThreadShell>,
+        pr: &ResolvedThreadPr,
+    ) -> ResolvedThreadPr {
         let mut out = pr.clone();
-        let src = self.resolve_live_thread_pr_sources(thread, pr);
+        let src = self.resolve_live_thread_pr_sources_in_env(env_id, thread, pr);
         if let Some(st) = src.state {
             out.state = Some(st.to_owned());
         }
         out.is_draft = src.is_draft;
+        let target_env = env_id.unwrap_or(&self.environment.environment_id);
+        let is_done = out.state.as_deref().is_some_and(|st| {
+            st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed")
+        });
+        if !is_done
+            && !out.repository.is_empty()
+            && self.is_pr_known_closed_or_merged(target_env, thread, &out.repository, out.number)
+        {
+            let next_state = if self.is_pr_known_merged_globally(&out.repository, out.number) {
+                "merged"
+            } else {
+                "closed"
+            };
+            out.state = Some(next_state.to_owned());
+            out.is_draft = false;
+        }
 
         let detail_title = src
             .detail
@@ -1655,7 +1815,120 @@ impl AppState {
         {
             out.review_decision = Some(review.to_owned());
         }
+
+        let detail_mergeability = src
+            .detail
+            .and_then(|d| {
+                pr_mergeability_is_known(Some(&d.mergeability))
+                    .then_some(d.mergeability.as_str())
+                    .or_else(|| {
+                        d.merge_state_status
+                            .as_deref()
+                            .filter(|s| pr_mergeability_is_known(Some(s)))
+                    })
+            });
+        let entry_mergeability = src
+            .entry
+            .map(|e| e.mergeability.as_str())
+            .filter(|m| pr_mergeability_is_known(Some(m)));
+        let snap_mergeability = src
+            .link_snap
+            .and_then(|sn| sn.mergeability.as_deref())
+            .filter(|m| pr_mergeability_is_known(Some(m)));
+        if let Some(mergeability) = if src.prefer_entry {
+            entry_mergeability.or(detail_mergeability)
+        } else {
+            detail_mergeability.or(entry_mergeability)
+        }
+        .or(snap_mergeability)
+        {
+            out.mergeability = Some(mergeability.to_owned());
+        }
+
+        let detail_rebase = src.detail.and_then(|d| {
+            d.rebase_required.or_else(|| {
+                d.base_comparison
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("behind"))
+                    .then_some(true)
+            })
+        });
+        let entry_rebase = src.entry.and_then(|e| e.rebase_required);
+        if let Some(rebase) = if src.prefer_entry {
+            entry_rebase.or(detail_rebase)
+        } else {
+            detail_rebase.or(entry_rebase)
+        }
+        .or_else(|| src.link_snap.and_then(|sn| sn.rebase_required))
+        {
+            out.rebase_required = Some(rebase);
+        }
         out
+    }
+
+    /// Computes a thread's sidebar PR badge reconciled against live PR lists, cached PR views,
+    /// and completed open-PR refresh absence tracking so merged/closed PRs never stay stuck green.
+    pub(crate) fn resolved_thread_pr_badge(
+        &self,
+        env_id: Option<&str>,
+        thread: &ThreadShell,
+    ) -> Option<ThreadPrBadge> {
+        let mut badge = thread.pr_badge()?;
+        let prs = thread.active_pull_requests();
+        if prs.is_empty() {
+            return Some(badge);
+        }
+        let target_env = env_id.unwrap_or(&self.environment.environment_id);
+        let state_rank = |state: Option<&str>, is_draft: bool| -> u8 {
+            if state.is_some_and(|s| s.eq_ignore_ascii_case("merged")) {
+                2
+            } else if state.is_some_and(|s| s.eq_ignore_ascii_case("closed")) {
+                1
+            } else if is_draft {
+                3
+            } else {
+                4
+            }
+        };
+        let rank_name = |rank: u8| -> &'static str {
+            match rank {
+                4 => "open",
+                3 => "draft",
+                2 => "merged",
+                _ => "closed",
+            }
+        };
+        let mut best_rank: u8 = 0;
+        let mut primary_resolved: Option<ResolvedThreadPr> = None;
+        for raw in &prs {
+            let mut live = self.resolved_live_thread_pr_in_env(env_id, Some(thread), raw);
+            let is_done = live.state.as_deref().is_some_and(|st| {
+                st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed")
+            });
+            if !is_done
+                && !live.repository.is_empty()
+                && self.is_pr_known_closed_or_merged(target_env, Some(thread), &live.repository, live.number)
+            {
+                let next_state = if self.is_pr_known_merged_globally(&live.repository, live.number) {
+                    "merged"
+                } else {
+                    "closed"
+                };
+                live.state = Some(next_state.to_owned());
+                live.is_draft = false;
+            }
+            best_rank = best_rank.max(state_rank(live.state.as_deref(), live.is_draft));
+            if primary_resolved.is_none() {
+                primary_resolved = Some(live);
+            }
+        }
+        if best_rank > 0 {
+            badge.state = rank_name(best_rank).to_owned();
+        }
+        if let Some(primary) = primary_resolved {
+            badge.primary = primary;
+        }
+        Some(badge)
     }
 
     /// Focuses `env_id` before launching/opening a thread from a pooled PR or Issue.

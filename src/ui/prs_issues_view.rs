@@ -864,6 +864,8 @@ pub(crate) fn make_resolved_pr_link(pr: &PullRequestEntry) -> crate::protocol::R
         base_branch: Some(pr.base_branch.clone()),
         checks_state: pr.checks_state.clone(),
         review_decision: pr.review_decision.clone(),
+        mergeability: (!pr.mergeability.is_empty()).then(|| pr.mergeability.clone()),
+        rebase_required: pr.rebase_required,
         additions: Some(pr.additions as usize),
         deletions: Some(pr.deletions as usize),
     }

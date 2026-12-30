@@ -3166,6 +3166,8 @@ fn latest_ux_and_github_pr_batch_regressions() {
         base_branch: Some("main".to_owned()),
         checks_state: Some("passing".to_owned()),
         review_decision: Some("review_required".to_owned()),
+        mergeability: None,
+        rebase_required: None,
         additions: Some(120),
         deletions: Some(14),
     };
@@ -5529,6 +5531,8 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
         head_branch: Some("feat/sample".to_owned()),
         checks_state: None,
         review_decision: None,
+        mergeability: None,
+        rebase_required: None,
         additions: Some(10),
         deletions: Some(2),
     };
@@ -8455,6 +8459,8 @@ fn conflicting_own_pr_shows_resolve_conflicts_and_hides_approve_and_merge() {
         base_branch: Some("perf/bounded-stream-queue".to_owned()),
         checks_state: None,
         review_decision: Some("approved".to_owned()),
+        mergeability: None,
+        rebase_required: None,
         additions: Some(420),
         deletions: Some(64),
     };
@@ -9211,6 +9217,8 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
         base_branch: Some("main".to_owned()),
         checks_state: None,
         review_decision: None,
+        mergeability: None,
+        rebase_required: None,
         additions: Some(10),
         deletions: Some(2),
     };
