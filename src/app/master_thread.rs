@@ -3049,6 +3049,12 @@ impl AppState {
                 attached,
                 attached_projects,
             ) {
+                if self.is_master_page_active() && !in_popout {
+                    // Auto-collapsing the previous latest turn simultaneously with appending the
+                    // new message at the bottom must land crisply in one frame without ghost-fading
+                    // the previous turn over the new fold bar or fighting bottom scroll anchoring.
+                    tx.instant();
+                }
                 tx.scroll_to_bottom(scroll_target);
                 return true;
             }

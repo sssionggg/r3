@@ -534,6 +534,7 @@ fn master_header_bar(
             },
         )
         .on_press(|s: &mut AppState, tx: &mut Tx| {
+            tx.instant();
             s.close_all_master_sheets();
             s.master_set_filter(if s.master_feed.filter == MasterStreamFilter::Actionable {
                 MasterStreamFilter::All
@@ -577,7 +578,10 @@ fn master_header_bar(
             .cursor(Cursor::Pointer)
             .fill(if active { c.layer_03 } else { Color::TRANSPARENT })
             .hover_fill(if active { c.layer_03 } else { c.layer_02 })
-            .on_press(move |s: &mut AppState| s.master_set_filter(f))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                tx.instant();
+                s.master_set_filter(f);
+            })
             .child(
                 text(lbl)
                     .font(k.ty.small_medium)
@@ -1259,8 +1263,11 @@ fn render_batch_card(
         .child(actions)
 }
 
-/// Renders a folded older HQ chat turn as one calm expandable summary line.
-fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
+/// Renders the persistent 30px full-width disclosure bar at the top of a collapsible older Hub
+/// chat turn (`folded` or manually expanded). Keeping the exact same width, height, and key
+/// (`master-turn-fold/{span.id}`) across both states prevents horizontal box-morphing during
+/// expand/collapse and gives `Tx::keep_on_screen` a rock-steady anchor under the pointer.
+fn render_turn_fold_bar(s: &AppState, span: &HqTurnSpan, folded: bool, k: &Kit) -> El {
     let c = &k.c;
     let slice = s.timeline_slice_in_env(&span.env_id, &span.thread_id);
     let mut user_snip = String::new();
@@ -1289,9 +1296,15 @@ fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
     let tid = span.id.clone();
     let mut bar = row()
         .key(format!("master-turn-fold/{}", span.id))
+        .instant_changes()
         .role("button")
         .tab_stop(k)
-        .label(format!("Expand Hub turn: {user_snip}"))
+        .expanded(!folded)
+        .label(if folded {
+            format!("Expand Hub turn: {user_snip}")
+        } else {
+            format!("Collapse Hub turn: {user_snip}")
+        })
         .w_full()
         .h(30.0)
         .px(10.0)
@@ -1299,11 +1312,28 @@ fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
         .radius(k.radius.sm)
         .center_y()
         .cursor(Cursor::Pointer)
-        .fill(c.layer_01.alpha(0.55))
+        .fill(if folded {
+            c.layer_01.alpha(0.55)
+        } else {
+            c.layer_01.alpha(0.45)
+        })
         .hover_fill(c.layer_02.alpha(0.85))
         .border(1.0, c.border_weak)
-        .on_press(move |s: &mut AppState| s.master_feed.toggle_folded_turn(tid.clone()))
-        .child(icon(&ICON_CHEVRON_RIGHT, 10.0).color(c.text_faint))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.keep_on_screen(format!("master-turn-fold/{tid}"));
+            s.master_feed.toggle_folded_turn(tid.clone());
+        })
+        .child(
+            icon(
+                if folded {
+                    &ICON_CHEVRON_RIGHT
+                } else {
+                    &ICON_CHEVRON_DOWN
+                },
+                10.0,
+            )
+            .color(c.text_faint),
+        )
         .child(text("You:").font(k.ty.small_medium).color(c.text_faint).nowrap())
         .child(
             text(user_snip)
@@ -1313,7 +1343,11 @@ fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
                 .color(c.text_base)
                 .truncate(),
         );
-    if !hq_snip.is_empty() {
+    if !folded {
+        bar = bar
+            .child(el().grow(1.0))
+            .child(text("Collapse").font(k.ty.small).color(c.text_faint).nowrap());
+    } else if !hq_snip.is_empty() {
         bar = bar
             .child(text("Hub:").font(k.ty.small_medium).color(c.text_accent).nowrap())
             .child(
@@ -1328,7 +1362,7 @@ fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
     } else {
         bar = bar.child(el().grow(1.0));
     }
-    col().w_full().py(3.0).child(bar)
+    bar
 }
 
 /// Renders one calm hairline band header (`JUST NOW`, `TODAY`, `EARLIER`, or `SINCE YOUR LAST
@@ -1429,7 +1463,11 @@ fn render_band_header(
                 .cursor(Cursor::Pointer)
                 .fill(if expanded { c.layer_02 } else { Color::TRANSPARENT })
                 .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState| s.master_feed.toggle_receipt_band(toggle_id.clone()))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.keep_on_screen(format!("master-receipt-toggle/{toggle_id}"));
+                    tx.instant();
+                    s.master_feed.toggle_receipt_band(toggle_id.clone());
+                })
                 .child(icon(&ICON_CHECK, 10.0).color(c.text_faint))
                 .child(
                     text(summary)
@@ -2505,8 +2543,48 @@ fn master_virtual_stream(
                         col().w_full().py(4.0).child(render_starter_empty(&k_rc))
                     }
                     MasterVirtualRow::MasterTurn { span, folded } => {
-                        if *folded {
-                            render_folded_turn(st, span, &k_rc)
+                        let can_fold = !span.is_last
+                            && st.master_feed.filter != MasterStreamFilter::Chat;
+                        if can_fold {
+                            let mut turn_row = col()
+                                .w_full()
+                                .py(3.0)
+                                .fold_glide(Spring::new(0.22, 0.0))
+                                .fold_feather(14.0)
+                                .child_exit_opacity_motion(rune::Curve::tween(
+                                    0.16,
+                                    rune::Easing::EASE_OUT,
+                                ))
+                                .child(render_turn_fold_bar(st, span, *folded, &k_rc));
+                            if !*folded {
+                                let slice =
+                                    st.timeline_slice_in_env(&span.env_id, &span.thread_id);
+                                if span.start < slice.len() {
+                                    let clamped_end = span.end.min(slice.len());
+                                    let is_active = span.is_last && st.is_master_busy();
+                                    let turn_el = timeline::render_master_turn_slice(
+                                        st,
+                                        &span.env_id,
+                                        &span.thread_id,
+                                        &slice[span.start..clamped_end],
+                                        span.start,
+                                        is_active,
+                                        &scroll_for_turn,
+                                        feed_w,
+                                        global_interactive,
+                                        &k_rc,
+                                    );
+                                    turn_row = turn_row.child(
+                                        col()
+                                            .key(format!("master-turn-body/{}", span.id))
+                                            .w_full()
+                                            .pt(6.0)
+                                            .pb(3.0)
+                                            .child(turn_el),
+                                    );
+                                }
+                            }
+                            turn_row
                         } else {
                             let slice = st.timeline_slice_in_env(&span.env_id, &span.thread_id);
                             if span.start >= slice.len() {
@@ -2526,36 +2604,7 @@ fn master_virtual_stream(
                                 global_interactive,
                                 &k_rc,
                             );
-                            let can_fold = !span.is_last
-                                && st.master_feed.filter != MasterStreamFilter::Chat;
-                            if can_fold {
-                                let fold_id = span.id.clone();
-                                col()
-                                    .w_full()
-                                    .py(6.0)
-                                    .gap(4.0)
-                                    .child(
-                                        row()
-                                            .w_full()
-                                            .center_y()
-                                            .child(el().grow(1.0))
-                                            .child(
-                                                small_button(
-                                                    format!("master-turn-fold/{}", span.id),
-                                                    "Collapse ▴",
-                                                    ButtonVariant::Ghost,
-                                                )
-                                                .on_press(move |s: &mut AppState| {
-                                                    s.master_feed
-                                                        .toggle_folded_turn(fold_id.clone());
-                                                })
-                                                .build(&k_rc),
-                                            ),
-                                    )
-                                    .child(turn_el)
-                            } else {
-                                col().w_full().py(6.0).child(turn_el)
-                            }
+                            col().w_full().py(6.0).child(turn_el)
                         }
                     }
                     MasterVirtualRow::BandHeader {

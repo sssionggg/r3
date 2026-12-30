@@ -981,7 +981,7 @@ impl AppState {
             if other.reach != Reach::Live {
                 return;
             }
-            other.threads.as_slice().to_vec()
+            other.threads.clone()
         } else {
             return;
         };
@@ -3630,7 +3630,7 @@ impl AppState {
         } else {
             self.other_servers
                 .get(&env)
-                .map(|o| o.projects.as_slice().to_vec())
+                .map(|o| o.projects.clone())
                 .unwrap_or_default()
         }
     }

@@ -3318,3 +3318,170 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     assert!(rt.find("composer-sheet-reply-hint").is_none());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_jump() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    let hub = test_thread("t-hub", "proj-t3code", "Hub");
+    state.threads.push(hub);
+    state.set_master_thread("t-hub".to_owned());
+
+    // Two turns in Hub: Turn 1 (multi-paragraph reply, collapsed by default) + Turn 2 (latest,
+    // expanded by default).
+    let long_reply = (1..=8)
+        .map(|i| format!("Paragraph {i}: detailed coordination status update from worker thread {i}."))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    state.timelines.insert(
+        "t-hub".to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-turn-1".to_owned(),
+                message_id: "u-turn-1".to_owned(),
+                text: "Summarize worker updates".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T05:00:00Z".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-turn-1".to_owned(),
+                message_id: "a-turn-1".to_owned(),
+                text: long_reply,
+                streaming: false,
+                timestamp: "2026-12-30T05:00:10Z".to_owned(),
+                meta: None,
+            },
+            TimelineItem::UserMessage {
+                id: "u-turn-2".to_owned(),
+                message_id: "u-turn-2".to_owned(),
+                text: "What is left before merge?".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T05:05:00Z".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-turn-2".to_owned(),
+                message_id: "a-turn-2".to_owned(),
+                text: "All checks green and ready to merge.".to_owned(),
+                streaming: false,
+                timestamp: "2026-12-30T05:05:10Z".to_owned(),
+                meta: None,
+            },
+        ],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1280.0, 800.0);
+    settle_frames(&mut rt, 4);
+
+    let rect_of = |rt: &rune::Runtime<AppState>, key: &str| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing active element `{key}`"))
+            .rect
+    };
+
+    let fold_before = rect_of(&rt, "master-turn-fold/u-turn-1");
+    let turn2_before = rect_of(&rt, "master-turn/u-turn-2");
+    let click_at = |rt: &mut rune::Runtime<AppState>, rect: [f32; 4]| {
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+    };
+
+    // 1. Expand Turn 1 by clicking its disclosure bar: header bar must keep exact (x, y, w, h)
+    //    on every frame (zero horizontal box morph, zero scroll jump), while Turn 2 below glides
+    //    down smoothly across intermediate frames.
+    click_at(&mut rt, fold_before);
+    let mut turn2_expand_ys = Vec::new();
+    for frame_idx in 0..45 {
+        rt.frame(1.0 / 60.0);
+        let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
+        assert!(
+            (fold_now[0] - fold_before[0]).abs() < 0.5
+                && (fold_now[1] - fold_before[1]).abs() < 0.5
+                && (fold_now[2] - fold_before[2]).abs() < 0.5
+                && (fold_now[3] - fold_before[3]).abs() < 0.5,
+            "frame {frame_idx} expanding: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
+        );
+        turn2_expand_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+    }
+    let expanded_turn2_y = *turn2_expand_ys.last().unwrap();
+    assert!(
+        expanded_turn2_y > turn2_before[1] + 100.0,
+        "Expanding Turn 1 must push Turn 2 down: before={}, after={expanded_turn2_y}",
+        turn2_before[1]
+    );
+    assert!(
+        turn2_expand_ys[0] > turn2_before[1] && turn2_expand_ys[0] < expanded_turn2_y - 10.0,
+        "Turn 1 expand should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
+        &turn2_expand_ys[..8]
+    );
+    assert!(
+        turn2_expand_ys.windows(2).all(|w| w[1] >= w[0] - 0.5),
+        "Turn 2 must glide downward monotonically during expand: {turn2_expand_ys:?}"
+    );
+    assert!(rt.find("master-turn-body/u-turn-1").is_some());
+
+    // 2. Collapse Turn 1 by clicking the exact same pixel without moving the pointer: header bar
+    //    stays rock-steady on every frame while Turn 2 glides back up smoothly to its resting y.
+    click_at(&mut rt, fold_before);
+    let mut turn2_collapse_ys = Vec::new();
+    for frame_idx in 0..45 {
+        rt.frame(1.0 / 60.0);
+        let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
+        assert!(
+            (fold_now[0] - fold_before[0]).abs() < 0.5
+                && (fold_now[1] - fold_before[1]).abs() < 0.5
+                && (fold_now[2] - fold_before[2]).abs() < 0.5
+                && (fold_now[3] - fold_before[3]).abs() < 0.5,
+            "frame {frame_idx} collapsing: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
+        );
+        turn2_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+    }
+    let collapsed_turn2_y = *turn2_collapse_ys.last().unwrap();
+    assert!(
+        (collapsed_turn2_y - turn2_before[1]).abs() < 1.0,
+        "Collapsing Turn 1 must return Turn 2 to its resting y: before={}, after={collapsed_turn2_y}",
+        turn2_before[1]
+    );
+    assert!(
+        turn2_collapse_ys[0] < expanded_turn2_y && turn2_collapse_ys[0] > turn2_before[1] + 10.0,
+        "Turn 1 collapse should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
+        &turn2_collapse_ys[..8]
+    );
+    assert!(
+        turn2_collapse_ys.windows(2).all(|w| w[1] <= w[0] + 0.5),
+        "Turn 2 must glide upward monotonically during collapse: {turn2_collapse_ys:?}"
+    );
+    assert!(rt.find("master-turn-body/u-turn-1").is_none());
+
+    // 3. Sending a new Hub message auto-collapses Turn 2 cleanly in 1 instant frame (zero ghost
+    //    exiting elements overlapping the newly appearing Turn 2 fold bar or Turn 3).
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("Ship it now");
+        s.submit_master_message(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("master-turn-fold/u-turn-2").is_some(),
+        "Previous latest turn must auto-collapse to a fold bar when sending a new Hub message"
+    );
+    let any_exiting_turn_body = rt.elements().iter().any(|e| {
+        e.exiting
+            && e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("turn/") || k.starts_with("msg-"))
+    });
+    assert!(
+        !any_exiting_turn_body,
+        "Auto-collapse on send must land instantaneously with zero exiting turn ghost overlays"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
