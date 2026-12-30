@@ -222,7 +222,6 @@ pub fn page_tiles(s: &AppState, k: &Kit) -> Vec<El> {
 }
 
 /// Top-bar navigation pills for panels that are pages (`Slot::Page`).
-#[allow(dead_code)]
 pub fn top_bar_page_buttons(s: &AppState, k: &Kit) -> Vec<El> {
     let c = &k.c;
     let selection = neutral_selection_fill(k);
@@ -282,7 +281,7 @@ fn anchors(slot: Slot) -> Vec<Anchor> {
         Slot::SidebarTop => at(Anchor::First, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::SidebarBottom => at(Anchor::Last, &["sidebar-mode-lab", "sidebar-mode-boring"]),
         Slot::AboveComposer => at(Anchor::First, &["composer-shell"]),
-        Slot::Rail => at(Anchor::Before, &["rail-settings"]),
+        Slot::Rail => at(Anchor::Before, &["rail-settings", "nav-server"]),
         _ => Vec::new(),
     }
 }

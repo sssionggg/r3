@@ -326,7 +326,12 @@ fn multi_field_secret_request_interactive_focus_reveal_paste_and_escape_safety()
 
 #[test]
 fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
-    let mut rt = runtime(AppState::new_with_fixtures());
+    let mut state = AppState::new_with_fixtures();
+    let mut spec = state.custom.doc.spec.clone();
+    spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
+    state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
+    state.active_tab = WorkspaceTab::Chat;
+    let mut rt = runtime(state);
 
     let rail = rect_of(&rt, "nav-rail").expect("nav-rail rect");
     let div = rect_of(&rt, "rail-div").expect("rail-div mounted when rail + sidebar visible");

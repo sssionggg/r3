@@ -182,7 +182,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
         )
         .build(k, &mut layer);
     }
-    crate::ui::mount_floating_toasts(s, win_w, &solid, &mut layer);
+    crate::ui::mount_floating_toasts(s, win_w, crate::ui::ToastHost::MasterPopout, &solid, &mut layer);
     if s.quit_hold.hint_visible() {
         layer.push(crate::ui::quit_hint(s, &solid));
     }
@@ -439,7 +439,7 @@ pub fn popout_thread_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let win_w = cx.window_size().0;
     dialogs::mount_approval(s, Some(thread_id), &solid, &mut layer);
     dialogs::mount_confirm_rollback(s, Some(thread_id), &solid, &mut layer);
-    crate::ui::mount_floating_toasts(s, win_w, &solid, &mut layer);
+    crate::ui::mount_floating_toasts(s, win_w, crate::ui::ToastHost::ThreadPopout, &solid, &mut layer);
     if s.quit_hold.hint_visible() {
         layer.push(crate::ui::quit_hint(s, &solid));
     }

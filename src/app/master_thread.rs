@@ -2135,6 +2135,11 @@ impl AppState {
             return self.submit_master_message(tx);
         }
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
+        if self.hub_recipient() == HubRecipient::Events {
+            let typed = self.master.input.text.trim().to_owned();
+            self.push_typed_hub_event(&typed["/hub".len()..], tx);
+            return false;
+        }
         if raw_text.eq_ignore_ascii_case("/clear") {
             self.clear_master_thread();
             let key = self.master_input_key_for(tx);
@@ -2400,6 +2405,13 @@ impl AppState {
                     return true;
                 }
                 super::MasterComposerMode::Master => {}
+            }
+            if self.hub_recipient() == HubRecipient::Events {
+                self.submit_master_message(tx);
+                if !in_popout {
+                    self.apply_pending_layout_effects(tx);
+                }
+                return true;
             }
             let queue_instead = self.is_master_busy() && self.home_master_thread_id().is_some();
             if queue_instead {
@@ -2749,6 +2761,7 @@ impl AppState {
                     out.push('\n');
                 }
             }
+            let focused_env = self.master_env_key();
             let active_custom: Vec<&crate::hub_events::HubCustomEvent> = self
                 .master_feed
                 .custom_events
@@ -2757,9 +2770,10 @@ impl AppState {
                 .filter(|e| {
                     e.is_active()
                         && !e.is_receipt()
-                        && e.env_id
-                            .as_deref()
-                            .is_none_or(|env| self.is_env_peer_linked_to_home(env))
+                        && match e.env_id.as_deref() {
+                            Some(env) => self.is_env_peer_linked_to_home(env),
+                            None => self.is_env_peer_linked_to_home(&focused_env),
+                        }
                 })
                 .take(12)
                 .collect();
@@ -2850,6 +2864,7 @@ impl AppState {
                     ));
                 }
             }
+            let focused_env = self.master_env_key();
             let unseen_custom: Vec<&crate::hub_events::HubCustomEvent> = self
                 .master_feed
                 .custom_events
@@ -2858,9 +2873,10 @@ impl AppState {
                 .filter(|e| {
                     e.is_active()
                         && !e.disclosed_to_master
-                        && e.env_id
-                            .as_deref()
-                            .is_none_or(|env| self.is_env_peer_linked_to_home(env))
+                        && match e.env_id.as_deref() {
+                            Some(env) => self.is_env_peer_linked_to_home(env),
+                            None => self.is_env_peer_linked_to_home(&focused_env),
+                        }
                 })
                 .take(10)
                 .collect();
@@ -3087,6 +3103,11 @@ impl AppState {
                 };
                 return self.submit_master_new_work_with_prompt(draft, prompt, false, tx);
             }
+        }
+        if self.hub_recipient() == HubRecipient::R3
+            && matches!(self.master_feed.composer_mode, super::MasterComposerMode::ReplyThread(_))
+        {
+            self.reset_master_composer_mode();
         }
         // Dispatch based on active on-demand composer mode (`NewWork` / `ReplyThread`).
         match self.master_feed.composer_mode.clone() {

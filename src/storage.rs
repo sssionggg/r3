@@ -548,6 +548,10 @@ pub struct PersistedState {
     /// The user closed the line in Hub that offers GitHub → Hub again.
     #[serde(default)]
     pub github_setup_banner_hidden: bool,
+    /// Managed GitHub → Hub automation task ID per environment so re-running setup updates only
+    /// r3's own task and never overwrites an unrelated automation.
+    #[serde(default)]
+    pub github_onboarding_task_ids: HashMap<String, String>,
     /// Where the custom events of a source land in Hub, whatever level they were pushed with.
     /// The keys are source names in lowercase.
     #[serde(default, deserialize_with = "known_entries")]
@@ -630,6 +634,7 @@ impl Default for PersistedState {
             github_onboarding_done: false,
             github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
+            github_onboarding_task_ids: HashMap::new(),
             hub_source_routes: Vec::new(),
         }
     }
@@ -1885,6 +1890,7 @@ mod tests {
             github_onboarding_done: true,
             github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
+            github_onboarding_task_ids: HashMap::new(),
             hub_source_routes: vec![HubSourceRoute {
                 source: "github".to_owned(),
                 route: crate::hub_events::HubRoute::Off,

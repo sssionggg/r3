@@ -130,7 +130,7 @@ fn a_request_brings_the_guide_and_shows_only_the_users_words() {
     let (thread, first) = next_message(&sent);
     assert_eq!(thread, A);
     assert!(first.starts_with("Hide the usage button\n"), "the user's words come first");
-    assert!(first.contains("r3-ui") && first.contains("rail-usage"), "how to do it, and the keys");
+    assert!(first.contains("r3-ui") && first.contains("nav-automations"), "how to do it, and the keys");
     assert!(!first.contains("Audit WebSocket"), "what is on screen is described, not quoted");
     assert!(rt.state.custom.is_linked(A));
     settle(&mut rt);
@@ -172,7 +172,7 @@ fn a_reply_changes_the_window_once_it_is_finished_and_undo_brings_it_back() {
     assert!(!rt.state.is_dark_theme(), "a light canvas makes a light r3");
     assert!(!shows(&rt, "toolbar-diff") && shows(&rt, "toolbar-thread-title"));
     assert_eq!(info(&rt, "timeline-content").rect[2], 820.0);
-    assert_eq!(info(&rt, "nav-rail").opacity, 0.8);
+    assert_eq!(info(&rt, "nav-bar").opacity, 0.8);
     assert_eq!(rt.state.custom.threads.changes["m1#0"], Fate::Applied);
 
     click(&mut rt, "ui-change/m1#0/undo");
@@ -315,7 +315,7 @@ fn one_shortcut_leads_back_from_anywhere() {
 
     toggle_all(&mut rt);
     assert_eq!(info(&rt, "rail-shell").fill, shipped);
-    assert!(shows(&rt, "nav-rail") && shows(&rt, "palette-toggle"));
+    assert!(shows(&rt, "nav-bar") && shows(&rt, "palette-toggle"));
 
     // Also over a dialog, and Settings itself is always whole.
     rt.state.open_customize_settings();
@@ -476,7 +476,7 @@ fn what_asks_for_a_decision_cant_be_hidden_or_changed() {
 fn rules_reach_every_part_of_the_window() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    let (usage, title) = (info(&rt, "rail-usage").rect, info(&rt, "toolbar-thread-title"));
+    let (auto, title) = (info(&rt, "nav-automations").rect, info(&rt, "toolbar-thread-title"));
     let size = |rt: &Runtime<AppState>, key: &str| info(rt, key).text_style.unwrap().size;
     let was = size(&rt, "toolbar-thread-title");
     apply(
@@ -484,10 +484,10 @@ fn rules_reach_every_part_of_the_window() {
         r##"{"rules":{
             "rows":{"match":"thread/*","set":{"fill":"#123456","radius":3}},
             "title":{"match":"toolbar-thread-title","set":{"size":19,"text":"My thread","color":"#ffcc00"}},
-            "swap":{"match":"rail-usage","move":{"before":"rail-threads"}},
+            "swap":{"match":"nav-automations","move":{"before":"nav-threads"}},
             "header":{"match":"pinned-section-header","set":{"hide":true}},
             "card":{"match":"composer-card","set":{"radius":2,"fill":"raised"}},
-            "far":{"match":"toolbar-nav-div","move":{"last":"nav-rail"}}}}"##,
+            "far":{"match":"toolbar-nav-div","move":{"last":"nav-bar"}}}}"##,
     );
     let painted = rt
         .elements()
@@ -502,15 +502,15 @@ fn rules_reach_every_part_of_the_window() {
     assert_eq!(now.text.as_deref(), Some("My thread"));
     assert_eq!((size(&rt, "toolbar-thread-title"), was < 19.0), (19.0, true));
     assert_ne!(now.text_color, title.text_color);
-    assert!(info(&rt, "rail-usage").rect[1] < info(&rt, "rail-threads").rect[1]);
-    assert!(info(&rt, "rail-usage").rect[1] < usage[1], "it moved up");
-    assert!(info(&rt, "toolbar-nav-div").rect[0] < 52.0, "from the toolbar into the rail");
+    assert!(info(&rt, "nav-automations").rect[0] < info(&rt, "nav-threads").rect[0]);
+    assert!(info(&rt, "nav-automations").rect[0] < auto[0], "it moved left in the top bar");
+    assert!(info(&rt, "toolbar-nav-div").rect[1] < 48.0, "in the top bar");
     assert!(rt.state.custom.look.unmet().is_empty(), "{:?}", rt.state.custom.look.unmet());
 
     // A press still does what it did.
-    click(&mut rt, "rail-usage");
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
-    click(&mut rt, "rail-threads");
+    click(&mut rt, "nav-automations");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
+    click(&mut rt, "nav-threads");
     click(&mut rt, &format!("thread/{B}"));
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 }
@@ -544,10 +544,6 @@ fn a_panel_shows_in_every_place_and_the_page_makes_room() {
             }
             settle(&mut rt);
             let place = format!("{name} with the rail {rail}");
-            if name == "rail" && *rail == "hidden" {
-                assert!(!shows(&rt, "panel/probe"), "{place}");
-                continue;
-            }
             let [x, y, w, h] = info(&rt, "panel/probe").rect;
             assert!(w > 8.0 && h > 8.0, "{place}: {w} by {h}");
             assert!(x >= 0.0 && y >= 0.0 && x + w <= 1360.5 && y + h <= 860.5, "{place}: {x} {y} {w} {h}");
@@ -570,17 +566,17 @@ fn a_panel_shows_in_every_place_and_the_page_makes_room() {
 fn panels_go_beside_and_in_place_of_elements() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    let usage = info(&rt, "rail-usage").rect;
-    assert!(rt.state.apply_ui_change(A, "p#0", &probe(r#"{"replace":"rail-usage"}"#)));
+    let auto = info(&rt, "nav-automations").rect;
+    assert!(rt.state.apply_ui_change(A, "p#0", &probe(r#"{"replace":"nav-automations"}"#)));
     settle(&mut rt);
-    assert!(!shows(&rt, "rail-usage"));
-    assert_eq!(info(&rt, "panel/probe").rect[1], usage[1]);
+    assert!(!shows(&rt, "nav-automations"));
+    assert_eq!(info(&rt, "panel/probe").rect[0], auto[0]);
 
     assert!(rt.state.apply_ui_change(A, "p#1", &probe(r#"{"before":"composer-card"}"#)));
     settle(&mut rt);
     let (panel, card) = (info(&rt, "panel/probe").rect, info(&rt, "composer-card").rect);
     assert!(panel[1] + panel[3] <= card[1] + 0.5 && panel[1] > 400.0, "{panel:?} above {card:?}");
-    assert!(shows(&rt, "rail-usage"), "what it stood in for is back");
+    assert!(shows(&rt, "nav-automations"), "what it stood in for is back");
 
     assert!(!rt.state.apply_ui_change(A, "p#2", &probe(r#"{"replace":"composer-user-input-panel"}"#)));
 }
@@ -620,11 +616,11 @@ fn a_page_of_its_own_opens_acts_and_goes_away() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 
-    click(&mut rt, "rail-page/standup");
+    click(&mut rt, "nav-page/standup");
     rt.state.undo_ui_change();
     settle(&mut rt);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "a page that is gone isn't left open");
-    assert!(!shows(&rt, "rail-page/standup"));
+    assert!(!shows(&rt, "nav-page/standup"));
 }
 
 #[test]
@@ -644,7 +640,7 @@ fn a_panel_that_breaks_says_so_and_takes_nothing_else_down() {
     rt.state.selected_thread = None;
     settle(&mut rt);
     assert!(says(&rt, "probe has a problem"));
-    assert!(shows(&rt, "nav-rail"));
+    assert!(shows(&rt, "nav-bar"));
 
     // One that can't run at all isn't taken up in the first place.
     for bad in ["module.exports = {", "while (true) {}", "module.exports = { render() { return fetch('https://a.b'); } };"] {
@@ -961,7 +957,7 @@ fn typing_goes_to_the_composer_again_after_a_panels_field() {
     };
     // Whether another page takes its place, or the panel itself goes away.
     into_field(&mut rt);
-    click(&mut rt, "rail-threads");
+    click(&mut rt, "nav-threads");
     assert!(!rt.state.custom.is_typing());
     rt.state.composer.focused = false;
     assert!(!rt.state.is_any_text_input_focused());
@@ -1070,16 +1066,16 @@ fn pointing_at_an_element_names_it_in_the_message() {
     say(&mut state, "/ui Quieter, please");
     let mut rt = runtime(state);
     click(&mut rt, "custom-pick-start");
-    let rect = info(&rt, "rail-usage").rect;
+    let rect = info(&rt, "nav-automations").rect;
     rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     settle(&mut rt);
-    assert_eq!(rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()), Some("rail-usage"));
+    assert_eq!(rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()), Some("nav-automations"));
     click_rect(&mut rt, rect);
     settle(&mut rt);
     assert!(!rt.state.custom.picking);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat, "it wasn't pressed");
     let words = crate::composer_md::to_markdown(&rt.state.composer);
-    assert!(words.starts_with("/ui ") && words.contains("rail-usage"), "{words}");
+    assert!(words.starts_with("/ui ") && words.contains("nav-automations"), "{words}");
 
     click(&mut rt, "custom-pick-start");
     press(&mut rt, Key::Escape, rune::Mods::default());
@@ -1087,7 +1083,8 @@ fn pointing_at_an_element_names_it_in_the_message() {
 }
 
 /// Each of r3's debug scenes that shows elements an agent may be asked to change.
-const MAPPED: [&str; 21] = [
+const MAPPED: [&str; 22] = [
+    "master-home",
     "chat-electron-parity",
     "ux-parity",
     "right-panel",
@@ -1222,12 +1219,12 @@ fn in_hub_element_picking_stays_on_hub_and_populates_master_input() {
 
     rt.state.start_picking();
     settle(&mut rt);
-    let rect = info(&rt, "rail-usage").rect;
+    let rect = info(&rt, "nav-automations").rect;
     rt.pointer_move(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
     settle(&mut rt);
     assert_eq!(
         rt.state.custom.picked.as_ref().map(|(key, _)| key.as_str()),
-        Some("rail-usage")
+        Some("nav-automations")
     );
     click_rect(&mut rt, rect);
     settle(&mut rt);
@@ -1235,7 +1232,7 @@ fn in_hub_element_picking_stays_on_hub_and_populates_master_input() {
     assert!(!rt.state.custom.picking);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "picking in Hub must not switch to Chat");
     let words = crate::composer_md::to_markdown(&rt.state.master.input);
-    assert_eq!(words, "/ui rail-usage ");
+    assert_eq!(words, "/ui nav-automations ");
     assert!(rt.state.master.input.focused);
 }
 

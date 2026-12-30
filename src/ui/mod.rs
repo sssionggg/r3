@@ -1112,7 +1112,20 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
         .child(theme::elevate_floating(pill, k))
 }
 
-pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &mut Vec<El>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToastHost {
+    Main,
+    MasterPopout,
+    ThreadPopout,
+}
+
+pub(crate) fn mount_floating_toasts(
+    s: &AppState,
+    win_w: f32,
+    host: ToastHost,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
     let c = &k.c;
     let max_toast_w = (win_w - 32.0).clamp(0.0, 420.0);
     let floating_toast = |key: &'static str, border: Color| {
@@ -1311,18 +1324,24 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
         || s.active_tab != WorkspaceTab::Chat
         || (s.is_right_panel_open() && below_panel_top.is_none());
     let pr_bar = s.active_pr_view.is_some()
-        && match s.active_tab {
-            WorkspaceTab::PullRequests => {
-                s.pr_issues_subtab == 0 && pr_page::has_page_pr(s) && !s.pr_page_shows_only_list()
-            }
-            WorkspaceTab::Chat => {
-                s.is_right_panel_open()
-                    && s.active_right_panel_surface().is_some_and(|surf| {
-                        matches!(surf.kind, crate::app::RightPanelSurfaceKind::PullRequest(_))
-                    })
-            }
-            WorkspaceTab::Master => s.master_top_sheet_pr().is_some(),
-            _ => false,
+        && match host {
+            ToastHost::ThreadPopout => false,
+            ToastHost::MasterPopout => s.master_top_sheet_pr().is_some(),
+            ToastHost::Main => match s.active_tab {
+                WorkspaceTab::PullRequests => {
+                    s.pr_issues_subtab == 0
+                        && pr_page::has_page_pr(s)
+                        && !s.pr_page_shows_only_list()
+                }
+                WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
+                    s.is_right_panel_open()
+                        && s.active_right_panel_surface().is_some_and(|surf| {
+                            matches!(surf.kind, crate::app::RightPanelSurfaceKind::PullRequest(_))
+                        })
+                }
+                WorkspaceTab::Master => s.master_top_sheet_pr().is_some(),
+                _ => false,
+            },
         };
     if pr_bar && !s.has_blocking_modal() {
         // Follow the editor as it grows, leaving Send and Open thread reachable.
@@ -1721,7 +1740,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     dialogs::mount_confirm_delete(s, &solid, &mut layer);
     dialogs::mount_confirm_rollback(s, None, &solid, &mut layer);
     custom::access::mount(s, &solid, &mut layer);
-    mount_floating_toasts(s, win_w, &solid, &mut layer);
+    mount_floating_toasts(s, win_w, ToastHost::Main, &solid, &mut layer);
     if s.quit_hold.hint_visible() {
         layer.push(quit_hint(s, &solid));
     }
