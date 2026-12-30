@@ -20,6 +20,10 @@ use settings::*;
 use rune::{El, TextStyle, Tx, col, el, row, text};
 use rune_kit::{ButtonVariant, Dialog, DialogMetrics, Kit, TextInput};
 use crate::app::{ActiveModal, AppState};
+use crate::protocol::{
+    HIDDEN_CHARS_WARNING, approval_has_hidden_chars, approval_revision_hash,
+    sanitize_for_security_display,
+};
 use crate::ui::theme::{
     Button, elevate_overlay, field_kit, h_rule, loading_spinner, meta_font, meta_medium_font,
     small_prose,
@@ -929,6 +933,9 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
     if let Some(item @ crate::protocol::TimelineItem::ApprovalRequest(req)) = request {
         let (request_kind, prompt, reason, request_id, options) =
             (&req.request_kind, &req.prompt, &req.reason, &req.request_id, &req.options);
+        let revision = approval_revision_hash(req);
+        // What is shown has hidden characters written out. What is decided on is the prompt itself.
+        let shown = |raw: &str| sanitize_for_security_display(raw).0;
         // Where it comes from, close above what it is.
         let mut asks = col().w_full().gap(4.0);
         if let Some(thread) = review_key.and_then(|rk| s.thread_by_id(&rk.thread_id)) {
@@ -959,6 +966,10 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                         .color(k.c.text_strong),
                 ),
             )
+            // Above the prompt, which can be long enough to push what follows it out of sight.
+            .children(approval_has_hidden_chars(req).then(|| {
+                text(HIDDEN_CHARS_WARNING).font(k.ty.ui).color(k.c.warning.fg).wrap()
+            }))
             .child(
                 col()
                     .w_full()
@@ -968,7 +979,7 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                     .fill(k.c.bg_deep)
                     .border(1.0, k.c.border_weak)
                     .child(
-                        text(prompt.clone())
+                        text(shown(prompt))
                             .key("review-command")
                             .selectable(true)
                             .font(TextStyle {
@@ -977,15 +988,15 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                                 ..k.ty.mono
                             })
                             .color(k.c.text_base)
-                            .wrap(),
+                            .wrap_anywhere(),
                     ),
             );
         if let Some(reason) = reason.as_ref().filter(|r| !r.is_empty()) {
             body = body.child(
-                text(reason.clone())
+                text(shown(reason))
                     .font(k.ty.ui)
                     .color(k.c.text_muted)
-                    .wrap(),
+                    .wrap_anywhere(),
             );
         }
         let missing = item.missing_command();
@@ -995,6 +1006,9 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
         }
         // Keep provider labels and warnings together, even for project-scoped choices.
         let mut actions = col().w_full().gap(6.0);
+        // A press that began on the buttons of one version of the request can't end on those of the
+        // next: they are inside another element then.
+        footer = footer.key(format!("approval-choices/{revision:x}"));
         for (action, fallback, decision) in [
             ("cancel", "Cancel", "cancel"),
             ("decline", "Decline", "decline"),
@@ -1008,17 +1022,17 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
             let option = options
                 .as_ref()
                 .and_then(|opts| opts.iter().find(|o| o.decision == decision));
-            let label = option.map_or(fallback, |o| o.label.as_str());
+            let label = shown(option.map_or(fallback, |o| o.label.as_str()));
             let reviewed = prompt.clone();
             let popout_decide = popout_owned.clone();
-            let button = Button::new(label.to_owned())
+            let button = Button::new(label)
                 .variant(match decision {
                     "accept" => ButtonVariant::Contrast,
                     _ => ButtonVariant::Outline,
                 })
                 .disabled(!s.can_respond() || (missing && decision.starts_with("accept")))
                 .on_press(move |s: &mut AppState| {
-                    s.decide_approval_in(popout_decide.as_deref(), decision, &reviewed);
+                    s.decide_approval_in(popout_decide.as_deref(), decision, &reviewed, revision);
                     if popout_decide.is_none() {
                         s.resume_workspace_focus();
                     }
@@ -1029,7 +1043,7 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                 let mut choice = row().w_full().center_y().gap(8.0).child(button);
                 if let Some(warning) = &option.warning {
                     choice = choice.child(
-                        text(warning.clone())
+                        text(shown(warning))
                             .font(small_prose(k))
                             .color(k.c.warning.fg)
                             .grow(1.0)
@@ -1072,4 +1086,101 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
             }
         })
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::RuntimeKey;
+    use crate::protocol::{ApprovalOption, ApprovalRequestItem, TimelineItem};
+    use rune::{Env, Runtime};
+
+    fn request(s: &mut AppState) -> &mut ApprovalRequestItem {
+        let items = s.timelines.get_mut("thr-ws-backpressure").unwrap();
+        let req = items.iter_mut().find_map(|item| match item {
+            TimelineItem::ApprovalRequest(req) => Some(req),
+            _ => None,
+        });
+        req.unwrap()
+    }
+
+    /// The approval of the fixtures, changed and in review.
+    fn reviewing(change: impl FnOnce(&mut ApprovalRequestItem)) -> Runtime<AppState> {
+        let mut s = AppState::new_with_fixtures();
+        let key =
+            RuntimeKey { thread_id: "thr-ws-backpressure".into(), request_id: "req-42".into() };
+        s.select_thread(key.thread_id.clone());
+        change(request(&mut s));
+        s.review_approval(key);
+        let mut rt = Runtime::new(s, crate::ui::view, (1320.0, 820.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.update(|_, _| {});
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn times_shown(rt: &Runtime<AppState>, wanted: &str) -> usize {
+        rt.elements().iter().filter(|e| e.text.as_deref() == Some(wanted)).count()
+    }
+
+    #[test]
+    fn hidden_characters_in_an_approval_are_written_out() {
+        let rt = reviewing(|req| req.prompt = "cat notes.txt".into());
+        // In the timeline and in the dialog over it.
+        assert_eq!(times_shown(&rt, "cat notes.txt"), 2);
+        assert_eq!(times_shown(&rt, HIDDEN_CHARS_WARNING), 0);
+
+        let rt = reviewing(|req| {
+            req.prompt = "cat \u{202E}txt.seton\u{200B}".into();
+            req.reason = Some("To\u{E0041} read".into());
+        });
+        assert_eq!(times_shown(&rt, "cat ⟨U+202E⟩txt.seton⟨U+200B⟩"), 2);
+        assert_eq!(times_shown(&rt, "To⟨U+E0041⟩ read"), 2);
+        assert_eq!(times_shown(&rt, HIDDEN_CHARS_WARNING), 2);
+
+        // What the choices say is part of it, also where only the dialog shows them.
+        let rt = reviewing(|req| {
+            req.options = Some(vec![ApprovalOption {
+                decision: "accept".into(),
+                label: "Run".into(),
+                warning: Some("Safe\u{2066}".into()),
+                scope: None,
+            }]);
+        });
+        assert_eq!(times_shown(&rt, "Safe⟨U+2066⟩"), 1);
+        assert_eq!(times_shown(&rt, HIDDEN_CHARS_WARNING), 2);
+    }
+
+    #[test]
+    fn a_prompt_with_hidden_characters_is_decided_on_as_it_is() {
+        let mut rt = reviewing(|req| req.prompt = "echo \u{200B}".into());
+        rt.click("approve/req-42");
+        settle(&mut rt);
+        assert_eq!(rt.state.error_banner, None);
+        assert!(!matches!(request(&mut rt.state).status.as_str(), "pending" | "waiting"));
+    }
+
+    #[test]
+    fn a_press_cant_end_on_a_request_that_took_the_place_of_another() {
+        for changes in [false, true] {
+            let mut rt = reviewing(|_| {});
+            let (x, y) = rt.find("approve/req-42").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(1.0 / 60.0);
+            if changes {
+                rt.update(|s, _| request(s).request_kind = "permission".into());
+                rt.frame(1.0 / 60.0);
+            }
+            let (x, y) = rt.find("approve/req-42").unwrap();
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            let pending = matches!(request(&mut rt.state).status.as_str(), "pending" | "waiting");
+            assert_eq!(pending, changes);
+        }
+    }
 }

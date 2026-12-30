@@ -150,17 +150,26 @@ fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Marks a downloaded file with macOS `com.apple.quarantine` so Gatekeeper checks it on first open
-/// even when `r3` is run outside an app bundle.
+/// even when `r3` is run outside an app bundle. Some file systems can't hold the mark; the file is
+/// still the user's to have, so that is only noted.
 #[cfg(target_os = "macos")]
 fn mark_quarantined(path: &Path) {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let value = format!("0081;{secs:08x};r3;");
-    let _ = std::process::Command::new("/usr/bin/xattr")
-        .args(["-w", "com.apple.quarantine", &value])
+    let marked = std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", &value, "--"])
         .arg(path)
         .output();
+    match marked {
+        Ok(done) if done.status.success() => {}
+        Ok(done) => eprintln!(
+            "[r3] couldn't quarantine a download: {}",
+            String::from_utf8_lossy(&done.stderr).trim()
+        ),
+        Err(e) => eprintln!("[r3] couldn't quarantine a download: {e}"),
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -232,9 +241,10 @@ pub(super) fn save(
         }
         file.flush()?;
         drop(file);
+        // Before it gets its name: under that name, nobody can open it without the mark.
+        mark_quarantined(&part);
         fs::rename(&part, to)?;
         created_part = false;
-        mark_quarantined(to);
         Ok(())
     })();
     written.map_err(|e| {
@@ -265,6 +275,28 @@ mod tests {
         assert!(form(&[dir.join("gone")], "edge").unwrap_err().starts_with("Could not read gone"));
         // Non-regular files (such as directories) must be refused.
         assert!(form(std::slice::from_ref(&dir), "edge").unwrap_err().contains("not a regular file"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The mark has to be on the file before it is renamed, and to come along.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quarantine_survives_the_rename() {
+        let dir = std::env::temp_dir().join(format!("r3-quarantine-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (part, to) = (dir.join("-w.part"), dir.join("-d.txt"));
+        fs::write(&part, "hello").unwrap();
+        mark_quarantined(&part);
+        fs::rename(&part, &to).unwrap();
+        let read = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine", "--"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        let value = String::from_utf8_lossy(&read.stdout).into_owned();
+        assert!(value.starts_with("0081;") && value.trim_end().ends_with(";r3;"), "{value:?}");
+        // One that can't be marked is noted, and no more.
+        mark_quarantined(&dir.join("gone"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

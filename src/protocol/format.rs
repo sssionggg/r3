@@ -1,6 +1,69 @@
 #![forbid(unsafe_code)]
 
-use super::UsageWindowBounds;
+use super::{ApprovalRequestItem, UsageWindowBounds};
+
+/// Whether `c` is drawn as nothing, or changes the order in which its neighbors are drawn, so that
+/// text with it in it can read as something other than what it is: control characters except line
+/// breaks and tabs, bidirectional marks, and characters without a glyph.
+pub fn is_unsafe_display_char(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        c if c.is_control() => true,
+        // Bidirectional marks, embeddings, overrides and isolates.
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' => true,
+        // Soft hyphen, zero-width space and joiners; word joiner, invisible operators, isolates and
+        // deprecated format characters; byte order mark.
+        '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' => true,
+        // Fillers that look like nothing or a space, then line separators and annotation anchors.
+        '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FFA0}' => true,
+        '\u{2028}' | '\u{2029}' | '\u{FFF9}'..='\u{FFFB}' => true,
+        // Tags, which spell ASCII out invisibly, and the variation selectors next to them.
+        '\u{E0000}'..='\u{E0FFF}' => true,
+        _ => false,
+    }
+}
+
+/// `text` for a place where the user decides something by reading it, with each
+/// [`is_unsafe_display_char`] written out as `⟨U+202E⟩`. Also says whether there were any.
+pub fn sanitize_for_security_display(text: &str) -> (String, bool) {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    let mut found = false;
+    for c in text.chars() {
+        if is_unsafe_display_char(c) {
+            found = true;
+            let _ = write!(out, "⟨U+{:04X}⟩", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    (out, found)
+}
+
+/// Whether anything the user reads of an approval request has an [`is_unsafe_display_char`] in it.
+pub fn approval_has_hidden_chars(req: &ApprovalRequestItem) -> bool {
+    let choices = req.options.iter().flatten();
+    let choices = choices.flat_map(|o| [Some(&o.label), o.warning.as_ref()]);
+    [Some(&req.prompt), req.reason.as_ref()]
+        .into_iter()
+        .chain(choices)
+        .flatten()
+        .any(|text| text.chars().any(is_unsafe_display_char))
+}
+
+/// What to say next to a request with [`approval_has_hidden_chars`].
+pub const HIDDEN_CHARS_WARNING: &str =
+    "This request contains hidden or text-reordering characters, shown as ⟨U+…⟩. Check it carefully before you approve.";
+
+/// Identifies everything a user sees of an approval request before deciding on it, so that a
+/// decision about one version of it can't be taken for one about another.
+///
+/// The keys are random for each run: who writes a request can't look for two with the same hash.
+pub fn approval_revision_hash(req: &ApprovalRequestItem) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEYS: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    KEYS.hash_one((&req.request_id, &req.request_kind, &req.prompt, &req.reason, &req.options))
+}
 
 /// Collapses line breaks and repeated whitespace into single spaces so thread/project titles
 /// never wrap across two lines inside single-line headers, tabs, or sidebar rows.
@@ -879,5 +942,97 @@ pub fn language_for_path(path: &str) -> Option<&'static str> {
         "kt" | "kts" => Some("kotlin"),
         "java" => Some("java"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ApprovalOption;
+
+    #[test]
+    fn hidden_characters_are_written_out() {
+        let clean = "cargo test\n\t--locked # é 日本 ⚠\u{FE0F} שלום";
+        assert_eq!(sanitize_for_security_display(clean), (clean.to_owned(), false));
+        assert_eq!(sanitize_for_security_display(""), (String::new(), false));
+        assert_eq!(
+            sanitize_for_security_display("rm \u{202E}gpj.exe\r\u{7}"),
+            ("rm ⟨U+202E⟩gpj.exe⟨U+000D⟩⟨U+0007⟩".to_owned(), true)
+        );
+        assert_eq!(
+            sanitize_for_security_display("a\u{E0041}b"),
+            ("a⟨U+E0041⟩b".to_owned(), true)
+        );
+        for range in [
+            '\u{0}'..='\u{8}',
+            '\u{B}'..='\u{1F}',
+            '\u{7F}'..='\u{9F}',
+            '\u{AD}'..='\u{AD}',
+            '\u{61C}'..='\u{61C}',
+            '\u{200B}'..='\u{200F}',
+            '\u{2028}'..='\u{202E}',
+            '\u{2060}'..='\u{206F}',
+            '\u{FEFF}'..='\u{FEFF}',
+            '\u{E0000}'..='\u{E007F}',
+        ] {
+            for c in range {
+                assert!(is_unsafe_display_char(c), "U+{:04X}", u32::from(c));
+                let (shown, found) = sanitize_for_security_display(&format!("a{c}b"));
+                assert!(found && !shown.contains(c), "U+{:04X}", u32::from(c));
+            }
+        }
+    }
+
+    #[test]
+    fn approval_checks_cover_all_that_is_reviewed() {
+        let option = ApprovalOption {
+            decision: "accept".into(),
+            label: "Run".into(),
+            warning: None,
+            scope: None,
+        };
+        let req = ApprovalRequestItem {
+            id: "item".into(),
+            request_id: "req".into(),
+            request_kind: "command".into(),
+            options: Some(vec![option.clone()]),
+            prompt: "ls".into(),
+            reason: Some("look".into()),
+            status: "pending".into(),
+        };
+        let of = |change: &dyn Fn(&mut ApprovalRequestItem)| {
+            let mut req = req.clone();
+            change(&mut req);
+            approval_revision_hash(&req)
+        };
+        assert!(!approval_has_hidden_chars(&req));
+        let hides: [&dyn Fn(&mut ApprovalRequestItem); 4] = [
+            &|r| r.prompt.push('\u{202E}'),
+            &|r| r.reason = Some("\u{200B}".into()),
+            &|r| r.options.as_mut().unwrap()[0].label.push('\u{2066}'),
+            &|r| r.options.as_mut().unwrap()[0].warning = Some("\u{AD}".into()),
+        ];
+        for (i, hide) in hides.iter().enumerate() {
+            let mut req = req.clone();
+            hide(&mut req);
+            assert!(approval_has_hidden_chars(&req), "hidden {i}");
+        }
+
+        let same = of(&|_| {});
+        assert_eq!(same, approval_revision_hash(&req));
+        assert_eq!(same, of(&|r| r.status = "waiting".into()), "not something the user reviews");
+        let changes: [&dyn Fn(&mut ApprovalRequestItem); 8] = [
+            &|r| r.request_id = "other".into(),
+            &|r| r.request_kind = "file-read".into(),
+            &|r| r.prompt = "ls -a".into(),
+            &|r| r.reason = None,
+            &|r| r.reason = Some("else".into()),
+            &|r| r.options = None,
+            &|r| r.options.as_mut().unwrap()[0].scope = Some("project".into()),
+            &|r| r.options.as_mut().unwrap()[0].warning = Some("careful".into()),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            assert_ne!(same, of(change), "change {i}");
+        }
     }
 }

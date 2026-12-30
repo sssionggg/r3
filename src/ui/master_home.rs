@@ -29,7 +29,11 @@ use crate::app::{
     MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode, MasterSheetKind,
     MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
 };
-use crate::protocol::{ThreadShell, TimelineItem, plain_user_message_text, single_line_title};
+use crate::protocol::{
+    HIDDEN_CHARS_WARNING, ThreadShell, TimelineItem, approval_has_hidden_chars,
+    approval_revision_hash, plain_user_message_text, sanitize_for_security_display,
+    single_line_title,
+};
 use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
@@ -3562,6 +3566,27 @@ fn master_virtual_stream(
     attach_master_stage_popovers(stage, s, scroll_key_jump, true, k)
 }
 
+/// Decides on an approval request the way it was drawn. `reviewed` is its prompt, and `revision` the
+/// [`approval_revision_hash`] of all of it, so the reason, the kind, and what the choices say and
+/// grant can't have changed in between either.
+fn decide_as_reviewed(
+    s: &mut AppState,
+    env_id: &str,
+    key: crate::client::RuntimeKey,
+    decision: &str,
+    reviewed: &str,
+    revision: u64,
+) {
+    if let Some(TimelineItem::ApprovalRequest(req)) = s.pending_request_in_env(env_id, &key)
+        && approval_revision_hash(req) != revision
+    {
+        s.set_error_banner("The request changed. Review it again.");
+        s.master_feed.bump();
+        return;
+    }
+    s.decide_inline_approval(env_id, key, decision, reviewed);
+}
+
 /// Renders one live inline-actionable card (`Needs you` inline section OR inside a stacked sheet).
 fn render_needs_you_card(
     s: &AppState,
@@ -3636,6 +3661,17 @@ fn render_needs_you_card(
             let allow_auto = is_first_approval && !s.master_feed.needs_you_hover_frozen;
             let expanded = s.master_feed.is_approval_expanded(&stable_key, allow_auto);
             if let Some(full_item @ TimelineItem::ApprovalRequest(req)) = req_item {
+                // Shown with hidden characters written out. The decision is about the request itself.
+                let prompt = sanitize_for_security_display(&req.prompt).0;
+                if approval_has_hidden_chars(req) {
+                    card = card.child(
+                        text(HIDDEN_CHARS_WARNING)
+                            .w_full()
+                            .font(k.ty.small)
+                            .color(c.warning.fg)
+                            .wrap(),
+                    );
+                }
                 if expanded {
                     card = card.child(
                         el().w_full()
@@ -3645,7 +3681,7 @@ fn render_needs_you_card(
                             .fill(c.bg_deep)
                             .border(1.0, c.border_weak)
                             .child(
-                                text(req.prompt.clone())
+                                text(prompt)
                                     .w_full()
                                     .font(if req.request_kind == "command" {
                                         k.ty.small.mono()
@@ -3659,7 +3695,7 @@ fn render_needs_you_card(
                     );
                     if let Some(reason) = req.reason.as_deref().filter(|r| !r.trim().is_empty()) {
                         card = card.child(
-                            text(reason.to_owned())
+                            text(sanitize_for_security_display(reason).0)
                                 .w_full()
                                 .font(k.ty.small)
                                 .color(c.text_muted)
@@ -3679,13 +3715,7 @@ fn render_needs_you_card(
                     // Include an opaque content revision hash of the entire reviewed request in
                     // every decision button key so a rerender mid-click can NEVER bind pointer-up
                     // to a replacement prompt or widened grant.
-                    let mut rev_h = crate::ui::theme::FastHasher::new();
-                    req.request_id.hash(&mut rev_h);
-                    req.request_kind.hash(&mut rev_h);
-                    req.prompt.hash(&mut rev_h);
-                    req.reason.hash(&mut rev_h);
-                    req.options.hash(&mut rev_h);
-                    let review_rev = rev_h.finish();
+                    let review_rev = approval_revision_hash(req);
 
                     if item.sending {
                         card = card.child(
@@ -3717,7 +3747,7 @@ fn render_needs_you_card(
                             let reviewed = req.prompt.clone();
                             let d_env = env_id.clone();
                             let d_key = runtime_key.clone();
-                            let btn = Button::new(label.to_owned())
+                            let btn = Button::new(sanitize_for_security_display(label).0)
                                 .control_size(ControlSize::Small)
                                 .variant(if decision == "accept" {
                                     ButtonVariant::Contrast
@@ -3726,11 +3756,13 @@ fn render_needs_you_card(
                                 })
                                 .disabled(!can_respond || (missing && decision.starts_with("accept")))
                                 .on_press(move |s: &mut AppState| {
-                                    s.decide_inline_approval(
+                                    decide_as_reviewed(
+                                        s,
                                         &d_env,
                                         d_key.clone(),
                                         decision,
                                         &reviewed,
+                                        review_rev,
                                     );
                                 })
                                 .build(k)
@@ -3740,7 +3772,7 @@ fn render_needs_you_card(
                             let mut choice_row = row().w_full().gap(6.0).center_y().child(btn);
                             if let Some(warning) = option.and_then(|o| o.warning.as_deref()) {
                                 choice_row = choice_row.child(
-                                    text(warning.to_owned())
+                                    text(sanitize_for_security_display(warning).0)
                                         .font(k.ty.small)
                                         .color(c.warning.fg)
                                         .grow(1.0)
@@ -3775,11 +3807,13 @@ fn render_needs_you_card(
                                     })
                                     .disabled(!can_respond || (missing && decision.starts_with("accept")))
                                     .on_press(move |s: &mut AppState| {
-                                        s.decide_inline_approval(
+                                        decide_as_reviewed(
+                                            s,
                                             &d_env,
                                             d_key.clone(),
                                             decision,
                                             &reviewed,
+                                            review_rev,
                                         );
                                     })
                                     .build(k)
@@ -3830,7 +3864,7 @@ fn render_needs_you_card(
                     let p_tid = item.thread_id.clone();
                     card = card
                         .child(
-                            text(single_line_title(&req.prompt))
+                            text(single_line_title(&prompt))
                                 .w_full()
                                 .font(k.ty.small.mono())
                                 .color(c.text_muted)
@@ -3871,7 +3905,7 @@ fn render_needs_you_card(
                 let jump = item.clone();
                 card = card
                     .child(
-                        text(item.summary.clone())
+                        text(sanitize_for_security_display(&item.summary).0)
                             .font(k.ty.small)
                             .color(c.text_muted)
                             .wrap_anywhere(),
@@ -5907,6 +5941,63 @@ mod tests {
     use super::*;
     use crate::app::{ConnectionState, WorkspaceTab};
     use rune::{Cx, Env, Runtime};
+
+    #[test]
+    fn approvals_show_hidden_characters_and_are_decided_as_drawn() {
+        let mut state = AppState::new_with_fixtures();
+        state.environment.environment_id = "env-home".to_owned();
+        state.switch_tab(WorkspaceTab::Master);
+        let key = crate::client::RuntimeKey {
+            thread_id: "thr-ws-backpressure".to_owned(),
+            request_id: "req-42".to_owned(),
+        };
+        fn change(s: &mut AppState, to: impl FnOnce(&mut crate::protocol::ApprovalRequestItem)) {
+            let items = s.timelines.get_mut("thr-ws-backpressure").unwrap();
+            let req = items.iter_mut().find_map(|item| match item {
+                TimelineItem::ApprovalRequest(req) => Some(req),
+                _ => None,
+            });
+            to(req.unwrap());
+        }
+        let revision = |s: &AppState| match s.pending_request_in_env("env-home", &key) {
+            Some(TimelineItem::ApprovalRequest(req)) => approval_revision_hash(req),
+            _ => panic!("no approval"),
+        };
+        let texts = |rt: &Runtime<AppState>| -> Vec<String> {
+            rt.elements().into_iter().filter_map(|e| e.text).collect()
+        };
+        let stable = "env-home/thr-ws-backpressure/req-42";
+        for expanded in [false, true] {
+            state.master_feed.expanded_approvals.clear();
+            state.master_feed.collapsed_approvals.clear();
+            state.master_feed.toggle_approval_expanded(stable.to_owned(), !expanded);
+            change(&mut state, |req| req.prompt = "echo ok".to_owned());
+            let mut rt =
+                Runtime::new(state, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            assert!(texts(&rt).iter().any(|t| t == "echo ok"), "expanded: {expanded}");
+            assert!(!texts(&rt).iter().any(|t| t == HIDDEN_CHARS_WARNING));
+
+            rt.update(|s, _| change(s, |req| req.prompt = "echo \u{202E}ko".to_owned()));
+            rt.frame(1.0 / 60.0);
+            assert!(texts(&rt).iter().any(|t| t == "echo ⟨U+202E⟩ko"), "expanded: {expanded}");
+            assert!(texts(&rt).iter().any(|t| t == HIDDEN_CHARS_WARNING));
+            state = rt.state;
+        }
+
+        let prompt = "echo \u{202E}ko";
+        let seen = revision(&state);
+        change(&mut state, |req| req.reason = Some("Something else".to_owned()));
+        decide_as_reviewed(&mut state, "env-home", key.clone(), "accept", prompt, seen);
+        assert_eq!(state.error_banner.as_deref(), Some("The request changed. Review it again."));
+        assert!(state.pending_request_in_env("env-home", &key).is_some());
+
+        state.error_banner = None;
+        let seen = revision(&state);
+        decide_as_reviewed(&mut state, "env-home", key.clone(), "accept", prompt, seen);
+        assert_eq!(state.error_banner, None);
+        assert!(state.pending_request_in_env("env-home", &key).is_none(), "it was answered");
+    }
 
     #[test]
     fn standalone_pr_receipt_left_row_falls_back_to_pr_sheet() {

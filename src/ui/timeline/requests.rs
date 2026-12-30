@@ -7,7 +7,8 @@ use super::items::{Feed, approval_title, request_header, request_state};
 use crate::app::{AppState, QuestionDraft};
 use crate::client::RuntimeKey;
 use crate::protocol::{
-    TimelineItem, UserInputOption, UserInputQuestion, is_runtime_request_pending,
+    HIDDEN_CHARS_WARNING, TimelineItem, UserInputOption, UserInputQuestion,
+    approval_has_hidden_chars, is_runtime_request_pending, sanitize_for_security_display,
 };
 use crate::ui::theme::{
     ICON_CHECK, ICON_COMPOSE, ICON_SHIELD, key_cap_mono, small_button,
@@ -67,7 +68,7 @@ pub(super) fn request_card(
         .min_w(0.0)
         .child(request_header(glyph, title, pending, state, k));
     if let TimelineItem::ApprovalRequest(req) = item {
-        let (prompt, reason, request_kind) = (&req.prompt, &req.reason, &req.request_kind);
+        let request_kind = &req.request_kind;
         card = card.child(
             el().w_full()
                 .px(10.0)
@@ -76,19 +77,28 @@ pub(super) fn request_card(
                 .fill(c.bg_deep)
                 .border(1.0, c.border_weak)
                 .child(
-                    text(prompt.clone())
+                    text(sanitize_for_security_display(&req.prompt).0)
                         .font(if request_kind == "command" {
                             k.ty.small.mono()
                         } else {
                             k.ty.small
                         })
                         .color(c.text_base)
-                        .wrap()
+                        .wrap_anywhere()
                         .selectable(true),
                 ),
         );
-        if let Some(r) = reason.as_ref().filter(|r| !r.is_empty()) {
-            card = card.child(text(r.clone()).font(k.ty.small).color(c.text_muted).wrap());
+        if let Some(r) = req.reason.as_ref().filter(|r| !r.is_empty()) {
+            card = card.child(
+                text(sanitize_for_security_display(r).0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap_anywhere(),
+            );
+        }
+        if approval_has_hidden_chars(req) {
+            card = card
+                .child(text(HIDDEN_CHARS_WARNING).font(k.ty.small).color(c.warning.fg).wrap());
         }
         if pending && enabled {
             card = card.child(

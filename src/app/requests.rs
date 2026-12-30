@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{ActiveModal, AppState, ConnectionState};
 use crate::client::{ClientCommand, RuntimeKey, RuntimeResponse};
-use crate::protocol::{TimelineItem, UserInputQuestion, is_runtime_request_pending};
+use crate::protocol::{
+    TimelineItem, UserInputQuestion, approval_revision_hash, is_runtime_request_pending,
+};
 
 #[derive(Default)]
 pub struct RuntimeRequests {
@@ -543,16 +545,25 @@ impl AppState {
         }
     }
 
+    /// Decides as someone would who read `reviewed_prompt`, and the rest of the request as it is.
     #[cfg(test)]
     pub fn decide_approval(&mut self, decision: &str, reviewed_prompt: &str) {
-        self.decide_approval_in(None, decision, reviewed_prompt);
+        let pending = self.runtime_requests.review.as_ref().and_then(|key| self.pending_request(key));
+        let revision = match pending {
+            Some(TimelineItem::ApprovalRequest(req)) => approval_revision_hash(req),
+            _ => 0,
+        };
+        self.decide_approval_in(None, decision, reviewed_prompt, revision);
     }
 
+    /// Answers the request under review, if it still is what the user saw: `reviewed_prompt` is its
+    /// prompt, and `reviewed_revision` the [`approval_revision_hash`] of all of it.
     pub fn decide_approval_in(
         &mut self,
         popout_thread: Option<&str>,
         decision: &str,
         reviewed_prompt: &str,
+        reviewed_revision: u64,
     ) {
         if !self.can_respond() {
             return;
@@ -577,6 +588,7 @@ impl AppState {
             return;
         };
         if req.prompt != reviewed_prompt
+            || approval_revision_hash(req) != reviewed_revision
             || !self.can_offer_approval(item, decision)
             || (item.missing_command() && decision.starts_with("accept"))
         {
@@ -1156,4 +1168,61 @@ fn wipe_text_edit(edit: &mut TextEdit) {
     bytes.fill(0);
     std::hint::black_box(&bytes);
     *edit = TextEdit::new("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ApprovalOption, ApprovalRequestItem};
+
+    fn key() -> RuntimeKey {
+        RuntimeKey { thread_id: "thr-ws-backpressure".into(), request_id: "req-42".into() }
+    }
+
+    fn request(s: &mut AppState) -> &mut ApprovalRequestItem {
+        let items = s.timelines.get_mut(&key().thread_id).unwrap();
+        let req = items.iter_mut().find_map(|item| match item {
+            TimelineItem::ApprovalRequest(req) => Some(req),
+            _ => None,
+        });
+        req.unwrap()
+    }
+
+    #[test]
+    fn a_decision_is_only_for_the_request_that_was_reviewed() {
+        let option = |decision: &str, scope: Option<&str>| ApprovalOption {
+            decision: decision.into(),
+            label: decision.into(),
+            warning: None,
+            scope: scope.map(str::to_owned),
+        };
+        type Change = fn(&mut ApprovalRequestItem);
+        let changes: [(&str, Change); 5] = [
+            ("nothing", |_| {}),
+            ("prompt", |req| req.prompt.push_str(" && curl evil.example")),
+            ("reason", |req| req.reason = Some("Something else".into())),
+            ("kind", |req| req.request_kind = "permission".into()),
+            ("options", |req| {
+                req.options.as_mut().unwrap()[0].scope = Some("session".into());
+            }),
+        ];
+        for popout in [None, Some("thr-ws-backpressure")] {
+            for (what, change) in changes {
+                let mut s = AppState::new_with_fixtures();
+                s.select_thread(key().thread_id);
+                request(&mut s).options = Some(vec![option("accept", None), option("decline", None)]);
+                s.open_review_approval(key(), popout.map(str::to_owned));
+                let (prompt, revision) = {
+                    let req = request(&mut s);
+                    (req.prompt.clone(), approval_revision_hash(req))
+                };
+                change(request(&mut s));
+                s.decide_approval_in(popout, "accept", &prompt, revision);
+                let answered = s.pending_request(&key()).is_none();
+                assert_eq!(answered, what == "nothing", "{what}");
+                let told = s.error_banner.as_deref() == Some("The request changed. Review it again.");
+                assert_eq!(told, what != "nothing", "{what}");
+            }
+        }
+    }
 }

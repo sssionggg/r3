@@ -9,7 +9,9 @@ use rune_kit::{ButtonVariant, Dialog, Kit};
 use crate::app::{AppState, Ask, Asked, OpenPullRequestView, PrReady, Reply, Standing};
 use crate::custom::net::{Request, Whereabouts};
 use crate::custom::permission::{Action, PrAction, ThreadAction, can_be_kept, in_words, site_name};
-use crate::protocol::{CheckOutcome, single_line_title};
+use crate::protocol::{
+    CheckOutcome, is_unsafe_display_char, sanitize_for_security_display, single_line_title,
+};
 use crate::ui::dialogs::settings::{settings_card, settings_row, settings_section};
 use crate::ui::theme::{
     Button, ICON_EXTERNAL, loading_spinner, segmented, small_button, small_prose,
@@ -23,7 +25,9 @@ pub fn name_of(s: &AppState, panel: &str) -> String {
     let title = s.custom.doc.spec.panels.get(panel).map_or(panel, |p| p.title(panel));
     let plain: String = title
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '“' | '”' | '"' | '?'))
+        .filter(|&c| {
+            !c.is_control() && !is_unsafe_display_char(c) && !matches!(c, '“' | '”' | '"' | '?')
+        })
         .collect();
     let short: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
     match short.char_indices().nth(32) {
@@ -101,8 +105,10 @@ fn framed(key: &str, inside: El, k: &Kit) -> El {
         .fill(k.c.bg_deep)
 }
 
+/// The words a panel sends, all of them: panels can't send hidden characters, and if one got here
+/// anyway it would be written out.
 fn message(words: &str, k: &Kit) -> El {
-    let words = text(words.to_owned())
+    let words = text(sanitize_for_security_display(words).0)
         .key("confirm-panel-message-text")
         .font(k.ty.ui)
         .color(k.c.text_base)
