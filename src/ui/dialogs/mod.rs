@@ -3,6 +3,7 @@
 mod add_project;
 mod attention;
 mod commit;
+mod github_onboarding;
 mod palette;
 mod connect;
 mod peer_link;
@@ -192,6 +193,7 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, window: (f32, f32), layer: &mut Vec<
     mount_new_thread(s, k, layer);
     mount_add_project(s, k, layer);
     mount_connect(s, k, layer);
+    github_onboarding::mount_github_onboarding(s, k, window, layer);
     mount_settings(s, window_kit, window, layer);
     mount_wrapped_dialog(s, k, layer);
     peer_link::mount_peer_link_dialogs(s, k, layer);

@@ -2,15 +2,16 @@
 
 //! Stackable Calm Inbox Master Control Center UI (`WorkspaceTab::Master`) and shared HUD layout.
 //!
-//! Base canvas (full width, no permanent right panel):
-//! - Ambient Live Bar + Compact Live Working Strip + Inline `Needs you` section (only rendered
-//!   when > 0 approvals/questions/plans need you, with hover-freeze protection) + centered
-//!   virtualized Calm Inbox stream + zero-chrome Master Composer (with on-demand `+ New work` bar).
+//! Base canvas, from the top:
+//! - Ambient Live Bar, the composer (`master-home-composer-wrap`), room for panels
+//!   (`hub-band-anchor`), whose rows to show (`hub-from`), `Needs you` (`hub-needs`, only when
+//!   something does), the virtualized stream with the newest row first, and one quiet strip for
+//!   what is done (`hub-quiet`).
 //!
-//! Stacked Slide-Over Sheet layer (pulled in from the right on top of Master):
-//! - Clicking any card, live chip, or `t3-thread://` link slides the thread in as an elevated
-//!   sheet over a dimmed clickable Master left strip (`← Master` / `Esc` pops back, supports
-//!   multi-layer stacking, `‹`/`›` stepping, `✓ Settle & Next`, and a dedicated direct composer).
+//! Stacked Slide-Over Sheet layer:
+//! - Clicking a row, live chip, or `t3-thread://` link opens its sheet. On a wide stage it is
+//!   docked beside the stream, which goes on working like a list; on a narrow one it slides in over
+//!   a dimmed stream (`← Hub` / `Esc` pops back, `‹`/`›` step, `✓ Settle & Next`).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -26,24 +27,32 @@ use crate::app::{
     AppState, AttentionItem, AttentionKind, CUSTOM_EVENT_ROW_ENV, HqCustomEventRow,
     HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
     HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
-    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode, MasterSheetKind,
+    HUB_SCROLL_KEY, HubFrom, MASTER_POPOUT_SCROLL_KEY, MasterComposerMode,
+    MasterSheetKind,
     MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
 };
+use crate::hub_events::{CustomEventLevel, HubRoute, source_label};
 use crate::protocol::{ThreadShell, TimelineItem, plain_user_message_text, single_line_title};
 use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
-    ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_SHIELD, ICON_SPARK, SCROLL_FADE,
-    TabStop as _, centered_status, elevate_overlay, h_hairline, icon_tooltip, is_dark,
-    loading_spinner, pressable, scroll_pane, small_button, status_dot,
+    ICON_ALERT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_PR, ICON_SHIELD, ICON_SPARK,
+    SCROLL_FADE, TabStop as _, centered_status, elevate_overlay, h_hairline, icon_tooltip, icon_tile, is_dark,
+    loading_spinner, pressable, provider_badge_mark, scroll_pane, small_button, status_dot, v_hairline,
 };
 use crate::ui::timeline;
 
 const STREAM_MAX_W: f32 = 840.0;
-const ROW_LEAD_GUTTER_W: f32 = 12.0;
-const ROW_LEAD_GAP: f32 = 6.0;
+const ROW_LEAD_GUTTER_W: f32 = 22.0;
+const ROW_LEAD_GAP: f32 = 8.0;
+/// From this width on, a sheet sits beside the stream instead of over it.
+const DOCKED_FROM_W: f32 = 1040.0;
+/// The one drawer for everything that is done, in `expanded_receipt_bands`.
+const QUIET: &str = "quiet";
+/// News about a pull request on the row of its thread.
+const FOLD_LINE_H: f32 = 22.0;
 
 #[derive(Clone)]
 enum MasterVirtualRow {
@@ -58,15 +67,10 @@ enum MasterVirtualRow {
     BandHeader {
         band_id: String,
         label: &'static str,
-        receipts: Vec<HqReceiptItem>,
         read_entry_ids: Vec<String>,
         read_count: usize,
         show_repo_toggle: bool,
         show_undo_clear: bool,
-    },
-    ReceiptDrawer {
-        band_id: String,
-        receipts: Vec<HqReceiptItem>,
     },
     RepoSubheader {
         band_id: String,
@@ -86,6 +90,8 @@ enum MasterVirtualRow {
         row: HqThreadRow,
         hide_repo: bool,
         is_last_in_group: bool,
+        /// Its older folded events are shown.
+        is_open: bool,
     },
     CustomEventRow {
         row: HqCustomEventRow,
@@ -132,7 +138,6 @@ impl MasterVirtualRow {
             Self::StarterEmpty => "master-starter-empty".to_owned(),
             Self::MasterTurn { span, .. } => format!("master-turn/{}", span.id),
             Self::BandHeader { band_id, .. } => format!("master-band/{band_id}"),
-            Self::ReceiptDrawer { band_id, .. } => format!("master-receipt-drawer/{band_id}"),
             Self::RepoSubheader { band_id, repo, .. } => format!("master-repo/{band_id}/{repo}"),
             Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
             Self::ThreadRow { row, .. } => format!("master-row/{}/{}", row.env_id, row.thread_id),
@@ -375,7 +380,7 @@ fn format_age_bucket(happened_ms: i64, now_sec: i64) -> String {
     }
 }
 
-fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit) -> El {
+pub(crate) fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit) -> El {
     row()
         .h(18.0)
         .px(6.0)
@@ -384,6 +389,39 @@ fn chip_pill(label: impl Into<String>, fg: Color, bg: Color, k: &Kit) -> El {
         .shrink_by(0.0)
         .fill(bg)
         .child(text(label.into()).font(k.ty.small_medium).color(fg).nowrap())
+}
+
+/// The mark in front of a row. A round one is one of the user's agents, a square one is a custom
+/// event from outside. It takes a tint only when the row needs the user.
+pub(crate) fn row_glyph(key: String, is_agent: bool, is_small: bool, tint: Option<Color>, mark: El, k: &Kit) -> El {
+    let size = if is_small { 16.0 } else { ROW_LEAD_GUTTER_W };
+    let radius = if is_agent { 11.0_f32 } else { 5.0 };
+    row().w(ROW_LEAD_GUTTER_W).h(ROW_LEAD_GUTTER_W).center().shrink_by(0.0).child(
+        row()
+            .key(key)
+            .size(size, size)
+            .radius(if is_small { radius * size / ROW_LEAD_GUTTER_W } else { radius })
+            .center()
+            .shrink_by(0.0)
+            .fill(tint.map_or(k.c.layer_02, |color| color.alpha(0.16)))
+            .child(mark),
+    )
+}
+
+/// What stands for the source of a custom event: a known mark, or its first letter.
+pub(crate) fn source_mark(source: &str, is_small: bool, color: Color, k: &Kit) -> El {
+    let size = if is_small { 9.0 } else { 12.0 };
+    let name = source.trim().to_ascii_lowercase();
+    match name.as_str() {
+        "github" | "gh" | "gitlab" => icon(&ICON_PR, size).color(color),
+        "sentry" | "alerts" | "alert" | "monitor" => icon(&ICON_ALERT, size).color(color),
+        _ => {
+            let mut font = k.ty.small_medium;
+            font.size = size;
+            let initial = source_label(source).chars().next().unwrap_or('•').to_string();
+            text(initial).font(font).color(color).nowrap()
+        }
+    }
 }
 
 /// Top Ambient Live Bar shared by `WorkspaceTab::Master` and the upgraded detached HUD.
@@ -838,95 +876,72 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
     let has_any_repo_choice = proj.bands.iter().any(|b| b.distinct_repo_count >= 2);
     let mut emitted_repo_toggle = false;
 
-    for band in &proj.bands {
-        if let Some(ref span) = band.turn {
-            let folded = !span.is_last && !s.master_feed.expanded_turns.contains(&span.id);
-            rows.push(MasterVirtualRow::MasterTurn {
-                span: span.clone(),
-                folded,
-            });
+    let from = s.hub_from();
+    let shows_thread = |row: &HqThreadRow| match &from {
+        HubFrom::Everything | HubFrom::Agents => true,
+        HubFrom::Source(source) => {
+            row.folded.iter().any(|ev| ev.source.trim().eq_ignore_ascii_case(source))
         }
-
-        let has_band_content = !band.rows.is_empty()
-            || !band.custom_events.is_empty()
-            || !band.receipts.is_empty()
-            || (band.is_tail && show_undo_clear);
-        if !has_band_content {
-            continue;
-        }
-
-        let latest_row_ms = match (band.rows.last(), band.custom_events.last()) {
-            (Some(r), Some(c)) => Some(r.sort_ms.max(c.sort_ms)),
-            (Some(r), None) => Some(r.sort_ms),
-            (None, Some(c)) => Some(c.sort_ms),
-            (None, None) => None,
-        };
-        let band_label = if band.after_turn {
-            "SINCE YOUR LAST MESSAGE"
-        } else if let Some(latest_ms) = latest_row_ms {
-            time_section_label(latest_ms, now_sec)
-        } else if let Some(rcpt) = band.receipts.first() {
-            time_section_label(rcpt.happened_ms, now_sec)
-        } else {
-            "JUST NOW"
-        };
-
-        let show_repo_toggle = !emitted_repo_toggle
-            && has_any_repo_choice
-            && (band.is_tail || !band.rows.is_empty() || !band.custom_events.is_empty());
-        if show_repo_toggle {
-            emitted_repo_toggle = true;
-        }
-
-        rows.push(MasterVirtualRow::BandHeader {
-            band_id: band.band_id.clone(),
-            label: band_label,
-            receipts: band.receipts.clone(),
-            read_entry_ids: band.read_entry_ids.clone(),
-            read_count: band.read_count,
-            show_repo_toggle,
-            show_undo_clear: band.is_tail && show_undo_clear,
-        });
-
-        if !band.receipts.is_empty()
-            && s.master_feed.expanded_receipt_bands.contains(&band.band_id)
-        {
-            rows.push(MasterVirtualRow::ReceiptDrawer {
-                band_id: band.band_id.clone(),
-                receipts: band.receipts.clone(),
-            });
-        }
-
-        enum BandRowItem<'a> {
-            Thread(&'a HqThreadRow),
-            Custom(&'a HqCustomEventRow),
-        }
-        impl BandRowItem<'_> {
-            fn sort_ms(&self) -> i64 {
-                match self {
-                    Self::Thread(r) => r.sort_ms,
-                    Self::Custom(c) => c.sort_ms,
-                }
+    };
+    let is_open = |row: &HqThreadRow| {
+        !row.folded.is_empty()
+            && s.master_feed
+                .expanded_folds
+                .contains(&(row.env_id.clone(), row.thread_id.clone()))
+    };
+    // What needs the user is above the stream, not in it.
+    let shows_event = |ev: &HqCustomEventRow| {
+        ev.level != HqRowLevel::Decide
+            && match &from {
+                HubFrom::Everything => true,
+                HubFrom::Agents => false,
+                HubFrom::Source(source) => ev.source.trim().eq_ignore_ascii_case(source),
             }
-            fn tie_id(&self) -> &str {
-                match self {
-                    Self::Thread(r) => r.thread_id.as_str(),
-                    Self::Custom(c) => c.id.as_str(),
-                }
-            }
-            fn freeze_key(&self) -> (&str, &str) {
-                match self {
-                    Self::Thread(r) => (r.env_id.as_str(), r.thread_id.as_str()),
-                    Self::Custom(c) => (CUSTOM_EVENT_ROW_ENV, c.id.as_str()),
-                }
+    };
+    let frozen_rank: HashMap<(&str, &str), usize> = if s.master_feed.stream_hover_frozen {
+        s.master_feed
+            .frozen_row_order
+            .iter()
+            .enumerate()
+            .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    enum BandRowItem<'a> {
+        Thread(&'a HqThreadRow),
+        Custom(&'a HqCustomEventRow),
+        /// Threads that were started together, at the place of the newest of them.
+        Batch(&'a HqThreadRow, Box<MasterVirtualRow>),
+    }
+    impl BandRowItem<'_> {
+        fn sort_ms(&self) -> i64 {
+            match self {
+                Self::Thread(r) | Self::Batch(r, _) => r.sort_ms,
+                Self::Custom(c) => c.sort_ms,
             }
         }
+        fn freeze_key(&self) -> (&str, &str) {
+            match self {
+                Self::Thread(r) | Self::Batch(r, _) => (r.env_id.as_str(), r.thread_id.as_str()),
+                Self::Custom(c) => (CUSTOM_EVENT_ROW_ENV, c.id.as_str()),
+            }
+        }
+    }
 
-        let mut seen_batches: HashSet<(String, String)> = HashSet::new();
-        let mut plain_items: Vec<BandRowItem<'_>> = Vec::new();
-        for row in &band.rows {
+    // The newest is at the top, right under the composer.
+    for band in proj.bands.iter().rev() {
+        let mut items: Vec<BandRowItem<'_>> = Vec::new();
+        let mut seen_batches: HashSet<(&str, &str)> = HashSet::new();
+        let mut read_entry_ids: Vec<String> = Vec::new();
+        let mut read_count = 0usize;
+        for row in band.rows.iter().rev().filter(|row| shows_thread(row)) {
+            if row.level == HqRowLevel::Read && !row.has_ready_pr() && !row.is_running {
+                read_count += 1;
+                read_entry_ids.extend(row.entry_ids.iter().cloned());
+            }
             if let Some(ref gid) = row.batch_group_id {
-                let gkey = (row.env_id.clone(), gid.clone());
                 let members: Vec<String> = s
                     .threads_in_env(&row.env_id)
                     .iter()
@@ -939,7 +954,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     .map(|t| t.id.clone())
                     .collect();
                 if members.len() >= 2 {
-                    if seen_batches.insert(gkey) {
+                    if seen_batches.insert((row.env_id.as_str(), gid.as_str())) {
                         let resolved_name = row
                             .batch_group_name
                             .clone()
@@ -953,54 +968,81 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                                     .filter(|n| !n.trim().is_empty())
                             })
                             .unwrap_or_else(|| "Parallel batch".to_owned());
-                        rows.push(MasterVirtualRow::BatchGroup {
-                            key: format!("{}/{}/{gid}", band.band_id, row.env_id),
-                            band_id: band.band_id.clone(),
-                            env_id: row.env_id.clone(),
-                            group_id: gid.clone(),
-                            group_name: resolved_name,
-                            member_ids: members,
-                            happened_ms: row.sort_ms,
-                        });
+                        items.push(BandRowItem::Batch(
+                            row,
+                            Box::new(MasterVirtualRow::BatchGroup {
+                                key: format!("{}/{}/{gid}", band.band_id, row.env_id),
+                                band_id: band.band_id.clone(),
+                                env_id: row.env_id.clone(),
+                                group_id: gid.clone(),
+                                group_name: resolved_name,
+                                member_ids: members,
+                                happened_ms: row.sort_ms,
+                            }),
+                        ));
                     }
                     continue;
                 }
             }
-            plain_items.push(BandRowItem::Thread(row));
+            items.push(BandRowItem::Thread(row));
         }
-        for cev in &band.custom_events {
-            plain_items.push(BandRowItem::Custom(cev));
+        for ev in band.custom_events.iter().filter(|ev| shows_event(ev)) {
+            if ev.level == HqRowLevel::Read {
+                read_count += 1;
+                read_entry_ids.push(format!("custom:{}", ev.id));
+            }
+            items.push(BandRowItem::Custom(ev));
+        }
+        items.sort_by(|a, b| {
+            // While the pointer is on the stream, new rows wait at the end of their band.
+            let rank = |item: &BandRowItem<'_>| {
+                if frozen_rank.is_empty() {
+                    0
+                } else {
+                    frozen_rank.get(&item.freeze_key()).copied().unwrap_or(usize::MAX)
+                }
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| b.sort_ms().cmp(&a.sort_ms()))
+                .then_with(|| b.freeze_key().1.cmp(a.freeze_key().1))
+        });
+
+        if !items.is_empty() || (band.is_tail && show_undo_clear) {
+            let latest_ms = items.iter().map(BandRowItem::sort_ms).max();
+            let label = if band.after_turn && band.is_tail {
+                "SINCE YOUR LAST MESSAGE"
+            } else {
+                latest_ms.map_or("JUST NOW", |ms| time_section_label(ms, now_sec))
+            };
+            let show_repo_toggle = !emitted_repo_toggle && has_any_repo_choice;
+            emitted_repo_toggle |= show_repo_toggle;
+            rows.push(MasterVirtualRow::BandHeader {
+                band_id: band.band_id.clone(),
+                label,
+                read_entry_ids,
+                read_count,
+                show_repo_toggle,
+                show_undo_clear: band.is_tail && show_undo_clear,
+            });
         }
 
-        if s.master_feed.stream_hover_frozen && !s.master_feed.frozen_row_order.is_empty() {
-            let frozen_rank: HashMap<(&str, &str), usize> = s
-                .master_feed
-                .frozen_row_order
-                .iter()
-                .enumerate()
-                .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
-                .collect();
-            plain_items.sort_by(|a, b| {
-                let ra = frozen_rank.get(&a.freeze_key()).copied().unwrap_or(usize::MAX);
-                let rb = frozen_rank.get(&b.freeze_key()).copied().unwrap_or(usize::MAX);
-                ra.cmp(&rb)
-                    .then_with(|| a.sort_ms().cmp(&b.sort_ms()))
-                    .then_with(|| a.tie_id().cmp(b.tie_id()))
-            });
-        } else {
-            plain_items.sort_by(|a, b| {
-                a.sort_ms()
-                    .cmp(&b.sort_ms())
-                    .then_with(|| a.tie_id().cmp(b.tie_id()))
-            });
+        let by_repo = group_by_repo && band.distinct_repo_count >= 2;
+        let mut plain_items: Vec<BandRowItem<'_>> = Vec::new();
+        for item in items {
+            match item {
+                // A batch has a card of its own in either order, so it doesn't belong to a repo.
+                BandRowItem::Batch(_, card) if by_repo => rows.push(*card),
+                item => plain_items.push(item),
+            }
         }
 
-        if group_by_repo && band.distinct_repo_count >= 2 {
+        if by_repo {
             let mut order: Vec<String> = Vec::new();
             let mut grouped: HashMap<String, Vec<BandRowItem<'_>>> = HashMap::new();
             for item in plain_items {
                 let repo = match item {
-                    BandRowItem::Thread(row) => s
+                    BandRowItem::Thread(row) | BandRowItem::Batch(row, _) => s
                         .thread_in_env(&row.env_id, &row.thread_id)
                         .map(|t| s.project_title_in_env(&row.env_id, &t.project_id))
                         .filter(|p| !p.is_empty())
@@ -1049,6 +1091,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                                 row: r.clone(),
                                 hide_repo: true,
                                 is_last_in_group: is_last,
+                                is_open: is_open(r),
                             }),
                             BandRowItem::Custom(c) => {
                                 rows.push(MasterVirtualRow::CustomEventRow {
@@ -1057,6 +1100,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                                     is_last_in_group: is_last,
                                 })
                             }
+                            BandRowItem::Batch(_, card) => rows.push(*card),
                         }
                     }
                 }
@@ -1070,14 +1114,24 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                         row: r.clone(),
                         hide_repo: false,
                         is_last_in_group: is_last,
+                        is_open: is_open(r),
                     }),
                     BandRowItem::Custom(c) => rows.push(MasterVirtualRow::CustomEventRow {
                         row: c.clone(),
                         hide_repo: false,
                         is_last_in_group: is_last,
                     }),
+                    BandRowItem::Batch(_, card) => rows.push(*card),
                 }
             }
+        }
+
+        // The talk with Hub that these rows came after.
+        if let Some(ref span) = band.turn
+            && from == HubFrom::Everything
+        {
+            let folded = !span.is_last && !s.master_feed.expanded_turns.contains(&span.id);
+            rows.push(MasterVirtualRow::MasterTurn { span: span.clone(), folded });
         }
     }
 
@@ -1087,9 +1141,32 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
     rows
 }
 
-fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
-    let proj = s.project_hq_stream();
-    build_master_virtual_rows_from(s, &proj)
+/// Custom events that need the user, the oldest first so that a new one moves nothing.
+fn decide_events(proj: &HqProjection) -> Vec<&HqCustomEventRow> {
+    let mut events: Vec<&HqCustomEventRow> = proj
+        .bands
+        .iter()
+        .flat_map(|band| &band.custom_events)
+        .filter(|ev| ev.level == HqRowLevel::Decide)
+        .collect();
+    events.sort_by(|a, b| a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id)));
+    events
+}
+
+/// Everything that is done, the newest first and each thing once.
+fn quiet_receipts(proj: &HqProjection) -> Vec<HqReceiptItem> {
+    let mut all: Vec<HqReceiptItem> =
+        proj.bands.iter().flat_map(|band| band.receipts.iter().cloned()).collect();
+    all.sort_by_key(|item| std::cmp::Reverse(item.happened_ms));
+    let mut seen: HashSet<String> = HashSet::new();
+    all.retain(|item| {
+        seen.insert(match (&item.custom_event, &item.merged_pr) {
+            (Some(ev), _) => format!("custom/{}", ev.id),
+            (None, Some((repo, number))) => format!("pr/{}/{number}", repo.to_ascii_lowercase()),
+            (None, None) => format!("thread/{}/{}", item.env_id, item.thread_id),
+        })
+    });
+    all
 }
 
 /// Returns `(env_id, thread_id, element_key)` in the EXACT top-to-bottom visual order rendered by
@@ -1097,7 +1174,16 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
 pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    for row in build_master_virtual_rows(s) {
+    let proj = s.project_hq_stream();
+    for ev in decide_events(&proj) {
+        seen.insert((CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id.clone()));
+        out.push((
+            CUSTOM_EVENT_ROW_ENV.to_owned(),
+            ev.id.clone(),
+            format!("master-custom-row/{}", ev.id),
+        ));
+    }
+    for row in build_master_virtual_rows_from(s, &proj) {
         match row {
             MasterVirtualRow::ThreadRow { row, .. } => {
                 if s.thread_in_env(&row.env_id, &row.thread_id).is_none() {
@@ -1429,14 +1515,12 @@ fn render_turn_fold_bar(s: &AppState, span: &HqTurnSpan, folded: bool, k: &Kit) 
 }
 
 /// Renders one calm hairline band header (`JUST NOW`, `TODAY`, `EARLIER`, or `SINCE YOUR LAST
-/// MESSAGE`) holding the optional `Feed | By repo` toggle, the single unified receipt summary
-/// drawer toggle (`4 merged · 2 settled ▾`), and scoped `Clear N read` + `Undo`.
+/// MESSAGE`) holding the optional `Feed | By repo` toggle, and scoped `Clear N read` + `Undo`.
 #[allow(clippy::too_many_arguments)]
 fn render_band_header(
     s: &AppState,
     band_id: &str,
     label: &'static str,
-    receipts: &[HqReceiptItem],
     read_entry_ids: &[String],
     read_count: usize,
     show_repo_toggle: bool,
@@ -1444,7 +1528,6 @@ fn render_band_header(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let expanded = s.master_feed.expanded_receipt_bands.contains(band_id);
     let by_repo = s.master_feed.group_by_repo;
 
     let mut header = row()
@@ -1496,66 +1579,6 @@ fn render_band_header(
                 .border(1.0, c.border_weak)
                 .child(mode_btn("master-band-mode-feed", "Feed", !by_repo, false))
                 .child(mode_btn("master-band-mode-repo", "By repo", by_repo, true)),
-        );
-    }
-
-    if !receipts.is_empty() {
-        let merged = receipts.iter().filter(|r| r.merged_pr.is_some()).count();
-        let custom = receipts.iter().filter(|r| r.custom_event.is_some()).count();
-        let settled = receipts.len().saturating_sub(merged + custom);
-        let mut parts = Vec::new();
-        if merged > 0 {
-            parts.push(format!("{merged} merged"));
-        }
-        if settled > 0 {
-            parts.push(format!("{settled} settled"));
-        }
-        if custom > 0 {
-            parts.push(format!(
-                "{custom} {}",
-                if custom == 1 { "event" } else { "events" }
-            ));
-        }
-        let summary = parts.join(" · ");
-        let toggle_id = band_id.to_owned();
-        header = header.child(
-            row()
-                .key(format!("master-receipt-toggle/{band_id}"))
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Toggle receipts ({summary})"))
-                .h(20.0)
-                .px(6.0)
-                .gap(4.0)
-                .radius(5.0)
-                .center_y()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(if expanded { c.layer_02 } else { Color::TRANSPARENT })
-                .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    tx.keep_on_screen(format!("master-receipt-toggle/{toggle_id}"));
-                    tx.instant();
-                    s.master_feed.toggle_receipt_band(toggle_id.clone());
-                })
-                .child(icon(&ICON_CHECK, 10.0).color(c.text_faint))
-                .child(
-                    text(summary)
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .nowrap(),
-                )
-                .child(
-                    icon(
-                        if expanded {
-                            &ICON_CHEVRON_UP
-                        } else {
-                            &ICON_CHEVRON_DOWN
-                        },
-                        9.5,
-                    )
-                    .color(c.text_faint),
-                ),
         );
     }
 
@@ -1614,7 +1637,7 @@ fn render_band_header(
     header
 }
 
-/// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`, never `Undo`;
+/// Renders the list behind `hub-quiet` (merged PRs get `Open PR`, never `Undo`;
 /// settled threads get `Undo`; clicking the left-hand area peeks the linked thread or falls back
 /// to the PR sheet for standalone `pr:...` entries).
 fn render_receipt_drawer(
@@ -1642,7 +1665,7 @@ fn render_receipt_drawer(
             let mut label = if cev.source.is_empty() {
                 cev.title.clone()
             } else {
-                format!("[{}] {}", cev.source, cev.title)
+                format!("{} · {}", source_label(&cev.source), cev.title)
             };
             if let Some(ref sum) = cev.summary
                 && !sum.is_empty()
@@ -1650,16 +1673,6 @@ fn render_receipt_drawer(
                 label.push_str(&format!(" · {sum}"));
             }
             let act_id = cev.id.clone();
-            let has_primary = cev.has_pr_target()
-                || cev.url.is_some()
-                || cev.thread_id.as_deref().is_some_and(|tid| {
-                    let e = cev
-                        .env_id
-                        .as_deref()
-                        .map(norm_env_id)
-                        .unwrap_or_else(|| s.home_master_env_id());
-                    s.thread_in_env(&e, tid).is_some()
-                });
             let mut left_hit = row()
                 .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
                 .grow(1.0)
@@ -1671,7 +1684,14 @@ fn render_receipt_drawer(
                 .gap(8.0)
                 .radius(5.0)
                 .center_y()
-                .child(icon(&ICON_CHECK, 10.5).color(c.success.fg))
+                .child(row_glyph(
+                    format!("master-custom-glyph/{}", cev.id),
+                    false,
+                    true,
+                    None,
+                    source_mark(&cev.source, true, c.text_faint, k),
+                    k,
+                ))
                 .child(
                     text(label)
                         .grow(1.0)
@@ -1682,17 +1702,15 @@ fn render_receipt_drawer(
                         .truncate(),
                 )
                 .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
-            if has_primary {
-                left_hit = left_hit
-                    .role("button")
-                    .tab_stop(k)
-                    .label(format!("Open {}", cev.title))
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_02)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.activate_custom_hub_event(&act_id, tx);
-                    });
-            }
+            left_hit = left_hit
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open {}", cev.title))
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.activate_custom_hub_event(&act_id, tx);
+                });
             let mut line = row().w_full().gap(4.0).center_y().child(left_hit);
             if cev.has_pr_target()
                 && let (Some(repo), Some(num)) = (cev.repo.clone(), cev.pr)
@@ -2239,19 +2257,27 @@ fn render_thread_row(
         Color::TRANSPARENT
     };
 
-    let lead_indicator = row()
-        .size(ROW_LEAD_GUTTER_W, ROW_LEAD_GUTTER_W)
-        .center()
-        .shrink_by(0.0)
-        .children(if row_data.is_running {
-            Some(loading_spinner(10.0, c.text_accent))
-        } else if is_read {
-            None
-        } else if is_decide {
-            Some(status_dot(decide_color))
-        } else {
-            Some(status_dot(c.text_muted.alpha(0.75)))
-        });
+    let mark = if row_data.is_running {
+        loading_spinner(if is_read { 10.0 } else { 12.0 }, c.text_accent)
+    } else {
+        let provider = thr
+            .and_then(|t| t.model_selection.instance_id.as_deref())
+            .filter(|id| !id.is_empty());
+        match provider {
+            Some(provider) => {
+                provider_badge_mark(provider, if is_read { 10.0 } else { 14.0 }, is_dark(k), k)
+            }
+            None => icon(&ICON_SPARK, if is_read { 9.0 } else { 12.0 }).color(c.text_muted),
+        }
+    };
+    let lead_indicator = row_glyph(
+        format!("master-row-glyph/{env_id}/{thread_id}"),
+        true,
+        is_read,
+        is_decide.then_some(decide_color),
+        mark,
+        k,
+    );
 
     let row_fill = if peeked || focused || snooze_open {
         c.layer_02
@@ -2504,7 +2530,7 @@ fn render_thread_row(
                     "✓ Settle",
                     false,
                 )
-                .on_press(move |s: &mut AppState| s.settle_from_master(&s_env, &s_tid)),
+                .on_press(move |s: &mut AppState| s.settle_with_folded_events(&s_env, &s_tid)),
             )
             .child(
                 row()
@@ -2642,6 +2668,7 @@ fn render_thread_row(
                 .children(cta),
         )
     };
+    let folds = render_folded_events(s, row_data, k);
 
     let p_env_row = env_id.clone();
     let p_tid_row = thread_id.clone();
@@ -2694,7 +2721,8 @@ fn render_thread_row(
                 .py(if is_read { 3.0 } else { 6.0 })
                 .gap(2.0)
                 .child(line1)
-                .children(line2),
+                .children(line2)
+                .children(folds),
         );
 
     col()
@@ -2703,6 +2731,118 @@ fn render_thread_row(
         .children((!is_last_in_group).then(|| {
             h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
         }))
+}
+
+/// How many lines `render_folded_events` puts on a row.
+fn fold_line_count(folded: usize, is_open: bool) -> usize {
+    match (folded, is_open) {
+        (0, _) => 0,
+        (n, true) => n,
+        _ => 1,
+    }
+}
+
+/// The news about a thread's pull requests, on its row: the newest, and the ones before it once
+/// the user asks for them.
+fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let newest = row_data.folded.first()?;
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let is_open = s
+        .master_feed
+        .expanded_folds
+        .contains(&(row_data.env_id.clone(), row_data.thread_id.clone()));
+    let line = |ev: &HqCustomEventRow| {
+        let id = ev.id.clone();
+        let is_new = ev.level == HqRowLevel::Unread;
+        let color = if is_new { c.text_base } else { c.text_faint };
+        let mut words = ev.title.clone();
+        if let Some(summary) = ev.summary.as_deref().filter(|w| !w.is_empty()) {
+            words = format!("{words} · {summary}");
+        }
+        row()
+            .key(format!("hub-folded/{}", ev.id))
+            .role("button")
+            .label(format!("Open {}", ev.title))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(FOLD_LINE_H)
+            .gap(6.0)
+            .radius(4.0)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.master_peek_custom_event(&id);
+                s.focus_active_master_composer_in_window(tx);
+            })
+            .child(row_glyph(
+                format!("hub-folded-glyph/{}", ev.id),
+                false,
+                true,
+                None,
+                source_mark(&ev.source, true, color, k),
+                k,
+            ))
+            .child(
+                text(words)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(color)
+                    .truncate(),
+            )
+            .child(
+                text(format_age_bucket(ev.sort_ms, now_sec))
+                    .font(k.ty.small.mono())
+                    .color(c.text_faint)
+                    .nowrap(),
+            )
+    };
+    let earlier = row_data.folded.len() - 1;
+    let disclosure = (earlier > 0).then(|| {
+        let (env, tid) = (row_data.env_id.clone(), row_data.thread_id.clone());
+        row()
+            .key(format!("master-row-fold/{env}/{tid}"))
+            .role("button")
+            .tab_stop(k)
+            .expanded(is_open)
+            .label(format!("{earlier} earlier"))
+            .h(18.0)
+            .px(5.0)
+            .gap(3.0)
+            .radius(4.0)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_03)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                tx.keep_on_screen(format!("master-row-fold/{env}/{tid}"));
+                s.toggle_hub_fold(&env, &tid);
+            })
+            .child(
+                text(format!("{earlier} earlier"))
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted)
+                    .nowrap(),
+            )
+            .child(
+                icon(if is_open { &ICON_CHEVRON_UP } else { &ICON_CHEVRON_DOWN }, 9.0)
+                    .color(c.text_faint),
+            )
+    });
+    let mut lines = col()
+        .w_full()
+        .pl(ROW_LEAD_GUTTER_W + ROW_LEAD_GAP)
+        .child(row().w_full().gap(4.0).center_y().child(line(newest)).children(disclosure));
+    if is_open {
+        lines = lines.children(
+            row_data.folded[1..].iter().map(|ev| row().w_full().center_y().child(line(ev))),
+        );
+    }
+    Some(lines)
 }
 
 /// Renders one calm hairline custom Hub event row (58px 2-line for `Decide`/`Unread`, 28px 1-line
@@ -2728,6 +2868,11 @@ fn render_custom_event_row(
         .focused_row_key
         .as_ref()
         .is_some_and(|(fe, ft)| fe == CUSTOM_EVENT_ROW_ENV && ft == ev_id);
+    let peeked = s
+        .master_feed
+        .sheet_stack
+        .last()
+        .is_some_and(|layer| layer.matches_custom_event(ev_id));
     let show_actions = hovered || focused;
     let is_read = row_data.level == HqRowLevel::Read;
     let is_decide = row_data.level == HqRowLevel::Decide;
@@ -2737,7 +2882,9 @@ fn render_custom_event_row(
         low.contains("fail") || low.contains("error") || low.contains("conflict") || low.contains("alert")
     });
     let decide_color = if badge_danger { c.danger.fg } else { c.warning.fg };
-    let stripe_color = if is_decide {
+    let stripe_color = if peeked {
+        c.bg_accent
+    } else if is_decide {
         decide_color
     } else if focused {
         c.bg_accent.alpha(0.75)
@@ -2745,19 +2892,21 @@ fn render_custom_event_row(
         Color::TRANSPARENT
     };
 
-    let lead_indicator = row()
-        .size(ROW_LEAD_GUTTER_W, ROW_LEAD_GUTTER_W)
-        .center()
-        .shrink_by(0.0)
-        .children(if is_read {
-            None
-        } else if is_decide {
-            Some(status_dot(decide_color))
-        } else {
-            Some(status_dot(c.text_accent))
-        });
+    let lead_indicator = row_glyph(
+        format!("master-custom-glyph/{ev_id}"),
+        false,
+        is_read,
+        is_decide.then_some(decide_color),
+        source_mark(
+            &row_data.source,
+            is_read,
+            if is_decide { decide_color } else { c.text_muted },
+            k,
+        ),
+        k,
+    );
 
-    let row_fill = if focused {
+    let row_fill = if focused || peeked {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -2803,12 +2952,12 @@ fn render_custom_event_row(
         .child(lead_indicator);
 
     if !row_data.source.is_empty() {
-        line1_left = line1_left.child(chip_pill(
-            row_data.source.clone(),
-            if is_read { c.text_faint } else { c.text_muted },
-            c.layer_02,
-            k,
-        ));
+        line1_left = line1_left.child(
+            text(source_label(&row_data.source))
+                .font(k.ty.small_medium)
+                .color(if is_read { c.text_faint } else { c.text_muted })
+                .nowrap(),
+        );
     }
     line1_left = line1_left.child(
         text(row_data.title.clone())
@@ -2842,7 +2991,7 @@ fn render_custom_event_row(
         let (fg, bg) = if is_decide {
             (decide_color, decide_color.alpha(0.15))
         } else {
-            (c.text_accent, c.bg_accent.alpha(0.14))
+            (c.text_muted, c.layer_02)
         };
         line1_right = line1_right.child(chip_pill(badge.clone(), fg, bg, k));
     }
@@ -2913,12 +3062,21 @@ fn render_custom_event_row(
                         .nowrap(),
                 )
         };
+        let i_id = ev_id.clone();
         let mut dock = row()
             .key(format!("master-custom-dock/{ev_id}"))
             .h(20.0)
             .gap(5.0)
             .center_y()
-            .shrink_by(0.0);
+            .shrink_by(0.0)
+            .child(
+                dock_pill(format!("master-custom-inspect/{ev_id}"), "Inspect", true).on_press(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.master_peek_custom_event(&i_id);
+                        s.focus_active_master_composer_in_window(tx);
+                    },
+                ),
+            );
 
         if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
             let read_id = ev_id.clone();
@@ -3260,7 +3418,6 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
         MasterVirtualRow::MasterTurn { folded: true, .. } => 36.0,
         MasterVirtualRow::MasterTurn { folded: false, .. } => 160.0,
         MasterVirtualRow::BandHeader { .. } => 34.0,
-        MasterVirtualRow::ReceiptDrawer { receipts, .. } => 18.0 + receipts.len() as f32 * 26.0,
         MasterVirtualRow::RepoSubheader { .. } => 28.0,
         MasterVirtualRow::BatchGroup { member_ids, .. } => {
             88.0 + member_ids.len().min(6) as f32 * 26.0
@@ -3268,13 +3425,15 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
         MasterVirtualRow::ThreadRow {
             row,
             is_last_in_group,
+            is_open,
             ..
         } => {
             let base = if row.level == HqRowLevel::Read {
                 28.0
             } else {
                 58.0
-            };
+            } + fold_line_count(row.folded.len(), *is_open) as f32 * FOLD_LINE_H
+                + if row.folded.is_empty() { 0.0 } else { 2.0 };
             if *is_last_in_group { base } else { base + 1.0 }
         }
         MasterVirtualRow::CustomEventRow {
@@ -3293,7 +3452,7 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
 }
 
 /// Virtualized interleaved HQ stream: 1 hairline row per thread, folded older HQ turns, and
-/// unified per-band receipts. Uses `Spring::NONE` + `NO_MASK` + exact per-row estimates +
+/// folded news about pull requests. Uses `Spring::NONE` + `NO_MASK` + exact per-row estimates +
 /// stable `virtual_rows_version` so live updates never spring-bounce or jump scroll position.
 fn master_virtual_stream(
     s: &AppState,
@@ -3461,7 +3620,6 @@ fn master_virtual_stream(
                     MasterVirtualRow::BandHeader {
                         band_id,
                         label,
-                        receipts,
                         read_entry_ids,
                         read_count,
                         show_repo_toggle,
@@ -3470,16 +3628,12 @@ fn master_virtual_stream(
                         st,
                         band_id,
                         label,
-                        receipts,
                         read_entry_ids,
                         *read_count,
                         *show_repo_toggle,
                         *show_undo_clear,
                         &k_rc,
                     ),
-                    MasterVirtualRow::ReceiptDrawer { band_id, receipts } => {
-                        render_receipt_drawer(st, band_id, receipts, &k_rc)
-                    }
                     MasterVirtualRow::RepoSubheader {
                         band_id,
                         repo,
@@ -3507,6 +3661,7 @@ fn master_virtual_stream(
                         row: row_data,
                         hide_repo,
                         is_last_in_group,
+                        ..
                     } => render_thread_row(
                         st,
                         row_data,
@@ -3535,31 +3690,42 @@ fn master_virtual_stream(
             .px(16.0)
             .py(10.0)
             .items_center()
-            .scroll(ScrollSpec { stick_bottom: true })
+            .scroll(ScrollSpec { stick_bottom: false })
             .scroll_anchor()
-            .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
-                let next = !at_bottom;
-                let changed = s.master.away_from_bottom != next;
-                s.master.away_from_bottom = next;
-                changed
-            })
+            .child(
+                // The top of the stream, where the newest row is. Its size is what tells whether
+                // that is on screen.
+                el().key("hub-stream-top").w_full().h(1.0).on_intersection(
+                    rune::IntersectionSpec::new().root(scroll_key.clone()),
+                    |s: &mut AppState, entry, tx: &mut Tx| {
+                        let away = !entry.is_intersecting;
+                        if s.master.away_from_newest == away {
+                            tx.live_only();
+                        }
+                        s.master.away_from_newest = away;
+                    },
+                ),
+            )
             .child(list),
         k,
     );
 
-    let stage = col()
-        .key("master-home-stage")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(scroll)
-        .children(working_popover(s, k).map(|pop| {
-            col()
-                .pin(Some(16.0), Some(8.0), Some(16.0), None)
-                .items_center()
-                .child(elevate_overlay(col().w_full().max_w(STREAM_MAX_W).child(pop), k))
-        }));
-    attach_master_stage_popovers(stage, s, scroll_key_jump, true, k)
+    let jump = s.master.away_from_newest.then(|| {
+        col().pin(None, Some(10.0), Some(12.0), None).child(icon_tooltip(
+            icon_tile(28.0, 14.0, "Scroll to the newest", &ICON_CHEVRON_UP, 13.0, k.c.text_base, k)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_base)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.master.away_from_newest = false;
+                    tx.scroll_to(scroll_key_jump.clone(), 0.0, 0.0);
+                }),
+            "hub-scroll-newest",
+            "Scroll to the newest",
+            None,
+            Placement::Left,
+        ))
+    });
+    col().w_full().grow(1.0).min_h(0.0).child(scroll).children(jump)
 }
 
 /// Renders one live inline-actionable card (`Needs you` inline section OR inside a stacked sheet).
@@ -3582,11 +3748,6 @@ fn render_needs_you_card(
     let runtime_key = item.runtime_key();
     let can_respond = s.can_respond_in_env(&env_id);
 
-    let border_col = match item.kind {
-        AttentionKind::Failed => c.danger.fg.alpha(0.45),
-        AttentionKind::PlanReady => c.bg_accent.alpha(0.45),
-        _ => c.warning.fg.alpha(0.45),
-    };
     let dot_col = match item.kind {
         AttentionKind::Failed => c.danger.fg,
         AttentionKind::PlanReady => c.text_accent,
@@ -3625,8 +3786,8 @@ fn render_needs_you_card(
         .py(10.0)
         .gap(6.0)
         .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, border_col)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
         .child(header);
 
     match item.kind {
@@ -4188,11 +4349,12 @@ fn render_needs_you_card(
 fn master_inline_needs_you_section(
     s: &AppState,
     slots: &[NeedsYouSlot],
+    events: &[&HqCustomEventRow],
     live_count: usize,
     in_popout: bool,
     k: &Kit,
 ) -> Option<El> {
-    if slots.is_empty() {
+    if slots.is_empty() && events.is_empty() {
         return None;
     }
     let solid = crate::ui::custom::kit::solid(k);
@@ -4207,8 +4369,8 @@ fn master_inline_needs_you_section(
         .py(10.0)
         .gap(8.0)
         .radius(k.radius.lg)
-        .fill(c.warning.fg.alpha(0.05))
-        .border(1.0, c.warning.fg.alpha(0.28))
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
         .on_hover_change(|s: &mut AppState, over, _| s.set_master_needs_you_hovered(over))
         .child(
             row()
@@ -4239,6 +4401,20 @@ fn master_inline_needs_you_section(
 
     let mut cards_col = col().w_full().gap(8.0);
     let mut seen_first_approval = false;
+    // One line each, so that none of them is below a card that has to be scrolled.
+    if !events.is_empty() {
+        let last = events.len() - 1;
+        cards_col = cards_col.child(col().w_full().children(events.iter().enumerate().map(
+            |(i, ev)| {
+                custom::list_row(
+                    "hub-needs/",
+                    &format!("master-custom-row/{}", ev.id),
+                    render_custom_event_row(s, ev, false, i == last, k),
+                )
+                .key(format!("master-custom-row/{}", ev.id))
+            },
+        )));
+    }
     for slot in slots {
         match slot {
             NeedsYouSlot::Live(item) => {
@@ -4281,13 +4457,14 @@ fn master_inline_needs_you_section(
             }
         }
     }
-    if slots.len() > 2 {
+    if slots.len() > 2 || slots.len() * 2 + events.len() > 5 {
         cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
     }
     inner = inner.child(cards_col);
 
     Some(
         col()
+            .key("hub-needs")
             .w_full()
             .px(16.0)
             .pt(8.0)
@@ -4295,6 +4472,11 @@ fn master_inline_needs_you_section(
             .shrink_by(0.0)
             .child(inner),
     )
+}
+
+/// How wide the stream is beside a docked sheet.
+fn docked_hub_width(stage_w: f32) -> f32 {
+    (stage_w * 0.34).clamp(420.0, 440.0).round()
 }
 
 /// Critically-damped slide-in spring for newly pushed Hub Slide-Over Sheets (zero bounce).
@@ -4324,7 +4506,9 @@ const SHEET_PEEK_STEP_MAX: f32 = 24.0;
 /// - Lateral in-place swaps (`‹`/`›`, `j`/`k`, `Settle & Next`, sibling PR switch, `Chat ↔ Diff`)
 ///   keep the anchored sheet shell still and cut cleanly with zero overlapping ghost cross-fades.
 pub(crate) fn master_sheet_width(stage_w: f32) -> f32 {
-    if stage_w >= 860.0 {
+    if stage_w >= DOCKED_FROM_W {
+        stage_w - docked_hub_width(stage_w) - 1.0
+    } else if stage_w >= 860.0 {
         (stage_w * 0.84).clamp(560.0, 1140.0).round()
     } else {
         (stage_w * 0.92).clamp(280.0, stage_w.max(280.0)).round()
@@ -4349,9 +4533,18 @@ fn render_master_sheet_overlay(
     let dark = is_dark(k);
 
     let sheet_w = master_sheet_width(stage_w);
-    let margin = if stage_w >= 760.0 { 10.0 } else { 6.0 };
+    let docked = stage_w >= DOCKED_FROM_W;
+    let margin = if docked {
+        0.0
+    } else if stage_w >= 760.0 {
+        10.0
+    } else {
+        6.0
+    };
     let avail_left = (stage_w - sheet_w - margin - 12.0).max(0.0);
-    let peek_step = if depth > 1 {
+    let peek_step = if docked {
+        0.0
+    } else if depth > 1 {
         (avail_left / (depth - 1) as f32).clamp(12.0, SHEET_PEEK_STEP_MAX)
     } else {
         SHEET_PEEK_STEP_MAX
@@ -4392,7 +4585,10 @@ fn render_master_sheet_overlay(
         )
         .inert()
         .a11y_hidden();
-    out.push(dim_layer);
+    // Beside the stream nothing is covered, so there is nothing to dim or to press.
+    if !docked {
+        out.push(dim_layer);
+    }
 
     let mut scrim = row()
         .key("master-sheet-scrim")
@@ -4433,7 +4629,9 @@ fn render_master_sheet_overlay(
                 ),
         );
     }
-    out.push(scrim);
+    if !docked {
+        out.push(scrim);
+    }
 
     let back_label = if depth <= 1 {
         "← Hub".to_owned()
@@ -4449,6 +4647,7 @@ fn render_master_sheet_overlay(
                 .unwrap_or_else(|| "Back".to_owned()),
             MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
             MasterSheetKind::Recap => "Recap".to_owned(),
+            MasterSheetKind::CustomEvent { .. } => "Event".to_owned(),
         };
         let short: String = prev_name.chars().take(18).collect();
         if prev_name.chars().count() > 18 {
@@ -4462,7 +4661,12 @@ fn render_master_sheet_overlay(
         let levels_below = depth - 1 - idx;
         let is_top = levels_below == 0;
         let offset_x = -(levels_below as f32) * peek_step;
-        let scale = (1.0 - (levels_below as f32) * SHEET_DEPTH_SCALE_STEP).max(0.90);
+        let scale = if docked {
+            1.0
+        } else {
+            (1.0 - (levels_below as f32) * SHEET_DEPTH_SCALE_STEP).max(0.90)
+        };
+        let radius = if docked { 0.0 } else { 12.0 };
 
         let mut card = col()
             .key(format!("master-sheet-layer/{}", layer.id))
@@ -4475,11 +4679,13 @@ fn render_master_sheet_overlay(
             .scale_motion(SHEET_STACK_SPRING)
             .transition(sheet_transition)
             .transition_motion(SHEET_ENTER_SPRING, SHEET_EXIT_SPRING)
-            .radius(12.0)
-            .clip_rounded(12.0)
+            .radius(radius)
+            .clip_rounded(radius)
             .fill(c.bg_base)
-            .border(1.0, if is_top { c.border_weak } else { c.border_muted })
             .hit();
+        if !docked {
+            card = card.border(1.0, if is_top { c.border_weak } else { c.border_muted });
+        }
 
         if is_top {
             let sheet_inner = render_top_sheet_contents(
@@ -4538,7 +4744,7 @@ fn render_master_sheet_overlay(
             .a11y_hidden();
         card = card.child(veil);
 
-        if !is_top {
+        if !is_top && !docked {
             let under_title = match &layer.kind {
                 MasterSheetKind::Thread {
                     env_id, thread_id, ..
@@ -4549,6 +4755,9 @@ fn render_master_sheet_overlay(
                     .unwrap_or_else(|| "Thread".to_owned()),
                 MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
                 MasterSheetKind::Recap => "Morning recap".to_owned(),
+                MasterSheetKind::CustomEvent { event_id } => s
+                    .custom_hub_event(event_id)
+                    .map_or_else(|| "Event".to_owned(), |ev| ev.title.clone()),
             };
             let keep_len = idx + 1;
             // Strictly sized to the exposed peeking left strip so empty clicks inside higher
@@ -4576,7 +4785,7 @@ fn render_master_sheet_overlay(
             card = card.child(peek_strip);
         }
 
-        out.push(elevate_overlay(card, k));
+        out.push(if docked { card } else { elevate_overlay(card, k) });
     }
 
     out
@@ -4595,6 +4804,9 @@ fn render_top_sheet_contents(
 ) -> El {
     let c = &k.c;
     match &top.kind {
+        MasterSheetKind::CustomEvent { event_id } => {
+            custom_event_sheet(s, event_id, back_label, k)
+        }
         MasterSheetKind::Recap => {
             let notice = s.recaps.notice.as_ref();
             let headline = if notice.is_some_and(|n| n.weekly) {
@@ -5570,6 +5782,544 @@ fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
     }
 }
 
+/// Whose rows the stream shows: everyone's, the agents', or those of one source of events.
+fn hub_from_bar(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let current = s.hub_from();
+    let mut choices = vec![
+        ("everything".to_owned(), "Everything".to_owned(), HubFrom::Everything),
+        ("agents".to_owned(), "Agents".to_owned(), HubFrom::Agents),
+    ];
+    choices.extend(s.hub_sources().into_iter().map(|(source, _)| {
+        (format!("source/{source}"), source_label(&source), HubFrom::Source(source))
+    }));
+    let chips = choices.into_iter().map(|(name, label, from)| {
+        let is_on = from == current;
+        row()
+            .key(format!("hub-from-item/{name}"))
+            .role("radio")
+            .checked(is_on)
+            .tab_stop(k)
+            .label(format!("Show {label}"))
+            .h(22.0)
+            .px(8.0)
+            .radius(11.0)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(if is_on { c.layer_03 } else { Color::TRANSPARENT })
+            .hover_fill(if is_on { c.layer_03 } else { c.layer_02 })
+            .on_press(move |s: &mut AppState| s.set_hub_from(from.clone()))
+            .child(
+                text(label)
+                    .font(k.ty.small_medium)
+                    .color(if is_on { c.text_strong } else { c.text_muted })
+                    .nowrap(),
+            )
+    });
+    col().w_full().px(16.0).items_center().shrink_by(0.0).child(
+        row()
+            .key("hub-from")
+            .role("radiogroup")
+            .label("Show in Hub")
+            .w_full()
+            .max_w(STREAM_MAX_W)
+            .gap(2.0)
+            .center_y()
+            .flex_wrap()
+            .children(chips),
+    )
+}
+
+/// The line that stays when the setup of GitHub was skipped, until it is closed too.
+fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    s.shows_github_setup_banner().then(|| {
+        col().w_full().px(16.0).pb(6.0).items_center().shrink_by(0.0).child(
+            row()
+                .key("hub-github-banner")
+                .w_full()
+                .max_w(STREAM_MAX_W)
+                .h(30.0)
+                .pl(10.0)
+                .pr(4.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .center_y()
+                .fill(c.layer_01)
+                .child(icon(&ICON_PR, 12.0).color(c.text_muted))
+                .child(
+                    text("GitHub automations aren’t set up yet.")
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(
+                    small_button("hub-github-banner-setup", "Set up", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState| {
+                            s.open_modal(crate::app::ActiveModal::GitHubOnboarding);
+                        })
+                        .build(k),
+                )
+                .child(
+                    row()
+                        .key("hub-github-banner-close")
+                        .role("button")
+                        .tab_stop(k)
+                        .label("Hide this line")
+                        .size(22.0, 22.0)
+                        .radius(5.0)
+                        .center()
+                        .shrink_by(0.0)
+                        .cursor(Cursor::Pointer)
+                        .hover_fill(c.layer_02)
+                        .on_press(|s: &mut AppState| s.hide_github_setup_banner())
+                        .child(icon(&ICON_CLOSE, 10.0).color(c.text_faint)),
+                ),
+        )
+    })
+}
+
+/// One line at the bottom for everything that is done: how much, when, and the list on demand.
+fn hub_quiet_strip(s: &AppState, receipts: &[HqReceiptItem], stage_w: f32, k: &Kit) -> Option<El> {
+    const HOURS: usize = 12;
+    if receipts.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let is_open = s.master_feed.expanded_receipt_bands.contains(QUIET);
+    let now_ms = s.adjusted_epoch_ms();
+    let mut per_hour = [0usize; HOURS];
+    for item in receipts {
+        let hours_ago = (now_ms - item.happened_ms).max(0) / 3_600_000;
+        if let Some(slot) = usize::try_from(hours_ago).ok().filter(|h| *h < HOURS) {
+            per_hour[HOURS - 1 - slot] += 1;
+        }
+    }
+    let ticks = row()
+        .key("hub-quiet-ticks")
+        .h(12.0)
+        .gap(2.0)
+        .items_end()
+        .shrink_by(0.0)
+        .a11y_hidden()
+        .children(per_hour.iter().map(|&n| {
+            let color = if n == 0 { c.border_weak } else { c.text_faint };
+            el().w(2.0).h(3.0 + 3.0 * n.min(3) as f32).radius(1.0).fill(color)
+        }));
+    let count = receipts.len();
+    let words = format!("{count} quiet {}", if count == 1 { "receipt" } else { "receipts" });
+    let bar = row()
+        .key("hub-quiet-toggle")
+        .role("button")
+        .tab_stop(k)
+        .expanded(is_open)
+        .label(format!("{} {words}", if is_open { "Hide" } else { "Show" }))
+        .w_full()
+        .max_w(STREAM_MAX_W)
+        .h(30.0)
+        .px(6.0)
+        .gap(8.0)
+        .radius(k.radius.sm)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_01)
+        .on_press(|s: &mut AppState| s.master_feed.toggle_receipt_band(QUIET.to_owned()))
+        .child(icon(&ICON_CHECK, 11.0).color(c.text_faint))
+        .child(text(words).font(k.ty.small).color(c.text_muted).nowrap())
+        .children((stage_w >= 360.0).then_some(ticks))
+        .child(el().grow(1.0))
+        .child(
+            text(if is_open { "Hide" } else { "Show" })
+                .font(k.ty.small_medium)
+                .color(c.text_muted)
+                .nowrap(),
+        );
+    let list = is_open.then(|| {
+        col()
+            .key("hub-quiet-list")
+            .w_full()
+            .max_w(STREAM_MAX_W)
+            .max_h(240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_edge_fade(SCROLL_FADE)
+            .child(render_receipt_drawer(s, QUIET, receipts, k))
+    });
+    Some(
+        col()
+            .key("hub-quiet")
+            .w_full()
+            .px(16.0)
+            .py(4.0)
+            .gap(4.0)
+            .items_center()
+            .shrink_by(0.0)
+            .children(list)
+            .child(bar),
+    )
+}
+
+/// The levels as one line of choices. `None` is no rule: each event says it itself.
+pub(crate) fn hub_route_choice(
+    key: &str,
+    picked: Option<HubRoute>,
+    routes: &[Option<HubRoute>],
+    on_pick: impl Fn(&mut AppState, Option<HubRoute>) + Clone + 'static,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    row()
+        .key(key.to_owned())
+        .role("radiogroup")
+        .px(2.0)
+        .py(2.0)
+        .gap(1.0)
+        .radius(7.0)
+        .center_y()
+        .shrink_by(0.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .children(routes.iter().map(|&route| {
+            let is_on = picked == route;
+            let (label, name) = route.map_or(("As sent", "as-sent"), |r| (r.label(), r.name()));
+            // Amber is for what needs the user, and nothing else.
+            let (fg, fill) = match (is_on, route) {
+                (true, Some(HubRoute::Decide)) => (c.warning.fg, c.warning.fg.alpha(0.16)),
+                (true, _) => (c.text_strong, c.layer_03),
+                (false, _) => (c.text_muted, Color::TRANSPARENT),
+            };
+            let on_pick = on_pick.clone();
+            row()
+                .key(format!("{key}/{name}"))
+                .role("radio")
+                .checked(is_on)
+                .tab_stop(k)
+                .label(label)
+                .h(22.0)
+                .px(8.0)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(fill)
+                .hover_fill(if is_on { fill } else { c.layer_02 })
+                .on_press(move |s: &mut AppState| on_pick(s, route))
+                .child(text(label).font(k.ty.small_medium).color(fg).nowrap())
+        }))
+}
+
+/// All that a custom event says, where events like it land from now on, and what to do with it.
+fn custom_event_sheet(
+    s: &AppState,
+    event_id: &str,
+    back_label: String,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let leave = |s: &mut AppState, tx: &mut Tx| {
+        s.pop_master_sheet();
+        s.focus_active_master_composer_in_window(tx);
+    };
+    let header = |title: String| {
+        row()
+            .w_full()
+            .h(44.0)
+            .px(12.0)
+            .gap(8.0)
+            .center_y()
+            .shrink_by(0.0)
+            .fill(c.layer_01)
+            .child(
+                small_button("master-sheet-back", back_label.clone(), ButtonVariant::Ghost)
+                    .on_press(leave)
+                    .build(k),
+            )
+            .child(
+                text(title)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.ui_medium)
+                    .color(c.text_strong)
+                    .truncate(),
+            )
+            .child(icon_tooltip(
+                small_button("", "✕", ButtonVariant::Ghost).on_press(leave).build(k),
+                "master-sheet-close",
+                "Close sheet",
+                Some("Esc"),
+                Placement::Bottom,
+            ))
+    };
+    let sheet = |title: String, body: El| {
+        col()
+            .key("hub-event-sheet")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .transition(Transition::none())
+            .mount_whole()
+            .child(header(title))
+            .child(h_hairline(k).key("master-sheet-header-div"))
+            .child(body)
+    };
+    let Some(ev) = s.custom_hub_event(event_id).filter(|ev| ev.is_active()) else {
+        return sheet(
+            "Event".to_owned(),
+            centered_status(None, "This event isn’t in Hub anymore", None, None, k),
+        );
+    };
+    let source = source_label(&ev.source);
+    let level = if ev.is_receipt() { CustomEventLevel::Receipt } else { ev.level };
+    let level_words = match level {
+        CustomEventLevel::Decide => "Needs you (decide)",
+        CustomEventLevel::Unread => "Stream (unread)",
+        CustomEventLevel::Receipt => "Quiet (receipt)",
+    };
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let fact = |name: &'static str, value: String, is_code: bool| {
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(row().w(84.0).shrink_by(0.0).child(text(name).font(k.ty.small).color(c.text_faint)))
+            .child(
+                text(value)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(if is_code { k.ty.small.mono() } else { k.ty.small })
+                    .color(c.text_base)
+                    .selectable(true)
+                    .wrap(),
+            )
+    };
+    let mut facts = col().key("hub-event-facts").w_full().gap(6.0);
+    facts = facts.child(fact("Source", source.clone(), false));
+    facts = facts.child(fact("Level", level_words.to_owned(), false));
+    if let Some(key) = &ev.key {
+        facts = facts.child(fact("Key", key.clone(), true));
+    }
+    if let Some(repo) = &ev.repo {
+        let subject = ev.pr.map_or_else(|| repo.clone(), |pr| format!("{repo}#{pr}"));
+        facts = facts.child(fact("About", subject, false));
+    }
+    if let Some(url) = &ev.url {
+        facts = facts.child(fact("Link", url.clone(), false));
+    }
+
+    let action = |key: &str, label: &'static str, variant: ButtonVariant| small_button(key, label, variant);
+    let mut actions = row().key("hub-event-actions").w_full().gap(6.0).center_y().flex_wrap();
+    let id = ev.id.clone();
+    actions = actions.child(
+        action("hub-event-start", "Start a thread", ButtonVariant::Contrast)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| s.launch_work_from_custom_hub_event(&id, tx))
+            .build(k),
+    );
+    if ev.resolved && ev.level != CustomEventLevel::Receipt {
+        let id = ev.id.clone();
+        actions = actions.child(
+            action("hub-event-reopen", "Reopen", ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState| s.reopen_custom_hub_event(&id))
+                .build(k),
+        );
+    } else if !ev.is_receipt() {
+        let id = ev.id.clone();
+        actions = actions.child(
+            action("hub-event-resolve", "✓ Resolve", ButtonVariant::Outline)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.resolve_custom_hub_event(&id);
+                    s.leave_custom_event_sheet(&id);
+                    s.focus_active_master_composer_in_window(tx);
+                })
+                .build(k),
+        );
+    }
+    let id = ev.id.clone();
+    actions = actions.child(
+        action("hub-event-dismiss", "Dismiss", ButtonVariant::Outline)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.dismiss_custom_hub_event(&id);
+                s.leave_custom_event_sheet(&id);
+                s.focus_active_master_composer_in_window(tx);
+            })
+            .build(k),
+    );
+    let env = ev.env_id.as_deref().map(norm_env_id).unwrap_or_else(|| s.home_master_env_id());
+    if ev.has_pr_target()
+        && let (Some(repo), Some(pr)) = (ev.repo.clone(), ev.pr)
+    {
+        let (env, tid) = (env.clone(), ev.thread_id.clone());
+        actions = actions.child(
+            small_button("hub-event-pr", format!("Open #{pr}"), ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&env, &repo, pr, tid.as_deref(), tx);
+                })
+                .build(k),
+        );
+    } else if ev.url.is_some() {
+        let id = ev.id.clone();
+        actions = actions.child(
+            action("hub-event-open", "Open link", ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.open_custom_hub_event_url(&id, tx))
+                .build(k),
+        );
+    }
+    if let Some(tid) = ev.thread_id.clone()
+        && s.thread_in_env(&env, &tid).is_some()
+    {
+        actions = actions.child(
+            action("hub-event-thread", "Open its thread", ButtonVariant::Ghost)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.master_peek_thread(env.clone(), tid.clone());
+                    s.focus_active_master_composer_in_window(tx);
+                })
+                .build(k),
+        );
+    }
+
+    let id = ev.id.clone();
+    let route = s.hub_source_route(&ev.source);
+    let rule = col()
+        .key("hub-event-route")
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(format!("From now on, {source} events land in"))
+                .font(k.ty.small_medium)
+                .color(c.text_base)
+                .wrap(),
+        )
+        .child(row().w_full().child(hub_route_choice(
+            "hub-event-route-choice",
+            route,
+            &[Some(HubRoute::Decide), Some(HubRoute::Unread), Some(HubRoute::Receipt)],
+            move |s: &mut AppState, route| {
+                if let Some(route) = route {
+                    s.route_custom_hub_event(&id, route);
+                }
+            },
+            k,
+        )))
+        .child(match route {
+            Some(_) => {
+                let source_name = ev.source.clone();
+                small_button("hub-event-route-clear", "Let each event decide", ButtonVariant::Ghost)
+                    .on_press(move |s: &mut AppState| s.set_hub_source_route(&source_name, None))
+                    .build(k)
+            }
+            None => text("No rule yet: each event says it itself.")
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        });
+
+    let payload = serde_json::to_string_pretty(ev).unwrap_or_default();
+    let raw = col()
+        .key("hub-event-json")
+        .w_full()
+        .gap(6.0)
+        .child(text("Raw event").font(k.ty.small_medium).color(c.text_faint))
+        .child(
+            text(payload)
+                .w_full()
+                .px(10.0)
+                .py(10.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01)
+                .font(k.ty.small.mono())
+                .color(c.text_muted)
+                .selectable(true)
+                .wrap_anywhere(),
+        );
+
+    let headline = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(row_glyph(
+            "hub-event-glyph".to_owned(),
+            false,
+            false,
+            (level == CustomEventLevel::Decide).then_some(c.warning.fg),
+            source_mark(
+                &ev.source,
+                false,
+                if level == CustomEventLevel::Decide { c.warning.fg } else { c.text_muted },
+                k,
+            ),
+            k,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(ev.title.clone())
+                        .key("hub-event-title")
+                        .w_full()
+                        .font(k.ty.body_medium)
+                        .color(c.text_strong)
+                        .selectable(true)
+                        .wrap(),
+                )
+                .children(ev.summary.clone().map(|words| {
+                    text(words)
+                        .key("hub-event-summary")
+                        .w_full()
+                        .font(k.ty.ui)
+                        .color(c.text_base)
+                        .selectable(true)
+                        .wrap()
+                }))
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .children(ev.badge.clone().map(|badge| {
+                            chip_pill(badge, c.text_muted, c.layer_02, k)
+                        }))
+                        .child(
+                            text(format_age_bucket(ev.happened_ms, now_sec))
+                                .font(k.ty.small.mono())
+                                .color(c.text_faint)
+                                .nowrap(),
+                        ),
+                ),
+        );
+    sheet(
+        source,
+        col()
+            .key("hub-event-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .max_w(720.0)
+                    .px(20.0)
+                    .py(18.0)
+                    .gap(18.0)
+                    .child(headline)
+                    .child(actions)
+                    .child(h_hairline(k).key("hub-event-facts-div"))
+                    .child(facts)
+                    .child(h_hairline(k).key("hub-event-route-div"))
+                    .child(rule)
+                    .child(h_hairline(k).key("hub-event-json-div"))
+                    .child(raw),
+            ),
+    )
+}
+
 /// Full-width Calm Inbox Master Control Center (`WorkspaceTab::Master`) with Stackable Slide-Over
 /// Sheets pulled in from the right on top of Master (also shared by the detached Master HUD).
 pub fn master_home_workspace(
@@ -5579,12 +6329,11 @@ pub fn master_home_workspace(
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let content_w = (stage_w - 32.0).clamp(240.0, STREAM_MAX_W);
-    let scroll_key = if in_popout {
-        MASTER_POPOUT_SCROLL_KEY.to_owned()
-    } else {
-        MASTER_SCROLL_KEY.to_owned()
-    };
+    let has_sheet = !s.master_feed.sheet_stack.is_empty();
+    let docked = has_sheet && stage_w >= DOCKED_FROM_W;
+    let hub_w = if docked { docked_hub_width(stage_w) } else { stage_w };
+    let content_w = (hub_w - 32.0).clamp(240.0, STREAM_MAX_W);
+    let scroll_key = if in_popout { MASTER_POPOUT_SCROLL_KEY } else { HUB_SCROLL_KEY };
     let input_key = if in_popout {
         MASTER_POPOUT_INPUT_KEY
     } else {
@@ -5592,42 +6341,49 @@ pub fn master_home_workspace(
     };
 
     let slots = s.master_needs_you_slots();
+    let proj = s.project_hq_stream();
+    let events = decide_events(&proj);
     let needs_count = slots
         .iter()
         .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
-        .count();
-    let proj = s.project_hq_stream();
+        .count()
+        + events.len();
     let stream_rows = build_master_virtual_rows_from(s, &proj);
     let show_live_chips = stage_w >= 960.0 && !in_popout;
-
-    let composer_inner = col()
-        .w_full()
-        .max_w(STREAM_MAX_W)
-        .gap(6.0)
-        .children(master_composer_banner(s, k))
-        .child(master_composer_area(s, input_key, content_w, k));
 
     let composer_block = col()
         .key("master-home-composer-wrap")
         .w_full()
         .px(16.0)
-        .pt(8.0)
-        .pb(10.0)
+        .pt(10.0)
+        .pb(8.0)
         .items_center()
         .shrink_by(0.0)
         .fill(c.bg_base)
-        .child(composer_inner);
+        .child(
+            col()
+                .w_full()
+                .max_w(STREAM_MAX_W)
+                .gap(6.0)
+                .children(master_composer_banner(s, k))
+                .child(master_composer_area(s, input_key, content_w, true, k)),
+        );
 
-    let mut base_col = col()
-        .key("master-home-stream-col")
+    // Panels that belong to Hub go in here, right under the composer.
+    let band_anchor = col().key("hub-band-anchor").w_full().shrink_by(0.0);
+
+    let below = col()
+        .key("master-home-stage")
         .w_full()
         .grow(1.0)
-        .min_w(0.0)
-        .h_full()
         .min_h(0.0)
+        .child(band_anchor)
+        .children(github_setup_banner(s, k))
+        .child(hub_from_bar(s, k))
         .children(master_inline_needs_you_section(
             s,
             &slots,
+            &events,
             needs_count,
             in_popout,
             k,
@@ -5636,23 +6392,47 @@ pub fn master_home_workspace(
             s,
             stream_rows,
             content_w,
-            scroll_key,
+            scroll_key.to_owned(),
             in_popout,
             k,
         ))
-        .child(h_hairline(k).key("master-home-composer-div"))
-        .child(composer_block);
-    if !s.master_feed.sheet_stack.is_empty() {
-        base_col = base_col.inert();
-    }
+        .children(hub_quiet_strip(s, &quiet_receipts(&proj), hub_w, k))
+        .children(working_popover(s, k).map(|pop| {
+            col()
+                .pin(Some(16.0), Some(8.0), Some(16.0), None)
+                .items_center()
+                .child(elevate_overlay(col().w_full().max_w(STREAM_MAX_W).child(pop), k))
+        }));
+
+    let mut base_col = col()
+        .key("master-home-stream-col")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(composer_block)
+        .child(attach_master_stage_popovers(below, s, None, true, k));
+    base_col = if docked {
+        // The stream goes on working beside the sheet, as the list of what else there is.
+        base_col.w(hub_w)
+    } else if has_sheet {
+        base_col.w_full().inert()
+    } else {
+        base_col.w_full()
+    };
 
     let stage = col()
         .key("master-home-stage-root")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .items_start()
         .clip_soft(0.0)
         .child(base_col)
+        .children(docked.then(|| {
+            v_hairline(k)
+                .key("hub-dock-div")
+                .pin(Some(hub_w), Some(0.0), None, Some(0.0))
+        }))
         .children(render_master_sheet_overlay(s, &slots, stage_w, in_popout, k));
 
     col()
@@ -5677,93 +6457,6 @@ pub fn master_home_workspace(
         .child(stage)
 }
 
-/// Pinned top-of-sidebar Master Home entry (`sidebar-master-home`), replacing the old bottom
-/// `sidebar_master_dock`. Shows active selection on `WorkspaceTab::Master` and live waiting count.
-pub fn sidebar_master_home(s: &AppState, k: &Kit) -> El {
-    let c = &k.c;
-    let active = s.is_master_page_active();
-    let busy = s.is_master_busy();
-    let waiting = s.threads_waiting_on_user();
-    let dark = is_dark(k);
-
-    let fill = if active {
-        c.bg_accent.alpha(if dark { 0.16 } else { 0.11 })
-    } else {
-        if dark { c.layer_01.alpha(0.75) } else { c.layer_01 }
-    };
-    let border = if active {
-        c.bg_accent.alpha(0.45)
-    } else {
-        c.border_weak
-    };
-
-    let mut row_btn = row()
-        .key("sidebar-master-home")
-        .role("button")
-        .tab_stop(k)
-        .label("Open Hub")
-        .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(7.0)
-        .radius(k.radius.md)
-        .center_y()
-        .cursor(Cursor::Pointer)
-        .fill(fill)
-        .border(1.0, border)
-        .hover_fill(c.layer_02)
-        .on_press(|s: &mut AppState, tx: &mut Tx| {
-            s.open_master_home(tx);
-        })
-        .child(
-            row()
-                .size(20.0, 20.0)
-                .radius(10.0)
-                .center()
-                .shrink_by(0.0)
-                .fill(c.bg_accent.alpha(0.16))
-                .child(if busy {
-                    loading_spinner(11.0, c.text_accent)
-                } else {
-                    icon(&ICON_SPARK, 11.5).color(c.text_accent)
-                }),
-        )
-        .child(
-            text("Hub")
-                .font(k.ty.ui_medium)
-                .color(c.text_strong)
-                .nowrap(),
-        )
-        .child(el().grow(1.0));
-
-    let decide_custom = s.master_feed.unread_decide_custom_count();
-    if waiting > 0 {
-        row_btn = row_btn.child(chip_pill(
-            waiting.to_string(),
-            c.warning.fg,
-            c.warning.fg.alpha(0.16),
-            k,
-        ));
-    } else if decide_custom > 0 {
-        row_btn = row_btn.child(chip_pill(
-            decide_custom.to_string(),
-            c.text_accent,
-            c.bg_accent.alpha(0.16),
-            k,
-        ));
-    } else {
-        row_btn = row_btn.child(text("⌘0").font(k.ty.small).color(c.text_faint));
-    }
-
-    col()
-        .w_full()
-        .px(8.0)
-        .pt(6.0)
-        .pb(4.0)
-        .shrink_by(0.0)
-        .child(row_btn)
-}
-
 /// Anchored multi-PR picker popover mounted in the root overlay layer when the user clicks a
 /// grouped multi-PR pill (e.g., `#263, #266 ready ▾`, `13 PRs ready ▾`, `#674 +5 ▾`) on an HQ row.
 pub fn mount_master_pr_picker_popover(
@@ -5772,6 +6465,9 @@ pub fn mount_master_pr_picker_popover(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
+    if in_popout || s.is_master_page_active() {
+        crate::ui::master_thread::mount_hub_to_menu(s, k, layer);
+    }
     let Some(picker) = s.master_feed.pr_picker.as_ref() else {
         return;
     };

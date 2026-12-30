@@ -456,6 +456,7 @@ impl AppState {
             | ActiveModal::LinkEnvironment
             | ActiveModal::LinkSeveral
             | ActiveModal::None => {}
+            ActiveModal::GitHubOnboarding => self.begin_github_onboarding(),
             ActiveModal::Wrapped => {
                 self.ensure_wrapped_history_loaded();
             }
@@ -583,6 +584,8 @@ impl AppState {
                 "Pop out Hub into a live-synced floating HUD window", None, PopOutMasterThread),
             cmd("cmd-master-fresh", "Start fresh Hub thread",
                 "Start a fresh Hub thread on your next message", None, StartFreshMasterThread),
+            cmd("cmd-github-hub", "Set up GitHub → Hub",
+                "Choose which GitHub events reach Hub, and where they land", None, OpenModal(ActiveModal::GitHubOnboarding)),
         ]);
 
         // Active thread actions (Electron CommandPalette parity)
@@ -1636,6 +1639,7 @@ fn blocking_modal_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> Option<bo
         | ActiveModal::CustomSnooze
         | ActiveModal::NewGroup
         | ActiveModal::Wrapped
+        | ActiveModal::GitHubOnboarding
         | ActiveModal::Recap(_) => {}
     }
     if escape {

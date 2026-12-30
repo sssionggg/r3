@@ -28,7 +28,10 @@ use crate::protocol::{
 pub const MASTER_INPUT_KEY: &str = "master-chatbox-input";
 pub const MASTER_POPOUT_INPUT_KEY: &str = "master-popout-input";
 pub const MASTER_NEW_WORK_INPUT_KEY: &str = "master-launch-input";
+/// The chatbox, which has its newest message at the bottom.
 pub const MASTER_SCROLL_KEY: &str = "master-scroll";
+/// Hub's page, which has its newest row at the top.
+pub const HUB_SCROLL_KEY: &str = "hub-scroll";
 pub const MASTER_POPOUT_SCROLL_KEY: &str = "popout-scroll/master";
 pub const MASTER_ATTACHMENT_TARGET: &str = "__master__";
 pub const MASTER_NEW_WORK_ATTACHMENT_TARGET: &str = "__master_new_work__";
@@ -93,6 +96,8 @@ pub struct MasterThreadState {
     pub prompt_history_saved_draft: String,
     pub switch_menu_open: bool,
     pub away_from_bottom: bool,
+    /// Hub's page is scrolled away from its newest row, which is at the top.
+    pub away_from_newest: bool,
     pub pending_scroll_bottom: bool,
     /// Monotonic binding generation bumped on bind/unbind/launch so stale async completions can
     /// never clobber a newer Master binding.
@@ -130,6 +135,7 @@ impl Default for MasterThreadState {
             prompt_history_saved_draft: String::new(),
             switch_menu_open: false,
             away_from_bottom: false,
+            away_from_newest: false,
             pending_scroll_bottom: false,
             binding_gen: 0,
             chatbox_w: Cell::new(MASTER_CHATBOX_DEFAULT_W),
@@ -142,6 +148,16 @@ impl Default for MasterThreadState {
 }
 
 /// Unified item shown in Hub's `@` mention picker (projects and threads).
+/// Who gets what is typed in Hub's composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HubRecipient {
+    Hub,
+    /// `/ui`: r3 itself changes.
+    R3,
+    /// `/hub`: a line in Hub, without an agent.
+    Events,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MasterMentionCandidate {
     Project {
@@ -1160,6 +1176,20 @@ impl AppState {
         tx.focus(key, false);
     }
 
+    /// Opens Hub for the user to say how r3 should change. What they were writing stays.
+    pub fn begin_ui_request_in_hub(&mut self, tx: &mut Tx) {
+        self.open_master_home(tx);
+        if self.active_tab != WorkspaceTab::Master || self.has_blocking_modal() {
+            return;
+        }
+        let draft = self.master.input.text.trim();
+        if draft.is_empty() {
+            self.prefill_master_prompt("/ui ", false, tx);
+        } else if !draft.starts_with("/ui") {
+            self.set_notice_banner("Send or clear your message first, then type /ui to change r3.");
+        }
+    }
+
     /// Current workspace view summary injected into Master's hidden context snapshot.
     pub fn master_viewing_label(&self) -> String {
         match self.active_tab {
@@ -1613,6 +1643,7 @@ impl AppState {
                     ("clear", "Clear Hub and start fresh", false),
                     ("model", "Switch response model for Hub", false),
                     ("ui", "Change how r3 itself looks and works", true),
+                    ("hub", "Add a line to Hub, without an agent", true),
                 ];
                 for &(name, desc, inserts_prefix) in core_builtins {
                     if q.is_empty()
@@ -2234,12 +2265,7 @@ impl AppState {
             other.live.queued_runs.entry(master_id).or_default().push(queued);
         }
         self.master_feed.bump();
-        let scroll_target = if in_popout_window(tx) {
-            MASTER_POPOUT_SCROLL_KEY
-        } else {
-            MASTER_SCROLL_KEY
-        };
-        tx.scroll_to_bottom(scroll_target);
+        self.scroll_to_newest_in_hub(tx);
         true
     }
 
@@ -2354,12 +2380,7 @@ impl AppState {
                             && self.master.attachments.is_empty()))))
         {
             if !tx.key_repeat() && self.steer_first_master_queued_run() {
-                let scroll_target = if in_popout {
-                    MASTER_POPOUT_SCROLL_KEY
-                } else {
-                    MASTER_SCROLL_KEY
-                };
-                tx.scroll_to_bottom(scroll_target);
+                self.scroll_to_newest_in_hub(tx);
             }
             return true;
         }
@@ -2979,8 +3000,58 @@ impl AppState {
         ok
     }
 
+    /// Shows what was just sent: at the top of Hub's page, at the bottom of the chatbox.
+    fn scroll_to_newest_in_hub(&mut self, tx: &mut Tx) {
+        self.master.away_from_newest = false;
+        if in_popout_window(tx) {
+            tx.scroll_to_y(MASTER_POPOUT_SCROLL_KEY, 0.0);
+        } else if self.is_master_page_active() {
+            tx.scroll_to_y(HUB_SCROLL_KEY, 0.0);
+        } else {
+            tx.scroll_to_bottom(MASTER_SCROLL_KEY);
+        }
+    }
+
+    /// Whom the message in Hub's composer goes to, as its first word says.
+    pub fn hub_recipient(&self) -> HubRecipient {
+        let mut words = self.master.input.text.trim_start().splitn(2, char::is_whitespace);
+        match words.next().unwrap_or_default().to_ascii_lowercase().as_str() {
+            "/ui" => HubRecipient::R3,
+            "/hub" => HubRecipient::Events,
+            _ => HubRecipient::Hub,
+        }
+    }
+
+    /// Puts the title after `/hub` into Hub as an event, without an agent.
+    fn push_typed_hub_event(&mut self, title: &str, tx: &mut Tx) {
+        let Some(event) = crate::hub_events::local_event(title) else {
+            self.set_notice_banner("Write a title after /hub to add it to Hub.");
+            return;
+        };
+        self.record_master_prompt_history(&format!("/hub {}", title.trim()));
+        self.master.input = crate::composer_md::new_edit("");
+        self.master.input.focused = true;
+        self.master.menu_dismissed_text = None;
+        self.master_feed.frozen_visible_refs = None;
+        if self.push_hub_custom_events(vec![event], None) == 0 {
+            // The user's own rule for these events is "Off".
+            self.set_notice_banner("Not added: events from you are off in Automations.");
+            return;
+        }
+        self.master_feed.flush(true);
+        self.set_notice_banner("Added to Hub");
+        self.scroll_to_newest_in_hub(tx);
+    }
+
     pub fn submit_master_message(&mut self, tx: &mut Tx) -> bool {
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
+        if self.hub_recipient() == HubRecipient::Events
+            && matches!(self.master_feed.composer_mode, super::MasterComposerMode::Master)
+        {
+            let typed = self.master.input.text.trim().to_owned();
+            self.push_typed_hub_event(&typed["/hub".len()..], tx);
+            return false;
+        }
         // `/clear` ALWAYS resets Master completely — even if attachments are staged, a launch is
         // pending, or the active provider advertises its own `/clear` slash command.
         if raw_text.eq_ignore_ascii_case("/clear") {
@@ -3152,11 +3223,6 @@ impl AppState {
         self.close_master_model_picker_if_open();
 
         let in_popout = in_popout_window(tx);
-        let scroll_target = if in_popout {
-            MASTER_POPOUT_SCROLL_KEY
-        } else {
-            MASTER_SCROLL_KEY
-        };
         if let Some(master_id) = self.home_master_thread_id().map(str::to_owned) {
             if self.send_to_existing_master(
                 &master_id,
@@ -3167,11 +3233,11 @@ impl AppState {
             ) {
                 if self.is_master_page_active() && !in_popout {
                     // Auto-collapsing the previous latest turn simultaneously with appending the
-                    // new message at the bottom must land crisply in one frame without ghost-fading
-                    // the previous turn over the new fold bar or fighting bottom scroll anchoring.
+                    // new message at the top must land crisply in one frame without ghost-fading
+                    // the previous turn over the new fold bar or fighting scroll anchoring.
                     tx.instant();
                 }
-                tx.scroll_to_bottom(scroll_target);
+                self.scroll_to_newest_in_hub(tx);
                 return true;
             }
             return false;
@@ -3302,7 +3368,7 @@ impl AppState {
                         );
                     }
                     self.master_feed.bump();
-                    tx.scroll_to_bottom(scroll_target);
+                    self.scroll_to_newest_in_hub(tx);
                     return true;
                 }
             }
@@ -3331,7 +3397,7 @@ impl AppState {
                 attached,
                 attached_projects,
             );
-            tx.scroll_to_bottom(scroll_target);
+            self.scroll_to_newest_in_hub(tx);
             return true;
         }
 
@@ -3365,7 +3431,7 @@ impl AppState {
                 attached,
                 attached_projects,
             );
-            tx.scroll_to_bottom(scroll_target);
+            self.scroll_to_newest_in_hub(tx);
             return true;
         }
 
