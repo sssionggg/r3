@@ -1260,7 +1260,26 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
     let use_bottom_right = s.has_blocking_modal()
         || s.active_tab != WorkspaceTab::Chat
         || (s.is_right_panel_open() && below_panel_top.is_none());
-    if use_bottom_right {
+    let pr_bar = s.active_pr_view.is_some()
+        && match s.active_tab {
+            WorkspaceTab::PullRequests => {
+                s.pr_issues_subtab == 0 && pr_page::has_page_pr(s) && !s.pr_page_shows_only_list()
+            }
+            WorkspaceTab::Chat => {
+                s.is_right_panel_open()
+                    && s.active_right_panel_surface().is_some_and(|surf| {
+                        matches!(surf.kind, crate::app::RightPanelSurfaceKind::PullRequest(_))
+                    })
+            }
+            WorkspaceTab::Master => s.master_top_sheet_pr().is_some(),
+            _ => false,
+        };
+    if pr_bar && !s.has_blocking_modal() {
+        // Follow the editor as it grows, leaving Send and Open thread reachable.
+        stack = stack
+            .anchored("pr-thread-bar", rune::Side::Top, rune::Align::End, 8.0)
+            .anchored_margin(16.0);
+    } else if use_bottom_right {
         stack = stack.pin(None, None, Some(16.0), Some(16.0));
     } else {
         let find_offset = if s.on_threads_page() && s.thread_find_open {

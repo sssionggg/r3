@@ -2613,6 +2613,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.apply_pending_layout_effects(tx);
         return true;
     }
+    // The PR editor can be mounted on the page, in the drawer, or in a Hub sheet.
+    if tx.focused() == Some("pr-thread-input") {
+        return false;
+    }
     if !s.is_any_text_input_focused() && s.handle_sidebar_group_undo_key(ev, tx) {
         return true;
     }
@@ -2665,7 +2669,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             Key::Enter
-                if !ev.mods.shift
+                if !cmd && !ev.mods.shift
                     && !s.pr_project_menu_open
                     && !s.pr_sort_menu_open
                     && s.pr_reply_thread().is_none()
@@ -2676,12 +2680,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if tx.key_repeat() {
                     return true;
                 }
-                // Only ⌘↩ runs an agent; ↩ writes the prompt and leaves sending it to the user.
-                return if cmd {
-                    crate::ui::pr_page::try_start_agent_in_background(s, tx)
-                } else {
-                    crate::ui::pr_page::open_page_pr(s, tx)
-                };
+                return crate::ui::pr_page::open_page_pr(s, tx);
             }
             _ => {}
         }

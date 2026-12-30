@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use rune::{Color, Cursor, El, ScrollPos, ScrollSpec, TextEdit, Tx, col, el, icon, oklch, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement,
+    Badge, BadgeVariant, ButtonVariant, Kit, Placement,
     TextInput,
 };
 
@@ -17,7 +17,7 @@ use crate::ui::pr_detail_view::{pr_tab_button, view_entry};
 use crate::ui::{issue_view, pr_page};
 use crate::ui::theme::{
     AccentBadge as _, CONTROL_H_MD, CONTROL_H_SM, ICON_ARROW_UP_DOWN, ICON_CHECK,
-    ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_SEARCH, ICON_SPARK, TabStop as _, centered_status,
+    ICON_CHEVRON_DOWN, ICON_FOLDER, ICON_SEARCH, TabStop as _, centered_status,
     close_icon_btn, elevate_floating, elevate_raised, h_hairline, icon_tooltip, is_dark,
     merged_color, meta_font, meta_medium_font, num, pr_look, pressable, project_hue,
     refresh_icon_button, scroll_pane, small_button, status_dot,
@@ -103,14 +103,6 @@ pub(crate) enum PrLane {
 }
 
 impl PrLane {
-    pub const OPEN: [Self; 5] = [
-        Self::FixAndShip,
-        Self::ReviewQueue,
-        Self::ReadyToMerge,
-        Self::Waiting,
-        Self::Draft,
-    ];
-
     pub fn key(self) -> &'static str {
         match self {
             Self::FixAndShip => "fix-ship",
@@ -287,10 +279,30 @@ fn is_queued_in_env(s: &AppState, env_id: &str, pr: &PullRequestEntry) -> bool {
     !matches!(classify_pr_lane_in_env(s, env_id, pr), PrLane::Merged | PrLane::Closed)
 }
 
+/// The queue groups related statuses without losing the individual status used by
+/// filters, row subtitles, the Hub and recaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrGroup {
+    YourMove,
+    ToReview,
+    Waiting,
+}
+
+impl PrGroup {
+    fn for_lane(lane: PrLane) -> Option<Self> {
+        match lane {
+            PrLane::FixAndShip | PrLane::ReadyToMerge => Some(Self::YourMove),
+            PrLane::ReviewQueue => Some(Self::ToReview),
+            PrLane::Waiting | PrLane::Draft => Some(Self::Waiting),
+            PrLane::Merged | PrLane::Closed => None,
+        }
+    }
+}
+
 /// How a section of open pull requests is headed in the PR list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PrSectionKind {
-    Lane(PrLane),
+    Lane(PrGroup),
     Project { id: String, title: String },
     Flat,
 }
@@ -383,11 +395,11 @@ pub(crate) fn open_env_pr_sections(s: &AppState) -> Vec<(PrSectionKind, Vec<EnvP
     }
     match s.pr_sort_order {
         PrSortOrder::Status => {
-            let mut lanes: Vec<(PrLane, Vec<EnvPr<'_>>)> =
-                PrLane::OPEN.into_iter().map(|lane| (lane, Vec::new())).collect();
+            let mut lanes = [PrGroup::YourMove, PrGroup::ToReview, PrGroup::Waiting]
+                .map(|group| (group, Vec::new()));
             for item in open {
-                let lane = classify_pr_lane_in_env(s, item.env_id, item.pr);
-                if let Some((_, prs)) = lanes.iter_mut().find(|(l, _)| *l == lane) {
+                let group = PrGroup::for_lane(classify_pr_lane_in_env(s, item.env_id, item.pr));
+                if let Some((_, prs)) = lanes.iter_mut().find(|(l, _)| Some(*l) == group) {
                     prs.push(item);
                 }
             }
@@ -580,183 +592,6 @@ pub(crate) fn collect_pr_projects(s: &AppState) -> Vec<(String, String, usize)> 
             .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
     });
     entries
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PrSmartAction {
-    pub label: &'static str,
-    pub hint: &'static str,
-    pub prompt: String,
-}
-
-pub(crate) fn resolve_pr_smart_action(
-    pr: &PullRequestEntry,
-    is_linked: bool,
-    authored_by_other: bool,
-) -> Option<PrSmartAction> {
-    if !pr.state.eq_ignore_ascii_case("open") {
-        return None;
-    }
-    let repo_ref = if pr.repository.is_empty() {
-        format!("PR #{}", pr.number)
-    } else {
-        format!("PR #{} ({})", pr.number, pr.repository)
-    };
-    let url_part = if pr.url.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", pr.url)
-    };
-    let branch_info = if !pr.head_branch.is_empty() && !pr.base_branch.is_empty() {
-        format!("branch `{}` onto `{}`", pr.head_branch, pr.base_branch)
-    } else if !pr.head_branch.is_empty() {
-        format!("branch `{}`", pr.head_branch)
-    } else {
-        "its base branch".to_owned()
-    };
-
-    // A PR authored by another user is always a code review task — never ask the agent to
-    // rebase or push commits onto someone else's branch, even on follow-up review rounds.
-    if authored_by_other {
-        let author_part = pr
-            .author
-            .as_ref()
-            .map(|a| format!(" by @{}", a.login))
-            .unwrap_or_default();
-        let prompt = if is_linked {
-            format!(
-                "Re-review {repo_ref}{url_part}{author_part}: check what changed since the last review, verify previous feedback was addressed, post comments for any remaining actionable issues, and submit your review on GitHub."
-            )
-        } else {
-            format!(
-                "Review {repo_ref}{url_part}{author_part} (`{}` -> `{}`): inspect the diff, check for bugs, edge cases, and performance regressions, post comments for any actionable feedback, and submit your review on GitHub.",
-                pr.head_branch, pr.base_branch
-            )
-        };
-        return Some(PrSmartAction {
-            label: if is_linked { "Re-review" } else { "Review PR" },
-            hint: if is_linked {
-                "re-review latest changes and post review on GitHub"
-            } else {
-                "review PR diff and post comments on GitHub"
-            },
-            prompt,
-        });
-    }
-
-    let facts = PrFacts::of(pr);
-    let (conflicting, behind) = (facts.conflicting, facts.behind);
-    let needs_rebase = conflicting || behind;
-    let checks_bad = facts.checks_failing;
-    let changes_requested = facts.changes_requested;
-
-    if !(needs_rebase || checks_bad || changes_requested) {
-        return None;
-    }
-
-    let base_target = if !pr.base_branch.is_empty() {
-        format!("`{}`", pr.base_branch)
-    } else {
-        "the base branch".to_owned()
-    };
-
-    let (label, hint) = match (conflicting, behind, checks_bad, changes_requested) {
-        (true, _, false, false) => (
-            "Resolve conflicts",
-            "rebase and resolve merge conflicts",
-        ),
-        (true, _, _, _) | (false, true, true, _) | (false, true, _, true) => (
-            "Rebase & fix",
-            "rebase and resolve blockers",
-        ),
-        (false, true, false, false) => ("Rebase", "rebase onto latest base branch"),
-        (false, false, true, true) => ("Fix CI & review", "fix failing CI and review comments"),
-        (false, false, true, false) => ("Fix CI", "investigate and fix failing CI checks"),
-        (false, false, false, true) => (
-            "Address feedback",
-            "address requested changes and review comments",
-        ),
-        (false, false, false, false) => unreachable!(),
-    };
-
-    // Reusing an existing PR thread skips cold-start checkout/setup boilerplate and asks only for
-    // the concrete current blockers.
-    let prompt = if is_linked {
-        let mut delta: Vec<String> = Vec::new();
-        if conflicting {
-            delta.push(format!(
-                "rebase onto {base_target} and resolve the merge conflicts"
-            ));
-        } else if behind {
-            delta.push(format!("rebase onto the latest {base_target}"));
-        }
-        if changes_requested {
-            delta.push("address all requested changes and review comments".to_owned());
-        }
-        if checks_bad {
-            delta.push("investigate and fix the failing CI checks".to_owned());
-        }
-        if changes_requested {
-            delta.push(
-                "verify build and tests pass locally, push the updated branch, reply to resolved comments, and re-request review"
-                    .to_owned(),
-            );
-        } else {
-            delta.push("verify build and tests pass locally and push the updated branch".to_owned());
-        }
-        format!("Follow up on {repo_ref}: {}.", delta.join(", "))
-    } else {
-        let checkout_step = if !pr.head_branch.is_empty() {
-            format!("check out branch `{}` in this worktree", pr.head_branch)
-        } else {
-            format!("check out PR #{} in this worktree", pr.number)
-        };
-        let mut steps: Vec<String> = vec![checkout_step];
-        if conflicting {
-            steps.push(format!(
-                "rebase onto {base_target} and resolve any merge conflicts cleanly"
-            ));
-        } else if behind {
-            steps.push(format!("rebase onto the latest {base_target}"));
-        }
-        if changes_requested {
-            steps.push("address all requested changes and review comments".to_owned());
-        } else {
-            steps.push(
-                "check for and address any PR review feedback or unresolved comments if present"
-                    .to_owned(),
-            );
-        }
-        if checks_bad {
-            steps.push("investigate and fix all failing CI checks".to_owned());
-        } else {
-            steps.push("fix any failing CI checks if present".to_owned());
-        }
-        if !needs_rebase {
-            steps.push(format!("rebase onto {base_target} if behind or conflicting"));
-        }
-        if changes_requested {
-            steps.push(
-                "verify build and tests pass locally, push the updated branch, reply to resolved review comments, and re-request review from the reviewers who requested changes"
-                    .to_owned(),
-            );
-        } else {
-            steps.push(
-                "verify build and tests pass locally, push the updated branch, and re-request review if changes were previously requested"
-                    .to_owned(),
-            );
-        }
-        format!(
-            "Work on {repo_ref}{url_part} ({branch_info}): {}.",
-            steps.join(", ")
-        )
-    };
-
-    Some(PrSmartAction {
-        label,
-        hint,
-        prompt,
-    })
 }
 
 fn pr_matches_query_in_env(
@@ -1786,7 +1621,6 @@ fn issues_empty(s: &AppState, k: &Kit) -> El {
 fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
     let issue = item.issue;
     let env_id = item.env_id;
-    let can_operate = s.env_can(Some(env_id), "orchestration:operate");
     let c = &k.c;
     let open = s.is_issue_open_in_env(env_id, issue);
     let (_, project) = s.resolved_issue_project_in_env(env_id, issue);
@@ -1799,7 +1633,6 @@ fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
         &issue.key,
         dark,
         open,
-        can_operate,
         &project,
         &rel,
     );
@@ -1807,9 +1640,6 @@ fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
         let pick_env = env_id.to_owned();
         let pick_scope = issue.scope.clone();
         let pick_key = issue.key.clone();
-        let start_env = env_id.to_owned();
-        let start_scope = issue.scope.clone();
-        let start_key = issue.key.clone();
         let mut facts = vec![issue.display_key.clone(), project.clone()];
         match issue.comment_count {
             0 => {}
@@ -1891,32 +1721,6 @@ fn issue_row(s: &AppState, item: EnvIssue<'_>, k: &Kit) -> El {
                     )
                     .child(sub),
             )
-            .child(icon_tooltip(
-                IconButton::new(&ICON_SPARK)
-                    .label("Start thread")
-                    .control_size(ControlSize::Small)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .disabled(!can_operate)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Some((eid, entry)) = s.find_env_issue(
-                            (!start_env.is_empty()).then_some(start_env.as_str()),
-                            &start_scope,
-                            &start_key,
-                        ) {
-                            s.start_issue_thread_in_env(
-                                (!eid.is_empty()).then_some(eid),
-                                &entry,
-                                tx,
-                            );
-                        }
-                    })
-                    .build(k)
-                    .shrink_by(0.0),
-                format!("issue-start/{}/{}", issue.scope, issue.key),
-                issue_view::START_THREAD_HINT,
-                None,
-                Placement::Left,
-            ))
     })
 }
 
