@@ -3729,3 +3729,203 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert!(rt.state.master_feed.focused_row_key.is_none());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collision() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+
+    let mut t_crawler = test_thread(
+        "t-crawler",
+        "proj-t3code",
+        "Market crawler memory optimization",
+    );
+    t_crawler.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/market-svc".to_owned(),
+        number: 4072,
+        url: "https://github.com/acme/market-svc/pull/4072".to_owned(),
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("Market crawler memory optimization".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let mut t_grafana = test_thread("t-grafana", "proj-t3code", "Grafana node rightsizing");
+    t_grafana.settled_override = Some("settled".into());
+    t_grafana.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/infra".to_owned(),
+        number: 4039,
+        url: "https://github.com/acme/infra/pull/4039".to_owned(),
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("Grafana node rightsizing".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let mut t_control = test_thread(
+        "t-control",
+        "proj-t3code",
+        "Master thread as control center",
+    );
+    t_control.settled_override = Some("settled".into());
+
+    state.threads.push(t_crawler);
+    state.threads.push(t_grafana);
+    state.threads.push(t_control);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-pr-4072".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-crawler".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/market-svc".to_owned(),
+            number: 4072,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now_ms - 1_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-pr-4039".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-grafana".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/infra".to_owned(),
+            number: 4039,
+            change: PrFlipKind::Merged,
+        },
+        happened_ms: now_ms - 2_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-settled-control".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-control".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-control".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 3_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    rt.click("master-receipt-toggle/tail");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
+    assert!(rt.duplicate_keys().is_empty());
+
+    let rect_of = |rt: &rune::Runtime<AppState>, key: &str| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing active element `{key}`"))
+            .rect
+    };
+
+    // Left hit areas and right action buttons must never overlap (zero click-through collision).
+    for (left_key, right_key) in [
+        (
+            "master-receipt-peek/tail/ev-pr-4072",
+            "master-receipt-open/tail/ev-pr-4072",
+        ),
+        (
+            "master-receipt-peek/tail/ev-pr-4039",
+            "master-receipt-open/tail/ev-pr-4039",
+        ),
+        (
+            "master-receipt-peek/tail/ev-settled-control",
+            "master-receipt-undo/tail/ev-settled-control",
+        ),
+    ] {
+        let left = rect_of(&rt, left_key);
+        let right = rect_of(&rt, right_key);
+        assert!(
+            left[2] > 100.0 && left[0] + left[2] <= right[0] + 0.5,
+            "`{left_key}` ({left:?}) must stay strictly left of `{right_key}` ({right:?})"
+        );
+    }
+
+    // 1. Clicking the left side of a settled thread row opens/peeks that thread in a Hub Slide-Over Sheet.
+    rt.click("master-receipt-peek/tail/ev-settled-control");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-control"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(
+        rt.state
+            .thread_by_id("t-control")
+            .is_some_and(ThreadShell::is_settled),
+        "peeking a settled thread must not unsettle it"
+    );
+
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 2. Clicking the left side of a merged PR row linked to a thread peeks the associated thread.
+    rt.click("master-receipt-peek/tail/ev-pr-4072");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-crawler"))
+    );
+    assert_eq!(rt.state.master_top_sheet_pr(), None);
+
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 3. Clicking `Open PR` on the right still opens the PR Slide-Over Sheet (no click-through).
+    rt.click("master-receipt-open/tail/ev-pr-4072");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/market-svc#4072"))
+    );
+    assert_eq!(rt.state.master_top_sheet_thread(), None);
+
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 4. Clicking `Undo` on the right unsettles the thread without opening a sheet (no click-through).
+    rt.click("master-receipt-undo/tail/ev-settled-control");
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.state
+            .thread_by_id("t-control")
+            .is_some_and(|t| !t.is_settled()),
+        "Undo must unsettle the thread"
+    );
+    assert!(
+        rt.state.master_feed.sheet_stack.is_empty(),
+        "Undo must not click through to open a thread sheet"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
