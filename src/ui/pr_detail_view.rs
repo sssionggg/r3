@@ -2419,6 +2419,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
             thr.active_pull_requests()
                 .into_iter()
                 .filter(|pr| seen.insert(pr.key().to_ascii_lowercase()))
+                .map(|pr| s.resolved_live_thread_pr(Some(thr), &pr))
                 .collect::<Vec<_>>()
         })
         .filter(|prs| prs.len() > 1)

@@ -13,7 +13,7 @@ use crate::app::{
     AppState, ThreadCardMenu,
 };
 use crate::protocol::{
-    ResolvedThreadPr, ThreadShell, editor_display_label, middle_truncate,
+    PullRequestCheck, ResolvedThreadPr, ThreadShell, editor_display_label, middle_truncate,
 };
 use crate::ui::inspector::BranchPicker;
 use crate::ui::prs_issues_view::eq_folded;
@@ -47,93 +47,62 @@ pub(crate) fn pr_health_visual(
     k: &Kit,
 ) -> (&'static rune::Icon, Color, &'static str) {
     let c = &k.c;
-    let detail = if s.active_pr_view.is_some() || !s.cached_pr_views.is_empty() {
-        let key = pr.key();
-        s.active_pr_view
-            .as_ref()
-            .filter(|v| v.key.eq_ignore_ascii_case(&key))
-            .or_else(|| {
-                s.cached_pr_views.get(&key).or_else(|| {
-                    s.cached_pr_views
-                        .values()
-                        .find(|v| v.key.eq_ignore_ascii_case(&key))
-                })
-            })
-            .and_then(|v| v.detail.as_ref())
-    } else {
-        None
-    };
-    let entry = s.pr_entry_for(&pr.repository, &pr.project_id, pr.number);
-    let link_snap = thread
-        .into_iter()
-        .flat_map(|t| t.pull_requests.iter())
-        .find(|l| {
-            l.number == pr.number
-                && (pr.repository.is_empty()
-                    || l.repository.is_empty()
-                    || l.repository.eq_ignore_ascii_case(&pr.repository))
-        })
-        .and_then(|l| l.snapshot.as_ref());
+    let src = s.resolve_live_thread_pr_sources(thread, pr);
 
-    let state = detail
-        .map(|d| d.state.as_str())
-        .or_else(|| entry.map(|e| e.state.as_str()))
-        .or_else(|| link_snap.and_then(|sn| sn.state.as_deref()))
-        .or(pr.state.as_deref());
-    let is_draft = detail
-        .map(|d| d.is_draft)
-        .or_else(|| entry.map(|e| e.is_draft))
-        .or_else(|| link_snap.and_then(|sn| sn.is_draft))
-        .unwrap_or(pr.is_draft);
-
-    match state {
-        Some("merged") => return (&ICON_PR_MERGED, merged_color(k), "Merged"),
-        Some("closed") => return (&ICON_PR, c.text_faint, "Closed"),
-        _ if is_draft => return (&ICON_PR, c.text_muted, "Draft"),
-        _ => {}
+    if src.state.is_some_and(|st| st.eq_ignore_ascii_case("merged")) {
+        return (&ICON_PR_MERGED, merged_color(k), "Merged");
+    }
+    if src.state.is_some_and(|st| st.eq_ignore_ascii_case("closed")) {
+        return (&ICON_PR, c.text_faint, "Closed");
+    }
+    if src.is_draft {
+        return (&ICON_PR, c.text_muted, "Draft");
     }
 
-    let mergeability = detail
-        .map(|d| d.mergeability.as_str())
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-        .or_else(|| {
-            entry
-                .map(|e| e.mergeability.as_str())
-                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-        })
-        .or_else(|| link_snap.and_then(|sn| sn.mergeability.as_deref()));
-    let detail_checks = detail.and_then(|d| {
-        if d.checks.is_empty() {
-            None
-        } else if d
-            .checks
-            .iter()
-            .any(|ck| matches!(ck.status.as_str(), "failure" | "error" | "cancelled"))
-        {
-            Some("failing")
-        } else if d
-            .checks
-            .iter()
-            .any(|ck| matches!(ck.status.as_str(), "pending" | "queued" | "in_progress"))
-        {
-            Some("pending")
-        } else {
-            Some("passing")
-        }
-    });
-    let checks = detail_checks
-        .or_else(|| entry.and_then(|e| e.checks_state.as_deref()))
-        .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
-        .or(pr.checks_state.as_deref());
-    let review = detail
-        .and_then(|d| d.review_decision.as_deref())
-        .or_else(|| entry.and_then(|e| e.review_decision.as_deref()))
-        .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
-        .or(pr.review_decision.as_deref());
+    let detail = src.detail;
+    let entry = src.entry;
+    let link_snap = src.link_snap;
 
-    let merge_queue = detail
-        .and_then(|d| d.merge_queue.as_ref())
-        .or_else(|| entry.and_then(|e| e.merge_queue.as_deref()));
+    let detail_mergeability = detail
+        .map(|d| d.mergeability.as_str())
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
+    let entry_mergeability = entry
+        .map(|e| e.mergeability.as_str())
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
+    let mergeability = if src.prefer_entry {
+        entry_mergeability.or(detail_mergeability)
+    } else {
+        detail_mergeability.or(entry_mergeability)
+    }
+    .or_else(|| link_snap.and_then(|sn| sn.mergeability.as_deref()));
+
+    let detail_checks = detail.and_then(|d| PullRequestCheck::overall(&d.checks));
+    let entry_checks = entry.and_then(|e| e.checks_state.as_deref());
+    let checks = if src.prefer_entry {
+        entry_checks.or(detail_checks)
+    } else {
+        detail_checks.or(entry_checks)
+    }
+    .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
+    .or(pr.checks_state.as_deref());
+
+    let detail_review = detail.and_then(|d| d.review_decision.as_deref());
+    let entry_review = entry.and_then(|e| e.review_decision.as_deref());
+    let review = if src.prefer_entry {
+        entry_review.or(detail_review)
+    } else {
+        detail_review.or(entry_review)
+    }
+    .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
+    .or(pr.review_decision.as_deref());
+
+    let detail_mq = detail.and_then(|d| d.merge_queue.as_ref());
+    let entry_mq = entry.and_then(|e| e.merge_queue.as_deref());
+    let merge_queue = if src.prefer_entry {
+        entry_mq.or(detail_mq)
+    } else {
+        detail_mq.or(entry_mq)
+    };
     if eq_folded(mergeability, "conflicting") {
         return (&ICON_ALERT_TRIANGLE, c.danger.fg, "Conflicts");
     }
@@ -349,8 +318,25 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
         std::mem::discriminant(&m).hash(&mut vh);
     }
     if let Some(pr) = branch_pr.as_ref() {
-        (1u8, pr.number, pr.repository.as_str(), pr.state.as_deref(), pr.is_draft).hash(&mut vh);
-        let (ic, col, lbl) = pr_health_visual(s, Some(thr), pr, k);
+        let resolved_branch_pr = linked_prs
+            .iter()
+            .find(|p| {
+                p.number == pr.number
+                    && (p.repository.is_empty()
+                        || pr.repository.is_empty()
+                        || p.repository.eq_ignore_ascii_case(&pr.repository))
+            })
+            .cloned()
+            .unwrap_or_else(|| s.resolved_live_thread_pr(Some(thr), pr));
+        (
+            1u8,
+            resolved_branch_pr.number,
+            resolved_branch_pr.repository.as_str(),
+            resolved_branch_pr.state.as_deref(),
+            resolved_branch_pr.is_draft,
+        )
+            .hash(&mut vh);
+        let (ic, col, lbl) = pr_health_visual(s, Some(thr), &resolved_branch_pr, k);
         (ic.name, col.r.to_bits(), col.g.to_bits(), col.b.to_bits(), col.a.to_bits(), lbl)
             .hash(&mut vh);
     } else {
@@ -635,7 +621,7 @@ fn build_thread_workspace_card(
             .iter()
             .find(|p| same_pr(p, &pr))
             .cloned()
-            .unwrap_or(pr);
+            .unwrap_or_else(|| s.resolved_live_thread_pr(Some(thr), &pr));
         let (pr_icon, pr_color, health) = pr_health_visual(s, Some(thr), &pr, k);
         let state = match health {
             "Merged" | "Closed" | "Draft" => health,

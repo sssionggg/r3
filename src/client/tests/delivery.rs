@@ -16,6 +16,7 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "getBranchCommits",
     "searchEntries",
     "pullRequests.list",
+    "pullRequests.summary",
     "pullRequests.detail",
     "pullRequests.activity",
     "pullRequests.runAction",
@@ -1693,4 +1694,71 @@ fn tier3_upstream_rpcs_round_trip() {
         _ => None,
     });
     assert_eq!(wrapped_prompts, 1);
+}
+
+#[test]
+fn pull_request_summary_disables_stale_cache_and_preserves_host_identity_key() {
+    let seen_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_for_srv = Arc::clone(&seen_payloads);
+    let mut client = Client::serve(move |tag, payload, _| {
+        if tag == "pullRequests.summary" {
+            seen_for_srv.lock().unwrap().push(payload.clone());
+            let number = payload["number"].as_u64().unwrap_or(0);
+            let repo = payload["repository"].as_str().unwrap_or("").to_owned();
+            let host = payload["host"].as_str().unwrap_or("github.com").to_owned();
+            return Answer::Succeed(json!({
+                "provider": "github",
+                "projectId": payload["projectId"],
+                "host": host,
+                "repository": repo,
+                "number": number,
+                "title": format!("PR #{number}"),
+                "url": format!("https://{host}/{repo}/pull/{number}"),
+                "state": "merged",
+                "headBranch": "feat",
+                "baseBranch": "main",
+                "updatedAt": "2026-12-30T12:00:00Z"
+            }));
+        }
+        Answer::Succeed(json!({}))
+    });
+
+    client.send(ClientCommand::LoadPullRequestSummary {
+        project_id: "proj-1".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "acme/rtse-api".to_owned(),
+        number: 229,
+    });
+    let (key_gh, state_gh) = client.wait(|ev| match ev {
+        ClientEvent::PullRequestSummaryLoaded { key, summary } if summary.number == 229 => {
+            Some((key.clone(), summary.state.clone()))
+        }
+        _ => None,
+    });
+    assert_eq!(key_gh, "acme/rtse-api#229");
+    assert_eq!(state_gh, "merged");
+
+    client.send(ClientCommand::LoadPullRequestSummary {
+        project_id: "proj-1".to_owned(),
+        host: Some("GHE.CORP.COM".to_owned()),
+        repository: "acme/rtse-api".to_owned(),
+        number: 230,
+    });
+    let key_ghe = client.wait(|ev| match ev {
+        ClientEvent::PullRequestSummaryLoaded { key, summary } if summary.number == 230 => {
+            Some(key.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(key_ghe, "ghe.corp.com/acme/rtse-api#230");
+
+    let payloads = seen_payloads.lock().unwrap();
+    assert_eq!(payloads.len(), 2);
+    for p in payloads.iter() {
+        assert_eq!(
+            p["allowStale"],
+            Value::Bool(false),
+            "pullRequests.summary must send allowStale: false to avoid forever-stale lastGoodSummary: {p}"
+        );
+    }
 }

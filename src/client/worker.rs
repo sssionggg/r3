@@ -301,7 +301,7 @@ fn pr_ref_payload(
     number: u64,
     lowercase_host: bool,
 ) -> (String, Value) {
-    let key = format!("{repository}#{number}");
+    let key = crate::protocol::pr_identity_key(host.as_deref(), &repository, number);
     let mut payload = json!({
         "projectId": project_id,
         "repository": repository,
@@ -3840,8 +3840,13 @@ pub(super) fn worker_loop(
                     repository,
                     number,
                 } => {
-                    let (key, payload) =
+                    let (key, mut payload) =
                         pr_ref_payload(project_id, host, repository, number, true);
+                    // `t3code`'s `pullRequests.summary` returns its TTL-less in-memory
+                    // `lastGoodSummary` forever unless `allowStale: false` is set, which still
+                    // reuses the server's 60 s `PullRequestReadCache` while revalidating after
+                    // expiry.
+                    payload["allowStale"] = Value::Bool(false);
                     call_session_deduped_read(
                         &mut session,
                         ("pr-summary", "pullRequests.summary"),

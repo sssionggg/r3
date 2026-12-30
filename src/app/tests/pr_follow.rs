@@ -360,6 +360,26 @@ fn linked_prs_on_active_thread_poll_summary_and_update_stale_workspace_card() {
         shows_text(&rt, "2 merged · 1 closed"),
         "workspace card must move #550 to closed and protect merged #553 from stale regression"
     );
+    // And the merged PR's visual health badge must ALSO render as Merged (never green Open)
+    // even when a stale "open" list entry arrived.
+    let thr_after = rt.state.thread_by_id("t1").unwrap();
+    let pr_553 = thr_after
+        .active_pull_requests()
+        .into_iter()
+        .find(|p| p.number == 553)
+        .unwrap();
+    let (_, _, lbl_553) =
+        crate::ui::timeline::pr_health_visual(&rt.state, Some(thr_after), &pr_553, &rune_kit::Kit::neutral(true));
+    assert_eq!(lbl_553, "Merged");
+    assert_eq!(
+        rt.state
+            .pull_requests
+            .iter()
+            .find(|p| p.number == 553)
+            .map(|p| p.state.as_str()),
+        Some("merged"),
+        "stale open list entry must not overwrite known-merged PR #553 in pull_requests"
+    );
 
     // Once merged or closed, #553, #550, and #101 are no longer polled even while user is active.
     rt.update(|s, tx| {
@@ -801,5 +821,369 @@ fn connect_palette_filters_issues_and_link_previews_avoid_redundant_github_calls
             .iter()
             .any(|c| matches!(c, ClientCommand::LoadPullRequestPreview { number: 77, .. })),
         "PR already present in pull_requests list must not fire LoadPullRequestPreview"
+    );
+}
+
+#[test]
+fn merged_linked_prs_stay_merged_across_stale_caches_list_and_thread_updates() {
+    use super::harness::{live, runtime, settle, shows_text, test_pr_link, test_thread};
+    use crate::app::{OpenPullRequestView, RightPanelSurfaceKind};
+    use crate::protocol::{
+        ProjectShell, PullRequestDetail, PullRequestEntry, PullRequestListResult,
+        PullRequestStack, PullRequestStackLayer, ThreadPullRequestSnapshot,
+    };
+    use crate::ui::theme::{ICON_PR_MERGED, merged_color};
+    use crate::ui::timeline::pr_health_visual;
+    use rune_kit::Kit;
+
+    let (mut state, sent) = live();
+    state.window_focused = true;
+    state.projects = vec![ProjectShell {
+        id: "p1".to_owned(),
+        title: "rtse-api".to_owned(),
+        ..Default::default()
+    }]
+    .into();
+
+    let make_link = |num: u64, pr_state: &str| {
+        let mut link = test_pr_link("acme/rtse-api", num);
+        link.snapshot = Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some(pr_state.to_owned()),
+            title: Some(format!("refactor(rtse-api): change #{num}")),
+            head_branch: Some(format!("feat/{num}")),
+            base_branch: Some("main".to_owned()),
+            is_draft: Some(false),
+            ..Default::default()
+        }));
+        link
+    };
+
+    // 1. Reproduce the exact workspace-card regression: all 7 linked PRs are merged on the
+    // thread snapshot, while `cached_pr_views` holds stale "open" details for #229/#228 and
+    // `pull_requests` holds a stale "open" list entry for #227.
+    let mut thr = test_thread("t1", "p1", "RTSE refactor");
+    thr.pull_requests = vec![
+        make_link(235, "merged"),
+        make_link(234, "merged"),
+        make_link(229, "merged"),
+        make_link(228, "merged"),
+        make_link(227, "merged"),
+        make_link(226, "merged"),
+        make_link(225, "merged"),
+    ];
+    state.threads = vec![thr].into();
+
+    for num in [229u64, 228u64] {
+        let mut view = OpenPullRequestView::new(
+            "p1".to_owned(),
+            Some("github.com".to_owned()),
+            "acme/rtse-api".to_owned(),
+            num,
+            format!("https://github.com/acme/rtse-api/pull/{num}"),
+        );
+        view.fallback_state = Some("open".to_owned());
+        view.fallback_title = Some(format!("refactor(rtse-api): change #{num}"));
+        view.detail = Some(PullRequestDetail {
+            project_id: "p1".to_owned(),
+            repository: "acme/rtse-api".to_owned(),
+            number: num,
+            title: format!("refactor(rtse-api): change #{num}"),
+            state: "open".to_owned(),
+            updated_at: "2026-12-30T10:00:00Z".to_owned(),
+            ..Default::default()
+        });
+        state.cached_pr_views.insert(view.key.clone(), view);
+    }
+    state.pull_requests = vec![PullRequestEntry {
+        project_id: "p1".to_owned(),
+        host: "github.com".to_owned(),
+        repository: "acme/rtse-api".to_owned(),
+        number: 227,
+        title: "refactor(rtse-api): change #227".to_owned(),
+        url: "https://github.com/acme/rtse-api/pull/227".to_owned(),
+        state: "open".to_owned(),
+        updated_at: "2026-12-30T10:00:00Z".to_owned(),
+        ..Default::default()
+    }]
+    .into();
+
+    state.select_thread("t1".to_owned());
+    state.thread_workspace_card_open = true;
+    let mut rt = runtime(state);
+    settle(&mut rt);
+
+    let k = Kit::neutral(true);
+    let thr_ref = rt.state.thread_by_id("t1").unwrap();
+    for pr in thr_ref.active_pull_requests() {
+        let live_pr = rt.state.resolved_live_thread_pr(Some(thr_ref), &pr);
+        let (ic, col, lbl) = pr_health_visual(&rt.state, Some(thr_ref), &live_pr, &k);
+        assert_eq!(
+            live_pr.state.as_deref(),
+            Some("merged"),
+            "PR #{} must resolve as merged",
+            pr.number
+        );
+        assert!(
+            std::ptr::eq(ic, &ICON_PR_MERGED) && col == merged_color(&k) && lbl == "Merged",
+            "PR #{} must render purple Merged, not {lbl}",
+            pr.number
+        );
+    }
+    // Workspace card accessibility labels confirm #229, #228, #227 render as Merged.
+    for num in [235u64, 234, 229, 228, 227, 226, 225] {
+        assert!(
+            rt.find_by_role("button", &format!("Open PR #{num} (Merged)")).is_ok(),
+            "workspace card row for PR #{num} must render with Merged status"
+        );
+    }
+
+    // 2. A fresh `ThreadUpdated` carrying merged #229/#228/#227 must also propagate "merged" into
+    // stale `cached_pr_views` and `pull_requests` — and a subsequent stale `ThreadUpdated` with
+    // "open" snapshots must NEVER regress merged PRs back to "open".
+    let merged_thr = rt.state.thread_by_id("t1").unwrap().clone();
+    apply(&mut rt, ClientEvent::ThreadUpdated(Box::new(merged_thr)));
+    assert_eq!(
+        rt.state
+            .cached_pr_views
+            .get("acme/rtse-api#229")
+            .and_then(|v| v.detail.as_ref())
+            .map(|d| d.state.as_str()),
+        Some("merged"),
+        "ThreadUpdated with merged snapshot must heal stale cached_pr_views"
+    );
+    assert_eq!(
+        rt.state
+            .pull_requests
+            .iter()
+            .find(|p| p.number == 227)
+            .map(|p| p.state.as_str()),
+        Some("merged"),
+        "ThreadUpdated with merged snapshot must heal stale pull_requests entry"
+    );
+
+    let mut stale_thr = rt.state.thread_by_id("t1").unwrap().clone();
+    for link in &mut stale_thr.pull_requests {
+        if let Some(snap) = link.snapshot.as_deref_mut() {
+            snap.state = Some("open".to_owned());
+        }
+    }
+    apply(&mut rt, ClientEvent::ThreadUpdated(Box::new(stale_thr)));
+    settle(&mut rt);
+    for link in &rt.state.thread_by_id("t1").unwrap().pull_requests {
+        assert_eq!(
+            link.snapshot.as_deref().and_then(|s| s.state.as_deref()),
+            Some("merged"),
+            "stale ThreadUpdated must not regress merged PR #{} back to open",
+            link.number
+        );
+    }
+
+    // 3. `PullRequestsLoaded` carrying merged #240 heals a stale open `cached_pr_views` entry (even
+    // when key casing differs) AND updates right-panel PR tab + workspace card immediately.
+    rt.update(|s, _| {
+        let mut view = OpenPullRequestView::new(
+            "p1".to_owned(),
+            Some("github.com".to_owned()),
+            "Acme/RTSE-API".to_owned(),
+            240,
+            "https://github.com/Acme/RTSE-API/pull/240".to_owned(),
+        );
+        view.fallback_state = Some("open".to_owned());
+        view.fallback_title = Some("feat: PR 240".to_owned());
+        view.detail = Some(PullRequestDetail {
+            project_id: "p1".to_owned(),
+            repository: "Acme/RTSE-API".to_owned(),
+            number: 240,
+            title: "feat: PR 240".to_owned(),
+            state: "open".to_owned(),
+            updated_at: "2026-12-30T10:00:00Z".to_owned(),
+            ..Default::default()
+        });
+        s.cached_pr_views.insert(view.key.clone(), view);
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "t1") {
+            t.pull_requests.push(make_link(240, "open"));
+        }
+    });
+    settle(&mut rt);
+    assert!(shows_text(&rt, "1 open · 7 merged"));
+
+    // Open #240 in the right panel (reusing the mixed-case cached view via case-insensitive lookup).
+    rt.update(|s, _| {
+        let open_240 = s
+            .thread_by_id("t1")
+            .unwrap()
+            .active_pull_requests()
+            .into_iter()
+            .find(|p| p.number == 240)
+            .unwrap();
+        s.open_thread_pr(Some("t1".to_owned()), open_240);
+    });
+    settle(&mut rt);
+
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestsLoaded {
+            result: PullRequestListResult {
+                entries: vec![PullRequestEntry {
+                    project_id: "p1".to_owned(),
+                    host: "github.com".to_owned(),
+                    repository: "acme/rtse-api".to_owned(),
+                    number: 240,
+                    title: "feat: PR 240".to_owned(),
+                    url: "https://github.com/acme/rtse-api/pull/240".to_owned(),
+                    state: "merged".to_owned(),
+                    updated_at: "2026-12-30T11:00:00Z".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            merge: true,
+            refresh_epoch: 0,
+            next_page: None,
+        },
+    );
+    settle(&mut rt);
+
+    assert!(
+        rt.state
+            .active_pr_view
+            .as_ref()
+            .filter(|v| v.number == 240)
+            .or_else(|| rt.state.cached_pr_views.values().find(|v| v.number == 240))
+            .is_some_and(|v| {
+                v.invalidated
+                    && v.detail
+                        .as_ref()
+                        .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"))
+            }),
+        "PullRequestsLoaded must sync merged state and invalidate cached view case-insensitively"
+    );
+    assert!(
+        rt.state
+            .active_right_panel()
+            .is_some_and(|p| p.surfaces.iter().any(|s| matches!(
+                &s.kind,
+                RightPanelSurfaceKind::PullRequest(pr) if pr.number == 240
+            )))
+    );
+
+    // 4. Merging a PR stack via `finish_pr_action` marks all merged stack layers across
+    // `cached_pr_views`, `pull_requests`, and `thread.pull_requests`.
+    rt.update(|s, _| {
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "t1") {
+            t.pull_requests.push(make_link(250, "open"));
+            t.pull_requests.push(make_link(251, "open"));
+        }
+        let mut lower = OpenPullRequestView::new(
+            "p1".to_owned(),
+            Some("github.com".to_owned()),
+            "acme/rtse-api".to_owned(),
+            250,
+            "https://github.com/acme/rtse-api/pull/250".to_owned(),
+        );
+        lower.fallback_state = Some("open".to_owned());
+        lower.fallback_title = Some("stack lower".to_owned());
+        lower.detail = Some(PullRequestDetail {
+            project_id: "p1".to_owned(),
+            repository: "acme/rtse-api".to_owned(),
+            number: 250,
+            state: "open".to_owned(),
+            ..Default::default()
+        });
+        s.cached_pr_views.insert(lower.key.clone(), lower);
+
+        let mut upper = OpenPullRequestView::new(
+            "p1".to_owned(),
+            Some("github.com".to_owned()),
+            "acme/rtse-api".to_owned(),
+            251,
+            "https://github.com/acme/rtse-api/pull/251".to_owned(),
+        );
+        upper.fallback_state = Some("open".to_owned());
+        upper.fallback_title = Some("stack upper".to_owned());
+        upper.detail = Some(PullRequestDetail {
+            project_id: "p1".to_owned(),
+            repository: "acme/rtse-api".to_owned(),
+            number: 251,
+            state: "open".to_owned(),
+            ..Default::default()
+        });
+        upper.stack = Some(PullRequestStack {
+            id: "stack-1".to_owned(),
+            number: 1,
+            url: String::new(),
+            base: "main".to_owned(),
+            layers: vec![
+                PullRequestStackLayer {
+                    number: 250,
+                    title: Some("stack lower".to_owned()),
+                    is_draft: Some(false),
+                    head_sha: None,
+                    head_branch: "feat/250".to_owned(),
+                    state: "open".to_owned(),
+                },
+                PullRequestStackLayer {
+                    number: 251,
+                    title: Some("stack upper".to_owned()),
+                    is_draft: Some(false),
+                    head_sha: None,
+                    head_branch: "feat/251".to_owned(),
+                    state: "open".to_owned(),
+                },
+            ],
+        });
+        upper.action_busy = Some("merge".to_owned());
+        s.active_pr_view = Some(upper);
+    });
+    apply(
+        &mut rt,
+        ClientEvent::PullRequestActionDone {
+            key: "acme/rtse-api#251".to_owned(),
+            message: "Merged PR #251".to_owned(),
+            summary: None,
+            merge: None,
+        },
+    );
+    settle(&mut rt);
+
+    for num in [250u64, 251u64] {
+        let link = rt
+            .state
+            .thread_by_id("t1")
+            .unwrap()
+            .pull_requests
+            .iter()
+            .find(|l| l.number == num)
+            .unwrap();
+        assert_eq!(
+            link.snapshot.as_deref().and_then(|s| s.state.as_deref()),
+            Some("merged"),
+            "stack merge must sync merged state to thread link #{num}"
+        );
+    }
+    assert_eq!(
+        rt.state
+            .cached_pr_views
+            .get("acme/rtse-api#250")
+            .and_then(|v| v.detail.as_ref())
+            .map(|d| d.state.as_str()),
+        Some("merged"),
+        "stack merge must sync merged state to cached lower stack PR #250"
+    );
+
+    // 5. Opening the workspace card refreshes stale open linked PRs via `LoadPullRequestSummary`.
+    commands(&sent);
+    rt.update(|s, _| {
+        s.thread_workspace_card_open = false;
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "t1") {
+            t.pull_requests.push(make_link(260, "open"));
+        }
+        s.toggle_thread_workspace_card();
+    });
+    assert!(
+        commands(&sent)
+            .iter()
+            .any(|c| matches!(c, ClientCommand::LoadPullRequestSummary { number: 260, .. })),
+        "opening the workspace card must refresh stale open linked PR #260"
     );
 }

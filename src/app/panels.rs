@@ -2561,6 +2561,38 @@ impl AppState {
                             && merged_numbers.contains(&entry.number))
                     {
                         entry.state = "merged".to_owned();
+                        entry.is_draft = false;
+                        entry.auto_merge_enabled = Some(false);
+                        entry.auto_merge_method = None;
+                        entry.merge_queue = None;
+                    }
+                }
+                if !merged_repo.is_empty() && !merged_numbers.is_empty() {
+                    for view in self.cached_pr_views.values_mut() {
+                        if view.repository.eq_ignore_ascii_case(&merged_repo)
+                            && merged_numbers.contains(&view.number)
+                        {
+                            view.fallback_state = Some("merged".to_owned());
+                            view.invalidated = true;
+                            if let Some(detail) = view.detail.as_mut() {
+                                detail.state = "merged".to_owned();
+                                detail.is_draft = false;
+                                detail.auto_merge_enabled = Some(false);
+                                detail.auto_merge_method = None;
+                                detail.merge_queue = None;
+                            }
+                        }
+                    }
+                    for thr in self.threads.iter_mut().chain(&mut self.archived_threads) {
+                        for link in &mut thr.pull_requests {
+                            if link.repository.eq_ignore_ascii_case(&merged_repo)
+                                && merged_numbers.contains(&link.number)
+                            {
+                                let snap = link.snapshot.get_or_insert_with(Default::default);
+                                snap.state = Some("merged".to_owned());
+                                snap.is_draft = Some(false);
+                            }
+                        }
                     }
                 }
                 for server in self.other_servers.list_mut() {
@@ -2571,6 +2603,42 @@ impl AppState {
                                 && merged_numbers.contains(&entry.number))
                         {
                             entry.state = "merged".to_owned();
+                            entry.is_draft = false;
+                            entry.auto_merge_enabled = Some(false);
+                            entry.auto_merge_method = None;
+                            entry.merge_queue = None;
+                        }
+                    }
+                    if !merged_repo.is_empty() && !merged_numbers.is_empty() {
+                        for view in server.live.cached_pr_views.values_mut() {
+                            if view.repository.eq_ignore_ascii_case(&merged_repo)
+                                && merged_numbers.contains(&view.number)
+                            {
+                                view.fallback_state = Some("merged".to_owned());
+                                view.invalidated = true;
+                                if let Some(detail) = view.detail.as_mut() {
+                                    detail.state = "merged".to_owned();
+                                    detail.is_draft = false;
+                                    detail.auto_merge_enabled = Some(false);
+                                    detail.auto_merge_method = None;
+                                    detail.merge_queue = None;
+                                }
+                            }
+                        }
+                        for thr in server
+                            .threads
+                            .iter_mut()
+                            .chain(&mut server.live.archived_threads)
+                        {
+                            for link in &mut thr.pull_requests {
+                                if link.repository.eq_ignore_ascii_case(&merged_repo)
+                                    && merged_numbers.contains(&link.number)
+                                {
+                                    let snap = link.snapshot.get_or_insert_with(Default::default);
+                                    snap.state = Some("merged".to_owned());
+                                    snap.is_draft = Some(false);
+                                }
+                            }
                         }
                     }
                 }
@@ -2656,10 +2724,40 @@ impl AppState {
             }
             "close" | "reopen-pr" => {
                 let state = if verb == "close" { "closed" } else { "open" };
+                let repo_num = self
+                    .pr_view(key)
+                    .map(|v| (v.repository.clone(), v.number));
                 if let Some(view) = self.pr_view_mut(key) {
                     view.fallback_state = Some(state.to_owned());
                 }
                 self.mutate_pr_records(key, None, |pr| *pr.state = state.to_owned());
+                if let Some((repo, num)) = repo_num
+                    && !repo.is_empty()
+                    && num > 0
+                {
+                    let update_threads = |threads: &mut [ThreadShell], archived: &mut [ThreadShell]| {
+                        for thr in threads.iter_mut().chain(archived.iter_mut()) {
+                            for link in &mut thr.pull_requests {
+                                if link.number == num
+                                    && link.repository.eq_ignore_ascii_case(&repo)
+                                {
+                                    let snap = link.snapshot.get_or_insert_with(Default::default);
+                                    if !snap
+                                        .state
+                                        .as_deref()
+                                        .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                                    {
+                                        snap.state = Some(state.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    update_threads(&mut self.threads, &mut self.archived_threads);
+                    for server in self.other_servers.list_mut() {
+                        update_threads(&mut server.threads, &mut server.live.archived_threads);
+                    }
+                }
             }
             _ => {}
         }
@@ -2735,6 +2833,14 @@ impl AppState {
         self.mutate_pr_records(key, Some((&sum.repository, sum.number)), |pr| {
             pr.apply_summary(sum);
         });
+        super::events::sync_pr_entry_to_threads(&mut self.threads, &mut self.archived_threads, sum);
+        for server in self.other_servers.list_mut() {
+            super::events::sync_pr_entry_to_threads(
+                &mut server.threads,
+                &mut server.live.archived_threads,
+                sum,
+            );
+        }
         if (sum.merge_queue.is_some() || sum.auto_merge_enabled == Some(true))
             && self.pr_confirm_merge.as_ref().is_some_and(|c| c.key == key)
         {
@@ -2750,7 +2856,17 @@ impl AppState {
         const MAX_HEAVY_CACHED_PR_VIEWS: usize = 6;
 
         let key = view.key.clone();
-        self.cached_pr_view_order.retain(|k| k != &key);
+        // Remove any case-variant duplicate so stale entries under different repo casing can't linger.
+        if !self.cached_pr_views.contains_key(&key)
+            && let Some(dup_key) = self
+                .cached_pr_views
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&key))
+                .cloned()
+        {
+            self.cached_pr_views.remove(&dup_key);
+        }
+        self.cached_pr_view_order.retain(|k| !k.eq_ignore_ascii_case(&key));
         self.cached_pr_view_order.push_back(key.clone());
         self.cached_pr_views.insert(key, view);
 
@@ -2771,8 +2887,17 @@ impl AppState {
     }
 
     pub(super) fn take_cached_pr_view(&mut self, key: &str) -> Option<OpenPullRequestView> {
-        self.cached_pr_view_order.retain(|k| k != key);
-        self.cached_pr_views.remove(key)
+        let actual_key = if self.cached_pr_views.contains_key(key) {
+            Some(key.to_owned())
+        } else {
+            self.cached_pr_views
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(key))
+                .cloned()
+        }?;
+        self.cached_pr_view_order
+            .retain(|k| !k.eq_ignore_ascii_case(&actual_key));
+        self.cached_pr_views.remove(&actual_key)
     }
 
     /// Forgets the pull requests of a server that was left, with the replies written to them.
@@ -5465,6 +5590,7 @@ impl AppState {
                 self.rebuild_diff_state();
             }
             self.refresh_vcs();
+            self.refresh_active_thread_linked_prs(Instant::now());
         } else {
             self.thread_card_menu = None;
         }

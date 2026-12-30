@@ -110,7 +110,11 @@ pub fn mount_pr_hover_card(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         meta = meta.child(meta_row(badge, model_display));
     }
 
-    let mut prs = thread.active_pull_requests();
+    let mut prs: Vec<_> = thread
+        .active_pull_requests()
+        .into_iter()
+        .map(|pr| s.resolved_live_thread_pr(Some(thread), &pr))
+        .collect();
     let mut body = col().w_full().gap(4.0).child(meta);
 
     if !prs.is_empty() {

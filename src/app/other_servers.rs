@@ -51,6 +51,11 @@ pub(super) fn merge_shell_threads(
     draft_threads: &mut HashSet<String>,
     in_flight_launches: &HashMap<String, InFlightLaunch>,
 ) -> Vec<ThreadShell> {
+    for slot in &mut incoming {
+        if let Some(prev) = existing.iter().find(|t| t.id == slot.id) {
+            super::events::preserve_merged_pr_links(&prev.pull_requests, &mut slot.pull_requests);
+        }
+    }
     let preserved_drafts: Vec<ThreadShell> = existing
         .iter()
         .filter(|t| draft_threads.contains(&t.id) || in_flight_launches.contains_key(&t.id))
@@ -881,6 +886,12 @@ impl AppState {
                 let mut batch_error: Option<String> = None;
                 let mut list_non_empty = false;
                 let mut keep_rate_limit = false;
+                let mut synced_entries_out: Vec<crate::protocol::PullRequestEntry> = Vec::new();
+                let sync_views = self.active_pr_view.is_some()
+                    || !self.cached_pr_views.is_empty()
+                    || self.other_servers.get(id).is_some_and(|s| {
+                        s.live.active_pr_view.is_some() || !s.live.cached_pr_views.is_empty()
+                    });
                 if let Some(server) = self.other_servers.get_mut(id) {
                     server.live.prs_loaded_once = true;
                     keep_rate_limit = refresh_epoch > 0
@@ -904,38 +915,82 @@ impl AppState {
                     }
                     let in_active_epoch =
                         refresh_epoch > 0 && refresh_epoch == server.live.pr_refresh_epoch;
+                    let known_merged_in_threads = super::events::collect_merged_thread_pr_keys(
+                        &server.threads,
+                        &server.live.archived_threads,
+                    );
+                    let mut synced_entries: Vec<crate::protocol::PullRequestEntry> = Vec::new();
                     if !merge && refresh_epoch == 0 {
+                        let prior_entries = std::mem::take(&mut server.live.pull_requests);
                         let mut deduped = Vec::with_capacity(res.entries.len());
                         let mut seen: HashSet<(String, u64, String)> = HashSet::new();
-                        for incoming in res.entries {
+                        for mut incoming in res.entries {
                             let key = (
                                 incoming.repository.to_ascii_lowercase(),
                                 incoming.number,
                                 incoming.project_id.clone(),
                             );
                             if seen.insert(key) {
+                                let prev_merged = prior_entries.iter().any(|e| {
+                                    e.number == incoming.number
+                                        && e.repository.eq_ignore_ascii_case(&incoming.repository)
+                                        && e.state.eq_ignore_ascii_case("merged")
+                                }) || (!incoming.repository.is_empty()
+                                    && known_merged_in_threads.contains(&(
+                                        incoming.repository.to_ascii_lowercase(),
+                                        incoming.number,
+                                    )));
+                                if prev_merged && !incoming.state.eq_ignore_ascii_case("merged") {
+                                    incoming.state = "merged".to_owned();
+                                    incoming.is_draft = false;
+                                    incoming.auto_merge_enabled = Some(false);
+                                    incoming.auto_merge_method = None;
+                                    incoming.merge_queue = None;
+                                }
                                 super::events::sync_pr_entry_to_threads(
                                     &mut server.threads,
                                     &mut server.live.archived_threads,
                                     &incoming,
                                 );
+                                if sync_views {
+                                    synced_entries.push(incoming.clone());
+                                }
                                 deduped.push(incoming);
                             }
                         }
                         server.live.pull_requests = deduped.into();
                     } else {
-                        for incoming in res.entries {
+                        for mut incoming in res.entries {
                             if in_active_epoch {
                                 server.live.pr_refresh_seen_keys.insert((
                                     incoming.repository.to_ascii_lowercase(),
                                     incoming.number,
                                 ));
                             }
+                            let prev_merged = server.live.pull_requests.iter().any(|e| {
+                                e.number == incoming.number
+                                    && e.repository.eq_ignore_ascii_case(&incoming.repository)
+                                    && e.state.eq_ignore_ascii_case("merged")
+                            }) || (!incoming.repository.is_empty()
+                                && known_merged_in_threads.contains(&(
+                                    incoming.repository.to_ascii_lowercase(),
+                                    incoming.number,
+                                )));
+                            if prev_merged && !incoming.state.eq_ignore_ascii_case("merged") {
+                                incoming.state = "merged".to_owned();
+                                incoming.is_draft = false;
+                                incoming.auto_merge_enabled = Some(false);
+                                incoming.auto_merge_method = None;
+                                incoming.merge_queue = None;
+                            }
                             super::events::sync_pr_entry_to_threads(
                                 &mut server.threads,
                                 &mut server.live.archived_threads,
                                 &incoming,
                             );
+                            if sync_views {
+                                synced_entries.push(incoming.clone());
+                            }
                             super::upsert_by(&mut *server.live.pull_requests, incoming, |a, b| {
                                 a.number == b.number
                                     && a.repository.eq_ignore_ascii_case(&b.repository)
@@ -984,6 +1039,11 @@ impl AppState {
                     {
                         bridge.send(*next);
                     }
+                    synced_entries_out = synced_entries;
+                }
+                for entry in &synced_entries_out {
+                    let entry_key = entry.key();
+                    self.sync_pr_entry_to_view(Some(id), &entry_key, entry);
                 }
                 if !keep_rate_limit {
                     self.clear_pr_rate_limit(Some(id));
@@ -2252,8 +2312,14 @@ impl AppState {
                     && server.live.pull_requests.is_empty();
                 None
             }
-            ClientEvent::ThreadUpdated(thread) => {
+            ClientEvent::ThreadUpdated(mut thread) => {
                 let thread_id = thread.id.clone();
+                if let Some(prev) = server.threads.iter().find(|t| t.id == thread_id) {
+                    super::events::preserve_merged_pr_links(
+                        &prev.pull_requests,
+                        &mut thread.pull_requests,
+                    );
+                }
                 if thread.is_archived() || thread.deleted_at.is_some() {
                     server.threads.retain(|t| t.id != thread_id);
                 } else {
@@ -2263,7 +2329,17 @@ impl AppState {
             }
             ClientEvent::ThreadPatched { thread_id, patch } => {
                 if let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) {
+                    let prev_prs = patch
+                        .get("pullRequests")
+                        .is_some()
+                        .then(|| thread.pull_requests.clone());
                     thread.apply_patch(&patch);
+                    if let Some(prev_prs) = prev_prs {
+                        super::events::preserve_merged_pr_links(
+                            &prev_prs,
+                            &mut thread.pull_requests,
+                        );
+                    }
                 }
                 server.threads.retain(|t| !t.is_archived() && t.deleted_at.is_none());
                 Some(thread_id)

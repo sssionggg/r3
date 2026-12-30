@@ -1757,6 +1757,7 @@ impl AppState {
                 );
                 self.projects = snap.projects.into();
                 self.threads = merged_threads.into();
+                self.reconcile_threads_with_live_prs();
                 for (tid, is_side) in newly_done {
                     self.finish_run(tid, is_side);
                 }
@@ -1908,10 +1909,13 @@ impl AppState {
                             thread.lineage = prev.lineage.clone();
                         }
                     }
+                    preserve_merged_pr_links(&prev.pull_requests, &mut thread.pull_requests);
                     prev.is_working_or_waiting()
                 } else {
                     false
                 };
+                self.apply_known_merged_prs_to_links(&mut thread.pull_requests);
+                self.propagate_merged_thread_pr_links(&thread.pull_requests);
                 let now_done =
                     self.reconcile_thread_runtime_update(&mut thread, was_active, false, None);
                 self.clear_pending_worktree_if_resolved(&thread);
@@ -1939,8 +1943,17 @@ impl AppState {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == thread_id) {
                     let mut slot = std::mem::take(&mut self.threads[idx]);
                     prev_branch = slot.branch.clone();
+                    let prev_prs = patch
+                        .get("pullRequests")
+                        .is_some()
+                        .then(|| slot.pull_requests.clone());
                     let was_active = slot.is_working_or_waiting();
                     slot.apply_patch(&patch);
+                    if let Some(prev_prs) = prev_prs {
+                        preserve_merged_pr_links(&prev_prs, &mut slot.pull_requests);
+                        self.apply_known_merged_prs_to_links(&mut slot.pull_requests);
+                        self.propagate_merged_thread_pr_links(&slot.pull_requests);
+                    }
                     let patch_omitted_completed = patch
                         .get("latestRunCompletedAt")
                         .and_then(|v| v.as_str())
@@ -1960,7 +1973,14 @@ impl AppState {
                     .iter_mut()
                     .find(|t| t.id == thread_id)
                 {
+                    let prev_prs = patch
+                        .get("pullRequests")
+                        .is_some()
+                        .then(|| slot.pull_requests.clone());
                     slot.apply_patch(&patch);
+                    if let Some(prev_prs) = prev_prs {
+                        preserve_merged_pr_links(&prev_prs, &mut slot.pull_requests);
+                    }
                 }
                 self.sync_selected_branch_rename(
                     &thread_id,
@@ -3422,6 +3442,10 @@ impl AppState {
                     self.pr_refresh_expected_batches =
                         self.pr_refresh_expected_batches.saturating_add(1);
                 }
+                let known_merged_in_threads =
+                    collect_merged_thread_pr_keys(&self.threads, &self.archived_threads);
+                let mut synced_entries: Vec<PullRequestEntry> = Vec::new();
+                let sync_views = self.active_pr_view.is_some() || !self.cached_pr_views.is_empty();
                 if !merge && refresh_epoch == 0 {
                     let prior_entries = std::mem::take(&mut self.pull_requests);
                     let mut deduped = Vec::with_capacity(res.entries.len());
@@ -3440,12 +3464,19 @@ impl AppState {
                                         || e.project_id.is_empty()
                                         || incoming.project_id.is_empty())
                             });
-                            self.reconcile_incoming_pr_list_entry(existing, &mut incoming);
+                            self.reconcile_incoming_pr_list_entry(
+                                existing,
+                                &known_merged_in_threads,
+                                &mut incoming,
+                            );
                             sync_pr_entry_to_threads(
                                 &mut self.threads,
                                 &mut self.archived_threads,
                                 &incoming,
                             );
+                            if sync_views {
+                                synced_entries.push(incoming.clone());
+                            }
                             deduped.push(incoming);
                         }
                     }
@@ -3473,6 +3504,7 @@ impl AppState {
                         let existing_clone = existing_idx.map(|i| self.pull_requests[i].clone());
                         self.reconcile_incoming_pr_list_entry(
                             existing_clone.as_ref(),
+                            &known_merged_in_threads,
                             &mut incoming,
                         );
                         sync_pr_entry_to_threads(
@@ -3480,6 +3512,9 @@ impl AppState {
                             &mut self.archived_threads,
                             &incoming,
                         );
+                        if sync_views {
+                            synced_entries.push(incoming.clone());
+                        }
                         if let Some(idx) = existing_idx {
                             self.pull_requests[idx] = incoming;
                         } else {
@@ -3487,6 +3522,10 @@ impl AppState {
                         }
                     }
                     self.settle_pr_batch(refresh_epoch);
+                }
+                for entry in &synced_entries {
+                    let entry_key = entry.key();
+                    self.sync_pr_entry_to_view(None, &entry_key, entry);
                 }
                 if let Some(next) = follow_next {
                     self.send_live(*next);
@@ -3834,24 +3873,46 @@ impl AppState {
     fn reconcile_incoming_pr_list_entry(
         &self,
         existing: Option<&PullRequestEntry>,
+        known_merged_in_threads: &HashSet<(String, u64)>,
         incoming: &mut PullRequestEntry,
     ) {
         let key = incoming.key();
         let cached_detail = self
             .active_pr_view
             .as_ref()
-            .filter(|v| v.key.eq_ignore_ascii_case(&key))
+            .filter(|v| {
+                self.is_focused_env(v.environment_id.as_deref())
+                    && v.key.eq_ignore_ascii_case(&key)
+            })
             .and_then(|v| v.detail.as_ref())
             .or_else(|| {
                 self.cached_pr_views
                     .get(&key)
+                    .filter(|v| self.is_focused_env(v.environment_id.as_deref()))
                     .or_else(|| {
-                        self.cached_pr_views
-                            .values()
-                            .find(|v| v.key.eq_ignore_ascii_case(&key))
+                        self.cached_pr_views.values().find(|v| {
+                            self.is_focused_env(v.environment_id.as_deref())
+                                && v.key.eq_ignore_ascii_case(&key)
+                        })
                     })
                     .and_then(|v| v.detail.as_ref())
             });
+
+        if !incoming.state.eq_ignore_ascii_case("merged") {
+            let merged_in_detail = cached_detail
+                .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"));
+            let merged_in_threads = !incoming.repository.is_empty()
+                && known_merged_in_threads
+                    .contains(&(incoming.repository.to_ascii_lowercase(), incoming.number));
+            if merged_in_detail || merged_in_threads {
+                incoming.state = "merged".to_owned();
+                incoming.is_draft = false;
+                incoming.merge_queue = None;
+                incoming.auto_merge_enabled = Some(false);
+                incoming.auto_merge_method = None;
+                return;
+            }
+        }
 
         if let Some(prev) = existing
             && is_stale_pr_update(&prev.state, &prev.updated_at, &incoming.state, &incoming.updated_at)
@@ -4058,51 +4119,285 @@ impl AppState {
                 &summary,
             );
         }
-        if let Some(view) = self.pr_view_for_env_mut(env_id, &key)
-            && !summary.state.is_empty()
-        {
-            let stale = view.detail.as_ref().is_some_and(|old| {
-                is_stale_pr_update(&old.state, &old.updated_at, &summary.state, &summary.updated_at)
-            });
-            if !stale {
-                view.fallback_state = Some(summary.state.clone());
-                if !summary.title.is_empty() {
-                    view.fallback_title = Some(summary.title.clone());
+        self.sync_pr_entry_to_view(env_id, &key, &summary);
+        let summary_key = summary.key();
+        if !summary_key.eq_ignore_ascii_case(&key) {
+            self.sync_pr_entry_to_view(env_id, &summary_key, &summary);
+        }
+        if self.active_pr_view.as_ref().is_some_and(|v| {
+            v.key.eq_ignore_ascii_case(&key) || v.key.eq_ignore_ascii_case(&summary_key)
+        }) {
+            self.reconcile_pr_merge_ui();
+        }
+    }
+
+    pub(super) fn sync_pr_entry_to_view(
+        &mut self,
+        env_id: Option<&str>,
+        key: &str,
+        summary: &PullRequestEntry,
+    ) {
+        if summary.state.is_empty() {
+            return;
+        }
+        let Some(view) = self.pr_view_for_env_mut(env_id, key) else {
+            return;
+        };
+        let stale = view.detail.as_ref().is_some_and(|old| {
+            is_stale_pr_update(&old.state, &old.updated_at, &summary.state, &summary.updated_at)
+        });
+        if stale {
+            return;
+        }
+        let state_changed = view
+            .detail
+            .as_ref()
+            .is_some_and(|d| !d.state.eq_ignore_ascii_case(&summary.state))
+            || view
+                .fallback_state
+                .as_deref()
+                .is_some_and(|st| !st.eq_ignore_ascii_case(&summary.state));
+        if state_changed {
+            view.invalidated = true;
+        }
+        view.fallback_state = Some(summary.state.clone());
+        if !summary.title.is_empty() {
+            view.fallback_title = Some(summary.title.clone());
+        }
+        if let Some(d) = view.detail.as_mut() {
+            d.state = summary.state.clone();
+            d.is_draft = summary.is_draft;
+            if !summary.title.is_empty() {
+                d.title = summary.title.clone();
+            }
+            if summary.review_decision.is_some() || !summary.state.eq_ignore_ascii_case("open") {
+                d.review_decision = summary.review_decision.clone();
+            }
+            if !summary.mergeability.is_empty()
+                && (!summary.mergeability.eq_ignore_ascii_case("unknown")
+                    || d.mergeability.is_empty())
+            {
+                d.mergeability = summary.mergeability.clone();
+            }
+            if summary.state.eq_ignore_ascii_case("open") {
+                if summary.auto_merge_enabled.is_some() {
+                    d.auto_merge_enabled = summary.auto_merge_enabled;
                 }
-                if let Some(d) = view.detail.as_mut() {
-                    d.state = summary.state.clone();
-                    d.is_draft = summary.is_draft;
-                    if !summary.title.is_empty() {
-                        d.title = summary.title.clone();
-                    }
-                    d.review_decision = summary.review_decision.clone();
-                    if !summary.mergeability.is_empty()
-                        && (!summary.mergeability.eq_ignore_ascii_case("unknown")
-                            || d.mergeability.is_empty())
-                    {
-                        d.mergeability = summary.mergeability.clone();
-                    }
-                    if summary.state.eq_ignore_ascii_case("open") {
-                        if summary.auto_merge_enabled.is_some() {
-                            d.auto_merge_enabled = summary.auto_merge_enabled;
-                        }
-                        if summary.auto_merge_method.is_some() {
-                            d.auto_merge_method = summary.auto_merge_method.clone();
-                        }
-                        d.merge_queue = summary.merge_queue.as_deref().cloned();
-                    } else {
-                        d.auto_merge_enabled = Some(false);
-                        d.auto_merge_method = None;
-                        d.merge_queue = None;
-                    }
-                    if !summary.updated_at.is_empty() {
-                        d.updated_at = summary.updated_at.clone();
-                    }
+                if summary.auto_merge_method.is_some() {
+                    d.auto_merge_method = summary.auto_merge_method.clone();
+                }
+                if summary.merge_queue.is_some() {
+                    d.merge_queue = summary.merge_queue.as_deref().cloned();
+                }
+            } else {
+                d.auto_merge_enabled = Some(false);
+                d.auto_merge_method = None;
+                d.merge_queue = None;
+            }
+            if !summary.updated_at.is_empty() {
+                d.updated_at = summary.updated_at.clone();
+            }
+        }
+    }
+
+    fn apply_known_merged_prs_to_links(&self, links: &mut [crate::protocol::ThreadPullRequestLink]) {
+        for link in links {
+            if link.number == 0 || link.repository.is_empty() {
+                continue;
+            }
+            if link
+                .snapshot
+                .as_deref()
+                .and_then(|s| s.state.as_deref())
+                .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+            {
+                continue;
+            }
+            let merged_in_list = self
+                .pr_entry_for(&link.repository, "", link.number)
+                .is_some_and(|e| e.state.eq_ignore_ascii_case("merged"));
+            let merged_in_view = !merged_in_list
+                && (self.active_pr_view.is_some() || !self.cached_pr_views.is_empty())
+                && {
+                    let is_merged_view = |v: &OpenPullRequestView| {
+                        self.is_focused_env(v.environment_id.as_deref())
+                            && v.number == link.number
+                            && v.repository.eq_ignore_ascii_case(&link.repository)
+                            && (v
+                                .detail
+                                .as_ref()
+                                .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"))
+                                || v.fallback_state
+                                    .as_deref()
+                                    .is_some_and(|st| st.eq_ignore_ascii_case("merged")))
+                    };
+                    self.active_pr_view.as_ref().is_some_and(is_merged_view)
+                        || self.cached_pr_views.values().any(is_merged_view)
+                };
+            if merged_in_list || merged_in_view {
+                let snap = link.snapshot.get_or_insert_with(Default::default);
+                snap.state = Some("merged".to_owned());
+                snap.is_draft = Some(false);
+            }
+        }
+    }
+
+    fn propagate_merged_thread_pr_links(&mut self, links: &[crate::protocol::ThreadPullRequestLink]) {
+        let mut merged: Vec<(String, u64)> = Vec::new();
+        for link in links {
+            if link.number == 0 || link.repository.is_empty() {
+                continue;
+            }
+            if link
+                .snapshot
+                .as_deref()
+                .and_then(|s| s.state.as_deref())
+                .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+            {
+                merged.push((link.repository.to_ascii_lowercase(), link.number));
+            }
+        }
+        if merged.is_empty() {
+            return;
+        }
+        let needs_list_update = self.pull_requests.iter().any(|e| {
+            !e.state.eq_ignore_ascii_case("merged")
+                && merged
+                    .iter()
+                    .any(|(r, n)| e.number == *n && e.repository.eq_ignore_ascii_case(r))
+        });
+        if needs_list_update {
+            for e in &mut self.pull_requests {
+                if !e.state.eq_ignore_ascii_case("merged")
+                    && merged
+                        .iter()
+                        .any(|(r, n)| e.number == *n && e.repository.eq_ignore_ascii_case(r))
+                {
+                    e.state = "merged".to_owned();
+                    e.is_draft = false;
+                    e.auto_merge_enabled = Some(false);
+                    e.auto_merge_method = None;
+                    e.merge_queue = None;
                 }
             }
         }
-        if self.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
-            self.reconcile_pr_merge_ui();
+        let focused_id = self.environment.environment_id.clone();
+        let mark_view_merged = |v: &mut OpenPullRequestView| {
+            let is_focused = match v.environment_id.as_deref() {
+                None | Some("") => true,
+                Some(eid) => eid == focused_id,
+            };
+            if !is_focused {
+                return;
+            }
+            if !merged
+                .iter()
+                .any(|(r, n)| v.number == *n && v.repository.eq_ignore_ascii_case(r))
+            {
+                return;
+            }
+            let detail_not_merged = v
+                .detail
+                .as_ref()
+                .is_some_and(|d| !d.state.eq_ignore_ascii_case("merged"));
+            let fallback_not_merged = !v
+                .fallback_state
+                .as_deref()
+                .is_some_and(|st| st.eq_ignore_ascii_case("merged"));
+            if detail_not_merged || fallback_not_merged {
+                v.invalidated = true;
+                v.fallback_state = Some("merged".to_owned());
+                if let Some(d) = v.detail.as_mut()
+                    && !d.state.eq_ignore_ascii_case("merged")
+                {
+                    d.state = "merged".to_owned();
+                    d.is_draft = false;
+                    d.auto_merge_enabled = Some(false);
+                    d.auto_merge_method = None;
+                    d.merge_queue = None;
+                }
+            }
+        };
+        if let Some(v) = self.active_pr_view.as_mut() {
+            mark_view_merged(v);
+        }
+        for v in self.cached_pr_views.values_mut() {
+            mark_view_merged(v);
+        }
+    }
+
+    fn reconcile_threads_with_live_prs(&mut self) {
+        let mut merged_from_threads: Vec<crate::protocol::ThreadPullRequestLink> = Vec::new();
+        for thr in &self.threads {
+            for link in &thr.pull_requests {
+                if link.number > 0
+                    && !link.repository.is_empty()
+                    && link
+                        .snapshot
+                        .as_deref()
+                        .and_then(|s| s.state.as_deref())
+                        .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                {
+                    merged_from_threads.push(link.clone());
+                }
+            }
+        }
+        if !merged_from_threads.is_empty() {
+            self.propagate_merged_thread_pr_links(&merged_from_threads);
+        }
+        let mut known_merged: HashSet<(String, u64)> = HashSet::new();
+        for e in &self.pull_requests {
+            if e.state.eq_ignore_ascii_case("merged") && !e.repository.is_empty() {
+                known_merged.insert((e.repository.to_ascii_lowercase(), e.number));
+            }
+        }
+        for v in self.active_pr_view.iter().chain(self.cached_pr_views.values()) {
+            if self.is_focused_env(v.environment_id.as_deref())
+                && !v.repository.is_empty()
+                && (v
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"))
+                    || v.fallback_state
+                        .as_deref()
+                        .is_some_and(|st| st.eq_ignore_ascii_case("merged")))
+            {
+                known_merged.insert((v.repository.to_ascii_lowercase(), v.number));
+            }
+        }
+        if known_merged.is_empty() {
+            return;
+        }
+        let needs_thread_update = self.threads.iter().any(|t| {
+            t.pull_requests.iter().any(|l| {
+                l.number > 0
+                    && !l.repository.is_empty()
+                    && !l
+                        .snapshot
+                        .as_deref()
+                        .and_then(|s| s.state.as_deref())
+                        .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                    && known_merged.contains(&(l.repository.to_ascii_lowercase(), l.number))
+            })
+        });
+        if needs_thread_update {
+            for t in &mut self.threads {
+                for l in &mut t.pull_requests {
+                    if l.number > 0
+                        && !l.repository.is_empty()
+                        && !l
+                            .snapshot
+                            .as_deref()
+                            .and_then(|s| s.state.as_deref())
+                            .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                        && known_merged.contains(&(l.repository.to_ascii_lowercase(), l.number))
+                    {
+                        let snap = l.snapshot.get_or_insert_with(Default::default);
+                        snap.state = Some("merged".to_owned());
+                        snap.is_draft = Some(false);
+                    }
+                }
+            }
         }
     }
 
@@ -4191,6 +4486,14 @@ impl AppState {
                         && link.repository.eq_ignore_ascii_case(&detail.repository)
                     {
                         let snap = link.snapshot.get_or_insert_with(Default::default);
+                        if snap
+                            .state
+                            .as_deref()
+                            .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                            && !detail.state.eq_ignore_ascii_case("merged")
+                        {
+                            continue;
+                        }
                         if !detail.state.is_empty() {
                             snap.state = Some(detail.state.clone());
                         }
@@ -4753,9 +5056,78 @@ pub(super) fn sync_pr_entry_to_threads(
     }
 }
 
-/// Mirrors `t3code`'s `isStalePullRequestReply`: a merged PR never regresses to open/closed, and
-/// an answer with a strictly older `updated_at` timestamp never overwrites fresher client state.
-fn is_stale_pr_update(
+pub(super) fn collect_merged_thread_pr_keys(
+    threads: &[ThreadShell],
+    archived: &[ThreadShell],
+) -> HashSet<(String, u64)> {
+    let mut out = HashSet::new();
+    for thr in threads.iter().chain(archived.iter()) {
+        for link in &thr.pull_requests {
+            if link.number > 0
+                && !link.repository.is_empty()
+                && link
+                    .snapshot
+                    .as_deref()
+                    .and_then(|s| s.state.as_deref())
+                    .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+            {
+                out.insert((link.repository.to_ascii_lowercase(), link.number));
+            }
+        }
+    }
+    out
+}
+
+/// Prevents a stale server thread snapshot from regressing a PR link already known to be
+/// `"merged"` back to `"open"` or `"closed"`.
+pub(super) fn preserve_merged_pr_links(
+    prev: &[crate::protocol::ThreadPullRequestLink],
+    next: &mut [crate::protocol::ThreadPullRequestLink],
+) {
+    if prev.is_empty() || next.is_empty() {
+        return;
+    }
+    for link in next {
+        if link
+            .snapshot
+            .as_deref()
+            .and_then(|s| s.state.as_deref())
+            .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+        {
+            continue;
+        }
+        let Some(prev_snap) = prev
+            .iter()
+            .find(|p| {
+                p.number == link.number
+                    && (p.repository.is_empty()
+                        || link.repository.is_empty()
+                        || p.repository.eq_ignore_ascii_case(&link.repository))
+            })
+            .and_then(|p| p.snapshot.as_deref())
+            .filter(|s| {
+                s.state
+                    .as_deref()
+                    .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+            })
+        else {
+            continue;
+        };
+        let snap = link.snapshot.get_or_insert_with(Default::default);
+        snap.state = Some("merged".to_owned());
+        snap.is_draft = Some(false);
+        if snap.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            && prev_snap.title.is_some()
+        {
+            snap.title = prev_snap.title.clone();
+        }
+    }
+}
+
+/// Mirrors `t3code`'s `isStalePullRequestReply`: a merged PR never regresses to open/closed, a
+/// merged reply always supersedes a non-merged state, and an answer with a strictly older
+/// `updated_at` timestamp never overwrites fresher client state.
+pub(super) fn is_stale_pr_update(
     shown_state: &str,
     shown_updated_at: &str,
     incoming_state: &str,
@@ -4763,6 +5135,9 @@ fn is_stale_pr_update(
 ) -> bool {
     if shown_state.eq_ignore_ascii_case("merged") && !incoming_state.eq_ignore_ascii_case("merged") {
         return true;
+    }
+    if incoming_state.eq_ignore_ascii_case("merged") && !shown_state.eq_ignore_ascii_case("merged") {
+        return false;
     }
     if let (Some(shown_ts), Some(incoming_ts)) = (
         crate::protocol::parse_iso8601_utc_secs(shown_updated_at),

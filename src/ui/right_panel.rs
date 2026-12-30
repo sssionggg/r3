@@ -43,7 +43,8 @@ fn surface_tab_meta(
         RightPanelSurfaceKind::Diff => (&ICON_DIFF, c.icon_muted, "Diff".to_owned(), false),
         RightPanelSurfaceKind::Files => (&ICON_FILE, c.icon_muted, "Files".to_owned(), false),
         RightPanelSurfaceKind::PullRequest(pr) => {
-            let look = pr_look(pr.state.as_deref(), pr.is_draft, k);
+            let live = s.resolved_live_thread_pr(s.active_thread(), pr);
+            let look = pr_look(live.state.as_deref(), live.is_draft, k);
             (look.icon, look.color, format!("#{}", pr.number), false)
         }
         RightPanelSurfaceKind::LinkedPullRequests => {
@@ -955,7 +956,8 @@ pub fn right_panel_pane(s: &AppState, has_selection_anchor: bool, k: &Kit) -> El
                 RightPanelSurfaceKind::Diff => 0u8.hash(&mut vh),
                 RightPanelSurfaceKind::Files => 1u8.hash(&mut vh),
                 RightPanelSurfaceKind::PullRequest(pr) => {
-                    (2u8, pr.number, pr.state.as_deref(), pr.is_draft).hash(&mut vh);
+                    let live = s.resolved_live_thread_pr(s.active_thread(), pr);
+                    (2u8, pr.number, live.state.as_deref(), live.is_draft).hash(&mut vh);
                 }
                 RightPanelSurfaceKind::LinkedPullRequests => 3u8.hash(&mut vh),
                 RightPanelSurfaceKind::SideChat { thread_id, title } => {
