@@ -3704,7 +3704,6 @@ impl AppState {
     }
 
     /// Returns `(env_id, pr_key)` of the topmost stacked PR sheet, if any.
-    #[cfg(test)]
     pub fn master_top_sheet_pr(&self) -> Option<(&str, &str)> {
         match &self.master_feed.sheet_stack.last()?.kind {
             MasterSheetKind::PullRequest { env_id, pr_key, .. } => {

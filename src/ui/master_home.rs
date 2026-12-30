@@ -1488,8 +1488,9 @@ fn render_band_header(
     header
 }
 
-/// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`/`Open`, never `Undo`;
-/// settled threads get `Undo`).
+/// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`, never `Undo`;
+/// settled threads get `Undo`; clicking the left-hand area peeks the linked thread or falls back
+/// to the PR sheet for standalone `pr:...` entries).
 fn render_receipt_drawer(
     s: &AppState,
     band_id: &str,
@@ -1500,9 +1501,10 @@ fn render_receipt_drawer(
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let mut drawer = col()
         .w_full()
-        .px(10.0)
-        .py(6.0)
-        .gap(4.0)
+        .pl(4.0)
+        .pr(10.0)
+        .py(5.0)
+        .gap(2.0)
         .mb(6.0)
         .radius(k.radius.sm)
         .fill(c.layer_01.alpha(0.5))
@@ -1511,6 +1513,7 @@ fn render_receipt_drawer(
     for item in receipts {
         let age = format_age_bucket(item.happened_ms, now_sec);
         let thr = s.thread_in_env(&item.env_id, &item.thread_id);
+        let linked_thread = !item.thread_id.starts_with("pr:") && thr.is_some();
         let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&item.env_id);
         let env_label = s.env_label_for(&item.env_id);
         let title = thr
@@ -1536,10 +1539,33 @@ fn render_receipt_drawer(
             format!("{title} settled")
         };
 
-        let mut line = row()
-            .w_full()
+        let peeked = if linked_thread {
+            is_peeked_thread(s, &item.env_id, &item.thread_id)
+        } else if let Some((repo, num)) = &item.merged_pr {
+            let pr_key = format!("{repo}#{num}");
+            s.master_top_sheet_pr().is_some_and(|(pe, pk)| {
+                norm_env_id(pe) == norm_env_id(&item.env_id) && pk.eq_ignore_ascii_case(&pr_key)
+            })
+        } else {
+            false
+        };
+
+        let mut left_hit = row()
+            .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .min_h(24.0)
+            .px(6.0)
+            .py(3.0)
             .gap(8.0)
+            .radius(5.0)
             .center_y()
+            .fill(if peeked {
+                c.bg_accent.alpha(0.12)
+            } else {
+                Color::TRANSPARENT
+            })
             .child(
                 icon(&ICON_CHECK, 10.5).color(if is_merged {
                     c.success.fg
@@ -1558,11 +1584,50 @@ fn render_receipt_drawer(
             )
             .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
 
+        let hover_bg = if peeked {
+            c.bg_accent.alpha(0.18)
+        } else {
+            c.layer_02
+        };
+        if linked_thread {
+            let p_env = item.env_id.clone();
+            let p_tid = item.thread_id.clone();
+            left_hit = left_hit
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Peek {title}"))
+                .cursor(Cursor::Pointer)
+                .hover_fill(hover_bg)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.master_peek_thread(p_env.clone(), p_tid.clone());
+                    s.focus_active_master_composer_in_window(tx);
+                });
+        } else if let Some((repo, num)) = &item.merged_pr {
+            let o_env = item.env_id.clone();
+            let o_repo = repo.clone();
+            let o_num = *num;
+            left_hit = left_hit
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open PR #{num}"))
+                .cursor(Cursor::Pointer)
+                .hover_fill(hover_bg)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, None, tx);
+                });
+        }
+
+        let mut line = row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(left_hit);
+
         if let Some((repo, num)) = &item.merged_pr {
             let o_env = item.env_id.clone();
             let o_repo = repo.clone();
             let o_num = *num;
-            let o_tid = item.thread_id.clone();
+            let o_tid = linked_thread.then(|| item.thread_id.clone());
             line = line.child(
                 small_button(
                     format!("master-receipt-open/{band_id}/{}", item.entry_id),
@@ -1570,7 +1635,7 @@ fn render_receipt_drawer(
                     ButtonVariant::Ghost,
                 )
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, o_tid.as_deref(), tx);
                 })
                 .build(k),
             );
@@ -4961,4 +5026,85 @@ pub fn mount_master_pr_picker_popover(
         .on_close(|s: &mut AppState| s.master_feed.close_pr_picker())
         .child(body)
         .build_overlay(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{ConnectionState, WorkspaceTab};
+    use rune::{Cx, Env, Runtime};
+
+    #[test]
+    fn standalone_pr_receipt_left_row_falls_back_to_pr_sheet() {
+        let mut state = AppState::new(false);
+        state.connection = ConnectionState::Connected {
+            base_url: "http://127.0.0.1:3773".to_owned(),
+            ws_live: true,
+        };
+        state.environment.environment_id = "env-home".to_owned();
+        state.persisted.primary_master_env_id = Some("env-home".to_owned());
+        state.switch_tab(WorkspaceTab::Master);
+
+        fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+            let k = crate::ui::theme::t3_kit(true);
+            let receipts = [HqReceiptItem {
+                entry_id: "ev-standalone-4072".to_owned(),
+                env_id: "env-home".to_owned(),
+                thread_id: "pr:acme/market-svc:4072".to_owned(),
+                happened_ms: 1_798_607_500_000,
+                merged_pr: Some(("acme/market-svc".to_owned(), 4072)),
+            }];
+            col()
+                .w_full()
+                .h_full()
+                .child(render_receipt_drawer(s, "tail", &receipts, &k))
+        }
+
+        let mut rt = Runtime::new(state, view, (900.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let peek_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("master-receipt-peek/tail/ev-standalone-4072"))
+            .expect("standalone PR receipt left hit area should render")
+            .rect;
+        let open_rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("master-receipt-open/tail/ev-standalone-4072"))
+            .expect("standalone PR receipt Open PR button should render")
+            .rect;
+        assert!(
+            peek_rect[0] + peek_rect[2] <= open_rect[0] + 0.5,
+            "left hit area {peek_rect:?} must not overlap Open PR button {open_rect:?}"
+        );
+
+        rt.click("master-receipt-peek/tail/ev-standalone-4072");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+        assert_eq!(
+            rt.state.master_top_sheet_pr(),
+            Some(("env-home", "acme/market-svc#4072")),
+            "clicking left area on a standalone pr:... receipt must fall back to opening the PR Slide-Over Sheet"
+        );
+        assert!(
+            matches!(
+                rt.state.master_feed.sheet_stack.last().map(|l| &l.kind),
+                Some(MasterSheetKind::PullRequest { thread_id: None, .. })
+            ),
+            "standalone pr:... receipt fallback must not attach a synthetic pr:... thread_id"
+        );
+
+        rt.state.close_all_master_sheets();
+        rt.frame(1.0 / 60.0);
+
+        rt.click("master-receipt-open/tail/ev-standalone-4072");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.master_top_sheet_pr(),
+            Some(("env-home", "acme/market-svc#4072")),
+            "Open PR on a standalone pr:... receipt must open the PR Slide-Over Sheet"
+        );
+    }
 }
