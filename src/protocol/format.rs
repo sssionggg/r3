@@ -288,6 +288,13 @@ pub fn epoch_secs_now() -> i64 {
         .unwrap_or(0)
 }
 
+pub fn epoch_ms_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 -> (year, month 1..=12, day 1..=31).
 pub fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
@@ -530,11 +537,14 @@ pub(super) fn time_left(secs: i64) -> Option<String> {
 }
 
 pub fn format_snooze_wake_label(snoozed_until: &str) -> String {
+    format_snooze_wake_label_at(snoozed_until, epoch_secs_now())
+}
+
+pub fn format_snooze_wake_label_at(snoozed_until: &str, now_secs: i64) -> String {
     let Some(target) = parse_iso8601_utc_secs(snoozed_until) else {
         return "Snoozed".to_owned();
     };
-    let now = epoch_secs_now();
-    let diff = target - now;
+    let diff = target - now_secs;
     if diff <= 0 {
         return "Waking".to_owned();
     }

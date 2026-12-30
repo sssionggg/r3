@@ -143,8 +143,11 @@ impl AppState {
     /// What waits on the user, in every thread that isn't archived. The latest threads come
     /// first, and failures last.
     pub fn attention_items(&self) -> Vec<AttentionItem> {
-        let mut threads: Vec<&ThreadShell> =
-            self.threads.iter().filter(|t| t.deleted_at.is_none() && !t.is_archived()).collect();
+        let mut threads: Vec<&ThreadShell> = self
+            .threads
+            .iter()
+            .filter(|t| t.deleted_at.is_none() && !t.is_archived() && !t.is_snoozed())
+            .collect();
         threads.sort_by(|a, b| b.inbox_sort_timestamp().cmp(a.inbox_sort_timestamp()));
         let mut items = Vec::new();
         let mut failed = Vec::new();
@@ -179,7 +182,7 @@ impl AppState {
             let mut other_threads: Vec<&ThreadShell> = other
                 .threads
                 .iter()
-                .filter(|t| t.deleted_at.is_none() && !t.is_archived())
+                .filter(|t| t.deleted_at.is_none() && !t.is_archived() && !t.is_snoozed())
                 .collect();
             other_threads.sort_by(|a, b| b.inbox_sort_timestamp().cmp(a.inbox_sort_timestamp()));
             for thread in other_threads {

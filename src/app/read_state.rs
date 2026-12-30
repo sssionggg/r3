@@ -40,7 +40,7 @@ impl AppState {
         self.environment.capabilities.thread_visited_tracking == Some(true)
     }
 
-    fn seen_until(&self, thread: &ThreadShell) -> Option<i64> {
+    pub(super) fn seen_until(&self, thread: &ThreadShell) -> Option<i64> {
         if !self.server_tracks_visits() {
             let at = self.persisted.thread_last_visited_at.get(&thread.id)?;
             return parse_iso8601_utc_ms(at);
@@ -102,12 +102,67 @@ impl AppState {
         self.see_thread(thread_id, false);
     }
 
+    /// Epoch ms when a previously-snoozed thread woke up if the user has not yet visited it since
+    /// waking (across both the focused server and pooled remote servers).
+    pub fn unseen_snooze_wake_ms_in_env(&self, env_id: &str, thread: &ThreadShell) -> Option<i64> {
+        self.unseen_snooze_wake_ms_in_env_at(env_id, thread, crate::protocol::epoch_ms_now())
+    }
+
+    pub fn unseen_snooze_wake_ms_in_env_at(
+        &self,
+        env_id: &str,
+        thread: &ThreadShell,
+        now_ms: i64,
+    ) -> Option<i64> {
+        if thread.deleted_at.is_some()
+            || !thread.is_listed()
+            || thread.is_archived()
+            || thread.is_settled()
+            || thread.is_snoozed_at(now_ms)
+        {
+            return None;
+        }
+        let woke_ms = thread.snooze_woke_at_ms(now_ms)?;
+        let env = super::master_feed::norm_env_id(env_id);
+        let seen = if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            self.seen_until(thread)
+        } else if let Some(other) = self.other_servers.get(&env) {
+            if other.tracks_visits() {
+                time_of(&thread.last_visited_at)
+            } else {
+                self.persisted
+                    .thread_last_visited_at
+                    .get(&thread.id)
+                    .and_then(|s| parse_iso8601_utc_ms(s))
+            }
+        } else {
+            time_of(&thread.last_visited_at)
+        };
+        if seen.is_some_and(|s| s >= woke_ms) {
+            None
+        } else {
+            Some(woke_ms)
+        }
+    }
+
+    /// Whether a focused-server thread woke from snooze and has not been visited since.
+    pub fn is_thread_woke_unseen(&self, thread: &ThreadShell) -> bool {
+        self.unseen_snooze_wake_ms_in_env(&self.environment.environment_id, thread)
+            .is_some()
+    }
+
     fn see_thread(&mut self, thread_id: &str, opened: bool) {
         self.thread_completed_unseen.remove(thread_id);
+        let now_wall = crate::protocol::epoch_ms_now();
         let row = self.thread_by_id(thread_id);
         let finished = row.and_then(|t| time_of(&t.latest_run_completed_at));
-        // A clock that is behind the server's must not leave what just finished unseen.
-        let at = iso8601_utc_from_epoch_ms(self.adjusted_epoch_ms().max(finished.unwrap_or(0)));
+        let woke = row.and_then(|t| t.snooze_woke_at_ms(now_wall));
+        // A clock that is behind the server's must not leave what just finished or woke unseen.
+        let at = iso8601_utc_from_epoch_ms(
+            self.adjusted_epoch_ms()
+                .max(finished.unwrap_or(0))
+                .max(woke.unwrap_or(0)),
+        );
         if !self.server_tracks_visits() {
             self.persisted.thread_last_visited_at.insert(thread_id.to_owned(), at);
             self.save_persisted();
@@ -115,7 +170,7 @@ impl AppState {
         }
         let news = row.is_some_and(|t| {
             let seen = self.seen_until(t);
-            seen.is_none() || finished > seen
+            seen.is_none() || finished > seen || woke > seen
         });
         if row.is_some() && (opened || news) && !self.draft_threads.contains(thread_id) {
             let change = ThreadChange::Visit { at, opened };

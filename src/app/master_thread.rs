@@ -2746,6 +2746,7 @@ impl AppState {
                         super::MasterFeedKind::PrChanged { number, change, .. } => {
                             format!("pr_{}_{}", number, sanitize_master_meta(change.label()))
                         }
+                        super::MasterFeedKind::Woke { .. } => "woke".to_owned(),
                     };
                     out.push_str(&format!(
                         "- env={} id={} title=\"{}\" event={}\n",

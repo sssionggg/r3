@@ -53,6 +53,7 @@ fn asks_to_run(thread: &mut ThreadShell) {
     thread.pending_runtime_request = Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
         request_id: format!("req-{}", thread.id),
         request_kind: Some("command".to_owned()),
+        created_at: None,
     }));
 }
 

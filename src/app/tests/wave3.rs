@@ -314,6 +314,7 @@ fn the_inbox_has_threads_that_never_loaded_and_drops_what_was_answered_elsewhere
             thread.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
                 request_id: "req-9".to_owned(),
                 request_kind: None,
+                created_at: None,
             }));
         }
     }
@@ -855,6 +856,7 @@ fn stale_inactive_approval_cannot_be_reviewed_from_inbox() {
         t.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
             request_id: "req-new".into(),
             request_kind: Some("command".into()),
+            created_at: None,
         }));
     }
     state.timelines.insert(

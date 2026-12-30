@@ -107,7 +107,13 @@ impl AppState {
             && !server_moves_it
             && let Some((place, _)) = &row
         {
-            self.put_thread(thread_id, change.moved(place, &now_iso8601_utc()));
+            let now = now_iso8601_utc();
+            self.put_thread(thread_id, change.moved(place, &now));
+            if matches!(change, ThreadChange::Snooze { .. })
+                && let Some(thr) = self.thread_by_id_mut(thread_id)
+            {
+                thr.snoozed_at = Some(now.into());
+            }
         }
         if !to_server {
             return;

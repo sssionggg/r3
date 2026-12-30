@@ -3240,6 +3240,95 @@ impl AppState {
             .is_some_and(|p| p.server == server_id && p.thread_id == thread_id)
     }
 
+    /// Whether a thread on `env_id` (focused or pooled) can be snoozed right now.
+    pub fn can_snooze_thread_in_env(&self, env_id: &str, thread: &ThreadShell) -> bool {
+        if thread.is_settled()
+            || thread.is_archived()
+            || Self::snooze_blocked_reason(thread).is_some()
+        {
+            return false;
+        }
+        let env = super::master_feed::norm_env_id(env_id);
+        if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            self.can_organize_threads()
+        } else {
+            self.other_servers.get(&env).is_some_and(|o| o.can_organize())
+        }
+    }
+
+    /// Snoozes a thread on another connected server until `snoozed_until`.
+    pub fn snooze_thread_elsewhere(
+        &mut self,
+        server_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+        label: &str,
+    ) -> bool {
+        let env = super::master_feed::norm_env_id(server_id);
+        let Some(server) = self.other_servers.get_mut(&env).filter(|o| o.can_organize()) else {
+            return false;
+        };
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        if thread.is_settled() || thread.is_archived() {
+            return false;
+        }
+        if let Some(reason) = Self::snooze_blocked_reason(thread) {
+            self.set_notice_banner(reason);
+            return false;
+        }
+        let now = now_iso8601_utc();
+        let change = ThreadChange::Snooze {
+            until: snoozed_until,
+        };
+        thread.set_place(change.moved(&thread.place(), &now));
+        thread.snoozed_at = Some(now.into());
+        if let Some(bridge) = &server.bridge {
+            let command_id = Uuid::new_v4().to_string();
+            server
+                .sent
+                .insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+            bridge.send(ClientCommand::ChangeThread {
+                command_id,
+                thread_id: thread_id.to_owned(),
+                change,
+            });
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        self.set_notice_banner(format!("Thread snoozed ({label})"));
+        true
+    }
+
+    /// Wakes a snoozed thread on another connected server.
+    pub fn unsnooze_thread_elsewhere(&mut self, server_id: &str, thread_id: &str) -> bool {
+        let env = super::master_feed::norm_env_id(server_id);
+        let Some(server) = self.other_servers.get_mut(&env).filter(|o| o.can_organize()) else {
+            return false;
+        };
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return false;
+        };
+        let change = ThreadChange::Wake;
+        thread.set_place(change.moved(&thread.place(), &now_iso8601_utc()));
+        if let Some(bridge) = &server.bridge {
+            let command_id = Uuid::new_v4().to_string();
+            server
+                .sent
+                .insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+            bridge.send(ClientCommand::ChangeThread {
+                command_id,
+                thread_id: thread_id.to_owned(),
+                change,
+            });
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        self.set_notice_banner("Thread woken");
+        true
+    }
+
     /// Settles a thread of another server, or takes it back to the inbox.
     pub fn settle_thread_elsewhere(&mut self, server_id: &str, thread_id: &str, settled: bool) {
         let Some(server) = self.other_servers.get_mut(server_id).filter(|o| o.can_organize()) else {
@@ -3264,6 +3353,7 @@ impl AppState {
     /// to read and syncs the visit timestamp to that server.
     pub fn mark_thread_visited_elsewhere(&mut self, server_id: &str, thread_id: &str) {
         let now_ms = self.adjusted_epoch_ms();
+        let wall_now_ms = crate::protocol::epoch_ms_now();
         let Some(server) = self.other_servers.get_mut(server_id) else {
             return;
         };
@@ -3276,7 +3366,9 @@ impl AppState {
             .as_deref()
             .and_then(crate::protocol::parse_iso8601_utc_ms)
             .unwrap_or(0);
-        let at = crate::protocol::iso8601_utc_from_epoch_ms(now_ms.max(finished_ms));
+        let woke_ms = thread.snooze_woke_at_ms(wall_now_ms).unwrap_or(0);
+        let at =
+            crate::protocol::iso8601_utc_from_epoch_ms(now_ms.max(finished_ms).max(woke_ms));
         thread.last_visited_at = Some(Box::<str>::from(at.as_str()));
         if server.can_organize()
             && let Some(bridge) = &server.bridge
@@ -3299,6 +3391,7 @@ impl AppState {
                 .insert(thread_id.to_owned(), at);
             self.save_persisted();
         }
+        self.master_feed.bump();
         self.sync_dock_badge();
     }
 }

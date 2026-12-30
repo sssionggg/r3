@@ -661,6 +661,54 @@ pub fn open_thread_snooze_menu(
     });
 }
 
+/// Opens a native snooze-preset menu anchored to a Hub row or Hub Slide-Over Sheet Snooze button.
+/// Works across both the focused server and live pooled remote servers.
+pub fn open_master_snooze_menu(
+    s: &mut AppState,
+    env_id: String,
+    thread_id: String,
+    anchor_key: String,
+    from_sheet: bool,
+    tx: &mut Tx,
+) {
+    let env = crate::app::master_feed::norm_env_id(&env_id);
+    s.clear_active_tooltip();
+    s.close_group_menu();
+    s.sidebar_thread_menu = None;
+    s.sidebar_snooze_menu_thread = None;
+    s.master_feed.snooze_menu_target = Some((env.clone(), thread_id.clone()));
+    s.master_feed.bump();
+
+    let menu = snooze_submenu(None, true, s.last_custom_snooze.as_deref());
+    tx.popup_menu(menu, anchor_key, move |s: &mut AppState, picked, tx: &mut Tx| {
+        s.master_feed.snooze_menu_target = None;
+        s.master_feed.bump();
+        let target = SnoozeTarget::EnvThread {
+            env_id: env.clone(),
+            thread_id: thread_id.clone(),
+            advance_sheet: from_sheet,
+        };
+        if picked == Some("snooze:again") {
+            if let Some(spec) = s.last_custom_snooze.clone() {
+                s.snooze_for(&target, &spec);
+                if from_sheet {
+                    s.focus_active_master_composer_in_window(tx);
+                }
+            }
+        } else if picked == Some("snooze:custom") {
+            s.open_custom_snooze(target);
+            s.apply_pending_layout_effects(tx);
+        } else if let Some(preset) = picked.and_then(|id| id.strip_prefix("snooze:")) {
+            if from_sheet {
+                s.snooze_preset_and_advance_master_sheet(&env, &thread_id, preset);
+                s.focus_active_master_composer_in_window(tx);
+            } else {
+                s.snooze_preset_from_master(&env, &thread_id, preset);
+            }
+        }
+    });
+}
+
 /// Opens a right-click menu for a thread of another server. The rest is for once that is open.
 pub fn open_elsewhere_menu(
     s: &mut AppState,
@@ -672,8 +720,10 @@ pub fn open_elsewhere_menu(
     let Some(server) = s.other_servers.get(server_id) else { return };
     let Some(thread) = server.thread(thread_id) else { return };
     let settled = thread.is_settled();
+    let is_snoozed = thread.is_snoozed();
+    let can_snooze = s.can_snooze_thread_in_env(server_id, thread);
     let there = server.reach == Reach::Live;
-    let menu = PopupMenu::new()
+    let mut menu = PopupMenu::new()
         .item(
             PopupItem::new("open", format!("Open on {}", server.label))
                 .symbol("arrow.right.circle")
@@ -683,7 +733,21 @@ pub fn open_elsewhere_menu(
             PopupItem::new("settle", if settled { "Reopen" } else { "Settle" })
                 .symbol(if settled { "arrow.uturn.backward" } else { "checkmark.circle" })
                 .enabled(server.can_organize()),
-        )
+        );
+    if is_snoozed {
+        menu = menu.item(
+            PopupItem::new("wake", "Wake now")
+                .symbol("bell")
+                .enabled(server.can_organize()),
+        );
+    } else if !settled {
+        menu = menu.submenu_enabled(
+            "Snooze thread",
+            snooze_submenu(None, true, s.last_custom_snooze.as_deref()),
+            can_snooze,
+        );
+    }
+    let menu = menu
         .separator()
         .item(PopupItem::new("copy-id", "Copy thread ID").symbol("doc.on.doc"))
         .separator()
@@ -701,6 +765,35 @@ pub fn open_elsewhere_menu(
                 s.apply_pending_layout_effects(tx);
             }
             Some("settle") => s.settle_thread_elsewhere(&server_id, &thread_id, !settled),
+            Some("wake") => {
+                s.unsnooze_thread_elsewhere(&server_id, &thread_id);
+            }
+            Some("snooze:again") => {
+                if let Some(spec) = s.last_custom_snooze.clone() {
+                    s.snooze_for(
+                        &SnoozeTarget::EnvThread {
+                            env_id: server_id,
+                            thread_id,
+                            advance_sheet: false,
+                        },
+                        &spec,
+                    );
+                }
+            }
+            Some("snooze:custom") => {
+                s.open_custom_snooze(SnoozeTarget::EnvThread {
+                    env_id: server_id,
+                    thread_id,
+                    advance_sheet: false,
+                });
+                s.apply_pending_layout_effects(tx);
+            }
+            Some(other) if other.starts_with("snooze:") => {
+                if let Some(preset) = other.strip_prefix("snooze:") {
+                    let (until, label) = AppState::resolve_snooze_preset(preset);
+                    s.snooze_thread_elsewhere(&server_id, &thread_id, until, label);
+                }
+            }
             Some("copy-id") => {
                 tx.copy(thread_id);
                 s.set_notice_banner("Copied thread ID");

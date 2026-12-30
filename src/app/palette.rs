@@ -520,6 +520,7 @@ impl AppState {
         self.sidebar_group_menu = None;
         self.sidebar_thread_menu = None;
         self.sidebar_snooze_menu_thread = None;
+        self.master_feed.snooze_menu_target = None;
         self.custom_snooze = None;
         self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
@@ -1908,6 +1909,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.sidebar_group_menu.is_some()
             || s.sidebar_thread_menu.is_some()
             || s.sidebar_snooze_menu_thread.is_some()
+            || s.master_feed.snooze_menu_target.is_some()
             || s.draft_hero_project_menu_open
             || s.draft_hero_base_menu_open
             || s.new_task.menu_open()

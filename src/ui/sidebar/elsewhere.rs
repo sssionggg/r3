@@ -9,11 +9,13 @@ use rune_kit::shell::{RowStatus, SidebarRow, SidebarSection};
 use rune_kit::{Kit, Placement};
 
 use crate::app::{AppState, OtherServer, Reach, SidebarThreadDrag, ThreadElsewhere};
-use crate::protocol::{ThreadShell, format_relative_time_at, single_line_title};
+use crate::protocol::{
+    ThreadShell, format_relative_time_at, format_snooze_wake_label_at, single_line_title,
+};
 use crate::ui::custom::memo;
 use crate::ui::theme::{
-    ICON_CHECK, ICON_MONITOR, ICON_UNDO, TabStop as _, icon_tile, icon_tooltip,
-    is_dark, pr_look, provider_badge_mark, sidebar_row_fill,
+    ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_MONITOR, ICON_UNDO, TabStop as _,
+    icon_tile, icon_tooltip, is_dark, pr_look, provider_badge_mark, sidebar_row_fill,
 };
 
 use super::*;
@@ -72,6 +74,8 @@ fn version(s: &AppState, it: &ThreadElsewhere<'_>, now_secs: i64, k: &Kit) -> u6
     it.server.can_organize().hash(&mut h);
     it.server.project_title(&it.thread.project_id).hash(&mut h);
     it.unseen.hash(&mut h);
+    s.unseen_snooze_wake_ms_in_env(&it.server.id, it.thread).is_some().hash(&mut h);
+    s.snooze_wake_rev.hash(&mut h);
     let seconds = it.thread.is_working_or_waiting();
     if seconds { now_secs } else { now_secs / 60 }.hash(&mut h);
     hash_thread_shell_meta(it.thread, &mut h);
@@ -115,7 +119,27 @@ fn status(s: &AppState, it: &ThreadElsewhere<'_>, style: StatusStyle, now_secs: 
     if s.is_opening_thread(&it.server.id, &it.thread.id) {
         return quiet("Opening…".to_owned());
     }
+    if it.thread.is_snoozed()
+        && let Some(until) = it.thread.snoozed_until.as_deref()
+    {
+        return row()
+            .gap(3.0)
+            .center_y()
+            .child(icon(&ICON_ALARM_CLOCK, 10.5).color(k.c.info.fg))
+            .child(
+                text(format_snooze_wake_label_at(until, now_secs))
+                    .font(k.ty.small)
+                    .color(k.c.info.fg),
+            );
+    }
     status_badge_core(it.thread, it.ask, it.unseen, style, now_secs, k).unwrap_or_else(|| {
+        if s.unseen_snooze_wake_ms_in_env(&it.server.id, it.thread).is_some() {
+            return row()
+                .gap(3.0)
+                .center_y()
+                .child(icon(&ICON_ALARM_CLOCK, 10.5).color(k.c.info.fg))
+                .child(text("Woke").font(k.ty.small_medium).color(k.c.info.fg));
+        }
         let at = if it.thread.is_settled() {
             it.thread.settled_sort_timestamp()
         } else {
@@ -123,6 +147,24 @@ fn status(s: &AppState, it: &ThreadElsewhere<'_>, style: StatusStyle, now_secs: 
         };
         quiet(format_relative_time_at(at, now_secs))
     })
+}
+
+/// Wakes a snoozed remote thread while the pointer is over its row.
+fn wake_button(it: &ThreadElsewhere<'_>, k: &Kit) -> El {
+    let (server, thread) = (it.server.id.clone(), it.thread.id.clone());
+    icon_tooltip(
+        icon_tile(20.0, 5.0, "Wake thread", &ICON_ALARM_OFF, 12.0, k.c.text_base, k)
+            .size(22.0, 20.0)
+            .fill(k.c.layer_02)
+            .hover_fill(k.c.layer_03)
+            .on_press(move |s: &mut AppState| {
+                s.unsnooze_thread_elsewhere(&server, &thread);
+            }),
+        format!("elsewhere-unsnooze/{}/{}", it.server.id, it.thread.id),
+        "Wake thread",
+        None,
+        Placement::Top,
+    )
 }
 
 /// Settles the thread, or takes it back to the inbox, while the pointer is over its row.
@@ -293,8 +335,12 @@ pub(super) fn elsewhere_slim_row(
     memo(key, version(s, it, now_secs, k), || {
         let c = &k.c;
         let hovered = is_hovered(s, it.thread);
-        let end = if hovered && it.server.can_organize() && !it.thread.is_snoozed() {
-            settle_button(it, k)
+        let end = if hovered && it.server.can_organize() {
+            if it.thread.is_snoozed() {
+                wake_button(it, k)
+            } else {
+                settle_button(it, k)
+            }
         } else {
             status(s, it, StatusStyle::Timer, now_secs, k)
         };
