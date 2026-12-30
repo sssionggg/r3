@@ -141,3 +141,99 @@ fn a_memoized_part_follows_the_look() {
     }
     assert_eq!(width(&rt), None);
 }
+
+#[test]
+fn key_aliases_match_legacy_and_new_hub_and_nav_keys_without_bypassing_protected() {
+    // Legacy rules targeting rail-* / master-* match new nav-* / hub-* elements.
+    let legacy = look(
+        r##"{"rules":{
+            "bar":{"match":"nav-rail","set":{"fill":"#112233"}},
+            "hub":{"match":"rail-master","set":{"fill":"#223344"}},
+            "prs":{"match":"rail-prs","set":{"fill":"#334455"}},
+            "srv":{"match":"rail-usage","set":{"fill":"#445566"}},
+            "hdr":{"match":"master-home-*","set":{"fill":"#556677"}},
+            "row":{"match":"master-row/*","set":{"radius":4}},
+            "stream":{"match":{"key":"*","within":"master-stream/*"},"set":{"opacity":0.5}}
+        }}"##,
+    );
+    let tree = col()
+        .key("root")
+        .child(
+            row()
+                .key("nav-bar")
+                .child(row().key("nav-hub"))
+                .child(row().key("nav-prs"))
+                .child(row().key("nav-server")),
+        )
+        .child(row().key("hub-header"))
+        .child(row().key("hub-to").child(text("Local")))
+        .child(row().key("hub-needs-section").child(text("Approve")))
+        .child(row().key("hub-row/env1/t1"))
+        .child(col().key("hub-stream/main").child(row().key("stream-item")))
+        .child(row().key("pr-actions").child(text("Merge")))
+        .child(row().key("github-setup-card").child(text("Connect GitHub")))
+        .child(row().key("ui-preview-bar").child(row().key("ui-preview-before")));
+    let out = dressed(&legacy, tree);
+
+    assert_eq!(out.children[0].vis.fill, Color::srgb(0x112233), "nav-rail -> nav-bar");
+    assert_eq!(out.children[0].children[0].vis.fill, Color::srgb(0x223344), "rail-master -> nav-hub");
+    assert_eq!(out.children[0].children[1].vis.fill, Color::srgb(0x334455), "rail-prs -> nav-prs");
+    assert_eq!(out.children[0].children[2].vis.fill, Color::srgb(0x445566), "rail-usage -> nav-server");
+    assert_eq!(out.children[1].vis.fill, Color::srgb(0x556677), "master-home-* -> hub-header");
+    // Protected Hub keys stay completely untouched even under wide `master-home-*`!
+    assert_eq!(out.children[2].vis.fill, Color::TRANSPARENT, "hub-to stays protected");
+    assert_eq!(out.children[3].vis.fill, Color::TRANSPARENT, "hub-needs-section stays protected");
+    assert_eq!(out.children[4].vis.radius, 4.0, "master-row/* -> hub-row/*");
+    assert_eq!(out.children[5].children[0].vis.opacity, 0.5, "within master-stream/* -> hub-stream/*");
+
+    // New rules targeting nav-* / hub-* match legacy rail-* / master-* elements too.
+    let modern = look(
+        r##"{"rules":{
+            "bar":{"match":"nav-bar","set":{"fill":"#abcdef"}},
+            "hub":{"match":"nav-hub","set":{"fill":"#123456"}},
+            "hdr":{"match":"hub-*","set":{"fill":"#654321"}},
+            "mv":{"match":"nav-prs","move":{"before":"nav-threads"}}
+        }}"##,
+    );
+    let legacy_tree = col()
+        .key("root")
+        .child(
+            row()
+                .key("nav-rail")
+                .child(row().key("rail-master"))
+                .child(row().key("rail-threads"))
+                .child(row().key("rail-prs")),
+        )
+        .child(row().key("master-home-header"))
+        .child(row().key("master-home-env-pill"))
+        .child(row().key("master-needs-you-rail"));
+    let out2 = dressed(&modern, legacy_tree);
+    assert_eq!(out2.children[0].vis.fill, Color::srgb(0xabcdef), "nav-bar -> nav-rail");
+    assert_eq!(out2.children[0].children[0].vis.fill, Color::srgb(0x123456), "nav-hub -> rail-master");
+    assert_eq!(order(&out2.children[0]), "rail-masterrail-prsrail-threads", "nav-* move works on rail-*");
+    assert_eq!(out2.children[1].vis.fill, Color::srgb(0x654321), "hub-* -> master-home-header");
+    assert_eq!(out2.children[2].vis.fill, Color::TRANSPARENT, "master-home-env-pill stays protected");
+    assert_eq!(out2.children[3].vis.fill, Color::TRANSPARENT, "master-needs-you-rail stays protected");
+
+    // Direct rules targeting newly protected keys are rejected outright at spec validation.
+    for protected_key in [
+        "hub-needs*",
+        "hub-needs-section",
+        "hub-ask*",
+        "hub-to",
+        "hub-event-action/*",
+        "ui-preview-bar",
+        "ui-preview-before",
+        "pr-actions",
+        "pr-page-actions",
+        "pr-thread-send",
+        "github-setup*",
+        "onboard-github*",
+        "source-secret*",
+        "source-rule*",
+    ] {
+        let patch = format!(r#"{{"rules":{{"x":{{"match":"{protected_key}","set":{{"hide":true}}}}}}}}"#);
+        let err = Change::parse(&patch).unwrap().apply_to(&UiDoc::default());
+        assert!(err.is_err(), "{protected_key} must be rejected");
+    }
+}
