@@ -478,6 +478,7 @@ pub fn build_demo_workspace() -> DemoWorkspace {
             pending_runtime_request: Some(Box::new(PendingRuntimeRequestSummary {
                 request_id: "req-42".to_owned(),
                 request_kind: Some("command".to_owned()),
+                created_at: None,
             })),
             latest_visible_message: Some(Box::new(LatestVisibleMessage {
                 role: "assistant".to_owned(),

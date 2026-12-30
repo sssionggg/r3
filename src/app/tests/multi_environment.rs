@@ -807,6 +807,7 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
     waiting_thread.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-studio-1".to_owned(),
         request_kind: Some("command".to_owned()),
+        created_at: None,
     }));
     rt.state.other_servers.wires[STUDIO_ID]
         .1

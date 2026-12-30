@@ -2,6 +2,9 @@
 
 //! Snoozing until a time the user types.
 
+use std::collections::HashSet;
+use std::time::Duration;
+
 use jiff::civil::{Date, Time, Weekday};
 use jiff::{Span, ToSpan as _, Zoned};
 use rune::{TextEdit, Tx};
@@ -10,6 +13,8 @@ use super::{ActiveModal, AppState};
 use crate::protocol::iso8601_utc_from_epoch_secs;
 
 pub const SNOOZE_INPUT_KEY: &str = "snooze-until-input";
+const SNOOZE_WAKE_KEY: rune::WakeKey = rune::WakeKey::new(0x736e_6f6f_7a65_776b);
+const MAX_SNOOZE_WAKE_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// When a day is given without a time.
 const MORNING: Time = jiff::civil::time(9, 0, 0, 0);
@@ -18,6 +23,11 @@ const MORNING: Time = jiff::civil::time(9, 0, 0, 0);
 pub enum SnoozeTarget {
     Thread(String),
     Group(String),
+    EnvThread {
+        env_id: String,
+        thread_id: String,
+        advance_sheet: bool,
+    },
 }
 
 /// The time being typed, and what it is for.
@@ -230,6 +240,16 @@ impl AppState {
             SnoozeTarget::Group(id) => self.group_member_ids(id).iter().any(|id| {
                 self.thread_by_id(id).is_some_and(|t| self.can_snooze_thread(t))
             }),
+            SnoozeTarget::EnvThread { env_id, thread_id, .. } => {
+                let Some(thread) = self.thread_in_env(env_id, thread_id) else {
+                    return;
+                };
+                if let Some(reason) = Self::snooze_blocked_reason(thread) {
+                    self.set_notice_banner(reason);
+                    return;
+                }
+                self.can_snooze_thread_in_env(env_id, thread)
+            }
         };
         if !can {
             return;
@@ -238,6 +258,7 @@ impl AppState {
         self.close_group_menu();
         self.close_thread_context_menu();
         self.sidebar_snooze_menu_thread = None;
+        self.master_feed.snooze_menu_target = None;
         self.open_modal(ActiveModal::CustomSnooze);
         let mut input = TextEdit::new("");
         input.focused = true;
@@ -281,19 +302,121 @@ impl AppState {
         };
         let until = iso8601_utc_from_epoch_secs(at.timestamp().as_second());
         let label = format!("until {}", describe_wake(&at, &now));
-        let ids = match target {
-            SnoozeTarget::Thread(id) => vec![id.clone()],
+        match target {
+            SnoozeTarget::Thread(id) => {
+                self.snooze_thread(id, until, &label);
+            }
             SnoozeTarget::Group(id) => {
                 let mut ids = self.group_member_ids(id);
                 ids.retain(|id| self.thread_by_id(id).is_some_and(|t| self.can_snooze_thread(t)));
                 self.close_group_menu();
-                ids
+                for id in ids {
+                    self.snooze_thread(&id, until.clone(), &label);
+                }
             }
-        };
-        for id in ids {
-            self.snooze_thread(&id, until.clone(), &label);
+            SnoozeTarget::EnvThread {
+                env_id,
+                thread_id,
+                advance_sheet,
+            } => {
+                if *advance_sheet {
+                    self.snooze_and_advance_master_sheet(env_id, thread_id, until, &label);
+                } else {
+                    self.snooze_from_master(env_id, thread_id, until, &label);
+                }
+            }
         }
         self.last_custom_snooze = Some(spec.trim().to_owned());
+    }
+
+    /// Wakes snoozed threads on time across the focused server and all live pooled servers,
+    /// scheduling a single `tx.wake_after_key` timer for the earliest upcoming wake time.
+    pub fn poll_snooze_wakes(&mut self, tx: &mut Tx) -> bool {
+        let now_ms = crate::protocol::epoch_ms_now();
+        let (dirty, next_wake_ms) = self.check_snooze_wakes_at(now_ms);
+        if let Some(wake_ms) = next_wake_ms {
+            let delay_ms = (wake_ms - now_ms).clamp(1, MAX_SNOOZE_WAKE_DELAY_MS) as u64 + 25;
+            tx.wake_after_key(SNOOZE_WAKE_KEY, Duration::from_millis(delay_ms));
+        } else {
+            tx.cancel_wake(SNOOZE_WAKE_KEY);
+        }
+        dirty
+    }
+
+    /// Evaluates snoozed threads across the focused server and all live pooled servers at `now_ms`.
+    /// Returns `(dirty, earliest_future_wake_ms)`.
+    pub(crate) fn check_snooze_wakes_at(&mut self, now_ms: i64) -> (bool, Option<i64>) {
+        let mut next_wake_ms: Option<i64> = None;
+        let mut newly_woken: Vec<(String, String, i64)> = Vec::new();
+        let mut active_keys: HashSet<(String, String, i64)> = HashSet::new();
+
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let mut scan = |env_id: &str, threads: &[crate::protocol::ThreadShell]| {
+            for thr in threads {
+                if thr.deleted_at.is_some()
+                    || !thr.is_listed()
+                    || thr.is_archived()
+                    || thr.is_settled()
+                {
+                    continue;
+                }
+                let Some(until) = thr.snoozed_until.as_deref() else {
+                    continue;
+                };
+                let Some(wake_ms) = crate::protocol::parse_iso8601_utc_ms(until) else {
+                    continue;
+                };
+                if thr.is_snoozed_at(now_ms) {
+                    next_wake_ms = Some(next_wake_ms.map_or(wake_ms, |cur| cur.min(wake_ms)));
+                } else if let Some(woke_ms) = thr.snooze_woke_at_ms(now_ms) {
+                    let key = (env_id.to_owned(), thr.id.clone(), woke_ms);
+                    active_keys.insert(key.clone());
+                    if !self.snooze_announced_wakes.contains(&key) {
+                        newly_woken.push(key);
+                    }
+                }
+            }
+        };
+
+        scan(&focused_env, self.threads.as_slice());
+        for other in self.other_servers.list() {
+            if other.reach != super::Reach::Live {
+                continue;
+            }
+            let env = super::master_feed::norm_env_id(&other.id);
+            scan(&env, &other.threads);
+        }
+
+        if !self.snooze_announced_wakes.is_empty() {
+            self.snooze_announced_wakes.retain(|k| active_keys.contains(k));
+        }
+
+        if newly_woken.is_empty() {
+            return (false, next_wake_ms);
+        }
+
+        for key in &newly_woken {
+            self.snooze_announced_wakes.insert(key.clone());
+        }
+        self.snooze_wake_rev = self.snooze_wake_rev.wrapping_add(1);
+
+        for (env_id, thread_id, woke_ms) in newly_woken {
+            if self.is_master_on(&env_id, &thread_id) || self.draft_threads.contains(&thread_id) {
+                continue;
+            }
+            let unseen = self
+                .thread_in_env(&env_id, &thread_id)
+                .is_some_and(|thr| {
+                    self.unseen_snooze_wake_ms_in_env_at(&env_id, thr, now_ms)
+                        .is_some()
+                });
+            if unseen {
+                self.record_master_snooze_wake(&env_id, &thread_id, woke_ms);
+            }
+        }
+        self.master_feed.bump();
+        self.sync_dock_badge();
+        (true, next_wake_ms)
     }
 }
 

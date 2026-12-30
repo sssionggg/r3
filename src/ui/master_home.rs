@@ -30,10 +30,10 @@ use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
-    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE,
-    ICON_DOCK_CARD, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status,
-    elevate_overlay, h_hairline, icon_tooltip, is_dark, loading_spinner, pressable, scroll_pane,
-    small_button, status_dot,
+    Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
+    ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_SHIELD, ICON_SPARK, SCROLL_FADE,
+    TabStop as _, centered_status, elevate_overlay, h_hairline, icon_tooltip, is_dark,
+    loading_spinner, pressable, scroll_pane, small_button, status_dot,
 };
 use crate::ui::timeline;
 
@@ -1967,7 +1967,12 @@ fn render_thread_row(
         .focused_row_key
         .as_ref()
         .is_some_and(|(fe, ft)| fe == env_id && ft == thread_id);
-    let show_actions = hovered || focused;
+    let snooze_open = s
+        .master_feed
+        .snooze_menu_target
+        .as_ref()
+        .is_some_and(|(se, st)| se == env_id && st == thread_id);
+    let show_actions = hovered || focused || snooze_open;
     let is_read = row_data.level == HqRowLevel::Read;
     let is_decide = row_data.level == HqRowLevel::Decide;
 
@@ -2017,7 +2022,7 @@ fn render_thread_row(
             Some(status_dot(c.text_muted.alpha(0.75)))
         });
 
-    let row_fill = if peeked || focused {
+    let row_fill = if peeked || focused || snooze_open {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -2120,6 +2125,26 @@ fn render_thread_row(
             | HqDecideReason::ChangesRequested => {}
         }
     }
+    if row_data.woke_at_ms.is_some() {
+        line1_right = line1_right.child(
+            row()
+                .key(format!("master-row-woke/{env_id}/{thread_id}"))
+                .h(18.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(4.5)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.info.fg.alpha(0.14))
+                .child(icon(&ICON_ALARM_CLOCK, 10.0).color(c.info.fg))
+                .child(
+                    text("Woke")
+                        .font(k.ty.small_medium)
+                        .color(c.info.fg)
+                        .nowrap(),
+                ),
+        );
+    }
     for pr_pill in render_row_pr_facts(row_data, &title, in_popout, k) {
         line1_right = line1_right.child(pr_pill);
     }
@@ -2163,6 +2188,66 @@ fn render_thread_row(
         let a_title = title.clone();
         let s_env = env_id.clone();
         let s_tid = thread_id.clone();
+        let z_env = env_id.clone();
+        let z_tid = thread_id.clone();
+        let can_snooze = thr.is_some_and(|t| s.can_snooze_thread_in_env(env_id, t));
+        let snooze_anchor = format!("master-row-snooze/{env_id}/{thread_id}");
+        let snooze_pill = can_snooze.then(|| {
+            let anchor_press = snooze_anchor.clone();
+            row()
+                .key(snooze_anchor)
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Snooze {title}"))
+                .h(20.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(4.5)
+                .center_y()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if snooze_open {
+                    c.bg_accent.alpha(0.20)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if snooze_open {
+                        c.bg_accent.alpha(0.45)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(c.layer_03)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    crate::ui::native_menus::open_master_snooze_menu(
+                        s,
+                        z_env.clone(),
+                        z_tid.clone(),
+                        anchor_press.clone(),
+                        false,
+                        tx,
+                    );
+                })
+                .child(
+                    icon(&ICON_ALARM_CLOCK, 10.5).color(if snooze_open {
+                        c.text_accent
+                    } else {
+                        c.text_muted
+                    }),
+                )
+                .child(
+                    text("Snooze")
+                        .font(k.ty.small_medium)
+                        .color(if snooze_open {
+                            c.text_accent
+                        } else {
+                            c.text_muted
+                        })
+                        .nowrap(),
+                )
+        });
         let h_ids = row_data.entry_ids.clone();
         row()
             .key(format!("master-row-dock/{env_id}/{thread_id}"))
@@ -2190,6 +2275,7 @@ fn render_thread_row(
                     s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
                 }),
             )
+            .children(snooze_pill)
             .child(
                 dock_pill(
                     format!("master-row-settle/{env_id}/{thread_id}"),
@@ -4161,6 +4247,110 @@ fn render_top_sheet_contents(
             }
 
             let is_settled = thr.is_some_and(ThreadShell::is_settled);
+            let is_snoozed = thr.is_some_and(ThreadShell::is_snoozed);
+            let can_snooze = thr.is_some_and(|t| s.can_snooze_thread_in_env(env_id, t));
+            let sheet_snooze_open = s
+                .master_feed
+                .snooze_menu_target
+                .as_ref()
+                .is_some_and(|(se, st)| se == &cur_env && st == thread_id);
+            if is_snoozed {
+                let w_env = env_id.clone();
+                let w_tid = thread_id.clone();
+                let wake_btn = row()
+                    .role("button")
+                    .tab_stop(k)
+                    .label("Wake thread")
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_weak)
+                    .hover_fill(c.layer_03)
+                    .on_press(move |s: &mut AppState| s.unsnooze_from_master(&w_env, &w_tid))
+                    .child(icon(&ICON_ALARM_OFF, 11.5).color(c.text_base))
+                    .child(
+                        text("Wake")
+                            .font(k.ty.small_medium)
+                            .color(c.text_base)
+                            .nowrap(),
+                    );
+                header = header.child(icon_tooltip(
+                    wake_btn,
+                    "master-sheet-wake",
+                    "Wake thread",
+                    None,
+                    Placement::Bottom,
+                ));
+            } else if can_snooze {
+                let z_env = env_id.clone();
+                let z_tid = thread_id.clone();
+                let snooze_btn = row()
+                    .role("button")
+                    .tab_stop(k)
+                    .label("Snooze thread")
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .center_y()
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .fill(if sheet_snooze_open {
+                        c.bg_accent.alpha(0.16)
+                    } else {
+                        c.layer_02
+                    })
+                    .border(
+                        1.0,
+                        if sheet_snooze_open {
+                            c.bg_accent.alpha(0.45)
+                        } else {
+                            c.border_weak
+                        },
+                    )
+                    .hover_fill(if sheet_snooze_open {
+                        c.bg_accent.alpha(0.22)
+                    } else {
+                        c.layer_03
+                    })
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        crate::ui::native_menus::open_master_snooze_menu(
+                            s,
+                            z_env.clone(),
+                            z_tid.clone(),
+                            "master-sheet-snooze".to_owned(),
+                            true,
+                            tx,
+                        );
+                    })
+                    .child(icon(&ICON_ALARM_CLOCK, 11.5).color(if sheet_snooze_open {
+                        c.text_accent
+                    } else {
+                        c.text_muted
+                    }))
+                    .child(
+                        text("Snooze")
+                            .font(k.ty.small_medium)
+                            .color(if sheet_snooze_open {
+                                c.text_accent
+                            } else {
+                                c.text_base
+                            })
+                            .nowrap(),
+                    );
+                header = header.child(icon_tooltip(
+                    snooze_btn,
+                    "master-sheet-snooze",
+                    "Snooze thread",
+                    (!in_popout).then_some("S"),
+                    Placement::Bottom,
+                ));
+            }
             let settle_label = if depth == 1 && has_next {
                 "✓ Settle & Next"
             } else {

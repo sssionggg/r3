@@ -3495,6 +3495,9 @@ impl AppState {
         {
             return Some("This thread is waiting on you. Respond to it before snoozing.");
         }
+        if thread.waits_on_user_action() || thread.pending_guest_message_count > 0 {
+            return Some("This thread is waiting on you. Respond to it before snoozing.");
+        }
         matches!(thread.effective_runtime_status(), "queued" | "preparing" | "starting")
             .then_some("This thread is still starting a turn. Try again once it's running.")
     }
@@ -3712,6 +3715,19 @@ impl AppState {
         self.fork_thread_by_id(&tid);
     }
 
+    pub(crate) fn resolve_snooze_preset(preset: &str) -> (String, &'static str) {
+        let now = epoch_secs_now();
+        match preset {
+            "1h" => (iso8601_utc_from_epoch_secs(now + 3600), "in 1 hour"),
+            "3h" => (iso8601_utc_from_epoch_secs(now + 3 * 3600), "in 3 hours"),
+            "week" => (
+                iso8601_utc_from_epoch_secs(now + 7 * 86_400),
+                "next week",
+            ),
+            _ => (tomorrow_9am_iso8601_utc(), "tomorrow 9:00 AM"),
+        }
+    }
+
     pub fn snooze_thread(&mut self, thread_id: &str, snoozed_until: String, label: &str) {
         self.sidebar_snooze_menu_thread = None;
         let Some(thread) = self.thread_by_id(thread_id) else {
@@ -3737,20 +3753,12 @@ impl AppState {
         }
         self.pending_instant_commit = true;
         self.advance_selection_after_parking(thread_id, &before_order);
+        self.master_feed.bump();
         self.set_notice_banner(format!("Thread snoozed ({label})"));
     }
 
     pub fn snooze_thread_preset(&mut self, thread_id: &str, preset: &str) {
-        let now = epoch_secs_now();
-        let (until, label) = match preset {
-            "1h" => (iso8601_utc_from_epoch_secs(now + 3600), "in 1 hour"),
-            "3h" => (iso8601_utc_from_epoch_secs(now + 3 * 3600), "in 3 hours"),
-            "week" => (
-                iso8601_utc_from_epoch_secs(now + 7 * 86_400),
-                "next week",
-            ),
-            _ => (tomorrow_9am_iso8601_utc(), "tomorrow 9:00 AM"),
-        };
+        let (until, label) = Self::resolve_snooze_preset(preset);
         self.snooze_thread(thread_id, until, label);
     }
 
@@ -3762,6 +3770,7 @@ impl AppState {
             self.sidebar_snooze_menu_thread = None;
         }
         self.change_thread(thread_id, ThreadChange::Wake);
+        self.master_feed.bump();
         self.set_notice_banner("Thread woken");
     }
 

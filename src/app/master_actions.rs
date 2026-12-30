@@ -897,6 +897,73 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    /// Snoozes a thread on any connected environment directly from Hub.
+    pub fn snooze_from_master(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+        label: &str,
+    ) -> bool {
+        let env = norm_env_id(env_id);
+        self.master_feed.snooze_menu_target = None;
+        let was_focused = self
+            .master_feed
+            .focused_row_key
+            .as_ref()
+            .is_some_and(|(fe, ft)| fe == &env && ft == thread_id);
+        let next_focus = if was_focused {
+            let targets = self.master_triage_targets();
+            targets
+                .iter()
+                .position(|(e, t, _)| e == &env && t == thread_id)
+                .and_then(|idx| {
+                    targets
+                        .get(idx + 1)
+                        .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                })
+                .map(|(e, t, _)| (e.clone(), t.clone()))
+        } else {
+            None
+        };
+
+        let ok = if norm_env_id(&self.environment.environment_id) == env {
+            let can = self
+                .thread_by_id(thread_id)
+                .is_some_and(|t| self.can_snooze_thread(t));
+            self.snooze_thread(thread_id, snoozed_until, label);
+            can && self
+                .thread_by_id(thread_id)
+                .is_some_and(|t| t.snoozed_until.is_some())
+        } else {
+            self.snooze_thread_elsewhere(&env, thread_id, snoozed_until, label)
+        };
+        if ok && was_focused {
+            self.master_feed.focused_row_key = next_focus;
+        }
+        self.master_feed.bump();
+        ok
+    }
+
+    /// Snoozes a thread on any connected environment from Hub using a named preset
+    /// (`"1h"`, `"3h"`, `"tomorrow"`, `"week"`).
+    pub fn snooze_preset_from_master(&mut self, env_id: &str, thread_id: &str, preset: &str) -> bool {
+        let (until, label) = Self::resolve_snooze_preset(preset);
+        self.snooze_from_master(env_id, thread_id, until, label)
+    }
+
+    /// Wakes a snoozed thread on any connected environment directly from Hub.
+    pub fn unsnooze_from_master(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.master_feed.snooze_menu_target = None;
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.unsnooze_thread(thread_id);
+        } else {
+            let _ = self.unsnooze_thread_elsewhere(&env, thread_id);
+        }
+        self.master_feed.bump();
+    }
+
     /// Stops a busy thread directly from Master's Working popover or Failed/Blocked card.
     pub fn stop_thread_from_master(&mut self, env_id: &str, thread_id: &str) {
         let env = norm_env_id(env_id);

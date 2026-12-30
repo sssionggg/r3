@@ -70,12 +70,14 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
     t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-a1".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     let mut t2 = test_thread("t-appr-2", "proj-t3code", "Run migrations");
     t2.status = "waiting".to_owned();
     t2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-a2".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     state.threads.push(t1);
     state.threads.push(t2);
@@ -123,6 +125,7 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
     t3.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-a3".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     rt.state.threads.insert(0, t3);
 
@@ -170,6 +173,7 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
     t_empty.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-empty".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     rt.state.threads.push(t_empty);
     rt.state.timelines.insert(
@@ -244,6 +248,7 @@ fn master_inline_question_and_plan_ready_wire_decode_and_implement() {
     tq.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-q1".to_owned(),
         request_kind: Some("user-input".to_owned()),
+        created_at: None,
     }));
     state.threads.push(tq);
     state.timelines.insert(
@@ -353,6 +358,7 @@ fn master_phase2_cross_server_inline_approval_launch_reply_and_peer_link_guard()
     remote_wait.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-r1".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     let mut remote_busy = test_thread("r-busy", "proj-remote", "Run benchmark");
     remote_busy.status = "running".to_owned();
@@ -1976,6 +1982,7 @@ fn provide_secret_in_hq_expands_native_slide_over_sheet() {
         crate::protocol::PendingRuntimeRequestSummary {
             request_id: "sec-hq-1".to_owned(),
             request_kind: Some("secret".to_owned()),
+            created_at: None,
         },
     ));
     state.threads.push(sec_thr);
@@ -4686,4 +4693,430 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
         Some(HqPrState::Conflicting),
         "PullRequestDetailLoaded revealing conflicts must immediately drop ready and show conflicts"
     );
+}
+
+#[test]
+fn hub_row_snooze_hides_and_wakes_back_into_since_your_last_message() {
+    use crate::app::tests::harness::popup_has_item;
+    use crate::app::tests::integrity::commands;
+    use crate::protocol::{
+        ThreadChange, epoch_ms_now, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+
+    let now_ms = epoch_ms_now();
+    let old_turn_ms = now_ms - 600_000;
+    let newer_turn_ms = now_ms - 120_000;
+    let old_done_ms = now_ms - 500_000;
+
+    // Master thread with two turns so `SINCE YOUR LAST MESSAGE` is after Turn 2.
+    let master = test_thread("t-master", "proj-t3code", "Hub");
+    state.persisted.master_threads.insert("env-home".to_owned(), "t-master".to_owned());
+    state.timelines.insert(
+        "t-master".to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "m-u1".to_owned(),
+                message_id: "m-u1".to_owned(),
+                text: "First check-in".to_owned(),
+                timestamp: iso8601_utc_from_epoch_ms(old_turn_ms),
+                attachments: Vec::new(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "m-a1".to_owned(),
+                message_id: "m-a1".to_owned(),
+                text: "All quiet.".to_owned(),
+                timestamp: iso8601_utc_from_epoch_ms(old_turn_ms + 5_000),
+                streaming: false,
+                meta: None,
+            },
+            TimelineItem::UserMessage {
+                id: "m-u2".to_owned(),
+                message_id: "m-u2".to_owned(),
+                text: "Any updates?".to_owned(),
+                timestamp: iso8601_utc_from_epoch_ms(newer_turn_ms),
+                attachments: Vec::new(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "m-a2".to_owned(),
+                message_id: "m-a2".to_owned(),
+                text: "Checking now.".to_owned(),
+                timestamp: iso8601_utc_from_epoch_ms(newer_turn_ms + 5_000),
+                streaming: false,
+                meta: None,
+            },
+        ],
+    );
+
+    let mut target = test_thread("t-gum", "proj-t3code", "Integrate Gum Perp SDK docs");
+    target.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(old_done_ms).into());
+    // Already read before snoozing, and linked to a failing PR so it renders as Decide.
+    target.last_visited_at = Some(iso8601_utc_from_epoch_ms(old_done_ms + 1_000).into());
+    target.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/monte".to_owned(),
+        number: 1423,
+        url: "https://github.com/acme/monte/pull/1423".to_owned(),
+        snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("Integrate Gum Perp SDK docs".to_owned()),
+            checks_state: Some("failing".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/monte".to_owned(),
+        number: 1423,
+        title: "Integrate Gum Perp SDK docs".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("failing".to_owned()),
+        ..Default::default()
+    });
+
+    let mut sibling = test_thread("t-other", "proj-t3code", "Hub new work shortcut");
+    sibling.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(newer_turn_ms + 10_000).into());
+
+    state.threads.extend([master, target, sibling]);
+    state.switch_tab(WorkspaceTab::Master);
+
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-gum".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-gum".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-gum".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: old_done_ms,
+        after_master_msg_id: Some("m-a1".to_owned()),
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-other".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-other".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-other".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: newer_turn_ms + 10_000,
+        after_master_msg_id: Some("m-a2".to_owned()),
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    // Hover / focus `t-gum` so its Hub action dock reveals the Snooze button.
+    rt.update(|s, _| {
+        s.master.input.focused = false;
+        s.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-gum".to_owned()));
+        s.master_feed.bump();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-row-snooze/env-home/t-gum").is_some(),
+        "Hub row dock must expose a Snooze control"
+    );
+
+    // Pressing `s` opens the native snooze preset menu anchored to the row.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("s".into())));
+    settle_frames(&mut rt, 2);
+    let menu = rt.popup_menu().expect("Hub row Snooze native popup");
+    assert!(popup_has_item(menu, "snooze:1h"));
+    assert!(popup_has_item(menu, "snooze:tomorrow"));
+    assert!(popup_has_item(menu, "snooze:custom"));
+
+    // Picking `1h` sends `ThreadChange::Snooze`, hides the row from Hub, and advances keyboard focus.
+    rt.resolve_popup(Some("snooze:1h")).unwrap();
+    settle_frames(&mut rt, 2);
+    assert!(
+        commands(&rx).iter().any(|c| matches!(
+            c,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: ThreadChange::Snooze { .. },
+                ..
+            } if thread_id == "t-gum"
+        )),
+        "Snoozing from Hub must send ThreadChange::Snooze"
+    );
+    assert!(rt.state.thread_by_id("t-gum").unwrap().is_snoozed());
+    assert!(
+        rt.find("master-row/env-home/t-gum").is_none(),
+        "Snoozed thread must disappear from Hub stream immediately"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-other".to_owned())),
+        "Keyboard focus must advance to the next Hub row after snoozing"
+    );
+
+    // Simulate the snooze timer expiring AFTER Turn 2 (server leaves `snoozedUntil` in place!).
+    let wake_ms = now_ms - 5_000;
+    rt.update(|s, tx| {
+        let thr = s.thread_by_id_mut("t-gum").unwrap();
+        thr.snoozed_until = Some(iso8601_utc_from_epoch_ms(wake_ms).into());
+        assert!(!thr.is_snoozed(), "expired snoozedUntil must wake automatically");
+        assert!(s.poll_snooze_wakes(tx), "poll_snooze_wakes must detect expired snooze");
+    });
+    settle_frames(&mut rt, 2);
+
+    // It must resurface in the tail band (`SINCE YOUR LAST MESSAGE`) with a `Woke` badge!
+    let proj = rt.state.project_hq_stream();
+    let tail = proj.bands.last().expect("tail band");
+    assert_eq!(tail.band_id, "tail");
+    let woke_row = tail
+        .rows
+        .iter()
+        .find(|r| r.thread_id == "t-gum")
+        .expect("woken thread must resurface in SINCE YOUR LAST MESSAGE tail band");
+    assert_eq!(woke_row.woke_at_ms, Some(wake_ms));
+    assert!(
+        rt.find("master-row-woke/env-home/t-gum").is_some(),
+        "Woken Hub row must render a Woke badge until visited"
+    );
+
+    // Peeking the woken thread marks it visited, clears the Woke badge, and keeps the row in place
+    // in the tail band (never vanishing or jumping back to an older band).
+    rt.click("master-row-peek/env-home/t-gum");
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-row-woke/env-home/t-gum").is_none());
+    let proj_after = rt.state.project_hq_stream();
+    let tail_after = proj_after.bands.last().expect("tail band after peek");
+    assert!(
+        tail_after.rows.iter().any(|r| r.thread_id == "t-gum" && r.woke_at_ms.is_none()),
+        "Visited woken row must stay in the tail band with Woke badge cleared"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_sheet_and_remote_custom_snooze_wake_and_dismiss_cleanly() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::{
+        ProjectShell, ThreadChange, epoch_ms_now, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let (bridge_remote, remote_rx) = crate::client::ServerBridge::recording();
+    let now_ms = epoch_ms_now();
+    let mut r1 = test_thread("r-thr-1", "proj-r", "Remote migration job");
+    r1.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    // Already read before snoozing (and no PR alerts): waking must still resurface it as Unread!
+    r1.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+    let mut r2 = test_thread("r-thr-2", "proj-r", "Remote index rebuild");
+    r2.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 40_000).into());
+
+    let mut remote = OtherServer::new("env-studio".to_owned(), "Mac Studio".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-r".to_owned(),
+        title: "studio-repo".to_owned(),
+        workspace_root: "/srv/studio/repo".to_owned(),
+        ..Default::default()
+    }];
+    remote.threads = vec![r1, r2];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-studio".to_owned(),
+        label: "Mac Studio".to_owned(),
+        base_url: "http://env-studio.example.test".to_owned(),
+        bearer_token: "token-studio".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+    state.switch_tab(WorkspaceTab::Master);
+
+    for (tid, offset) in [("r-thr-1", 60_000i64), ("r-thr-2", 40_000i64)] {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-studio".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - offset,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    // Peek `r-thr-1` in a Hub Slide-Over Sheet and click `master-sheet-snooze`.
+    rt.click("master-row-peek/env-studio/r-thr-1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-studio", "r-thr-1")));
+    assert!(rt.find("master-sheet-snooze").is_some());
+
+    rt.click("master-sheet-snooze");
+    settle_frames(&mut rt, 2);
+    assert!(rt.popup_menu().is_some());
+    rt.resolve_popup(Some("snooze:custom")).unwrap();
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_modal, crate::app::ActiveModal::CustomSnooze);
+    assert!(rt.find(crate::app::SNOOZE_INPUT_KEY).is_some());
+
+    // Submit custom snooze `30m`: must dispatch to remote server bridge AND advance sheet to `r-thr-2`.
+    rt.update(|s, tx| {
+        s.custom_snooze_input().text = "30m".to_owned();
+        s.submit_custom_snooze(tx);
+    });
+    settle_frames(&mut rt, 3);
+    let sent_remote: Vec<ClientCommand> = remote_rx.try_iter().collect();
+    assert!(
+        sent_remote.iter().any(|c| matches!(
+            c,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: ThreadChange::Snooze { .. },
+                ..
+            } if thread_id == "r-thr-1"
+        )),
+        "Remote custom snooze must send ThreadChange::Snooze to the remote server"
+    );
+    assert!(
+        rt.state.thread_in_env("env-studio", "r-thr-1").unwrap().is_snoozed(),
+        "Remote thread must be snoozed"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-studio", "r-thr-2")),
+        "Snoozing from Layer 1 sheet must advance to the next Hub card"
+    );
+
+    // Close sheet, let the remote snooze expire *after* the peek visit, and verify it resurfaces
+    // as Unread with Woke badge.
+    rt.update(|s, _| s.close_all_master_sheets());
+    let woke_ms = now_ms - 2_000;
+    rt.update(|s, tx| {
+        let remote = s.other_servers.get_mut_pub("env-studio").unwrap();
+        let thr = remote.threads.iter_mut().find(|t| t.id == "r-thr-1").unwrap();
+        thr.last_visited_at = Some(iso8601_utc_from_epoch_ms(woke_ms - 60_000).into());
+        thr.snoozed_until = Some(iso8601_utc_from_epoch_ms(woke_ms).into());
+        assert!(s.poll_snooze_wakes(tx));
+    });
+    settle_frames(&mut rt, 2);
+
+    let proj = rt.state.project_hq_stream();
+    let woke_row = proj
+        .bands
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .find(|r| r.env_id == "env-studio" && r.thread_id == "r-thr-1")
+        .expect("woken remote thread must resurface on Hub even if it was read before snoozing");
+    assert_eq!(woke_row.level, HqRowLevel::Unread);
+    assert_eq!(woke_row.woke_at_ms, Some(woke_ms));
+    let entry_ids = woke_row.entry_ids.clone();
+
+    // Explicitly dismissing (`×` Hide) the woken row must persist cleanly without resurrection.
+    rt.update(move |s, _| s.dismiss_master_entries(&entry_ids));
+    settle_frames(&mut rt, 2);
+    let proj_dismissed = rt.state.project_hq_stream();
+    assert!(
+        !proj_dismissed
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.env_id == "env-studio" && r.thread_id == "r-thr-1"),
+        "Explicitly hiding a woken Hub row must not resurrect it"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn snooze_expiration_hand_raising_and_sidebar_wake_repartition() {
+    use crate::protocol::{
+        PendingRuntimeRequestSummary, epoch_ms_now, iso8601_utc_from_epoch_ms,
+    };
+
+    let now_ms = epoch_ms_now();
+    let future = iso8601_utc_from_epoch_ms(now_ms + 3_600_000);
+    let past = iso8601_utc_from_epoch_ms(now_ms - 5_000);
+
+    // 1. Existing failure snoozed right now stays snoozed; a fresh failure after `snoozed_at` wakes.
+    let mut failed = test_thread("t-fail", "proj-t3code", "Failed build");
+    failed.status = "failed".to_owned();
+    failed.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    failed.snoozed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+    failed.snoozed_until = Some(future.clone().into());
+    assert!(failed.is_snoozed_at(now_ms));
+
+    failed.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_000).into());
+    assert!(!failed.is_snoozed_at(now_ms), "fresh failure after snoozed_at must wake early");
+    assert_eq!(failed.snooze_woke_at_ms(now_ms), Some(now_ms - 1_000));
+
+    // 2. Existing user_input question snoozed stays snoozed; approval wakes immediately.
+    let mut q = test_thread("t-q", "proj-t3code", "Clarification");
+    q.status = "waiting".to_owned();
+    q.snoozed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+    q.snoozed_until = Some(future.clone().into());
+    q.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "q-1".to_owned(),
+        request_kind: Some("user_input".to_owned()),
+        created_at: Some(iso8601_utc_from_epoch_ms(now_ms - 20_000).into()),
+    }));
+    assert!(q.is_snoozed_at(now_ms), "existing question snoozed must stay snoozed");
+    q.pending_runtime_request.as_mut().unwrap().request_kind = Some("approval".to_owned());
+    assert!(!q.is_snoozed_at(now_ms), "approval must wake snoozed thread immediately");
+
+    // 3. Sidebar re-partitions woken thread out of Snoozed shelf and shows `row-woke/{id}`
+    //    under RUNE_VERIFY_MEMO=panic when `poll_snooze_wakes` fires.
+    let (mut state, _rx) = live();
+    state.snoozed_shelf_open = true;
+    let mut thr = test_thread("t-wake-sb", "proj-t3code", "Snoozed sidebar thread");
+    thr.snoozed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+    thr.snoozed_until = Some(future.into());
+    thr.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 40_000).into());
+    state.threads.insert(0, thr);
+    state.switch_tab(WorkspaceTab::Chat);
+
+    let mut rt = sized(state, 1360.0, 860.0);
+    assert!(rt.state.partition_lab_threads().snoozed.iter().any(|t| t.id == "t-wake-sb"));
+    assert!(rt.find("row-woke/t-wake-sb").is_none());
+
+    rt.update(|s, tx| {
+        s.thread_by_id_mut("t-wake-sb").unwrap().snoozed_until = Some(past.into());
+        assert!(s.poll_snooze_wakes(tx));
+    });
+    settle_frames(&mut rt, 2);
+    assert!(
+        !rt.state.partition_lab_threads().snoozed.iter().any(|t| t.id == "t-wake-sb"),
+        "woken thread must leave the Snoozed shelf automatically"
+    );
+    assert!(
+        rt.state.partition_lab_threads().active.iter().any(|t| t.id == "t-wake-sb"),
+        "woken thread must return to the active inbox"
+    );
+    assert!(
+        rt.find("row-woke/t-wake-sb").is_some(),
+        "woken sidebar thread must show the Woke badge until opened"
+    );
+    assert!(rt.duplicate_keys().is_empty());
 }

@@ -92,6 +92,7 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     dirty |= s.poll_pull_requests(Instant::now(), tx);
     dirty |= s.poll_refresh_spins(t, tx);
     dirty |= s.poll_thread_changes(tx);
+    dirty |= s.poll_snooze_wakes(tx);
     dirty |= s.poll_browser(tx);
     dirty |= s.poll_thread_alerts(Instant::now(), tx);
     s.poll_drafts(tx);

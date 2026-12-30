@@ -118,6 +118,7 @@ fn master_thread_is_hidden_from_sidebar_and_counts_but_searchable_in_palette() {
     master.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-m".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     state.threads.push(master);
 
@@ -707,6 +708,7 @@ fn environment_switching_isolates_master_state_and_hides_remote_masters() {
     b_master.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-b".to_owned(),
         request_kind: Some("approval".to_owned()),
+        created_at: None,
     }));
     b.threads = vec![test_thread("b-1", "proj-b", "B work"), b_master];
     b.reach = crate::app::Reach::Live;

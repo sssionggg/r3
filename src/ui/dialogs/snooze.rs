@@ -22,6 +22,12 @@ pub(super) fn mount_custom_snooze(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let (title, name) = match &asked.target {
         SnoozeTarget::Thread(id) => ("Snooze thread", s.thread_by_id(id).map(|t| t.title.clone())),
         SnoozeTarget::Group(id) => ("Snooze group", s.group_name(id)),
+        SnoozeTarget::EnvThread {
+            env_id, thread_id, ..
+        } => (
+            "Snooze thread",
+            s.thread_in_env(env_id, thread_id).map(|t| t.title.clone()),
+        ),
     };
     let now = Zoned::now();
     let wakes = parse_snooze_spec(&asked.input.text, &now);

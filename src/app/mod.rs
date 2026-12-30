@@ -708,6 +708,11 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub new_group_dialog: Option<NewGroupDialog>,
     /// The time typed for the last one, offered again in the menus.
     pub last_custom_snooze: Option<String>,
+    /// Monotonic counter bumped whenever a snoozed thread wakes up on time, so memoized sidebar
+    /// and Hub views re-partition immediately without waiting for a server shell push.
+    pub snooze_wake_rev: u64,
+    /// `(env_id, thread_id, woke_at_ms)` wakes already noticed by `poll_snooze_wakes`.
+    pub(super) snooze_announced_wakes: HashSet<(String, String, i64)>,
     /// A thread that moved in the list, until its row has been scrolled to.
     pub(super) sidebar_reveal_thread: Option<String>,
     pub sidebar_group_menu: Option<(String, String)>,
@@ -2170,6 +2175,8 @@ impl AppState {
             self.terminals = Terminals::default();
             *self.browser = Browser::default();
             self.custom_snooze = None;
+            self.master_feed.snooze_menu_target = None;
+            self.snooze_announced_wakes.clear();
             self.new_group_dialog = None;
             if self.active_modal == ActiveModal::NewGroup {
                 self.active_modal = ActiveModal::None;

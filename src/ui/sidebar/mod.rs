@@ -2086,6 +2086,7 @@ fn sidebar_data_hash(s: &AppState) -> u64 {
             th.finish()
         })
         .hash(&mut h);
+    s.snooze_wake_rev.hash(&mut h);
     h.finish()
 }
 
@@ -2416,6 +2417,7 @@ mod tests {
                     Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
                         request_id: "req".to_owned(),
                         request_kind: Some("command".to_owned()),
+                        created_at: None,
                     }));
             }),
             ("a merged pull request", |s| {

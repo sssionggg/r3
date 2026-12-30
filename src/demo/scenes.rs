@@ -82,6 +82,7 @@ fn preview_servers(s: &mut AppState, dark: bool) {
     asks.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-far".to_owned(),
         request_kind: Some("command_execution".to_owned()),
+        created_at: None,
     }));
     let mut runs = thread("far-runs", "proj-ios", "Archive and upload build 412", "running", "2026-12-18T04:10:00Z");
     runs.latest_run_started_at = Some("2026-12-18T04:10:00Z".into());
@@ -639,6 +640,7 @@ fn setup_electron_parity_chat(s: &mut AppState) {
     sub.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
         request_id: "req-demo".to_owned(),
         request_kind: Some("command".to_owned()),
+        created_at: None,
     }));
     s.threads.push(sub);
 }
@@ -1058,7 +1060,7 @@ pub const SCENES: &[SceneEntry] = &[
             working.status = "running".to_owned();
             working.latest_run_started_at = Some("2026-12-18T09:00:00Z".into());
             let mut snoozed = thread(format!("shelf-z{i}"), format!("Snoozed thread {i}"));
-            snoozed.snoozed_until = Some("2027-01-04T09:00:00Z".into());
+            snoozed.snoozed_until = Some("2099-01-04T09:00:00Z".into());
             let mut settled = thread(format!("shelf-s{i}"), format!("Settled thread {i}"));
             settled.settled_at = Some("2026-12-17T09:00:00Z".into());
             s.threads.extend([working, snoozed, settled]);

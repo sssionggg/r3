@@ -4997,6 +4997,7 @@ fn electron_parity_quotes_steer_fanout_subagents_speech_and_annotate() {
     sub.pending_runtime_request = Some(Box::new(crate::protocol::PendingRuntimeRequestSummary {
         request_id: "req-sub-1".to_owned(),
         request_kind: Some("command".to_owned()),
+        created_at: None,
     }));
     state.threads.push(sub);
 

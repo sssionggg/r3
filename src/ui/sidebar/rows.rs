@@ -17,7 +17,7 @@ use crate::app::{
 };
 use crate::protocol::{
     ThreadShell,
-    format_relative_time_at, format_snooze_wake_label,
+    format_relative_time_at, format_snooze_wake_label_at,
 };
 use crate::ui::custom::memo;
 use crate::ui::theme::{
@@ -275,7 +275,7 @@ pub(super) fn hover_action_slot(
             .center_y()
             .child(icon(&ICON_ALARM_CLOCK, 10.5).color(c.info.fg))
             .child(
-                text(format_snooze_wake_label(until))
+                text(format_snooze_wake_label_at(until, now_secs))
                     .font(k.ty.small)
                     .color(c.info.fg),
             );
@@ -429,6 +429,14 @@ pub(super) fn thread_status_or_time(
     ) {
         return badge;
     }
+    if s.is_thread_woke_unseen(thread) {
+        return row()
+            .key(format!("row-woke/{}", thread.id))
+            .gap(3.0)
+            .center_y()
+            .child(icon(&ICON_ALARM_CLOCK, 10.5).color(k.c.info.fg))
+            .child(text("Woke").font(k.ty.small_medium).color(k.c.info.fg));
+    }
     let ts_src = if thread.is_settled() {
         thread.settled_sort_timestamp()
     } else {
@@ -465,6 +473,9 @@ pub(super) fn hash_thread_shell_meta<H: Hasher>(thread: &ThreadShell, hasher: &m
     thread.handoff.hash(hasher);
     thread.delegated_from.hash(hasher);
     thread.snoozed_until.hash(hasher);
+    thread.snoozed_at.hash(hasher);
+    thread.pending_guest_message_count.hash(hasher);
+    thread.is_snoozed().hash(hasher);
     thread.archived_at.hash(hasher);
     thread.last_error.is_some().hash(hasher);
     thread.last_error_code.hash(hasher);
@@ -575,6 +586,7 @@ pub(super) fn lab_thread_card(
     }
     let can_operate = s.can("orchestration:operate");
     let unseen_done = s.has_unseen_completion(thread);
+    let woke_unseen = s.is_thread_woke_unseen(thread);
     let is_being_dragged = s.is_thread_being_dragged(thread);
     let project_title = index.project_title(&thread.project_id).unwrap_or("No project");
     let child_ask = index.child_ask(s, &thread.id);
@@ -601,6 +613,8 @@ pub(super) fn lab_thread_card(
     can_operate.hash(&mut hasher);
     s.can_organize_threads().hash(&mut hasher);
     unseen_done.hash(&mut hasher);
+    woke_unseen.hash(&mut hasher);
+    s.snooze_wake_rev.hash(&mut hasher);
     is_being_dragged.hash(&mut hasher);
     show_project_name.hash(&mut hasher);
     project_title.hash(&mut hasher);
@@ -1073,6 +1087,7 @@ pub(super) fn lab_slim_row(
     }
     let can_operate = s.can("orchestration:operate");
     let unseen_done = s.has_unseen_completion(thread);
+    let woke_unseen = s.is_thread_woke_unseen(thread);
     let project_title = index.project_title(&thread.project_id).unwrap_or("No project");
     let child_ask = index.child_ask(s, &thread.id);
 
@@ -1090,6 +1105,8 @@ pub(super) fn lab_slim_row(
     can_operate.hash(&mut hasher);
     s.can_organize_threads().hash(&mut hasher);
     unseen_done.hash(&mut hasher);
+    woke_unseen.hash(&mut hasher);
+    s.snooze_wake_rev.hash(&mut hasher);
     project_title.hash(&mut hasher);
     let time_bucket = if thread.is_working_or_waiting() {
         now_secs

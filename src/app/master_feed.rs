@@ -201,6 +201,9 @@ pub enum MasterFeedKind {
         number: u64,
         change: PrFlipKind,
     },
+    Woke {
+        woke_at_ms: i64,
+    },
 }
 
 fn default_one() -> u32 {
@@ -485,6 +488,8 @@ pub struct HqThreadRow {
     pub finish_count: u32,
     /// Authoritative chronological timestamp for this thread's latest meaningful event.
     pub sort_ms: i64,
+    /// Set when the thread recently woke from snooze and has not been visited yet.
+    pub woke_at_ms: Option<i64>,
     /// Optional HQ turn anchor for placing this row below the HQ turn that preceded it.
     pub anchor: Option<String>,
     /// True only if every contributing entry came from historical startup seeding.
@@ -584,6 +589,8 @@ pub struct MasterFeedState {
     fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
     pub working_popover_open: bool,
+    /// Open native snooze preset menu anchored to a Hub row or sheet `(env_id, thread_id)`.
+    pub snooze_menu_target: Option<(String, String)>,
     /// Open multi-PR picker popover anchored to a clicked multi-PR pill on an HQ row.
     pub pr_picker: Option<HqPrPickerState>,
     /// Expanded unified receipt drawers keyed by stable band ID (`"pre"`, `"tail"`, or turn ID).
@@ -657,6 +664,7 @@ impl Default for MasterFeedState {
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
             working_popover_open: false,
+            snooze_menu_target: None,
             pr_picker: None,
             expanded_receipt_bands: HashSet::new(),
             expanded_turns: HashSet::new(),
@@ -823,6 +831,7 @@ impl MasterFeedState {
         self.last_full_snapshot_msg_count = None;
         self.last_compaction_count = 0;
         self.sheet_stack.clear();
+        self.snooze_menu_target = None;
         self.composer_mode = MasterComposerMode::Master;
         self.dirty = false;
         self.bump();
@@ -842,6 +851,13 @@ impl MasterFeedState {
         self.attachment_envs.retain(|_, e| e != &env);
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
         self.frozen_visible_refs = None;
+        if self
+            .snooze_menu_target
+            .as_ref()
+            .is_some_and(|(e, _)| e == &env)
+        {
+            self.snooze_menu_target = None;
+        }
         self.sheet_stack.retain(|layer| {
             !matches!(
                 &layer.kind,
@@ -1143,6 +1159,64 @@ impl AppState {
         }
     }
 
+    /// Records a snooze wake into the Hub stream so the thread resurfaces chronologically at its
+    /// wake time (e.g., in `SINCE YOUR LAST MESSAGE`) and stays in place as `Read` once visited.
+    pub(crate) fn record_master_snooze_wake(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        woke_at_ms: i64,
+    ) {
+        let env = norm_env_id(env_id);
+        if self.is_master_on(&env, thread_id) {
+            return;
+        }
+        let Some(thr) = self.thread_in_env(&env, thread_id) else {
+            return;
+        };
+        if thr.deleted_at.is_some()
+            || !thr.is_listed()
+            || thr.is_archived()
+            || thr.is_settled()
+            || thr.is_snoozed()
+        {
+            return;
+        }
+        if self.master_feed.entries.iter().any(|e| {
+            e.env_id == env
+                && e.thread_id == thread_id
+                && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_at_ms)
+                    || (e.dismissed && e.happened_ms >= woke_at_ms))
+        }) {
+            return;
+        }
+        for e in self.master_feed.entries.iter_mut() {
+            if e.env_id == env
+                && e.thread_id == thread_id
+                && e.is_active()
+                && !matches!(e.kind, MasterFeedKind::PrChanged { .. })
+            {
+                e.superseded = true;
+            }
+        }
+        self.master_feed.entries.push(MasterFeedEntry {
+            id: format!("woke/{env}/{thread_id}/{woke_at_ms}"),
+            env_id: env,
+            thread_id: thread_id.to_owned(),
+            kind: MasterFeedKind::Woke { woke_at_ms },
+            happened_ms: woke_at_ms,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+        self.master_feed.prune(now_epoch_ms());
+        self.master_feed.mark_dirty();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
+    }
+
     /// Seeds the Master stream once per environment on initial live shell load with unread finished,
     /// plan-ready, or failed inbox threads (so Master isn't empty on fresh launch while never
     /// replaying settled history). Also triggers bounded prefetch for currently waiting threads.
@@ -1193,29 +1267,43 @@ impl AppState {
             } else {
                 false
             };
+            let woke_ms = self.unseen_snooze_wake_ms_in_env(&env, thr);
             let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
             let completed_at = thr
                 .latest_result_completed_at()
                 .or(thr.latest_run_completed_at.as_deref());
-            let kind = if thr.has_actionable_plan() {
-                Some(MasterFeedKind::PlanReady { run_id })
-            } else if thr.needs_attention() {
-                Some(MasterFeedKind::Failed { run_id })
-            } else if unread && completed_at.is_some() {
-                Some(MasterFeedKind::Finished {
-                    run_id,
-                    count: 1,
-                    group_id: thr.group.as_ref().map(|g| g.id.clone()),
-                    group_name: thr.group.as_ref().map(|g| g.name.clone()),
-                })
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                let happened_ms = completed_at
+            let kind = if let Some(woke_at_ms) = woke_ms {
+                Some((MasterFeedKind::Woke { woke_at_ms }, woke_at_ms))
+            } else if thr.has_actionable_plan() {
+                let ts = completed_at
                     .and_then(parse_iso8601_utc_ms)
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
                     .unwrap_or_else(now_epoch_ms);
+                Some((MasterFeedKind::PlanReady { run_id }, ts))
+            } else if thr.needs_attention() {
+                let ts = completed_at
+                    .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .unwrap_or_else(now_epoch_ms);
+                Some((MasterFeedKind::Failed { run_id }, ts))
+            } else if unread && completed_at.is_some() {
+                let ts = completed_at
+                    .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .unwrap_or_else(now_epoch_ms);
+                Some((
+                    MasterFeedKind::Finished {
+                        run_id,
+                        count: 1,
+                        group_id: thr.group.as_ref().map(|g| g.id.clone()),
+                        group_name: thr.group.as_ref().map(|g| g.name.clone()),
+                    },
+                    ts,
+                ))
+            } else {
+                None
+            };
+            if let Some((kind, happened_ms)) = kind {
                 eligible.push((thr, kind, happened_ms));
             }
         }
@@ -1226,6 +1314,38 @@ impl AppState {
         eligible.reverse();
 
         for (thr, kind, happened_ms) in eligible {
+            if let MasterFeedKind::Woke { woke_at_ms } = kind {
+                if self.master_feed.entries.iter().any(|e| {
+                    e.env_id == env
+                        && e.thread_id == thr.id
+                        && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_at_ms)
+                            || (e.dismissed && e.happened_ms >= woke_at_ms))
+                }) {
+                    continue;
+                }
+                for e in self.master_feed.entries.iter_mut() {
+                    if e.env_id == env
+                        && e.thread_id == thr.id
+                        && e.is_active()
+                        && !matches!(e.kind, MasterFeedKind::PrChanged { .. })
+                    {
+                        e.superseded = true;
+                    }
+                }
+                self.master_feed.entries.push(MasterFeedEntry {
+                    id: format!("woke/{env}/{}/{woke_at_ms}", thr.id),
+                    env_id: env.clone(),
+                    thread_id: thr.id.clone(),
+                    kind,
+                    happened_ms: woke_at_ms,
+                    after_master_msg_id: None,
+                    disclosed_to_master: false,
+                    superseded: false,
+                    dismissed: false,
+                });
+                added = true;
+                continue;
+            }
             let run_id = thr.latest_run_id.as_deref();
             let seed_id = format!("seed/{env}/{}/{happened_ms}", thr.id);
             let marked_unread = super::read_state::is_marked_unread(thr);
@@ -2316,45 +2436,92 @@ impl AppState {
         }
         let mut changed = false;
         let mut matched: HashSet<&str> = HashSet::new();
+        let mut dismissed_threads: HashSet<(String, String)> = HashSet::new();
         for e in self.master_feed.entries.iter_mut() {
             if entry_ids.iter().any(|id| id == &e.id) {
                 matched.insert(e.id.as_str());
+                dismissed_threads.insert((e.env_id.clone(), e.thread_id.clone()));
                 if !e.dismissed {
                     e.dismissed = true;
                     changed = true;
                 }
             }
         }
-        // When dismissing a live-synthesized inbox row (`live/{env}/{tid}/{completed_ms}`) that
-        // had no persisted journal entry yet, store a dismissed tombstone for its current run so
-        // explicit `Hide from HQ` persists cleanly until a new run finishes or it is marked unread.
-        let synthetic_to_tombstone: Vec<(String, String, String, i64)> = entry_ids
+        // When dismissing a live-synthesized inbox row (`live/{env}/{tid}/{ms}` or
+        // `woke/{env}/{tid}/{ms}`) that had no persisted journal entry yet, store a dismissed
+        // tombstone so explicit `Hide from Hub` persists cleanly until a new run finishes, a later
+        // snooze wakes, or it is marked unread.
+        let synthetic_to_tombstone: Vec<(String, String, String, i64, bool)> = entry_ids
             .iter()
             .filter(|id| !matched.contains(id.as_str()))
             .filter_map(|id| {
-                let rest = id.strip_prefix("live/")?;
+                let (is_woke, rest) = if let Some(r) = id.strip_prefix("woke/") {
+                    (true, r)
+                } else {
+                    (false, id.strip_prefix("live/")?)
+                };
                 let (env_and_tid, ms_str) = rest.rsplit_once('/')?;
                 let (env, tid) = env_and_tid.split_once('/')?;
                 let ms = ms_str.parse::<i64>().ok()?;
-                Some((id.clone(), norm_env_id(env), tid.to_owned(), ms))
+                Some((id.clone(), norm_env_id(env), tid.to_owned(), ms, is_woke))
             })
             .collect();
-        for (id, env, tid, ms) in synthetic_to_tombstone {
-            let run_id = self
-                .thread_in_env(&env, &tid)
-                .and_then(|t| t.latest_run_id.as_deref())
-                .map(str::to_owned);
-            self.master_feed.entries.push(MasterFeedEntry {
-                id,
-                env_id: env,
-                thread_id: tid,
-                kind: MasterFeedKind::Finished {
+        for (id, env, tid, ms, is_woke) in synthetic_to_tombstone {
+            dismissed_threads.insert((env.clone(), tid.clone()));
+            let kind = if is_woke {
+                MasterFeedKind::Woke { woke_at_ms: ms }
+            } else {
+                let run_id = self
+                    .thread_in_env(&env, &tid)
+                    .and_then(|t| t.latest_run_id.as_deref())
+                    .map(str::to_owned);
+                MasterFeedKind::Finished {
                     run_id,
                     count: 1,
                     group_id: None,
                     group_name: None,
-                },
+                }
+            };
+            self.master_feed.entries.push(MasterFeedEntry {
+                id,
+                env_id: env,
+                thread_id: tid,
+                kind,
                 happened_ms: ms,
+                after_master_msg_id: None,
+                disclosed_to_master: true,
+                superseded: false,
+                dismissed: true,
+            });
+            changed = true;
+        }
+        // If any dismissed thread also has a live unseen snooze wake newer than its dismissed
+        // entries, store a dismissed `Woke` tombstone so explicit `Hide from Hub` does not get
+        // resurrected on the next projection pass.
+        let wake_tombstones: Vec<(String, String, i64)> = dismissed_threads
+            .into_iter()
+            .filter_map(|(env, tid)| {
+                let thr = self.thread_in_env(&env, &tid)?;
+                let woke_ms = self.unseen_snooze_wake_ms_in_env(&env, thr)?;
+                let already = self.master_feed.entries.iter().any(|e| {
+                    e.dismissed
+                        && e.env_id == env
+                        && e.thread_id == tid
+                        && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_ms)
+                            || e.happened_ms >= woke_ms)
+                });
+                (!already).then_some((env, tid, woke_ms))
+            })
+            .collect();
+        for (env, tid, woke_ms) in wake_tombstones {
+            self.master_feed.entries.push(MasterFeedEntry {
+                id: format!("woke/{env}/{tid}/{woke_ms}"),
+                env_id: env,
+                thread_id: tid,
+                kind: MasterFeedKind::Woke {
+                    woke_at_ms: woke_ms,
+                },
+                happened_ms: woke_ms,
                 after_master_msg_id: None,
                 disclosed_to_master: true,
                 superseded: false,
@@ -3152,6 +3319,7 @@ impl AppState {
             pr_flips: Vec<(String, u64, PrFlipKind)>,
             finish_count: u32,
             sort_ms: i64,
+            woke_at_ms: Option<i64>,
             has_meaningful_ts: bool,
             anchor: Option<String>,
             is_seeded: bool,
@@ -3239,6 +3407,7 @@ impl AppState {
                 pr_flips: Vec::new(),
                 finish_count: 0,
                 sort_ms: e.happened_ms,
+                woke_at_ms: None,
                 has_meaningful_ts: !is_ready_only,
                 anchor: e.after_master_msg_id.clone(),
                 is_seeded: is_seed,
@@ -3289,6 +3458,7 @@ impl AppState {
                 } => {
                     acc.pr_flips.push((repository.clone(), *number, *change));
                 }
+                MasterFeedKind::Woke { .. } => {}
             }
         }
 
@@ -3321,6 +3491,17 @@ impl AppState {
             })
         };
 
+        let is_wake_dismissed = |env: &str, thread_id: &str, woke_ms: i64| -> bool {
+            self.master_feed.entries.iter().any(|e| {
+                e.dismissed
+                    && e.env_id == env
+                    && e.thread_id == thread_id
+                    && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_ms)
+                        || e.happened_ms >= woke_ms)
+            })
+        };
+
+        let wall_now_ms = crate::protocol::epoch_ms_now();
         let focused_env_norm = norm_env_id(&self.environment.environment_id);
         let mut reconcile_thread = |env: &str, thr: &ThreadShell, is_unread_live: bool| {
             if thr.deleted_at.is_some()
@@ -3335,8 +3516,43 @@ impl AppState {
             {
                 return;
             }
+            let woke_ms = self.unseen_snooze_wake_ms_in_env_at(env, thr, wall_now_ms);
             let key = (env.to_owned(), thr.id.clone());
-            if thread_accs.contains_key(&key) {
+            if let Some(acc) = thread_accs.get_mut(&key) {
+                if let Some(wms) = woke_ms {
+                    acc.woke_at_ms = Some(wms);
+                    if wms > acc.sort_ms {
+                        acc.sort_ms = wms;
+                        acc.has_meaningful_ts = true;
+                        acc.anchor = None;
+                        acc.is_seeded = false;
+                    }
+                }
+                return;
+            }
+            if let Some(wms) = woke_ms {
+                if is_wake_dismissed(env, &thr.id, wms) {
+                    return;
+                }
+                let wake_id = format!("woke/{env}/{}/{wms}", thr.id);
+                thread_accs.insert(
+                    key,
+                    ThreadAcc {
+                        env_id: env.to_owned(),
+                        thread_id: thr.id.clone(),
+                        pr_flips: Vec::new(),
+                        finish_count: 0,
+                        sort_ms: wms,
+                        woke_at_ms: Some(wms),
+                        has_meaningful_ts: true,
+                        anchor: None,
+                        is_seeded: false,
+                        primary_entry_id: wake_id.clone(),
+                        entry_ids: vec![wake_id],
+                        batch_group_id: None,
+                        batch_group_name: None,
+                    },
+                );
                 return;
             }
             let is_actionable = thr.has_actionable_plan()
@@ -3363,6 +3579,7 @@ impl AppState {
                     pr_flips: Vec::new(),
                     finish_count: 1,
                     sort_ms: completed_ms,
+                    woke_at_ms: None,
                     has_meaningful_ts: true,
                     anchor: None,
                     is_seeded: true,
@@ -3411,7 +3628,8 @@ impl AppState {
             };
             let level = if decide_reason.is_some() {
                 HqRowLevel::Decide
-            } else if self.is_thread_unread_in_env(&acc.env_id, thr)
+            } else if acc.woke_at_ms.is_some()
+                || self.is_thread_unread_in_env(&acc.env_id, thr)
                 || acc.batch_group_id.is_some()
             {
                 HqRowLevel::Unread
@@ -3428,6 +3646,7 @@ impl AppState {
                 prs,
                 finish_count: acc.finish_count,
                 sort_ms: acc.sort_ms,
+                woke_at_ms: acc.woke_at_ms,
                 anchor: acc.anchor,
                 is_seeded: acc.is_seeded,
                 primary_entry_id: acc.primary_entry_id,
@@ -3676,6 +3895,7 @@ impl AppState {
                 Some(HqDecideReason::ChangesRequested) => "changes_requested".to_owned(),
                 Some(HqDecideReason::Failed) => "failed".to_owned(),
                 Some(HqDecideReason::PlanReady) => "plan_ready".to_owned(),
+                None if row.woke_at_ms.is_some() => "woke".to_owned(),
                 None if row.has_ready_pr() => "ready_to_merge".to_owned(),
                 None if row.finish_count > 1 => format!("finished x{}", row.finish_count),
                 None if row.level == HqRowLevel::Read => "read".to_owned(),
@@ -4214,6 +4434,64 @@ impl AppState {
         }
     }
 
+    /// Snoozes the thread shown in the topmost Slide-Over Sheet and smoothly advances Layer 1 to
+    /// the next stream card (or pops back to Hub if no cards remain).
+    pub fn snooze_and_advance_master_sheet(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        snoozed_until: String,
+        label: &str,
+    ) -> bool {
+        let env = norm_env_id(env_id);
+        let top_matches = self
+            .master_top_sheet_thread()
+            .is_some_and(|(e, t)| norm_env_id(e) == env && t == thread_id);
+        let targets = if top_matches {
+            self.master_triage_targets()
+        } else {
+            Vec::new()
+        };
+        let next_target = if top_matches {
+            targets
+                .iter()
+                .position(|(e, t, _)| e == &env && t == thread_id)
+                .and_then(|idx| {
+                    targets
+                        .get(idx + 1)
+                        .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                })
+                .map(|(e, t, _)| (e.clone(), t.clone()))
+        } else {
+            None
+        };
+        let ok = self.snooze_from_master(&env, thread_id, snoozed_until, label);
+        if !ok || !top_matches {
+            return ok;
+        }
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = next_target.clone();
+        }
+        if self.master_feed.sheet_stack.len() > 1 {
+            let _ = self.pop_master_sheet();
+        } else if let Some((ne, nt)) = next_target {
+            self.master_peek_thread(ne, nt);
+        } else {
+            self.close_all_master_sheets();
+        }
+        true
+    }
+
+    pub fn snooze_preset_and_advance_master_sheet(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        preset: &str,
+    ) -> bool {
+        let (until, label) = Self::resolve_snooze_preset(preset);
+        self.snooze_and_advance_master_sheet(env_id, thread_id, until, label)
+    }
+
     /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
     pub fn enter_master_new_work_mode(&mut self) {
         self.clear_active_tooltip();
@@ -4318,6 +4596,7 @@ impl AppState {
             || self.is_any_text_input_focused()
             || self.is_terminal_focused()
             || self.master_feed.working_popover_open
+            || self.master_feed.snooze_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()
             || self.master.switch_menu_open
             || self.is_master_model_picker_open()
@@ -4363,6 +4642,24 @@ impl AppState {
                     if top_pair.is_some() {
                         self.settle_and_advance_master_sheet();
                         self.apply_pending_layout_effects(tx);
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "s" => {
+                    if let Some((env, tid)) = top_pair
+                        && self
+                            .thread_in_env(&env, &tid)
+                            .is_some_and(|t| self.can_snooze_thread_in_env(&env, t))
+                    {
+                        crate::ui::native_menus::open_master_snooze_menu(
+                            self,
+                            env,
+                            tid,
+                            "master-sheet-snooze".to_owned(),
+                            true,
+                            tx,
+                        );
                         return true;
                     }
                     false
@@ -4472,6 +4769,21 @@ impl AppState {
                         .map(|(e, t, _)| (e.clone(), t.clone()));
                     self.settle_from_master(&env, &tid);
                     self.master_feed.focused_row_key = next_focus;
+                    true
+                } else {
+                    false
+                }
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "s" => {
+                if let Some((env, tid)) = focused_pair
+                    && self
+                        .thread_in_env(&env, &tid)
+                        .is_some_and(|t| self.can_snooze_thread_in_env(&env, t))
+                {
+                    let anchor = format!("master-row-snooze/{env}/{tid}");
+                    crate::ui::native_menus::open_master_snooze_menu(
+                        self, env, tid, anchor, false, tx,
+                    );
                     true
                 } else {
                     false

@@ -1595,6 +1595,8 @@ pub struct PendingRuntimeRequestSummary {
     pub request_id: String,
     #[serde(default, alias = "kind")]
     pub request_kind: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<Box<str>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
@@ -2007,7 +2009,11 @@ pub struct ThreadShell {
     #[serde(default)]
     pub pinned_at: Option<Box<str>>,
     #[serde(default)]
-    pub snoozed_until: Option<Box<str>>,
+    pub snoozed_until: Option<ThinStr>,
+    #[serde(default)]
+    pub snoozed_at: Option<ThinStr>,
+    #[serde(default)]
+    pub pending_guest_message_count: u32,
     #[serde(default)]
     pub active_run_id: Option<Box<str>>,
     #[serde(default)]
@@ -2263,8 +2269,92 @@ impl ThreadShell {
         self.archived_at.is_some()
     }
 
+    /// Whether this thread raised its hand while snoozed (blocking approval/request, fresh
+    /// question, guest message, or fresh failure), matching `@t3tools/client-runtime`
+    /// `threadRaisedHandWhileSnoozed`.
+    pub fn raised_hand_while_snoozed(&self) -> bool {
+        let is_question = |kind: &str| matches!(kind, "user_input" | "user-input");
+        let snoozed_at_ms = self.snoozed_at.as_deref().and_then(parse_iso8601_utc_ms);
+        if let Some(req) = &self.pending_runtime_request {
+            if !req.request_kind.as_deref().is_some_and(is_question) {
+                return true;
+            }
+            let req_at_ms = req.created_at.as_deref().and_then(parse_iso8601_utc_ms);
+            if snoozed_at_ms.is_none() || req_at_ms.is_none() || req_at_ms > snoozed_at_ms {
+                return true;
+            }
+        }
+        if self.waits_on_user_action() || self.pending_guest_message_count > 0 {
+            return true;
+        }
+        if matches!(self.effective_runtime_status(), "error" | "failed") {
+            let failed_at_ms = self
+                .latest_run_completed_at
+                .as_deref()
+                .and_then(parse_iso8601_utc_ms);
+            if snoozed_at_ms.is_none() || failed_at_ms.is_some_and(|f| Some(f) > snoozed_at_ms) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the thread is actively snoozed at `now_ms`, matching `@t3tools/client-runtime`
+    /// `effectiveSnoozed`: `snoozed_until` must be strictly in the future and the thread must not
+    /// have raised its hand while snoozed.
+    pub fn is_snoozed_at(&self, now_ms: i64) -> bool {
+        let Some(until) = self.snoozed_until.as_deref() else {
+            return false;
+        };
+        let Some(wake_ms) = parse_iso8601_utc_ms(until) else {
+            return false;
+        };
+        if wake_ms <= now_ms {
+            return false;
+        }
+        !self.raised_hand_while_snoozed()
+    }
+
     pub fn is_snoozed(&self) -> bool {
-        self.snoozed_until.is_some()
+        self.is_snoozed_at(epoch_ms_now())
+    }
+
+    /// Epoch ms when a snoozed thread woke up (either because `snoozed_until <= now_ms` or
+    /// because it raised its hand early while snoozed), matching `@t3tools/client-runtime`
+    /// `threadWokeAt`. Returns `None` if the thread has no `snoozed_until` or is still snoozed.
+    pub fn snooze_woke_at_ms(&self, now_ms: i64) -> Option<i64> {
+        let wake_ms = self
+            .snoozed_until
+            .as_deref()
+            .and_then(parse_iso8601_utc_ms)?;
+        if self.raised_hand_while_snoozed() {
+            let snoozed_at_ms = self.snoozed_at.as_deref().and_then(parse_iso8601_utc_ms);
+            let failed_at_ms = if matches!(self.effective_runtime_status(), "error" | "failed") {
+                self.latest_run_completed_at
+                    .as_deref()
+                    .and_then(parse_iso8601_utc_ms)
+                    .filter(|&f| snoozed_at_ms.is_none_or(|s| f > s))
+            } else {
+                None
+            };
+            let is_question = |kind: &str| matches!(kind, "user_input" | "user-input");
+            let question_at_ms = self
+                .pending_runtime_request
+                .as_ref()
+                .filter(|r| r.request_kind.as_deref().is_some_and(is_question))
+                .and_then(|r| r.created_at.as_deref().and_then(parse_iso8601_utc_ms))
+                .filter(|&q| snoozed_at_ms.is_some_and(|s| q > s));
+            if let Some(f) = failed_at_ms
+                && question_at_ms.is_none_or(|q| f >= q)
+            {
+                return Some(f);
+            }
+            if let Some(q) = question_at_ms {
+                return Some(q);
+            }
+            return parse_iso8601_utc_ms(&self.updated_at).or(snoozed_at_ms);
+        }
+        (wake_ms <= now_ms).then_some(wake_ms)
     }
 
     /// Returns all active linked pull requests on this thread (excluding `stack-dismissed`),
@@ -2509,9 +2599,15 @@ impl ThreadShell {
     /// `max(createdAt, unsettledAt, latestRunRequestedAt, latestRunCompletedAt)`.
     /// Falls back to `latestUserMessageAt` then `updatedAt` on older servers.
     pub fn inbox_sort_timestamp(&self) -> &str {
+        let now_ms = epoch_ms_now();
+        let woke_ts = self
+            .snoozed_until
+            .as_deref()
+            .filter(|u| parse_iso8601_utc_ms(u).is_some_and(|ms| ms <= now_ms));
         [
             (!self.created_at.is_empty()).then_some(self.created_at.as_str()),
             self.unsettled_at.as_deref().filter(|s| !s.is_empty()),
+            woke_ts,
             self.latest_run_requested_at
                 .as_deref()
                 .filter(|s| !s.is_empty()),
@@ -2633,6 +2729,8 @@ impl ThreadShell {
             opt_str "archivedAt" => archived_at,
             opt_str "deletedAt" => deleted_at,
             opt_str "snoozedUntil" => snoozed_until,
+            opt_str "snoozedAt" => snoozed_at,
+            usize "pendingGuestMessageCount" => pending_guest_message_count,
             opt_str "lastResultAt" => last_result_at,
             opt_str "lastVisitedAt" => last_visited_at,
             opt_bool "latestRunQuiet" => latest_run_quiet,

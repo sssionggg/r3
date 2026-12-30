@@ -68,7 +68,10 @@ impl ThreadShell {
         self.settled_override = place.settled_override.map(String::into_boxed_str);
         self.settled_at = place.settled_at.map(String::into_boxed_str);
         self.unsettled_at = place.unsettled_at.map(String::into_boxed_str);
-        self.snoozed_until = place.snoozed_until.map(String::into_boxed_str);
+        self.snoozed_until = place.snoozed_until.map(super::ThinStr::from);
+        if self.snoozed_until.is_none() {
+            self.snoozed_at = None;
+        }
         self.archived_at = place.archived_at.map(String::into_boxed_str);
     }
 
