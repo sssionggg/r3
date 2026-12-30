@@ -3369,6 +3369,10 @@ impl AppState {
         if use_worktree && self.selected_thread.as_deref() == Some(launch_thread_id.as_str()) {
             self.sync_worktree_setup_subscription(&launch_thread_id);
         }
+        // Register the newly launched thread in `work_news` immediately so even a fast completion
+        // on the first server update surfaces in the Hub feed without being treated as first-sight.
+        self.note_thread_news(Some(&launch_thread_id), Instant::now());
+        self.master_feed.bump();
     }
 
     pub fn popout_composer_mut(&mut self, thread_id: &str) -> &mut TextEdit {

@@ -863,6 +863,7 @@ fn master_home_startup_default_and_persisted_roundtrip() {
 fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     let (mut state, rx) = live();
     state.environment.environment_id = "env-home".to_owned();
+    state.threads.clear();
     state.switch_tab(WorkspaceTab::Master);
 
     // 1. Threads in a sidebar folder (`ThreadGroup`) must NOT collapse into a confusing Batch card.
@@ -6626,4 +6627,398 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         r_rm[0]
     );
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_shows_all_new_running_threads_immediately_across_sources_and_exclusions() {
+    use crate::protocol::{
+        PendingBackgroundTaskSummary, PendingRuntimeRequestSummary, epoch_ms_now,
+        iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    let hub = test_thread("t-hub", "proj-t3code", "Hub");
+    state.threads.push(hub);
+    state.set_master_thread("t-hub".to_owned());
+    state.timelines.insert(
+        "t-hub".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "hub-u1".to_owned(),
+            message_id: "hub-u1".to_owned(),
+            text: "Track active work".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+            automation: None,
+        }],
+    );
+
+    // 1. Thread created via regular Chat launch (`create_or_launch_thread` — not Hub `+ New work`).
+    let project = state.projects[0].clone();
+    let chat_tid = state
+        .create_or_launch_thread(
+            project.clone(),
+            String::new(),
+            ModelSelection::new("codex", "gpt-5.4"),
+            "full-access".to_owned(),
+            false,
+            None,
+            Some(crate::app::Words::User(
+                "Audit SQL query latency".to_owned(),
+            )),
+            None,
+            None,
+        )
+        .expect("chat launch thread id");
+
+    // 2. Empty draft thread must NOT appear until launched, then MUST appear immediately on send.
+    let draft_tid = state
+        .create_or_launch_thread(
+            project,
+            "Draft work".to_owned(),
+            ModelSelection::new("codex", "gpt-5.4"),
+            "full-access".to_owned(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("draft thread id");
+    assert!(state.draft_threads.contains(&draft_tid));
+
+    // 3. Externally launched running thread arriving via `ThreadUpdated` (e.g., Hub agent
+    //    `t3_thread_launch`, web client, or automation), already visited so `level == Read`.
+    let mut ext_run = test_thread("t-ext-run", "proj-t3code", "External agent run");
+    ext_run.status = "running".to_owned();
+    ext_run.active_run_id = Some("run-ext-1".into());
+    ext_run.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+    ext_run.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 15_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(ext_run)));
+
+    // 4. Thread waiting on a background subagent (`is_waiting() == true`, `!is_waiting_on_user()`)
+    //    on focused server must also stay visible as running in the feed.
+    let mut bg_wait = test_thread("t-bg-wait", "proj-t3code", "Parent awaiting subagent");
+    bg_wait.status = "idle".to_owned();
+    bg_wait.updated_at = iso8601_utc_from_epoch_ms(now_ms - 8_000);
+    bg_wait.pending_background_tasks.push(PendingBackgroundTaskSummary {
+        task_id: "bg-1".to_owned(),
+        kind: "subagent".to_owned(),
+        awaited: Some(true),
+        needs_user_action: Some(false),
+        ..Default::default()
+    });
+    state.threads.push(bg_wait);
+
+    // 5. Running thread on a live pooled remote server.
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "remote-api".to_owned(),
+        workspace_root: "/srv/remote-api".to_owned(),
+        ..Default::default()
+    }];
+    let mut rem_run = test_thread("t-rem-run", "proj-remote", "Remote indexing job");
+    rem_run.status = "running".to_owned();
+    rem_run.active_run_id = Some("run-rem-1".into());
+    rem_run.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 5_000).into());
+    remote.threads = vec![rem_run];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    // 6. Exclusions: running Master thread, running subagent, waiting-on-user, settled, snoozed.
+    if let Some(m) = state.thread_by_id_mut("t-hub") {
+        m.status = "running".to_owned();
+    }
+    let mut sub = test_thread("t-sub-run", "proj-t3code", "Delegated subagent");
+    sub.status = "running".to_owned();
+    sub.lineage = Some(Box::new(super::harness::test_lineage(&chat_tid, "subagent")));
+    state.threads.push(sub);
+
+    let mut waiting_user = test_thread("t-wait-user", "proj-t3code", "Needs approval");
+    waiting_user.status = "waiting".to_owned();
+    waiting_user.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-1".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(waiting_user);
+
+    let mut settled_run = test_thread("t-settled-run", "proj-t3code", "Settled job");
+    settled_run.status = "running".to_owned();
+    settled_run.settled_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+    state.threads.push(settled_run);
+
+    let mut snoozed_run = test_thread("t-snoozed-run", "proj-t3code", "Snoozed job");
+    snoozed_run.status = "running".to_owned();
+    snoozed_run.snoozed_until = Some(iso8601_utc_from_epoch_ms(now_ms + 3_600_000).into());
+    state.threads.push(snoozed_run);
+
+    state.switch_tab(WorkspaceTab::Master);
+
+    let proj = state.project_hq_stream();
+    let tail = proj
+        .bands
+        .iter()
+        .find(|b| b.is_tail)
+        .expect("tail band after Hub turn");
+    let tail_ids: Vec<&str> = tail.rows.iter().map(|r| r.thread_id.as_str()).collect();
+    for expected in [chat_tid.as_str(), "t-ext-run", "t-bg-wait", "t-rem-run"] {
+        let row = tail
+            .rows
+            .iter()
+            .find(|r| r.thread_id == expected)
+            .unwrap_or_else(|| panic!("expected running thread {expected} in tail band: {tail_ids:?}"));
+        assert!(row.is_running, "expected {expected} to be marked is_running");
+    }
+    let all_ids: Vec<&str> = proj
+        .bands
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .map(|r| r.thread_id.as_str())
+        .collect();
+    for excluded in [
+        draft_tid.as_str(),
+        "t-hub",
+        "t-sub-run",
+        "t-wait-user",
+        "t-settled-run",
+        "t-snoozed-run",
+    ] {
+        assert!(
+            !all_ids.contains(&excluded),
+            "excluded thread {excluded} must not appear in feed rows: {all_ids:?}"
+        );
+    }
+
+    // Visited running row (`t-ext-run`) has `Read` level yet MUST NOT be counted in `Clear N read`.
+    let ext_row = tail.rows.iter().find(|r| r.thread_id == "t-ext-run").unwrap();
+    assert_eq!(ext_row.level, HqRowLevel::Read);
+    assert_eq!(
+        tail.read_count, 0,
+        "running threads must never be counted in Clear read"
+    );
+
+    // `<r3_master_context>` visible stream refs label running rows as `"running"`.
+    let refs = state.current_visible_master_refs();
+    let ext_ref = refs
+        .iter()
+        .find(|r| r.thread_id == "t-ext-run")
+        .expect("t-ext-run in visible refs");
+    assert_eq!(ext_ref.kind_label, "running");
+
+    // Launching the draft thread via `send_message` makes it appear immediately as running.
+    state.selected_thread = Some(draft_tid.clone());
+    state.composer = crate::composer_md::new_edit("Run draft task");
+    assert!(state.submit_composer());
+    let after_draft_send = state.project_hq_stream();
+    assert!(
+        after_draft_send
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == draft_tid && r.is_running),
+        "draft thread must appear in Hub feed immediately once launched"
+    );
+
+    // Fast completion on the VERY FIRST `ThreadUpdated` after `create_or_launch_thread`
+    // (without any intermediate server `running` packet) must still record a `Finished` entry
+    // because `spawn_optimistic_thread` registered the thread in `work_news`.
+    state.apply_event(ClientEvent::ThreadLaunched(chat_tid.clone()));
+    state.optimistic_running_threads.remove(&chat_tid);
+    let mut fast_done = state.thread_by_id(&chat_tid).unwrap().clone();
+    fast_done.status = "idle".to_owned();
+    fast_done.latest_run_id = Some("run-fast-1".into());
+    fast_done.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms + 2_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(fast_done)));
+    assert!(
+        state.master_feed.entries.iter().any(|e| {
+            e.is_active()
+                && e.thread_id == chat_tid
+                && matches!(e.kind, MasterFeedKind::Finished { run_id: Some(ref r), .. } if r == "run-fast-1")
+        }),
+        "fast first-packet completion after optimistic launch must emit Finished entry in feed"
+    );
+
+    // Render Hub UI under RUNE_VERIFY_MEMO=panic and verify running rows render cleanly.
+    state.switch_tab(WorkspaceTab::Master);
+    let rt = sized(state, 1440.0, 860.0);
+    assert!(rt.find("master-row/env-home/t-ext-run").is_some());
+    assert!(rt.find("master-row/env-remote/t-rem-run").is_some());
+    assert!(rt.find(&format!("master-row/env-home/{draft_tid}")).is_some());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_running_row_dismiss_resurface_and_stop_lifecycle() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = epoch_ms_now();
+
+    // 1. Live-synthesized running thread: hiding suppresses it for that active run, completion
+    //    resurfaces it, and starting a new run after hiding an older finished row resurfaces it.
+    let mut t1 = test_thread("t-run-1", "proj-t3code", "Compile benchmarks");
+    t1.status = "running".to_owned();
+    t1.active_run_id = Some("run-1".into());
+    t1.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 5_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(t1)));
+
+    let proj1 = state.project_hq_stream();
+    let row1 = proj1
+        .bands
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .find(|r| r.thread_id == "t-run-1")
+        .expect("t-run-1 visible while running");
+    assert!(row1.is_running);
+    let ids1 = row1.entry_ids.clone();
+
+    state.dismiss_master_entries(&ids1);
+    let proj_hidden = state.project_hq_stream();
+    assert!(
+        !proj_hidden
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-run-1"),
+        "hiding a running row must not resurrect it while the same run is active"
+    );
+
+    // When `run-1` finishes, `work_news` must still surface the completion (tombstone must NOT
+    // collide with `MasterFeedKind::Finished` dedup).
+    let mut t1_done = state.thread_by_id("t-run-1").unwrap().clone();
+    t1_done.status = "idle".to_owned();
+    t1_done.active_run_id = None;
+    t1_done.latest_run_id = Some("run-1".into());
+    t1_done.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms + 1_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(t1_done)));
+    let proj_done = state.project_hq_stream();
+    let done_row = proj_done
+        .bands
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .find(|r| r.thread_id == "t-run-1")
+        .expect("t-run-1 must resurface when run-1 finishes");
+    assert!(!done_row.is_running);
+
+    // Hide the finished `run-1` row, then start `run-2` -> must resurface immediately as running!
+    let done_ids = done_row.entry_ids.clone();
+    state.dismiss_master_entries(&done_ids);
+    assert!(
+        !state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-run-1")
+    );
+    let mut t1_run2 = state.thread_by_id("t-run-1").unwrap().clone();
+    t1_run2.status = "running".to_owned();
+    t1_run2.active_run_id = Some("run-2".into());
+    t1_run2.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms + 5_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(t1_run2)));
+    let proj_run2 = state.project_hq_stream();
+    assert!(
+        proj_run2
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-run-1" && r.is_running),
+        "starting run-2 on a previously dismissed thread must show it running immediately"
+    );
+
+    // 2. Hiding a running row that ALREADY has an older active `Finished` entry must ALSO write a
+    //    running tombstone so it stays hidden while `run-3` is active.
+    let mut t2 = test_thread("t-run-2", "proj-t3code", "Prior finished now running");
+    t2.status = "running".to_owned();
+    t2.active_run_id = Some("run-3".into());
+    t2.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 2_000).into());
+    t2.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    state.threads.push(t2);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-t2-old".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-run-2".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-old".into()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    let t2_ids = state
+        .project_hq_stream()
+        .bands
+        .iter()
+        .flat_map(|b| b.rows.iter())
+        .find(|r| r.thread_id == "t-run-2")
+        .expect("t-run-2 visible")
+        .entry_ids
+        .clone();
+    state.dismiss_master_entries(&t2_ids);
+    assert!(
+        !state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-run-2"),
+        "hiding a running row with prior Finished entry must not resurrect while run-3 is active"
+    );
+
+    // 3. Stopping/cancelling a newly running thread without prior entries removes the transient row.
+    let mut t3 = test_thread("t-stop", "proj-t3code", "Cancelled experiment");
+    t3.status = "running".to_owned();
+    t3.active_run_id = Some("run-stop-1".into());
+    t3.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_000).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(t3)));
+    assert!(
+        state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-stop" && r.is_running)
+    );
+    let mut t3_stopped = state.thread_by_id("t-stop").unwrap().clone();
+    t3_stopped.status = "cancelled".to_owned();
+    t3_stopped.active_run_id = None;
+    t3_stopped.latest_run_stop_requested = Some(true);
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(t3_stopped)));
+    assert!(
+        !state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-stop"),
+        "cancelled brand-new run with no prior entries must cleanly drop from the feed"
+    );
 }

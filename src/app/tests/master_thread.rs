@@ -161,7 +161,8 @@ fn master_thread_is_hidden_from_sidebar_and_counts_but_searchable_in_palette() {
 
 #[test]
 fn popout_master_hud_works_before_first_message_and_docks_back_to_main() {
-    let (state, rx) = live();
+    let (mut state, rx) = live();
+    state.threads.clear();
     assert_eq!(state.master_thread_id(), None);
 
     // Floating works BEFORE sending any first message!

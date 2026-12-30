@@ -781,6 +781,7 @@ impl AppState {
                     draft: spec.draft.clone(),
                 },
             );
+            let launch_id = spec.id.clone();
             self.send_live(ClientCommand::LaunchThread(Box::new(LaunchThreadRequest {
                 thread_id: Some(spec.id),
                 reuse_existing_thread: false,
@@ -800,7 +801,11 @@ impl AppState {
                 link_pr: spec.link_pr,
                 background: spec.background,
             })));
+            // Register the optimistic running thread in `work_news` immediately so even a fast
+            // completion on the very first `ThreadUpdated` is tracked as a live transition.
+            self.note_thread_news(Some(&launch_id), Instant::now());
         }
+        self.master_feed.bump();
     }
 
     /// Ensures `parent` belongs to a sidebar thread group (assigning and syncing a new one if
