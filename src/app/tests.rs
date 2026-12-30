@@ -6614,14 +6614,27 @@ fn offline_drop_keeps_workspace_open_shows_offline_bar_and_preserves_cached_clou
     let mut rt = mount(state);
     assert!(
         rt.find("banner-offline").is_some(),
-        "expected calm offline/reconnecting bar at top of workspace"
+        "expected Electron-style offline banner docked above the chat composer"
     );
+    assert!(rt.find("banner-offline-disconnect").is_some());
+    assert!(rt.find("banner-offline-retry").is_some());
+    assert!(
+        rt.find("composer-card").is_some(),
+        "composer card must remain visible and draftable while offline"
+    );
+
+    // Switching to a non-Chat tab without a composer falls back to the floating offline toast
+    // with Reconnect + Switch actions (so offline awareness persists everywhere without duplicating
+    // on Chat).
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("banner-offline").is_some());
     assert!(rt.find("banner-offline-retry").is_some());
     assert!(rt.find("banner-offline-connect").is_some());
 
     // Open Connect modal while offline: cached machine stays listed with Retry + warning callout.
     rt.click("banner-offline-connect");
-    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.active_modal, ActiveModal::Connect);
     assert!(
         rt.find("cloud-env-0").is_some(),
@@ -6636,13 +6649,14 @@ fn offline_drop_keeps_workspace_open_shows_offline_bar_and_preserves_cached_clou
     // Also verify cold-start offline transition keeps warm-cached workspace open without slamming Connect modal.
     rt.update(|s, _| {
         s.active_modal = ActiveModal::None;
+        s.switch_tab(WorkspaceTab::Chat);
         s.connection = ConnectionState::Connecting("T3 Connect · Demo Workstation".to_owned());
         s.apply_event(ClientEvent::ConnectionOffline {
             label: "Demo Workstation".to_owned(),
             detail: "Network error contacting Clerk".to_owned(),
         });
     });
-    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
     assert!(matches!(
         rt.state.connection,
         ConnectionState::Offline { .. }
@@ -6653,6 +6667,157 @@ fn offline_drop_keeps_workspace_open_shows_offline_bar_and_preserves_cached_clou
         "cold-start offline must NOT force open Connect modal over warm-cached workspace"
     );
     assert!(rt.find("banner-offline").is_some());
+    assert!(rt.find("composer-card").is_some());
+}
+
+#[test]
+fn system_offline_docks_electron_banner_above_composer_keeps_drafting_and_handles_actions() {
+    let mut state = AppState::new_with_fixtures();
+    let (bridge, sent) = crate::client::ServerBridge::recording();
+    state.bridge = Some(bridge);
+    state.environment.environment_id = "env-mac-studio".to_owned();
+    state.environment.label = "Studio Workstation".to_owned();
+    state.connected_via_t3_connect = true;
+    state.connection = ConnectionState::Connected {
+        base_url: "https://mac-studio.t3coderelay.com".to_owned(),
+        ws_live: true,
+    };
+
+    // 1. OS reports device offline while connected to a remote server -> immediately shows
+    //    Electron-style docked amber banner with "<Host> is offline" + "This device is offline".
+    let mut offline_net = rune::NetworkStatus::default();
+    offline_net.online = false;
+    state.handle_network_change(offline_net);
+    let copy = state
+        .offline_banner_copy()
+        .expect("remote server should report offline immediately when device goes offline");
+    assert_eq!(copy.title, "Studio Workstation is offline");
+    assert_eq!(copy.description.as_deref(), Some("This device is offline"));
+    assert!(!copy.reconnecting);
+    assert!(state.shows_composer_offline_banner());
+
+    let mut rt = mount_sized(state, 1360.0, 860.0);
+    let banner = rect_of(&rt, "banner-offline").expect("docked offline banner mounted");
+    let card = rect_of(&rt, "composer-card").expect("composer card stays mounted while offline");
+    let disconnect = rect_of(&rt, "banner-offline-disconnect").expect("Disconnect server button");
+    let retry = rect_of(&rt, "banner-offline-retry").expect("Reconnect button");
+
+    // Banner is horizontally inset inside composer-card and tucked directly onto its top edge.
+    assert!(
+        banner.0 > card.0 + 10.0 && banner.0 + banner.2 < card.0 + card.2 - 10.0,
+        "offline banner must be horizontally inset inside composer-card: banner={banner:?} card={card:?}"
+    );
+    assert!(
+        banner.1 < card.1 && (banner.1 + banner.3) >= card.1 - 1.0 && (banner.1 + banner.3) <= card.1 + 8.0,
+        "offline banner must tuck cleanly onto the top rim of composer-card: banner={banner:?} card={card:?}"
+    );
+    // Disconnect server sits immediately left of Reconnect on the right side of the banner,
+    // and both sit above the composer card's top border so clicks are never intercepted.
+    assert!(
+        disconnect.0 + disconnect.2 <= retry.0 + 1.0
+            && disconnect.1 + disconnect.3 <= card.1 + 0.5
+            && retry.1 + retry.3 <= card.1 + 0.5,
+        "Disconnect server and Reconnect must stay clear of composer-card: disc={disconnect:?} retry={retry:?} card={card:?}"
+    );
+    // No duplicate floating toast stack when only the docked offline banner is active.
+    assert!(
+        rt.find("floating-toast-stack").is_none(),
+        "Chat composer offline banner must not duplicate the floating toast"
+    );
+
+    // 2. Cold-start ConnectionState::Offline with live bridge still keeps composer visible & draftable
+    //    (never replaced by composer-offline), disables sending, and never slams Connect modal.
+    rt.update(|s, _| {
+        s.connection = ConnectionState::Offline {
+            label: "Studio Workstation".to_owned(),
+            detail: "network unreachable".to_owned(),
+        };
+        s.composer = crate::composer_md::new_edit("Draft written while offline");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-offline").is_none());
+    assert!(rt.find("composer-card").is_some());
+    assert!(rt.find("banner-offline").is_some());
+    assert!(!rt.state.can_send_composer());
+    assert!(!rt.state.submit_composer());
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert_eq!(rt.state.composer.text, "Draft written while offline");
+
+    // 3. Reconnect button sends WakeProbe without disturbing the draft.
+    rt.click("banner-offline-retry");
+    rt.frame(2.0 / 60.0);
+    assert!(
+        sent.try_iter()
+            .any(|cmd| matches!(cmd, crate::client::ClientCommand::WakeProbe)),
+        "Reconnect must send WakeProbe"
+    );
+    assert_eq!(rt.state.composer.text, "Draft written while offline");
+
+    // 4. Online network + ws_live: false switches copy to "<Host> is reconnecting" + "Retry now".
+    rt.update(|s, _| {
+        s.last_network_online = Some(true);
+        s.connection = ConnectionState::Connected {
+            base_url: "https://mac-studio.t3coderelay.com".to_owned(),
+            ws_live: false,
+        };
+    });
+    rt.frame(3.0 / 60.0);
+    let reconnecting = rt
+        .state
+        .offline_banner_copy()
+        .expect("ws_live: false should show reconnecting banner");
+    assert_eq!(reconnecting.title, "Studio Workstation is reconnecting");
+    assert_eq!(reconnecting.description, None);
+    assert!(reconnecting.reconnecting);
+
+    // 5. Loopback local server with ws_live: true is NOT falsely marked offline when Wi-Fi drops.
+    rt.update(|s, _| {
+        s.connected_via_t3_connect = false;
+        s.active_ssh_tunnel = None;
+        s.connection = ConnectionState::Connected {
+            base_url: "http://127.0.0.1:3773".to_owned(),
+            ws_live: true,
+        };
+        let mut offline_net = rune::NetworkStatus::default();
+        offline_net.online = false;
+        s.handle_network_change(offline_net);
+    });
+    rt.frame(4.0 / 60.0);
+    assert!(!rt.state.is_connection_offline_or_reconnecting());
+    assert!(rt.find("banner-offline").is_none());
+
+    // 6. Disconnect server disables a remote catalog server cleanly (clearing draft guard first).
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("");
+        s.connected_via_t3_connect = true;
+        s.persisted.environment_catalog.push(crate::storage::CatalogEnvironment {
+            environment_id: "env-mac-studio".to_owned(),
+            label: "Studio Workstation".to_owned(),
+            machine_kind: Some("mac-studio".to_owned()),
+            is_local: false,
+            enabled: true,
+            pinned: false,
+            routes: Vec::new(),
+        });
+        s.connection = ConnectionState::Connected {
+            base_url: "https://mac-studio.t3coderelay.com".to_owned(),
+            ws_live: false,
+        };
+    });
+    rt.frame(5.0 / 60.0);
+    rt.click("banner-offline-disconnect");
+    rt.frame(6.0 / 60.0);
+    assert!(
+        !rt.state
+            .persisted
+            .environment_catalog
+            .iter()
+            .find(|e| e.environment_id == "env-mac-studio")
+            .expect("catalog entry exists")
+            .enabled,
+        "Disconnect server must disable the remote catalog environment"
+    );
+    assert_eq!(rt.state.connection, ConnectionState::Disconnected);
 }
 
 #[test]
