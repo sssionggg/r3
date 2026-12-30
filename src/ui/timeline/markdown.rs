@@ -1227,18 +1227,44 @@ pub(super) fn render_message_markdown(
 
 pub(super) fn render_message_attachment_chip(s: &AppState, att: &ChatAttachmentSummary, k: &Kit) -> El {
     let c = &k.c;
-    if att.is_image()
-        && let Some(img) = s.attachment_previews.get(&att.id)
-    {
-        return super::items::lightbox_image_tile(
-            format!("msg-att/{}", att.id),
-            att.id.clone(),
-            att.name.clone(),
-            img,
-            144.0,
-            96.0,
-            k,
-        );
+    if att.is_image() {
+        if let Some(img) = s.attachment_previews.get(&att.id) {
+            return super::items::lightbox_image_tile(
+                format!("msg-att/{}", att.id),
+                att.id.clone(),
+                att.name.clone(),
+                img,
+                144.0,
+                96.0,
+                k,
+            );
+        }
+        // Reserve the exact 144x96 tile footprint before decode so async preview arrival
+        // never shifts surrounding timeline rows mid-scroll.
+        return col()
+            .key(format!("msg-att/{}", att.id))
+            .size(144.0, 96.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(10.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_weak)
+            .clip_rounded(10.0)
+            .center()
+            .child(icon(&ICON_IMAGE, 16.0).color(c.bg_accent))
+            .child(
+                text(att.name.clone())
+                    .max_w(124.0)
+                    .font(meta_medium_font(k))
+                    .color(c.text_base)
+                    .truncate(),
+            )
+            .child(
+                text(format_byte_size(att.size_bytes))
+                    .font(meta_font(k))
+                    .color(c.text_faint),
+            );
     }
     row()
         .key(format!("msg-att/{}", att.id))
@@ -1249,21 +1275,7 @@ pub(super) fn render_message_attachment_chip(s: &AppState, att: &ChatAttachmentS
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
         .center_y()
-        .child(
-            icon(
-                if att.is_image() {
-                    &ICON_IMAGE
-                } else {
-                    &ICON_FILE
-                },
-                12.5,
-            )
-            .color(if att.is_image() {
-                c.bg_accent
-            } else {
-                c.text_muted
-            }),
-        )
+        .child(icon(&ICON_FILE, 12.5).color(c.text_muted))
         .child(
             text(att.name.clone())
                 .max_w(180.0)
@@ -1278,16 +1290,41 @@ pub(super) fn render_message_attachment_chip(s: &AppState, att: &ChatAttachmentS
         )
 }
 
+/// Number of diff lines shown inline inside a timeline `FileChange` card before truncating.
+pub(super) const DIFF_PREVIEW_SHOWN_LINES: usize = 24;
+const DIFF_PREVIEW_OLD_LINES: usize = 10;
+
+/// Exact `(shown_lines, has_more)` geometry that [`diff_preview`] will produce for a diff.
+pub(crate) fn diff_preview_shape(
+    old_str: Option<&str>,
+    new_str: Option<&str>,
+    diff_str: Option<&str>,
+) -> (usize, bool) {
+    if let Some(raw) = diff_str {
+        let headers = if raw.lines().any(|line| line.starts_with("@@")) {
+            raw.lines().take_while(|line| !line.starts_with("@@")).count()
+        } else {
+            0
+        };
+        let total = raw.lines().skip(headers).count();
+        (total.min(DIFF_PREVIEW_SHOWN_LINES), total > DIFF_PREVIEW_SHOWN_LINES)
+    } else {
+        let old_total = old_str.unwrap_or_default().lines().count();
+        let new_total = new_str.unwrap_or_default().lines().count();
+        let new_cap = DIFF_PREVIEW_SHOWN_LINES - DIFF_PREVIEW_OLD_LINES;
+        let shown = old_total.min(DIFF_PREVIEW_OLD_LINES) + new_total.min(new_cap);
+        let more = old_total.saturating_sub(DIFF_PREVIEW_OLD_LINES)
+            + new_total.saturating_sub(new_cap);
+        (shown, more > 0)
+    }
+}
+
 /// The lines of a change that fit in the timeline, and how many there are besides.
 pub(super) fn diff_preview(
     old_str: Option<&str>,
     new_str: Option<&str>,
     diff_str: Option<&str>,
 ) -> (Vec<(char, String)>, usize) {
-    /// Lines of a patch, and of the text before and after a change.
-    const SHOWN: usize = 24;
-    const OLD_SHOWN: usize = 10;
-
     let mut lines: Vec<(char, String)> = Vec::new();
     let mut more = 0;
     if let Some(raw) = diff_str {
@@ -1298,8 +1335,8 @@ pub(super) fn diff_preview(
             0
         };
         let body = raw.lines().skip(headers);
-        more = body.clone().count().saturating_sub(SHOWN);
-        for line in body.take(SHOWN) {
+        more = body.clone().count().saturating_sub(DIFF_PREVIEW_SHOWN_LINES);
+        for line in body.take(DIFF_PREVIEW_SHOWN_LINES) {
             if let Some(rest) = line.strip_prefix('+') {
                 lines.push(('+', rest.to_owned()));
             } else if let Some(rest) = line.strip_prefix('-') {
@@ -1311,9 +1348,10 @@ pub(super) fn diff_preview(
             }
         }
     } else {
-        for (sign, side, shown) in
-            [('-', old_str, OLD_SHOWN), ('+', new_str, SHOWN - OLD_SHOWN)]
-        {
+        for (sign, side, shown) in [
+            ('-', old_str, DIFF_PREVIEW_OLD_LINES),
+            ('+', new_str, DIFF_PREVIEW_SHOWN_LINES - DIFF_PREVIEW_OLD_LINES),
+        ] {
             let side = side.unwrap_or_default();
             more += side.lines().count().saturating_sub(shown);
             lines.extend(side.lines().take(shown).map(|line| (sign, line.to_owned())));

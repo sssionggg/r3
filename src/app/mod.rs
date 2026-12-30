@@ -870,11 +870,13 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub timeline_near_top: bool,
     pub pending_scroll_to_bottom: bool,
     pub pending_scroll_to_bottom_instant: bool,
-    pub pending_restore_scroll: Option<(String, f32)>,
+    pub pending_restore_scroll: Option<PendingThreadScrollRestore>,
     /// Per-thread estimated turn height captured on thread switch from `SavedThreadScroll.content_h`
     /// so remounting `virtual_rows` restores saved scroll offsets without height-estimate drift.
     pub active_timeline_row_height_hint: f32 = 260.0,
     pub scroll_restore_guard: Rc<RefCell<Option<String>>>,
+    pub scroll_offset_rev: Rc<std::cell::Cell<u64>>,
+    pub(super) last_scroll_anchor_rev: u64,
     pub thread_scroll_positions: Rc<RefCell<HashMap<String, SavedThreadScroll>>>,
     pub pending_keep_on_screen: Option<String>,
     pub pending_focus_composer: bool,
@@ -1744,15 +1746,19 @@ impl AppState {
         was_draft
     }
 
-    /// Restores the saved scroll offset for `thread_id`, or snaps cleanly to the bottom if none
-    /// was saved or the user was already at the bottom.
+    /// Restores the saved scroll anchor (or offset fallback) for `thread_id`, or snaps cleanly to
+    /// the bottom if none was saved or the user was already at the bottom.
     pub(super) fn restore_thread_scroll(&mut self, thread_id: &str) {
-        let saved = self.thread_scroll_positions.borrow().get(thread_id).copied();
+        let saved = self.thread_scroll_positions.borrow().get(thread_id).cloned();
         match saved {
             Some(s) if !s.at_bottom => {
                 self.timeline_at_bottom = false;
                 self.timeline_away_from_bottom = (s.max_y - s.offset_y) > 120.0;
-                self.pending_restore_scroll = Some((thread_id.to_owned(), s.offset_y));
+                self.pending_restore_scroll = Some(PendingThreadScrollRestore {
+                    thread_id: thread_id.to_owned(),
+                    offset_y: s.offset_y,
+                    anchors: s.anchors,
+                });
                 self.pending_scroll_to_bottom_instant = false;
             }
             _ => {

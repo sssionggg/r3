@@ -271,6 +271,9 @@ impl AppState {
         if self.timeline_away_from_bottom {
             // The first visible turn usually starts above the viewport, so holding its top still
             // lets its rewrapped text push everything on screen; the second one starts in view.
+            // When only a single tall turn fills the viewport and its prompt is already scrolled
+            // off the top, leave `pending_keep_on_screen` unset so Rune's `.scroll_anchor()` locks
+            // the visible paragraph/item inside the turn instead of its off-screen top edge.
             let mut visible = self.active_timeline().iter().filter(|it| {
                 matches!(it, TimelineItem::UserMessage { .. })
                     && self.minimap_visible_turns.contains(it.id())
@@ -278,10 +281,8 @@ impl AppState {
             let first = visible.next();
             let anchor = visible
                 .next()
-                .or(first)
-                .map(|it| it.id().to_owned())
-                .or_else(|| self.minimap_active_turn_id.clone())
-                .map(|id| format!("turn/{id}"));
+                .or_else(|| first.filter(|it| self.visible_user_prompts.contains(it.id())))
+                .map(|it| format!("turn/{}", it.id()));
             if let Some(key) = anchor {
                 self.pending_keep_on_screen = Some(key);
             }
@@ -339,11 +340,36 @@ impl AppState {
         }
         let has_items = !self.active_timeline().is_empty();
         if has_items
-            && let Some((ref tid, offset_y)) = self.pending_restore_scroll
-            && self.selected_thread.as_deref() == Some(tid.as_str())
+            && self
+                .pending_restore_scroll
+                .as_ref()
+                .is_some_and(|r| self.selected_thread.as_deref() == Some(r.thread_id.as_str()))
+            && let Some(restore) = self.pending_restore_scroll.take()
         {
-            tx.scroll_to_instant(&scroll_key, 0.0, offset_y);
-            self.pending_restore_scroll = None;
+            let timeline = self.active_timeline();
+            let has_leading_orphan = timeline
+                .first()
+                .is_some_and(|it| !matches!(it, TimelineItem::UserMessage { .. }));
+            let surviving_anchor = restore.anchors.iter().find(|anchor| {
+                if anchor.key == "timeline-orphan-lead" {
+                    has_leading_orphan
+                } else if let Some(turn_id) = anchor.key.strip_prefix("turn/") {
+                    timeline.iter().any(|it| {
+                        matches!(it, TimelineItem::UserMessage { .. }) && it.id() == turn_id
+                    })
+                } else {
+                    false
+                }
+            });
+            if let Some(anchor) = surviving_anchor {
+                tx.release_stick_bottom(&scroll_key);
+                tx.scroll_to_anchor(rune::ScrollAnchor::new(
+                    format!("timeline-turns/{}/{}", restore.thread_id, anchor.key),
+                    anchor.local_offset,
+                ));
+            } else {
+                tx.scroll_to_instant(&scroll_key, 0.0, restore.offset_y);
+            }
             self.pending_scroll_to_bottom_instant = false;
             *self.scroll_restore_guard.borrow_mut() = None;
             dirty = true;
@@ -351,6 +377,33 @@ impl AppState {
             tx.scroll_to_bottom_instant(&scroll_key);
             *self.scroll_restore_guard.borrow_mut() = None;
             dirty = true;
+        }
+        let cur_scroll_rev = self.scroll_offset_rev.get();
+        if cur_scroll_rev != self.last_scroll_anchor_rev {
+            self.last_scroll_anchor_rev = cur_scroll_rev;
+            if self.active_tab == WorkspaceTab::Chat
+                && has_items
+                && self.pending_restore_scroll.is_none()
+                && !self.pending_scroll_to_bottom_instant
+                && let Some(tid) = self.selected_thread.clone()
+                && !tid.is_empty()
+                && self
+                    .thread_scroll_positions
+                    .borrow()
+                    .get(&tid)
+                    .is_some_and(|saved| !saved.at_bottom)
+            {
+                let list_key = format!("timeline-turns/{tid}");
+                tx.read_anchors(list_key, 4, move |s: &mut AppState, anchors, tx| {
+                    tx.live_only();
+                    if !anchors.is_empty()
+                        && let Some(saved) = s.thread_scroll_positions.borrow_mut().get_mut(&tid)
+                        && !saved.at_bottom
+                    {
+                        saved.anchors = anchors;
+                    }
+                });
+            }
         }
         if std::mem::take(&mut self.pending_scroll_to_bottom) {
             tx.scroll_to_bottom(&scroll_key);

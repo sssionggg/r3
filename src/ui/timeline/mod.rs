@@ -20,8 +20,8 @@ pub(crate) use items::{
 pub(crate) use requests::question_option_row;
 pub(crate) use workspace_card::pr_health_visual;
 pub(crate) use markdown::{
-    MarkdownSegment, build_scroll_wide_markdown, extract_markdown_image_sources,
-    normalize_markdown_image_path, split_markdown_fences,
+    MarkdownSegment, build_scroll_wide_markdown, diff_preview_shape,
+    extract_markdown_image_sources, normalize_markdown_image_path, split_markdown_fences,
 };
 #[cfg(test)]
 pub(crate) use items::{SPINNER_ROTATE_WGSL, THINKING_SHIMMER_WGSL};
@@ -322,6 +322,7 @@ pub(super) fn hash_item_detail<H: Hasher>(
     h: &mut H,
 ) {
     s.item_details.get(item.id()).map(|detail| detail.revision).hash(h);
+    s.item_details.diff_preview_shape(item.id()).hash(h);
 }
 
 pub(super) fn hash_str_set_xor<H: Hasher + Default>(
@@ -379,6 +380,7 @@ pub(super) fn hash_timeline_global_interactive_state<H: Hasher + Default>(s: &Ap
             img.size().hash(ih);
         },
     );
+    hash_str_set_xor(&s.requested_asset_previews, h);
 }
 
 /// Scopes per-item interactive flags (expanded commands/reasoning/todos/work-groups, copy flash,
@@ -2236,6 +2238,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     let active_tid_for_scroll = s.selected_thread.clone().unwrap_or_default();
     let saved_map = std::rc::Rc::clone(&s.thread_scroll_positions);
     let guard_ref = std::rc::Rc::clone(&s.scroll_restore_guard);
+    let scroll_rev_ref = std::rc::Rc::clone(&s.scroll_offset_rev);
     let scroll_viewport = col()
         .key(scroll_key.clone())
         .w_full()
@@ -2258,15 +2261,25 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
             }
             let tail_gap = (pos.max[1] - pos.offset[1]).max(0.0);
             let content_h = (pos.max[1] + pos.viewport[1] - 48.0).max(0.0);
-            saved_map.borrow_mut().insert(
-                active_tid_for_scroll.clone(),
-                SavedThreadScroll {
-                    offset_y: pos.offset[1],
-                    max_y: pos.max[1],
-                    content_h,
-                    at_bottom: tail_gap <= 24.0,
-                },
-            );
+            let at_bottom = tail_gap <= 24.0;
+            let mut map = saved_map.borrow_mut();
+            let entry = map
+                .entry(active_tid_for_scroll.clone())
+                .or_insert_with(|| SavedThreadScroll {
+                    offset_y: 0.0,
+                    max_y: 0.0,
+                    content_h: 0.0,
+                    at_bottom: true,
+                    anchors: Vec::new(),
+                });
+            entry.offset_y = pos.offset[1];
+            entry.max_y = pos.max[1];
+            entry.content_h = content_h;
+            entry.at_bottom = at_bottom;
+            if at_bottom {
+                entry.anchors.clear();
+            }
+            scroll_rev_ref.set(scroll_rev_ref.get().wrapping_add(1));
         })
         .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
             s.set_timeline_at_bottom(at_bottom);
@@ -2686,6 +2699,7 @@ fn virtual_turns(
     };
     let row_count = rows_rc.len();
     let rows_key = Rc::clone(&rows_rc);
+    let rows_est = Rc::clone(&rows_rc);
     let rows_build = Rc::clone(&rows_rc);
     let rows_vis = Rc::clone(&rows_rc);
     let k_cloned = chat_k;
@@ -2694,16 +2708,27 @@ fn virtual_turns(
     } else {
         "timeline-turns/"
     };
+    let popout_for_est = popout.map(str::to_owned);
     let popout = popout.map(str::to_owned);
+    let est_version = (
+        key_ver,
+        feed_w.round() as u32,
+        s.persisted.compact_chat,
+        s.expanded_work_groups.len(),
+        has_active_turn,
+    );
 
     // Keep `load-earlier-wrap` (with `.no_scroll_anchor()`) inside `timeline-turns/{tid}`
     // so Rune's virtual-list prepend anchoring holds the first real `turn/{id}` in place
     // even when the user is scrolled all the way to `offset_y == 0.0`.
+    // `.instant_changes()` lands non-streaming row height updates on frame 0 so `GrowTrack`
+    // never clips an expanding turn above the viewport while `scroll_anchor` shifts the offset.
     let turns_list = col()
         .key(format!("{list_key}{thread_id}"))
         .w_full()
         .gap(message_gap(s))
         .growth(GrowthSpec::default())
+        .instant_changes()
         .virtual_rows_version(key_ver);
     let turns_list = if popout.is_some() {
         turns_list
@@ -2725,71 +2750,264 @@ fn virtual_turns(
                 st.set_minimap_visible_turn_range(&ids)
             })
     };
-    turns_list.virtual_rows(
-        row_count,
-        row_height,
-        move |_st: &AppState, i| rows_key[i].key(),
-        move |st: &AppState, i| {
-            let entry = &rows_build[i];
-            let (live_tracked, feed) = match popout.as_deref() {
-                Some(id) => (
-                    st.timelines.get(id),
-                    Feed {
-                        thread: st.thread_by_id(id),
-                        main: false,
-                        width: feed_w,
-                    },
-                ),
-                None => (
-                    st.selected_thread
-                        .as_deref()
-                        .and_then(|id| st.timelines.get(id)),
-                    Feed::main(st, feed_w),
-                ),
-            };
-            let live_items = live_tracked
-                .map(crate::tracked::TrackedVec::as_slice)
-                .unwrap_or_default();
-            let built = match entry {
-                TimelineVirtualRow::LoadEarlier => load_earlier_row(st, &k_cloned),
+    turns_list
+        .virtual_rows(
+            row_count,
+            row_height,
+            move |_st: &AppState, i| rows_key[i].key(),
+            move |st: &AppState, i| {
+                let entry = &rows_build[i];
+                let (live_tracked, feed) = match popout.as_deref() {
+                    Some(id) => (
+                        st.timelines.get(id),
+                        Feed {
+                            thread: st.thread_by_id(id),
+                            main: false,
+                            width: feed_w,
+                        },
+                    ),
+                    None => (
+                        st.selected_thread
+                            .as_deref()
+                            .and_then(|id| st.timelines.get(id)),
+                        Feed::main(st, feed_w),
+                    ),
+                };
+                let live_items = live_tracked
+                    .map(crate::tracked::TrackedVec::as_slice)
+                    .unwrap_or_default();
+                let built = match entry {
+                    TimelineVirtualRow::LoadEarlier => load_earlier_row(st, &k_cloned),
+                    TimelineVirtualRow::OrphanLead(end_idx) => {
+                        let clamped = (*end_idx).min(live_items.len());
+                        let lead = col().w_full().gap(message_gap(st));
+                        let slice = &live_items[..clamped];
+                        // Without a message on screen yet, the run in progress is up here.
+                        if has_active_turn && clamped == live_items.len() {
+                            append_active_timeline_slice(lead, st, feed, slice, &k_cloned)
+                        } else {
+                            append_completed_timeline_slice(lead, st, feed, slice, &k_cloned)
+                        }
+                    }
+                    TimelineVirtualRow::Turn {
+                        start,
+                        end,
+                        id: _,
+                        is_last,
+                    } => {
+                        if *start >= live_items.len() {
+                            return el();
+                        }
+                        let clamped_end = (*end).min(live_items.len());
+                        let slice_rev = live_tracked.map(|v| v.slice_rev(clamped_end));
+                        render_turn_block(
+                            st,
+                            feed,
+                            &live_items[*start..clamped_end],
+                            slice_rev,
+                            *start,
+                            *is_last && has_active_turn,
+                            &scroll_root_key,
+                            global_interactive,
+                            &k_cloned,
+                        )
+                    }
+                };
+                list_row(list_key, &entry.key(), built)
+            },
+        )
+        .virtual_row_estimates_version(est_version)
+        .virtual_row_estimates(move |st: &AppState, i| {
+            let entry = rows_est.get(i)?;
+            let live_items = match popout_for_est.as_deref() {
+                Some(id) => st.timelines.get(id),
+                None => st
+                    .selected_thread
+                    .as_deref()
+                    .and_then(|id| st.timelines.get(id)),
+            }
+            .map(crate::tracked::TrackedVec::as_slice)
+            .unwrap_or_default();
+            let est = match entry {
+                TimelineVirtualRow::LoadEarlier => 44.0,
                 TimelineVirtualRow::OrphanLead(end_idx) => {
                     let clamped = (*end_idx).min(live_items.len());
-                    let lead = col().w_full().gap(message_gap(st));
-                    let slice = &live_items[..clamped];
-                    // Without a message on screen yet, the run in progress is up here.
-                    if has_active_turn && clamped == live_items.len() {
-                        append_active_timeline_slice(lead, st, feed, slice, &k_cloned)
-                    } else {
-                        append_completed_timeline_slice(lead, st, feed, slice, &k_cloned)
-                    }
+                    estimate_timeline_slice_height(
+                        st,
+                        &live_items[..clamped],
+                        feed_w,
+                        has_active_turn && clamped == live_items.len(),
+                    )
                 }
                 TimelineVirtualRow::Turn {
                     start,
                     end,
-                    id: _,
                     is_last,
+                    ..
                 } => {
                     if *start >= live_items.len() {
-                        return el();
+                        return Some(row_height);
                     }
                     let clamped_end = (*end).min(live_items.len());
-                    let slice_rev = live_tracked.map(|v| v.slice_rev(clamped_end));
-                    render_turn_block(
+                    estimate_timeline_slice_height(
                         st,
-                        feed,
                         &live_items[*start..clamped_end],
-                        slice_rev,
-                        *start,
+                        feed_w,
                         *is_last && has_active_turn,
-                        &scroll_root_key,
-                        global_interactive,
-                        &k_cloned,
                     )
                 }
             };
-            list_row(list_key, &entry.key(), built)
-        },
-    )
+            Some(est)
+        })
+}
+
+/// Fast, allocation-free height estimate (logical points) for a contiguous slice of timeline
+/// items at `feed_w`. Used by Rune's `.virtual_row_estimates` for unmeasured off-screen turns and
+/// by history-prepend anchoring to tell when leading orphan items push the first turn past overscan.
+pub(crate) fn estimate_timeline_slice_height(
+    s: &AppState,
+    slice: &[TimelineItem],
+    feed_w: f32,
+    is_active: bool,
+) -> f32 {
+    if slice.is_empty() {
+        return 60.0;
+    }
+    let compact = s.persisted.compact_chat;
+    let line_h = if compact { 19.5 } else { 22.0 };
+    let chars_per_line = ((feed_w - 28.0) / 7.8).max(24.0);
+    let gap = message_gap(s);
+
+    fn est_text_h(text: &str, cpl: f32, line_h: f32) -> f32 {
+        if text.is_empty() {
+            return line_h;
+        }
+        let mut h = 0.0_f32;
+        for line in text.split('\n') {
+            if line.is_empty() {
+                h += line_h * 0.65;
+            } else {
+                let wraps = (line.len() as f32 / cpl).ceil().max(1.0);
+                h += wraps * line_h;
+            }
+        }
+        h.max(line_h)
+    }
+
+    let mut total = if is_active { 32.0 } else { 0.0 };
+    let mut blocks = 0usize;
+    let mut idx = 0usize;
+    while idx < slice.len() {
+        if slice[idx].is_work_item() {
+            let start = idx;
+            while idx < slice.len() && slice[idx].is_work_item() {
+                idx += 1;
+            }
+            let first_id = slice[start].id();
+            let expanded = is_active
+                || s.expanded_work_groups
+                    .iter()
+                    .any(|g| g.strip_prefix("wg-") == Some(first_id));
+            if !expanded {
+                total += 30.0;
+            } else {
+                total += 30.0;
+                for it in &slice[start..idx] {
+                    total += match it {
+                        TimelineItem::FileChange(fc) => {
+                            let (lines, more) = s
+                                .item_details
+                                .diff_preview_shape(&fc.id)
+                                .unwrap_or_else(|| {
+                                    if fc.diff_str.is_some() || fc.old_str.is_some() || fc.new_str.is_some() {
+                                        diff_preview_shape(
+                                            fc.old_str.as_deref(),
+                                            fc.new_str.as_deref(),
+                                            fc.diff_str.as_deref(),
+                                        )
+                                    } else {
+                                        let ch = fc.additions.saturating_add(fc.deletions);
+                                        (ch.min(DIFF_PREVIEW_SHOWN_LINES), ch > DIFF_PREVIEW_SHOWN_LINES)
+                                    }
+                                });
+                            if lines > 0 {
+                                38.0 + 17.0 + (lines as f32) * 18.5 + if more { 31.0 } else { 0.0 }
+                            } else {
+                                38.0
+                            }
+                        }
+                        TimelineItem::CommandExecution(cmd) => {
+                            if s.expanded_commands.contains(&cmd.id) || cmd.running {
+                                180.0
+                            } else {
+                                32.0
+                            }
+                        }
+                        TimelineItem::Reasoning { id, text, streaming, .. } => {
+                            if *streaming || s.expanded_reasoning.contains(id) {
+                                28.0 + est_text_h(text, chars_per_line, 18.0).min(360.0)
+                            } else {
+                                26.0
+                            }
+                        }
+                        TimelineItem::ToolCall {
+                            viewed_image_path, ..
+                        } => {
+                            if viewed_image_path.is_some() {
+                                204.0
+                            } else {
+                                24.0
+                            }
+                        }
+                        _ => 28.0,
+                    };
+                }
+            }
+            blocks += 1;
+        } else if matches!(slice[idx], TimelineItem::Subagent(_)) {
+            let start = idx;
+            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent(_)) {
+                idx += 1;
+            }
+            total += ((idx - start).min(6) as f32) * 38.0;
+            blocks += 1;
+        } else {
+            let h = match &slice[idx] {
+                TimelineItem::UserMessage {
+                    text, attachments, ..
+                } => {
+                    let img_count = attachments.iter().filter(|a| a.is_image()).count();
+                    let img_rows = img_count.div_ceil(4) as f32;
+                    let other_att = attachments.len() > img_count;
+                    24.0 + est_text_h(text, (chars_per_line * 0.82).max(20.0), line_h)
+                        + img_rows * 104.0
+                        + if other_att { 32.0 } else { 0.0 }
+                }
+                TimelineItem::AssistantMessage { text, .. } => {
+                    24.0 + est_text_h(text, chars_per_line, line_h)
+                }
+                TimelineItem::HtmlArtifact { height, .. } => height.max(120.0) + 32.0,
+                TimelineItem::ProposedPlan { markdown, .. } => {
+                    64.0 + est_text_h(markdown, chars_per_line, line_h)
+                }
+                TimelineItem::TodoList { id, steps, .. } => {
+                    if s.expanded_todos.contains(id) {
+                        36.0 + (steps.len().min(8) as f32) * 24.0
+                    } else {
+                        36.0
+                    }
+                }
+                _ => 56.0,
+            };
+            total += h;
+            blocks += 1;
+            idx += 1;
+        }
+    }
+    if blocks > 1 {
+        total += ((blocks - 1) as f32) * gap;
+    }
+    total.clamp(44.0, 24_000.0)
 }
 
 /// A row of a long thread, of which only those on screen are built.

@@ -1231,7 +1231,7 @@ impl AppState {
         self.visible_user_prompts.clear();
         self.sticky_prompt_expanded_turn = None;
         self.minimap_active_turn_id = None;
-        let saved_scroll = self.thread_scroll_positions.borrow().get(&thread_id).copied();
+        let saved_scroll = self.thread_scroll_positions.borrow().get(&thread_id).cloned();
         let turn_count = self
             .timelines
             .get(&thread_id)

@@ -967,3 +967,529 @@ fn regenerate_thread_title_tracks_progress_outcomes_and_memo_updates() {
     settle(&mut rt);
     assert!(!rt.state.thread_by_id(A).unwrap().is_regenerating_title());
 }
+
+#[test]
+fn lazy_diffs_and_media_hold_scroll_steady_while_scrolling_and_paused() {
+    use rune::{GesturePhase, WheelEvent};
+
+    // 1. Lazy FileChange diffs above viewport in the same turn stay rock-solid across
+    //    trackpad pan, trackpad momentum, notched mouse wheel, and paused rest.
+    let make_fc_thread = || -> Vec<TimelineItem> {
+        let mut items = Vec::new();
+        for i in 0..6 {
+            items.push(user_msg(&format!("u-{i}"), &format!("Turn {i}")));
+            items.push(assistant_msg(&format!("a-{i}"), &"Short reply.\n\n".repeat(4)));
+        }
+        items.push(user_msg("u-fc", "Apply refactors across 3 files and explain"));
+        for k in 0..3 {
+            items.push(TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
+                id: format!("fc-{k}"),
+                file_name: format!("src/mod_{k}.rs"),
+                additions: 24,
+                deletions: 6,
+                diff_str: None,
+                old_str: None,
+                new_str: None,
+                diff_from: Some(A.to_owned()),
+                started_at: None,
+                updated_at: None,
+            })));
+        }
+        items.push(assistant_msg(
+            "a-fc",
+            &"Detailed post-edit explanation paragraph that the reader is viewing.\n\n".repeat(30),
+        ));
+        for i in 7..12 {
+            items.push(user_msg(&format!("u-{i}"), &format!("Later turn {i}")));
+            items.push(assistant_msg(&format!("a-{i}"), &"Later reply.\n\n".repeat(6)));
+        }
+        items
+    };
+    let fake_diff = (0..26)
+        .map(|l| format!("+pub fn refactored_line_{l}() -> usize {{ {l} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    #[derive(Clone, Copy, Debug)]
+    enum ScrollKind {
+        TrackpadPan,
+        TrackpadMomentum,
+        NotchedWheel,
+        Paused,
+    }
+    for kind in [
+        ScrollKind::TrackpadPan,
+        ScrollKind::TrackpadMomentum,
+        ScrollKind::NotchedWheel,
+        ScrollKind::Paused,
+    ] {
+        let (mut state, _) = live();
+        state.close_right_panel();
+        state.timelines.insert(A.to_owned(), make_fc_thread());
+        state.expanded_work_groups.insert("wg-fc-0".to_owned());
+        let mut rt = runtime(state);
+        let sk = rt.state.active_timeline_scroll_key();
+        let vp = rect_of(&rt, &sk).expect("scroll viewport");
+        let (cx, cy) = (vp.0 + vp.2 * 0.5, vp.1 + vp.3 * 0.5);
+
+        rt.update(|_, tx| tx.scroll_key_to("item/a-fc", 4.0));
+        settle(&mut rt);
+
+        let expected_dy = match kind {
+            ScrollKind::TrackpadPan => {
+                rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Began).precise(true));
+                rt.step_headless(1.0 / 60.0);
+                12.0
+            }
+            ScrollKind::TrackpadMomentum => {
+                rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Began).precise(true));
+                rt.step_headless(1.0 / 60.0);
+                rt.wheel_event(WheelEvent::new(0.0, 0.0).at(cx, cy).phase(GesturePhase::Ended).precise(true));
+                rt.step_headless(1.0 / 60.0);
+                rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Moved).momentum(true).precise(true));
+                rt.step_headless(1.0 / 60.0);
+                12.0
+            }
+            ScrollKind::NotchedWheel => {
+                rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cx, cy).precise(false).notch(true));
+                rt.step_headless(1.0 / 60.0);
+                0.0
+            }
+            ScrollKind::Paused => 0.0,
+        };
+        let y_pre = rect_of(&rt, "item/a-fc").expect("a-fc visible before diff load").1;
+        let off_pre = rt.scroll_offset_f64(&sk).map(|(_, y)| y).unwrap_or(0.0);
+
+        match kind {
+            ScrollKind::TrackpadPan => {
+                rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Moved).precise(true));
+            }
+            ScrollKind::TrackpadMomentum => {
+                rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Moved).momentum(true).precise(true));
+            }
+            ScrollKind::NotchedWheel | ScrollKind::Paused => {}
+        }
+        let diff_c = fake_diff.clone();
+        rt.update(move |s, _| {
+            for k in 0..3 {
+                let detail = crate::protocol::TurnItemDetail::from_wire(&serde_json::json!({
+                    "item": {
+                        "id": format!("fc-{k}"),
+                        "diffStr": format!("@@ -1,3 +1,26 @@\n{diff_c}")
+                    }
+                }))
+                .map(Box::new);
+                s.apply_event(ClientEvent::TurnItemLoaded {
+                    item_id: format!("fc-{k}"),
+                    result: Ok(detail),
+                });
+            }
+        });
+        rt.step_headless(1.0 / 60.0);
+        let y_post = rect_of(&rt, "item/a-fc").expect("a-fc visible after diff load").1;
+        let off_post = rt.scroll_offset_f64(&sk).map(|(_, y)| y).unwrap_or(0.0);
+        let actual_dy = y_post - y_pre;
+        let expected_from_scroll = if matches!(kind, ScrollKind::NotchedWheel) {
+            (off_pre - off_post) as f32
+        } else {
+            expected_dy
+        };
+        assert!(
+            (actual_dy - expected_from_scroll).abs() < 2.0,
+            "{kind:?}: lazy FileChange load shifted item/a-fc by {actual_dy:+.1}pt (expected {expected_from_scroll:+.1}pt)"
+        );
+    }
+
+    // 2. Previous turn peeking into the top of the viewport while PAUSED must not trigger a
+    //    `scroll_anchor` vs `GrowTrack` upward jump when its diffs load.
+    {
+        let mut items = Vec::new();
+        for i in 0..5 {
+            items.push(user_msg(&format!("u-{i}"), &format!("Turn {i}")));
+            items.push(assistant_msg(&format!("a-{i}"), &"Short reply.\n\n".repeat(4)));
+        }
+        items.push(user_msg("u-5", "Turn 5 with 3 FileChanges"));
+        for k in 0..3 {
+            items.push(TimelineItem::FileChange(Box::new(crate::protocol::FileChangeItem {
+                id: format!("fc5-{k}"),
+                file_name: format!("src/prev_{k}.rs"),
+                additions: 24,
+                deletions: 6,
+                diff_str: None,
+                old_str: None,
+                new_str: None,
+                diff_from: Some(A.to_owned()),
+                started_at: None,
+                updated_at: None,
+            })));
+        }
+        items.push(user_msg("u-6", "Turn 6 reader is viewing"));
+        items.push(assistant_msg("a-6", &"Turn 6 body being read.\n\n".repeat(25)));
+        for i in 7..15 {
+            items.push(user_msg(&format!("u-{i}"), &format!("Later turn {i}")));
+            items.push(assistant_msg(&format!("a-{i}"), &"Later turn body.\n\n".repeat(12)));
+        }
+        let (mut state, _) = live();
+        state.close_right_panel();
+        state.timelines.insert(A.to_owned(), items);
+        state.expanded_work_groups.insert("wg-fc5-0".to_owned());
+        let mut rt = runtime(state);
+        rt.update(|_, tx| tx.scroll_key_to("turn/u-6", 20.0));
+        settle(&mut rt);
+        let y_pre = rect_of(&rt, "turn/u-6").expect("turn/u-6 visible").1;
+        let diff_c = fake_diff.clone();
+        rt.update(move |s, _| {
+            for k in 0..3 {
+                let detail = crate::protocol::TurnItemDetail::from_wire(&serde_json::json!({
+                    "item": {
+                        "id": format!("fc5-{k}"),
+                        "diffStr": format!("@@ -1,3 +1,26 @@\n{diff_c}")
+                    }
+                }))
+                .map(Box::new);
+                s.apply_event(ClientEvent::TurnItemLoaded {
+                    item_id: format!("fc5-{k}"),
+                    result: Ok(detail),
+                });
+            }
+        });
+        for f in 0..10 {
+            rt.step_headless(1.0 / 60.0);
+            let y_now = rect_of(&rt, "turn/u-6").expect("turn/u-6 stays visible").1;
+            assert!(
+                (y_now - y_pre).abs() < 2.0,
+                "paused peeking-turn load frame {f} jumped turn/u-6 from {y_pre:.1} to {y_now:.1}"
+            );
+        }
+    }
+
+    // 3. UserMessage image attachment preview arrival while scrolling must not jump (`0.0 pt`),
+    //    and HtmlArtifact reserves its wire height immediately before native mount.
+    {
+        let (mut state, _) = live();
+        state.close_right_panel();
+        let mut items = Vec::new();
+        for i in 0..5 {
+            items.push(user_msg(&format!("u-{i}"), &format!("Earlier turn {i}")));
+            items.push(assistant_msg(&format!("a-{i}"), &"Reply.\n\n".repeat(6)));
+        }
+        items.push(TimelineItem::UserMessage {
+            id: "u-img".to_owned(),
+            message_id: "u-img".to_owned(),
+            text: "Inspect these 3 screenshots".to_owned(),
+            attachments: (0..3)
+                .map(|k| crate::protocol::ChatAttachmentSummary {
+                    id: format!("att-{k}"),
+                    kind: "image".to_owned(),
+                    name: format!("shot_{k}.png"),
+                    mime_type: "image/png".to_owned(),
+                    size_bytes: 1024,
+                })
+                .collect(),
+            timestamp: "now".to_owned(),
+            automation: None,
+        });
+        items.push(TimelineItem::HtmlArtifact {
+            id: "html-1".to_owned(),
+            attachment_id: "att-html-1".to_owned(),
+            title: "Latency Chart".to_owned(),
+            height: 360.0,
+        });
+        items.push(assistant_msg(
+            "a-img",
+            &"Detailed analysis that the reader is scrolling through.\n\n".repeat(25),
+        ));
+        state.timelines.insert(A.to_owned(), items);
+        let mut rt = runtime(state);
+        let sk = rt.state.active_timeline_scroll_key();
+        let vp = rect_of(&rt, &sk).expect("vp");
+        let (cx, cy) = (vp.0 + vp.2 * 0.5, vp.1 + vp.3 * 0.5);
+
+        rt.update(|_, tx| tx.scroll_key_to("item/html-1", 40.0));
+        settle(&mut rt);
+        let html_h = rect_of(&rt, "item/html-1").expect("html artifact mounted").3;
+        assert!(
+            html_h >= 360.0,
+            "HtmlArtifact must reserve wire height before native mount, got {html_h}"
+        );
+
+        rt.update(|_, tx| tx.scroll_key_to("item/a-img", 4.0));
+        settle(&mut rt);
+        rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Began).precise(true));
+        rt.step_headless(1.0 / 60.0);
+        let y_pre = rect_of(&rt, "item/a-img").expect("a-img pre").1;
+
+        rt.wheel_event(WheelEvent::new(0.0, 12.0).at(cx, cy).phase(GesturePhase::Moved).precise(true));
+        rt.update(|s, _| {
+            let img = s.image_cache.rgba(64, 64, vec![255u8; 64 * 64 * 4]);
+            let _ = img.wait();
+            for k in 0..3 {
+                s.attachment_previews.insert(format!("att-{k}"), img.clone());
+            }
+        });
+        rt.step_headless(1.0 / 60.0);
+        let y_post = rect_of(&rt, "item/a-img").expect("a-img post").1;
+        assert!(
+            ((y_post - y_pre) - 12.0).abs() < 1.5,
+            "UserMessage image preview decode jumped item/a-img from {y_pre:.1} to {y_post:.1} (expected +12.0)"
+        );
+    }
+}
+
+#[test]
+fn thread_scroll_restores_exact_turn_after_rest_evicts_virtual_heights() {
+    let (mut state, _) = live();
+    state.close_right_panel();
+    // Skewed heights: turns 0..14 very tall, turns 15..39 short.
+    let mut items = Vec::new();
+    for i in 0..40 {
+        items.push(user_msg(&format!("u-{i}"), &format!("Turn #{i}")));
+        let paras = if i < 15 { 40 } else { 2 };
+        items.push(assistant_msg(&format!("a-{i}"), &"Detailed log output paragraph.\n\n".repeat(paras)));
+    }
+    state.timelines.insert(A.to_owned(), items);
+    let mut rt = runtime(state);
+
+    // Measure turns 0..12 and settle on Turn 12.
+    for idx in (0..=12).rev() {
+        let k = format!("turn/u-{idx}");
+        rt.update(move |_, tx| tx.scroll_key_to(&k, 80.0));
+        settle(&mut rt);
+    }
+    rt.update(|_, tx| tx.scroll_key_to("turn/u-12", 80.0));
+    settle(&mut rt);
+    let y12_before = rect_of(&rt, "turn/u-12").expect("turn/u-12 visible before switch").1;
+    assert!(
+        rt.state
+            .thread_scroll_positions
+            .borrow()
+            .get(A)
+            .is_some_and(|s| !s.anchors.is_empty()),
+        "settled scrolled-up thread must capture ScrollAnchor chain"
+    );
+
+    // Switch away to B, evict all parked virtual heights via `rt.rest()`, and return to A.
+    rt.update(|s, _| s.select_thread(B.to_owned()));
+    settle(&mut rt);
+    rt.rest();
+    rt.update(|s, _| s.select_thread(A.to_owned()));
+    settle(&mut rt);
+
+    let y12_after = rect_of(&rt, "turn/u-12")
+        .expect("turn/u-12 must be restored on screen after rt.rest()")
+        .1;
+    assert!(
+        (y12_after - y12_before).abs() < 4.0,
+        "turn/u-12 drifted after rest + thread switch: {y12_before:.1} -> {y12_after:.1} (vis={:?})",
+        rt.state.minimap_visible_turns
+    );
+}
+
+#[test]
+fn earlier_history_prepend_keeps_tall_and_deep_orphan_reading_position() {
+    // Case 1: OrphanLead > 16 items with reader scrolled deep down to orphan #14.
+    {
+        let (mut state, _) = live();
+        state.close_right_panel();
+        let mut init = Vec::new();
+        for o in 0..18 {
+            init.push(assistant_msg(&format!("orphan-{o}"), &"Orphan message block.\n\n".repeat(6)));
+        }
+        for i in 10..15 {
+            init.push(user_msg(&format!("u-{i}"), &format!("Turn {i}")));
+            init.push(assistant_msg(&format!("a-{i}"), &"Turn reply.\n\n".repeat(8)));
+        }
+        state.timelines.insert(A.to_owned(), init);
+        state.thread_history.insert(
+            A.to_owned(),
+            ThreadHistoryState {
+                has_more: true,
+                cursor: Some("cur-1".to_owned()),
+                loading: false,
+                error: None,
+                loaded_earlier_pages: 0,
+            },
+        );
+        let mut rt = runtime(state);
+        rt.update(|_, tx| tx.scroll_key_to("item/orphan-14", 120.0));
+        settle(&mut rt);
+        let y_before = rect_of(&rt, "item/orphan-14").expect("orphan-14 visible").1;
+
+        let mut earlier = Vec::new();
+        for i in 0..10 {
+            earlier.push(user_msg(&format!("u-{i}"), &format!("Earlier {i}")));
+            earlier.push(assistant_msg(&format!("a-{i}"), &"Earlier.\n\n".repeat(10)));
+        }
+        rt.update(move |s, tx| {
+            s.apply_event(ClientEvent::ThreadHistoryPageLoaded {
+                thread_id: A.to_owned(),
+                items: earlier,
+                run_ids: HashMap::new(),
+                next_cursor: None,
+                has_more_history: false,
+            });
+            s.apply_pending_layout_effects(tx);
+        });
+        settle(&mut rt);
+        let y_after = rect_of(&rt, "item/orphan-14")
+            .expect("orphan-14 must remain visible after adoption")
+            .1;
+        assert!(
+            (y_after - y_before).abs() < 4.0,
+            "deep orphan reading position jumped on history prepend: {y_before:.1} -> {y_after:.1}"
+        );
+    }
+
+    // Case 2: OrphanLead <= 16 very tall items (pushing `turn/u-10` past overscan) at offset 0.
+    {
+        let (mut state, _) = live();
+        state.close_right_panel();
+        let mut init = Vec::new();
+        for o in 0..10 {
+            init.push(assistant_msg(
+                &format!("orphan-tall-{o}"),
+                &"Very tall orphan paragraph block.\n\n".repeat(20),
+            ));
+        }
+        for i in 10..15 {
+            init.push(user_msg(&format!("u-{i}"), &format!("Turn {i}")));
+            init.push(assistant_msg(&format!("a-{i}"), &"Turn reply.\n\n".repeat(8)));
+        }
+        state.timelines.insert(A.to_owned(), init);
+        state.thread_history.insert(
+            A.to_owned(),
+            ThreadHistoryState {
+                has_more: true,
+                cursor: Some("cur-1".to_owned()),
+                loading: false,
+                error: None,
+                loaded_earlier_pages: 0,
+            },
+        );
+        let mut rt = runtime(state);
+        let sk = rt.state.active_timeline_scroll_key();
+        rt.update(move |_, tx| tx.scroll_to_instant(&sk, 0.0, 0.0));
+        settle(&mut rt);
+        assert!(
+            rect_of(&rt, "turn/u-10").is_none(),
+            "test setup: turn/u-10 must be outside overscan"
+        );
+        let y_before = rect_of(&rt, "item/orphan-tall-0").expect("orphan-tall-0 visible").1;
+
+        let mut earlier = Vec::new();
+        for i in 0..10 {
+            earlier.push(user_msg(&format!("u-{i}"), &format!("Earlier {i}")));
+            earlier.push(assistant_msg(&format!("a-{i}"), &"Earlier.\n\n".repeat(12)));
+        }
+        rt.update(move |s, tx| {
+            s.apply_event(ClientEvent::ThreadHistoryPageLoaded {
+                thread_id: A.to_owned(),
+                items: earlier,
+                run_ids: HashMap::new(),
+                next_cursor: None,
+                has_more_history: false,
+            });
+            s.apply_pending_layout_effects(tx);
+        });
+        settle(&mut rt);
+        let y_after = rect_of(&rt, "item/orphan-tall-0")
+            .expect("orphan-tall-0 must stay visible instead of teleporting to turn/u-0")
+            .1;
+        assert!(
+            (y_after - y_before).abs() < 4.0,
+            "tall orphan prefix jumped on history prepend: {y_before:.1} -> {y_after:.1}"
+        );
+        assert!(
+            rect_of(&rt, "turn/u-0").is_none(),
+            "must not teleport to top turn/u-0"
+        );
+    }
+}
+
+#[test]
+fn toggling_right_panel_deep_inside_tall_turn_keeps_visible_paragraph_anchored() {
+    use rune::{GesturePhase, WheelEvent};
+
+    let (mut state, _) = live();
+    state.close_right_panel();
+    let mut items = Vec::new();
+    for i in 0..10 {
+        items.push(user_msg(&format!("u-{i}"), &format!("Turn {i}")));
+        let paras = if i == 5 { 65 } else { 8 };
+        let body = (0..paras)
+            .map(|p| {
+                format!(
+                    "Turn {i} paragraph {p}: Long prose sentence that wraps onto multiple extra lines whenever the chat column gets narrower after toggling the right inspector panel open."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        items.push(assistant_msg(&format!("a-{i}"), &body));
+    }
+    state.timelines.insert(A.to_owned(), items);
+    let mut rt = runtime(state);
+    let sk = rt.state.active_timeline_scroll_key();
+    let vp = rect_of(&rt, &sk).expect("scroll viewport");
+    let (cx, cy) = (vp.0 + vp.2 * 0.5, vp.1 + vp.3 * 0.5);
+
+    // Scroll 1600pt deep inside Turn 5 so only Turn 5 is visible and its prompt is off-screen.
+    rt.update(|_, tx| tx.scroll_key_to("turn/u-5", 40.0));
+    settle(&mut rt);
+    rt.wheel_event(WheelEvent::new(0.0, -1600.0).at(cx, cy).phase(GesturePhase::Began).precise(true));
+    rt.step_headless(1.0 / 60.0);
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(cx, cy).phase(GesturePhase::Ended).precise(true));
+    settle(&mut rt);
+
+    // Pick the topmost visible paragraph inside Turn 5 (what `.scroll_anchor()` holds).
+    let sample = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            !e.exiting
+                && e.text.as_deref().is_some_and(|t| t.contains("Turn 5 paragraph"))
+                && e.rect[1] + e.rect[3] > vp.1 + 1.0
+                && e.rect[1] < vp.1 + 120.0
+        })
+        .min_by(|a, b| a.rect[1].total_cmp(&b.rect[1]))
+        .expect("top visible paragraph inside Turn 5");
+    let sample_text = sample.text.expect("sample text");
+    let y_before = sample.rect[1];
+
+    // Toggle right inspector panel open and verify the top visible paragraph stays anchored.
+    let (tx_x, tx_y) = rt.find("inspector-toggle").expect("inspector-toggle");
+    rt.pointer_move(tx_x, tx_y);
+    rt.pointer_down(tx_x, tx_y);
+    rt.pointer_up(tx_x, tx_y);
+    settle(&mut rt);
+    assert!(rt.state.is_right_panel_open());
+
+    let y_open = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(sample_text.as_str()))
+        .expect("sample paragraph stays on screen after opening right panel")
+        .rect[1];
+    assert!(
+        (y_open - y_before).abs() < 4.0,
+        "opening right panel deep inside Turn 5 jumped top visible paragraph: {y_before:.1} -> {y_open:.1}"
+    );
+
+    // Toggle right inspector panel back closed and verify it stays anchored on widen too.
+    let (tx_x2, tx_y2) = rt.find("inspector-toggle").expect("inspector-toggle");
+    rt.pointer_move(tx_x2, tx_y2);
+    rt.pointer_down(tx_x2, tx_y2);
+    rt.pointer_up(tx_x2, tx_y2);
+    settle(&mut rt);
+    assert!(!rt.state.is_right_panel_open());
+
+    let y_closed = rt
+        .elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.text.as_deref() == Some(sample_text.as_str()))
+        .expect("sample paragraph stays on screen after closing right panel")
+        .rect[1];
+    assert!(
+        (y_closed - y_before).abs() < 4.0,
+        "closing right panel deep inside Turn 5 jumped top visible paragraph: {y_before:.1} -> {y_closed:.1}"
+    );
+}

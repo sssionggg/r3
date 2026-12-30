@@ -2543,11 +2543,71 @@ impl AppState {
                     .thread_history
                     .get(&thread_id)
                     .is_some_and(|h| h.has_more || h.loading || h.error.is_some());
+                let first_existing_user_pos = self
+                    .timelines
+                    .get(&thread_id)
+                    .and_then(|ex| {
+                        ex.iter()
+                            .position(|it| matches!(it, TimelineItem::UserMessage { .. }))
+                    });
+                let had_leading_orphan = self
+                    .timelines
+                    .get(&thread_id)
+                    .is_some_and(|ex| !ex.is_empty() && first_existing_user_pos != Some(0));
+                let (orphan_len, orphan_est_h, orphan_prefix_h, first_orphan_item_key) =
+                    if had_leading_orphan
+                        && let Some(ex) = self.timelines.get(&thread_id)
+                    {
+                        let end = first_existing_user_pos.unwrap_or(ex.len());
+                        let orphan_slice = &ex[..end];
+                        let target_idx = orphan_slice
+                            .iter()
+                            .position(|it| !it.is_work_item())
+                            .unwrap_or(0);
+                        let est_h = crate::ui::timeline::estimate_timeline_slice_height(
+                            self,
+                            orphan_slice,
+                            720.0,
+                            false,
+                        );
+                        let prefix_h = if target_idx > 0 {
+                            crate::ui::timeline::estimate_timeline_slice_height(
+                                self,
+                                &orphan_slice[..target_idx],
+                                720.0,
+                                false,
+                            ) + crate::ui::timeline::message_gap(self)
+                        } else {
+                            0.0
+                        };
+                        let key = orphan_slice
+                            .get(target_idx)
+                            .map(|it| format!("item/{}", it.id()));
+                        (orphan_slice.len(), est_h, prefix_h, key)
+                    } else {
+                        (0, 0.0, 0.0, None)
+                    };
+                let saved_orphan_rel_top = if is_active && had_leading_orphan {
+                    self.thread_scroll_positions
+                        .borrow()
+                        .get(&thread_id)
+                        .and_then(|saved| {
+                            saved
+                                .anchors
+                                .iter()
+                                .find(|a| a.key == "timeline-orphan-lead")
+                                .map(|a| a.viewport_relative_start() as f32)
+                                .or_else(|| {
+                                    (saved.offset_y > 1.0).then_some(
+                                        20.0 + if prev_had_header { 56.0 } else { 0.0 }
+                                            - saved.offset_y,
+                                    )
+                                })
+                        })
+                } else {
+                    None
+                };
                 let existing = self.timelines.entry(thread_id.clone()).or_default();
-                let first_existing_user_pos = existing
-                    .iter()
-                    .position(|it| matches!(it, TimelineItem::UserMessage { .. }));
-                let had_leading_orphan = first_existing_user_pos != Some(0) && !existing.is_empty();
                 let visible_turn_anchor = if is_active {
                     existing
                         .iter()
@@ -2556,19 +2616,6 @@ impl AppState {
                                 && self.minimap_visible_turns.contains(it.id())
                         })
                         .map(|it| format!("turn/{}", it.id()))
-                } else {
-                    None
-                };
-                let first_orphan_item_key = if had_leading_orphan {
-                    let orphan_slice = match first_existing_user_pos {
-                        Some(pos) => &existing[..pos],
-                        None => existing.as_slice(),
-                    };
-                    orphan_slice
-                        .iter()
-                        .find(|it| !it.is_work_item())
-                        .or_else(|| orphan_slice.first())
-                        .map(|it| format!("item/{}", it.id()))
                 } else {
                     None
                 };
@@ -2605,7 +2652,6 @@ impl AppState {
                     self.pending_scroll_to_bottom = false;
                     self.pending_scroll_to_bottom_instant = false;
                     self.pending_restore_scroll = None;
-                    let orphan_len = first_existing_user_pos.unwrap_or(existing.len());
                     if let Some(anchor) = visible_turn_anchor {
                         // A mounted UserMessage turn is currently on screen -> lock it pixel-exact.
                         self.pending_keep_on_screen = Some(anchor);
@@ -2613,6 +2659,7 @@ impl AppState {
                     } else if had_leading_orphan {
                         if let Some(anchor) = first_existing_turn_anchor.as_ref()
                             && orphan_len <= 16
+                            && orphan_est_h <= 1800.0
                         {
                             // Short/medium leading orphan prefix: the first existing turn is still
                             // mounted in overscan, so `keep_on_screen` locks the orphan prefix at
@@ -2620,13 +2667,22 @@ impl AppState {
                             self.pending_keep_on_screen = Some(anchor.clone());
                             self.pending_instant_commit = true;
                         } else if let Some(adopter_turn) = orphan_adopter_turn_key {
-                            // User was reading inside a leading orphan tail with 0 UserMessages
-                            // (or a huge mid-turn split where the next turn was unmounted). Jump
-                            // straight to the first orphan item inside the adopting turn instead
-                            // of snapping to the very top of the newly loaded page.
+                            // Leading orphan tail with 0 UserMessages, >16 items, or tall items
+                            // that pushed the next turn out of overscan. Anchor the first orphan
+                            // item inside `adopter_turn` at its prior viewport-relative position
+                            // (single-jump `"turn/{adopter}/item/{orphan}"`), preserving reading
+                            // position deep inside the orphan slice without jumping to top.
+                            let target_at = saved_orphan_rel_top
+                                .map(|rel| rel + orphan_prefix_h)
+                                .unwrap_or(24.0);
                             self.pending_keep_on_screen = None;
-                            self.pending_scroll_to_key = Some((adopter_turn, 24.0));
-                            self.pending_scroll_to_subkey = first_orphan_item_key;
+                            self.pending_scroll_to_subkey = None;
+                            if let Some(orphan_item) = first_orphan_item_key {
+                                self.pending_scroll_to_key =
+                                    Some((format!("{adopter_turn}/{orphan_item}"), target_at));
+                            } else {
+                                self.pending_scroll_to_key = Some((adopter_turn, target_at));
+                            }
                             self.pending_instant_commit = true;
                         } else if let Some(orphan_item) = first_orphan_item_key {
                             // Pure orphan prepend (no UserMessage yet): `OrphanLead` stays mounted.
