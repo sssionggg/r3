@@ -288,6 +288,130 @@ impl PrSignalSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HqRowLevel {
+    /// Exception / decision required: Failed, actionable PlanReady, ChecksFailed, ChangesRequested.
+    Decide,
+    /// Unread finished or launched work (not visited since completion).
+    Unread,
+    /// Visited (read) but still unsettled — renders as a calm 28pt single-line dim row.
+    Read,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HqPrState {
+    ChecksFailed,
+    ChangesRequested,
+    ReadyToMerge,
+    Open,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HqPrFact {
+    pub repository: String,
+    pub number: u64,
+    pub state: HqPrState,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HqDecideReason {
+    Failed,
+    PlanReady,
+    ChecksFailed,
+    ChangesRequested,
+}
+
+/// Consolidated 1-row-per-thread projection item shared by HQ rendering, keyboard triage, and
+/// `<r3_master_context>` references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqThreadRow {
+    pub env_id: String,
+    pub thread_id: String,
+    pub level: HqRowLevel,
+    pub decide_reason: Option<HqDecideReason>,
+    /// Live PR stack facts attached to this thread (sorted worst-first, deduplicated).
+    pub prs: Vec<HqPrFact>,
+    /// Repeat finish count (`>= 2` displays a quiet `×N` badge).
+    pub finish_count: u32,
+    /// Authoritative chronological timestamp for this thread's latest meaningful event.
+    pub sort_ms: i64,
+    /// Optional HQ turn anchor for placing this row below the HQ turn that preceded it.
+    pub anchor: Option<String>,
+    /// True only if every contributing entry came from historical startup seeding.
+    pub is_seeded: bool,
+    /// Primary contributing entry ID (most recent meaningful event).
+    pub primary_entry_id: String,
+    /// All active stream entry IDs owned by this row (used for Dismiss / Clear read).
+    pub entry_ids: Vec<String>,
+    /// Explicit parallel fan-out batch metadata when launched as a multi-model batch.
+    pub batch_group_id: Option<String>,
+    pub batch_group_name: Option<String>,
+}
+
+impl HqThreadRow {
+    pub fn has_ready_pr(&self) -> bool {
+        self.prs.iter().any(|p| p.state == HqPrState::ReadyToMerge)
+    }
+
+    pub fn worst_alert_pr(&self) -> Option<&HqPrFact> {
+        self.prs.iter().find(|p| {
+            matches!(
+                p.state,
+                HqPrState::ChecksFailed | HqPrState::ChangesRequested
+            )
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqReceiptItem {
+    pub entry_id: String,
+    pub env_id: String,
+    pub thread_id: String,
+    pub happened_ms: i64,
+    pub merged_pr: Option<(String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqLiveItem {
+    pub env_id: String,
+    pub env_label: String,
+    pub thread_id: String,
+    pub alert_pr: Option<(u64, HqPrState)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqTurnSpan {
+    pub env_id: String,
+    pub thread_id: String,
+    pub start: usize,
+    pub end: usize,
+    pub id: String,
+    pub sort_ms: i64,
+    pub has_timestamp: bool,
+    pub is_last: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqStreamBand {
+    pub band_id: String,
+    pub after_turn: bool,
+    pub is_tail: bool,
+    pub turn: Option<HqTurnSpan>,
+    pub rows: Vec<HqThreadRow>,
+    pub receipts: Vec<HqReceiptItem>,
+    pub read_entry_ids: Vec<String>,
+    pub read_count: usize,
+    pub distinct_repo_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HqProjection {
+    pub live: Vec<HqLiveItem>,
+    pub bands: Vec<HqStreamBand>,
+}
+
 /// App-global Master Control Center state (lives directly on `AppState`, never swapped away when
 /// focusing another server).
 pub struct MasterFeedState {
@@ -299,8 +423,21 @@ pub struct MasterFeedState {
     fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
     pub working_popover_open: bool,
-    /// Expanded collapsed-receipt (`QuietBundle`) IDs in the Calm Inbox stream.
-    pub expanded_quiet_bundles: HashSet<String>,
+    /// Expanded unified receipt drawers keyed by stable band ID (`"pre"`, `"tail"`, or turn ID).
+    pub expanded_receipt_bands: HashSet<String>,
+    /// Older HQ chat turns explicitly expanded from their 1-line folded summary.
+    pub expanded_folded_turns: HashSet<String>,
+    /// Currently hovered thread row `(env_id, thread_id)` for hover-revealed action dock.
+    pub hovered_row_key: Option<(String, String)>,
+    /// Currently keyboard-focused thread row `(env_id, thread_id)` for base-stream triage.
+    pub focused_row_key: Option<(String, String)>,
+    /// Hover-freeze on the stream list so rows never shift under a click.
+    pub stream_hover_frozen: bool,
+    pub frozen_row_order: Vec<(String, String)>,
+    /// Optional `By repo` grouping toggle for high-load multi-repo sessions.
+    pub group_by_repo: bool,
+    /// Entry IDs cleared by the latest `Clear N read` action so Undo restores them cleanly.
+    pub last_cleared_read_ids: Vec<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
     preview_prefetched: HashSet<(String, String, String)>,
     /// Inline expanded approvals (explicitly toggled open by the user).
@@ -348,7 +485,14 @@ impl Default for MasterFeedState {
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
             working_popover_open: false,
-            expanded_quiet_bundles: HashSet::new(),
+            expanded_receipt_bands: HashSet::new(),
+            expanded_folded_turns: HashSet::new(),
+            hovered_row_key: None,
+            focused_row_key: None,
+            stream_hover_frozen: false,
+            frozen_row_order: Vec::new(),
+            group_by_repo: false,
+            last_cleared_read_ids: Vec::new(),
             preview_prefetched: HashSet::new(),
             expanded_approvals: HashSet::new(),
             collapsed_approvals: HashSet::new(),
@@ -448,7 +592,13 @@ impl MasterFeedState {
         self.attachment_envs.clear();
         self.expanded_approvals.clear();
         self.collapsed_approvals.clear();
-        self.expanded_quiet_bundles.clear();
+        self.expanded_receipt_bands.clear();
+        self.expanded_folded_turns.clear();
+        self.hovered_row_key = None;
+        self.focused_row_key = None;
+        self.stream_hover_frozen = false;
+        self.frozen_row_order.clear();
+        self.last_cleared_read_ids.clear();
         self.preview_prefetched.clear();
         self.needs_you_hover_frozen = false;
         self.frozen_needs_you_keys.clear();
@@ -528,11 +678,25 @@ impl MasterFeedState {
         self.bump();
     }
 
-    pub fn toggle_quiet_bundle(&mut self, id: String) {
-        if !self.expanded_quiet_bundles.remove(&id) {
-            self.expanded_quiet_bundles.insert(id);
+    pub fn toggle_receipt_band(&mut self, band_id: String) {
+        if !self.expanded_receipt_bands.remove(&band_id) {
+            self.expanded_receipt_bands.insert(band_id);
         }
         self.bump();
+    }
+
+    pub fn toggle_folded_turn(&mut self, turn_id: String) {
+        if !self.expanded_folded_turns.remove(&turn_id) {
+            self.expanded_folded_turns.insert(turn_id);
+        }
+        self.bump();
+    }
+
+    pub fn set_group_by_repo(&mut self, enabled: bool) {
+        if self.group_by_repo != enabled {
+            self.group_by_repo = enabled;
+            self.bump();
+        }
     }
 
     pub fn is_sheet_reply_focused(&self) -> bool {
@@ -1162,21 +1326,79 @@ impl AppState {
         }
     }
 
-    /// Sweeps all non-blocking stream history cards from HQ without settling threads or clearing
-    /// HQ chat turns / live `Needs you` blockers.
-    pub fn clear_master_stream(&mut self) {
-        let mut changed = false;
+    /// Clears only the given `Read` row entry IDs from HQ (never touching unread work, `Decide`
+    /// alerts, HQ chat turns, or underlying threads) and saves them for 1-click / `z` Undo.
+    pub fn clear_read_master_entries(&mut self, entry_ids: &[String]) {
+        if entry_ids.is_empty() {
+            return;
+        }
+        let mut cleared = Vec::new();
         for e in self.master_feed.entries.iter_mut() {
-            if e.is_active() {
+            if e.is_active() && entry_ids.iter().any(|id| id == &e.id) {
                 e.dismissed = true;
-                changed = true;
+                cleared.push(e.id.clone());
             }
         }
-        if changed {
-            self.master_feed.expanded_quiet_bundles.clear();
+        if !cleared.is_empty() {
+            let n = cleared.len();
+            self.master_feed.last_cleared_read_ids = cleared;
             self.master_feed.frozen_visible_refs = None;
+            self.set_notice_banner(format!(
+                "Cleared {} read {} from HQ",
+                n,
+                if n == 1 { "row" } else { "rows" }
+            ));
             self.master_feed.mark_dirty();
         }
+    }
+
+    /// Restores rows dismissed by the most recent `Clear N read` action.
+    pub fn undo_clear_read_master_entries(&mut self) -> bool {
+        let ids = std::mem::take(&mut self.master_feed.last_cleared_read_ids);
+        if ids.is_empty() {
+            return false;
+        }
+        let mut restored = 0usize;
+        for e in self.master_feed.entries.iter_mut() {
+            if e.dismissed && ids.iter().any(|id| id == &e.id) {
+                e.dismissed = false;
+                restored += 1;
+            }
+        }
+        if restored > 0 {
+            self.master_feed.frozen_visible_refs = None;
+            self.clear_notice_banner();
+            self.master_feed.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_master_hovered_row(&mut self, key: Option<(String, String)>) {
+        if self.master_feed.hovered_row_key != key {
+            self.master_feed.hovered_row_key = key;
+            self.master_feed.bump();
+        }
+    }
+
+    pub fn set_master_stream_hovered(&mut self, hovered: bool) {
+        if self.master_feed.stream_hover_frozen == hovered {
+            return;
+        }
+        self.master_feed.stream_hover_frozen = hovered;
+        if hovered {
+            let proj = self.project_hq_stream();
+            self.master_feed.frozen_row_order = proj
+                .bands
+                .into_iter()
+                .flat_map(|b| b.rows.into_iter().map(|r| (r.env_id, r.thread_id)))
+                .collect();
+        } else {
+            self.master_feed.frozen_row_order.clear();
+            self.master_feed.hovered_row_key = None;
+        }
+        self.master_feed.bump();
     }
 
     /// Checks whether `thread`'s current pending runtime request is already hydrated in memory.
@@ -1434,18 +1656,28 @@ impl AppState {
         }
     }
 
-    /// Project title for `(env_id, project_id)`.
+    /// Project title for `(env_id, project_id)`, omitting scratch / `"No project"` placeholders.
     pub fn project_title_in_env(&self, env_id: &str, project_id: &str) -> String {
         let env = norm_env_id(env_id);
-        if norm_env_id(&self.environment.environment_id) == env {
+        let raw = if norm_env_id(&self.environment.environment_id) == env {
             self.project_for(project_id)
+                .filter(|p| !self.is_project_scratch(p))
                 .map(|p| single_line_title(&p.title))
                 .unwrap_or_default()
         } else if let Some(other) = self.other_servers.get(&env) {
             let t = single_line_title(other.project_title(project_id));
-            if t == "No project" { String::new() } else { t }
+            if t.eq_ignore_ascii_case("no project") || t.eq_ignore_ascii_case("scratch") {
+                String::new()
+            } else {
+                t
+            }
         } else {
             String::new()
+        };
+        if raw.eq_ignore_ascii_case("no project") {
+            String::new()
+        } else {
+            raw
         }
     }
 
@@ -1549,6 +1781,25 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    /// Unified "currently running" predicate for HQ across focused and pooled servers.
+    /// Threads blocked on user input (`is_waiting_on_user`) belong in `Needs you`, not `LIVE`.
+    pub fn is_thread_running_for_hq(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        if thr.deleted_at.is_some()
+            || thr.is_archived()
+            || !thr.is_listed()
+            || self.is_master_on(&env, &thr.id)
+            || thr.is_waiting_on_user()
+        {
+            return false;
+        }
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.is_thread_effectively_busy(&thr.id)
+        } else {
+            thr.is_working_or_waiting()
+        }
+    }
+
     /// Collects all currently working threads across focused and live pooled environments for the
     /// Master header Ambient Live Bar and Working popover.
     pub fn master_working_threads(&self) -> Vec<(String, String, ThreadShell)> {
@@ -1556,12 +1807,7 @@ impl AppState {
         let focused = norm_env_id(&self.environment.environment_id);
         let focused_label = self.env_label_for(&focused);
         for t in self.threads.iter() {
-            if t.deleted_at.is_none()
-                && !t.is_archived()
-                && t.is_listed()
-                && !self.is_master_on(&focused, &t.id)
-                && self.is_thread_effectively_busy(&t.id)
-            {
+            if self.is_thread_running_for_hq(&focused, t) {
                 out.push((focused.clone(), focused_label.clone(), t.clone()));
             }
         }
@@ -1572,12 +1818,7 @@ impl AppState {
             let env = norm_env_id(&other.id);
             let label = single_line_title(&other.label);
             for t in other.threads.iter() {
-                if t.deleted_at.is_none()
-                    && !t.is_archived()
-                    && t.is_listed()
-                    && !self.is_master_on(&env, &t.id)
-                    && t.is_working_or_waiting()
-                {
+                if self.is_thread_running_for_hq(&env, t) {
                     out.push((env.clone(), label.clone(), t.clone()));
                 }
             }
@@ -1585,43 +1826,708 @@ impl AppState {
         out
     }
 
-    /// Returns whether an entry is already handled (settled, archived, snoozed, dismissed, stale,
-    /// or visited after its completion timestamp) via authoritative server-synced `ThreadShell` state.
-    pub fn is_master_entry_handled(&self, entry: &MasterFeedEntry) -> bool {
-        if !entry.is_active() || entry.is_unlinked_pr() {
-            return true;
+    /// Returns whether a thread is currently unread (never visited yet, or completed after its
+    /// last visit) on either the focused server or a pooled `OtherServer`.
+    pub fn is_thread_unread_in_env(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            if self.is_thread_unread(thr) {
+                return true;
+            }
+            let has_visit = if self.server_tracks_visits() {
+                thr.last_visited_at.is_some()
+                    || matches!(
+                        self.queued_change(&thr.id, true).map(|q| &q.change),
+                        Some(crate::protocol::ThreadChange::Visit { .. })
+                    )
+            } else {
+                self.persisted.thread_last_visited_at.contains_key(&thr.id)
+            };
+            !has_visit
+        } else if let Some(other) = self.other_servers.get(&env) {
+            if self.is_unseen_elsewhere(other, thr) {
+                return true;
+            }
+            let has_visit = if other.tracks_visits() {
+                thr.last_visited_at.is_some()
+            } else {
+                self.persisted.thread_last_visited_at.contains_key(&thr.id)
+            };
+            !has_visit
+        } else {
+            false
         }
-        let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
-            return matches!(
-                entry.kind,
-                MasterFeedKind::Finished { .. }
-                    | MasterFeedKind::Failed { .. }
-                    | MasterFeedKind::PrChanged { .. }
-            );
+    }
+
+    /// Resolves a thread's full live PR stack (worst-first: `ChecksFailed`, `ChangesRequested`,
+    /// `ReadyToMerge`, `Open`), deduplicated by `(repo_lower, number)`.
+    pub fn thread_pr_facts_in_env(
+        &self,
+        env_id: &str,
+        thr: &ThreadShell,
+        extra_flips: &[(String, u64, PrFlipKind)],
+    ) -> Vec<HqPrFact> {
+        let env = norm_env_id(env_id);
+        let mut by_key: HashMap<(String, u64), HqPrFact> = HashMap::new();
+
+        let classify_live = |pr: &PullRequestEntry| -> Option<HqPrState> {
+            if !pr.state.eq_ignore_ascii_case("open") {
+                return None;
+            }
+            let snap = PrSignalSnapshot::from_entry(pr);
+            if snap.checks_failed {
+                Some(HqPrState::ChecksFailed)
+            } else if snap.changes_requested {
+                Some(HqPrState::ChangesRequested)
+            } else if snap.ready_to_merge {
+                Some(HqPrState::ReadyToMerge)
+            } else {
+                Some(HqPrState::Open)
+            }
         };
-        if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() || thr.is_snoozed() {
-            return true;
-        }
-        match &entry.kind {
-            MasterFeedKind::PlanReady { .. } => !thr.has_actionable_plan(),
-            MasterFeedKind::Launched { .. } => !thr.is_working_or_waiting(),
-            MasterFeedKind::Finished { .. } => {
-                let is_focused =
-                    norm_env_id(&self.environment.environment_id) == norm_env_id(&entry.env_id);
-                if is_focused {
-                    !self.is_thread_unread(thr)
-                } else if let Some(other) = self.other_servers.get(&entry.env_id) {
-                    !self.is_unseen_elsewhere(other, thr)
+
+        for linked in thr.active_pull_requests() {
+            let repo_lower = linked.repository.to_ascii_lowercase();
+            let key = (repo_lower, linked.number);
+            if let Some(live) = self.live_pr_entry(&env, &linked.repository, linked.number) {
+                if let Some(state) = classify_live(live) {
+                    by_key.insert(
+                        key,
+                        HqPrFact {
+                            repository: live.repository.clone(),
+                            number: live.number,
+                            state,
+                            title: (!live.title.trim().is_empty())
+                                .then(|| single_line_title(&live.title)),
+                        },
+                    );
+                }
+            } else {
+                let is_closed_or_merged = linked.state.as_deref().is_some_and(|st| {
+                    st.eq_ignore_ascii_case("merged") || st.eq_ignore_ascii_case("closed")
+                });
+                if is_closed_or_merged {
+                    continue;
+                }
+                let state = if matches!(
+                    linked.checks_state.as_deref(),
+                    Some("failing" | "failed" | "error" | "failure")
+                ) {
+                    HqPrState::ChecksFailed
+                } else if matches!(
+                    linked.review_decision.as_deref(),
+                    Some("changes-requested" | "changes_requested" | "CHANGES_REQUESTED")
+                ) {
+                    HqPrState::ChangesRequested
+                } else if !linked.is_draft
+                    && matches!(
+                        linked.review_decision.as_deref(),
+                        Some("approved" | "APPROVED")
+                    )
+                    && (linked.checks_state.is_none()
+                        || matches!(
+                            linked.checks_state.as_deref(),
+                            Some("passing" | "passed" | "success" | "neutral" | "none")
+                        ))
+                {
+                    HqPrState::ReadyToMerge
                 } else {
-                    false
+                    HqPrState::Open
+                };
+                by_key.insert(
+                    key,
+                    HqPrFact {
+                        repository: linked.repository,
+                        number: linked.number,
+                        state,
+                        title: linked
+                            .title
+                            .as_deref()
+                            .map(single_line_title)
+                            .filter(|t| !t.is_empty()),
+                    },
+                );
+            }
+        }
+
+        for (repo, num, flip) in extra_flips {
+            if matches!(flip, PrFlipKind::Merged) {
+                continue;
+            }
+            let key = (repo.to_ascii_lowercase(), *num);
+            if let Some(live) = self.live_pr_entry(&env, repo, *num) {
+                if let Some(state) = classify_live(live) {
+                    by_key.insert(
+                        key,
+                        HqPrFact {
+                            repository: live.repository.clone(),
+                            number: live.number,
+                            state,
+                            title: (!live.title.trim().is_empty())
+                                .then(|| single_line_title(&live.title)),
+                        },
+                    );
+                } else {
+                    by_key.remove(&key);
+                }
+            } else {
+                let state = match flip {
+                    PrFlipKind::ChecksFailed => HqPrState::ChecksFailed,
+                    PrFlipKind::ChangesRequested => HqPrState::ChangesRequested,
+                    PrFlipKind::ReadyToMerge => HqPrState::ReadyToMerge,
+                    PrFlipKind::Merged => continue,
+                };
+                by_key
+                    .entry(key)
+                    .and_modify(|existing| {
+                        if state < existing.state {
+                            existing.state = state;
+                        }
+                    })
+                    .or_insert_with(|| HqPrFact {
+                        repository: repo.clone(),
+                        number: *num,
+                        state,
+                        title: None,
+                    });
+            }
+        }
+
+        let mut facts: Vec<HqPrFact> = by_key.into_values().collect();
+        facts.sort_by_key(|f| (f.state, f.number));
+        facts
+    }
+
+    /// Computes the unified 1-row-per-thread HQ projection shared by stream rendering, keyboard
+    /// triage, and `<r3_master_context>` visible references.
+    pub fn project_hq_stream(&self) -> HqProjection {
+        const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
+
+        let filter = self.master_feed.filter;
+        let show_chat = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Chat);
+        let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
+        let now_ms = self.adjusted_epoch_ms();
+
+        let working = self.master_working_threads();
+        let mut running_set: HashSet<(String, String)> = HashSet::with_capacity(working.len());
+        let mut live: Vec<HqLiveItem> = Vec::with_capacity(working.len());
+        for (env_id, env_label, thr) in working {
+            let env = norm_env_id(&env_id);
+            running_set.insert((env.clone(), thr.id.clone()));
+            let prs = self.thread_pr_facts_in_env(&env, &thr, &[]);
+            let alert_pr = prs
+                .iter()
+                .find(|p| matches!(p.state, HqPrState::ChecksFailed | HqPrState::ChangesRequested))
+                .map(|p| (p.number, p.state));
+            live.push(HqLiveItem {
+                env_id: env,
+                env_label,
+                thread_id: thr.id,
+                alert_pr,
+            });
+        }
+
+        let home_env = self.home_master_env_id();
+        let home_tid = self.home_master_thread_id().map(str::to_owned);
+        let master_items = self.home_master_timeline_slice();
+
+        let mut launch_notice_threads: HashSet<(String, String)> = HashSet::new();
+        for item in master_items {
+            if let TimelineItem::Notice {
+                source_thread_id: Some(tid),
+                source_environment_id,
+                ..
+            } = item
+            {
+                let env = source_environment_id
+                    .as_deref()
+                    .map(norm_env_id)
+                    .unwrap_or_else(|| home_env.clone());
+                launch_notice_threads.insert((env, tid.clone()));
+            }
+        }
+
+        fn turn_span_ts(slice: &[TimelineItem]) -> (Option<i64>, bool) {
+            if let Some(TimelineItem::UserMessage { id, timestamp, .. }) = slice.first() {
+                if let Some(ms) = parse_iso8601_utc_ms(timestamp) {
+                    return (Some(ms), true);
+                }
+                if id.starts_with("local-") || timestamp.eq_ignore_ascii_case("now") {
+                    return (Some(i64::MAX), true);
                 }
             }
-            MasterFeedKind::Failed { .. } => !thr.needs_attention(),
-            MasterFeedKind::PrChanged { change, .. } => {
-                matches!(change, PrFlipKind::Merged | PrFlipKind::ReadyToMerge)
-                    || self.is_pr_entry_stale(entry)
+            for item in slice {
+                match item {
+                    TimelineItem::UserMessage { timestamp, .. }
+                    | TimelineItem::AssistantMessage { timestamp, .. } => {
+                        if let Some(ms) = parse_iso8601_utc_ms(timestamp) {
+                            return (Some(ms), true);
+                        }
+                    }
+                    other => {
+                        let (started, updated) = other.work_timestamps();
+                        if let Some(ms) = started
+                            .and_then(parse_iso8601_utc_ms)
+                            .or_else(|| updated.and_then(parse_iso8601_utc_ms))
+                        {
+                            return (Some(ms), true);
+                        }
+                    }
+                }
+            }
+            (None, false)
+        }
+
+        let mut raw_spans: Vec<(usize, usize, String, Option<i64>, bool)> = Vec::new();
+        if show_chat && home_tid.is_some() && !master_items.is_empty() {
+            let mut start = 0usize;
+            let mut current_id = master_items[0].id().to_owned();
+            for (idx, item) in master_items.iter().enumerate() {
+                if idx > 0 && matches!(item, TimelineItem::UserMessage { .. }) {
+                    let (raw_ms, has_ts) = turn_span_ts(&master_items[start..idx]);
+                    raw_spans.push((start, idx, current_id, raw_ms, has_ts));
+                    start = idx;
+                    current_id = item.id().to_owned();
+                }
+            }
+            let (raw_ms, has_ts) = turn_span_ts(&master_items[start..]);
+            raw_spans.push((start, master_items.len(), current_id, raw_ms, has_ts));
+        }
+
+        let mut prev_ms = i64::MIN;
+        let total_turns = raw_spans.len();
+        let mut turn_spans: Vec<HqTurnSpan> = Vec::with_capacity(total_turns);
+        if let Some(ref mtid) = home_tid {
+            for idx in 0..total_turns {
+                let (start, end, ref id, raw_ms, has_timestamp) = raw_spans[idx];
+                let resolved = match raw_ms {
+                    Some(ms) => ms,
+                    None => raw_spans[idx + 1..]
+                        .iter()
+                        .find_map(|(_, _, _, ms, _)| ms.filter(|&m| m < i64::MAX))
+                        .unwrap_or(if prev_ms > i64::MIN { prev_ms } else { now_ms }),
+                };
+                let sort_ms = resolved.max(prev_ms);
+                prev_ms = sort_ms;
+                turn_spans.push(HqTurnSpan {
+                    env_id: home_env.clone(),
+                    thread_id: mtid.clone(),
+                    start,
+                    end,
+                    id: id.clone(),
+                    sort_ms,
+                    has_timestamp,
+                    is_last: idx + 1 == total_turns,
+                });
             }
         }
+
+        // Consolidate stream entries strictly to 1 row per `(env_id, thread_id)`, separating
+        // settled threads and merged PRs into receipts.
+        struct ThreadAcc {
+            env_id: String,
+            thread_id: String,
+            pr_flips: Vec<(String, u64, PrFlipKind)>,
+            finish_count: u32,
+            sort_ms: i64,
+            has_meaningful_ts: bool,
+            anchor: Option<String>,
+            is_seeded: bool,
+            primary_entry_id: String,
+            entry_ids: Vec<String>,
+            batch_group_id: Option<String>,
+            batch_group_name: Option<String>,
+        }
+
+        let mut thread_accs: HashMap<(String, String), ThreadAcc> = HashMap::new();
+        let mut raw_receipts: Vec<(HqReceiptItem, Option<String>, bool)> = Vec::new();
+
+        if show_events {
+            for e in self.master_feed.entries.iter() {
+                if !e.is_active() {
+                    continue;
+                }
+                let env = norm_env_id(&e.env_id);
+                if matches!(e.kind, MasterFeedKind::PrChanged { .. })
+                    && (e.is_unlinked_pr()
+                        || self.thread_in_env(&env, &e.thread_id).is_none()
+                        || self.is_pr_entry_stale(e))
+                {
+                    continue;
+                }
+                if show_chat
+                    && matches!(e.kind, MasterFeedKind::Finished { .. })
+                    && launch_notice_threads.contains(&(env.clone(), e.thread_id.clone()))
+                {
+                    continue;
+                }
+
+                // 1. Merged PRs always go to band receipts.
+                if let MasterFeedKind::PrChanged {
+                    repository,
+                    number,
+                    change: PrFlipKind::Merged,
+                } = &e.kind
+                {
+                    if filter != MasterStreamFilter::Actionable {
+                        raw_receipts.push((
+                            HqReceiptItem {
+                                entry_id: e.id.clone(),
+                                env_id: env,
+                                thread_id: e.thread_id.clone(),
+                                happened_ms: e.happened_ms,
+                                merged_pr: Some((repository.clone(), *number)),
+                            },
+                            e.after_master_msg_id.clone(),
+                            e.id.starts_with("seed/"),
+                        ));
+                    }
+                    continue;
+                }
+
+                let Some(thr) = self.thread_in_env(&env, &e.thread_id) else {
+                    continue;
+                };
+                if thr.deleted_at.is_some() || thr.is_snoozed() {
+                    continue;
+                }
+
+                // 2. Settled / archived threads always go to band receipts.
+                if thr.is_settled() || thr.is_archived() {
+                    if filter != MasterStreamFilter::Actionable {
+                        raw_receipts.push((
+                            HqReceiptItem {
+                                entry_id: e.id.clone(),
+                                env_id: env,
+                                thread_id: e.thread_id.clone(),
+                                happened_ms: e.happened_ms,
+                                merged_pr: None,
+                            },
+                            e.after_master_msg_id.clone(),
+                            e.id.starts_with("seed/"),
+                        ));
+                    }
+                    continue;
+                }
+
+                // 3. Running threads live in the LIVE strip (never duplicated as stale Finished rows).
+                if running_set.contains(&(env.clone(), e.thread_id.clone())) {
+                    continue;
+                }
+
+                // 4. Active thread row consolidation (1 Thread = 1 Row).
+                let is_ready_only = matches!(
+                    e.kind,
+                    MasterFeedKind::PrChanged {
+                        change: PrFlipKind::ReadyToMerge,
+                        ..
+                    }
+                );
+                let is_seed = e.id.starts_with("seed/");
+                let key = (env.clone(), e.thread_id.clone());
+                let acc = thread_accs.entry(key).or_insert_with(|| ThreadAcc {
+                    env_id: env.clone(),
+                    thread_id: e.thread_id.clone(),
+                    pr_flips: Vec::new(),
+                    finish_count: 0,
+                    sort_ms: e.happened_ms,
+                    has_meaningful_ts: !is_ready_only,
+                    anchor: e.after_master_msg_id.clone(),
+                    is_seeded: is_seed,
+                    primary_entry_id: e.id.clone(),
+                    entry_ids: Vec::new(),
+                    batch_group_id: None,
+                    batch_group_name: None,
+                });
+                acc.entry_ids.push(e.id.clone());
+                if !is_seed {
+                    acc.is_seeded = false;
+                }
+                // Only meaningful events (runs, failures, plans, PR alerts) move a row's timestamp/
+                // band; ReadyToMerge updates the existing row in place without yanking it.
+                if !is_ready_only {
+                    if !acc.has_meaningful_ts || e.happened_ms >= acc.sort_ms {
+                        acc.sort_ms = e.happened_ms;
+                        acc.anchor = e.after_master_msg_id.clone();
+                        acc.primary_entry_id = e.id.clone();
+                    }
+                    acc.has_meaningful_ts = true;
+                } else if !acc.has_meaningful_ts && e.happened_ms >= acc.sort_ms {
+                    acc.sort_ms = e.happened_ms;
+                    acc.anchor = e.after_master_msg_id.clone();
+                    acc.primary_entry_id = e.id.clone();
+                }
+
+                match &e.kind {
+                    MasterFeedKind::Finished { count, .. } => {
+                        acc.finish_count = acc.finish_count.max(*count);
+                    }
+                    MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {}
+                    MasterFeedKind::Launched {
+                        batch_id: Some(_),
+                        group_id: Some(gid),
+                        group_name,
+                    } => {
+                        acc.batch_group_id = Some(gid.clone());
+                        if acc.batch_group_name.is_none() {
+                            acc.batch_group_name = group_name.clone();
+                        }
+                    }
+                    MasterFeedKind::Launched { .. } => {}
+                    MasterFeedKind::PrChanged {
+                        repository,
+                        number,
+                        change,
+                    } => {
+                        acc.pr_flips.push((repository.clone(), *number, *change));
+                    }
+                }
+            }
+        }
+
+        // Resolve final row level + full live PR stack for each consolidated thread.
+        let mut all_rows: Vec<HqThreadRow> = Vec::with_capacity(thread_accs.len());
+        for (_, acc) in thread_accs {
+            let Some(thr) = self.thread_in_env(&acc.env_id, &acc.thread_id) else {
+                continue;
+            };
+            let prs = self.thread_pr_facts_in_env(&acc.env_id, thr, &acc.pr_flips);
+            let decide_reason = if prs.iter().any(|p| p.state == HqPrState::ChecksFailed) {
+                Some(HqDecideReason::ChecksFailed)
+            } else if prs.iter().any(|p| p.state == HqPrState::ChangesRequested) {
+                Some(HqDecideReason::ChangesRequested)
+            } else if thr.needs_attention() && !thr.is_waiting_on_user() {
+                Some(HqDecideReason::Failed)
+            } else if thr.has_actionable_plan() {
+                Some(HqDecideReason::PlanReady)
+            } else {
+                None
+            };
+            let level = if decide_reason.is_some() {
+                HqRowLevel::Decide
+            } else if self.is_thread_unread_in_env(&acc.env_id, thr)
+                || acc.batch_group_id.is_some()
+            {
+                HqRowLevel::Unread
+            } else {
+                HqRowLevel::Read
+            };
+            let row = HqThreadRow {
+                env_id: acc.env_id,
+                thread_id: acc.thread_id,
+                level,
+                decide_reason,
+                prs,
+                finish_count: acc.finish_count,
+                sort_ms: acc.sort_ms,
+                anchor: acc.anchor,
+                is_seeded: acc.is_seeded,
+                primary_entry_id: acc.primary_entry_id,
+                entry_ids: acc.entry_ids,
+                batch_group_id: acc.batch_group_id,
+                batch_group_name: acc.batch_group_name,
+            };
+            if filter == MasterStreamFilter::Actionable
+                && row.level == HqRowLevel::Read
+                && !row.has_ready_pr()
+            {
+                continue;
+            }
+            all_rows.push(row);
+        }
+
+        // Partition rows & receipts into chronological bands around HQ chat turns.
+        let mut item_to_turn_idx: HashMap<&str, usize> = HashMap::new();
+        for (t_idx, span) in turn_spans.iter().enumerate() {
+            for item in &master_items[span.start..span.end] {
+                if matches!(
+                    item,
+                    TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
+                ) {
+                    item_to_turn_idx.insert(item.id(), t_idx);
+                }
+            }
+        }
+
+        let resolve_slot = |is_seed: bool, anchor: Option<&str>, ts: i64| -> Option<usize> {
+            if turn_spans.is_empty() {
+                return None;
+            }
+            let anchored = if is_seed {
+                None
+            } else {
+                anchor
+                    .and_then(|id| item_to_turn_idx.get(id).copied())
+                    .filter(|&t_idx| {
+                        let span = &turn_spans[t_idx];
+                        !(span.has_timestamp
+                            && span.sort_ms < i64::MAX
+                            && ts.saturating_add(ANCHOR_CLOCK_SKEW_MS) < span.sort_ms)
+                    })
+            };
+            if let Some(idx) = anchored {
+                Some(idx)
+            } else {
+                let slot = turn_spans.partition_point(|span| span.sort_ms <= ts);
+                slot.checked_sub(1)
+            }
+        };
+
+        let frozen_rank: HashMap<(&str, &str), usize> = if self.master_feed.stream_hover_frozen {
+            self.master_feed
+                .frozen_row_order
+                .iter()
+                .enumerate()
+                .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let finalize_band = |band_id: String,
+                             after_turn: bool,
+                             is_tail: bool,
+                             turn: Option<HqTurnSpan>,
+                             mut rows: Vec<HqThreadRow>,
+                             receipts_in: Vec<HqReceiptItem>|
+         -> HqStreamBand {
+            if self.master_feed.stream_hover_frozen && !frozen_rank.is_empty() {
+                rows.sort_by(|a, b| {
+                    let ra = frozen_rank
+                        .get(&(a.env_id.as_str(), a.thread_id.as_str()))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    let rb = frozen_rank
+                        .get(&(b.env_id.as_str(), b.thread_id.as_str()))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    ra.cmp(&rb)
+                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
+                        .then_with(|| a.thread_id.cmp(&b.thread_id))
+                });
+            } else {
+                rows.sort_by(|a, b| {
+                    a.sort_ms
+                        .cmp(&b.sort_ms)
+                        .then_with(|| a.thread_id.cmp(&b.thread_id))
+                });
+            }
+
+            // Deduplicate receipts once per band (merged PRs globally by repo/number, settled
+            // threads by env/thread).
+            let mut receipts: Vec<HqReceiptItem> = Vec::new();
+            let mut seen_r: HashMap<String, usize> = HashMap::new();
+            for item in receipts_in {
+                let dkey = match &item.merged_pr {
+                    Some((repo, num)) => format!("pr/{}/{num}", repo.to_ascii_lowercase()),
+                    None => format!("thr/{}/{}", item.env_id, item.thread_id),
+                };
+                if let Some(&idx) = seen_r.get(&dkey) {
+                    if item.happened_ms >= receipts[idx].happened_ms {
+                        receipts[idx] = item;
+                    }
+                } else {
+                    seen_r.insert(dkey, receipts.len());
+                    receipts.push(item);
+                }
+            }
+            receipts.sort_by_key(|a| std::cmp::Reverse(a.happened_ms));
+
+            let mut read_entry_ids = Vec::new();
+            let mut read_count = 0usize;
+            let mut repos: HashSet<String> = HashSet::new();
+            for r in &rows {
+                if r.level == HqRowLevel::Read && !r.has_ready_pr() {
+                    read_count += 1;
+                    read_entry_ids.extend(r.entry_ids.iter().cloned());
+                }
+                let repo = self
+                    .thread_in_env(&r.env_id, &r.thread_id)
+                    .map(|t| self.project_title_in_env(&r.env_id, &t.project_id))
+                    .unwrap_or_default();
+                repos.insert(if repo.is_empty() {
+                    "General".to_owned()
+                } else {
+                    repo
+                });
+            }
+
+            HqStreamBand {
+                band_id,
+                after_turn,
+                is_tail,
+                turn,
+                rows,
+                receipts,
+                read_entry_ids,
+                read_count,
+                distinct_repo_count: repos.len(),
+            }
+        };
+
+        let mut bands = Vec::new();
+        if !turn_spans.is_empty() {
+            let mut pre_rows = Vec::new();
+            let mut post_rows: Vec<Vec<HqThreadRow>> = vec![Vec::new(); turn_spans.len()];
+            for row in all_rows {
+                match resolve_slot(row.is_seeded, row.anchor.as_deref(), row.sort_ms) {
+                    Some(idx) => post_rows[idx].push(row),
+                    None => pre_rows.push(row),
+                }
+            }
+            let mut pre_receipts = Vec::new();
+            let mut post_receipts: Vec<Vec<HqReceiptItem>> = vec![Vec::new(); turn_spans.len()];
+            for (rcpt, anchor, is_seed) in raw_receipts {
+                match resolve_slot(is_seed, anchor.as_deref(), rcpt.happened_ms) {
+                    Some(idx) => post_receipts[idx].push(rcpt),
+                    None => pre_receipts.push(rcpt),
+                }
+            }
+            if !pre_rows.is_empty() || !pre_receipts.is_empty() {
+                bands.push(finalize_band(
+                    "pre".to_owned(),
+                    false,
+                    false,
+                    None,
+                    pre_rows,
+                    pre_receipts,
+                ));
+            }
+            for (span, (r_rows, r_rcpts)) in turn_spans
+                .into_iter()
+                .zip(post_rows.into_iter().zip(post_receipts))
+            {
+                let is_last = span.is_last;
+                let band_id = if is_last {
+                    "tail".to_owned()
+                } else {
+                    span.id.clone()
+                };
+                bands.push(finalize_band(
+                    band_id,
+                    true,
+                    is_last,
+                    Some(span),
+                    r_rows,
+                    r_rcpts,
+                ));
+            }
+        } else if !all_rows.is_empty()
+            || !raw_receipts.is_empty()
+            || !self.master_feed.last_cleared_read_ids.is_empty()
+        {
+            let rcpts: Vec<HqReceiptItem> = raw_receipts.into_iter().map(|(r, _, _)| r).collect();
+            bands.push(finalize_band(
+                "tail".to_owned(),
+                false,
+                true,
+                None,
+                all_rows,
+                rcpts,
+            ));
+        }
+
+        HqProjection { live, bands }
     }
 
     /// Captures the visible Master stream rows on the user's first keystroke so implicit references
@@ -1640,47 +2546,45 @@ impl AppState {
     }
 
     pub(crate) fn current_visible_master_refs(&self) -> Vec<MasterStreamRef> {
+        let proj = self.project_hq_stream();
+        let mut flat: Vec<&HqThreadRow> = proj
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .collect();
+        flat.reverse();
+
         let mut refs = Vec::new();
-        for entry in self.master_feed.entries.iter().rev() {
-            if !entry.is_active()
-                || entry.is_unlinked_pr()
-                || self.is_pr_entry_stale(entry)
-                || (matches!(entry.kind, MasterFeedKind::PrChanged { .. })
-                    && self.thread_in_env(&entry.env_id, &entry.thread_id).is_none())
-            {
-                continue;
-            }
+        for row in flat {
             if refs.len() >= 10 {
                 break;
             }
+            if !self.is_env_peer_linked_to_home(&row.env_id) {
+                continue;
+            }
             let title = self
-                .thread_in_env(&entry.env_id, &entry.thread_id)
+                .thread_in_env(&row.env_id, &row.thread_id)
                 .map(|t| single_line_title(&t.title))
                 .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| entry.thread_id.clone());
-            let pr_number = match &entry.kind {
-                MasterFeedKind::PrChanged { number, .. } => Some(*number),
-                _ => self
-                    .thread_in_env(&entry.env_id, &entry.thread_id)
-                    .and_then(|t| t.active_pull_requests().first().map(|p| p.number)),
-            };
-            let kind_label = match &entry.kind {
-                MasterFeedKind::Finished { count, .. } if *count > 1 => {
-                    format!("finished x{count}")
-                }
-                MasterFeedKind::Finished { .. } => "finished".to_owned(),
-                MasterFeedKind::Failed { .. } => "failed".to_owned(),
-                MasterFeedKind::PlanReady { .. } => "plan_ready".to_owned(),
-                MasterFeedKind::Launched { .. } => "launched".to_owned(),
-                MasterFeedKind::PrChanged { change, .. } => change.label().to_owned(),
+                .unwrap_or_else(|| row.thread_id.clone());
+            let pr_number = row.prs.first().map(|p| p.number);
+            let kind_label = match row.decide_reason {
+                Some(HqDecideReason::ChecksFailed) => "ci_failed".to_owned(),
+                Some(HqDecideReason::ChangesRequested) => "changes_requested".to_owned(),
+                Some(HqDecideReason::Failed) => "failed".to_owned(),
+                Some(HqDecideReason::PlanReady) => "plan_ready".to_owned(),
+                None if row.has_ready_pr() => "ready_to_merge".to_owned(),
+                None if row.finish_count > 1 => format!("finished x{}", row.finish_count),
+                None if row.level == HqRowLevel::Read => "read".to_owned(),
+                None => "finished".to_owned(),
             };
             refs.push(MasterStreamRef {
-                env_id: entry.env_id.clone(),
-                thread_id: entry.thread_id.clone(),
+                env_id: row.env_id.clone(),
+                thread_id: row.thread_id.clone(),
                 title,
                 kind_label,
                 pr_number,
-                happened_ms: entry.happened_ms,
+                happened_ms: row.sort_ms,
             });
         }
         refs
@@ -1710,8 +2614,12 @@ impl AppState {
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
-            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`.
+            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`, and mark
+            // it visited so HQ immediately demotes it from Unread -> Read.
             self.load_thread_for_master_sheet(thread_id.to_owned());
+            self.mark_thread_visited(thread_id);
+        } else if !is_focused {
+            self.mark_thread_visited_elsewhere(env, thread_id);
         }
         if show_diff
             && is_focused
@@ -2026,12 +2934,12 @@ impl AppState {
         Some(row_key)
     }
 
-    /// Handles keyboard triage ONLY while a Slide-Over Sheet is open and no text input is focused
-    /// (`j`/`k` or `[`/`]` step prev/next sheet, `r` focuses sheet reply input, `e` runs Settle &
-    /// Next, `Enter` opens full-screen).
+    /// Handles keyboard triage on HQ both when a Slide-Over Sheet is open (`j`/`k`/`[`/`]` step
+    /// sheets, `r` focuses reply, `e` Settle & Next, `Enter` opens full-screen) AND directly on
+    /// the base HQ stream (`j`/`k`/`Down`/`Up` move focus across projected rows, `Enter` peeks,
+    /// `r` replies, `a` asks HQ, `e` settles, `x` hides from HQ, `z` undoes Clear read).
     pub fn handle_master_triage_key(&mut self, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         if !self.is_master_page_active()
-            || self.master_feed.sheet_stack.is_empty()
             || self.is_any_text_input_focused()
             || self.is_terminal_focused()
             || self.master_feed.working_popover_open
@@ -2043,48 +2951,156 @@ impl AppState {
         {
             return false;
         }
-        let top_pair = self
-            .master_top_sheet_thread()
-            .map(|(e, t)| (e.to_owned(), t.to_owned()));
-        match ev.key {
-            rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "j" || ch == "]") => {
-                let _ = self.step_master_peek(1);
-                true
+        if !self.master_feed.sheet_stack.is_empty() {
+            let top_pair = self
+                .master_top_sheet_thread()
+                .map(|(e, t)| (e.to_owned(), t.to_owned()));
+            return match ev.key {
+                rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "j" || ch == "]") => {
+                    let _ = self.step_master_peek(1);
+                    true
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "k" || ch == "[") => {
+                    let _ = self.step_master_peek(-1);
+                    true
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
+                    if top_pair.is_some() {
+                        if self.is_master_focused_thread_sheet_open() {
+                            self.composer.focused = true;
+                            tx.focus("composer-input", false);
+                        } else {
+                            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                                top.reply_input.focused = true;
+                            }
+                            tx.focus("master-sheet-reply-input", false);
+                        }
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
+                    if top_pair.is_some() {
+                        self.settle_and_advance_master_sheet();
+                        return true;
+                    }
+                    false
+                }
+                rune::Key::Enter if !ev.mods.shift => {
+                    if let Some((env, tid)) = top_pair {
+                        if !tx.key_repeat() {
+                            self.open_thread_from_master(&env, &tid, tx);
+                        }
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            };
+        }
+
+        // Base-stream keyboard triage (no sheet open, no text input focused).
+        let targets = self.master_triage_targets();
+        let step_focus = |this: &mut Self, delta: isize| -> bool {
+            if targets.is_empty() {
+                return false;
             }
-            rune::Key::Text(ref ch) if !ev.mods.shift && (ch == "k" || ch == "[") => {
-                let _ = self.step_master_peek(-1);
-                true
+            let cur_idx = this.master_feed.focused_row_key.as_ref().and_then(|(ce, ct)| {
+                targets.iter().position(|(e, t, _)| e == ce && t == ct)
+            });
+            let next_idx = match cur_idx {
+                Some(idx) => {
+                    let next = idx as isize + delta;
+                    next.clamp(0, targets.len().saturating_sub(1) as isize) as usize
+                }
+                None => {
+                    if delta >= 0 {
+                        0
+                    } else {
+                        targets.len().saturating_sub(1)
+                    }
+                }
+            };
+            let (env, tid, row_key) = targets[next_idx].clone();
+            this.master_feed.focused_row_key = Some((env, tid));
+            this.master_feed.bump();
+            this.pending_scroll_into_view.push(row_key);
+            true
+        };
+
+        let focused_pair = self.master_feed.focused_row_key.clone().filter(|(ce, ct)| {
+            targets.iter().any(|(e, t, _)| e == ce && t == ct)
+        });
+
+        match ev.key {
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "j" => step_focus(self, 1),
+            rune::Key::Down if !ev.mods.shift => step_focus(self, 1),
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "k" => step_focus(self, -1),
+            rune::Key::Up if !ev.mods.shift => step_focus(self, -1),
+            rune::Key::Enter if !ev.mods.shift => {
+                if let Some((env, tid)) = focused_pair {
+                    if !tx.key_repeat() {
+                        self.master_peek_thread(env, tid);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
-                if top_pair.is_some() {
-                    if self.is_master_focused_thread_sheet_open() {
-                        self.composer.focused = true;
-                        tx.focus("composer-input", false);
-                    } else {
-                        if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                            top.reply_input.focused = true;
-                        }
-                        tx.focus("master-sheet-reply-input", false);
-                    }
-                    return true;
+                if let Some((env, tid)) = focused_pair {
+                    self.enter_master_reply_mode(env, tid);
+                    true
+                } else {
+                    false
                 }
-                false
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "a" => {
+                if let Some((env, tid)) = focused_pair {
+                    let title = self
+                        .thread_in_env(&env, &tid)
+                        .map(|t| single_line_title(&t.title))
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| "Thread".to_owned());
+                    self.ask_master_about_thread(&env, &tid, title);
+                    true
+                } else {
+                    false
+                }
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "e" => {
-                if top_pair.is_some() {
-                    self.settle_and_advance_master_sheet();
-                    return true;
+                if let Some((env, tid)) = focused_pair {
+                    let next_focus = targets
+                        .iter()
+                        .position(|(e, t, _)| e == &env && t == &tid)
+                        .and_then(|idx| {
+                            targets
+                                .get(idx + 1)
+                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                        })
+                        .map(|(e, t, _)| (e.clone(), t.clone()));
+                    self.settle_from_master(&env, &tid);
+                    self.master_feed.focused_row_key = next_focus;
+                    true
+                } else {
+                    false
                 }
-                false
             }
-            rune::Key::Enter if !ev.mods.shift => {
-                if let Some((env, tid)) = top_pair {
-                    if !tx.key_repeat() {
-                        self.open_thread_from_master(&env, &tid, tx);
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "x" => {
+                if let Some((env, tid)) = focused_pair {
+                    let proj = self.project_hq_stream();
+                    if let Some(entry_ids) = proj.bands.into_iter().flat_map(|b| b.rows).find_map(
+                        |r| (r.env_id == env && r.thread_id == tid).then_some(r.entry_ids),
+                    ) {
+                        self.dismiss_master_entries(&entry_ids);
                     }
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
+            }
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "z" => {
+                self.undo_clear_read_master_entries()
             }
             _ => false,
         }

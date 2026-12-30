@@ -20,19 +20,20 @@ use rune::{Color, Cursor, El, GrowthSpec, Key, ScrollSpec, Tx, col, el, icon, ro
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextArea};
 
 use crate::app::{
-    AppState, AttentionItem, AttentionKind, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
-    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode, MasterFeedEntry,
-    MasterFeedKind, MasterSheetKind, MasterSheetLayer, MasterStreamFilter, NeedsYouSlot,
+    AppState, AttentionItem, AttentionKind, HqDecideReason, HqLiveItem, HqPrFact, HqPrState,
+    HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY,
+    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
+    MasterSheetKind, MasterSheetLayer, MasterStreamFilter, NeedsYouSlot,
     master_feed::norm_env_id,
 };
-use crate::protocol::{ThreadShell, TimelineItem, single_line_title};
+use crate::protocol::{ThreadShell, TimelineItem, clean_user_message_text, single_line_title};
 use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
 use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
 use crate::ui::theme::{
-    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_SHIELD, ICON_SPARK,
-    SCROLL_FADE, TabStop as _, centered_status, elevate_overlay, h_hairline, is_dark,
-    loading_spinner, pressable, scroll_pane, small_button, status_dot,
+    Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE,
+    ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status, elevate_overlay,
+    h_hairline, is_dark, loading_spinner, pressable, scroll_pane, small_button, status_dot,
 };
 use crate::ui::timeline;
 
@@ -46,19 +47,26 @@ enum MasterVirtualRow {
     },
     StarterEmpty,
     MasterTurn {
-        env_id: String,
-        thread_id: String,
-        start: usize,
-        end: usize,
-        id: String,
-        is_last: bool,
+        span: HqTurnSpan,
+        folded: bool,
     },
-    SinceThenDivider {
-        id: String,
-    },
-    TimeSection {
-        id: String,
+    BandHeader {
+        band_id: String,
         label: &'static str,
+        receipts: Vec<HqReceiptItem>,
+        read_entry_ids: Vec<String>,
+        read_count: usize,
+        show_repo_toggle: bool,
+        show_undo_clear: bool,
+    },
+    ReceiptDrawer {
+        band_id: String,
+        receipts: Vec<HqReceiptItem>,
+    },
+    RepoSubheader {
+        band_id: String,
+        repo: String,
+        count: usize,
     },
     BatchGroup {
         key: String,
@@ -69,15 +77,10 @@ enum MasterVirtualRow {
         member_ids: Vec<String>,
         happened_ms: i64,
     },
-    EventCard {
-        entry: MasterFeedEntry,
-        grouped_prs: Vec<(String, String, u64)>,
-        dismiss_ids: Vec<String>,
-    },
-    QuietBundle {
-        id: String,
-        entries: Vec<MasterFeedEntry>,
-        dismiss_ids: Vec<String>,
+    ThreadRow {
+        row: HqThreadRow,
+        hide_repo: bool,
+        is_last_in_group: bool,
     },
 }
 
@@ -117,12 +120,12 @@ impl MasterVirtualRow {
         match self {
             Self::RecapBanner { .. } => "master-recap-banner".to_owned(),
             Self::StarterEmpty => "master-starter-empty".to_owned(),
-            Self::MasterTurn { id, .. } => format!("master-turn/{id}"),
-            Self::SinceThenDivider { id } => format!("master-since-div/{id}"),
-            Self::TimeSection { id, .. } => format!("master-time-div/{id}"),
+            Self::MasterTurn { span, .. } => format!("master-turn/{}", span.id),
+            Self::BandHeader { band_id, .. } => format!("master-band/{band_id}"),
+            Self::ReceiptDrawer { band_id, .. } => format!("master-receipt-drawer/{band_id}"),
+            Self::RepoSubheader { band_id, repo, .. } => format!("master-repo/{band_id}/{repo}"),
             Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
-            Self::EventCard { entry, .. } => format!("master-event/{}", entry.id),
-            Self::QuietBundle { id, .. } => format!("master-quiet/{id}"),
+            Self::ThreadRow { row, .. } => format!("master-row/{}/{}", row.env_id, row.thread_id),
         }
     }
 }
@@ -138,12 +141,83 @@ fn time_section_label(happened_ms: i64, now_sec: i64) -> &'static str {
     }
 }
 
-/// Strips markdown syntax and collapses whitespace into clean, human-readable 2-line preview prose.
+fn strip_markdown_inline(stripped: &str) -> String {
+    let mut cleaned = String::with_capacity(stripped.len());
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(close_br) = chars[i + 1..].iter().position(|&ch| ch == ']')
+        {
+            let br_idx = i + 1 + close_br;
+            if br_idx + 1 < chars.len()
+                && chars[br_idx + 1] == '('
+                && let Some(close_p) = chars[br_idx + 2..].iter().position(|&ch| ch == ')')
+            {
+                for &c in &chars[i + 1..br_idx] {
+                    if c != '*' && c != '`' {
+                        cleaned.push(c);
+                    }
+                }
+                i = br_idx + 2 + close_p + 1;
+                continue;
+            }
+        }
+        let c = chars[i];
+        if c != '*' && c != '`' {
+            cleaned.push(c);
+        }
+        i += 1;
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_preamble_line(raw_trimmed: &str, cleaned: &str) -> bool {
+    if raw_trimmed.starts_with('#') {
+        return true;
+    }
+    if raw_trimmed.starts_with("**")
+        && raw_trimmed.ends_with("**")
+        && raw_trimmed.len() > 4
+        && !raw_trimmed[2..raw_trimmed.len() - 2].contains("**")
+    {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(':') && cleaned.len() <= 48 {
+        return true;
+    }
+    lower.starts_with("executive summary")
+        || lower.starts_with("council verdict")
+        || lower == "summary"
+        || lower == "overview"
+        || lower == "tl;dr"
+        || lower == "what changed"
+        || lower == "result"
+        || lower == "verdict"
+}
+
+/// Deterministic 1-line takeaway extractor: skips markdown headings, rules, and boilerplate
+/// preambles (`Executive Summary`, `Council Verdict`, etc.) when substantive prose follows, and
+/// returns the first clean takeaway line without chaining multiple headings with ` · `.
 fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
-    let mut parts: Vec<String> = Vec::new();
+    let mut fallback: Option<String> = None;
+    let mut best: Option<String> = None;
+    let mut in_fence = false;
+
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("```") {
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '_' | '*' | '=' | '─' | '—' | ' '))
+        {
             continue;
         }
         let stripped = trimmed
@@ -153,44 +227,39 @@ fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
         if stripped.is_empty() {
             continue;
         }
-        // Replace markdown links `[label](url)` with `label` and strip inline formatting chars.
-        let mut cleaned = String::with_capacity(stripped.len());
-        let chars: Vec<char> = stripped.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '['
-                && let Some(close_br) = chars[i + 1..].iter().position(|&ch| ch == ']')
+        let mut collapsed = strip_markdown_inline(stripped);
+        if collapsed.is_empty() {
+            continue;
+        }
+        // Strip leading `"Short answer:"` / `"TL;DR:"` label prefixes while keeping the answer.
+        for prefix in [
+            "Short answer:",
+            "Short answer —",
+            "TL;DR:",
+            "TL;DR —",
+            "Bottom line:",
+        ] {
+            if let Some(rest) = collapsed
+                .strip_prefix(prefix)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
             {
-                let br_idx = i + 1 + close_br;
-                if br_idx + 1 < chars.len()
-                    && chars[br_idx + 1] == '('
-                    && let Some(close_p) = chars[br_idx + 2..].iter().position(|&ch| ch == ')')
-                {
-                    for &c in &chars[i + 1..br_idx] {
-                        if c != '*' && c != '`' {
-                            cleaned.push(c);
-                        }
-                    }
-                    i = br_idx + 2 + close_p + 1;
-                    continue;
-                }
+                collapsed = rest.to_owned();
+                break;
             }
-            let c = chars[i];
-            if c != '*' && c != '`' {
-                cleaned.push(c);
-            }
-            i += 1;
         }
-        let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() {
-            parts.push(collapsed);
+        if fallback.is_none() {
+            fallback = Some(collapsed.clone());
         }
-        if parts.iter().map(|p| p.len()).sum::<usize>() > max_chars + 40 {
-            break;
+        if is_preamble_line(trimmed, &collapsed) {
+            continue;
         }
+        best = Some(collapsed);
+        break;
     }
-    let joined = parts.join(" · ");
-    let trimmed = joined.trim();
+
+    let chosen = best.or(fallback).unwrap_or_default();
+    let trimmed = chosen.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_owned();
     }
@@ -206,76 +275,74 @@ fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
     format!("{}…", out.trim_end_matches([' ', '.', ',', ';', ':', '·']))
 }
 
-/// Extracts the best 2-line human summary preview for a Master stream card from live/cached
-/// timelines first, falling back to `ThreadShell::latest_visible_message`.
-fn master_card_preview(s: &AppState, entry: &MasterFeedEntry, thr: Option<&ThreadShell>) -> String {
-    match &entry.kind {
-        MasterFeedKind::Failed { .. } => {
-            if let Some(err) = thr
-                .and_then(|t| t.last_error.as_deref())
-                .map(|e| clean_preview_excerpt(e, 190))
-                .filter(|s| !s.is_empty())
-            {
-                return err;
-            }
-            "The latest run failed.".to_owned()
+/// Extracts a clean single-line takeaway for a consolidated `HqThreadRow`.
+fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -> String {
+    if row.decide_reason == Some(HqDecideReason::Failed) {
+        if let Some(err) = thr
+            .and_then(|t| t.last_error.as_deref())
+            .map(|e| clean_preview_excerpt(e, 140))
+            .filter(|e| !e.is_empty())
+        {
+            return err;
         }
-        MasterFeedKind::PrChanged { change, .. } => match change {
-            crate::app::PrFlipKind::ChecksFailed => {
-                "CI checks failed on this pull request — inspect or ask an agent to fix.".to_owned()
-            }
-            crate::app::PrFlipKind::ChangesRequested => {
-                "Reviewer requested changes on this pull request.".to_owned()
-            }
-            crate::app::PrFlipKind::ReadyToMerge => {
-                "Approved with checks passing — ready to merge.".to_owned()
-            }
-            crate::app::PrFlipKind::Merged => "Pull request merged.".to_owned(),
-        },
-        MasterFeedKind::PlanReady { .. } => {
-            let slice = s.timeline_slice_in_env(&entry.env_id, &entry.thread_id);
-            for item in slice.iter().rev() {
-                match item {
-                    TimelineItem::ProposedPlan { markdown, .. } if !markdown.trim().is_empty() => {
-                        let ex = clean_preview_excerpt(markdown, 190);
-                        if !ex.is_empty() {
-                            return ex;
-                        }
-                    }
-                    TimelineItem::AssistantMessage { text: body, .. }
-                        if !body.trim().is_empty() =>
-                    {
-                        let ex = clean_preview_excerpt(body, 190);
-                        if !ex.is_empty() {
-                            return ex;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            thr.and_then(|t| t.latest_visible_message.as_deref())
-                .map(|m| clean_preview_excerpt(&m.text, 190))
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "Proposed plan is ready for your review.".to_owned())
-        }
-        MasterFeedKind::Finished { .. } | MasterFeedKind::Launched { .. } => {
-            let slice = s.timeline_slice_in_env(&entry.env_id, &entry.thread_id);
-            for item in slice.iter().rev() {
-                if let TimelineItem::AssistantMessage { text: body, .. } = item
-                    && !body.trim().is_empty()
-                {
-                    let ex = clean_preview_excerpt(body, 190);
+        return "The latest run failed.".to_owned();
+    }
+    if row.decide_reason == Some(HqDecideReason::PlanReady) {
+        let slice = s.timeline_slice_in_env(&row.env_id, &row.thread_id);
+        for item in slice.iter().rev() {
+            match item {
+                TimelineItem::ProposedPlan { markdown, .. } if !markdown.trim().is_empty() => {
+                    let ex = clean_preview_excerpt(markdown, 140);
                     if !ex.is_empty() {
                         return ex;
                     }
                 }
+                TimelineItem::AssistantMessage { text: body, .. } if !body.trim().is_empty() => {
+                    let ex = clean_preview_excerpt(body, 140);
+                    if !ex.is_empty() {
+                        return ex;
+                    }
+                }
+                _ => {}
             }
-            thr.and_then(|t| t.latest_visible_message.as_deref())
-                .map(|m| clean_preview_excerpt(&m.text, 190))
-                .filter(|p| !p.is_empty())
-                .unwrap_or_default()
+        }
+        return thr
+            .and_then(|t| t.latest_visible_message.as_deref())
+            .map(|m| clean_preview_excerpt(&m.text, 140))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "Proposed plan is ready for your review.".to_owned());
+    }
+    let slice = s.timeline_slice_in_env(&row.env_id, &row.thread_id);
+    for item in slice.iter().rev() {
+        if let TimelineItem::AssistantMessage { text: body, .. } = item
+            && !body.trim().is_empty()
+        {
+            let ex = clean_preview_excerpt(body, 140);
+            if !ex.is_empty() {
+                return ex;
+            }
         }
     }
+    if let Some(ex) = thr
+        .and_then(|t| t.latest_visible_message.as_deref())
+        .map(|m| clean_preview_excerpt(&m.text, 140))
+        .filter(|p| !p.is_empty())
+    {
+        return ex;
+    }
+    if let Some(pr) = row.worst_alert_pr() {
+        if let Some(ref title) = pr.title {
+            return title.clone();
+        }
+        return match pr.state {
+            HqPrState::ChecksFailed => format!("CI checks failed on PR #{}.", pr.number),
+            HqPrState::ChangesRequested => {
+                format!("Reviewer requested changes on PR #{}.", pr.number)
+            }
+            _ => String::new(),
+        };
+    }
+    String::new()
 }
 
 fn is_peeked_thread(s: &AppState, env_id: &str, thread_id: &str) -> bool {
@@ -313,16 +380,17 @@ fn master_header_bar(
     in_popout: bool,
     compact: bool,
     needs_count: usize,
-    has_clearable_stream: bool,
+    working_count: usize,
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let home_env = s.home_master_env_id();
     let home_label = s.env_label_for(&home_env);
-    let working = s.master_working_threads();
-    let working_count = working.len();
     let filter = s.master_feed.filter;
     let is_busy = s.is_master_busy();
+    // Deduplicate top chrome: show the header working pill only when the LIVE strip isn't visible
+    // (either popover is open or 0 threads are running).
+    let show_header_working_pill = working_count == 0 || s.master_feed.working_popover_open;
 
     let title = row()
         .key("master-home-title")
@@ -550,19 +618,12 @@ fn master_header_bar(
         .shrink_by(0.0)
         .fill(c.bg_deep)
         .child(title)
-        .child(working_pill)
+        .children(show_header_working_pill.then_some(working_pill))
         .child(needs_pill)
         .child(el().grow(1.0));
 
     if !compact {
         bar = bar.child(filters);
-    }
-    if has_clearable_stream {
-        bar = bar.child(
-            small_button("master-header-clear", "Clear", ButtonVariant::Outline)
-                .on_press(|s: &mut AppState| s.clear_master_stream())
-                .build(k),
-        );
     }
     bar = bar.child(new_work_btn);
     if !in_popout {
@@ -628,7 +689,9 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
                 .color(c.text_faint),
         );
     } else {
-        for (env_id, env_label, thr) in working.into_iter().take(10) {
+        let count = working.len();
+        let mut rows_col = col().w_full().gap(6.0);
+        for (env_id, env_label, thr) in working {
             let tid = thr.id.clone();
             let title = single_line_title(&thr.title);
             let title = if title.is_empty() { "Thread".to_owned() } else { title };
@@ -638,8 +701,10 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
                     let secs = (now_sec - start).max(0);
                     if secs < 60 {
                         format!("{secs}s")
-                    } else {
+                    } else if secs < 3600 {
                         format!("{}m {:02}s", secs / 60, secs % 60)
+                    } else {
+                        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
                     }
                 })
                 .unwrap_or_else(|| "working".to_owned());
@@ -647,7 +712,7 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
             let open_tid = tid.clone();
             let stop_env = env_id.clone();
             let stop_tid = tid.clone();
-            card = card.child(
+            rows_col = rows_col.child(
                 row()
                     .key(format!("master-working-row/{env_id}/{tid}"))
                     .w_full()
@@ -690,24 +755,26 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
                     ),
             );
         }
+        if count > 6 {
+            rows_col = rows_col.max_h(260.0).scroll(ScrollSpec::default());
+        }
+        card = card.child(rows_col);
     }
     Some(card)
 }
 
-/// Always-visible compact Live Working Strip mounted cleanly at the top of the Calm Inbox stream
-/// whenever threads are running (hidden when the expanded Working popover is open).
-fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
-    if s.master_feed.working_popover_open {
-        return None;
-    }
-    let working = s.master_working_threads();
-    if working.is_empty() {
+/// Always-visible compact Live Working Strip mounted cleanly at the top of the HQ stream
+/// whenever threads are running (hidden when the expanded Working popover is open). Shows real
+/// elapsed run times from `working_started_secs()` and an amber PR mark if a live thread has a
+/// PR alert.
+fn master_live_working_strip(s: &AppState, live: &[HqLiveItem], k: &Kit) -> Option<El> {
+    if s.master_feed.working_popover_open || live.is_empty() {
         return None;
     }
     let c = &k.c;
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let shown = working.len().min(3);
-    let overflow = working.len().saturating_sub(shown);
+    let shown = live.len().min(3);
+    let overflow = live.len().saturating_sub(shown);
 
     let mut strip = row()
         .key("master-live-working-strip")
@@ -727,17 +794,35 @@ fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
                 .nowrap(),
         );
 
-    for (env_id, _env_label, thr) in working.iter().take(shown) {
+    for item in live.iter().take(shown) {
+        let Some(thr) = s.thread_in_env(&item.env_id, &item.thread_id) else {
+            continue;
+        };
         let title = single_line_title(&thr.title);
-        let elapsed = crate::protocol::parse_iso8601_utc_ms(&thr.updated_at)
-            .map(|ms| format_age_bucket(ms, now_sec))
-            .unwrap_or_else(|| "now".to_owned());
-        let peeked = is_peeked_thread(s, env_id, &thr.id);
-        let p_env = env_id.clone();
-        let p_tid = thr.id.clone();
+        let elapsed = thr
+            .working_started_secs()
+            .map(|start| {
+                let secs = (now_sec - start).max(0);
+                if secs < 60 {
+                    format!("{secs}s")
+                } else if secs < 3600 {
+                    format!("{}m {:02}s", secs / 60, secs % 60)
+                } else {
+                    format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+                }
+            })
+            .unwrap_or_else(|| "working".to_owned());
+        let peeked = is_peeked_thread(s, &item.env_id, &item.thread_id);
+        let p_env = item.env_id.clone();
+        let p_tid = item.thread_id.clone();
+        let dot_col = if item.alert_pr.is_some() {
+            c.warning.fg
+        } else {
+            c.text_accent
+        };
         strip = strip.child(
             row()
-                .key(format!("master-live-chip/{env_id}/{}", thr.id))
+                .key(format!("master-live-chip/{}/{}", item.env_id, item.thread_id))
                 .role("button")
                 .tab_stop(k)
                 .label(format!("Peek running thread {title}"))
@@ -746,7 +831,7 @@ fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
                 .gap(5.0)
                 .radius(11.0)
                 .center_y()
-                .max_w(210.0)
+                .max_w(220.0)
                 .cursor(Cursor::Pointer)
                 .fill(if peeked {
                     c.bg_accent.alpha(0.18)
@@ -765,7 +850,7 @@ fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
                 .on_press(move |s: &mut AppState| {
                     s.master_peek_thread(p_env.clone(), p_tid.clone());
                 })
-                .child(status_dot(c.text_accent))
+                .child(status_dot(dot_col))
                 .child(
                     text(title)
                         .shrink()
@@ -774,83 +859,45 @@ fn master_live_working_strip(s: &AppState, k: &Kit) -> Option<El> {
                         .color(c.text_base)
                         .truncate(),
                 )
-                .child(text(elapsed).font(k.ty.small).color(c.text_faint).nowrap()),
+                .children(item.alert_pr.map(|(num, _)| {
+                    text(format!("#{num}"))
+                        .font(k.ty.small.mono())
+                        .color(c.warning.fg)
+                        .nowrap()
+                }))
+                .child(
+                    text(elapsed)
+                        .font(k.ty.small.mono())
+                        .color(c.text_faint)
+                        .nowrap(),
+                ),
         );
     }
 
     strip = strip.child(el().grow(1.0));
-    if overflow > 0 {
-        strip = strip.child(
-            small_button(
-                "master-live-strip-more",
-                format!("+{overflow} more"),
-                ButtonVariant::Ghost,
-            )
+    let toggle_lbl = if overflow > 0 {
+        format!("+{overflow} more")
+    } else {
+        "All ▾".to_owned()
+    };
+    strip = strip.child(
+        small_button("master-ambient-working", toggle_lbl, ButtonVariant::Ghost)
             .on_press(|s: &mut AppState| {
-                s.master_feed.working_popover_open = true;
+                s.master_feed.working_popover_open = !s.master_feed.working_popover_open;
                 s.master_feed.bump();
             })
             .build(k),
-        );
-    }
+    );
     Some(strip)
 }
 
-/// Tolerance for multi-server clock skew when validating an explicit `after_master_msg_id` anchor.
-const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
-
-struct TurnSpanInfo {
-    start: usize,
-    end: usize,
-    id: String,
-    sort_ms: i64,
-    has_timestamp: bool,
-}
-
-fn turn_span_timestamp(slice: &[TimelineItem]) -> (Option<i64>, bool) {
-    if let Some(TimelineItem::UserMessage { id, timestamp, .. }) = slice.first() {
-        if let Some(ms) = crate::protocol::parse_iso8601_utc_ms(timestamp) {
-            return (Some(ms), true);
-        }
-        // Optimistic local user message (`timestamp == "now"` / `local-...`) was just submitted:
-        // keep it strictly after all already-recorded historical stream cards until the server
-        // assigns its authoritative ISO-8601 timestamp.
-        if id.starts_with("local-") || timestamp.eq_ignore_ascii_case("now") {
-            return (Some(i64::MAX), true);
-        }
-    }
-    for item in slice {
-        match item {
-            TimelineItem::UserMessage { timestamp, .. }
-            | TimelineItem::AssistantMessage { timestamp, .. } => {
-                if let Some(ms) = crate::protocol::parse_iso8601_utc_ms(timestamp) {
-                    return (Some(ms), true);
-                }
-            }
-            other => {
-                let (started, updated) = other.work_timestamps();
-                if let Some(ms) = started
-                    .and_then(crate::protocol::parse_iso8601_utc_ms)
-                    .or_else(|| updated.and_then(crate::protocol::parse_iso8601_utc_ms))
-                {
-                    return (Some(ms), true);
-                }
-            }
-        }
-    }
-    (None, false)
-}
-
-/// Builds the merged virtual rows for the HQ stream in chronological order (oldest at top, newest
-/// chat turns and newly completed work at the bottom above the composer).
-fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
+/// Converts the unified `HqProjection` into virtualized hairline rows for `master_virtual_stream`.
+fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<MasterVirtualRow> {
     let filter = s.master_feed.filter;
-    let show_chat = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Chat);
     let show_events = matches!(filter, MasterStreamFilter::All | MasterStreamFilter::Actionable);
-    let now_ms = s.adjusted_epoch_ms();
-    let now_sec = now_ms.div_euclid(1000);
-
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
     let mut rows = Vec::new();
+
     if show_events && let Some(notice) = s.recaps.notice.as_ref() {
         let kind_lbl = if notice.weekly { "Weekly & daily" } else { "Daily" };
         let headline = if notice.threads > 0 {
@@ -865,312 +912,70 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
         rows.push(MasterVirtualRow::RecapBanner { headline });
     }
 
-    let home_env = s.home_master_env_id();
-    let home_tid = s.home_master_thread_id().map(str::to_owned);
-    let master_items = s.home_master_timeline_slice();
+    let group_by_repo = s.master_feed.group_by_repo;
+    let show_undo_clear = !s.master_feed.last_cleared_read_ids.is_empty();
+    let has_any_repo_choice = proj.bands.iter().any(|b| b.distinct_repo_count >= 2);
+    let mut emitted_repo_toggle = false;
 
-    // Collect server LaunchNotice `(env_id, thread_id)` pairs so we deduplicate local finished
-    // cards that already have an authoritative HQ LaunchNotice follow-up in the transcript.
-    let mut launch_notice_threads: HashSet<(String, String)> = HashSet::new();
-    for item in master_items {
-        if let TimelineItem::Notice {
-            source_thread_id: Some(tid),
-            source_environment_id,
-            ..
-        } = item
-        {
-            let env = source_environment_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| home_env.clone());
-            launch_notice_threads.insert((env, tid.clone()));
-        }
-    }
-
-    // Partition HQ turns by `UserMessage` boundaries and resolve monotonic timestamps so older
-    // unanchored/seeded work cards appear ABOVE newer chat turns rather than below them.
-    let mut raw_spans: Vec<(usize, usize, String, Option<i64>, bool)> = Vec::new();
-    if show_chat && home_tid.is_some() && !master_items.is_empty() {
-        let mut start = 0usize;
-        let mut current_id = master_items[0].id().to_owned();
-        for (idx, item) in master_items.iter().enumerate() {
-            if idx > 0 && matches!(item, TimelineItem::UserMessage { .. }) {
-                let (raw_ms, has_ts) = turn_span_timestamp(&master_items[start..idx]);
-                raw_spans.push((start, idx, current_id, raw_ms, has_ts));
-                start = idx;
-                current_id = item.id().to_owned();
-            }
-        }
-        let (raw_ms, has_ts) = turn_span_timestamp(&master_items[start..]);
-        raw_spans.push((start, master_items.len(), current_id, raw_ms, has_ts));
-    }
-
-    let mut prev_ms = i64::MIN;
-    let mut turn_spans: Vec<TurnSpanInfo> = Vec::with_capacity(raw_spans.len());
-    for idx in 0..raw_spans.len() {
-        let (start, end, ref id, raw_ms, has_timestamp) = raw_spans[idx];
-        let resolved = match raw_ms {
-            Some(ms) => ms,
-            None => raw_spans[idx + 1..]
-                .iter()
-                .find_map(|(_, _, _, ms, _)| ms.filter(|&m| m < i64::MAX))
-                .unwrap_or(if prev_ms > i64::MIN { prev_ms } else { now_ms }),
-        };
-        let sort_ms = resolved.max(prev_ms);
-        prev_ms = sort_ms;
-        turn_spans.push(TurnSpanInfo {
-            start,
-            end,
-            id: id.clone(),
-            sort_ms,
-            has_timestamp,
-        });
-    }
-
-    let visible_entries: Vec<&MasterFeedEntry> = if show_events {
-        s.master_feed
-            .entries
-            .iter()
-            .filter(|e| {
-                if !e.is_active() {
-                    return false;
-                }
-                if matches!(e.kind, MasterFeedKind::PrChanged { .. }) {
-                    // Never show unlinked org PRs or stale non-merged PR cards in HQ.
-                    if e.is_unlinked_pr()
-                        || s.thread_in_env(&e.env_id, &e.thread_id).is_none()
-                        || s.is_pr_entry_stale(e)
-                    {
-                        return false;
-                    }
-                }
-                if show_chat
-                    && matches!(e.kind, MasterFeedKind::Finished { .. })
-                    && launch_notice_threads.contains(&(norm_env_id(&e.env_id), e.thread_id.clone()))
-                {
-                    return false;
-                }
-                if filter == MasterStreamFilter::Actionable && s.is_master_entry_handled(e) {
-                    return false;
-                }
-                true
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let is_quiet_entry = |entry: &MasterFeedEntry| -> bool {
-        if matches!(
-            entry.kind,
-            MasterFeedKind::PrChanged {
-                change: crate::app::PrFlipKind::Merged | crate::app::PrFlipKind::ReadyToMerge,
-                ..
-            }
-        ) {
-            return true;
-        }
-        let thr = s.thread_in_env(&entry.env_id, &entry.thread_id);
-        s.is_master_entry_handled(entry)
-            && thr.is_some_and(|t| t.is_settled() || t.is_archived())
-    };
-
-    let push_entries_band = |rows: &mut Vec<MasterVirtualRow>,
-                             band_id: &str,
-                             entries: Vec<&MasterFeedEntry>,
-                             add_divider: bool,
-                             add_time_sections: bool| {
-        if entries.is_empty() {
-            return;
-        }
-        if add_divider {
-            rows.push(MasterVirtualRow::SinceThenDivider {
-                id: band_id.to_owned(),
+    for band in &proj.bands {
+        if let Some(ref span) = band.turn {
+            let folded = filter != MasterStreamFilter::Chat
+                && !span.is_last
+                && !s.master_feed.expanded_folded_turns.contains(&span.id);
+            rows.push(MasterVirtualRow::MasterTurn {
+                span: span.clone(),
+                folded,
             });
         }
 
-        let mut seen_groups: HashSet<(String, String)> = HashSet::new();
-        let mut pending_quiet: Vec<MasterFeedEntry> = Vec::new();
-        let mut quiet_seq = 0usize;
-        let mut last_time_bucket: Option<&'static str> = None;
+        let has_band_content =
+            !band.rows.is_empty() || !band.receipts.is_empty() || (band.is_tail && show_undo_clear);
+        if !has_band_content {
+            continue;
+        }
 
-        let flush_quiet = |rows: &mut Vec<MasterVirtualRow>,
-                           pending: &mut Vec<MasterFeedEntry>,
-                           seq: &mut usize| {
-            if pending.is_empty() {
-                return;
-            }
-            // Deduplicate settled threads by `(env_id, thread_id)` and merged PRs globally by
-            // `(repo, number)` (preferring entries linked to a real thread, then latest timestamp)
-            // so the same settled thread or GitHub PR merge across servers NEVER appears twice.
-            let mut deduped: Vec<MasterFeedEntry> = Vec::new();
-            let mut dismiss_ids: Vec<String> = Vec::new();
-            let mut seen_keys: HashMap<String, usize> = HashMap::new();
-            for item in pending.drain(..) {
-                dismiss_ids.push(item.id.clone());
-                let dkey = match &item.kind {
-                    MasterFeedKind::PrChanged {
-                        repository, number, ..
-                    } => format!("pr/{}/{number}", repository.to_ascii_lowercase()),
-                    _ => format!("thr/{}/{}", norm_env_id(&item.env_id), item.thread_id),
-                };
-                if let Some(&idx) = seen_keys.get(&dkey) {
-                    let prev_merged = matches!(
-                        deduped[idx].kind,
-                        MasterFeedKind::PrChanged {
-                            change: crate::app::PrFlipKind::Merged,
-                            ..
-                        }
-                    );
-                    let next_merged = matches!(
-                        item.kind,
-                        MasterFeedKind::PrChanged {
-                            change: crate::app::PrFlipKind::Merged,
-                            ..
-                        }
-                    );
-                    let prev_has_thr = s
-                        .thread_in_env(&deduped[idx].env_id, &deduped[idx].thread_id)
-                        .is_some();
-                    let next_has_thr = s.thread_in_env(&item.env_id, &item.thread_id).is_some();
-                    let replace = (next_merged && !prev_merged)
-                        || (next_merged == prev_merged
-                            && ((next_has_thr && !prev_has_thr)
-                                || (next_has_thr == prev_has_thr
-                                    && item.happened_ms >= deduped[idx].happened_ms)));
-                    if replace {
-                        deduped[idx] = item;
-                    }
-                } else {
-                    seen_keys.insert(dkey, deduped.len());
-                    deduped.push(item);
-                }
-            }
-            if !deduped.is_empty() {
-                let id = format!("{band_id}/q{}", *seq);
-                *seq += 1;
-                rows.push(MasterVirtualRow::QuietBundle {
-                    id,
-                    entries: deduped,
-                    dismiss_ids,
-                });
-            }
+        let band_label = if band.after_turn {
+            "SINCE YOUR LAST MESSAGE"
+        } else if let Some(latest) = band.rows.last() {
+            time_section_label(latest.sort_ms, now_sec)
+        } else if let Some(rcpt) = band.receipts.first() {
+            time_section_label(rcpt.happened_ms, now_sec)
+        } else {
+            "JUST NOW"
         };
 
-        // Coalesce active PR alert cards (`CI failed`, `Changes requested`) to at most 1 card per
-        // `(env_id, thread_id, change)` in this band, deduplicating globally by `(repo, number)`.
-        #[derive(Clone)]
-        struct PrAlertGroupAcc {
-            primary: MasterFeedEntry,
-            prs: Vec<(String, String, u64)>,
-            dismiss_ids: Vec<String>,
-        }
-        let mut pr_alert_groups: HashMap<(String, String, crate::app::PrFlipKind), PrAlertGroupAcc> =
-            HashMap::new();
-        let mut pr_alert_last_idx: HashMap<(String, String, crate::app::PrFlipKind), usize> =
-            HashMap::new();
-        let mut seen_pr_global: HashSet<(String, u64)> = HashSet::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if is_quiet_entry(entry) {
-                continue;
-            }
-            if let MasterFeedKind::PrChanged {
-                repository,
-                number,
-                change,
-            } = &entry.kind
-            {
-                let gkey = (
-                    norm_env_id(&entry.env_id),
-                    entry.thread_id.clone(),
-                    *change,
-                );
-                let pr_key = (repository.to_ascii_lowercase(), *number);
-                let acc = pr_alert_groups
-                    .entry(gkey.clone())
-                    .or_insert_with(|| PrAlertGroupAcc {
-                        primary: (*entry).clone(),
-                        prs: Vec::new(),
-                        dismiss_ids: Vec::new(),
-                    });
-                acc.dismiss_ids.push(entry.id.clone());
-                if entry.happened_ms >= acc.primary.happened_ms {
-                    acc.primary = (*entry).clone();
-                }
-                if seen_pr_global.insert(pr_key) {
-                    acc.prs
-                        .push((entry.id.clone(), repository.clone(), *number));
-                }
-                pr_alert_last_idx.insert(gkey, idx);
-            }
-        }
-        for acc in pr_alert_groups.values_mut() {
-            acc.prs.sort_by_key(|(_, _, n)| *n);
+        let show_repo_toggle =
+            !emitted_repo_toggle && has_any_repo_choice && (band.is_tail || !band.rows.is_empty());
+        if show_repo_toggle {
+            emitted_repo_toggle = true;
         }
 
-        for (idx, entry) in entries.into_iter().enumerate() {
-            if is_quiet_entry(entry) {
-                pending_quiet.push(entry.clone());
-                continue;
-            }
-            if let MasterFeedKind::PrChanged { change, .. } = &entry.kind {
-                let gkey = (
-                    norm_env_id(&entry.env_id),
-                    entry.thread_id.clone(),
-                    *change,
-                );
-                if pr_alert_last_idx.get(&gkey).copied() != Some(idx) {
-                    continue;
-                }
-                let Some(acc) = pr_alert_groups.remove(&gkey) else {
-                    continue;
-                };
-                if acc.prs.is_empty() {
-                    continue;
-                }
-                flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
-                if add_time_sections {
-                    let bucket = time_section_label(acc.primary.happened_ms, now_sec);
-                    if last_time_bucket != Some(bucket) {
-                        last_time_bucket = Some(bucket);
-                        rows.push(MasterVirtualRow::TimeSection {
-                            id: format!("{band_id}/{bucket}"),
-                            label: bucket,
-                        });
-                    }
-                }
-                rows.push(MasterVirtualRow::EventCard {
-                    entry: acc.primary,
-                    grouped_prs: acc.prs,
-                    dismiss_ids: acc.dismiss_ids,
-                });
-                continue;
-            }
-            flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
+        rows.push(MasterVirtualRow::BandHeader {
+            band_id: band.band_id.clone(),
+            label: band_label,
+            receipts: band.receipts.clone(),
+            read_entry_ids: band.read_entry_ids.clone(),
+            read_count: band.read_count,
+            show_repo_toggle,
+            show_undo_clear: band.is_tail && show_undo_clear,
+        });
 
-            if add_time_sections {
-                let bucket = time_section_label(entry.happened_ms, now_sec);
-                if last_time_bucket != Some(bucket) {
-                    last_time_bucket = Some(bucket);
-                    rows.push(MasterVirtualRow::TimeSection {
-                        id: format!("{band_id}/{bucket}"),
-                        label: bucket,
-                    });
-                }
-            }
+        if !band.receipts.is_empty()
+            && s.master_feed.expanded_receipt_bands.contains(&band.band_id)
+        {
+            rows.push(MasterVirtualRow::ReceiptDrawer {
+                band_id: band.band_id.clone(),
+                receipts: band.receipts.clone(),
+            });
+        }
 
-            // ONLY explicit parallel fan-out batches (`Launched { batch_id: Some(_), .. }`) render
-            // as a Batch card. Regular sidebar folders (`ThreadShell.group`) NEVER collapse
-            // unrelated threads into a confusing "2 of 19 done" dump.
-            if let MasterFeedKind::Launched {
-                batch_id: Some(_),
-                group_id: Some(gid),
-                group_name,
-            } = &entry.kind
-            {
-                let gkey = (norm_env_id(&entry.env_id), gid.clone());
+        let mut seen_batches: HashSet<(String, String)> = HashSet::new();
+        let mut plain_rows: Vec<&HqThreadRow> = Vec::new();
+        for row in &band.rows {
+            if let Some(ref gid) = row.batch_group_id {
+                let gkey = (row.env_id.clone(), gid.clone());
                 let members: Vec<String> = s
-                    .threads_in_env(&entry.env_id)
+                    .threads_in_env(&row.env_id)
                     .iter()
                     .filter(|t| {
                         t.deleted_at.is_none()
@@ -1181,123 +986,77 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
                     .map(|t| t.id.clone())
                     .collect();
                 if members.len() >= 2 {
-                    if seen_groups.insert(gkey) {
-                        let resolved_name = group_name
+                    if seen_batches.insert(gkey) {
+                        let resolved_name = row
+                            .batch_group_name
                             .clone()
                             .filter(|n| !n.trim().is_empty())
                             .or_else(|| {
                                 members
                                     .first()
-                                    .and_then(|tid| s.thread_in_env(&entry.env_id, tid))
+                                    .and_then(|tid| s.thread_in_env(&row.env_id, tid))
                                     .and_then(|t| t.group.as_deref())
                                     .map(|g| g.name.clone())
                                     .filter(|n| !n.trim().is_empty())
                             })
                             .unwrap_or_else(|| "Parallel batch".to_owned());
                         rows.push(MasterVirtualRow::BatchGroup {
-                            key: format!("{band_id}/{}/{gid}", entry.env_id),
-                            band_id: band_id.to_owned(),
-                            env_id: entry.env_id.clone(),
+                            key: format!("{}/{}/{gid}", band.band_id, row.env_id),
+                            band_id: band.band_id.clone(),
+                            env_id: row.env_id.clone(),
                             group_id: gid.clone(),
                             group_name: resolved_name,
                             member_ids: members,
-                            happened_ms: entry.happened_ms,
+                            happened_ms: row.sort_ms,
                         });
                     }
                     continue;
                 }
             }
-            rows.push(MasterVirtualRow::EventCard {
-                dismiss_ids: vec![entry.id.clone()],
-                entry: entry.clone(),
-                grouped_prs: Vec::new(),
-            });
+            plain_rows.push(row);
         }
-        flush_quiet(rows, &mut pending_quiet, &mut quiet_seq);
-    };
 
-    if let Some(ref mtid) = home_tid
-        && !turn_spans.is_empty()
-    {
-        let mut item_to_turn_idx: HashMap<&str, usize> = HashMap::new();
-        for (t_idx, span) in turn_spans.iter().enumerate() {
-            for item in &master_items[span.start..span.end] {
-                if matches!(
-                    item,
-                    TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. }
-                ) {
-                    item_to_turn_idx.insert(item.id(), t_idx);
+        if group_by_repo && band.distinct_repo_count >= 2 {
+            let mut order: Vec<String> = Vec::new();
+            let mut grouped: HashMap<String, Vec<&HqThreadRow>> = HashMap::new();
+            for row in plain_rows {
+                let repo = s
+                    .thread_in_env(&row.env_id, &row.thread_id)
+                    .map(|t| s.project_title_in_env(&row.env_id, &t.project_id))
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "General".to_owned());
+                if !grouped.contains_key(&repo) {
+                    order.push(repo.clone());
+                }
+                grouped.entry(repo).or_default().push(row);
+            }
+            for repo in order {
+                if let Some(items) = grouped.remove(&repo) {
+                    rows.push(MasterVirtualRow::RepoSubheader {
+                        band_id: band.band_id.clone(),
+                        repo: repo.clone(),
+                        count: items.len(),
+                    });
+                    let len = items.len();
+                    for (idx, item) in items.into_iter().enumerate() {
+                        rows.push(MasterVirtualRow::ThreadRow {
+                            row: item.clone(),
+                            hide_repo: true,
+                            is_last_in_group: idx + 1 == len,
+                        });
+                    }
                 }
             }
-        }
-
-        let mut pre_entries: Vec<&MasterFeedEntry> = Vec::new();
-        let mut post_turn: Vec<Vec<&MasterFeedEntry>> = vec![Vec::new(); turn_spans.len()];
-        for entry in visible_entries {
-            // Historical `seed/` cards always position purely by `happened_ms`. Live events honor
-            // their explicit turn anchor unless their timestamp predates that turn beyond clock skew.
-            let anchored_idx = if entry.id.starts_with("seed/") {
-                None
-            } else {
-                entry
-                    .after_master_msg_id
-                    .as_deref()
-                    .and_then(|id| item_to_turn_idx.get(id).copied())
-                    .filter(|&t_idx| {
-                        let span = &turn_spans[t_idx];
-                        !(span.has_timestamp
-                            && span.sort_ms < i64::MAX
-                            && entry.happened_ms.saturating_add(ANCHOR_CLOCK_SKEW_MS)
-                                < span.sort_ms)
-                    })
-            };
-
-            if let Some(t_idx) = anchored_idx {
-                post_turn[t_idx].push(entry);
-            } else {
-                let slot = turn_spans.partition_point(|span| span.sort_ms <= entry.happened_ms);
-                if slot == 0 {
-                    pre_entries.push(entry);
-                } else {
-                    post_turn[slot - 1].push(entry);
-                }
+        } else {
+            let len = plain_rows.len();
+            for (idx, item) in plain_rows.into_iter().enumerate() {
+                rows.push(MasterVirtualRow::ThreadRow {
+                    row: item.clone(),
+                    hide_repo: false,
+                    is_last_in_group: idx + 1 == len,
+                });
             }
         }
-
-        pre_entries.sort_by(|a, b| {
-            a.happened_ms
-                .cmp(&b.happened_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        push_entries_band(&mut rows, "pre", pre_entries, false, true);
-
-        let total_turns = turn_spans.len();
-        for (idx, (span, mut band)) in turn_spans.into_iter().zip(post_turn).enumerate() {
-            let is_last = idx + 1 == total_turns;
-            rows.push(MasterVirtualRow::MasterTurn {
-                env_id: home_env.clone(),
-                thread_id: mtid.clone(),
-                start: span.start,
-                end: span.end,
-                id: span.id.clone(),
-                is_last,
-            });
-            band.sort_by(|a, b| {
-                a.happened_ms
-                    .cmp(&b.happened_ms)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            let band_id = if is_last { "tail" } else { span.id.as_str() };
-            push_entries_band(&mut rows, band_id, band, true, is_last);
-        }
-    } else {
-        let mut tail = visible_entries;
-        tail.sort_by(|a, b| {
-            a.happened_ms
-                .cmp(&b.happened_ms)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        push_entries_band(&mut rows, "tail", tail, false, true);
     }
 
     if rows.is_empty() {
@@ -1306,23 +1065,28 @@ fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
     rows
 }
 
+fn build_master_virtual_rows(s: &AppState) -> Vec<MasterVirtualRow> {
+    let proj = s.project_hq_stream();
+    build_master_virtual_rows_from(s, &proj)
+}
+
 /// Returns `(env_id, thread_id, element_key)` in the EXACT top-to-bottom visual order rendered by
-/// `master_virtual_stream`, so `j` / `k` keyboard triage walks cards deterministically.
+/// `master_virtual_stream`, so `j` / `k` keyboard triage walks rows deterministically.
 pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     for row in build_master_virtual_rows(s) {
         match row {
-            MasterVirtualRow::EventCard { entry, .. } => {
-                if s.thread_in_env(&entry.env_id, &entry.thread_id).is_none() {
+            MasterVirtualRow::ThreadRow { row, .. } => {
+                if s.thread_in_env(&row.env_id, &row.thread_id).is_none() {
                     continue;
                 }
-                let env = norm_env_id(&entry.env_id);
-                if seen.insert((env.clone(), entry.thread_id.clone())) {
+                let env = norm_env_id(&row.env_id);
+                if seen.insert((env.clone(), row.thread_id.clone())) {
                     out.push((
-                        env,
-                        entry.thread_id,
-                        format!("master-event-peek/{}", entry.id),
+                        env.clone(),
+                        row.thread_id.clone(),
+                        format!("master-row/{env}/{}", row.thread_id),
                     ));
                 }
             }
@@ -1533,153 +1297,182 @@ fn render_batch_card(
         .child(actions)
 }
 
-/// Renders a folded quiet receipt bundle (deduplicated ready-to-merge PRs, merged PRs, and
-/// settled threads) as one calm expandable line so routine updates never flood HQ with full cards.
-fn render_quiet_bundle(
-    s: &AppState,
-    bundle_id: &str,
-    entries: &[MasterFeedEntry],
-    dismiss_ids: &[String],
-    k: &Kit,
-) -> El {
+/// Renders a folded older HQ chat turn as one calm expandable summary line.
+fn render_folded_turn(s: &AppState, span: &HqTurnSpan, k: &Kit) -> El {
     let c = &k.c;
-    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let expanded = s.master_feed.expanded_quiet_bundles.contains(bundle_id);
-
-    let mut ready_nums: Vec<u64> = Vec::new();
-    let mut ready_threads: HashSet<(String, String)> = HashSet::new();
-    let mut merged_nums: Vec<u64> = Vec::new();
-    let mut settled_titles: Vec<String> = Vec::new();
-
-    for entry in entries {
-        match &entry.kind {
-            MasterFeedKind::PrChanged {
-                number,
-                change: crate::app::PrFlipKind::ReadyToMerge,
-                ..
-            } => {
-                ready_nums.push(*number);
-                ready_threads.insert((norm_env_id(&entry.env_id), entry.thread_id.clone()));
-            }
-            MasterFeedKind::PrChanged {
-                number,
-                change: crate::app::PrFlipKind::Merged,
-                ..
-            } => {
-                merged_nums.push(*number);
-            }
-            _ => {
-                let t = s
-                    .thread_in_env(&entry.env_id, &entry.thread_id)
-                    .map(|t| single_line_title(&t.title))
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| "Thread".to_owned());
-                settled_titles.push(t);
+    let slice = s.timeline_slice_in_env(&span.env_id, &span.thread_id);
+    let mut user_snip = String::new();
+    let mut hq_snip = String::new();
+    if span.start < slice.len() {
+        let end = span.end.min(slice.len());
+        for item in &slice[span.start..end] {
+            match item {
+                TimelineItem::UserMessage { text: body, .. } if user_snip.is_empty() => {
+                    let cleaned = clean_user_message_text(body);
+                    user_snip = clean_preview_excerpt(&cleaned, 72);
+                }
+                TimelineItem::AssistantMessage { text: body, .. } if !body.trim().is_empty() => {
+                    let ex = clean_preview_excerpt(body, 96);
+                    if !ex.is_empty() {
+                        hq_snip = ex;
+                    }
+                }
+                _ => {}
             }
         }
     }
-
-    let (count_lbl, summary_tail) =
-        if !ready_nums.is_empty() && merged_nums.is_empty() && settled_titles.is_empty() {
-            let n = ready_nums.len();
-            let count = if n == 1 {
-                "1 PR ready to merge".to_owned()
-            } else {
-                format!("{n} PRs ready to merge")
-            };
-            let range = format_pr_numbers(&ready_nums);
-            let tail = if ready_threads.len() == 1
-                && let Some((env, tid)) = ready_threads.iter().next()
-                && let Some(title) = s
-                    .thread_in_env(env, tid)
-                    .map(|t| single_line_title(&t.title))
-                    .filter(|t| !t.is_empty())
-            {
-                format!("{range} · {title}")
-            } else {
-                range
-            };
-            (count, tail)
-        } else if ready_nums.is_empty() && !merged_nums.is_empty() && settled_titles.is_empty() {
-            let n = merged_nums.len();
-            let count = if n == 1 {
-                "1 PR merged".to_owned()
-            } else {
-                format!("{n} PRs merged")
-            };
-            (count, format_pr_numbers(&merged_nums))
-        } else {
-            let count = if entries.len() == 1 {
-                "1 quiet update".to_owned()
-            } else {
-                format!("{} quiet updates", entries.len())
-            };
-            let mut parts: Vec<String> = Vec::new();
-            if !ready_nums.is_empty() {
-                let n = ready_nums.len();
-                let lbl = if n == 1 { "PR ready" } else { "PRs ready" };
-                parts.push(format!("{n} {lbl} ({})", format_pr_numbers(&ready_nums)));
-            }
-            if !merged_nums.is_empty() {
-                let n = merged_nums.len();
-                let lbl = if n == 1 { "PR merged" } else { "PRs merged" };
-                parts.push(format!("{n} {lbl} ({})", format_pr_numbers(&merged_nums)));
-            }
-            for title in settled_titles.iter().take(2) {
-                parts.push(format!("{title} settled"));
-            }
-            if settled_titles.len() > 2 {
-                parts.push(format!("+{} more", settled_titles.len() - 2));
-            }
-            (count, parts.join(", "))
-        };
-
-    let toggle_id = bundle_id.to_owned();
-    let d_ids = dismiss_ids.to_vec();
-    let header = row()
+    if user_snip.is_empty() {
+        user_snip = "HQ conversation".to_owned();
+    }
+    let tid = span.id.clone();
+    let mut bar = row()
+        .key(format!("master-turn-fold/{}", span.id))
+        .role("button")
+        .tab_stop(k)
+        .label(format!("Expand HQ turn: {user_snip}"))
         .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(7.0)
         .radius(k.radius.sm)
         .center_y()
+        .cursor(Cursor::Pointer)
         .fill(c.layer_01.alpha(0.55))
+        .hover_fill(c.layer_02.alpha(0.85))
         .border(1.0, c.border_weak)
+        .on_press(move |s: &mut AppState| s.master_feed.toggle_folded_turn(tid.clone()))
+        .child(icon(&ICON_CHEVRON_RIGHT, 10.0).color(c.text_faint))
+        .child(text("You:").font(k.ty.small_medium).color(c.text_faint).nowrap())
         .child(
+            text(user_snip)
+                .shrink()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(c.text_base)
+                .truncate(),
+        );
+    if !hq_snip.is_empty() {
+        bar = bar
+            .child(text("HQ:").font(k.ty.small_medium).color(c.text_accent).nowrap())
+            .child(
+                text(hq_snip)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            );
+    } else {
+        bar = bar.child(el().grow(1.0));
+    }
+    col().w_full().py(3.0).child(bar)
+}
+
+/// Renders one calm hairline band header (`JUST NOW`, `TODAY`, `EARLIER`, or `SINCE YOUR LAST
+/// MESSAGE`) holding the optional `Feed | By repo` toggle, the single unified receipt summary
+/// drawer toggle (`4 merged · 2 settled ▾`), and scoped `Clear N read` + `Undo`.
+#[allow(clippy::too_many_arguments)]
+fn render_band_header(
+    s: &AppState,
+    band_id: &str,
+    label: &'static str,
+    receipts: &[HqReceiptItem],
+    read_entry_ids: &[String],
+    read_count: usize,
+    show_repo_toggle: bool,
+    show_undo_clear: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let expanded = s.master_feed.expanded_receipt_bands.contains(band_id);
+    let by_repo = s.master_feed.group_by_repo;
+
+    let mut header = row()
+        .w_full()
+        .pt(10.0)
+        .pb(4.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(c.text_faint)
+                .nowrap(),
+        )
+        .child(h_hairline(k).key(format!("master-band-div/{band_id}")).grow(1.0));
+
+    if show_repo_toggle {
+        let mode_btn = |key: &'static str, lbl: &'static str, active: bool, target: bool| {
             row()
-                .key(format!("master-quiet-toggle/{bundle_id}"))
+                .key(key)
                 .role("button")
                 .tab_stop(k)
-                .label(format!("Toggle {count_lbl}"))
-                .grow(1.0)
-                .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .gap(7.0)
-                .radius(k.radius.sm)
-                .center_y()
+                .label(format!("View {lbl}"))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.0)
+                .center()
+                .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02.alpha(0.7))
-                .on_press(move |s: &mut AppState| {
-                    s.master_feed.toggle_quiet_bundle(toggle_id.clone());
-                })
-                .child(icon(&ICON_CHECK, 11.0).color(c.success.fg))
+                .fill(if active { c.layer_03 } else { Color::TRANSPARENT })
+                .hover_fill(if active { c.layer_03 } else { c.layer_02 })
+                .on_press(move |s: &mut AppState| s.master_feed.set_group_by_repo(target))
                 .child(
-                    text(count_lbl)
+                    text(lbl)
                         .font(k.ty.small_medium)
-                        .color(c.text_base)
+                        .color(if active { c.text_strong } else { c.text_faint })
                         .nowrap(),
                 )
+        };
+        header = header.child(
+            row()
+                .px(2.0)
+                .py(1.0)
+                .gap(1.0)
+                .radius(5.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(mode_btn("master-band-mode-feed", "Feed", !by_repo, false))
+                .child(mode_btn("master-band-mode-repo", "By repo", by_repo, true)),
+        );
+    }
+
+    if !receipts.is_empty() {
+        let merged = receipts.iter().filter(|r| r.merged_pr.is_some()).count();
+        let settled = receipts.len().saturating_sub(merged);
+        let mut parts = Vec::new();
+        if merged > 0 {
+            parts.push(format!("{merged} merged"));
+        }
+        if settled > 0 {
+            parts.push(format!("{settled} settled"));
+        }
+        let summary = parts.join(" · ");
+        let toggle_id = band_id.to_owned();
+        header = header.child(
+            row()
+                .key(format!("master-receipt-toggle/{band_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Toggle receipts ({summary})"))
+                .h(20.0)
+                .px(6.0)
+                .gap(4.0)
+                .radius(5.0)
+                .center_y()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if expanded { c.layer_02 } else { Color::TRANSPARENT })
+                .hover_fill(c.layer_02)
+                .on_press(move |s: &mut AppState| s.master_feed.toggle_receipt_band(toggle_id.clone()))
+                .child(icon(&ICON_CHECK, 10.0).color(c.text_faint))
                 .child(
-                    text(format!("· {summary_tail}"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
+                    text(summary)
                         .font(k.ty.small)
                         .color(c.text_muted)
-                        .truncate(),
-                )
-                .child(
-                    text(if expanded { "Hide" } else { "Show" })
-                        .font(k.ty.small)
-                        .color(c.text_faint)
                         .nowrap(),
                 )
                 .child(
@@ -1689,588 +1482,714 @@ fn render_quiet_bundle(
                         } else {
                             &ICON_CHEVRON_DOWN
                         },
-                        10.0,
+                        9.5,
                     )
                     .color(c.text_faint),
                 ),
-        )
-        .child(
+        );
+    }
+
+    if read_count > 0 && !read_entry_ids.is_empty() {
+        let clear_ids = read_entry_ids.to_vec();
+        header = header.child(
             row()
-                .key(format!("master-quiet-dismiss/{bundle_id}"))
+                .key(format!("master-clear-read/{band_id}"))
                 .role("button")
                 .tab_stop(k)
-                .label("Dismiss quiet updates")
-                .size(24.0, 24.0)
-                .mr(4.0)
+                .label(format!("Clear {read_count} read"))
+                .h(20.0)
+                .px(6.0)
                 .radius(5.0)
                 .center()
                 .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
                 .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState| {
-                    s.dismiss_master_entries(&d_ids);
-                })
-                .child(icon(&ICON_CLOSE, 10.0).color(c.text_faint)),
-        );
-
-    let mut wrap = col().w_full().gap(4.0).child(header);
-    if expanded {
-        let mut details = col()
-            .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(4.0)
-            .radius(k.radius.sm)
-            .fill(c.layer_01.alpha(0.4))
-            .border(1.0, c.border_weak);
-        for entry in entries {
-            let age = format_age_bucket(entry.happened_ms, now_sec);
-            let thr = s.thread_in_env(&entry.env_id, &entry.thread_id);
-            let env_label = s.env_label_for(&entry.env_id);
-            let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&entry.env_id);
-            let is_ready_pr = matches!(
-                entry.kind,
-                MasterFeedKind::PrChanged {
-                    change: crate::app::PrFlipKind::ReadyToMerge,
-                    ..
-                }
-            );
-            let row_text = match &entry.kind {
-                MasterFeedKind::PrChanged {
-                    repository,
-                    number,
-                    change: crate::app::PrFlipKind::ReadyToMerge,
-                } => {
-                    let pr_title = s
-                        .live_pr_entry(&entry.env_id, repository, *number)
-                        .map(|p| single_line_title(&p.title))
-                        .filter(|t| !t.is_empty())
-                        .or_else(|| {
-                            thr.map(|t| single_line_title(&t.title))
-                                .filter(|t| !t.is_empty())
-                        });
-                    match (pr_title, is_remote) {
-                        (Some(t), true) => format!("PR #{number} · {t} · {env_label}"),
-                        (Some(t), false) => format!("PR #{number} · {t}"),
-                        (None, true) => format!("PR #{number} ready · {repository} · {env_label}"),
-                        (None, false) => format!("PR #{number} ready · {repository}"),
-                    }
-                }
-                MasterFeedKind::PrChanged {
-                    repository, number, ..
-                } => {
-                    if is_remote {
-                        format!("PR #{number} merged · {repository} · {env_label}")
-                    } else {
-                        format!("PR #{number} merged · {repository}")
-                    }
-                }
-                _ => {
-                    let title = thr
-                        .map(|t| single_line_title(&t.title))
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| "Thread".to_owned());
-                    if is_remote {
-                        format!("Settled · {title} · {env_label}")
-                    } else {
-                        format!("Settled · {title}")
-                    }
-                }
-            };
-            let is_settled = !matches!(entry.kind, MasterFeedKind::PrChanged { .. })
-                && thr.is_some_and(ThreadShell::is_settled);
-            let lead_icon = if is_ready_pr {
-                status_dot(c.success.fg)
-            } else {
-                icon(&ICON_CHECK, 10.5).color(c.text_faint)
-            };
-            let mut item_row = row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(lead_icon)
+                .on_press(move |s: &mut AppState| s.clear_read_master_entries(&clear_ids))
                 .child(
-                    text(row_text)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
+                    text(format!("Clear {read_count} read"))
                         .font(k.ty.small)
-                        .color(if is_ready_pr { c.text_base } else { c.text_muted })
-                        .truncate(),
-                )
-                .child(text(age).font(k.ty.small).color(c.text_faint).nowrap());
-            if let MasterFeedKind::PrChanged {
-                repository,
-                number,
-                change: crate::app::PrFlipKind::ReadyToMerge,
-            } = &entry.kind
-            {
-                let o_env = entry.env_id.clone();
-                let o_repo = repository.clone();
-                let o_num = *number;
-                let o_tid = entry.thread_id.clone();
-                item_row = item_row.child(
-                    small_button(
-                        format!("master-quiet-open-pr/{bundle_id}/{}", entry.id),
-                        "Open PR",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                    })
-                    .build(k),
-                );
-            } else if is_settled {
-                let u_env = entry.env_id.clone();
-                let u_tid = entry.thread_id.clone();
-                item_row = item_row.child(
-                    small_button(
-                        format!("master-quiet-undo/{bundle_id}/{}", entry.id),
-                        "Undo",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState| s.unsettle_from_master(&u_env, &u_tid))
-                    .build(k),
-                );
-            } else if thr.is_some() {
-                let o_env = entry.env_id.clone();
-                let o_tid = entry.thread_id.clone();
-                item_row = item_row.child(
-                    small_button(
-                        format!("master-quiet-open/{bundle_id}/{}", entry.id),
-                        "Open",
-                        ButtonVariant::Ghost,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_thread_from_master(&o_env, &o_tid, tx);
-                    })
-                    .build(k),
-                );
-            }
-            details = details.child(item_row);
-        }
-        wrap = wrap.child(details);
+                        .color(c.text_muted)
+                        .nowrap(),
+                ),
+        );
     }
-    wrap
+
+    if show_undo_clear {
+        header = header.child(
+            row()
+                .key("master-undo-clear-read")
+                .role("button")
+                .tab_stop(k)
+                .label("Undo clear read")
+                .h(20.0)
+                .px(6.0)
+                .radius(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.bg_accent.alpha(0.12))
+                .hover_fill(c.bg_accent.alpha(0.20))
+                .on_press(|s: &mut AppState| {
+                    let _ = s.undo_clear_read_master_entries();
+                })
+                .child(
+                    text("Undo clear")
+                        .font(k.ty.small_medium)
+                        .color(c.text_accent)
+                        .nowrap(),
+                ),
+        );
+    }
+
+    header
 }
 
-fn render_event_card(
+/// Renders the expanded per-band receipt drawer (merged PRs get `Open PR`/`Open`, never `Undo`;
+/// settled threads get `Undo`).
+fn render_receipt_drawer(
     s: &AppState,
-    entry: &MasterFeedEntry,
-    grouped_prs: &[(String, String, u64)],
-    dismiss_ids: &[String],
+    band_id: &str,
+    receipts: &[HqReceiptItem],
     k: &Kit,
 ) -> El {
     let c = &k.c;
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
-    let age = format_age_bucket(entry.happened_ms, now_sec);
-    let thr = s.thread_in_env(&entry.env_id, &entry.thread_id);
-    let env_label = s.env_label_for(&entry.env_id);
-    let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&entry.env_id);
-    let has_real_thread = thr.is_some();
-    let peeked = has_real_thread && is_peeked_thread(s, &entry.env_id, &entry.thread_id);
-    let is_pr_alert = matches!(
-        entry.kind,
-        MasterFeedKind::PrChanged {
-            change: crate::app::PrFlipKind::ChecksFailed | crate::app::PrFlipKind::ChangesRequested,
-            ..
+    let mut drawer = col()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(4.0)
+        .mb(6.0)
+        .radius(k.radius.sm)
+        .fill(c.layer_01.alpha(0.5))
+        .border(1.0, c.border_weak);
+
+    for item in receipts {
+        let age = format_age_bucket(item.happened_ms, now_sec);
+        let thr = s.thread_in_env(&item.env_id, &item.thread_id);
+        let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&item.env_id);
+        let env_label = s.env_label_for(&item.env_id);
+        let title = thr
+            .map(|t| single_line_title(&t.title))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| {
+                item.merged_pr
+                    .as_ref()
+                    .map(|(repo, _)| repo.as_str())
+                    .unwrap_or("Thread")
+                    .to_owned()
+            });
+        let is_merged = item.merged_pr.is_some();
+        let label = if let Some((_, num)) = item.merged_pr {
+            if is_remote {
+                format!("PR #{num} merged · {title} · {env_label}")
+            } else {
+                format!("PR #{num} merged · {title}")
+            }
+        } else if is_remote {
+            format!("{title} settled · {env_label}")
+        } else {
+            format!("{title} settled")
+        };
+
+        let mut line = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                icon(&ICON_CHECK, 10.5).color(if is_merged {
+                    c.success.fg
+                } else {
+                    c.text_faint
+                }),
+            )
+            .child(
+                text(label)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
+
+        if let Some((repo, num)) = &item.merged_pr {
+            let o_env = item.env_id.clone();
+            let o_repo = repo.clone();
+            let o_num = *num;
+            let o_tid = item.thread_id.clone();
+            line = line.child(
+                small_button(
+                    format!("master-receipt-open/{band_id}/{}", item.entry_id),
+                    "Open PR",
+                    ButtonVariant::Ghost,
+                )
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                })
+                .build(k),
+            );
+        } else if thr.is_some_and(ThreadShell::is_settled) {
+            let u_env = item.env_id.clone();
+            let u_tid = item.thread_id.clone();
+            line = line.child(
+                small_button(
+                    format!("master-receipt-undo/{band_id}/{}", item.entry_id),
+                    "Undo",
+                    ButtonVariant::Ghost,
+                )
+                .on_press(move |s: &mut AppState| s.unsettle_from_master(&u_env, &u_tid))
+                .build(k),
+            );
         }
-    );
+
+        drawer = drawer.child(line);
+    }
+
+    drawer
+}
+
+fn render_repo_subheader(band_id: &str, repo: &str, count: usize, k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .pt(8.0)
+        .pb(2.0)
+        .px(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(repo.to_owned())
+                .font(k.ty.small_medium)
+                .color(c.text_muted)
+                .nowrap(),
+        )
+        .child(
+            text(count.to_string())
+                .font(k.ty.small.mono())
+                .color(c.text_faint)
+                .nowrap(),
+        )
+        .child(
+            h_hairline(k)
+                .key(format!("master-repo-div/{band_id}/{repo}"))
+                .grow(1.0),
+        )
+}
+
+/// Renders compact worst-first inline PR fact pills for a single consolidated thread row
+/// (e.g., `#263 changes`, `#261, #262, #264 ready`, `#674 +5`, or `#4041`).
+fn render_row_pr_facts(row_data: &HqThreadRow, k: &Kit) -> Vec<El> {
+    let c = &k.c;
+    let mut pills = Vec::new();
+    let alerts: Vec<&HqPrFact> = row_data
+        .prs
+        .iter()
+        .filter(|p| matches!(p.state, HqPrState::ChecksFailed | HqPrState::ChangesRequested))
+        .collect();
+    let ready: Vec<&HqPrFact> = row_data
+        .prs
+        .iter()
+        .filter(|p| p.state == HqPrState::ReadyToMerge)
+        .collect();
+    let open: Vec<&HqPrFact> = row_data
+        .prs
+        .iter()
+        .filter(|p| p.state == HqPrState::Open)
+        .collect();
+
+    for pr in alerts.iter().take(2) {
+        let (lbl, fg, bg) = match pr.state {
+            HqPrState::ChecksFailed => (
+                format!("#{} CI failed", pr.number),
+                c.danger.fg,
+                c.danger.fg.alpha(0.14),
+            ),
+            _ => (
+                format!("#{} changes", pr.number),
+                c.warning.fg,
+                c.warning.fg.alpha(0.15),
+            ),
+        };
+        let o_env = row_data.env_id.clone();
+        let o_repo = pr.repository.clone();
+        let o_num = pr.number;
+        let o_tid = row_data.thread_id.clone();
+        pills.push(
+            row()
+                .key(format!(
+                    "master-row-pr/{}/{}/{}",
+                    row_data.env_id, row_data.thread_id, pr.number
+                ))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open PR #{}", pr.number))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(bg)
+                .hover_fill(fg.alpha(0.24))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                })
+                .child(text(lbl).font(k.ty.small.mono()).color(fg).nowrap()),
+        );
+    }
+
+    if !ready.is_empty() {
+        let nums: Vec<u64> = ready.iter().map(|p| p.number).collect();
+        let lbl = format!("{} ready", format_pr_numbers(&nums));
+        let first = ready[0];
+        let o_env = row_data.env_id.clone();
+        let o_repo = first.repository.clone();
+        let o_num = first.number;
+        let o_tid = row_data.thread_id.clone();
+        pills.push(
+            row()
+                .key(format!(
+                    "master-row-pr-ready/{}/{}",
+                    row_data.env_id, row_data.thread_id
+                ))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open ready PR #{}", first.number))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.success.fg.alpha(0.13))
+                .hover_fill(c.success.fg.alpha(0.22))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                })
+                .child(text(lbl).font(k.ty.small.mono()).color(c.success.fg).nowrap()),
+        );
+    }
+
+    if !open.is_empty() && alerts.is_empty() && ready.is_empty() {
+        let first = open[0];
+        let lbl = if open.len() == 1 {
+            format!("#{}", first.number)
+        } else {
+            format!("#{} +{}", first.number, open.len() - 1)
+        };
+        let o_env = row_data.env_id.clone();
+        let o_repo = first.repository.clone();
+        let o_num = first.number;
+        let o_tid = row_data.thread_id.clone();
+        pills.push(
+            row()
+                .key(format!(
+                    "master-row-pr/{}/{}/{}",
+                    row_data.env_id, row_data.thread_id, first.number
+                ))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open PR #{}", first.number))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.layer_02)
+                .hover_fill(c.layer_03)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                })
+                .child(text(lbl).font(k.ty.small.mono()).color(c.text_muted).nowrap()),
+        );
+    }
+
+    pills
+}
+
+/// Renders one calm hairline thread row (`Decide` ~54px with left accent + contextual CTA,
+/// `Unread` ~52px with neutral dot + 1-line clean takeaway, or `Read` 28px dimmed single-line).
+/// Hover or `j`/`k` keyboard focus reveals `Reply · Ask HQ · ✓ Settle · ×` on the right of
+/// Line 1 with zero height change.
+fn render_thread_row(
+    s: &AppState,
+    row_data: &HqThreadRow,
+    hide_repo: bool,
+    is_last_in_group: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let env_id = &row_data.env_id;
+    let thread_id = &row_data.thread_id;
+    let thr = s.thread_in_env(env_id, thread_id);
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let age = format_age_bucket(row_data.sort_ms, now_sec);
+    let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(env_id);
+    let env_label = is_remote.then(|| s.env_label_for(env_id));
+    let peeked = is_peeked_thread(s, env_id, thread_id);
+    let hovered = s
+        .master_feed
+        .hovered_row_key
+        .as_ref()
+        .is_some_and(|(he, ht)| he == env_id && ht == thread_id);
+    let focused = s
+        .master_feed
+        .focused_row_key
+        .as_ref()
+        .is_some_and(|(fe, ft)| fe == env_id && ft == thread_id);
+    let show_actions = hovered || focused;
+    let is_read = row_data.level == HqRowLevel::Read;
+    let is_decide = row_data.level == HqRowLevel::Decide;
 
     let title = thr
         .map(|t| single_line_title(&t.title))
         .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| match &entry.kind {
-            MasterFeedKind::PrChanged {
-                repository, number, ..
-            } => format!("{repository} #{number}"),
-            _ => "Thread".to_owned(),
-        });
-    let proj = thr
-        .map(|t| s.project_title_in_env(&entry.env_id, &t.project_id))
-        .filter(|p| !p.is_empty());
-
-    let (dot_col, badge_text, badge_fg, badge_bg) = match &entry.kind {
-        MasterFeedKind::Finished { .. } => (
-            c.success.fg,
-            "Finished".to_owned(),
-            c.success.fg,
-            c.success.fg.alpha(0.14),
-        ),
-        MasterFeedKind::Failed { .. } => (
-            c.danger.fg,
-            "Failed".to_owned(),
-            c.danger.fg,
-            c.danger.fg.alpha(0.14),
-        ),
-        MasterFeedKind::PlanReady { .. } => (
-            c.text_accent,
-            "Plan ready".to_owned(),
-            c.text_accent,
-            c.bg_accent.alpha(0.14),
-        ),
-        MasterFeedKind::Launched { .. } => {
-            let busy = thr.is_some_and(ThreadShell::is_working_or_waiting);
-            if busy {
-                (
-                    c.text_accent,
-                    "Working".to_owned(),
-                    c.text_accent,
-                    c.bg_accent.alpha(0.14),
-                )
-            } else {
-                (
-                    c.success.fg,
-                    "Launched".to_owned(),
-                    c.text_muted,
-                    c.layer_02,
-                )
-            }
-        }
-        MasterFeedKind::PrChanged { number, change, .. } => {
-            let badge = if grouped_prs.len() > 1 {
-                format!("{} · {} PRs", change.label(), grouped_prs.len())
-            } else {
-                format!("PR #{number} · {}", change.label())
-            };
-            (
-                match change {
-                    crate::app::PrFlipKind::ChecksFailed
-                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg,
-                    _ => c.success.fg,
-                },
-                badge,
-                match change {
-                    crate::app::PrFlipKind::ChecksFailed
-                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg,
-                    _ => c.success.fg,
-                },
-                match change {
-                    crate::app::PrFlipKind::ChecksFailed
-                    | crate::app::PrFlipKind::ChangesRequested => c.warning.fg.alpha(0.14),
-                    _ => c.success.fg.alpha(0.14),
-                },
-            )
-        }
-    };
-
-    let excerpt = if is_pr_alert && !grouped_prs.is_empty() {
-        String::new()
-    } else {
-        master_card_preview(s, entry, thr)
-    };
-    let diff_stats = has_real_thread
-        .then(|| s.thread_diff_stats_in_env(&entry.env_id, &entry.thread_id))
+        .unwrap_or_else(|| "Thread".to_owned());
+    let repo = (!hide_repo)
+        .then(|| {
+            thr.map(|t| s.project_title_in_env(env_id, &t.project_id))
+                .filter(|p| !p.is_empty())
+        })
         .flatten();
 
-    // Calm Row 1 left (clickable to peek): dot + bold title + status badge + optional diff stat.
-    let mut title_row = row()
-        .w_full()
+    let decide_color = match row_data.decide_reason {
+        Some(HqDecideReason::Failed | HqDecideReason::ChecksFailed) => c.danger.fg,
+        Some(HqDecideReason::PlanReady) => c.text_accent,
+        Some(HqDecideReason::ChangesRequested) => c.warning.fg,
+        None => c.text_muted,
+    };
+
+    let stripe_color = if peeked {
+        c.bg_accent
+    } else if is_decide {
+        decide_color
+    } else if focused {
+        c.bg_accent.alpha(0.75)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let lead_indicator = if is_read {
+        el().size(6.0, 6.0).shrink_by(0.0)
+    } else if is_decide {
+        status_dot(decide_color)
+    } else {
+        status_dot(c.text_muted.alpha(0.75))
+    };
+
+    // Clickable Line 1 left: indicator + title + muted repo + optional remote server pill.
+    let p_env_l1 = env_id.clone();
+    let p_tid_l1 = thread_id.clone();
+    let mut line1_left = row()
+        .key(format!("master-row-peek/{env_id}/{thread_id}"))
+        .role("button")
+        .label(format!("Peek {title}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(22.0)
         .gap(7.0)
         .center_y()
-        .child(status_dot(dot_col))
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState| {
+            s.master_peek_thread(p_env_l1.clone(), p_tid_l1.clone());
+        })
+        .child(lead_indicator)
         .child(
             text(title.clone())
                 .shrink()
                 .min_w(0.0)
-                .font(k.ty.ui_medium)
-                .color(c.text_strong)
+                .font(if is_read { k.ty.small } else { k.ty.ui_medium })
+                .color(if is_read {
+                    c.text_muted
+                } else {
+                    c.text_strong
+                })
                 .truncate(),
-        )
-        .child(chip_pill(badge_text, badge_fg, badge_bg, k))
-        .child(el().grow(1.0));
+        );
+    if let Some(repo_name) = repo {
+        line1_left = line1_left.child(
+            text(repo_name)
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .nowrap(),
+        );
+    }
+    if let Some(elbl) = env_label {
+        line1_left = line1_left.child(chip_pill(elbl, c.text_accent, c.bg_accent.alpha(0.14), k));
+    }
+    line1_left = line1_left.child(el().grow(1.0));
 
-    if let Some((adds, dels)) = diff_stats {
-        title_row = title_row.child(
+    // Line 1 right: swaps cleanly between rest metadata (PR facts + age) and hover/focus dock.
+    let mut line1_right = row().h(22.0).gap(5.0).center_y().shrink_by(0.0);
+    if show_actions {
+        let dock_pill = |key: String, lbl: &'static str, accent: bool| {
             row()
-                .h(18.0)
+                .key(key)
+                .role("button")
+                .tab_stop(k)
+                .label(lbl)
+                .h(20.0)
                 .px(6.0)
-                .gap(4.0)
                 .radius(4.5)
                 .center()
                 .shrink_by(0.0)
-                .fill(c.layer_02)
-                .child(
-                    text(format!("+{adds}"))
-                        .font(k.ty.small.mono())
-                        .color(c.success.fg)
-                        .nowrap(),
-                )
-                .child(
-                    text(format!("-{dels}"))
-                        .font(k.ty.small.mono())
-                        .color(c.danger.fg)
-                        .nowrap(),
-                ),
-        );
-    }
-
-    // Clickable upper card body (title + 2-line preview) opens Peek without interfering with the
-    // top-right dismiss button, clickable PR chips, or footer actions.
-    let mut clickable_top = col().grow(1.0).min_w(0.0).gap(5.0).child(title_row);
-    if !excerpt.is_empty() {
-        clickable_top = clickable_top.child(
-            text(excerpt)
-                .w_full()
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .wrap(),
-        );
-    }
-    if has_real_thread {
-        let p_env = entry.env_id.clone();
-        let p_tid = entry.thread_id.clone();
-        clickable_top = clickable_top
-            .key(format!("master-event-peek/{}", entry.id))
-            .role("button")
-            .label(format!("Peek {title}"))
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| {
-                s.master_peek_thread(p_env.clone(), p_tid.clone());
-            });
-    }
-
-    let d_ids = if dismiss_ids.is_empty() {
-        vec![entry.id.clone()]
-    } else {
-        dismiss_ids.to_vec()
-    };
-    let top_right = row()
-        .gap(4.0)
-        .center_y()
-        .shrink_by(0.0)
-        .child(text(age).font(k.ty.small).color(c.text_faint).nowrap())
-        .child(
-            row()
-                .key(format!("master-event-dismiss/{}", entry.id))
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Dismiss {title} from HQ"))
-                .size(20.0, 20.0)
-                .radius(5.0)
-                .center()
-                .shrink_by(0.0)
                 .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState| s.dismiss_master_entries(&d_ids))
-                .child(icon(&ICON_CLOSE, 10.0).color(c.text_faint)),
-        );
-
-    let top_cluster = row()
-        .w_full()
-        .gap(6.0)
-        .items_start()
-        .child(clickable_top)
-        .child(top_right);
-
-    // Compact clickable PR chips for coalesced or single PR alerts (`CI failed` / `Changes requested`).
-    let pr_chips_row = if is_pr_alert && !grouped_prs.is_empty() {
-        let mut chips = row().w_full().gap(6.0).flex_wrap();
-        for (_eid, repo, num) in grouped_prs.iter().take(6) {
-            let live_title = s
-                .live_pr_entry(&entry.env_id, repo, *num)
-                .map(|p| single_line_title(&p.title))
-                .filter(|t| !t.is_empty());
-            let chip_lbl = if grouped_prs.len() == 1
-                && let Some(t) = live_title
-            {
-                format!("PR #{num} · {t}")
-            } else {
-                format!("PR #{num}")
-            };
-            let o_env = entry.env_id.clone();
-            let o_repo = repo.clone();
-            let o_num = *num;
-            let o_tid = entry.thread_id.clone();
-            chips = chips.child(
-                row()
-                    .key(format!("master-event-pr/{}/{num}", entry.id))
-                    .role("button")
-                    .tab_stop(k)
-                    .label(format!("Open PR #{num}"))
-                    .h(22.0)
-                    .px(7.0)
-                    .radius(4.5)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .fill(c.bg_base)
-                    .hover_fill(c.layer_02)
-                    .border(1.0, c.warning.fg.alpha(0.38))
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
-                    })
-                    .child(
-                        text(chip_lbl)
-                            .font(k.ty.small.mono())
-                            .color(c.warning.fg)
-                            .truncate(),
-                    ),
-            );
-        }
-        if grouped_prs.len() > 6 {
-            chips = chips.child(
-                text(format!("+{} more", grouped_prs.len() - 6))
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .nowrap(),
-            );
-        }
-        Some(chips)
-    } else {
-        None
-    };
-
-    // Quiet metadata line on the left of the footer (repo · PR #N · remote server), avoiding
-    // conflicting PR badges on `PrChanged` events.
-    let mut meta_parts: Vec<String> = Vec::new();
-    if let Some(p) = proj {
-        meta_parts.push(p);
-    }
-    if !matches!(entry.kind, MasterFeedKind::PrChanged { .. })
-        && let Some(pr) = thr.and_then(|t| t.active_pull_requests().into_iter().next())
-    {
-        meta_parts.push(format!("PR #{}", pr.number));
-    }
-    if is_remote {
-        meta_parts.push(env_label);
-    }
-    let meta_line = meta_parts.join(" · ");
-
-    let mut footer = row().w_full().gap(6.0).pt(2.0).center_y();
-    if !meta_line.is_empty() {
-        footer = footer.child(
-            text(meta_line)
-                .shrink()
-                .min_w(0.0)
-                .font(k.ty.small)
-                .color(c.text_faint)
-                .truncate(),
-        );
-    }
-    footer = footer.child(el().grow(1.0));
-
-    if has_real_thread {
-        let r_env = entry.env_id.clone();
-        let r_tid = entry.thread_id.clone();
-        let a_env = entry.env_id.clone();
-        let a_tid = entry.thread_id.clone();
-        let a_title = title.clone();
-        let s_env = entry.env_id.clone();
-        let s_tid = entry.thread_id.clone();
-        let o_env = entry.env_id.clone();
-        let o_tid = entry.thread_id.clone();
-
-        if matches!(entry.kind, MasterFeedKind::PlanReady { .. })
-            && thr.is_some_and(ThreadShell::has_actionable_plan)
-        {
-            let i_env = entry.env_id.clone();
-            let i_tid = entry.thread_id.clone();
-            footer = footer.child(
-                small_button(
-                    format!("master-event-impl/{}", entry.id),
-                    "Implement plan",
-                    ButtonVariant::Contrast,
+                .fill(if accent { c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if accent { c.border_weak } else { Color::TRANSPARENT })
+                .hover_fill(c.layer_03)
+                .child(
+                    text(lbl)
+                        .font(k.ty.small_medium)
+                        .color(if accent { c.text_base } else { c.text_muted })
+                        .nowrap(),
                 )
-                .on_press(move |s: &mut AppState| s.implement_plan_from_master(&i_env, &i_tid))
-                .build(k),
-            );
-        }
-
-        footer = footer
+        };
+        let r_env = env_id.clone();
+        let r_tid = thread_id.clone();
+        let a_env = env_id.clone();
+        let a_tid = thread_id.clone();
+        let a_title = title.clone();
+        let s_env = env_id.clone();
+        let s_tid = thread_id.clone();
+        let h_ids = row_data.entry_ids.clone();
+        line1_right = line1_right
             .child(
-                small_button(
-                    format!("master-event-reply/{}", entry.id),
+                dock_pill(
+                    format!("master-row-reply/{env_id}/{thread_id}"),
                     "Reply",
-                    ButtonVariant::Outline,
+                    true,
                 )
                 .on_press(move |s: &mut AppState| {
                     s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
-                })
-                .build(k),
+                }),
             )
             .child(
-                small_button(
-                    format!("master-event-ask/{}", entry.id),
+                dock_pill(
+                    format!("master-row-ask/{env_id}/{thread_id}"),
                     "Ask HQ",
-                    ButtonVariant::Outline,
+                    true,
                 )
                 .on_press(move |s: &mut AppState| {
                     s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
-                })
-                .build(k),
+                }),
             )
             .child(
-                small_button(
-                    format!("master-event-settle/{}", entry.id),
+                dock_pill(
+                    format!("master-row-settle/{env_id}/{thread_id}"),
                     "✓ Settle",
-                    ButtonVariant::Ghost,
+                    false,
                 )
-                .on_press(move |s: &mut AppState| s.settle_from_master(&s_env, &s_tid))
-                .build(k),
+                .on_press(move |s: &mut AppState| s.settle_from_master(&s_env, &s_tid)),
             )
             .child(
-                small_button(
-                    format!("master-event-open/{}", entry.id),
-                    "↗",
-                    ButtonVariant::Ghost,
-                )
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_thread_from_master(&o_env, &o_tid, tx);
-                })
-                .build(k),
+                row()
+                    .key(format!("master-row-hide/{env_id}/{thread_id}"))
+                    .role("button")
+                    .tab_stop(k)
+                    .label(format!("Hide {title} from HQ"))
+                    .size(20.0, 20.0)
+                    .radius(4.5)
+                    .center()
+                    .shrink_by(0.0)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_03)
+                    .on_press(move |s: &mut AppState| s.dismiss_master_entries(&h_ids))
+                    .child(icon(&ICON_CLOSE, 9.5).color(c.text_faint)),
             );
+    } else {
+        if let Some(reason) = row_data.decide_reason {
+            match reason {
+                HqDecideReason::Failed => {
+                    line1_right = line1_right.child(chip_pill(
+                        "Failed",
+                        c.danger.fg,
+                        c.danger.fg.alpha(0.14),
+                        k,
+                    ));
+                }
+                HqDecideReason::PlanReady => {
+                    line1_right = line1_right.child(chip_pill(
+                        "Plan ready",
+                        c.text_accent,
+                        c.bg_accent.alpha(0.14),
+                        k,
+                    ));
+                }
+                HqDecideReason::ChecksFailed | HqDecideReason::ChangesRequested => {}
+            }
+        }
+        for pr_pill in render_row_pr_facts(row_data, k) {
+            line1_right = line1_right.child(pr_pill);
+        }
+        line1_right = line1_right.child(
+            text(age)
+                .font(k.ty.small.mono())
+                .color(c.text_faint)
+                .nowrap(),
+        );
     }
 
-    let inner = col()
-        .key(format!("master-event-body/{}", entry.id))
+    let line1 = row()
         .w_full()
-        .grow(1.0)
-        .min_w(0.0)
-        .px(12.0)
-        .py(10.0)
-        .gap(5.0)
-        .child(top_cluster)
-        .children(pr_chips_row)
-        .child(footer);
+        .h(22.0)
+        .gap(8.0)
+        .center_y()
+        .child(line1_left)
+        .child(line1_right);
 
-    let left_accent = if peeked {
-        Some((3.0, c.bg_accent))
-    } else if is_pr_alert {
-        Some((2.5, c.warning.fg.alpha(0.85)))
-    } else {
+    // Line 2 (Unread & Decide only — Read stays a calm 28px single-line row).
+    let line2 = if is_read {
         None
+    } else {
+        let takeaway = hq_row_takeaway(s, row_data, thr);
+        let p_env_l2 = env_id.clone();
+        let p_tid_l2 = thread_id.clone();
+        let cta: Option<El> = match row_data.decide_reason {
+            Some(HqDecideReason::PlanReady) if thr.is_some_and(ThreadShell::has_actionable_plan) => {
+                let i_env = env_id.clone();
+                let i_tid = thread_id.clone();
+                Some(
+                    small_button(
+                        format!("master-event-impl/{env_id}/{thread_id}"),
+                        "Implement plan",
+                        ButtonVariant::Contrast,
+                    )
+                    .on_press(move |s: &mut AppState| s.implement_plan_from_master(&i_env, &i_tid))
+                    .build(k),
+                )
+            }
+            Some(HqDecideReason::ChecksFailed | HqDecideReason::ChangesRequested) => {
+                row_data.worst_alert_pr().map(|pr| {
+                    let o_env = env_id.clone();
+                    let o_repo = pr.repository.clone();
+                    let o_num = pr.number;
+                    let o_tid = thread_id.clone();
+                    small_button(
+                        format!("master-row-cta/{env_id}/{thread_id}"),
+                        format!("Open #{o_num}"),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                    })
+                    .build(k)
+                })
+            }
+            Some(HqDecideReason::Failed) => {
+                let p_env = env_id.clone();
+                let p_tid = thread_id.clone();
+                Some(
+                    small_button(
+                        format!("master-row-cta/{env_id}/{thread_id}"),
+                        "Inspect",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState| {
+                        s.master_peek_thread(p_env.clone(), p_tid.clone());
+                    })
+                    .build(k),
+                )
+            }
+            _ => None,
+        };
+
+        if takeaway.is_empty() && cta.is_none() {
+            None
+        } else {
+            Some(
+                row()
+                    .w_full()
+                    .pl(13.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |s: &mut AppState| {
+                                s.master_peek_thread(p_env_l2.clone(), p_tid_l2.clone());
+                            })
+                            .child(
+                                text(takeaway)
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .font(k.ty.small)
+                                    .color(c.text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .children(cta),
+            )
+        }
     };
 
-    row()
+    let row_fill = if peeked {
+        c.bg_accent.alpha(0.09)
+    } else if focused {
+        c.layer_02.alpha(0.75)
+    } else if hovered {
+        c.layer_01.alpha(0.85)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let h_env = env_id.clone();
+    let h_tid = thread_id.clone();
+    let inner = row()
         .w_full()
-        .radius(k.radius.md)
-        .clip_rounded(k.radius.md)
         .items_stretch()
-        .fill(if peeked {
-            c.bg_accent.alpha(0.08)
-        } else {
-            c.layer_01
-        })
+        .radius(k.radius.sm)
+        .fill(row_fill)
         .hover_fill(if peeked {
-            c.bg_accent.alpha(0.11)
+            c.bg_accent.alpha(0.12)
         } else {
-            c.layer_02.alpha(0.75)
+            c.layer_01.alpha(0.85)
         })
-        .border(
-            1.0,
-            if peeked {
-                c.bg_accent.alpha(0.52)
-            } else {
-                c.border_weak
-            },
-        )
-        .children(left_accent.map(|(w, fill_col)| {
-            el().key(format!("master-event-accent/{}", entry.id))
-                .w(w)
+        .on_hover_change(move |s: &mut AppState, over, _| {
+            if over {
+                s.set_master_hovered_row(Some((h_env.clone(), h_tid.clone())));
+            } else if s
+                .master_feed
+                .hovered_row_key
+                .as_ref()
+                .is_some_and(|(ce, ct)| ce == &h_env && ct == &h_tid)
+            {
+                s.set_master_hovered_row(None);
+            }
+        })
+        .child(
+            el().w(2.5)
+                .my(if is_read { 3.0 } else { 5.0 })
+                .radius(1.5)
                 .shrink_by(0.0)
-                .fill(fill_col)
-        }))
+                .fill(stripe_color),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .pl(8.0)
+                .pr(6.0)
+                .py(if is_read { 3.0 } else { 6.0 })
+                .gap(2.0)
+                .child(line1)
+                .children(line2),
+        );
+
+    col()
+        .w_full()
         .child(inner)
+        .children((!is_last_in_group).then(|| {
+            h_hairline(k).key(format!("master-row-div/{env_id}/{thread_id}"))
+        }))
 }
 
 fn render_starter_empty(k: &Kit) -> El {
@@ -2360,9 +2279,11 @@ fn render_starter_empty(k: &Kit) -> El {
     box_col
 }
 
-/// Virtualized interleaved Master stream (Left column of Option D).
+/// Virtualized interleaved HQ stream: 1 hairline row per thread, folded older HQ turns, and
+/// unified per-band receipts.
 fn master_virtual_stream(
     s: &AppState,
+    live: &[HqLiveItem],
     rows: Vec<MasterVirtualRow>,
     feed_w: f32,
     scroll_key: String,
@@ -2381,11 +2302,12 @@ fn master_virtual_stream(
         .w_full()
         .max_w(STREAM_MAX_W)
         .min_w(0.0)
-        .gap(10.0)
+        .gap(0.0)
+        .on_hover_change(|s: &mut AppState, over, _| s.set_master_stream_hovered(over))
         .growth(GrowthSpec::default())
         .virtual_rows(
             row_count,
-            96.0,
+            56.0,
             move |_st: &AppState, i| {
                 rows_key
                     .get(i)
@@ -2401,89 +2323,121 @@ fn master_virtual_stream(
                 let built = match entry {
                     MasterVirtualRow::RecapBanner { headline } => {
                         let c = &k_rc.c;
-                        row()
-                            .w_full()
-                            .px(10.0)
-                            .py(7.0)
-                            .gap(8.0)
-                            .radius(k_rc.radius.md)
-                            .center_y()
-                            .fill(c.layer_01)
-                            .border(1.0, c.border_weak)
-                            .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
-                            .child(
-                                text(headline.clone())
-                                    .grow(1.0)
-                                    .shrink()
-                                    .min_w(0.0)
-                                    .font(k_rc.ty.small_medium)
-                                    .color(c.text_base)
-                                    .truncate(),
-                            )
-                            .child(
-                                small_button("master-recap-view", "View →", ButtonVariant::Ghost)
+                        col().w_full().py(4.0).child(
+                            row()
+                                .w_full()
+                                .px(10.0)
+                                .py(7.0)
+                                .gap(8.0)
+                                .radius(k_rc.radius.md)
+                                .center_y()
+                                .fill(c.layer_01)
+                                .border(1.0, c.border_weak)
+                                .child(icon(&ICON_SPARK, 12.0).color(c.text_accent))
+                                .child(
+                                    text(headline.clone())
+                                        .grow(1.0)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .font(k_rc.ty.small_medium)
+                                        .color(c.text_base)
+                                        .truncate(),
+                                )
+                                .child(
+                                    small_button(
+                                        "master-recap-view",
+                                        "View →",
+                                        ButtonVariant::Ghost,
+                                    )
                                     .on_press(|s: &mut AppState| s.master_peek_recap())
                                     .build(&k_rc),
-                            )
-                    }
-                    MasterVirtualRow::StarterEmpty => render_starter_empty(&k_rc),
-                    MasterVirtualRow::MasterTurn {
-                        env_id,
-                        thread_id,
-                        start,
-                        end,
-                        is_last,
-                        ..
-                    } => {
-                        let slice = st.timeline_slice_in_env(env_id, thread_id);
-                        if *start >= slice.len() {
-                            return el();
-                        }
-                        let clamped_end = (*end).min(slice.len());
-                        let is_active = *is_last && st.is_master_busy();
-                        timeline::render_master_turn_slice(
-                            st,
-                            env_id,
-                            thread_id,
-                            &slice[*start..clamped_end],
-                            *start,
-                            is_active,
-                            &scroll_for_turn,
-                            feed_w,
-                            global_interactive,
-                            &k_rc,
+                                ),
                         )
                     }
-                    MasterVirtualRow::SinceThenDivider { id } => {
-                        let c = &k_rc.c;
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(h_hairline(&k_rc).key(format!("master-since-l-div/{id}")).grow(1.0))
-                            .child(
-                                text("SINCE THEN")
-                                    .font(k_rc.ty.small_medium)
-                                    .color(c.text_faint)
-                                    .nowrap(),
-                            )
-                            .child(h_hairline(&k_rc).key(format!("master-since-r-div/{id}")).grow(1.0))
+                    MasterVirtualRow::StarterEmpty => {
+                        col().w_full().py(4.0).child(render_starter_empty(&k_rc))
                     }
-                    MasterVirtualRow::TimeSection { id, label } => {
-                        let c = &k_rc.c;
-                        row()
-                            .w_full()
-                            .pt(2.0)
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(*label)
-                                    .font(k_rc.ty.small_medium)
-                                    .color(c.text_faint)
-                                    .nowrap(),
-                            )
-                            .child(h_hairline(&k_rc).key(format!("master-time-line-div/{id}")).grow(1.0))
+                    MasterVirtualRow::MasterTurn { span, folded } => {
+                        if *folded {
+                            render_folded_turn(st, span, &k_rc)
+                        } else {
+                            let slice = st.timeline_slice_in_env(&span.env_id, &span.thread_id);
+                            if span.start >= slice.len() {
+                                return el();
+                            }
+                            let clamped_end = span.end.min(slice.len());
+                            let is_active = span.is_last && st.is_master_busy();
+                            let turn_el = timeline::render_master_turn_slice(
+                                st,
+                                &span.env_id,
+                                &span.thread_id,
+                                &slice[span.start..clamped_end],
+                                span.start,
+                                is_active,
+                                &scroll_for_turn,
+                                feed_w,
+                                global_interactive,
+                                &k_rc,
+                            );
+                            let can_fold = !span.is_last
+                                && st.master_feed.filter != MasterStreamFilter::Chat;
+                            if can_fold {
+                                let fold_id = span.id.clone();
+                                col()
+                                    .w_full()
+                                    .py(6.0)
+                                    .gap(4.0)
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .center_y()
+                                            .child(el().grow(1.0))
+                                            .child(
+                                                small_button(
+                                                    format!("master-turn-fold/{}", span.id),
+                                                    "Collapse ▴",
+                                                    ButtonVariant::Ghost,
+                                                )
+                                                .on_press(move |s: &mut AppState| {
+                                                    s.master_feed
+                                                        .toggle_folded_turn(fold_id.clone());
+                                                })
+                                                .build(&k_rc),
+                                            ),
+                                    )
+                                    .child(turn_el)
+                            } else {
+                                col().w_full().py(6.0).child(turn_el)
+                            }
+                        }
                     }
+                    MasterVirtualRow::BandHeader {
+                        band_id,
+                        label,
+                        receipts,
+                        read_entry_ids,
+                        read_count,
+                        show_repo_toggle,
+                        show_undo_clear,
+                    } => render_band_header(
+                        st,
+                        band_id,
+                        label,
+                        receipts,
+                        read_entry_ids,
+                        *read_count,
+                        *show_repo_toggle,
+                        *show_undo_clear,
+                        &k_rc,
+                    ),
+                    MasterVirtualRow::ReceiptDrawer { band_id, receipts } => {
+                        render_receipt_drawer(st, band_id, receipts, &k_rc)
+                    }
+                    MasterVirtualRow::RepoSubheader {
+                        band_id,
+                        repo,
+                        count,
+                    } => render_repo_subheader(band_id, repo, *count, &k_rc),
                     MasterVirtualRow::BatchGroup {
                         band_id,
                         env_id,
@@ -2492,7 +2446,7 @@ fn master_virtual_stream(
                         member_ids,
                         happened_ms,
                         ..
-                    } => render_batch_card(
+                    } => col().w_full().py(5.0).child(render_batch_card(
                         st,
                         band_id,
                         env_id,
@@ -2501,17 +2455,12 @@ fn master_virtual_stream(
                         member_ids,
                         *happened_ms,
                         &k_rc,
-                    ),
-                    MasterVirtualRow::EventCard {
-                        entry,
-                        grouped_prs,
-                        dismiss_ids,
-                    } => render_event_card(st, entry, grouped_prs, dismiss_ids, &k_rc),
-                    MasterVirtualRow::QuietBundle {
-                        id,
-                        entries,
-                        dismiss_ids,
-                    } => render_quiet_bundle(st, id, entries, dismiss_ids, &k_rc),
+                    )),
+                    MasterVirtualRow::ThreadRow {
+                        row: row_data,
+                        hide_repo,
+                        is_last_in_group,
+                    } => render_thread_row(st, row_data, *hide_repo, *is_last_in_group, &k_rc),
                 };
                 custom::list_row("master-stream/", &row_key, built)
             },
@@ -2525,7 +2474,7 @@ fn master_virtual_stream(
             .key(&scroll_key)
             .w_full()
             .px(16.0)
-            .py(12.0)
+            .py(10.0)
             .items_center()
             .scroll(ScrollSpec { stick_bottom: true })
             .scroll_anchor()
@@ -2552,7 +2501,7 @@ fn master_virtual_stream(
                 .items_center()
                 .child(col().w_full().max_w(STREAM_MAX_W).child(pop))
         }))
-        .children(master_live_working_strip(s, k).map(|strip| {
+        .children(master_live_working_strip(s, live, k).map(|strip| {
             col()
                 .w_full()
                 .px(16.0)
@@ -3233,6 +3182,7 @@ fn master_inline_needs_you_section(
                 })),
         );
 
+    let mut cards_col = col().w_full().gap(8.0);
     let mut seen_first_approval = false;
     for slot in slots {
         match slot {
@@ -3244,7 +3194,7 @@ fn master_inline_needs_you_section(
                     } else {
                         false
                     };
-                inner = inner.child(render_needs_you_card(
+                cards_col = cards_col.child(render_needs_you_card(
                     s,
                     item,
                     is_first_approval,
@@ -3254,7 +3204,7 @@ fn master_inline_needs_you_section(
                 ));
             }
             NeedsYouSlot::ResolvedPlaceholder { stable_key } => {
-                inner = inner.child(
+                cards_col = cards_col.child(
                     row()
                         .key(format!("master-ask-resolved/{stable_key}"))
                         .w_full()
@@ -3276,6 +3226,10 @@ fn master_inline_needs_you_section(
             }
         }
     }
+    if slots.len() > 2 {
+        cards_col = cards_col.max_h(260.0).scroll(ScrollSpec::default());
+    }
+    inner = inner.child(cards_col);
 
     Some(
         col()
@@ -4259,15 +4213,9 @@ pub fn master_home_workspace(
         .iter()
         .filter(|sl| matches!(sl, NeedsYouSlot::Live(_)))
         .count();
-    let stream_rows = build_master_virtual_rows(s);
-    let has_clearable_stream = stream_rows.iter().any(|r| {
-        matches!(
-            r,
-            MasterVirtualRow::EventCard { .. }
-                | MasterVirtualRow::QuietBundle { .. }
-                | MasterVirtualRow::BatchGroup { .. }
-        )
-    });
+    let proj = s.project_hq_stream();
+    let working_count = proj.live.len();
+    let stream_rows = build_master_virtual_rows_from(s, &proj);
 
     let composer_inner = col()
         .w_full()
@@ -4301,7 +4249,14 @@ pub fn master_home_workspace(
             in_popout,
             k,
         ))
-        .child(master_virtual_stream(s, stream_rows, content_w, scroll_key, k))
+        .child(master_virtual_stream(
+            s,
+            &proj.live,
+            stream_rows,
+            content_w,
+            scroll_key,
+            k,
+        ))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);
 
@@ -4328,7 +4283,7 @@ pub fn master_home_workspace(
             in_popout,
             compact_header,
             needs_count,
-            has_clearable_stream,
+            working_count,
             k,
         ))
         .child(h_hairline(k).key("master-home-header-div"))

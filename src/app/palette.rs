@@ -1953,6 +1953,17 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.reset_master_composer_mode();
                 return true;
             }
+            if s.esc_stop_target().is_none() {
+                if s.master.input.focused && s.master.input.text.is_empty() {
+                    s.master.input.focused = false;
+                    tx.blur();
+                    return true;
+                }
+                if s.master_feed.focused_row_key.take().is_some() {
+                    s.master_feed.bump();
+                    return true;
+                }
+            }
         }
         if s.is_master_chatbox_visible() {
             if s.detect_master_trigger().is_some() {

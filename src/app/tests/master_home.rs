@@ -995,33 +995,33 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     state.prefetch_recent_master_previews();
     assert!(rx.try_recv().is_err());
 
-    // 3. Render Calm Inbox and verify individual cards (no folder batch), quiet bundle toggle,
+    // 3. Render Hairline HQ feed and verify 1-row-per-thread rows, unified receipt drawer toggle,
     // click-to-peek, and j/k triage stepping.
     let mut rt = sized(state, 1440.0, 860.0);
-    assert!(rt.find("master-event-peek/ev-f1").is_some());
-    assert!(rt.find("master-event-peek/ev-f2").is_some());
-    assert!(rt.find("master-quiet-toggle/tail/q0").is_some());
+    assert!(rt.find("master-row-peek/env-home/t-f1").is_some());
+    assert!(rt.find("master-row-peek/env-home/t-f2").is_some());
+    assert!(rt.find("master-receipt-toggle/tail").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
-    // Clicking the card slides in Layer 1 on top of Master; clicking quiet bundle expands cleanly.
-    rt.click("master-quiet-toggle/tail/q0");
+    // Clicking the unified receipt pill expands the drawer cleanly (no Undo on merged PRs).
+    rt.click("master-receipt-toggle/tail");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.expanded_quiet_bundles.contains("tail/q0"));
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
     assert!(
-        rt.find("master-quiet-undo/tail/q0/ev-pr-merged").is_none(),
+        rt.find("master-receipt-undo/tail/ev-pr-merged").is_none(),
         "Merged PR receipts must never show an Undo button even when linked to a settled thread"
     );
     assert!(
-        rt.find("master-quiet-open/tail/q0/ev-pr-merged").is_some(),
-        "Merged PR linked to a real thread should offer Open instead of Undo"
+        rt.find("master-receipt-open/tail/ev-pr-merged").is_some(),
+        "Merged PR linked to a real thread should offer Open PR instead of Undo"
     );
     assert!(
-        rt.find("master-quiet-open/tail/q0/ev-pr-merged-remote-dup").is_none(),
+        rt.find("master-receipt-open/tail/ev-pr-merged-remote-dup").is_none(),
         "Same merged PR across multiple servers must deduplicate into one row"
     );
     assert!(rt.duplicate_keys().is_empty());
 
-    rt.click("master-event-peek/ev-f2");
+    rt.click("master-row-peek/env-home/t-f2");
     settle_frames(&mut rt, 2);
     assert!(rt.find("master-sheet-stack").is_some());
     assert!(rt.find("master-sheet-top").is_some());
@@ -1041,11 +1041,11 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     assert_eq!(
         rt.state.step_master_peek(1),
         None,
-        "Pressing next at the bottom card must clamp instead of wrapping to the top"
+        "Pressing next at the bottom row must clamp instead of wrapping to the top"
     );
     assert_eq!(
         rt.state.step_master_peek(-1).as_deref(),
-        Some("master-event-peek/ev-f1")
+        Some("master-row/env-home/t-f1")
     );
     assert_eq!(
         rt.state.master_top_sheet_thread(),
@@ -1054,11 +1054,11 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     assert_eq!(
         rt.state.step_master_peek(-1),
         None,
-        "Pressing prev at the top card must clamp instead of wrapping to the bottom"
+        "Pressing prev at the top row must clamp instead of wrapping to the bottom"
     );
     assert_eq!(
         rt.state.step_master_peek(1).as_deref(),
-        Some("master-event-peek/ev-f2")
+        Some("master-row/env-home/t-f2")
     );
 
     // Stacking Layer 2 on top renders the peeking underlying sheet edge and pops cleanly layer by layer.
@@ -1138,20 +1138,20 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
     let mut rt = sized(state, 1280.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
     let old_pos = rt
-        .find("master-event/seed/env-home/t-old/1")
-        .expect("13h-old seeded card should render");
+        .find("master-row/env-home/t-old")
+        .expect("13h-old seeded row should render");
     let local_turn_pos = rt
         .find("master-turn/local-msg-1")
         .expect("brand-new local HQ turn should render");
     assert!(
         old_pos.1 < local_turn_pos.1,
-        "13h-old finished card (y={}) must sit ABOVE the brand-new HQ chat turn (y={})",
+        "13h-old finished row (y={}) must sit ABOVE the brand-new HQ chat turn (y={})",
         old_pos.1,
         local_turn_pos.1
     );
     assert!(
-        rt.find("master-since-div/tail").is_none(),
-        "No SINCE THEN divider should appear when nothing happened after the newest turn"
+        rt.find("master-band/tail").is_none(),
+        "No trailing band header should appear when nothing happened after the newest turn"
     );
 
     // 2. Multi-turn server timeline + events before Turn 1, between Turn 1 & Turn 2, and after Turn 2.
@@ -1220,17 +1220,26 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
     settle_frames(&mut rt, 2);
 
     assert!(rt.duplicate_keys().is_empty());
-    let y_old = rt.find("master-event/seed/env-home/t-old/1").expect("old card").1;
+    let y_old = rt.find("master-row/env-home/t-old").expect("old row").1;
     let y_t1 = rt.find("master-turn/u-turn-1").expect("turn 1").1;
-    let y_since_1 = rt.find("master-since-div/u-turn-1").expect("since turn 1").1;
-    let y_mid = rt.find("master-event/ev-mid").expect("mid card").1;
+    assert!(
+        rt.find("master-turn-fold/u-turn-1").is_some(),
+        "Older HQ turn must fold automatically while the latest turn stays full"
+    );
+    let y_band_1 = rt.find("master-band/u-turn-1").expect("band after turn 1").1;
+    let y_mid = rt.find("master-row/env-home/t-mid").expect("mid row").1;
     let y_t2 = rt.find("master-turn/u-turn-2").expect("turn 2").1;
-    let y_since_2 = rt.find("master-since-div/tail").expect("since turn 2").1;
-    let y_new = rt.find("master-event/ev-new").expect("new card").1;
+    let y_band_2 = rt.find("master-band/tail").expect("band after turn 2").1;
+    let y_new = rt.find("master-row/env-home/t-new").expect("new row").1;
 
     assert!(
-        y_old < y_t1 && y_t1 < y_since_1 && y_since_1 < y_mid && y_mid < y_t2 && y_t2 < y_since_2 && y_since_2 < y_new,
-        "Expected strictly chronological order old({y_old}) < t1({y_t1}) < since1({y_since_1}) < mid({y_mid}) < t2({y_t2}) < since2({y_since_2}) < new({y_new})"
+        y_old < y_t1
+            && y_t1 < y_band_1
+            && y_band_1 < y_mid
+            && y_mid < y_t2
+            && y_t2 < y_band_2
+            && y_band_2 < y_new,
+        "Expected strictly chronological order old({y_old}) < t1({y_t1}) < b1({y_band_1}) < mid({y_mid}) < t2({y_t2}) < b2({y_band_2}) < new({y_new})"
     );
 }
 
@@ -1747,26 +1756,17 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
     assert!(rt.duplicate_keys().is_empty());
 
     // Unlinked #2260 never renders.
-    assert!(rt.find("master-event/ev-orphan-2260").is_none());
-    // 5 ReadyToMerge PRs folded into 1 quiet strip, NOT individual EventCards.
-    for num in 249..=253u64 {
-        assert!(
-            rt.find(&format!("master-event/ev-ready-{num}")).is_none(),
-            "ReadyToMerge PR #{num} must fold into the quiet strip, not render a full card"
-        );
-    }
-    assert!(rt.find("master-quiet-toggle/tail/q0").is_some());
-    assert!(rt.find("master-quiet-dismiss/tail/q0").is_some());
-    assert!(rt.find("master-header-clear").is_some());
+    assert!(rt.find("master-row/env-home/pr:acme/infra-ops:2260").is_none());
+    // All 7 PR events on `t-review` (5 ReadyToMerge + 2 ChecksFailed) consolidate into ONE Decide
+    // row with clickable worst-first alert pills AND one grouped `#249–#253 ready` pill.
+    assert!(rt.find("master-row/env-home/t-review").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-review/254").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-review/255").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-review").is_some());
+    assert!(rt.find("master-row-cta/env-home/t-review").is_some());
 
-    // 2 ChecksFailed PRs coalesced into ONE card (anchored on newest `ev-ci-255`) with both chips.
-    assert!(rt.find("master-event/ev-ci-254").is_none());
-    assert!(rt.find("master-event/ev-ci-255").is_some());
-    assert!(rt.find("master-event-pr/ev-ci-255/254").is_some());
-    assert!(rt.find("master-event-pr/ev-ci-255/255").is_some());
-
-    // Clicking a coalesced PR chip navigates directly to that PR in the PRs tab.
-    rt.click("master-event-pr/ev-ci-255/254");
+    // Clicking an inline PR alert pill navigates directly to that PR in the PRs tab.
+    rt.click("master-row-pr/env-home/t-review/254");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
     assert!(
@@ -1774,17 +1774,13 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#254")),
-        "Clicking PR #254 chip must open PR #254"
+        "Clicking PR #254 pill must open PR #254"
     );
 
-    // Expanding the quiet strip exposes Open PR buttons; clicking Open PR navigates to PRs tab.
+    // Clicking the grouped ready-to-merge PR pill opens the first ready PR (#249).
     rt.state.switch_tab(WorkspaceTab::Master);
     settle_frames(&mut rt, 2);
-    rt.click("master-quiet-toggle/tail/q0");
-    settle_frames(&mut rt, 2);
-    assert!(rt.find("master-quiet-open-pr/tail/q0/ev-ready-249").is_some());
-    assert!(rt.duplicate_keys().is_empty());
-    rt.click("master-quiet-open-pr/tail/q0/ev-ready-249");
+    rt.click("master-row-pr-ready/env-home/t-review");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
     assert!(
@@ -1792,24 +1788,28 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#249")),
-        "Clicking Open PR in quiet strip must open PR #249"
+        "Clicking grouped ready PR pill must open PR #249"
     );
 
-    // Return to HQ; verify per-card dismiss hides card WITHOUT settling the underlying thread.
+    // Return to HQ; hovering `t-fin` reveals its hover dock and Hide (`×`) hides it WITHOUT
+    // settling the underlying thread.
     rt.state.switch_tab(WorkspaceTab::Master);
+    rt.state
+        .set_master_hovered_row(Some(("env-home".to_owned(), "t-fin".to_owned())));
     settle_frames(&mut rt, 2);
-    rt.click("master-event-dismiss/ev-fin-1");
+    rt.click("master-row-hide/env-home/t-fin");
     settle_frames(&mut rt, 2);
-    assert!(rt.find("master-event/ev-fin-1").is_none());
+    assert!(rt.find("master-row/env-home/t-fin").is_none());
     assert!(
         !rt.state
             .thread_by_id("t-fin")
             .expect("t-fin exists")
             .is_settled(),
-        "Dismissing an HQ card must NOT settle the underlying thread"
+        "Hiding an HQ row must NOT settle the underlying thread"
     );
 
-    // Stale ChecksFailed PRs auto-vanish when live PR checks flip back to passing.
+    // Stale ChecksFailed PRs auto-vanish when live PR checks flip back to passing, while the
+    // ready-to-merge PRs stay calmly attached to `t-review`.
     for pr in rt.state.pull_requests.iter_mut() {
         if pr.number == 254 || pr.number == 255 {
             pr.checks_state = Some("passing".to_owned());
@@ -1818,22 +1818,13 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
     rt.state.master_feed.bump();
     settle_frames(&mut rt, 2);
     assert!(
-        rt.find("master-event/ev-ci-255").is_none(),
-        "Once CI recovers, stale ChecksFailed PR card must auto-clear"
+        rt.find("master-row-pr/env-home/t-review/254").is_none()
+            && rt.find("master-row-pr/env-home/t-review/255").is_none(),
+        "Once CI recovers, stale ChecksFailed PR pills must auto-clear"
     );
-
-    // Clicking Clear sweeps remaining quiet strip without settling threads, then hides Clear.
-    assert!(rt.find("master-header-clear").is_some());
-    rt.click("master-header-clear");
-    settle_frames(&mut rt, 2);
-    assert!(rt.find("master-quiet-toggle/tail/q0").is_none());
-    assert!(rt.find("master-header-clear").is_none());
     assert!(
-        !rt.state
-            .thread_by_id("t-review")
-            .expect("t-review exists")
-            .is_settled(),
-        "Clear must never settle underlying threads"
+        rt.find("master-row-pr-ready/env-home/t-review").is_some(),
+        "Ready-to-merge PRs remain visible inline on the owning thread row"
     );
     assert!(rt.duplicate_keys().is_empty());
 }
@@ -1883,19 +1874,23 @@ fn settling_selected_thread_from_hq_stays_on_hq() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("t-one"));
 
-    // 1. Clicking ✓ Settle on an HQ card whose thread happens to be `selected_thread` must stay on HQ.
-    rt.click("master-event-settle/ev-t-one");
+    // 1. Clicking ✓ Settle on an HQ row (revealed via hover dock) whose thread happens to be
+    //    `selected_thread` must stay on HQ.
+    rt.state
+        .set_master_hovered_row(Some(("env-home".to_owned(), "t-one".to_owned())));
+    settle_frames(&mut rt, 2);
+    rt.click("master-row-settle/env-home/t-one");
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.active_tab,
         WorkspaceTab::Master,
-        "Clicking Settle on an HQ card must NOT jump out of HQ into another thread"
+        "Clicking Settle on an HQ row must NOT jump out of HQ into another thread"
     );
     assert!(rt.state.thread_by_id("t-one").expect("t-one").is_settled());
 
     // 2. Peeking t-two in the HQ Slide-Over Sheet sets `selected_thread = Some("t-two")`;
     //    clicking ✓ Settle & Next must settle t-two and stay on HQ (advancing the sheet to t-three).
-    rt.click("master-event-peek/ev-t-two");
+    rt.click("master-row-peek/env-home/t-two");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("t-two"));
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
@@ -1958,5 +1953,307 @@ fn provide_secret_in_hq_expands_native_slide_over_sheet() {
         rt.find("secret-input/sec-hq-1").is_some(),
         "Expanded Slide-Over Sheet must render the native secret input directly"
     );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-quote".to_owned(),
+        title: "quote-engine".to_owned(),
+        workspace_root: "/tmp/quote".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-orders".to_owned(),
+        title: "orders-api".to_owned(),
+        workspace_root: "/tmp/orders".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. ClickHouse thread: 1 Finished + 3 ReadyToMerge PRs + 1 ChangesRequested PR -> ONE Decide row.
+    let mut t_ch = test_thread("t-ch", "proj-quote", "ClickHouse resource usage");
+    t_ch.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    for num in [261u64, 262, 263, 264] {
+        t_ch.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/quote-engine".to_owned(),
+            number: num,
+            url: format!("https://github.com/acme/quote-engine/pull/{num}"),
+            ..Default::default()
+        });
+    }
+    for num in [261u64, 262, 263, 264] {
+        state.pull_requests.push(PullRequestEntry {
+            repository: "acme/quote-engine".to_owned(),
+            number: num,
+            title: format!("PR #{num}"),
+            state: "open".to_owned(),
+            is_draft: false,
+            checks_state: Some("passing".to_owned()),
+            review_decision: Some(if num == 263 {
+                "changes-requested".to_owned()
+            } else {
+                "approved".to_owned()
+            }),
+            ..Default::default()
+        });
+    }
+
+    // 2. Unread thread with 1 open PR (#516) in another repo (`orders-api`) so By-repo toggle appears.
+    let mut t_swap = test_thread("t-swap", "proj-orders", "Priority fee query failures");
+    t_swap.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+
+    // 3. Running thread with a stale Finished entry: must live ONLY in LIVE strip, NOT feed.
+    let mut t_live = test_thread("t-live", "proj-orders", "Index worker status");
+    t_live.status = "running".to_owned();
+    t_live.latest_run_started_at = Some("2026-12-30T05:08:00Z".to_owned().into());
+    t_live.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+
+    state.threads.push(t_ch);
+    state.threads.push(t_swap);
+    state.threads.push(t_live);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-ch-fin".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-ch".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-ch".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    for (idx, num) in [261u64, 262, 263, 264].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-ch-pr-{num}"),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-ch".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/quote-engine".to_owned(),
+                number: num,
+                change: if num == 263 {
+                    PrFlipKind::ChangesRequested
+                } else {
+                    PrFlipKind::ReadyToMerge
+                },
+            },
+            happened_ms: now_ms + (idx as i64 + 1) * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-swap-fin".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-swap".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-swap".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms + 10_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-live-old".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-live".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-live-old".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms + 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Projection collapses ClickHouse into 1 Decide row, suppresses running `t-live` into LIVE.
+    let proj = rt.state.project_hq_stream();
+    assert_eq!(proj.live.len(), 1);
+    assert_eq!(proj.live[0].thread_id, "t-live");
+    assert_eq!(proj.bands.len(), 1);
+    assert_eq!(proj.bands[0].rows.len(), 2);
+    assert_eq!(proj.bands[0].rows[0].thread_id, "t-ch");
+    assert_eq!(proj.bands[0].rows[0].level, HqRowLevel::Decide);
+    assert_eq!(
+        proj.bands[0].rows[0].decide_reason,
+        Some(HqDecideReason::ChangesRequested)
+    );
+    assert_eq!(proj.bands[0].rows[1].thread_id, "t-swap");
+    assert_eq!(proj.bands[0].rows[1].level, HqRowLevel::Unread);
+
+    assert!(rt.find("master-live-chip/env-home/t-live").is_some());
+    assert!(rt.find("master-row/env-home/t-live").is_none());
+    assert!(rt.find("master-row-pr/env-home/t-ch/263").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-ch").is_some());
+    assert!(rt.find("master-row-cta/env-home/t-ch").is_some());
+    assert!(rt.find("master-band-mode-repo").is_some());
+    assert!(
+        rt.find("master-clear-read/tail").is_none(),
+        "No Clear read button while 0 rows are read"
+    );
+
+    // Toggle `By repo` mode and confirm repo subheaders render cleanly.
+    rt.click("master-band-mode-repo");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-repo/tail/quote-engine").is_some());
+    assert!(rt.find("master-repo/tail/orders-api").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+    rt.click("master-band-mode-feed");
+    settle_frames(&mut rt, 2);
+
+    // Peeking `t-swap` marks it visited -> demotes to Read -> exposes `Clear 1 read`.
+    rt.click("master-row-peek/env-home/t-swap");
+    settle_frames(&mut rt, 2);
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
+    let proj_after_peek = rt.state.project_hq_stream();
+    let swap_row = proj_after_peek.bands[0]
+        .rows
+        .iter()
+        .find(|r| r.thread_id == "t-swap")
+        .expect("t-swap row");
+    assert_eq!(swap_row.level, HqRowLevel::Read);
+    assert!(rt.find("master-clear-read/tail").is_some());
+
+    // Scoped `Clear 1 read` hides ONLY read `t-swap`, leaving Decide `t-ch` untouched, with Undo.
+    rt.click("master-clear-read/tail");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row/env-home/t-swap").is_none());
+    assert!(
+        rt.find("master-row/env-home/t-ch").is_some(),
+        "Clear read must NEVER hide Decide or Unread rows"
+    );
+    assert!(rt.find("master-undo-clear-read").is_some());
+    rt.click("master-undo-clear-read");
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-row/env-home/t-swap").is_some(),
+        "Undo clear must restore the cleared read row"
+    );
+
+    // When `t-live` finishes running, it leaves LIVE and returns to the feed.
+    rt.state
+        .thread_by_id_mut("t-live")
+        .expect("t-live")
+        .status = "ready".to_owned();
+    rt.state.master_feed.bump();
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-live-chip/env-home/t-live").is_none());
+    assert!(rt.find("master-row/env-home/t-live").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-k1", "proj-t3code", "First triage row");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-k2", "proj-t3code", "Second triage row");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.switch_tab(WorkspaceTab::Master);
+    state.master.input.focused = true;
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-k1", "t-k2"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.state.master.input.focused);
+
+    // 1. Esc from an empty focused HQ composer blurs the composer for keyboard triage.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master.input.focused);
+
+    // 2. `j` focuses row 0 and reveals its inline hover/focus action dock; `j` moves to row 1; `k` back.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k1".to_owned()))
+    );
+    assert!(rt.find("master-row-settle/env-home/t-k1").is_some());
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
+
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k1".to_owned()))
+    );
+
+    // 3. `Enter` peeks focused row in Slide-Over Sheet; `Esc` closes sheet back to base stream.
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-k1"))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 4. `e` settles focused row in place while staying on HQ.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.thread_by_id("t-k1").expect("t-k1").is_settled());
     assert!(rt.duplicate_keys().is_empty());
 }

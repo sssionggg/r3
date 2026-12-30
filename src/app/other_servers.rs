@@ -3028,4 +3028,46 @@ impl AppState {
         }
         self.sync_dock_badge();
     }
+
+    /// Marks a thread on another server as visited so peeking it from HQ immediately demotes it
+    /// to read and syncs the visit timestamp to that server.
+    pub fn mark_thread_visited_elsewhere(&mut self, server_id: &str, thread_id: &str) {
+        let now_ms = self.adjusted_epoch_ms();
+        let Some(server) = self.other_servers.get_mut(server_id) else {
+            return;
+        };
+        let tracks_visits = server.tracks_visits();
+        let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
+            return;
+        };
+        let finished_ms = thread
+            .latest_run_completed_at
+            .as_deref()
+            .and_then(crate::protocol::parse_iso8601_utc_ms)
+            .unwrap_or(0);
+        let at = crate::protocol::iso8601_utc_from_epoch_ms(now_ms.max(finished_ms));
+        thread.last_visited_at = Some(Box::<str>::from(at.as_str()));
+        if server.can_organize()
+            && let Some(bridge) = &server.bridge
+        {
+            let command_id = Uuid::new_v4().to_string();
+            let change = ThreadChange::Visit {
+                at: at.clone(),
+                opened: true,
+            };
+            server.sent.insert(command_id.clone(), (thread_id.to_owned(), change.clone()));
+            bridge.send(ClientCommand::ChangeThread {
+                command_id,
+                thread_id: thread_id.to_owned(),
+                change,
+            });
+        }
+        if !tracks_visits {
+            self.persisted
+                .thread_last_visited_at
+                .insert(thread_id.to_owned(), at);
+            self.save_persisted();
+        }
+        self.sync_dock_badge();
+    }
 }
