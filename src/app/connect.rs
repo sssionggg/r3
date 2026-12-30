@@ -956,6 +956,126 @@ impl AppState {
         }
     }
 
+    /// True when the active server connection is offline or reconnecting, including immediately
+    /// when the host OS reports the device went offline while connected to a remote server.
+    pub fn is_connection_offline_or_reconnecting(&self) -> bool {
+        if self.connection.is_offline_or_reconnecting() {
+            return true;
+        }
+        if self.last_network_online == Some(false) {
+            return match &self.connection {
+                ConnectionState::Connected { base_url, .. } => {
+                    self.connected_via_t3_connect
+                        || self.active_ssh_tunnel.is_some()
+                        || !is_loopback_origin(base_url)
+                }
+                _ => false,
+            };
+        }
+        false
+    }
+
+    /// True when the active connection is offline (cold-start `Offline` or the OS reports the
+    /// device is offline on a remote server), as opposed to a brief WebSocket reconnect while
+    /// online where the worker can still deliver or recover messages.
+    pub fn is_connection_offline(&self) -> bool {
+        matches!(self.connection, ConnectionState::Offline { .. })
+            || (self.last_network_online == Some(false)
+                && self.is_connection_offline_or_reconnecting())
+    }
+
+    /// Electron-matching title, diagnosis description, and retry wording for the offline banner.
+    pub fn offline_banner_copy(&self) -> Option<OfflineBannerCopy> {
+        if !self.is_connection_offline_or_reconnecting() {
+            return None;
+        }
+        let host_name = match &self.connection {
+            ConnectionState::Offline { label, .. } if !label.trim().is_empty() => {
+                label.trim().to_owned()
+            }
+            _ if !self.environment.label.trim().is_empty() => {
+                self.environment.label.trim().to_owned()
+            }
+            ConnectionState::Connected { base_url, .. } => {
+                crate::ui::theme::compact_host(base_url).to_owned()
+            }
+            _ => "Server".to_owned(),
+        };
+        if self.last_network_online == Some(false) {
+            return Some(OfflineBannerCopy {
+                title: format!("{host_name} is offline"),
+                description: Some("This device is offline".to_owned()),
+                reconnecting: false,
+            });
+        }
+        match &self.connection {
+            ConnectionState::Offline { detail, .. } => {
+                let clean = crate::protocol::collapse_single_line(detail.trim());
+                let description =
+                    (!clean.is_empty() && !clean.eq_ignore_ascii_case("offline")).then_some(clean);
+                Some(OfflineBannerCopy {
+                    title: format!("{host_name} is offline"),
+                    description,
+                    reconnecting: false,
+                })
+            }
+            ConnectionState::Connected { ws_live: false, .. } => Some(OfflineBannerCopy {
+                title: format!("{host_name} is reconnecting"),
+                description: None,
+                reconnecting: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Disconnects the currently offline/reconnecting server. When it is a remote catalog
+    /// environment, disables just that server (falling back to another live server if any),
+    /// matching Electron's `Disconnect server` action; otherwise disconnects the focused session.
+    pub fn disconnect_active_offline_server(&mut self) {
+        let env_id = self.environment.environment_id.trim().to_owned();
+        let is_remote_catalog = !env_id.is_empty()
+            && self
+                .persisted
+                .environment_catalog
+                .iter()
+                .any(|e| e.environment_id == env_id && !e.is_local);
+        if is_remote_catalog {
+            self.set_catalog_environment_enabled(&env_id, false);
+        } else {
+            self.disconnect_from_server();
+        }
+    }
+
+    /// Whether the composer card stays mounted and editable for drafting (normal operate access,
+    /// or while offline before a read-only denial so users can keep drafting while disconnected).
+    pub fn can_draft_composer(&self) -> bool {
+        if self.can("orchestration:operate") {
+            return true;
+        }
+        matches!(self.connection, ConnectionState::Offline { .. })
+            && !(self.auth_session.authenticated
+                && !self.auth_session.grants_scope("orchestration:operate"))
+    }
+
+    /// Whether the main chat composer is mounted and displays the docked offline banner itself
+    /// (suppressing the duplicate floating toast on Chat).
+    pub fn shows_composer_offline_banner(&self) -> bool {
+        self.is_connection_offline_or_reconnecting()
+            && !self.is_right_panel_maximized()
+            && matches!(
+                self.active_tab,
+                WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files
+            )
+            && !self.needs_connection()
+            && !(self.threads.is_empty()
+                && self.active_thread().is_none()
+                && !self.has_active_project())
+            && !self
+                .active_thread()
+                .is_some_and(crate::protocol::ThreadShell::handoff_closes_composer)
+            && self.can_draft_composer()
+    }
+
     pub fn connect_t3_connect_environment(&mut self, environment_id: String, label: String) {
         if self.is_connecting() || self.cloud_busy {
             return;

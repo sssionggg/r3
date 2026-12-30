@@ -35,11 +35,10 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Placement, Tooltip,
 };
 
-use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
+use crate::app::{ActiveModal, AppState, WorkspaceTab};
 use crate::ui::theme::{
     CONTROL_H_TOOLBAR, ICON_ARROW_LEFT, ICON_ARROW_RIGHT, ICON_CLOSE, ICON_COPY, ICON_DOCK_CARD,
-    ICON_IMAGE, ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip,
-    loading_spinner, status_dot,
+    ICON_IMAGE, ICON_PANEL_BOTTOM, ICON_PLUS, ICON_SEARCH, TabStop as _, icon_tooltip, status_dot,
 };
 
 /// Below this the toolbar's buttons lose their names.
@@ -1073,28 +1072,38 @@ pub(crate) fn mount_floating_toasts(s: &AppState, win_w: f32, k: &Kit, layer: &m
     };
     let mut toasts: Vec<El> = Vec::new();
 
-    if s.connection.is_offline_or_reconnecting() {
-        let host_name = match &s.connection {
-            ConnectionState::Offline { label, .. } if !label.trim().is_empty() => label.clone(),
-            _ if !s.environment.label.trim().is_empty() => s.environment.label.clone(),
-            ConnectionState::Connected { base_url, .. } => {
-                crate::ui::theme::compact_host(base_url).to_owned()
-            }
-            _ => "server".to_owned(),
-        };
-        let offline_msg = if s.last_network_online == Some(false) {
-            format!("Offline — reconnecting to {host_name}…")
+    if !s.shows_composer_offline_banner()
+        && let Some(copy) = s.offline_banner_copy()
+    {
+        let retry_label = if copy.reconnecting {
+            "Retry now"
         } else {
-            format!("Reconnecting to {host_name}…")
+            "Reconnect"
         };
+        let mut copy_col = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(1.0)
+            .child(message(copy.title).truncate());
+        if let Some(desc) = copy.description {
+            copy_col = copy_col.child(
+                text(desc)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(theme::meta_font(k))
+                    .color(c.text_muted)
+                    .truncate(),
+            );
+        }
         toasts.push(
             floating_toast("banner-offline", c.warning.border.alpha(0.75))
                 .w_full()
                 .gap(8.0)
-                .child(loading_spinner(13.0, c.warning.fg))
-                .child(message(offline_msg).grow(1.0).truncate())
+                .child(icon(&theme::ICON_WIFI_OFF, 14.0).color(c.icon_muted).shrink_by(0.0))
+                .child(copy_col)
                 .child(
-                    Button::new("Reconnect")
+                    Button::new(retry_label)
                         .control_size(ControlSize::Small)
                         .variant(ButtonVariant::Outline)
                         .on_press(|s: &mut AppState| s.reconnect_now())

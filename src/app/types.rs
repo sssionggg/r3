@@ -817,6 +817,15 @@ impl ConnectionState {
     }
 }
 
+/// Copy for Electron's offline / reconnecting banner shown docked above the composer (or as a
+/// floating toast on non-Chat tabs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfflineBannerCopy {
+    pub title: String,
+    pub description: Option<String>,
+    pub reconnecting: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerAttachmentStatus {
     /// Kept from an earlier session, and to be uploaded once the server can be reached.
