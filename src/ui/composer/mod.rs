@@ -3,7 +3,10 @@
 mod model_picker;
 mod popovers;
 
-pub use model_picker::{handle_model_picker_shortcut, side_chat_model_picker_popover};
+pub use model_picker::{
+    handle_model_picker_shortcut, master_new_work_model_picker_popover,
+    side_chat_model_picker_popover,
+};
 pub(crate) use popovers::render_run_stop;
 
 pub(super) use model_picker::*;
@@ -401,8 +404,14 @@ pub(crate) fn render_attachment_chip(
         c.border_weak
     };
 
-    let show_thumb_tile =
-        popout.is_none() || popout == Some(crate::app::MASTER_ATTACHMENT_TARGET);
+    let show_thumb_tile = popout.is_none()
+        || matches!(
+            popout,
+            Some(
+                crate::app::MASTER_ATTACHMENT_TARGET
+                    | crate::app::MASTER_NEW_WORK_ATTACHMENT_TARGET
+            )
+        );
     if show_thumb_tile && att.is_image()
         && let Some(img) = att.preview.as_ref()
     {
@@ -876,8 +885,11 @@ fn render_offline_composer_banner(
 
 pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El {
     let c = &k.c;
-    let synthetic_master =
-        (side == Some(crate::app::MASTER_MODEL_TARGET)).then(|| s.master_synthetic_shell());
+    let synthetic_master = match side {
+        Some(crate::app::MASTER_MODEL_TARGET) => Some(s.master_synthetic_shell()),
+        Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET) => Some(s.master_new_work_synthetic_shell()),
+        _ => None,
+    };
     let active = synthetic_master.as_ref().or_else(|| match side {
         Some(id) => s.thread_by_id(id),
         None => s.active_thread(),
@@ -898,11 +910,11 @@ pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &
         |id| format!("side-chat-model-trigger/{id}"),
     );
     let target = side.map(str::to_owned);
-    let option_descriptors = s.model_option_descriptors_for_thread(active);
+    let option_descriptors = s.model_option_descriptors_for_target(side, active);
     let dark = is_dark(k);
     let selection = &thread.model_selection;
     let active_prov_label = selection.provider_label();
-    let active_model_display = s.model_name(selection);
+    let active_model_display = s.model_name_for_target(side, selection);
 
     let effort_suffix: Option<String> = option_descriptors
         .iter()
@@ -933,7 +945,9 @@ pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &
         model_help.push_str(effort);
     }
 
-    let problem = s.provider_of(selection).and_then(|p| p.picker_problem());
+    let problem = s
+        .provider_of_for_target(side, selection)
+        .and_then(|p| p.picker_problem());
     let mut spoken = format!("Model and settings, {active_model_display}");
     if let Some((health, why)) = &problem {
         spoken.push_str(&format!(", {}", health.label()));
@@ -1040,7 +1054,10 @@ pub(crate) fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 if let Some(id) = target.as_deref() {
                     s.toggle_thread_interaction_mode(id);
-                    if s.is_master_model_picker_target(id) {
+                    if id == crate::app::MASTER_NEW_WORK_MODEL_TARGET {
+                        s.master_feed.new_work.input.focused = true;
+                        tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                    } else if s.is_master_model_picker_target(id) {
                         s.master.input.focused = true;
                         tx.focus(s.master_input_key_for(tx), false);
                     } else {

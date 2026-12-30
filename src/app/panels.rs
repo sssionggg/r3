@@ -542,7 +542,12 @@ impl AppState {
                 tx.scroll_into_view(&focus_key);
             } else if matches!(
                 focus_key.as_str(),
-                super::MASTER_INPUT_KEY | "master-sheet-reply-input" | "composer-input"
+                super::MASTER_INPUT_KEY
+                    | super::MASTER_NEW_WORK_INPUT_KEY
+                    | "master-launch-base-search"
+                    | "sc-model-picker-search"
+                    | "master-sheet-reply-input"
+                    | "composer-input"
             ) {
                 tx.focus_when_shown(&focus_key, false);
             } else {

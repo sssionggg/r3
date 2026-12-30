@@ -798,10 +798,7 @@ pub(crate) fn master_composer_area(
         crate::app::MasterComposerMode::ReplyThread(target) => {
             format!("Reply directly to {}…", target.title)
         }
-        crate::app::MasterComposerMode::NewWork(_) => {
-            "New work thread prompt… (↩ background, ⌘↩ open)".to_owned()
-        }
-        crate::app::MasterComposerMode::Master => {
+        crate::app::MasterComposerMode::Master | crate::app::MasterComposerMode::NewWork(_) => {
             if plan_mode {
                 "Describe what you want to plan…".to_owned()
             } else {

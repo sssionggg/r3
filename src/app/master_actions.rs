@@ -446,7 +446,18 @@ impl AppState {
         }
 
         let projects = self.projects_in_env(&target_env);
-        let project = if let Some(pid) = draft.project_id.as_deref() {
+        let project = if draft.no_project {
+            draft
+                .project_id
+                .as_deref()
+                .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+                .or_else(|| {
+                    projects.iter().find(|p| {
+                        p.archived_at.is_none() && self.is_project_scratch_in_env(&target_env, p)
+                    })
+                })
+                .cloned()
+        } else if let Some(pid) = draft.project_id.as_deref() {
             projects
                 .iter()
                 .find(|p| p.id == pid && p.archived_at.is_none())
@@ -454,11 +465,19 @@ impl AppState {
         } else {
             projects
                 .iter()
-                .find(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
+                .find(|p| {
+                    p.archived_at.is_none() && !self.is_project_scratch_in_env(&target_env, p)
+                })
                 .cloned()
         };
         let Some(project) = project else {
-            self.set_error_banner("Select or add an active project on that server before launching work.");
+            if draft.no_project {
+                self.set_notice_banner("Preparing scratch workspace on that server…");
+            } else {
+                self.set_error_banner(
+                    "Select or add an active project on that server before launching work.",
+                );
+            }
             return false;
         };
 
@@ -469,13 +488,22 @@ impl AppState {
             .collect();
 
         let is_focused = norm_env_id(&self.environment.environment_id) == target_env;
-        let use_worktree = draft.use_worktree && !self.is_project_scratch(&project);
+        let use_worktree =
+            draft.use_worktree && !draft.no_project && !self.is_project_scratch_in_env(&target_env, &project);
         let base_ref = if use_worktree {
             draft.base_ref.clone().or_else(|| {
                 if is_focused {
                     Some(self.resolve_worktree_base_ref(&project.id, None, None))
                 } else {
-                    Some("HEAD".to_owned())
+                    let cached = self
+                        .other_servers
+                        .get(&target_env)
+                        .and_then(|o| o.live.project_default_branches.get(&project.id))
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some(cached.unwrap_or_else(|| "HEAD".to_owned()))
                 }
             })
         } else {
@@ -486,6 +514,11 @@ impl AppState {
             .clone()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.new_thread_runtime_mode.clone());
+        let interaction_mode = draft
+            .interaction_mode
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
         let title_seed = derive_title_seed(&prompt, &attachments, 60)
             .unwrap_or_else(|| "New thread".to_owned());
 
@@ -497,7 +530,9 @@ impl AppState {
                     .model_selection
                     .clone()
                     .filter(|m| !m.model.trim().is_empty())
-                    .unwrap_or_else(|| self.master_model_selection()),
+                    .unwrap_or_else(|| {
+                        self.preferred_new_thread_model_in_env(&target_env, Some(&project))
+                    }),
             ]
         };
 
@@ -526,7 +561,7 @@ impl AppState {
                     generate_title: true,
                     model_selection: ms,
                     runtime_mode: runtime_mode.clone(),
-                    interaction_mode: "default".to_owned(),
+                    interaction_mode: interaction_mode.clone(),
                     use_worktree,
                     worktree_base_ref: base_ref.clone(),
                     branch: None,
@@ -553,7 +588,7 @@ impl AppState {
                     title: title_seed.clone(),
                     model_selection: Box::new(ms.clone()),
                     runtime_mode: runtime_mode.clone(),
-                    interaction_mode: "default".to_owned(),
+                    interaction_mode: interaction_mode.clone(),
                     group: group.clone().map(Box::new),
                     status: "starting".to_owned(),
                     item_count: 1,
@@ -597,7 +632,7 @@ impl AppState {
                         generate_title: true,
                         model_selection: ms,
                         runtime_mode: runtime_mode.clone(),
-                        interaction_mode: "default".to_owned(),
+                        interaction_mode: interaction_mode.clone(),
                         use_worktree,
                         worktree_base_ref: base_ref.clone(),
                         group: group.clone(),

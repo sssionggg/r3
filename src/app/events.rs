@@ -1427,6 +1427,14 @@ impl AppState {
                 });
             }
             ClientEvent::ScratchProjectResolved { request_id, result } => {
+                let focused_env = self.environment.environment_id.clone();
+                if self.handle_master_new_work_scratch_resolved(
+                    &focused_env,
+                    &request_id,
+                    result.as_deref().map_err(String::as_str),
+                ) {
+                    return;
+                }
                 if self.handle_master_scratch_resolved(
                     &request_id,
                     result.as_deref().map_err(String::as_str),
@@ -3242,6 +3250,8 @@ impl AppState {
             }
             ClientEvent::VcsRefsLoaded { cwd, refs } => {
                 self.remember_project_default_branch_from_refs(&cwd, &refs);
+                let focused_env = self.environment.environment_id.clone();
+                self.record_vcs_refs_for_env(&focused_env, &cwd, &refs);
                 if self.active_workspace_cwd().as_deref() == Some(cwd.as_str()) {
                     self.vcs_refs = refs;
                 }

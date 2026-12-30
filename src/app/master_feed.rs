@@ -6,6 +6,7 @@
 //! local journal (`master-stream.json`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,11 +14,13 @@ use uuid::Uuid;
 
 use super::attention::AttentionItem;
 use super::work_news::{EnvThreadKey, Why};
-use super::{ActiveModal, AppState, Reach, WorkspaceTab};
+use super::{
+    ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
+};
 use crate::client::ClientCommand;
 use crate::protocol::{
-    ModelSelection, PullRequestEntry, ThreadShell, TimelineItem, is_runtime_request_pending,
-    parse_iso8601_utc_ms, single_line_title,
+    ChatAttachmentSummary, ModelSelection, ProjectShell, PullRequestEntry, ThreadShell,
+    TimelineItem, VcsRef, is_runtime_request_pending, parse_iso8601_utc_ms, single_line_title,
 };
 use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
@@ -260,16 +263,66 @@ pub struct MasterStreamRef {
     pub happened_ms: i64,
 }
 
-/// Configuration for deterministic 0-token thread launches via the on-demand `+ New work` bar.
+/// Configuration for deterministic 0-token thread launches via Hub's `+ New work` popup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MasterLaunchDraft {
     pub env_id: Option<String>,
     pub project_id: Option<String>,
+    pub no_project: bool,
     pub use_worktree: bool,
     pub base_ref: Option<String>,
     pub model_selection: Option<ModelSelection>,
     pub runtime_mode: Option<String>,
+    pub interaction_mode: Option<String>,
     pub batch_models: Vec<ModelSelection>,
+}
+
+/// Dedicated composer & popover state for Hub's draft-hero-style `+ New work` popup so opening
+/// New Work never clobbers an in-progress Hub prompt or Hub's own model/Plan settings.
+pub struct MasterNewWorkPopupState {
+    pub input: rune::TextEdit,
+    pub attachments: Vec<ComposerAttachment>,
+    pub drop_hover: bool,
+    pub in_popout: bool,
+    pub project_menu_open: bool,
+    pub base_menu_open: bool,
+    pub base_search: rune::TextEdit,
+    pub base_cursor: usize,
+    pub env_menu_open: bool,
+    pub pending_scratch_req: Option<(String, String)>,
+    pub vcs_refs: HashMap<(String, String), Vec<VcsRef>>,
+}
+
+impl Default for MasterNewWorkPopupState {
+    fn default() -> Self {
+        Self {
+            input: crate::composer_md::new_edit(""),
+            attachments: Vec::new(),
+            drop_hover: false,
+            in_popout: false,
+            project_menu_open: false,
+            base_menu_open: false,
+            base_search: rune::TextEdit::new(""),
+            base_cursor: 0,
+            env_menu_open: false,
+            pending_scratch_req: None,
+            vcs_refs: HashMap::new(),
+        }
+    }
+}
+
+impl MasterNewWorkPopupState {
+    pub fn close_submenus(&mut self) {
+        self.project_menu_open = false;
+        self.base_menu_open = false;
+        self.base_search = rune::TextEdit::new("");
+        self.base_cursor = 0;
+        self.env_menu_open = false;
+    }
+
+    pub fn has_open_submenu(&self) -> bool {
+        self.project_menu_open || self.base_menu_open || self.env_menu_open
+    }
 }
 
 /// Target for direct 0-token reply/steer to any work thread on any connected server.
@@ -596,6 +649,7 @@ pub struct MasterFeedState {
     /// Fallback edit buffer used only if a deferred text-edit callback fires after the sheet pops.
     fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
+    pub new_work: MasterNewWorkPopupState,
     pub working_popover_open: bool,
     /// Open native snooze preset menu anchored to a Hub row or sheet `(env_id, thread_id)`.
     pub snooze_menu_target: Option<(String, String)>,
@@ -675,6 +729,7 @@ impl Default for MasterFeedState {
             sheet_details_open: true,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
+            new_work: MasterNewWorkPopupState::default(),
             working_popover_open: false,
             snooze_menu_target: None,
             pr_picker: None,
@@ -849,6 +904,7 @@ impl MasterFeedState {
         self.popout_nav_index = 0;
         self.popout_nav_suppress_record = false;
         self.composer_mode = MasterComposerMode::Master;
+        self.new_work = MasterNewWorkPopupState::default();
         self.dirty = false;
         self.bump();
     }
@@ -865,6 +921,15 @@ impl MasterFeedState {
         self.prefetch_in_flight.retain(|(e, _)| e != &env);
         self.prefetch_retries.retain(|(e, _), _| e != &env);
         self.attachment_envs.retain(|_, e| e != &env);
+        self.new_work.vcs_refs.retain(|(e, _), _| e != &env);
+        if self
+            .new_work
+            .pending_scratch_req
+            .as_ref()
+            .is_some_and(|(e, _)| e == &env)
+        {
+            self.new_work.pending_scratch_req = None;
+        }
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
         self.frozen_visible_refs = None;
         if self
@@ -912,6 +977,8 @@ impl MasterFeedState {
                 if d.env_id.as_deref().map(norm_env_id).as_deref() == Some(env.as_str()) =>
             {
                 self.composer_mode = MasterComposerMode::Master;
+                self.new_work.close_submenus();
+                self.new_work.input.focused = false;
             }
             _ => {}
         }
@@ -4076,7 +4143,16 @@ impl AppState {
                 self.composer.focused = false;
                 self.pending_focus_composer = false;
                 self.pending_focus_composer_passes = 0;
-                if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open() {
+                if matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_)) {
+                    self.master.input.focused = false;
+                    self.master_feed.new_work.input.focused = true;
+                    if !self.master_feed.new_work.in_popout
+                        && (self.is_master_page_active() || self.is_master_chatbox_visible())
+                    {
+                        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+                    }
+                } else if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open()
+                {
                     // Preserve `j`/`k` keyboard triage mode across sheet dismissal: keep the Hub
                     // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
                     // driving triage instead of typing into the input box.
@@ -4100,14 +4176,18 @@ impl AppState {
     pub fn focus_active_master_composer_in_window(&mut self, tx: &mut rune::Tx) {
         self.focus_active_master_composer();
         if super::in_popout_window(tx) {
-            let key = match self.master_feed.sheet_stack.last() {
-                Some(layer) => match &layer.kind {
-                    MasterSheetKind::Thread {
-                        show_diff: false, ..
-                    } => Some("master-sheet-reply-input"),
-                    _ => None,
-                },
-                None => Some(super::MASTER_POPOUT_INPUT_KEY),
+            let key = if self.is_master_new_work_popup_visible(true) {
+                Some(super::MASTER_NEW_WORK_INPUT_KEY)
+            } else {
+                match self.master_feed.sheet_stack.last() {
+                    Some(layer) => match &layer.kind {
+                        MasterSheetKind::Thread {
+                            show_diff: false, ..
+                        } => Some("master-sheet-reply-input"),
+                        _ => None,
+                    },
+                    None => Some(super::MASTER_POPOUT_INPUT_KEY),
+                }
             };
             if let Some(k) = key {
                 tx.focus_when_shown(k, false);
@@ -4115,16 +4195,17 @@ impl AppState {
                 tx.blur();
             }
         } else {
-            let keep_unfocused = (self.master_feed.sheet_stack.is_empty()
-                && self.master_feed.focused_row_key.is_some())
-                || matches!(
-                    self.master_feed.sheet_stack.last().map(|l| &l.kind),
-                    Some(
-                        MasterSheetKind::PullRequest { .. }
-                            | MasterSheetKind::Recap
-                            | MasterSheetKind::Thread { show_diff: true, .. }
-                    )
-                );
+            let keep_unfocused = !self.is_master_new_work_active()
+                && ((self.master_feed.sheet_stack.is_empty()
+                    && self.master_feed.focused_row_key.is_some())
+                    || matches!(
+                        self.master_feed.sheet_stack.last().map(|l| &l.kind),
+                        Some(
+                            MasterSheetKind::PullRequest { .. }
+                                | MasterSheetKind::Recap
+                                | MasterSheetKind::Thread { show_diff: true, .. }
+                        )
+                    ));
             if keep_unfocused {
                 tx.blur();
             }
@@ -4770,8 +4851,14 @@ impl AppState {
         self.snooze_and_advance_master_sheet(env_id, thread_id, until, label)
     }
 
-    /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
+    /// Enters Hub's draft-hero-style `+ New work` popup mode (0 Master tokens).
     pub fn enter_master_new_work_mode(&mut self) {
+        self.enter_master_new_work_mode_in(false);
+    }
+
+    /// Enters Hub's draft-hero-style `+ New work` popup mode targeting either the main window or
+    /// the detached Hub HUD popout window (`in_popout = true`).
+    pub fn enter_master_new_work_mode_in(&mut self, in_popout: bool) {
         self.clear_active_tooltip();
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
@@ -4782,7 +4869,7 @@ impl AppState {
         self.model_picker_open = false;
         self.model_picker_search.focused = false;
         self.model_picker_permissions_open = false;
-        if self.is_master_model_picker_open() {
+        if self.is_master_model_picker_open() || self.is_master_new_work_model_picker_open() {
             self.side_chat_model_picker_thread = None;
         }
         self.end_rename_thread();
@@ -4790,37 +4877,1041 @@ impl AppState {
         self.search_history_open = false;
         self.close_all_master_sheets();
         self.composer.focused = false;
+        self.master.input.focused = false;
+        self.master_feed.new_work.close_submenus();
+        self.master_feed.new_work.in_popout = in_popout;
+
         let tagged = self.master.attached_projects.first().cloned();
         let env_id = tagged
             .as_ref()
             .map(|(e, _, _)| norm_env_id(e))
             .unwrap_or_else(|| self.home_master_env_id());
-        let default_proj = tagged
-            .map(|(_, pid, _)| pid)
-            .or_else(|| {
-                self.projects_in_env(&env_id)
-                    .into_iter()
-                    .find(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
-                    .map(|p| p.id.clone())
-            });
+        let default_proj = tagged.map(|(_, pid, _)| pid).or_else(|| {
+            self.projects_in_env(&env_id)
+                .into_iter()
+                .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&env_id, p))
+                .map(|p| p.id)
+        });
+        let no_project =
+            default_proj.is_none() && self.scratch_workspace_root_in_env(&env_id).is_some();
+        let proj_obj = default_proj.as_deref().and_then(|pid| {
+            self.projects_in_env(&env_id)
+                .into_iter()
+                .find(|p| p.id == pid && p.archived_at.is_none())
+        });
+        let default_model = self.preferred_new_thread_model_in_env(&env_id, proj_obj.as_ref());
+
         let draft = match &self.master_feed.composer_mode {
             MasterComposerMode::NewWork(existing) => existing.clone(),
             _ => MasterLaunchDraft {
                 env_id: Some(env_id),
                 project_id: default_proj,
-                use_worktree: self.new_thread_worktree,
+                no_project,
+                use_worktree: !no_project && self.new_thread_worktree,
                 base_ref: None,
-                model_selection: self.master.pending_model_selection.clone(),
+                model_selection: Some(default_model),
                 runtime_mode: Some(self.new_thread_runtime_mode.clone()),
+                interaction_mode: Some("default".to_owned()),
                 batch_models: Vec::new(),
             },
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
-        self.master.input.focused = true;
-        if self.is_master_page_active() {
-            self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+        self.master_feed.new_work.input.focused = true;
+        if !in_popout && (self.is_master_page_active() || self.is_master_chatbox_visible()) {
+            self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+        }
+        self.ensure_master_new_work_vcs_refs();
+        self.master_feed.bump();
+    }
+
+    pub fn is_master_new_work_active(&self) -> bool {
+        matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_))
+    }
+
+    pub fn is_master_new_work_popup_visible(&self, in_popout: bool) -> bool {
+        self.is_master_new_work_active()
+            && self.master_feed.new_work.in_popout == in_popout
+            && (in_popout || self.is_master_page_active() || self.is_master_chatbox_visible())
+    }
+
+    pub fn is_master_new_work_model_picker_open(&self) -> bool {
+        self.side_chat_model_picker_thread.as_deref() == Some(super::MASTER_NEW_WORK_MODEL_TARGET)
+    }
+
+    pub fn scratch_workspace_root_in_env(&self, env_id: &str) -> Option<&str> {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.scratch_workspace_root.as_deref()
+        } else {
+            self.other_servers
+                .get(&env)
+                .and_then(|o| o.live.scratch_workspace_root.as_deref())
+        }
+    }
+
+    pub fn is_project_scratch_in_env(&self, env_id: &str, project: &ProjectShell) -> bool {
+        self.scratch_workspace_root_in_env(env_id).is_some_and(|root| {
+            let root = root.trim_end_matches(['/', '\\']);
+            !root.is_empty() && root == project.workspace_root.trim_end_matches(['/', '\\'])
+        })
+    }
+
+    pub fn master_new_work_env_id(&self) -> String {
+        match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => draft
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| self.home_master_env_id()),
+            _ => self.home_master_env_id(),
+        }
+    }
+
+    pub fn master_new_work_project(&self) -> Option<ProjectShell> {
+        let env = self.master_new_work_env_id();
+        let projects = self.projects_in_env(&env);
+        let MasterComposerMode::NewWork(draft) = &self.master_feed.composer_mode else {
+            return None;
+        };
+        if draft.no_project {
+            return draft
+                .project_id
+                .as_deref()
+                .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+                .or_else(|| {
+                    projects
+                        .iter()
+                        .find(|p| p.archived_at.is_none() && self.is_project_scratch_in_env(&env, p))
+                })
+                .cloned();
+        }
+        draft
+            .project_id
+            .as_deref()
+            .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+            .or_else(|| {
+                projects
+                    .iter()
+                    .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&env, p))
+            })
+            .cloned()
+    }
+
+    pub fn master_new_work_is_no_project(&self) -> bool {
+        let env = self.master_new_work_env_id();
+        match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => {
+                draft.no_project
+                    || self
+                        .master_new_work_project()
+                        .is_some_and(|p| self.is_project_scratch_in_env(&env, &p))
+            }
+            _ => false,
+        }
+    }
+
+    pub fn master_new_work_uses_worktree(&self) -> bool {
+        if self.master_new_work_is_no_project() {
+            return false;
+        }
+        match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => draft.use_worktree,
+            _ => self.new_thread_worktree,
+        }
+    }
+
+    pub fn preferred_new_thread_model_in_env(
+        &self,
+        env_id: &str,
+        project: Option<&ProjectShell>,
+    ) -> ModelSelection {
+        let providers = self.providers_for_env(env_id);
+        let offers = |sel: &ModelSelection| {
+            if providers.is_empty() {
+                return true;
+            }
+            let prov = sel.provider_label();
+            providers.iter().any(|p| {
+                p.is_usable()
+                    && (p.instance_id == prov || p.driver == prov)
+                    && p.models.iter().any(|m| m.slug == sel.model)
+            })
+        };
+        let first_env_model = || {
+            let mut usable: Vec<_> = providers.iter().filter(|p| p.is_usable()).collect();
+            usable.sort_by_key(|p| p.health().cannot_run());
+            usable
+                .into_iter()
+                .flat_map(|p| {
+                    p.models
+                        .iter()
+                        .map(|m| ModelSelection::new(&p.instance_id, &m.slug))
+                })
+                .next()
+        };
+        let base = self
+            .persisted
+            .last_model_selection
+            .clone()
+            .filter(|m| !m.model.trim().is_empty() && offers(m))
+            .or_else(|| {
+                project
+                    .and_then(|p| p.default_model_selection.as_deref().cloned())
+                    .filter(|m| !m.model.trim().is_empty() && offers(m))
+            })
+            .or_else(first_env_model)
+            .or_else(|| {
+                self.persisted
+                    .last_model_selection
+                    .clone()
+                    .filter(|m| !m.model.trim().is_empty())
+            })
+            .or_else(|| {
+                self.active_thread()
+                    .map(|t| (*t.model_selection).clone())
+                    .filter(|m| !m.model.trim().is_empty())
+            })
+            .unwrap_or_else(|| ModelSelection::new("claude-code", "claude-sonnet-4-6"));
+        self.resolve_sticky_model_selection(base, None)
+    }
+
+    pub fn master_new_work_model_selection(&self) -> ModelSelection {
+        if let MasterComposerMode::NewWork(draft) = &self.master_feed.composer_mode
+            && let Some(sel) = draft
+                .model_selection
+                .as_ref()
+                .filter(|m| !m.model.trim().is_empty())
+        {
+            return sel.clone();
+        }
+        let env = self.master_new_work_env_id();
+        let proj = self.master_new_work_project();
+        self.preferred_new_thread_model_in_env(&env, proj.as_ref())
+    }
+
+    pub fn master_new_work_interaction_mode(&self) -> &str {
+        match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => draft.interaction_mode.as_deref().unwrap_or("default"),
+            _ => "default",
+        }
+    }
+
+    pub fn master_new_work_runtime_mode(&self) -> &str {
+        match &self.master_feed.composer_mode {
+            MasterComposerMode::NewWork(draft) => draft
+                .runtime_mode
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(self.new_thread_runtime_mode.as_str()),
+            _ => self.new_thread_runtime_mode.as_str(),
+        }
+    }
+
+    pub fn master_new_work_synthetic_shell(&self) -> ThreadShell {
+        ThreadShell {
+            id: super::MASTER_NEW_WORK_MODEL_TARGET.to_owned(),
+            title: "New thread".to_owned(),
+            model_selection: Box::new(self.master_new_work_model_selection()),
+            runtime_mode: self.master_new_work_runtime_mode().to_owned(),
+            interaction_mode: self.master_new_work_interaction_mode().to_owned(),
+            ..ThreadShell::default()
+        }
+    }
+
+    pub fn record_vcs_refs_for_env(&mut self, env_id: &str, cwd: &str, refs: &[VcsRef]) {
+        let env = norm_env_id(env_id);
+        let cwd_clean = cwd.trim();
+        if cwd_clean.is_empty() {
+            return;
+        }
+        self.master_feed
+            .new_work
+            .vcs_refs
+            .insert((env.clone(), cwd_clean.to_owned()), refs.to_vec());
+        if let Some(def) = refs
+            .iter()
+            .find(|r| r.is_default && !r.name.trim().is_empty())
+            .or_else(|| {
+                ["main", "master", "origin/main", "origin/master"]
+                    .into_iter()
+                    .find_map(|pref| refs.iter().find(|r| r.name == pref))
+            })
+        {
+            let name = def.name.trim().to_owned();
+            if norm_env_id(&self.environment.environment_id) != env
+                && let Some(other) = self.other_servers.get_mut_pub(&env)
+                && let Some(pid) = other
+                    .projects
+                    .iter()
+                    .find(|p| p.workspace_root == cwd_clean)
+                    .map(|p| p.id.clone())
+            {
+                other.live.project_default_branches.insert(pid, name);
+            }
+        }
+        if self.is_master_new_work_active() {
+            self.master_feed.bump();
+        }
+    }
+
+    pub fn master_new_work_vcs_refs(&self) -> &[VcsRef] {
+        let env = self.master_new_work_env_id();
+        let Some(proj) = self.master_new_work_project() else {
+            return &[];
+        };
+        if let Some(refs) = self
+            .master_feed
+            .new_work
+            .vcs_refs
+            .get(&(env.clone(), proj.workspace_root.clone()))
+            && !refs.is_empty()
+        {
+            return refs.as_slice();
+        }
+        if norm_env_id(&self.environment.environment_id) == env {
+            if self.active_workspace_cwd().as_deref() == Some(proj.workspace_root.as_str())
+                && !self.vcs_refs.is_empty()
+            {
+                return self.vcs_refs.as_slice();
+            }
+        } else if let Some(other) = self.other_servers.get(&env)
+            && other
+                .live
+                .shown_workspace
+                .cwd
+                .as_deref()
+                == Some(proj.workspace_root.as_str())
+            && !other.live.vcs_refs.is_empty()
+        {
+            return other.live.vcs_refs.as_slice();
+        }
+        &[]
+    }
+
+    pub fn ensure_master_new_work_vcs_refs(&mut self) {
+        if self.master_new_work_is_no_project() {
+            return;
+        }
+        let env = self.master_new_work_env_id();
+        let Some(proj) = self.master_new_work_project() else {
+            return;
+        };
+        let cwd = proj.workspace_root.trim().to_owned();
+        if cwd.is_empty() || !self.master_new_work_vcs_refs().is_empty() {
+            return;
+        }
+        let _ = self.send_to_env(&env, ClientCommand::ListVcsRefs { cwd });
+    }
+
+    pub fn master_new_work_resolved_base_ref(&self) -> String {
+        if let MasterComposerMode::NewWork(draft) = &self.master_feed.composer_mode
+            && let Some(explicit) = draft.base_ref.as_deref().map(str::trim)
+            && !explicit.is_empty()
+        {
+            return explicit.to_owned();
+        }
+        let env = self.master_new_work_env_id();
+        let Some(proj) = self.master_new_work_project() else {
+            return "HEAD".to_owned();
+        };
+        let refs = self.master_new_work_vcs_refs();
+        if !refs.is_empty() {
+            if let Some(def) = refs.iter().find(|r| r.is_default && !r.name.trim().is_empty()) {
+                return def.name.trim().to_owned();
+            }
+            for preferred in ["main", "master", "origin/main", "origin/master"] {
+                if let Some(r) = refs.iter().find(|r| r.name == preferred) {
+                    return r.name.clone();
+                }
+            }
+        }
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused {
+            return self.resolve_worktree_base_ref(&proj.id, None, None);
+        }
+        if let Some(other) = self.other_servers.get(&env) {
+            if let Some(cached) = other
+                .live
+                .project_default_branches
+                .get(&proj.id)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return cached.to_owned();
+            }
+            if let Some(base) = other
+                .live
+                .pull_requests
+                .iter()
+                .find(|p| p.project_id == proj.id && !p.base_branch.trim().is_empty())
+                .map(|p| p.base_branch.trim().to_owned())
+            {
+                return base;
+            }
+        }
+        if let Some(cur) = refs.iter().find(|r| r.current && !r.name.trim().is_empty()) {
+            return cur.name.trim().to_owned();
+        }
+        "HEAD".to_owned()
+    }
+
+    pub fn master_new_work_base_ref_candidates(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |val: &str| {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        let cur = self.master_new_work_resolved_base_ref();
+        push_unique(&cur);
+        let refs = self.master_new_work_vcs_refs();
+        for r in refs {
+            if r.is_default {
+                push_unique(&r.name);
+            }
+        }
+        for r in refs {
+            push_unique(&r.name);
+        }
+        let env = self.master_new_work_env_id();
+        if let Some(proj) = self.master_new_work_project() {
+            let prs: &[PullRequestEntry] = if norm_env_id(&self.environment.environment_id) == env {
+                self.pull_requests.as_slice()
+            } else {
+                self.other_servers
+                    .get(&env)
+                    .map(|o| o.live.pull_requests.as_slice())
+                    .unwrap_or(&[])
+            };
+            for pr in prs {
+                if pr.project_id == proj.id {
+                    push_unique(&pr.base_branch);
+                }
+            }
+        }
+        push_unique("main");
+        out
+    }
+
+    pub fn master_new_work_base_pr_matches(
+        &self,
+        query: &str,
+    ) -> Vec<(u64, String, String, String, String, bool)> {
+        let env = self.master_new_work_env_id();
+        let Some(proj) = self.master_new_work_project() else {
+            return Vec::new();
+        };
+        let q_raw = query.trim().to_ascii_lowercase();
+        let q_num = q_raw
+            .strip_prefix("pr")
+            .map(str::trim)
+            .unwrap_or(&q_raw)
+            .trim_start_matches('#')
+            .trim();
+        let num_query_digits = !q_num.is_empty() && q_num.bytes().all(|b| b.is_ascii_digit());
+        let refs = self.master_new_work_vcs_refs();
+        let resolve_head = |head: &str| {
+            let head = head.trim();
+            if refs.iter().any(|r| r.name == head) {
+                return head.to_owned();
+            }
+            let remote = format!("origin/{head}");
+            if refs.iter().any(|r| r.name == remote) {
+                return remote;
+            }
+            head.to_owned()
+        };
+
+        let mut seen = HashSet::new();
+        let mut matches: Vec<(u8, u64, String, String, String, String, bool)> = Vec::new();
+        let mut consider = |number: u64,
+                            title: &str,
+                            head_branch: &str,
+                            state: &str,
+                            is_draft: bool| {
+            let head = head_branch.trim();
+            if number == 0 || head.is_empty() || !seen.insert(number) {
+                return;
+            }
+            let num_s = number.to_string();
+            let rank = if q_raw.is_empty() {
+                if state.eq_ignore_ascii_case("open") && !is_draft {
+                    1
+                } else if state.eq_ignore_ascii_case("open") {
+                    2
+                } else {
+                    return;
+                }
+            } else if num_query_digits && num_s == q_num {
+                0
+            } else if num_query_digits && num_s.starts_with(q_num) {
+                1
+            } else if num_query_digits && num_s.contains(q_num) {
+                2
+            } else if head.to_ascii_lowercase().contains(&q_raw)
+                || title.to_ascii_lowercase().contains(&q_raw)
+                || format!("#{num_s}").contains(&q_raw)
+            {
+                3
+            } else {
+                return;
+            };
+            let base_ref = resolve_head(head);
+            matches.push((
+                rank,
+                number,
+                title.trim().to_owned(),
+                head.to_owned(),
+                base_ref,
+                state.to_owned(),
+                is_draft,
+            ));
+        };
+
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        let prs: &[PullRequestEntry] = if is_focused {
+            self.pull_requests.as_slice()
+        } else {
+            self.other_servers
+                .get(&env)
+                .map(|o| o.live.pull_requests.as_slice())
+                .unwrap_or(&[])
+        };
+        for pr in prs {
+            if pr.project_id == proj.id {
+                consider(pr.number, &pr.title, &pr.head_branch, &pr.state, pr.is_draft);
+            }
+        }
+        let threads: &[ThreadShell] = if is_focused {
+            self.threads.as_slice()
+        } else {
+            self.other_servers
+                .get(&env)
+                .map(|o| o.threads.as_slice())
+                .unwrap_or(&[])
+        };
+        for thr in threads {
+            if thr.project_id != proj.id {
+                continue;
+            }
+            for pr in thr.active_pull_requests() {
+                if let Some(head) = pr.head_branch.as_deref() {
+                    consider(
+                        pr.number,
+                        pr.title.as_deref().unwrap_or(""),
+                        head,
+                        pr.state.as_deref().unwrap_or("open"),
+                        pr.is_draft,
+                    );
+                }
+            }
+        }
+
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        if q_raw.is_empty() && matches.len() > 8 {
+            matches.truncate(8);
+        } else if matches.len() > 16 {
+            matches.truncate(16);
+        }
+        matches
+            .into_iter()
+            .map(|(_, num, title, head, base_ref, state, is_draft)| {
+                (num, title, head, base_ref, state, is_draft)
+            })
+            .collect()
+    }
+
+    pub fn request_focus_master_new_work_input(&mut self) {
+        self.master_feed.new_work.input.focused = true;
+        if !self.master_feed.new_work.in_popout {
+            self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+        }
+    }
+
+    pub fn close_master_new_work_submenus(&mut self) {
+        self.master_feed.new_work.close_submenus();
+        if self.is_master_new_work_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
+    }
+
+    pub fn set_master_new_work_env(&mut self, env_id: &str) {
+        self.master_feed.new_work.env_menu_open = false;
+        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.project_menu_open = false;
+        if self.is_master_new_work_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
+        let target = norm_env_id(env_id);
+        let current = self.master_new_work_env_id();
+        if target == current {
+            self.request_focus_master_new_work_input();
+            self.master_feed.bump();
+            return;
+        }
+        if !self.can_operate_in_env(&target) {
+            self.set_error_banner(format!(
+                "You don’t have permission to start new threads on {}.",
+                self.env_label_for(&target)
+            ));
+            return;
+        }
+        let projects = self.projects_in_env(&target);
+        let next_proj = projects
+            .iter()
+            .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&target, p))
+            .cloned();
+        let no_project =
+            next_proj.is_none() && self.scratch_workspace_root_in_env(&target).is_some();
+        let current_model = self.master_new_work_model_selection();
+        let next_providers = self.providers_for_env(&target);
+        let keep_model = next_providers.is_empty()
+            || next_providers.iter().any(|p| {
+                p.is_usable()
+                    && (p.instance_id == current_model.provider_label()
+                        || p.driver == current_model.provider_label())
+                    && p.models.iter().any(|m| m.slug == current_model.model)
+            });
+        let next_model = if keep_model {
+            current_model
+        } else {
+            self.preferred_new_thread_model_in_env(&target, next_proj.as_ref())
+        };
+        if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+            d.env_id = Some(target.clone());
+            d.project_id = next_proj.map(|p| p.id);
+            d.no_project = no_project;
+            d.use_worktree = !no_project && self.new_thread_worktree;
+            d.base_ref = None;
+            d.model_selection = Some(next_model);
+        }
+        self.master_feed.new_work.pending_scratch_req = None;
+        self.reupload_master_new_work_attachments_to_env(&target);
+        self.ensure_master_new_work_vcs_refs();
+        self.request_focus_master_new_work_input();
+        self.master_feed.bump();
+    }
+
+    fn reupload_master_new_work_attachments_to_env(&mut self, target_env: &str) {
+        if self.master_feed.new_work.attachments.is_empty() {
+            return;
+        }
+        let target = norm_env_id(target_env);
+        let focused_env = norm_env_id(&self.environment.environment_id);
+        let is_remote = target != focused_env;
+        let socket_live = if is_remote {
+            self.can_operate_in_env(&target) && self.bridge_for_env(&target).is_some()
+        } else {
+            self.connection.is_live() && !self.connection.is_offline_or_reconnecting()
+        };
+        let target_live = if is_remote {
+            socket_live
+        } else {
+            self.connection.is_live()
+        };
+        struct PendingReupload {
+            local_id: String,
+            kind: String,
+            name: String,
+            mime_type: String,
+            bytes: Option<Arc<[u8]>>,
+        }
+        let mut to_delete: Vec<(Option<String>, String)> = Vec::new();
+        let mut to_upload: Vec<PendingReupload> = Vec::new();
+        for att in &self.master_feed.new_work.attachments {
+            let old_env = self.master_feed.attachment_envs.get(&att.local_id).cloned();
+            if old_env.as_deref() == Some(target.as_str()) {
+                continue;
+            }
+            if let ComposerAttachmentStatus::Ready(server_id) = &att.status {
+                to_delete.push((old_env, server_id.clone()));
+            }
+            let bytes = att.raw_bytes.clone().or_else(|| {
+                self.draft_keeper
+                    .files
+                    .read_file(&att.local_id)
+                    .map(Arc::from)
+            });
+            to_upload.push(PendingReupload {
+                local_id: att.local_id.clone(),
+                kind: att.kind.clone(),
+                name: att.name.clone(),
+                mime_type: att.mime_type.clone(),
+                bytes,
+            });
+        }
+        for (old_env, server_id) in to_delete {
+            if let Some(env) = old_env {
+                let _ = self.send_to_env(&env, ClientCommand::DeletePendingAttachment(server_id));
+            } else {
+                self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+            }
+        }
+        for PendingReupload {
+            local_id,
+            kind,
+            name,
+            mime_type,
+            bytes,
+        } in to_upload
+        {
+            self.master_feed
+                .attachment_envs
+                .insert(local_id.clone(), target.clone());
+            if let Some(att) = self
+                .master_feed
+                .new_work
+                .attachments
+                .iter_mut()
+                .find(|a| a.local_id == local_id)
+            {
+                att.status = match &bytes {
+                    Some(b) => {
+                        att.raw_bytes = Some(Arc::clone(b));
+                        if socket_live {
+                            ComposerAttachmentStatus::Uploading
+                        } else if target_live {
+                            ComposerAttachmentStatus::Waiting
+                        } else {
+                            ComposerAttachmentStatus::Ready(local_id.clone())
+                        }
+                    }
+                    None => ComposerAttachmentStatus::Failed(
+                        super::ATTACHMENT_REATTACH_ON_ENV.to_owned(),
+                    ),
+                };
+            }
+            if socket_live && let Some(bytes) = bytes {
+                let cmd = ClientCommand::UploadAttachment {
+                    local_id: local_id.clone(),
+                    kind,
+                    name,
+                    mime_type,
+                    bytes,
+                };
+                if is_remote {
+                    let _ = self.send_to_env(&target, cmd);
+                } else {
+                    self.send_live(cmd);
+                }
+            }
+        }
+    }
+
+    pub fn set_master_new_work_project(&mut self, project_id: Option<String>) {
+        self.master_feed.new_work.project_menu_open = false;
+        self.master_feed.new_work.base_menu_open = false;
+        let env = self.master_new_work_env_id();
+        let projects = self.projects_in_env(&env);
+        match project_id {
+            None => {
+                if self.scratch_workspace_root_in_env(&env).is_none() {
+                    self.set_notice_banner(
+                        "This server doesn’t offer a scratch folder. Choose a project instead.",
+                    );
+                    return;
+                }
+                let existing_scratch = projects
+                    .iter()
+                    .find(|p| p.archived_at.is_none() && self.is_project_scratch_in_env(&env, p))
+                    .map(|p| p.id.clone());
+                if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                    d.no_project = true;
+                    d.project_id = existing_scratch.clone();
+                    d.use_worktree = false;
+                    d.base_ref = None;
+                }
+                if existing_scratch.is_none() {
+                    let request_id = Uuid::new_v4().to_string();
+                    self.master_feed.new_work.pending_scratch_req =
+                        Some((env.clone(), request_id.clone()));
+                    let _ =
+                        self.send_to_env(&env, ClientCommand::EnsureScratchProject { request_id });
+                } else {
+                    self.master_feed.new_work.pending_scratch_req = None;
+                }
+            }
+            Some(pid) => {
+                let Some(proj) = projects
+                    .iter()
+                    .find(|p| p.id == pid && p.archived_at.is_none())
+                else {
+                    return;
+                };
+                let is_scratch = self.is_project_scratch_in_env(&env, proj);
+                if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                    d.project_id = Some(proj.id.clone());
+                    d.no_project = is_scratch;
+                    d.use_worktree = !is_scratch && self.new_thread_worktree;
+                    d.base_ref = None;
+                }
+                self.master_feed.new_work.pending_scratch_req = None;
+                self.ensure_master_new_work_vcs_refs();
+            }
+        }
+        self.request_focus_master_new_work_input();
+        self.master_feed.bump();
+    }
+
+    pub fn handle_master_new_work_scratch_resolved(
+        &mut self,
+        env_id: &str,
+        request_id: &str,
+        result: Result<&str, &str>,
+    ) -> bool {
+        let env = norm_env_id(env_id);
+        let matches = self
+            .master_feed
+            .new_work
+            .pending_scratch_req
+            .as_ref()
+            .is_some_and(|(e, rid)| e == &env && rid == request_id);
+        if !matches {
+            return false;
+        }
+        self.master_feed.new_work.pending_scratch_req = None;
+        match result {
+            Ok(pid) => {
+                let home_env = self.home_master_env_id();
+                if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode
+                    && d.no_project
+                    && d.env_id
+                        .as_deref()
+                        .map(norm_env_id)
+                        .unwrap_or(home_env)
+                        == env
+                {
+                    d.project_id = Some(pid.to_owned());
+                }
+                self.master_feed.bump();
+            }
+            Err(why) => {
+                self.set_error_banner(why.to_owned());
+            }
+        }
+        true
+    }
+
+    pub fn set_master_new_work_worktree(&mut self, use_worktree: bool) {
+        self.master_feed.new_work.base_menu_open = false;
+        if self.master_new_work_is_no_project() {
+            return;
+        }
+        self.set_new_thread_worktree(use_worktree);
+        if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+            d.use_worktree = use_worktree;
+        }
+        if use_worktree {
+            self.ensure_master_new_work_vcs_refs();
+        }
+        self.request_focus_master_new_work_input();
+        self.master_feed.bump();
+    }
+
+    pub fn toggle_master_new_work_worktree(&mut self) {
+        let next = !self.master_new_work_uses_worktree();
+        self.set_master_new_work_worktree(next);
+    }
+
+    pub fn toggle_master_new_work_base_menu(&mut self, tx: &mut rune::Tx) {
+        if !self.master_new_work_uses_worktree() {
+            return;
+        }
+        self.master_feed.new_work.project_menu_open = false;
+        self.master_feed.new_work.env_menu_open = false;
+        if self.is_master_new_work_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
+        let next = !self.master_feed.new_work.base_menu_open;
+        self.master_feed.new_work.base_menu_open = next;
+        self.master_feed.new_work.base_search = rune::TextEdit::new("");
+        self.master_feed.new_work.base_cursor = 0;
+        if next {
+            self.ensure_master_new_work_vcs_refs();
+            self.master_feed.new_work.base_search.focused = true;
+            if super::in_popout_window(tx) {
+                tx.focus_when_shown("master-launch-base-search", false);
+            } else {
+                self.pending_focus_key = Some("master-launch-base-search".to_owned());
+                self.apply_pending_layout_effects(tx);
+            }
+        } else {
+            self.master_feed.new_work.base_search.focused = false;
+            self.request_focus_master_new_work_input();
+            if super::in_popout_window(tx) {
+                tx.focus_when_shown(super::MASTER_NEW_WORK_INPUT_KEY, false);
+            } else {
+                self.apply_pending_layout_effects(tx);
+            }
         }
         self.master_feed.bump();
+    }
+
+    pub fn set_master_new_work_base_ref(&mut self, base_ref: String) {
+        self.master_feed.new_work.base_menu_open = false;
+        self.master_feed.new_work.base_search = rune::TextEdit::new("");
+        self.master_feed.new_work.base_cursor = 0;
+        let cleaned = base_ref.trim().to_owned();
+        if !cleaned.is_empty()
+            && let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode
+        {
+            d.base_ref = Some(cleaned);
+        }
+        self.request_focus_master_new_work_input();
+        self.master_feed.bump();
+    }
+
+    pub fn toggle_master_new_work_env_menu(&mut self) {
+        self.master_feed.new_work.project_menu_open = false;
+        self.master_feed.new_work.base_menu_open = false;
+        if self.is_master_new_work_model_picker_open() {
+            self.side_chat_model_picker_thread = None;
+            self.model_picker_search.focused = false;
+            self.model_picker_permissions_open = false;
+        }
+        self.master_feed.new_work.env_menu_open = !self.master_feed.new_work.env_menu_open;
+        self.master_feed.bump();
+    }
+
+    pub fn toggle_master_new_work_runtime_mode(&mut self) {
+        let next = if self.master_new_work_runtime_mode() == "full-access" {
+            "approval-required"
+        } else {
+            "full-access"
+        };
+        self.set_new_thread_supervised(next == "approval-required");
+        if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+            d.runtime_mode = Some(next.to_owned());
+        }
+        self.request_focus_master_new_work_input();
+        self.master_feed.bump();
+    }
+
+    pub fn toggle_master_new_work_model_picker(&mut self) {
+        self.master_feed.new_work.close_submenus();
+        self.toggle_side_chat_model_picker(super::MASTER_NEW_WORK_MODEL_TARGET);
+    }
+
+    pub fn toggle_master_new_work_interaction_mode(&mut self) {
+        self.toggle_thread_interaction_mode(super::MASTER_NEW_WORK_MODEL_TARGET);
+    }
+
+    pub fn has_uploading_master_new_work_attachments(&self) -> bool {
+        self.master_feed.new_work.attachments.iter().any(|a| {
+            matches!(
+                a.status,
+                ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+            )
+        })
+    }
+
+    pub fn has_failed_master_new_work_attachments(&self) -> bool {
+        self.master_feed
+            .new_work
+            .attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Failed(_)))
+    }
+
+    pub fn has_ready_master_new_work_attachments(&self) -> bool {
+        self.master_feed
+            .new_work
+            .attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Ready(_)))
+    }
+
+    pub fn can_send_master_new_work(&self) -> bool {
+        let env = self.master_new_work_env_id();
+        if !self.can_operate_in_env(&env) {
+            return false;
+        }
+        if self.has_uploading_master_new_work_attachments()
+            || self.has_failed_master_new_work_attachments()
+        {
+            return false;
+        }
+        !self.master_feed.new_work.input.text.trim().is_empty()
+            || self.has_ready_master_new_work_attachments()
+    }
+
+    pub fn submit_master_new_work_popup(&mut self, open_after: bool, tx: &mut rune::Tx) -> bool {
+        let MasterComposerMode::NewWork(draft) = self.master_feed.composer_mode.clone() else {
+            return false;
+        };
+        if self.has_uploading_master_new_work_attachments() {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        if self.has_failed_master_new_work_attachments() {
+            self.set_error_banner("Retry or remove failed attachments before sending.");
+            return false;
+        }
+        if self.dictating_master_new_work() {
+            self.stop_dictation();
+        }
+        let target_env = draft
+            .env_id
+            .as_deref()
+            .map(norm_env_id)
+            .unwrap_or_else(|| self.home_master_env_id());
+        let mismatched = self.master_feed.new_work.attachments.iter().any(|att| {
+            self.master_feed
+                .attachment_envs
+                .get(&att.local_id)
+                .is_some_and(|owner| owner != &target_env)
+        });
+        if mismatched {
+            self.reupload_master_new_work_attachments_to_env(&target_env);
+            if self.has_uploading_master_new_work_attachments() {
+                self.set_notice_banner("Re-uploading attachments to target environment…");
+                return false;
+            }
+        }
+        let prompt = crate::composer_md::to_markdown(&self.master_feed.new_work.input)
+            .trim()
+            .to_owned();
+        let ready_attachments: Vec<ChatAttachmentSummary> = self
+            .master_feed
+            .new_work
+            .attachments
+            .iter()
+            .filter_map(ComposerAttachment::to_summary)
+            .collect();
+        if prompt.is_empty() && ready_attachments.is_empty() {
+            return false;
+        }
+        let ok = self.launch_work_from_master(
+            draft,
+            prompt,
+            ready_attachments,
+            Vec::new(),
+            open_after,
+            tx,
+        );
+        if ok {
+            for att in self.master_feed.new_work.attachments.drain(..) {
+                self.master_feed.attachment_envs.remove(&att.local_id);
+            }
+            self.master_feed.new_work.input = crate::composer_md::new_edit("");
+            self.master_feed.new_work.input.focused = false;
+            self.master_feed.new_work.close_submenus();
+            self.master_feed.new_work.pending_scratch_req = None;
+            if self.is_master_new_work_model_picker_open() {
+                self.side_chat_model_picker_thread = None;
+                self.model_picker_search.focused = false;
+                self.model_picker_permissions_open = false;
+            }
+        }
+        ok
     }
 
     /// Ordered `(env_id, thread_id, element_key)` list of visible stream cards matching exact
@@ -4874,6 +5965,7 @@ impl AppState {
         if !self.is_master_page_active()
             || self.is_any_text_input_focused()
             || self.is_terminal_focused()
+            || self.is_master_new_work_active()
             || self.master_feed.working_popover_open
             || self.master_feed.snooze_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()
@@ -5124,8 +6216,23 @@ impl AppState {
     }
 
     pub fn reset_master_composer_mode(&mut self) {
+        let was_new_work = self.is_master_new_work_active();
         if !matches!(self.master_feed.composer_mode, MasterComposerMode::Master) {
             self.master_feed.composer_mode = MasterComposerMode::Master;
+            if was_new_work {
+                if self.dictating_master_new_work() {
+                    self.stop_dictation();
+                }
+                self.master_feed.new_work.close_submenus();
+                self.master_feed.new_work.input.focused = false;
+                self.master_feed.new_work.drop_hover = false;
+                self.master_feed.new_work.pending_scratch_req = None;
+                if self.is_master_new_work_model_picker_open() {
+                    self.side_chat_model_picker_thread = None;
+                    self.model_picker_search.focused = false;
+                    self.model_picker_permissions_open = false;
+                }
+            }
             self.master_feed.bump();
         }
     }

@@ -807,6 +807,16 @@ pub const SCENES: &[SceneEntry] = &[
         preview_workspace(s, true);
         s.switch_tab(WorkspaceTab::Master);
     }),
+    ("master-new-work", |s| {
+        preview_workspace(s, true);
+        s.switch_tab(WorkspaceTab::Master);
+        s.enter_master_new_work_mode();
+    }),
+    ("master-new-work-light", |s| {
+        preview_workspace(s, false);
+        s.switch_tab(WorkspaceTab::Master);
+        s.enter_master_new_work_mode();
+    }),
     ("compact", |s| {
         preview_setup(s, true);
         s.persisted.compact_chat = true;

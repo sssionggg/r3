@@ -42,6 +42,7 @@ pub enum SpeechDestination {
     MainComposer,
     CitationEditor,
     MasterComposer,
+    MasterNewWork,
 }
 
 pub struct DictationSession {

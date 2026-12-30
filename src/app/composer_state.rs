@@ -234,6 +234,10 @@ impl AppState {
         self.toggle_speech_dictation_for(Some(SpeechDestination::MasterComposer));
     }
 
+    pub fn toggle_master_new_work_speech_dictation(&mut self) {
+        self.toggle_speech_dictation_for(Some(SpeechDestination::MasterNewWork));
+    }
+
     fn toggle_speech_dictation_for(&mut self, forced: Option<SpeechDestination>) {
         if self.speech_listening {
             let switching_target = forced.is_some_and(|want| {
@@ -271,6 +275,11 @@ impl AppState {
         let destination = forced.unwrap_or_else(|| {
             if self.citation_editor.is_some() {
                 SpeechDestination::CitationEditor
+            } else if self.is_master_new_work_active()
+                && (self.master_feed.new_work.input.focused
+                    || self.is_master_new_work_popup_visible(self.master_popout_focused))
+            {
+                SpeechDestination::MasterNewWork
             } else if self.master_popout_focused
                 || (self.is_master_surface_visible() && self.master.input.focused)
             {
@@ -281,6 +290,8 @@ impl AppState {
         });
         if destination == SpeechDestination::MasterComposer {
             self.master.input.focused = true;
+        } else if destination == SpeechDestination::MasterNewWork {
+            self.master_feed.new_work.input.focused = true;
         }
         self.dictation = Some(DictationSession {
             id,
@@ -295,6 +306,12 @@ impl AppState {
 
     pub fn dictating_master(&self) -> bool {
         self.dictation.as_ref().is_some_and(|s| s.destination == SpeechDestination::MasterComposer)
+    }
+
+    pub fn dictating_master_new_work(&self) -> bool {
+        self.dictation
+            .as_ref()
+            .is_some_and(|s| s.destination == SpeechDestination::MasterNewWork)
     }
 
     /// Sending, saving or abandoning the destination invalidates even a pending final result.
@@ -319,8 +336,10 @@ impl AppState {
     pub(super) fn apply_speech_transcript(&mut self, transcript: &str) {
         let Some(session) = &self.dictation else { return };
         let destination = session.destination;
-        if destination != SpeechDestination::MasterComposer
-            && session.thread != self.selected_thread
+        if !matches!(
+            destination,
+            SpeechDestination::MasterComposer | SpeechDestination::MasterNewWork
+        ) && session.thread != self.selected_thread
         {
             return;
         }
@@ -335,6 +354,7 @@ impl AppState {
                 &self.citation_comment_input.text
             }
             SpeechDestination::MasterComposer => &self.master.input.text,
+            SpeechDestination::MasterNewWork => &self.master_feed.new_work.input.text,
             SpeechDestination::MainComposer => &self.composer.text,
         };
         let (start, tail) = self.speech_written_at;
@@ -355,6 +375,7 @@ impl AppState {
         let edit = match destination {
             SpeechDestination::CitationEditor => &mut self.citation_comment_input,
             SpeechDestination::MasterComposer => &mut self.master.input,
+            SpeechDestination::MasterNewWork => &mut self.master_feed.new_work.input,
             SpeechDestination::MainComposer => &mut self.composer,
         };
         self.speech_written_at = write_speech_into_edit(edit, place, &spoken);
@@ -1733,6 +1754,9 @@ impl AppState {
             || self.has_blocking_modal()
             || (self.is_master_surface_visible()
                 && (self.master.input.focused || self.master_feed.is_sheet_reply_focused()))
+            || (self.is_master_new_work_active()
+                && (self.master_feed.new_work.input.focused
+                    || self.master_feed.new_work.base_search.focused))
             || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
     }
 
@@ -2318,6 +2342,15 @@ impl AppState {
         self.attach_png_to(Some(super::MASTER_ATTACHMENT_TARGET), png_bytes);
     }
 
+    pub fn attach_files_to_master_new_work(&mut self, paths: &[PathBuf]) {
+        self.master_feed.new_work.drop_hover = false;
+        self.attach_paths_to(Some(super::MASTER_NEW_WORK_ATTACHMENT_TARGET), paths);
+    }
+
+    pub fn attach_pasted_png_to_master_new_work(&mut self, png_bytes: &[u8]) {
+        self.attach_png_to(Some(super::MASTER_NEW_WORK_ATTACHMENT_TARGET), png_bytes);
+    }
+
     pub fn attach_files_from_paths(&mut self, paths: &[PathBuf]) {
         self.composer_drop_hover = false;
         self.attach_paths_to(None, paths);
@@ -2402,7 +2435,14 @@ impl AppState {
         };
 
         let is_master = popout == Some(super::MASTER_ATTACHMENT_TARGET);
-        let target_env = is_master.then(|| self.master_active_target_env());
+        let is_new_work = popout == Some(super::MASTER_NEW_WORK_ATTACHMENT_TARGET);
+        let target_env = if is_new_work {
+            Some(self.master_new_work_env_id())
+        } else if is_master {
+            Some(self.master_active_target_env())
+        } else {
+            None
+        };
         let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
         let remote_target = target_env.as_deref().filter(|env| *env != focused_env);
         if remote_target.is_none() && self.is_connection_offline() && self.bridge.is_some() {
@@ -2456,6 +2496,9 @@ impl AppState {
         }
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
+            Some(id) if id == super::MASTER_NEW_WORK_ATTACHMENT_TARGET => {
+                &mut self.master_feed.new_work.attachments
+            }
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
@@ -2472,7 +2515,14 @@ impl AppState {
         if let Some(cmd) = upload {
             if let Some(rem) = remote_target {
                 if !self.send_to_env(rem, cmd) {
-                    self.master.attachments.retain(|a| a.local_id != local_id);
+                    if is_new_work {
+                        self.master_feed
+                            .new_work
+                            .attachments
+                            .retain(|a| a.local_id != local_id);
+                    } else {
+                        self.master.attachments.retain(|a| a.local_id != local_id);
+                    }
                     self.master_feed.attachment_envs.remove(&local_id);
                     self.evict_attachment_cache_key(&local_id);
                     self.error_banner = Some(format!(
@@ -2594,15 +2644,21 @@ impl AppState {
     }
 
     pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
-        let is_master = popout == Some(super::MASTER_ATTACHMENT_TARGET);
+        let is_master_scoped = matches!(
+            popout,
+            Some(super::MASTER_ATTACHMENT_TARGET | super::MASTER_NEW_WORK_ATTACHMENT_TARGET)
+        );
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
+            Some(id) if id == super::MASTER_NEW_WORK_ATTACHMENT_TARGET => {
+                &mut self.master_feed.new_work.attachments
+            }
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
         if let Some(pos) = attachments.iter().position(|a| a.local_id == local_id) {
             let removed = attachments.remove(pos);
-            let owner_env = is_master
+            let owner_env = is_master_scoped
                 .then(|| self.master_feed.attachment_envs.remove(&removed.local_id))
                 .flatten();
             self.hide_attachment_tooltips(&removed.local_id);
@@ -3780,7 +3836,9 @@ impl AppState {
             self.side_chat_model_picker_thread = None;
             self.model_picker_search.focused = false;
             if let Some(tid) = side_thread_id {
-                if self.is_master_model_picker_target(tid) {
+                if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+                    self.request_focus_master_new_work_input();
+                } else if self.is_master_model_picker_target(tid) {
                     if self.is_master_surface_visible() {
                         self.master.input.focused = true;
                         self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
@@ -3826,7 +3884,14 @@ impl AppState {
         self.model_picker_open = false;
         self.model_picker_permissions_open = false;
         if let Some(tid) = self.side_chat_model_picker_thread.take() {
-            if self.is_master_model_picker_target(&tid) {
+            if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+                self.master_feed.new_work.input.focused = true;
+                if super::master_thread::in_popout_window(tx) {
+                    tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
+                    return;
+                }
+                self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+            } else if self.is_master_model_picker_target(&tid) {
                 self.master.input.focused = true;
                 if super::master_thread::in_popout_window(tx) {
                     tx.focus(super::MASTER_POPOUT_INPUT_KEY, false);
@@ -3849,6 +3914,9 @@ impl AppState {
         self.model_picker_cursor = None;
         self.model_picker_show_legacy = false;
         let active_prov = match thread_id {
+            Some(tid) if tid == super::MASTER_NEW_WORK_MODEL_TARGET => {
+                Some(self.master_new_work_model_selection().provider_label().to_owned())
+            }
             Some(tid) if tid == super::MASTER_MODEL_TARGET => {
                 Some(self.master_model_selection().provider_label().to_owned())
             }
@@ -3857,14 +3925,14 @@ impl AppState {
                 .map(|t| t.model_selection.provider_label().to_owned()),
             None => None,
         };
+        let providers = self.providers_for_target(thread_id);
         if let Some(prov) = active_prov
-            && self.providers.iter().any(|p| p.instance_id == prov)
+            && providers.iter().any(|p| p.instance_id == prov)
         {
             self.model_picker_provider = prov;
         } else if !self.persisted.favorite_models.is_empty() {
             self.model_picker_provider = "favorites".to_owned();
-        } else if let Some(first) = self
-            .providers
+        } else if let Some(first) = providers
             .iter()
             .filter(|p| p.is_usable() && !p.models.is_empty())
             .min_by_key(|p| p.health().cannot_run())
@@ -3894,14 +3962,17 @@ impl AppState {
         self.save_persisted();
     }
 
-    pub fn model_option_descriptors_for_selection(
+    pub fn model_option_descriptors_for_selection_in_env(
         &self,
+        env_id: &str,
         selection: &ModelSelection,
     ) -> Vec<ProviderOptionDescriptor> {
+        let env = super::master_feed::norm_env_id(env_id);
+        let is_focused = super::master_feed::norm_env_id(&self.environment.environment_id) == env;
+        let providers = self.providers_for_env(&env);
         let inst = selection.provider_label();
         let slug = selection.model.as_str();
-        let Some(prov) = self
-            .providers
+        let Some(prov) = providers
             .iter()
             .find(|p| p.instance_id == inst || p.driver == inst)
         else {
@@ -3916,12 +3987,42 @@ impl AppState {
         if !caps.option_descriptors.is_empty() {
             return caps.option_descriptors.clone();
         }
-        if let Some(profile_id) = caps.option_profile_id.as_deref()
-            && let Some(profile) = self.model_capability_profiles.get(profile_id)
-        {
-            return profile.clone();
+        if let Some(profile_id) = caps.option_profile_id.as_deref() {
+            let profile = if is_focused {
+                self.model_capability_profiles.get(profile_id)
+            } else {
+                self.other_servers
+                    .get(&env)
+                    .and_then(|o| o.live.model_capability_profiles.get(profile_id))
+            };
+            if let Some(profile) = profile {
+                return profile.clone();
+            }
         }
         Vec::new()
+    }
+
+    pub fn model_option_descriptors_for_selection(
+        &self,
+        selection: &ModelSelection,
+    ) -> Vec<ProviderOptionDescriptor> {
+        let focused = self.environment.environment_id.clone();
+        self.model_option_descriptors_for_selection_in_env(&focused, selection)
+    }
+
+    pub fn model_option_descriptors_for_target(
+        &self,
+        target_tid: Option<&str>,
+        thread: Option<&ThreadShell>,
+    ) -> Vec<ProviderOptionDescriptor> {
+        let Some(active) = thread else {
+            return Vec::new();
+        };
+        if target_tid == Some(super::MASTER_NEW_WORK_MODEL_TARGET) {
+            let env = self.master_new_work_env_id();
+            return self.model_option_descriptors_for_selection_in_env(&env, &active.model_selection);
+        }
+        self.model_option_descriptors_for_selection(&active.model_selection)
     }
 
     pub fn model_option_descriptors_for_thread(
@@ -3950,6 +4051,16 @@ impl AppState {
     }
 
     pub fn set_thread_model_option_str(&mut self, tid: &str, option_id: &str, value: String) {
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            let mut sel = self.master_new_work_model_selection();
+            sel.set_option_value(option_id, serde_json::Value::String(value));
+            self.remember_model_selection(&sel);
+            if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                d.model_selection = Some(sel);
+            }
+            self.master_feed.bump();
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let mut sel = self.master_model_selection();
             sel.set_option_value(option_id, serde_json::Value::String(value));
@@ -3974,6 +4085,17 @@ impl AppState {
     }
 
     pub fn toggle_thread_model_option_bool(&mut self, tid: &str, option_id: &str, default_val: bool) {
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            let mut sel = self.master_new_work_model_selection();
+            let cur = sel.option_bool(option_id).unwrap_or(default_val);
+            sel.set_option_value(option_id, serde_json::Value::Bool(!cur));
+            self.remember_model_selection(&sel);
+            if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                d.model_selection = Some(sel);
+            }
+            self.master_feed.bump();
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let mut sel = self.master_model_selection();
             let cur = sel.option_bool(option_id).unwrap_or(default_val);
@@ -4004,6 +4126,16 @@ impl AppState {
 
     pub fn set_thread_model(&mut self, tid: &str, selection: ModelSelection) {
         self.model_picker_permissions_open = false;
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            let current_sel = self.master_new_work_model_selection();
+            let resolved = self.resolve_sticky_model_selection(selection, Some(&current_sel));
+            self.remember_model_selection(&resolved);
+            if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                d.model_selection = Some(resolved);
+            }
+            self.master_feed.bump();
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let current_sel = self.master_model_selection();
             let resolved = self.resolve_sticky_model_selection(selection, Some(&current_sel));
@@ -4043,6 +4175,14 @@ impl AppState {
     pub fn set_thread_runtime_mode(&mut self, tid: &str, mode: &str) {
         let next = mode.to_owned();
         self.model_picker_permissions_open = false;
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            self.set_new_thread_supervised(next == "approval-required");
+            if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                d.runtime_mode = Some(next);
+            }
+            self.master_feed.bump();
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             self.master.pending_runtime_mode = Some(next);
             return;
@@ -4067,6 +4207,13 @@ impl AppState {
 
     pub fn set_thread_interaction_mode(&mut self, tid: &str, mode: &str) {
         let next = mode.to_owned();
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            if let super::MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
+                d.interaction_mode = Some(next);
+            }
+            self.master_feed.bump();
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             self.master.pending_interaction_mode = next;
             return;
@@ -4090,6 +4237,15 @@ impl AppState {
     }
 
     pub fn toggle_thread_interaction_mode(&mut self, tid: &str) {
+        if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
+            let next = if self.master_new_work_interaction_mode() == "plan" {
+                "default"
+            } else {
+                "plan"
+            };
+            self.set_thread_interaction_mode(tid, next);
+            return;
+        }
         if tid == super::MASTER_MODEL_TARGET {
             let next = if self.master.pending_interaction_mode == "plan" {
                 "default"
