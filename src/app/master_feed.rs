@@ -2998,19 +2998,6 @@ impl AppState {
             })
     }
 
-    /// Returns whether single-key Hub Slide-Over Sheet triage shortcuts (`j`/`k`, `r`, `e`, `Enter`)
-    /// are currently armed (a thread sheet is open on Hub and no input, terminal, or popover owns
-    /// the keyboard).
-    pub fn is_master_sheet_triage_active(&self) -> bool {
-        self.is_master_page_active()
-            && self.master_top_sheet_thread().is_some()
-            && !self.is_any_text_input_focused()
-            && !self.is_terminal_focused()
-            && !self.master_feed.working_popover_open
-            && !self.master.switch_menu_open
-            && !self.is_master_model_picker_open()
-    }
-
     /// Returns whether the topmost HQ Slide-Over Sheet is rendering the native focused-server
     /// chat workspace (including `"composer-input"`), i.e. focused server & `!show_diff`.
     pub fn is_master_focused_thread_chat_sheet_open(&self) -> bool {

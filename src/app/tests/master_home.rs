@@ -3355,12 +3355,12 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
 
     let mut rt = sized(state, 1440.0, 900.0);
 
-    // 1. Open local focused-server sheet: composer auto-focuses (hiding `[R]` while focused),
-    //    and all header buttons with inline keycaps/tooltips render cleanly.
+    // 1. Open local focused-server sheet: clean header buttons render with no visual shortcut
+    //    keycaps (`composer-sheet-reply-hint` never appears, even when composer is blurred), while
+    //    underlying `r` and `Esc` keyboard shortcuts keep working identically.
     rt.click("master-row-peek/env-home/t-s2");
     settle_frames(&mut rt, 3);
     assert!(rt.state.composer.focused);
-    assert!(!rt.state.is_master_sheet_triage_active());
     assert!(rt.find("composer-sheet-reply-hint").is_none());
     assert!(rt.find("master-sheet-prev").is_some());
     assert!(rt.find("master-sheet-next").is_some());
@@ -3369,17 +3369,16 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     assert!(rt.find("master-sheet-close").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
-    // Blurring the sheet composer arms triage shortcuts and reveals the clickable `[R]` badge.
+    // Blurring the sheet composer must NOT show a visual `[R]` badge, yet pressing `r` still
+    // focuses `composer-input`.
     rt.update(|s, tx| {
         s.composer.focused = false;
         tx.blur();
     });
     settle_frames(&mut rt, 2);
-    assert!(rt.state.is_master_sheet_triage_active());
-    assert!(rt.find("composer-sheet-reply-hint").is_some());
+    assert!(rt.find("composer-sheet-reply-hint").is_none());
 
-    // Clicking `[R]` refocuses `composer-input` and hides `[R]`.
-    rt.click("composer-sheet-reply-hint");
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
     settle_frames(&mut rt, 2);
     assert!(rt.state.composer.focused);
     assert!(rt.find("composer-sheet-reply-hint").is_none());
@@ -3392,7 +3391,8 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
-    // 2. Open remote-server sheet: auto-focuses remote reply input; blurring shows `[R]`.
+    // 2. Open remote-server sheet: auto-focuses remote reply input; blurring shows NO visual `[R]`
+    //    badge, while pressing `r` still refocuses the remote reply input.
     rt.click("master-row-peek/env-remote/t-rem-1");
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
@@ -3405,10 +3405,9 @@ fn hub_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
         tx.blur();
     });
     settle_frames(&mut rt, 2);
-    assert!(rt.state.is_master_sheet_triage_active());
-    assert!(rt.find("master-sheet-reply-hint").is_some());
+    assert!(rt.find("master-sheet-reply-hint").is_none());
 
-    rt.click("master-sheet-reply-hint");
+    rt.key(rune::KeyEvent::from(rune::Key::Text("r".into())));
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
     assert!(rt.find("master-sheet-reply-hint").is_none());

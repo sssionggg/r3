@@ -33,8 +33,8 @@ use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_are
 use crate::ui::theme::{
     Button, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE,
     ICON_DOCK_CARD, ICON_SHIELD, ICON_SPARK, SCROLL_FADE, TabStop as _, centered_status,
-    elevate_overlay, h_hairline, icon_tooltip, is_dark, key_cap_mono, loading_spinner, mono_tiny,
-    pressable, scroll_pane, small_button, status_dot,
+    elevate_overlay, h_hairline, icon_tooltip, is_dark, loading_spinner, pressable, scroll_pane,
+    small_button, status_dot,
 };
 use crate::ui::timeline;
 
@@ -3600,52 +3600,6 @@ fn render_master_sheet_overlay(
     Some(overlay.child(top_sheet))
 }
 
-/// Copyable style for compact 16px inline monospace keycaps embedded inside Slide-Over Sheet
-/// header buttons (`K`, `J`, `E`, `↵`, `Esc`). When single-key triage is paused (typing in a
-/// composer), keycaps dim gently while keeping their width so the header never jitters.
-#[derive(Clone, Copy)]
-struct SheetKeycapStyle {
-    radius: f32,
-    fill: Color,
-    border: Color,
-    fg: Color,
-    font: rune::TextStyle,
-}
-
-impl SheetKeycapStyle {
-    fn new(armed: bool, k: &Kit) -> Self {
-        let c = &k.c;
-        Self {
-            radius: k.radius.xs,
-            fill: if armed { c.layer_02 } else { Color::TRANSPARENT },
-            border: if armed {
-                c.border_weak
-            } else {
-                c.border_weak.alpha(0.45)
-            },
-            fg: if armed {
-                c.text_muted
-            } else {
-                c.text_faint.alpha(0.55)
-            },
-            font: mono_tiny(k),
-        }
-    }
-
-    fn render(self, label: &'static str) -> El {
-        row()
-            .min_w(16.0)
-            .h(16.0)
-            .px(4.0)
-            .radius(self.radius)
-            .center()
-            .shrink_by(0.0)
-            .fill(self.fill)
-            .border(1.0, self.border)
-            .child(text(label).font(self.font).color(self.fg))
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_top_sheet_contents(
     s: &AppState,
@@ -3697,22 +3651,18 @@ fn render_top_sheet_contents(
                         .color(c.text_strong)
                         .truncate(),
                 )
-                .child({
-                    let esc_cap = SheetKeycapStyle::new(true, k);
-                    icon_tooltip(
-                        small_button("", "✕", ButtonVariant::Ghost)
-                            .leading_with(move |_| esc_cap.render("Esc"))
-                            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                                s.pop_master_sheet();
-                                s.focus_active_master_composer_in_window(tx);
-                            })
-                            .build(k),
-                        "master-sheet-close",
-                        "Close sheet",
-                        Some("Esc"),
-                        Placement::Bottom,
-                    )
-                });
+                .child(icon_tooltip(
+                    small_button("", "✕", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.pop_master_sheet();
+                            s.focus_active_master_composer_in_window(tx);
+                        })
+                        .build(k),
+                    "master-sheet-close",
+                    "Close sheet",
+                    Some("Esc"),
+                    Placement::Bottom,
+                ));
             col()
                 .key("master-sheet-recap")
                 .w_full()
@@ -3799,7 +3749,6 @@ fn render_top_sheet_contents(
                 .unwrap_or_else(|| repository.clone());
             let open_env = cur_env.clone();
             let open_pr = resolved_pr.clone();
-            let esc_cap = SheetKeycapStyle::new(true, k);
             let header = row()
                 .w_full()
                 .h(44.0)
@@ -3845,7 +3794,6 @@ fn render_top_sheet_contents(
                 ))
                 .child(icon_tooltip(
                     small_button("", "✕", ButtonVariant::Ghost)
-                        .leading_with(move |_| esc_cap.render("Esc"))
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.pop_master_sheet();
                             s.focus_active_master_composer_in_window(tx);
@@ -4106,11 +4054,8 @@ fn render_top_sheet_contents(
                 ));
             }
 
-            let triage_active = !in_popout && s.is_master_sheet_triage_active();
-            let show_inline_keys = !in_popout && sheet_w >= 720.0;
-
             if show_steppers {
-                let mut prev_btn = Button::new("‹")
+                let prev_btn = Button::new("‹")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Outline)
                     .disabled(!has_prev)
@@ -4119,11 +4064,7 @@ fn render_top_sheet_contents(
                             s.focus_active_master_composer_in_window(tx);
                         }
                     });
-                if show_inline_keys {
-                    let prev_cap = SheetKeycapStyle::new(triage_active && has_prev, k);
-                    prev_btn = prev_btn.trailing_with(move |_| prev_cap.render("K"));
-                }
-                let mut next_btn = Button::new("›")
+                let next_btn = Button::new("›")
                     .control_size(ControlSize::Small)
                     .variant(ButtonVariant::Outline)
                     .disabled(!has_next)
@@ -4132,10 +4073,6 @@ fn render_top_sheet_contents(
                             s.focus_active_master_composer_in_window(tx);
                         }
                     });
-                if show_inline_keys {
-                    let next_cap = SheetKeycapStyle::new(triage_active && has_next, k);
-                    next_btn = next_btn.leading_with(move |_| next_cap.render("J"));
-                }
                 header = header
                     .child(icon_tooltip(
                         prev_btn.build(k),
@@ -4165,15 +4102,11 @@ fn render_top_sheet_contents(
                 "Settle thread"
             };
             if !is_settled {
-                let mut settle_btn = small_button("", settle_label, ButtonVariant::Outline)
+                let settle_btn = small_button("", settle_label, ButtonVariant::Outline)
                     .on_press(|s: &mut AppState, tx: &mut Tx| {
                         s.settle_and_advance_master_sheet();
                         s.focus_active_master_composer_in_window(tx);
                     });
-                if !in_popout {
-                    let settle_cap = SheetKeycapStyle::new(triage_active, k);
-                    settle_btn = settle_btn.trailing_with(move |_| settle_cap.render("E"));
-                }
                 header = header.child(icon_tooltip(
                     settle_btn.build(k),
                     "master-sheet-settle-next",
@@ -4183,15 +4116,10 @@ fn render_top_sheet_contents(
                 ));
             }
 
-            let mut open_btn = small_button("", "↗", ButtonVariant::Ghost)
+            let open_btn = small_button("", "↗", ButtonVariant::Ghost)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.open_thread_from_master(&o_env, &o_tid, tx);
                 });
-            if show_inline_keys {
-                let open_cap = SheetKeycapStyle::new(triage_active, k);
-                open_btn = open_btn.trailing_with(move |_| open_cap.render("↵"));
-            }
-            let esc_cap = SheetKeycapStyle::new(true, k);
             header = header
                 .child(
                     small_button("master-sheet-ask", "Ask Hub", ButtonVariant::Outline)
@@ -4211,7 +4139,6 @@ fn render_top_sheet_contents(
                 ))
                 .child(icon_tooltip(
                     small_button("", "✕", ButtonVariant::Ghost)
-                        .leading_with(move |_| esc_cap.render("Esc"))
                         .on_press(|s: &mut AppState, tx: &mut Tx| {
                             s.pop_master_sheet();
                             s.focus_active_master_composer_in_window(tx);
@@ -4402,7 +4329,7 @@ fn render_top_sheet_contents(
             let can_send = !top.reply_input.text.trim().is_empty() && s.can_operate_in_env(env_id);
             let reply_focused = top.reply_input.focused;
 
-            let mut reply_field = row()
+            let reply_field = row()
                 .grow(1.0)
                 .min_w(0.0)
                 .px(10.0)
@@ -4420,26 +4347,6 @@ fn render_top_sheet_contents(
                     },
                 )
                 .child(reply_area);
-            if triage_active {
-                reply_field = reply_field.child(icon_tooltip(
-                    key_cap_mono("R", k)
-                        .mt(1.0)
-                        .role("button")
-                        .label("Press R to focus reply input")
-                        .cursor(Cursor::Pointer)
-                        .hover_fill(c.layer_03)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| {
-                            if let Some(top) = s.master_feed.sheet_stack.last_mut() {
-                                top.reply_input.focused = true;
-                            }
-                            tx.focus("master-sheet-reply-input", false);
-                        }),
-                    "master-sheet-reply-hint",
-                    "Reply to thread",
-                    Some("R"),
-                    Placement::Top,
-                ));
-            }
 
             let composer_row = row()
                 .key("master-sheet-reply-composer")
@@ -4672,7 +4579,7 @@ fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
                     .border(1.0, c.bg_accent.alpha(0.35))
                     .child(pills_scroll)
                     .child(
-                        small_button("master-launch-cancel", "Esc ✕", ButtonVariant::Ghost)
+                        small_button("master-launch-cancel", "✕", ButtonVariant::Ghost)
                             .on_press(|s: &mut AppState| s.reset_master_composer_mode())
                             .build(k),
                     ),
@@ -4722,7 +4629,7 @@ fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
                         .build(k)
                     }))
                     .child(
-                        small_button("master-reply-cancel", "Esc ✕", ButtonVariant::Ghost)
+                        small_button("master-reply-cancel", "✕", ButtonVariant::Ghost)
                             .on_press(|s: &mut AppState| s.reset_master_composer_mode())
                             .build(k),
                     ),
