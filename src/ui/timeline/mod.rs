@@ -3,6 +3,8 @@
 mod command_output;
 mod density;
 mod markdown;
+#[cfg(test)]
+pub(crate) use markdown::message_image_tile_size;
 pub(crate) mod mermaid;
 mod items;
 pub(crate) mod requests;
@@ -304,6 +306,8 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             is_error,
             is_subtle,
             source_kind,
+            source_thread_id,
+            source_environment_id,
         } => {
             id.hash(h);
             title.hash(h);
@@ -311,6 +315,8 @@ pub(super) fn hash_timeline_item<H: Hasher>(item: &TimelineItem, h: &mut H) {
             is_error.hash(h);
             is_subtle.hash(h);
             source_kind.hash(h);
+            source_thread_id.hash(h);
+            source_environment_id.hash(h);
         }
     }
 }
@@ -1314,9 +1320,7 @@ fn render_sticky_prompt_bar(
         return None;
     }
 
-    let cleaned = crate::protocol::assistant_citations_to_plain_text(
-        &crate::protocol::clean_user_message_text(body),
-    );
+    let cleaned = crate::protocol::plain_user_message_text(body);
     let lines: Vec<String> = if let Some(auto) = automation.as_deref() {
         let summary = automation_summary_text(s, auto, &cleaned);
         vec![if summary.is_empty() {
@@ -1742,7 +1746,11 @@ fn render_turn_block(
         }
     };
     let block = || col().w_full().gap(message_gap(s)).child(prompt());
-    let key = format!("turn/{turn_id}");
+    let key = if feed.restricted && scroll_root_key == "master-peek-scroll" {
+        format!("peek-turn/{turn_id}")
+    } else {
+        format!("turn/{turn_id}")
+    };
     if is_active {
         let active = append_active_timeline_slice(block().key(key), s, feed, body_slice, k);
         return apply_find_highlight(active);
@@ -1752,6 +1760,8 @@ fn render_turn_block(
         has_folded_match,
         scroll_root_key,
         feed.main,
+        feed.restricted,
+        feed.env_id,
         feed.width.round() as u32,
         feed.thread_id(),
         hash_turn_items_with_global(
@@ -1783,9 +1793,18 @@ const CHAT_GUTTER: f32 = 20.0;
 /// Right inset that keeps the chat column clear of the Thread Details card, or `None` when the
 /// stage is too narrow to show both. Same rule as the web app's `threadDetailsCardLayout.ts`.
 pub(crate) fn thread_card_lane(stage_w: f32) -> Option<f32> {
+    thread_card_lane_with_min_chat(stage_w, 640.0)
+}
+
+/// Right inset for the Thread Details card inside a stacked HQ Slide-Over Sheet, keeping the
+/// details card cleanly side-by-side by default across standard desktop widths (`sheet_w >= 810`).
+pub(crate) fn sheet_thread_card_lane(sheet_w: f32) -> Option<f32> {
+    thread_card_lane_with_min_chat(sheet_w, 460.0)
+}
+
+fn thread_card_lane_with_min_chat(stage_w: f32, min_chat: f32) -> Option<f32> {
     const CARD_LANE: f32 = 284.0 + 14.0 + 16.0;
-    const MIN_CHAT: f32 = 640.0;
-    if stage_w - CARD_LANE - STAGE_GUTTER < MIN_CHAT {
+    if stage_w - CARD_LANE - STAGE_GUTTER < min_chat {
         return None;
     }
     let centered = STAGE_GUTTER + crate::ui::custom::chat_column_w() + 2.0 * CARD_LANE - stage_w;
@@ -2011,7 +2030,13 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     let card_lane = (s.thread_card_fits.get()
         && s.thread_card_shown()
         && s.active_thread().is_some())
-    .then(|| thread_card_lane(stage_w))
+    .then(|| {
+        if s.is_master_focused_thread_chat_sheet_open() {
+            sheet_thread_card_lane(stage_w)
+        } else {
+            thread_card_lane(stage_w)
+        }
+    })
     .flatten();
     let (gutter, lane) =
         card_lane.map_or((CHAT_GUTTER, CHAT_GUTTER), |lane| (STAGE_GUTTER, lane));
@@ -2050,7 +2075,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
     // history never changes containers or loses the viewport's anchor.
     let feed = if !items.is_empty() {
         let turns_list = virtual_turns(
-            s, items, items_struct_rev, &user_positions, None, s.active_timeline_scroll_key(), feed_w, Rc::clone(&chat_k),
+            s, items, items_struct_rev, &user_positions, None, s.active_timeline_scroll_key(), feed_w, false, Rc::clone(&chat_k),
         );
         let mut wrap = col()
             .key("timeline-content")
@@ -2657,7 +2682,62 @@ pub(super) fn popout_turns(
         Some(thread_id),
         scroll_key.to_owned(),
         feed_w,
+        false,
         chat_kit(s, k),
+    )
+}
+
+/// Shared global interactive timeline hash computed once per Master stream frame.
+pub(crate) fn timeline_global_interactive_hash(s: &AppState) -> u64 {
+    let mut global_ih = crate::ui::theme::FastHasher::new();
+    hash_timeline_global_interactive_state(s, &mut global_ih);
+    global_ih.finish()
+}
+
+/// Renders one Master conversation turn slice inside the Master Control Center virtualized stream,
+/// reusing `r3`'s rich turn block renderer (markdown, tool calls, citations, HTML renders, links).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_master_turn_slice(
+    s: &AppState,
+    env_id: &str,
+    thread_id: &str,
+    slice: &[TimelineItem],
+    start_idx: usize,
+    is_active_turn: bool,
+    scroll_root_key: &str,
+    feed_w: f32,
+    global_interactive: u64,
+    k: &Kit,
+) -> El {
+    let is_focused = crate::app::master_feed::norm_env_id(&s.environment.environment_id)
+        == crate::app::master_feed::norm_env_id(env_id);
+    let feed = Feed {
+        thread: s.thread_in_env(env_id, thread_id),
+        env_id: Some(env_id),
+        main: false,
+        width: feed_w,
+        // HQ's own Master thread renders secret inputs inline when its home server is focused;
+        // when HQ lives on a remote non-focused server, route via "Open thread" onto that server.
+        restricted: !is_focused,
+    };
+    let slice_rev = if is_focused {
+        s.timelines
+            .get(thread_id)
+            .map(|v| v.slice_rev((start_idx + slice.len()).min(v.len())))
+    } else {
+        None
+    };
+    let ck = chat_kit(s, k);
+    render_turn_block(
+        s,
+        feed,
+        slice,
+        slice_rev,
+        start_idx,
+        is_active_turn,
+        scroll_root_key,
+        global_interactive,
+        &ck,
     )
 }
 
@@ -2672,6 +2752,7 @@ fn virtual_turns(
     popout: Option<&str>,
     scroll_root_key: String,
     feed_w: f32,
+    restricted: bool,
     chat_k: Rc<Kit>,
 ) -> El {
     let thread_id = popout.or(s.selected_thread.as_deref()).unwrap_or_default();
@@ -2762,8 +2843,10 @@ fn virtual_turns(
                         st.timelines.get(id),
                         Feed {
                             thread: st.thread_by_id(id),
+                            env_id: None,
                             main: false,
                             width: feed_w,
+                            restricted,
                         },
                     ),
                     None => (
@@ -2977,10 +3060,10 @@ pub(crate) fn estimate_timeline_slice_height(
                     text, attachments, ..
                 } => {
                     let img_count = attachments.iter().filter(|a| a.is_image()).count();
-                    let img_rows = img_count.div_ceil(4) as f32;
+                    let img_rows = img_count.div_ceil(3) as f32;
                     let other_att = attachments.len() > img_count;
                     24.0 + est_text_h(text, (chars_per_line * 0.82).max(20.0), line_h)
-                        + img_rows * 104.0
+                        + img_rows * 164.0
                         + if other_att { 32.0 } else { 0.0 }
                 }
                 TimelineItem::AssistantMessage { text, .. } => {

@@ -668,23 +668,38 @@ impl AppState {
     }
 
     pub(super) fn clear_secret_inputs(&mut self, request_id: &str) {
-        if let Some(mut edit) = self.secret_inputs.remove(request_id) {
+        clear_secret_inputs_in_maps(
+            &mut self.secret_inputs,
+            &mut self.secret_field_inputs,
+            &mut self.secret_revealed_fields,
+            request_id,
+        );
+    }
+}
+
+pub(super) fn clear_secret_inputs_in_maps(
+    secret_inputs: &mut HashMap<String, TextEdit>,
+    secret_field_inputs: &mut HashMap<(String, String), TextEdit>,
+    secret_revealed_fields: &mut HashSet<(String, String)>,
+    request_id: &str,
+) {
+    if let Some(mut edit) = secret_inputs.remove(request_id) {
+        wipe_text_edit(&mut edit);
+    }
+    let matching_keys: Vec<(String, String)> = secret_field_inputs
+        .keys()
+        .filter(|(rid, _)| rid == request_id)
+        .cloned()
+        .collect();
+    for k in matching_keys {
+        if let Some(mut edit) = secret_field_inputs.remove(&k) {
             wipe_text_edit(&mut edit);
         }
-        let matching_keys: Vec<(String, String)> = self
-            .secret_field_inputs
-            .keys()
-            .filter(|(rid, _)| rid == request_id)
-            .cloned()
-            .collect();
-        for k in matching_keys {
-            if let Some(mut edit) = self.secret_field_inputs.remove(&k) {
-                wipe_text_edit(&mut edit);
-            }
-        }
-        self.secret_revealed_fields
-            .retain(|(rid, _)| rid != request_id);
     }
+    secret_revealed_fields.retain(|(rid, _)| rid != request_id);
+}
+
+impl AppState {
 
     pub fn blur_secret_inputs(&mut self) {
         for edit in self.secret_inputs.values_mut() {
@@ -1026,6 +1041,26 @@ impl AppState {
                 }
             }
         }
+        if let Some(page) = self.cached_thread_pages.get_mut(&key.thread_id) {
+            let mut next = (**page).clone();
+            for item in &mut next.items {
+                let status = match item {
+                    TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
+                        &mut req.status
+                    }
+                    TimelineItem::UserInputRequest { request_id, status, .. }
+                        if request_id == &key.request_id =>
+                    {
+                        status
+                    }
+                    _ => continue,
+                };
+                if is_runtime_request_pending(status) {
+                    *status = label.to_owned();
+                }
+            }
+            *page = std::sync::Arc::new(next);
+        }
         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == key.thread_id)
             && thread
                 .pending_runtime_request
@@ -1037,6 +1072,7 @@ impl AppState {
                 thread.status = "idle".to_owned();
             }
         }
+        self.master_feed.bump();
         self.set_notice_banner(notice);
     }
 }

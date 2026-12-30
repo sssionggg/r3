@@ -59,13 +59,14 @@ impl AppState {
         let has_master_draft = !self.master.input.text.trim().is_empty()
             || !self.master.attachments.is_empty()
             || !self.master.attached_threads.is_empty()
+            || !self.master.attached_projects.is_empty()
             || self.master.pending_launch.is_some();
         if self.keeps_drafts() {
             if self.citation_editor.is_some() {
                 losses.push("the comment you’re writing on a quote".to_owned());
             }
             if has_master_draft {
-                losses.push("unsent Master Thread message".to_owned());
+                losses.push("unsent Hub message".to_owned());
             }
         } else if has_drafts || has_master_draft || self.citation_editor.is_some() {
             losses.push("unsent drafts and any attached files or citations".to_owned());
@@ -600,6 +601,7 @@ impl AppState {
         self.persisted.saved_ssh_targets.retain(|t| !t.is_target(target));
         for env_id in &removed_envs {
             self.persisted.queued_thread_changes.retain(|q| q.environment_id != *env_id);
+            self.master_feed.forget_env(env_id);
             if self.environment.environment_id != *env_id && self.bridge.is_some() {
                 crate::storage::clear_warm_cache_for_env(env_id);
             }
@@ -1211,6 +1213,11 @@ impl AppState {
         self.persisted.hidden_servers.retain(|hidden| hidden != id);
         self.persisted.excluded_sidebar_environments.retain(|hidden| hidden != id);
         self.other_servers.list_mut().retain(|o| o.id != id);
+        self.master_feed.forget_env(id);
+        self.work_news.forget_env(id);
+        if self.persisted.primary_master_env_id.as_deref() == Some(id) {
+            self.persisted.primary_master_env_id = None;
+        }
         if self.environment.environment_id != id {
             self.draft_keeper.files.forget_matching(|key| {
                 key == id
@@ -1219,6 +1226,7 @@ impl AppState {
                         .iter()
                         .any(|url| key == format!("{id}@direct:{url}"))
             });
+            self.master_feed.forget_env(id);
             if self.bridge.is_some() {
                 crate::storage::clear_warm_cache_for_env(id);
             }
@@ -1340,6 +1348,7 @@ impl AppState {
         self.terminal_status = "disconnected".to_owned();
         self.terminals = Terminals::default();
         self.script_settings = ScriptSettings::default();
+        self.master_feed.clear_all();
         if self.bridge.is_some() {
             clear_warm_cache();
         }

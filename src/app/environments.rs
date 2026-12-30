@@ -460,11 +460,12 @@ impl EnvironmentSessionData {
         let has_master_draft = !self.master.input.text.trim().is_empty()
             || !self.master.attachments.is_empty()
             || !self.master.attached_threads.is_empty()
+            || !self.master.attached_projects.is_empty()
             || self.master.pending_launch.is_some();
         if !keeps_drafts && has_drafts {
             losses.push("unsent drafts".to_owned());
         } else if has_master_draft {
-            losses.push("unsent Master Thread message".to_owned());
+            losses.push("unsent Hub message".to_owned());
         }
         if !self.pr_reply.text.trim().is_empty()
             || !self.pr_comment.text.trim().is_empty()
@@ -665,8 +666,7 @@ impl AppState {
     /// Sends a `ClientCommand` to the specific environment's live bridge.
     pub(crate) fn send_to_env(&self, env_id: &str, cmd: ClientCommand) -> bool {
         if let Some(bridge) = self.bridge_for_env(env_id) {
-            bridge.send(cmd);
-            true
+            bridge.try_send(cmd)
         } else {
             false
         }
@@ -1461,7 +1461,7 @@ impl AppState {
         // Hydrate active-view feeds & reload any background-stale visible timelines.
         if self.connection.is_live() {
             self.subscribe_missing_visible_timelines(true);
-            if self.is_master_chatbox_visible() {
+            if self.is_master_conversation_shown() {
                 self.ensure_master_subscribed();
             }
             if self.active_modal == ActiveModal::Settings {
@@ -2362,6 +2362,7 @@ impl AppState {
             }
         }
         self.other_servers.list_mut().retain(|o| o.id != env_id);
+        self.master_feed.forget_env(env_id);
         self.draft_keeper.files.forget_matching(|key| {
             key == env_id
                 || key.starts_with(&format!("{env_id}@connect:"))

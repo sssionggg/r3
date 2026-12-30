@@ -272,7 +272,7 @@ impl AppState {
             if self.citation_editor.is_some() {
                 SpeechDestination::CitationEditor
             } else if self.master_popout_focused
-                || (self.is_master_chatbox_visible() && self.master.input.focused)
+                || (self.is_master_surface_visible() && self.master.input.focused)
             {
                 SpeechDestination::MasterComposer
             } else {
@@ -1508,7 +1508,10 @@ impl AppState {
                 tx.focus(format!("side-chat-input/{tid}"), false);
             }
             _ => {
-                if self.active_tab == WorkspaceTab::Chat && !self.is_right_panel_maximized() {
+                if (self.active_tab == WorkspaceTab::Chat
+                    || self.is_master_focused_thread_sheet_open())
+                    && !self.is_right_panel_maximized()
+                {
                     self.composer.focused = true;
                     tx.focus("composer-input", false);
                 }
@@ -1681,7 +1684,8 @@ impl AppState {
     }
 
     pub fn is_any_text_input_focused(&self) -> bool {
-        let on_chat = self.active_tab == WorkspaceTab::Chat;
+        let on_chat =
+            self.active_tab == WorkspaceTab::Chat || self.is_master_focused_thread_sheet_open();
         let on_prs = self.active_tab == WorkspaceTab::PullRequests;
         (on_chat && self.composer.focused)
             || self.citation_editor.is_some()
@@ -1727,7 +1731,8 @@ impl AppState {
             || self.renaming_thread.is_some()
             || self.sidebar_thread_menu.is_some()
             || self.has_blocking_modal()
-            || (self.is_master_chatbox_visible() && self.master.input.focused)
+            || (self.is_master_surface_visible()
+                && (self.master.input.focused || self.master_feed.is_sheet_reply_focused()))
             || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
     }
 
@@ -2396,23 +2401,36 @@ impl AppState {
             None
         };
 
-        if self.is_connection_offline() && self.bridge.is_some() {
+        let is_master = popout == Some(super::MASTER_ATTACHMENT_TARGET);
+        let target_env = is_master.then(|| self.master_active_target_env());
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let remote_target = target_env.as_deref().filter(|env| *env != focused_env);
+        if remote_target.is_none() && self.is_connection_offline() && self.bridge.is_some() {
             self.evict_attachment_cache_key(&local_id);
             self.error_banner =
                 Some("Server is offline — reconnect before attaching files.".to_owned());
             return;
         }
-        if !self.connection.is_live() && self.bridge.is_some() {
+        let target_live = if let Some(rem) = remote_target {
+            self.can_operate_in_env(rem) && self.bridge_for_env(rem).is_some()
+        } else {
+            self.connection.is_live()
+        };
+        if !target_live && (remote_target.is_some() || self.bridge.is_some()) {
             self.evict_attachment_cache_key(&local_id);
             self.error_banner =
-                Some("Connect to a T3 Code server before attaching files.".to_owned());
+                Some("Connect to the target T3 Code server before attaching files.".to_owned());
             return;
         }
         self.keep_attached_file(&local_id, Arc::clone(&bytes));
-        let socket_live = self.connection.is_live() && !self.connection.is_offline_or_reconnecting();
+        let socket_live = if remote_target.is_some() {
+            target_live
+        } else {
+            self.connection.is_live() && !self.connection.is_offline_or_reconnecting()
+        };
         let status = if socket_live {
             ComposerAttachmentStatus::Uploading
-        } else if self.connection.is_live() {
+        } else if target_live {
             // Keep attachments queued while the WebSocket is temporarily reconnecting so they
             // upload automatically as soon as `WsStatus(true)` arrives instead of failing at once.
             ComposerAttachmentStatus::Waiting
@@ -2431,13 +2449,18 @@ impl AppState {
             mime_type: mime_type.clone(),
             bytes,
         });
+        if let Some(ref tenv) = target_env {
+            self.master_feed
+                .attachment_envs
+                .insert(local_id.clone(), tenv.clone());
+        }
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
             Some(id) => self.popout_attachments_mut(id),
             None => &mut self.composer_attachments,
         };
         attachments.push(ComposerAttachment {
-            local_id,
+            local_id: local_id.clone(),
             kind,
             name,
             mime_type,
@@ -2447,7 +2470,19 @@ impl AppState {
             raw_bytes,
         });
         if let Some(cmd) = upload {
-            self.send_live(cmd);
+            if let Some(rem) = remote_target {
+                if !self.send_to_env(rem, cmd) {
+                    self.master.attachments.retain(|a| a.local_id != local_id);
+                    self.master_feed.attachment_envs.remove(&local_id);
+                    self.evict_attachment_cache_key(&local_id);
+                    self.error_banner = Some(format!(
+                        "{} is offline — could not upload attachment.",
+                        self.env_label_for(rem)
+                    ));
+                }
+            } else {
+                self.send_live(cmd);
+            }
         }
     }
 
@@ -2487,19 +2522,34 @@ impl AppState {
             self.set_error_banner(super::ATTACHMENT_FILE_GONE);
             return false;
         };
-        if self.is_connection_offline() && self.bridge.is_some() {
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let remote_target = self
+            .master_feed
+            .attachment_envs
+            .get(local_id)
+            .cloned()
+            .filter(|env| env != &focused_env);
+        if remote_target.is_none() && self.is_connection_offline() && self.bridge.is_some() {
             self.set_error_banner("Server is offline — reconnect before retrying the upload.");
             return false;
         }
-        if !self.connection.is_live() && self.bridge.is_some() {
-            self.set_error_banner("Connect to a T3 Code server before retrying the upload.");
+        let target_live = if let Some(ref rem) = remote_target {
+            self.can_operate_in_env(rem) && self.bridge_for_env(rem).is_some()
+        } else {
+            self.connection.is_live()
+        };
+        if !target_live && (remote_target.is_some() || self.bridge.is_some()) {
+            self.set_error_banner("Connect to the target T3 Code server before retrying the upload.");
             return false;
         }
-        let socket_live =
-            self.connection.is_live() && !self.is_connection_offline_or_reconnecting();
+        let socket_live = if remote_target.is_some() {
+            target_live
+        } else {
+            self.connection.is_live() && !self.is_connection_offline_or_reconnecting()
+        };
         let next_status = if socket_live {
             ComposerAttachmentStatus::Uploading
-        } else if self.connection.is_live() {
+        } else if target_live {
             ComposerAttachmentStatus::Waiting
         } else {
             ComposerAttachmentStatus::Ready(local_id.to_owned())
@@ -2518,18 +2568,33 @@ impl AppState {
             self.clear_error_banner();
         }
         if socket_live {
-            self.send_live(ClientCommand::UploadAttachment {
+            let cmd = ClientCommand::UploadAttachment {
                 local_id: local_id.to_owned(),
                 kind,
                 name,
                 mime_type,
                 bytes,
-            });
+            };
+            if let Some(ref rem) = remote_target {
+                if !self.send_to_env(rem, cmd) {
+                    if let Some(att) = self.draft_attachment_mut(local_id) {
+                        att.status = ComposerAttachmentStatus::Failed("Server offline".to_owned());
+                    }
+                    self.set_error_banner(format!(
+                        "{} is offline — could not retry attachment upload.",
+                        self.env_label_for(rem)
+                    ));
+                    return false;
+                }
+            } else {
+                self.send_live(cmd);
+            }
         }
         true
     }
 
     pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
+        let is_master = popout == Some(super::MASTER_ATTACHMENT_TARGET);
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
             Some(id) => self.popout_attachments_mut(id),
@@ -2537,11 +2602,18 @@ impl AppState {
         };
         if let Some(pos) = attachments.iter().position(|a| a.local_id == local_id) {
             let removed = attachments.remove(pos);
+            let owner_env = is_master
+                .then(|| self.master_feed.attachment_envs.remove(&removed.local_id))
+                .flatten();
             self.hide_attachment_tooltips(&removed.local_id);
             self.evict_attachment_cache_key(&removed.local_id);
             if let ComposerAttachmentStatus::Ready(server_id) = removed.status {
                 self.evict_attachment_cache_key(&server_id);
-                self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+                if let Some(env) = owner_env {
+                    let _ = self.send_to_env(&env, ClientCommand::DeletePendingAttachment(server_id));
+                } else {
+                    self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+                }
             }
         }
     }
@@ -3709,7 +3781,7 @@ impl AppState {
             self.model_picker_search.focused = false;
             if let Some(tid) = side_thread_id {
                 if self.is_master_model_picker_target(tid) {
-                    if self.is_master_chatbox_visible() {
+                    if self.is_master_surface_visible() {
                         self.master.input.focused = true;
                         self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                     }
@@ -3760,7 +3832,7 @@ impl AppState {
                     tx.focus(super::MASTER_POPOUT_INPUT_KEY, false);
                     return;
                 }
-                if self.is_master_chatbox_visible() {
+                if self.is_master_surface_visible() {
                     self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                 }
             } else {
@@ -3822,15 +3894,12 @@ impl AppState {
         self.save_persisted();
     }
 
-    pub fn model_option_descriptors_for_thread(
+    pub fn model_option_descriptors_for_selection(
         &self,
-        thread: Option<&ThreadShell>,
+        selection: &ModelSelection,
     ) -> Vec<ProviderOptionDescriptor> {
-        let Some(active) = thread else {
-            return Vec::new();
-        };
-        let inst = active.model_selection.provider_label();
-        let slug = active.model_selection.model.as_str();
+        let inst = selection.provider_label();
+        let slug = selection.model.as_str();
         let Some(prov) = self
             .providers
             .iter()
@@ -3853,6 +3922,16 @@ impl AppState {
             return profile.clone();
         }
         Vec::new()
+    }
+
+    pub fn model_option_descriptors_for_thread(
+        &self,
+        thread: Option<&ThreadShell>,
+    ) -> Vec<ProviderOptionDescriptor> {
+        let Some(active) = thread else {
+            return Vec::new();
+        };
+        self.model_option_descriptors_for_selection(&active.model_selection)
     }
 
     pub fn active_model_option_descriptors(&self) -> Vec<ProviderOptionDescriptor> {

@@ -141,8 +141,7 @@ impl AppState {
     pub(super) fn is_conversation_open(&self, thread_id: &str) -> bool {
         self.selected_thread.as_deref() == Some(thread_id)
             || self.popout_threads.contains_key(thread_id)
-            || ((self.is_master_chatbox_visible() || self.is_master_popout_open())
-                && self.is_master_thread(thread_id))
+            || (self.is_master_conversation_shown() && self.is_master_thread(thread_id))
             || self.right_panel_by_thread.values().flat_map(|panel| &panel.surfaces).any(|surface| {
                 matches!(
                     &surface.kind,
@@ -314,7 +313,7 @@ impl AppState {
                 open_tids.push(tid.clone());
             }
         }
-        if (self.is_master_chatbox_visible() || self.is_master_popout_open())
+        if self.is_master_conversation_shown()
             && let Some(mtid) = self.master_thread_id()
             && !open_tids.iter().any(|existing| existing == mtid)
         {
@@ -389,6 +388,7 @@ impl AppState {
             self.apply_event(ev);
         }
         self.recent_activity.flush(false);
+        self.master_feed.flush(false);
         true
     }
 
@@ -451,17 +451,21 @@ impl AppState {
                 !self.timelines.contains_key(tid)
                     && (!skip_loading_and_drafts || !self.loading_threads.contains(tid))
             });
-        let master_target = self
-            .is_master_surface_visible()
-            .then(|| self.master_thread_id().map(str::to_owned))
-            .flatten()
-            .filter(|tid| {
-                self.selected_thread.as_deref() != Some(tid.as_str())
-                    && side_missing.as_deref() != Some(tid.as_str())
-                    && (!skip_loading_and_drafts
-                        || (!self.timelines.contains_key(tid)
-                            && !self.loading_threads.contains(tid)))
-            });
+        let need_master_sub = self.is_master_surface_visible()
+            && self
+                .home_master_thread_id()
+                .is_some_and(|tid| {
+                    let is_home_focused = self.is_focused_env_home_master();
+                    if is_home_focused {
+                        self.selected_thread.as_deref() != Some(tid)
+                            && side_missing.as_deref() != Some(tid)
+                            && (!skip_loading_and_drafts
+                                || (!self.timelines.contains_key(tid)
+                                    && !self.loading_threads.contains(tid)))
+                    } else {
+                        self.home_master_timeline_slice().is_empty()
+                    }
+                });
         if let Some(bridge) = self.bridge.as_ref() {
             if let Some(tid) = sel_missing {
                 self.loading_threads.insert(tid.clone());
@@ -475,8 +479,8 @@ impl AppState {
                 });
             }
         }
-        if let Some(mtid) = master_target {
-            self.subscribe_side_thread(&mtid, false);
+        if need_master_sub {
+            self.ensure_master_subscribed();
         }
     }
 
@@ -517,7 +521,16 @@ impl AppState {
             && !thread.is_settled()
             && !thread.is_archived();
         if now_done {
-            let ts = now_ts.map(str::to_owned).unwrap_or_else(now_iso8601_utc);
+            let prev_ms = thread
+                .latest_run_completed_at
+                .as_deref()
+                .and_then(crate::protocol::parse_iso8601_utc_ms)
+                .unwrap_or(0);
+            let ts = now_ts.map(str::to_owned).unwrap_or_else(|| {
+                crate::protocol::iso8601_utc_from_epoch_ms(
+                    self.adjusted_epoch_ms().max(prev_ms.saturating_add(1)),
+                )
+            });
             if overwrite_completed_at
                 || thread
                     .latest_run_completed_at
@@ -1059,6 +1072,7 @@ impl AppState {
             ClientEvent::CloudSignedOut => {
                 self.reset_recaps();
                 self.recent_activity = Default::default();
+                self.master_feed.clear_all();
                 self.clear_cloud_auth_state();
                 if self.bridge.is_some() {
                     clear_warm_cache();
@@ -1209,6 +1223,7 @@ impl AppState {
                 }
                 self.scrub_revoked_catalog_tokens(&revoked_env_id, revoked_url.as_deref());
                 self.save_persisted();
+                self.master_feed.clear_all();
                 if self.bridge.is_some() {
                     clear_warm_cache();
                 }
@@ -1295,6 +1310,8 @@ impl AppState {
             ClientEvent::WsStatus(live) => {
                 if !live {
                     self.cancel_in_flight_workspace_snapshots();
+                    let cur_env = self.environment.environment_id.clone();
+                    self.clear_master_prefetches_for_env(&cur_env);
                 }
                 if !live && !self.runtime_requests.sending.is_empty() {
                     self.runtime_requests.sending.clear();
@@ -1662,6 +1679,8 @@ impl AppState {
             }
             ClientEvent::ThreadPrefetchFailed(thread_id) => {
                 self.in_flight_idle_prefetches.remove(&thread_id);
+                let env_id = self.environment.environment_id.clone();
+                self.fail_master_waiting_prefetch(&env_id, &thread_id);
             }
             ClientEvent::IdleThreadSnapshotCached {
                 environment_id,
@@ -1669,6 +1688,12 @@ impl AppState {
                 page,
             } => {
                 self.in_flight_idle_prefetches.remove(&thread_id);
+                let finished_env = if environment_id.is_empty() {
+                    self.environment.environment_id.clone()
+                } else {
+                    environment_id.clone()
+                };
+                self.finish_master_waiting_prefetch(&finished_env, &thread_id);
                 if !self.connection.is_live()
                     || (!environment_id.is_empty()
                         && self.environment.environment_id != environment_id)
@@ -1718,7 +1743,32 @@ impl AppState {
                             page.shell_hint.as_deref().cloned(),
                             page.subagents.clone(),
                         );
-                        if !self.timelines.contains_key(&thread_id) {
+                        let needs_waiting_refresh = self
+                            .thread_by_id(&thread_id)
+                            .is_some_and(|t| {
+                                t.is_waiting_on_user()
+                                    && t.pending_runtime_request.as_ref().is_some_and(|r| {
+                                        !self.timelines.get(&thread_id).is_some_and(|items| {
+                                            items.iter().any(|it| match it {
+                                                TimelineItem::ApprovalRequest(a) => {
+                                                    a.request_id == r.request_id
+                                                }
+                                                TimelineItem::UserInputRequest {
+                                                    request_id,
+                                                    ..
+                                                } => request_id == &r.request_id,
+                                                TimelineItem::SecretRequest(s) => {
+                                                    s.id == r.request_id
+                                                }
+                                                _ => false,
+                                            })
+                                        })
+                                    })
+                            });
+                        if !self.timelines.contains_key(&thread_id) || needs_waiting_refresh {
+                            if needs_waiting_refresh {
+                                self.timelines.remove(&thread_id);
+                            }
                             self.store_cached_thread_page(thread_id.clone(), page);
                             self.thread_sequences
                                 .entry(thread_id)
@@ -1795,7 +1845,9 @@ impl AppState {
                 self.make_queued_changes(true);
                 if self.server_tracks_visits() {
                     self.follow_all_read_states();
-                } else if let Some(sel_id) = self.selected_thread.clone() {
+                } else if self.on_threads_page()
+                    && let Some(sel_id) = self.selected_thread.clone()
+                {
                     self.mark_thread_visited(&sel_id);
                 }
                 self.sync_right_panel_pane();
@@ -1808,6 +1860,9 @@ impl AppState {
                 self.last_working_tick_sec = self.adjusted_epoch_ms().div_euclid(1000);
                 self.mark_diff_dirty();
                 self.persist_warm_cache();
+                self.pin_home_master_env_if_unset();
+                let cur_env_id = self.environment.environment_id.clone();
+                self.seed_master_stream_for_env(&cur_env_id);
                 self.detect_and_prefetch_idle_threads();
                 self.prewarm_top_inbox_threads();
                 self.note_thread_news(None, Instant::now());
@@ -1897,8 +1952,10 @@ impl AppState {
                 self.draft_threads.remove(&tid);
                 let launch_in_flight = self.in_flight_launches.contains_key(&tid);
                 let mut prev_branch: Option<Box<str>> = None;
+                let mut prev_completed_at: Option<Box<str>> = None;
                 let was_active = if let Some(prev) = self.threads.iter().find(|t| t.id == tid) {
                     prev_branch = prev.branch.clone();
+                    prev_completed_at = prev.latest_run_completed_at.clone();
                     if launch_in_flight {
                         // Preserve optimistic PR link / fork lineage while `launchThread` and its
                         // follow-up `thread.pull-request.link` RPC are still in flight.
@@ -1916,8 +1973,14 @@ impl AppState {
                 };
                 self.apply_known_merged_prs_to_links(&mut thread.pull_requests);
                 self.propagate_merged_thread_pr_links(&thread.pull_requests);
-                let now_done =
-                    self.reconcile_thread_runtime_update(&mut thread, was_active, false, None);
+                let stale_completed =
+                    was_active && thread.latest_run_completed_at == prev_completed_at;
+                let now_done = self.reconcile_thread_runtime_update(
+                    &mut thread,
+                    was_active,
+                    stale_completed,
+                    None,
+                );
                 self.clear_pending_worktree_if_resolved(&thread);
                 let new_branch = thread.branch.clone();
                 let is_side = thread.is_side_chat();
@@ -3600,6 +3663,11 @@ impl AppState {
                 });
                 if !self.focused_pull_requests_loading() {
                     self.persist_warm_cache();
+                    let env_id = self.environment.environment_id.clone();
+                    let prs = self.pull_requests.as_slice().to_vec();
+                    let complete_refresh =
+                        self.pr_refresh_epoch > 0 && self.pr_refresh_error.is_none();
+                    self.observe_master_pr_changes_with_refresh(&env_id, &prs, complete_refresh);
                 }
                 if self.pr_page_key.is_none() {
                     self.sync_pr_page();
@@ -3898,6 +3966,8 @@ impl AppState {
                 Err(why) => self.set_error_banner(why),
             },
             ClientEvent::Disconnected => {
+                let cur_env = self.environment.environment_id.clone();
+                self.clear_master_prefetches_for_env(&cur_env);
                 self.lose_browser_page();
                 self.panel_access.reset_server_jobs();
                 self.connected_via_t3_connect = false;

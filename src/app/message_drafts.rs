@@ -267,7 +267,7 @@ impl AppState {
                         self.master.attached_threads.push(ctx);
                     }
                 }
-                self.is_master_surface_visible() || self.is_master_popout_open()
+                self.is_master_conversation_shown()
             }
             ComposerKind::Popout
                 if self.popout_threads.get(thread_id).is_some_and(|h| !h.is_closed()) =>

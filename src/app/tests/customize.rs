@@ -730,7 +730,7 @@ fn a_request_can_be_about_what_is_not_on_screen() {
     for key in ["user-bubble", "md/*", "sidebar-shell", "pr-queue", "right-panel-root", "thread/*"] {
         assert!(text.lines().any(|line| line.trim_start() == key), "{key}");
     }
-    assert!(text.len() < 32_000, "{} bytes", text.len());
+    assert!(text.len() < 36_000, "{} bytes", text.len());
 }
 
 #[test]

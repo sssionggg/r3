@@ -708,8 +708,17 @@ fn build_thread_workspace_card(
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.open_right_panel_diff();
-                s.apply_pending_layout_effects(tx);
+                if s.is_master_focused_thread_chat_sheet_open()
+                    && let Some((env, tid)) = s
+                        .master_top_sheet_thread()
+                        .map(|(e, t)| (e.to_owned(), t.to_owned()))
+                {
+                    s.master_peek_diff(env, tid);
+                    s.focus_active_master_composer_in_window(tx);
+                } else {
+                    s.open_right_panel_diff();
+                    s.apply_pending_layout_effects(tx);
+                }
             })
             .child(icon(&ICON_DIFF, 14.0).color(c.text_muted))
             .child(text("Changes").font(k.ty.ui).color(c.text_base).shrink_by(0.0))
