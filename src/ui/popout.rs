@@ -436,6 +436,14 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
         {
             return true;
         }
+        if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+            s.navigate_back_in_window(tx);
+            return true;
+        }
+        if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+            s.navigate_forward_in_window(tx);
+            return true;
+        }
         if ev.is_command('n') && !ev.mods.alt {
             if !tx.key_repeat() {
                 s.enter_master_new_work_mode();

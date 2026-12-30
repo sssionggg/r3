@@ -946,7 +946,7 @@ impl AppState {
 
     pub(super) fn current_nav_entry(&self) -> Option<NavEntry> {
         match self.active_tab {
-            WorkspaceTab::Master => Some(NavEntry::Master),
+            WorkspaceTab::Master => Some(NavEntry::Master(self.current_master_sheet_kinds())),
             WorkspaceTab::PullRequests => Some(NavEntry::PullRequests),
             WorkspaceTab::Automations => Some(NavEntry::Automations),
             WorkspaceTab::Usage => Some(NavEntry::Usage),
@@ -959,7 +959,7 @@ impl AppState {
 
     pub(super) fn is_nav_entry_valid(&self, entry: &NavEntry) -> bool {
         match entry {
-            NavEntry::Master => true,
+            NavEntry::Master(stack) => stack.iter().all(|k| self.is_master_sheet_kind_valid(k)),
             NavEntry::Thread(tid) => {
                 self.all_threads_iter()
                     .any(|t| t.id == *tid && t.deleted_at.is_none())
@@ -967,6 +967,20 @@ impl AppState {
             }
             NavEntry::PullRequests | NavEntry::Automations | NavEntry::Usage => true,
             NavEntry::Panel(id) => self.custom.look.spec.panels.contains_key(id),
+        }
+    }
+
+    /// Seeds `nav_history` with the current Hub state (including any open Slide-Over Sheet stack)
+    /// before clearing sheets to navigate out of Hub, so `Cmd+[` returns to the exact Hub sheet.
+    pub(crate) fn seed_nav_history_for_master_exit(&mut self) {
+        if self.nav_suppress_record || !self.is_master_page_active() {
+            return;
+        }
+        if self.nav_history.is_empty()
+            && let Some(cur) = self.current_nav_entry()
+        {
+            self.nav_history.push(cur);
+            self.nav_index = 0;
         }
     }
 
@@ -1024,7 +1038,15 @@ impl AppState {
     pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) {
         self.nav_suppress_record = true;
         match entry {
-            NavEntry::Master => self.switch_tab(WorkspaceTab::Master),
+            NavEntry::Master(stack) => {
+                self.restore_master_sheet_stack(&stack);
+                if self.active_tab != WorkspaceTab::Master {
+                    self.switch_tab(WorkspaceTab::Master);
+                } else {
+                    self.sync_top_master_sheet_native_thread();
+                    self.master_feed.bump();
+                }
+            }
             NavEntry::Thread(tid) => {
                 if self.thread_by_id(&tid).is_none()
                     && let Some(env_id) =
@@ -1060,6 +1082,60 @@ impl AppState {
 
     pub fn navigate_thread_forward(&mut self) -> bool {
         self.navigate_thread_step(1)
+    }
+
+    /// Steps back in the active window's navigation history (`Cmd+[` / toolbar `←`) and syncs
+    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur and detached Hub popout).
+    pub fn navigate_back_in_window(&mut self, tx: &mut rune::Tx) -> bool {
+        if tx
+            .window_key()
+            .is_some_and(crate::ui::popout::is_master_popout_key)
+        {
+            if self.navigate_master_popout_back() {
+                self.focus_active_master_composer_in_window(tx);
+                return true;
+            }
+            return false;
+        }
+        if super::in_popout_window(tx) {
+            return false;
+        }
+        if self.navigate_thread_back() {
+            if self.is_master_page_active() {
+                self.focus_active_master_composer_in_window(tx);
+            } else {
+                self.apply_pending_layout_effects(tx);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Steps forward in the active window's navigation history (`Cmd+]` / toolbar `→`) and syncs
+    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur and detached Hub popout).
+    pub fn navigate_forward_in_window(&mut self, tx: &mut rune::Tx) -> bool {
+        if tx
+            .window_key()
+            .is_some_and(crate::ui::popout::is_master_popout_key)
+        {
+            if self.navigate_master_popout_forward() {
+                self.focus_active_master_composer_in_window(tx);
+                return true;
+            }
+            return false;
+        }
+        if super::in_popout_window(tx) {
+            return false;
+        }
+        if self.navigate_thread_forward() {
+            if self.is_master_page_active() {
+                self.focus_active_master_composer_in_window(tx);
+            } else {
+                self.apply_pending_layout_effects(tx);
+            }
+            return true;
+        }
+        false
     }
 
     pub fn select_adjacent_thread(&mut self, delta: isize) -> bool {

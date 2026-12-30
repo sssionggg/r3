@@ -315,9 +315,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 false,
                 !can_back,
                 |s: &mut AppState, tx: &mut Tx| {
-                    if s.navigate_thread_back() {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.navigate_back_in_window(tx);
                 },
                 k,
             ))
@@ -329,9 +327,7 @@ fn build_toolbar(s: &AppState, width: f32, k: &Kit) -> Toolbar {
                 false,
                 !can_forward,
                 |s: &mut AppState, tx: &mut Tx| {
-                    if s.navigate_thread_forward() {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.navigate_forward_in_window(tx);
                 },
                 k,
             ));

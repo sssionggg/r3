@@ -582,6 +582,14 @@ pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
     /// Stack of Slide-Over Sheets pulled in from the right on top of Master (empty = base Master).
     pub sheet_stack: Vec<MasterSheetLayer>,
+    /// Cached resolved PR metadata keyed by `(norm_env_id, pr_key_lower)` so `Cmd+[` / `Cmd+]`
+    /// restores PR Slide-Over Sheets faithfully even when a PR is no longer in the live open list.
+    pub(super) sheet_pr_cache: HashMap<(String, String), crate::protocol::ResolvedThreadPr>,
+    /// Isolated Back/Forward sheet history for the detached Hub popout window (`popout:master`)
+    /// so navigating sheets in popout never pollutes the main window's `nav_history`.
+    pub popout_nav_history: Vec<Vec<MasterSheetKind>>,
+    pub popout_nav_index: usize,
+    pub(super) popout_nav_suppress_record: bool,
     /// Whether the right-hand Thread Details card is shown on stacked HQ Slide-Over Sheets
     /// (defaults to `true`, independent of `WorkspaceTab::Chat`'s right-panel auto-hide).
     pub sheet_details_open: bool,
@@ -660,6 +668,10 @@ impl Default for MasterFeedState {
         Self {
             entries: TrackedVec::default(),
             sheet_stack: Vec::new(),
+            sheet_pr_cache: HashMap::new(),
+            popout_nav_history: Vec::new(),
+            popout_nav_index: 0,
+            popout_nav_suppress_record: false,
             sheet_details_open: true,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
@@ -832,6 +844,10 @@ impl MasterFeedState {
         self.last_compaction_count = 0;
         self.sheet_stack.clear();
         self.snooze_menu_target = None;
+        self.sheet_pr_cache.clear();
+        self.popout_nav_history.clear();
+        self.popout_nav_index = 0;
+        self.popout_nav_suppress_record = false;
         self.composer_mode = MasterComposerMode::Master;
         self.dirty = false;
         self.bump();
@@ -866,6 +882,28 @@ impl MasterFeedState {
                     if norm_env_id(e) == env
             )
         });
+        self.sheet_pr_cache.retain(|(e, _), _| e != &env);
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        self.popout_nav_history.retain(|stack| {
+            let keep = !stack.iter().any(|kind| {
+                matches!(
+                    kind,
+                    MasterSheetKind::Thread { env_id: e, .. }
+                        | MasterSheetKind::PullRequest { env_id: e, .. }
+                        if norm_env_id(e) == env
+                )
+            });
+            if !keep && pos < self.popout_nav_index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
+        });
+        self.popout_nav_index = self.popout_nav_index.saturating_sub(removed_before);
+        if self.popout_nav_index >= self.popout_nav_history.len() {
+            self.popout_nav_index = self.popout_nav_history.len().saturating_sub(1);
+        }
         match &self.composer_mode {
             MasterComposerMode::ReplyThread(t) if t.env_id == env => {
                 self.composer_mode = MasterComposerMode::Master;
@@ -946,6 +984,20 @@ impl MasterFeedState {
             .last_mut()
             .map(|layer| &mut layer.reply_input)
             .unwrap_or(&mut self.fallback_sheet_edit)
+    }
+
+    pub fn clear_popout_nav_history(&mut self) {
+        self.popout_nav_history.clear();
+        self.popout_nav_index = 0;
+        self.popout_nav_suppress_record = false;
+    }
+
+    pub(super) fn cache_sheet_pr(&mut self, env_id: &str, pr: &crate::protocol::ResolvedThreadPr) {
+        let key = (norm_env_id(env_id), pr.key().to_ascii_lowercase());
+        if self.sheet_pr_cache.len() >= 128 && !self.sheet_pr_cache.contains_key(&key) {
+            self.sheet_pr_cache.clear();
+        }
+        self.sheet_pr_cache.insert(key, pr.clone());
     }
 
     pub fn record_launch(
@@ -4059,6 +4111,8 @@ impl AppState {
             };
             if let Some(k) = key {
                 tx.focus_when_shown(k, false);
+            } else {
+                tx.blur();
             }
         } else {
             let keep_unfocused = (self.master_feed.sheet_stack.is_empty()
@@ -4168,8 +4222,208 @@ impl AppState {
         }
     }
 
+    /// Snapshot of the current Hub Slide-Over Sheet stack identities for navigation history.
+    pub(crate) fn current_master_sheet_kinds(&self) -> Vec<MasterSheetKind> {
+        self.master_feed
+            .sheet_stack
+            .iter()
+            .map(|layer| layer.kind.clone())
+            .collect()
+    }
+
+    pub(super) fn is_master_sheet_kind_valid(&self, kind: &MasterSheetKind) -> bool {
+        match kind {
+            MasterSheetKind::Thread {
+                env_id, thread_id, ..
+            } => self
+                .thread_in_env(env_id, thread_id)
+                .is_some_and(|t| t.deleted_at.is_none()),
+            MasterSheetKind::PullRequest { env_id, .. } => {
+                let env = norm_env_id(env_id);
+                norm_env_id(&self.environment.environment_id) == env
+                    || self
+                        .other_servers
+                        .list()
+                        .iter()
+                        .any(|o| norm_env_id(&o.id) == env)
+            }
+            MasterSheetKind::Recap => true,
+        }
+    }
+
+    /// Rebuilds `master_feed.sheet_stack` to match `kinds` (used by `Cmd+[` / `Cmd+]` navigation),
+    /// reusing any already-open matching layer's unsent reply draft & metadata where possible.
+    pub(super) fn restore_master_sheet_stack(&mut self, kinds: &[MasterSheetKind]) {
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        self.master_feed.snooze_menu_target = None;
+        self.master_feed.close_pr_picker();
+
+        let existing_layers = std::mem::take(&mut self.master_feed.sheet_stack);
+        let mut restored = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let layer = match kind {
+                MasterSheetKind::Thread {
+                    env_id,
+                    thread_id,
+                    show_diff,
+                } => {
+                    let env = norm_env_id(env_id);
+                    if let Some(mut existing) = existing_layers
+                        .iter()
+                        .find(|l| l.matches_thread(&env, thread_id))
+                        .cloned()
+                    {
+                        if let MasterSheetKind::Thread {
+                            show_diff: ref mut existing_diff,
+                            ..
+                        } = existing.kind
+                        {
+                            *existing_diff = *show_diff;
+                        }
+                        existing
+                    } else {
+                        MasterSheetLayer::thread(env, thread_id.clone(), *show_diff)
+                    }
+                }
+                MasterSheetKind::PullRequest {
+                    env_id,
+                    thread_id,
+                    pr_key,
+                    repository,
+                    number,
+                } => {
+                    let env = norm_env_id(env_id);
+                    let pr = if let Some(entry) = self.live_pr_entry(&env, repository, *number) {
+                        crate::ui::prs_issues_view::make_resolved_pr_link(entry)
+                    } else if let Some(cached) = self
+                        .master_feed
+                        .sheet_pr_cache
+                        .get(&(env.clone(), pr_key.to_ascii_lowercase()))
+                        .cloned()
+                    {
+                        cached
+                    } else if let Some(existing_pr) = existing_layers
+                        .iter()
+                        .find(|l| l.matches_pr(&env, pr_key))
+                        .and_then(|l| l.pr.as_deref())
+                        .cloned()
+                    {
+                        existing_pr
+                    } else {
+                        self.resolve_master_pr_link(&env, repository, *number, thread_id.as_deref())
+                    };
+                    self.master_feed.cache_sheet_pr(&env, &pr);
+                    MasterSheetLayer::pull_request(env, thread_id.clone(), pr)
+                }
+                MasterSheetKind::Recap => MasterSheetLayer::recap(),
+            };
+            restored.push(layer);
+        }
+        self.master_feed.sheet_stack = restored;
+    }
+
+    fn record_master_sheet_nav_transition(
+        &mut self,
+        prev_nav: Option<super::NavEntry>,
+        prev_kinds: Vec<MasterSheetKind>,
+    ) {
+        let next_kinds = self.current_master_sheet_kinds();
+        if prev_kinds == next_kinds {
+            return;
+        }
+        if self.is_master_page_active() {
+            self.record_nav_transition(prev_nav, super::NavEntry::Master(next_kinds));
+            return;
+        }
+        if self.master_feed.popout_nav_suppress_record {
+            return;
+        }
+        if self.master_feed.popout_nav_history.is_empty() {
+            self.master_feed.popout_nav_history.push(prev_kinds);
+            self.master_feed.popout_nav_index = 0;
+        }
+        if self
+            .master_feed
+            .popout_nav_history
+            .get(self.master_feed.popout_nav_index)
+            == Some(&next_kinds)
+        {
+            return;
+        }
+        if self.master_feed.popout_nav_index + 1 < self.master_feed.popout_nav_history.len() {
+            self.master_feed
+                .popout_nav_history
+                .truncate(self.master_feed.popout_nav_index + 1);
+        }
+        self.master_feed.popout_nav_history.push(next_kinds);
+        if self.master_feed.popout_nav_history.len() > 50 {
+            let drop_n = self.master_feed.popout_nav_history.len() - 50;
+            self.master_feed.popout_nav_history.drain(0..drop_n);
+        }
+        self.master_feed.popout_nav_index = self
+            .master_feed
+            .popout_nav_history
+            .len()
+            .saturating_sub(1);
+    }
+
+    fn find_master_popout_nav_target(&self, step: isize) -> Option<(usize, Vec<MasterSheetKind>)> {
+        if self.master_feed.popout_nav_history.is_empty() || step == 0 {
+            return None;
+        }
+        let current = self.current_master_sheet_kinds();
+        let mut idx = self.master_feed.popout_nav_index;
+        while let Some(next_idx) = idx.checked_add_signed(step) {
+            let Some(candidate) = self.master_feed.popout_nav_history.get(next_idx) else {
+                break;
+            };
+            idx = next_idx;
+            if &current != candidate
+                && candidate.iter().all(|k| self.is_master_sheet_kind_valid(k))
+            {
+                return Some((idx, candidate.clone()));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn can_navigate_master_popout_back(&self) -> bool {
+        self.find_master_popout_nav_target(-1).is_some()
+    }
+
+    #[cfg(test)]
+    pub fn can_navigate_master_popout_forward(&self) -> bool {
+        self.find_master_popout_nav_target(1).is_some()
+    }
+
+    fn navigate_master_popout_step(&mut self, step: isize) -> bool {
+        let Some((idx, candidate)) = self.find_master_popout_nav_target(step) else {
+            return false;
+        };
+        self.master_feed.popout_nav_index = idx;
+        self.master_feed.popout_nav_suppress_record = true;
+        self.restore_master_sheet_stack(&candidate);
+        self.sync_top_master_sheet_native_thread();
+        self.master_feed.bump();
+        self.master_feed.popout_nav_suppress_record = false;
+        true
+    }
+
+    pub fn navigate_master_popout_back(&mut self) -> bool {
+        self.navigate_master_popout_step(-1)
+    }
+
+    pub fn navigate_master_popout_forward(&mut self) -> bool {
+        self.navigate_master_popout_step(1)
+    }
+
     /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
     pub fn master_peek_thread(&mut self, env_id: String, thread_id: String) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
@@ -4191,12 +4445,15 @@ impl AppState {
                 .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
 
     /// Pushes a thread as the NEXT stacked Slide-Over Sheet layer on top of any already-open sheet
     /// (up to 4 layers deep; clicking an already-stacked thread brings it cleanly to the top).
     pub fn push_master_sheet_thread(&mut self, env_id: String, thread_id: String) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
@@ -4224,6 +4481,7 @@ impl AppState {
                 .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
 
@@ -4237,11 +4495,15 @@ impl AppState {
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
     ) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         let pr_key = pr.key();
+        self.master_feed.cache_sheet_pr(&env, &pr);
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
         self.master_feed.working_popover_open = false;
+        self.master_feed.snooze_menu_target = None;
         self.master_feed.close_pr_picker();
 
         if let Some(pos) = self
@@ -4276,11 +4538,14 @@ impl AppState {
             ));
         }
         self.hydrate_master_sheet_pr(&env, thread_id, &pr);
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
 
     /// Opens a thread's Diff view in a Slide-Over Sheet (or switches the current sheet to Diff).
     pub fn master_peek_diff(&mut self, env_id: String, thread_id: String) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
@@ -4301,24 +4566,31 @@ impl AppState {
                 .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), true));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, true);
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
 
     /// Opens Morning Recap in a Slide-Over Sheet on top of Master.
     pub fn master_peek_recap(&mut self) {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
         self.master_feed.working_popover_open = false;
         self.master_feed.sheet_stack.clear();
         self.master_feed.sheet_stack.push(MasterSheetLayer::recap());
         self.focus_active_master_composer();
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
     }
 
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
         if self.master_feed.sheet_stack.pop().is_some() {
             self.sync_top_master_sheet_native_thread();
+            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
             true
         } else {
@@ -4329,8 +4601,11 @@ impl AppState {
     /// Pops stacked sheets down to `keep_len` layers (`0` returns straight to base Master).
     pub fn pop_master_sheet_to(&mut self, keep_len: usize) {
         if self.master_feed.sheet_stack.len() > keep_len {
+            let prev_nav = self.current_nav_entry();
+            let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.truncate(keep_len);
             self.sync_top_master_sheet_native_thread();
+            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
         }
     }
@@ -4339,8 +4614,11 @@ impl AppState {
     /// re-focusing the HQ composer when staying on HQ.
     pub fn close_all_master_sheets(&mut self) {
         if !self.master_feed.sheet_stack.is_empty() {
+            let prev_nav = self.current_nav_entry();
+            let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.clear();
             self.focus_active_master_composer();
+            self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
         }
     }
@@ -4497,6 +4775,7 @@ impl AppState {
         self.clear_active_tooltip();
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
+        self.master_feed.snooze_menu_target = None;
         self.master_feed.close_pr_picker();
         self.master.switch_menu_open = false;
         self.master.mention_open = false;

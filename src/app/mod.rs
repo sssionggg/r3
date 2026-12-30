@@ -3512,6 +3512,7 @@ impl AppState {
         {
             self.master_popout = None;
             self.master_popout_focused = false;
+            self.master_feed.clear_popout_nav_history();
             let kept_in_master = self.is_master_surface_visible();
             if !kept_in_master {
                 if self.dictating_master() {

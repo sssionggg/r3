@@ -344,7 +344,7 @@ pub struct ThreadHistoryState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavEntry {
-    Master,
+    Master(Vec<super::MasterSheetKind>),
     Thread(String),
     PullRequests,
     Automations,

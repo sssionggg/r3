@@ -2407,15 +2407,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.navigate_thread_back() {
-            s.apply_pending_layout_effects(tx);
-        }
+        s.navigate_back_in_window(tx);
         return true;
     }
     if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.navigate_thread_forward() {
-            s.apply_pending_layout_effects(tx);
-        }
+        s.navigate_forward_in_window(tx);
         return true;
     }
     if ev.key == Key::Enter

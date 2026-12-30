@@ -647,7 +647,7 @@ const GROUPS: [(&str, Shortcuts); 5] = [
             (&["⇧⌘F"], "Search threads and messages"),
             (&["⌘F"], "Find in this thread, focused Files or Diff, pull requests and issues, or Settings"),
             (&["⌘G", "⇧⌘G"], "Next and previous match in thread, file, or diff Find"),
-            (&["⌘[", "⌘]"], "Back and forward between threads you opened"),
+            (&["⌘[", "⌘]"], "Back and forward between visited threads, pages, and Hub sheets"),
             (&["⇧⌘[", "⇧⌘]", "⌃⇧Tab", "⌃Tab"], "Previous and next thread in the list"),
             (&["⇧⌘P"], "Pin or unpin this thread"),
             (&["⇧⌘S"], "Settle or reopen this thread"),
