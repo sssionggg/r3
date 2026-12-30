@@ -16,8 +16,8 @@ use super::other_servers::Reach;
 use super::{AppState, OpenPullRequestView, WorkspaceTab};
 use crate::client::ClientCommand;
 use crate::protocol::{
-    EnvironmentCapabilities, IssueEntry, ProjectShell, PullRequestCheck, PullRequestEntry,
-    ResolvedThreadPr, ThreadShell, single_line_title,
+    EnvironmentCapabilities, IssueEntry, ProjectShell, PullRequestCheck, PullRequestDetail,
+    PullRequestEntry, ResolvedThreadPr, ThreadPullRequestSnapshot, ThreadShell, single_line_title,
 };
 use crate::ui::prs_issues_view::make_resolved_pr_link;
 
@@ -33,6 +33,17 @@ pub struct EnvPr<'a> {
 pub struct EnvIssue<'a> {
     pub env_id: &'a str,
     pub issue: &'a IssueEntry,
+}
+
+/// Resolved live data sources for a thread-linked PR, shared by bucketing
+/// (`resolved_live_thread_pr`) and visual badges (`pr_health_visual`) so they never disagree.
+pub(crate) struct LiveThreadPrSources<'a> {
+    pub detail: Option<&'a PullRequestDetail>,
+    pub entry: Option<&'a PullRequestEntry>,
+    pub link_snap: Option<&'a ThreadPullRequestSnapshot>,
+    pub prefer_entry: bool,
+    pub state: Option<&'a str>,
+    pub is_draft: bool,
 }
 
 fn short_repo_name(repo: &str) -> &str {
@@ -833,7 +844,7 @@ impl AppState {
         let want_focused = self.is_focused_env(env_id);
         let focused_id = self.environment.environment_id.clone();
         let matches = |v: &OpenPullRequestView| {
-            if v.key != key {
+            if !v.key.eq_ignore_ascii_case(key) {
                 return false;
             }
             let view_is_focused = match v.environment_id.as_deref() {
@@ -852,14 +863,30 @@ impl AppState {
         if self.cached_pr_views.get(key).is_some_and(matches) {
             return self.cached_pr_views.get_mut(key);
         }
+        if let Some(view) = self.cached_pr_views.values_mut().find(|v| matches(v)) {
+            return Some(view);
+        }
         if !want_focused
             && let Some(eid) = env_id
             && let Some(server) = self.other_servers.get_mut_pub(eid)
         {
-            if server.live.active_pr_view.as_ref().is_some_and(|v| v.key == key) {
+            if server
+                .live
+                .active_pr_view
+                .as_ref()
+                .is_some_and(|v| v.key.eq_ignore_ascii_case(key))
+            {
                 return server.live.active_pr_view.as_mut();
             }
-            if let Some(view) = server.live.cached_pr_views.get_mut(key) {
+            if server.live.cached_pr_views.contains_key(key) {
+                return server.live.cached_pr_views.get_mut(key);
+            }
+            if let Some(view) = server
+                .live
+                .cached_pr_views
+                .values_mut()
+                .find(|v| v.key.eq_ignore_ascii_case(key))
+            {
                 return Some(view);
             }
         }
@@ -1450,28 +1477,46 @@ impl AppState {
         }
     }
 
-    /// Resolves a thread's linked PR against the freshest live state available in memory
-    /// (`active_pr_view` / `cached_pr_views` -> `pull_requests` list -> thread link snapshot -> `pr`),
-    /// so bucketing, sorting, badges, and tooltips never stay stuck on stale DB snapshots.
-    pub(crate) fn resolved_live_thread_pr(
-        &self,
-        thread: Option<&ThreadShell>,
-        pr: &ResolvedThreadPr,
-    ) -> ResolvedThreadPr {
-        let mut out = pr.clone();
-        let key = pr.key();
-        let detail = self
-            .active_pr_view
-            .as_ref()
-            .filter(|v| v.key.eq_ignore_ascii_case(&key))
-            .or_else(|| {
-                self.cached_pr_views.get(&key).or_else(|| {
+    /// Resolves the live data sources and authoritative state/draft flags for a focused-environment
+    /// thread PR so bucketing (`resolved_live_thread_pr`) and visual badges (`pr_health_visual`)
+    /// always agree and never let a stale cached view or list entry regress a merged PR.
+    pub(crate) fn resolve_live_thread_pr_sources<'a>(
+        &'a self,
+        thread: Option<&'a ThreadShell>,
+        pr: &'a ResolvedThreadPr,
+    ) -> LiveThreadPrSources<'a> {
+        let view = if self.active_pr_view.is_some() || !self.cached_pr_views.is_empty() {
+            let key = pr.key();
+            let focused_view = |v: &OpenPullRequestView| {
+                self.is_focused_env(v.environment_id.as_deref())
+                    && (v.key.eq_ignore_ascii_case(&key)
+                        || (v.number == pr.number
+                            && !pr.repository.is_empty()
+                            && v.repository.eq_ignore_ascii_case(&pr.repository)
+                            && match (v.host.as_deref(), pr.host.as_deref()) {
+                                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+                                    a.eq_ignore_ascii_case(b)
+                                }
+                                _ => true,
+                            }))
+            };
+            self.active_pr_view
+                .as_ref()
+                .filter(|v| focused_view(v))
+                .or_else(|| {
                     self.cached_pr_views
-                        .values()
-                        .find(|v| v.key.eq_ignore_ascii_case(&key))
+                        .get(&key)
+                        .filter(|v| focused_view(v))
+                        .or_else(|| self.cached_pr_views.values().find(|v| focused_view(v)))
                 })
-            })
-            .and_then(|v| v.detail.as_ref());
+        } else {
+            None
+        };
+        let detail = view.and_then(|v| v.detail.as_ref());
+        let view_fallback_state = view
+            .and_then(|v| v.fallback_state.as_deref())
+            .filter(|st| !st.is_empty());
+        let view_invalidated = view.is_some_and(|v| v.invalidated);
         let entry = self.pr_entry_for(&pr.repository, &pr.project_id, pr.number);
         let link_snap = thread
             .into_iter()
@@ -1482,59 +1527,131 @@ impl AppState {
                         || l.repository.is_empty()
                         || l.repository.eq_ignore_ascii_case(&pr.repository))
             })
-            .and_then(|l| l.snapshot.as_ref());
+            .and_then(|l| l.snapshot.as_deref());
 
         let snap_state = link_snap
             .and_then(|sn| sn.state.as_deref())
             .filter(|st| !st.is_empty())
-            .or(out.state.as_deref());
-        let snap_merged = snap_state.is_some_and(|st| st.eq_ignore_ascii_case("merged"));
-        // Once a PR is merged, never let a stale open/closed list or cached detail regress it.
-        let detail_live = detail.filter(|d| !snap_merged || d.state.eq_ignore_ascii_case("merged"));
-        let entry_live = entry.filter(|e| !snap_merged || e.state.eq_ignore_ascii_case("merged"));
+            .or_else(|| pr.state.as_deref().filter(|st| !st.is_empty()));
+        let is_merged = |st: Option<&str>| st.is_some_and(|s| s.eq_ignore_ascii_case("merged"));
+        let any_merged = is_merged(detail.map(|d| d.state.as_str()))
+            || is_merged(view_fallback_state)
+            || is_merged(entry.map(|e| e.state.as_str()))
+            || is_merged(snap_state);
 
-        let state = detail_live
+        if any_merged {
+            return LiveThreadPrSources {
+                detail: detail.filter(|d| d.state.eq_ignore_ascii_case("merged")),
+                entry: entry.filter(|e| e.state.eq_ignore_ascii_case("merged")),
+                link_snap,
+                prefer_entry: false,
+                state: Some("merged"),
+                is_draft: false,
+            };
+        }
+
+        let prefer_entry = match (detail, entry) {
+            (Some(d), Some(e)) => {
+                super::events::is_stale_pr_update(&e.state, &e.updated_at, &d.state, &d.updated_at)
+                    || (view_invalidated
+                        && !super::events::is_stale_pr_update(
+                            &d.state,
+                            &d.updated_at,
+                            &e.state,
+                            &e.updated_at,
+                        ))
+            }
+            _ => false,
+        };
+        let detail_state = detail
             .map(|d| d.state.as_str())
             .filter(|st| !st.is_empty())
-            .or_else(|| entry_live.map(|e| e.state.as_str()).filter(|st| !st.is_empty()))
-            .or(snap_state);
-        if let Some(st) = state {
+            .or(view_fallback_state);
+        let entry_state = entry.map(|e| e.state.as_str()).filter(|st| !st.is_empty());
+        let state = if prefer_entry {
+            entry_state.or(detail_state).or(snap_state)
+        } else {
+            detail_state.or(entry_state).or(snap_state)
+        };
+        let is_draft = if prefer_entry {
+            entry
+                .map(|e| e.is_draft)
+                .or_else(|| detail.map(|d| d.is_draft))
+        } else {
+            detail
+                .map(|d| d.is_draft)
+                .or_else(|| entry.map(|e| e.is_draft))
+        }
+        .or_else(|| link_snap.and_then(|sn| sn.is_draft))
+        .unwrap_or(pr.is_draft);
+
+        LiveThreadPrSources {
+            detail,
+            entry,
+            link_snap,
+            prefer_entry,
+            state,
+            is_draft,
+        }
+    }
+
+    /// Resolves a thread's linked PR against the freshest live state available in memory
+    /// (`active_pr_view` / `cached_pr_views` -> `pull_requests` list -> thread link snapshot -> `pr`),
+    /// so bucketing, sorting, badges, and tooltips never stay stuck on stale DB snapshots.
+    pub(crate) fn resolved_live_thread_pr(
+        &self,
+        thread: Option<&ThreadShell>,
+        pr: &ResolvedThreadPr,
+    ) -> ResolvedThreadPr {
+        let mut out = pr.clone();
+        let src = self.resolve_live_thread_pr_sources(thread, pr);
+        if let Some(st) = src.state {
             out.state = Some(st.to_owned());
         }
-        out.is_draft = detail_live
-            .map(|d| d.is_draft)
-            .or_else(|| entry_live.map(|e| e.is_draft))
-            .or_else(|| link_snap.and_then(|sn| sn.is_draft))
-            .unwrap_or(out.is_draft);
+        out.is_draft = src.is_draft;
 
-        let title = detail_live
+        let detail_title = src
+            .detail
             .map(|d| d.title.as_str())
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                entry_live
-                    .map(|e| e.title.as_str())
-                    .filter(|t| !t.trim().is_empty())
-            })
-            .or_else(|| {
-                link_snap
-                    .and_then(|sn| sn.title.as_deref())
-                    .filter(|t| !t.trim().is_empty())
-            });
+            .filter(|t| !t.trim().is_empty());
+        let entry_title = src
+            .entry
+            .map(|e| e.title.as_str())
+            .filter(|t| !t.trim().is_empty());
+        let title = if src.prefer_entry {
+            entry_title.or(detail_title)
+        } else {
+            detail_title.or(entry_title)
+        }
+        .or_else(|| {
+            src.link_snap
+                .and_then(|sn| sn.title.as_deref())
+                .filter(|t| !t.trim().is_empty())
+        });
         if let Some(t) = title {
             out.title = Some(t.to_owned());
         }
 
-        let detail_checks = detail_live.and_then(|d| PullRequestCheck::overall(&d.checks));
-        if let Some(checks) = detail_checks
-            .or_else(|| entry_live.and_then(|e| e.checks_state.as_deref()))
-            .or_else(|| link_snap.and_then(|sn| sn.checks_state.as_deref()))
+        let detail_checks = src.detail.and_then(|d| PullRequestCheck::overall(&d.checks));
+        let entry_checks = src.entry.and_then(|e| e.checks_state.as_deref());
+        if let Some(checks) = if src.prefer_entry {
+            entry_checks.or(detail_checks)
+        } else {
+            detail_checks.or(entry_checks)
+        }
+        .or_else(|| src.link_snap.and_then(|sn| sn.checks_state.as_deref()))
         {
             out.checks_state = Some(checks.to_owned());
         }
-        if let Some(review) = detail_live
-            .and_then(|d| d.review_decision.as_deref())
-            .or_else(|| entry_live.and_then(|e| e.review_decision.as_deref()))
-            .or_else(|| link_snap.and_then(|sn| sn.review_decision.as_deref()))
+
+        let detail_review = src.detail.and_then(|d| d.review_decision.as_deref());
+        let entry_review = src.entry.and_then(|e| e.review_decision.as_deref());
+        if let Some(review) = if src.prefer_entry {
+            entry_review.or(detail_review)
+        } else {
+            detail_review.or(entry_review)
+        }
+        .or_else(|| src.link_snap.and_then(|sn| sn.review_decision.as_deref()))
         {
             out.review_decision = Some(review.to_owned());
         }
