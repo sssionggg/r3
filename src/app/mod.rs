@@ -83,13 +83,13 @@ pub use environments::{
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use master_feed::{
-    HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
-    HqRowLevel, HqThreadRow, HqTurnSpan, MasterComposerMode, MasterFeedEntry, MasterFeedKind,
-    MasterFeedState, MasterLaunchDraft, MasterSheetKind, MasterSheetLayer,
-    MasterStreamRef, NeedsYouSlot,
+    CUSTOM_EVENT_ROW_ENV, HqCustomEventRow, HqDecideReason, HqLiveItem, HqPrFact,
+    HqPrPickerState, HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan,
+    MasterComposerMode, MasterFeedEntry, MasterFeedKind, MasterFeedState, MasterLaunchDraft,
+    MasterSheetKind, MasterSheetLayer, MasterStreamRef, NeedsYouSlot,
 };
 #[cfg(test)]
-pub use master_feed::PrFlipKind;
+pub use master_feed::{HubEventOrigin, PrFlipKind};
 pub use master_thread::{
     MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H,
     MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,

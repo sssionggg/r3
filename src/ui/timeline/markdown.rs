@@ -1194,6 +1194,14 @@ pub(super) fn render_message_markdown(
                     changes_shown += 1;
                 }
             }
+            // Custom Hub events emitted by an automation/thread render as a compact card.
+            MarkdownSegment::CodeBlock {
+                info, code, closed, ..
+            } if reply.is_some() && crate::hub_events::is_hub_event_info(&info) => {
+                let card_key = format!("hub-event-card/{msg_id}:f{fence_idx}");
+                fence_idx += 1;
+                stack = stack.child(render_hub_event_block_card(card_key, &code, closed, streaming, k));
+            }
             MarkdownSegment::CodeBlock {
                 language,
                 title,
@@ -1223,6 +1231,157 @@ pub(super) fn render_message_markdown(
         }
     }
     stack
+}
+
+fn render_hub_event_block_card(
+    key: String,
+    code: &str,
+    closed: bool,
+    streaming: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let mut card = col()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(5.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak);
+
+    if !closed && streaming {
+        return card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(crate::ui::theme::loading_spinner(11.0, c.text_accent))
+                .child(
+                    text("Pushing event to Hub…")
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                ),
+        );
+    }
+
+    let parsed = if closed {
+        crate::hub_events::parse_json_events(code)
+    } else {
+        Err("Hub event block was never closed".to_owned())
+    };
+
+    match parsed {
+        Ok(events) => {
+            let count = events.len();
+            let header_label = if count == 1 {
+                "Pushed to Hub".to_owned()
+            } else {
+                format!("Pushed {count} events to Hub")
+            };
+            card = card.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&crate::ui::theme::ICON_SPARK, 11.5).color(c.text_accent))
+                    .child(
+                        text(header_label)
+                            .font(k.ty.small_medium)
+                            .color(c.text_strong),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        crate::ui::theme::small_button(
+                            format!("{key}/open-hub"),
+                            "Open Hub",
+                            rune_kit::ButtonVariant::Ghost,
+                        )
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.open_master_home(tx))
+                        .build(k),
+                    ),
+            );
+            for (idx, ev) in events.into_iter().take(6).enumerate() {
+                let dot_col = match ev.action {
+                    crate::hub_events::CustomEventAction::Resolve => c.success.fg,
+                    crate::hub_events::CustomEventAction::Dismiss => c.text_faint,
+                    crate::hub_events::CustomEventAction::Upsert => match ev.level {
+                        crate::hub_events::CustomEventLevel::Decide => c.warning.fg,
+                        crate::hub_events::CustomEventLevel::Unread => c.text_accent,
+                        crate::hub_events::CustomEventLevel::Receipt => c.success.fg,
+                    },
+                };
+                let headline = match ev.action {
+                    crate::hub_events::CustomEventAction::Upsert => {
+                        ev.title.unwrap_or_else(|| "Event".to_owned())
+                    }
+                    crate::hub_events::CustomEventAction::Resolve => format!(
+                        "Resolved {}",
+                        ev.title.or(ev.key).unwrap_or_else(|| "event".to_owned())
+                    ),
+                    crate::hub_events::CustomEventAction::Dismiss => format!(
+                        "Dismissed {}",
+                        ev.key.unwrap_or_else(|| "event".to_owned())
+                    ),
+                };
+                let mut line = row()
+                    .key(format!("{key}/item-{idx}"))
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(crate::ui::theme::status_dot(dot_col))
+                    .child(
+                        text(headline)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .truncate(),
+                    );
+                if let Some(badge) = ev.badge {
+                    line = line.child(
+                        text(badge)
+                            .font(k.ty.small_medium)
+                            .color(c.text_muted)
+                            .nowrap(),
+                    );
+                }
+                if let Some(pr) = ev.pr {
+                    line = line.child(
+                        text(format!("#{pr}"))
+                            .font(k.ty.small.mono())
+                            .color(c.text_faint)
+                            .nowrap(),
+                    );
+                }
+                card = card.child(line);
+            }
+            card
+        }
+        Err(why) => card
+            .border(1.0, c.danger.fg.alpha(0.35))
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(crate::ui::theme::status_dot(c.danger.fg))
+                    .child(
+                        text("Invalid r3-hub event block")
+                            .font(k.ty.small_medium)
+                            .color(c.danger.fg),
+                    ),
+            )
+            .child(
+                text(why)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .wrap(),
+            ),
+    }
 }
 
 /// Computes an aspect-ratio-preserving preview tile size for a sent message image attachment so

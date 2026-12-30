@@ -2006,6 +2006,20 @@ impl AppState {
                     self.finish_master_waiting_prefetch(id, &thread_id);
                     return;
                 }
+                let hub_scan_items = page
+                    .items
+                    .iter()
+                    .any(|it| {
+                        matches!(
+                            it,
+                            TimelineItem::AssistantMessage {
+                                text,
+                                streaming: false,
+                                ..
+                            } if crate::hub_events::mentions_hub_event(text)
+                        )
+                    })
+                    .then(|| page.items.clone());
                 let seq = page.snapshot_sequence;
                 let prev_seq = server
                     .live
@@ -2042,6 +2056,9 @@ impl AppState {
                     }
                 }
                 self.finish_master_waiting_prefetch(id, &thread_id);
+                if let Some(scan_items) = hub_scan_items {
+                    let _ = self.scan_thread_hub_events_in_slice(id, &thread_id, &scan_items, true);
+                }
                 return;
             }
             ClientEvent::RuntimeResponseFinished { key, result } => {
@@ -2063,7 +2080,7 @@ impl AppState {
                     .insert(thread_id.clone(), crate::tracked::TrackedVec::from(items));
                 server.live.timeline_run_ids.insert(thread_id.clone(), run_ids);
                 server.live.thread_history.insert(
-                    thread_id,
+                    thread_id.clone(),
                     ThreadHistoryState {
                         has_more: has_more_history && history_cursor.is_some(),
                         cursor: history_cursor,
@@ -2072,6 +2089,7 @@ impl AppState {
                         loaded_earlier_pages: 0,
                     },
                 );
+                let _ = self.scan_thread_hub_events_in_env(id, &thread_id, false);
                 return;
             }
             ClientEvent::ThreadSequenceUpdated { thread_id, sequence } => {
