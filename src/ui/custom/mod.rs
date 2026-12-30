@@ -31,9 +31,15 @@ use rune_kit::Kit;
 
 use crate::app::{AppState, WorkspaceTab};
 use crate::custom::pattern::matches;
-use crate::custom::protect::{is_protected, is_structural, may_hold_protected};
+use crate::custom::protect::{
+    is_protected, is_structural, key_aliases, matches_with_aliases, may_hold_protected,
+};
 use crate::ui::theme::CHAT_COLUMN_MAX_WIDTH;
 use crate::custom::spec::{Align, Anchor, Direction, Len, Rule, ShadowKind, Style, UiSpec};
+
+fn page_matches(rule_page: &str, active_page: &str) -> bool {
+    rule_page == active_page || matches!((rule_page, active_page), ("hub" | "master", "hub" | "master"))
+}
 
 pub(crate) const KIT_SLOT_FLUSH_TEXTAREA: usize = 0;
 pub(crate) const KIT_SLOT_CODE: usize = 1;
@@ -89,7 +95,15 @@ impl Look {
         let mut loose = Vec::new();
         for (i, ready) in rules.iter().enumerate() {
             match &ready.rule.target.key {
-                Some(key) if !key.contains('*') => exact.entry(key.clone()).or_default().push(i),
+                Some(key) if !key.contains('*') => {
+                    exact.entry(key.clone()).or_default().push(i);
+                    for alias in key_aliases(key) {
+                        let list = exact.entry(alias).or_default();
+                        if !list.contains(&i) {
+                            list.push(i);
+                        }
+                    }
+                }
                 _ => loose.push(i),
             }
         }
@@ -291,7 +305,7 @@ impl Look {
         for ready in &self.rules {
             if let (Some(place), Some(key)) = (&ready.rule.place, &ready.rule.target.key)
                 && (!deep || !key.contains('*'))
-                && ready.rule.target.page.as_deref().is_none_or(|p| p == PAGE.get())
+                && ready.rule.target.page.as_deref().is_none_or(|p| page_matches(p, PAGE.get()))
                 && let Some(from) = find(root, key, deep)
                 && let Some(to) = find(root, place.key(), deep)
             {
@@ -319,13 +333,16 @@ impl Ready {
         let covers = |pattern: &Option<String>, value: Option<&str>| {
             pattern.as_deref().is_none_or(|p| value.is_some_and(|v| matches(p, v)))
         };
-        covers(&t.key, key)
+        let covers_key = |pattern: &Option<String>, value: Option<&str>| {
+            pattern.as_deref().is_none_or(|p| value.is_some_and(|v| matches_with_aliases(p, v)))
+        };
+        covers_key(&t.key, key)
             && covers(&t.role, Some(e.role.name().unwrap_or("group")))
-            && t.page.as_deref().is_none_or(|p| p == scene.page)
+            && t.page.as_deref().is_none_or(|p| page_matches(p, scene.page))
             && covers(&t.text, words_in(e))
             && t.within
                 .as_deref()
-                .is_none_or(|p| scene.path.iter().any(|around| matches(p, around)))
+                .is_none_or(|p| scene.path.iter().any(|around| matches_with_aliases(p, around)))
     }
 }
 
@@ -532,7 +549,7 @@ pub fn find(root: &El, pattern: &str, deep: bool) -> Option<Vec<usize>> {
         if e.key.as_deref().is_some_and(is_protected) {
             return false;
         }
-        if e.key.as_deref().is_some_and(|key| matches(pattern, key)) {
+        if e.key.as_deref().is_some_and(|key| matches_with_aliases(pattern, key)) {
             return true;
         }
         if !deep && e.memo_children().is_some() {
@@ -701,7 +718,7 @@ pub(crate) fn derived_kit_rc(k: &Kit, slot: usize, build: impl FnOnce(&Kit) -> K
 /// them by itself.
 fn surroundings(id: &str) -> &'static [&'static str] {
     match id.split_once('/').map_or(id, |(kind, _)| kind) {
-        "nav-rail" => &["rail-shell", "rail-row"],
+        "nav-rail" | "nav-bar" => &["rail-shell", "rail-row"],
         "toolbar-leading" | "toolbar-trailing" => &["rail-content", "split", "toolbar"],
         "sidebar-shell" => &["rail-content", "split"],
         "thread" | "search-result" | "group-row" | "group-member" | "pinned-section-header"
@@ -824,7 +841,10 @@ fn note_screen(s: &AppState, shell: &El, layers: &[El]) {
     let custom = &s.custom;
     let page = page_name(s);
     let asking = s.selected_thread.as_deref().is_some_and(|t| custom.is_linked(t))
+        || s.master_thread_id().is_some_and(|t| custom.is_linked(t))
         || s.composer.text.starts_with("/ui")
+        || s.master.input.text.trim_start().starts_with("/ui")
+        || custom.picking
         || !custom.ask.text.is_empty()
         || custom.pending_ask.is_some();
     let known = custom.outlines.borrow().contains_key(page);

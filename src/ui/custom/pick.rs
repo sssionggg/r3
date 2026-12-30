@@ -105,14 +105,32 @@ impl AppState {
     fn finish_picking(&mut self, tx: &mut Tx) {
         self.custom.picking = false;
         if let Some((key, _)) = self.custom.picked.take() {
-            if self.active_tab != WorkspaceTab::Chat {
-                self.switch_tab(WorkspaceTab::Chat);
+            if self.active_tab == WorkspaceTab::Master {
+                self.reset_master_composer_mode();
+                let current = crate::composer_md::to_markdown(&self.master.input);
+                if current.trim().is_empty() {
+                    self.master.input = crate::composer_md::new_edit(&format!("/ui {key} "));
+                } else {
+                    if !current.trim_start().starts_with("/ui") {
+                        self.master.input = crate::composer_md::new_edit(&format!("/ui {current}"));
+                    }
+                    if !self.master.input.text.ends_with(char::is_whitespace) {
+                        self.master.input.insert(" ");
+                    }
+                    self.master.input.insert(&format!("{key} "));
+                }
+                self.master.input.focused = true;
+                self.pending_focus_key = Some(crate::app::MASTER_INPUT_KEY.to_owned());
+            } else {
+                if self.active_tab != WorkspaceTab::Chat {
+                    self.switch_tab(WorkspaceTab::Chat);
+                }
+                if self.composer.text.trim().is_empty() {
+                    self.composer.insert("/ui ");
+                }
+                self.composer.insert(&format!("`{key}` "));
+                self.request_focus_composer();
             }
-            if self.composer.text.trim().is_empty() {
-                self.composer.insert("/ui ");
-            }
-            self.composer.insert(&format!("`{key}` "));
-            self.request_focus_composer();
         }
         self.apply_pending_layout_effects(tx);
     }

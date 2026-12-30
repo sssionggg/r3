@@ -176,7 +176,13 @@ impl Default for Panels {
     fn default() -> Panels {
         // Until r3 has something to show, the lists are there and empty.
         let nothing = json!({
-            "app": {}, "thread": null, "threads": [], "projects": [], "pullRequests": [], "limits": [],
+            "app": {},
+            "thread": null,
+            "threads": [],
+            "projects": [],
+            "pullRequests": [],
+            "limits": [],
+            "hubEvents": [],
         });
         Panels {
             live: BTreeMap::new(),
@@ -418,9 +424,9 @@ fn bind_fetch(vm: &mut VmHost<'_>, host: &Rc<Host>, module: Val) -> JsResult<()>
 /// Builds `require("@r3/host")`.
 fn bind(vm: &mut VmHost<'_>, host: &Rc<Host>) -> JsResult<()> {
     let ctx = vm.ctx();
-    let module = ctx.new_object(36);
+    let module = ctx.new_object(40);
 
-    for name in ["app", "thread", "threads", "projects", "pullRequests", "limits"] {
+    for name in ["app", "thread", "threads", "projects", "pullRequests", "limits", "hubEvents"] {
         let host = Rc::clone(host);
         let f = ctx.new_local_fn(name, move |ctx, _| {
             let data = host.data.borrow();
@@ -428,6 +434,30 @@ fn bind(vm: &mut VmHost<'_>, host: &Rc<Host>) -> JsResult<()> {
         });
         ctx.obj_set_str(module, name, f);
     }
+
+    let own = Rc::clone(host);
+    let f = ctx.new_local_fn("events", move |ctx, args| {
+        let data = own.data.borrow();
+        let Some(items) = data.get("hubEvents").and_then(Value::as_array) else {
+            return Ok(ctx.new_array_from(&[]));
+        };
+        let source = ctx.as_str(args.get(0));
+        let filter = source.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let vals: Vec<Val> = match filter {
+            None => items.iter().map(|v| to_val(ctx, v)).collect(),
+            Some(want) => items
+                .iter()
+                .filter(|v| {
+                    v.get("source")
+                        .and_then(Value::as_str)
+                        .is_some_and(|src| src.eq_ignore_ascii_case(want))
+                })
+                .map(|v| to_val(ctx, v))
+                .collect(),
+        };
+        Ok(ctx.new_array_from(&vals))
+    });
+    ctx.obj_set_str(module, "events", f);
 
     let f = ctx.new_local_fn("now", |_, _| {
         Ok(Val::Num(jiff::Timestamp::now().as_millisecond() as f64))

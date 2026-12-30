@@ -105,6 +105,7 @@ What `require("@r3/host")` has. The data is a copy; changing it does nothing.
 - `projects()`: `[{ id, title, path, threads }]`
 - `pullRequests()`: `[{ number, title, url, repository, author, state, draft, checks, review, additions, deletions, branch, updatedAt }]`. `state` is `open`, `merged` or `closed`; `checks` is `passing`, `failing`, `pending` or null; `review` is `approved`, `changes-requested`, `review-required` or null.
 - `limits()`: `[{ provider, label, usedPercent, resetsAt }]`
+- `events(source?)`: `[{ id, key, source, title, summary, badge, repo, pr, level, happenedMs, resolved }]`, newest first (up to 50 active Hub events pushed by `r3 hub push` or `r3-hub` blocks; pass a `source` string to filter, e.g. `r3.events("ci")`). `level` is `decide`, `unread` or `receipt`. Pairs well with the `hub-band` slot for KPI strips, deploy bands or sparklines in Hub.
 - `now()`: milliseconds since 1970. `time("%H:%M", ms?)`: local time in strftime format. Times in the data are milliseconds, or null.
 - `load(key, fallback)` and `save(key, value)`: JSON the panel keeps between runs, at most 64 KB.
 - After the user pressed or submitted something in the panel (within 10 seconds, so also after a `fetch`; typing or pointing isn't enough): `openThread(id)`, `openPage(name)`, `openUrl(https)`, `insert(text)` (puts text in the message field; the user sends it), `copy(text)`, `run(command)`.
@@ -340,6 +341,8 @@ mod tests {
         for name in crate::ui::custom::panels::action_names() {
             assert!(guide.contains(&format!("`{name}(")), "{name}");
         }
+        assert!(guide.contains("`hub-band`"));
+        assert!(guide.contains("`events(source?)`"));
         assert!(guide.len() < 20_000, "{} bytes is a lot to send", guide.len());
     }
 

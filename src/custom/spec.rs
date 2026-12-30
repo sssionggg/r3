@@ -120,7 +120,7 @@ impl UiDoc {
 
 /// The panel whose page `command` opens, if it opens one.
 fn page_of(command: &str) -> Option<&str> {
-    command.strip_prefix("page:").filter(|id| !PAGES[..4].contains(id))
+    command.strip_prefix("page:").filter(|id| !BUILTIN_PAGES.contains(id))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +226,9 @@ impl Target {
 }
 
 const TARGET_FIELDS: &str = "key, within, text, role, page";
-pub const PAGES: [&str; 5] = ["threads", "pull-requests", "automations", "usage", "panel"];
+const BUILTIN_PAGES: [&str; 6] = ["hub", "master", "threads", "pull-requests", "automations", "usage"];
+pub const PAGES: [&str; 7] =
+    ["hub", "master", "threads", "pull-requests", "automations", "usage", "panel"];
 
 impl TryFrom<Value> for Target {
     type Error = String;
@@ -354,6 +356,7 @@ pub enum Slot {
     Page,
     Toolbar,
     StatusBar,
+    HubBand,
     SidebarTop,
     SidebarBottom,
     DockLeft,
@@ -366,10 +369,11 @@ pub enum Slot {
 }
 
 impl Slot {
-    pub const ALL: [(&'static str, Slot, &'static str); 12] = [
+    pub const ALL: [(&'static str, Slot, &'static str); 13] = [
         ("page", Slot::Page, "a page of its own, with a tile in the rail"),
         ("toolbar", Slot::Toolbar, "the top bar, before the Commands button (one line, 28 high)"),
         ("statusbar", Slot::StatusBar, "a strip along the bottom of the window (one line, 26 high)"),
+        ("hub-band", Slot::HubBand, "a full-width band in Hub, below the composer and above the stream"),
         ("sidebar-top", Slot::SidebarTop, "above the thread list"),
         ("sidebar-bottom", Slot::SidebarBottom, "below the thread list"),
         ("dock-left", Slot::DockLeft, "a full-height column left of the page"),
@@ -1055,5 +1059,21 @@ mod tests {
         }
         let shown = serde_json::from_str::<Style>("{\"nope\":1}").unwrap_err().to_string();
         assert_eq!(shown.matches('`').count() / 2 - 1, style_fields().len(), "{shown}");
+    }
+
+    #[test]
+    fn hub_band_slot_parses_checks_and_roundtrips() {
+        let mut c = change(
+            r#"{"panels":{"deploy":{"place":"hub-band","title":"Deploys"}},
+                "rules":{"hubOnly":{"match":{"key":"hub-band","page":"hub"},"set":{"gap":12}}},
+                "shortcuts":{"cmd+shift+h":"page:hub"}}"#,
+        );
+        c.sources.insert("deploy".to_owned(), "module.exports = { render() { return null; } };".to_owned());
+        let doc = c.apply_to(&UiDoc::default()).expect("hub-band applies cleanly");
+        assert_eq!(doc.spec.panels["deploy"].place, Place::Slot(Slot::HubBand));
+        let json = serde_json::to_string(&doc.spec).unwrap();
+        assert!(json.contains("\"hub-band\""), "{json}");
+        let back = read_document(&json, doc.sources.clone(), |_| None).expect("reads back");
+        assert_eq!(back, doc);
     }
 }
