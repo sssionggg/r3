@@ -915,10 +915,68 @@ impl AppState {
                     }
                     let in_active_epoch =
                         refresh_epoch > 0 && refresh_epoch == server.live.pr_refresh_epoch;
+                    if in_active_epoch {
+                        if res.truncated && follow_next.is_none() {
+                            server.live.pr_refresh_incomplete = true;
+                        }
+                        for proj_err in &res.errors {
+                            let pid = proj_err.project_id.trim();
+                            if pid.is_empty() {
+                                server.live.pr_refresh_incomplete = true;
+                            } else {
+                                server.live.pr_refresh_errored_projects.insert(pid.to_owned());
+                            }
+                        }
+                    }
                     let known_merged_in_threads = super::events::collect_merged_thread_pr_keys(
                         &server.threads,
                         &server.live.archived_threads,
                     );
+                    let lookup_cached_detail = |key: &str| {
+                        self.active_pr_view
+                            .as_ref()
+                            .filter(|v| {
+                                v.environment_id.as_deref() == Some(id)
+                                    && v.key.eq_ignore_ascii_case(key)
+                            })
+                            .and_then(|v| v.detail.as_ref())
+                            .or_else(|| {
+                                self.cached_pr_views
+                                    .values()
+                                    .find(|v| {
+                                        v.environment_id.as_deref() == Some(id)
+                                            && v.key.eq_ignore_ascii_case(key)
+                                    })
+                                    .and_then(|v| v.detail.as_ref())
+                            })
+                            .or_else(|| {
+                                server
+                                    .live
+                                    .active_pr_view
+                                    .as_ref()
+                                    .filter(|v| v.key.eq_ignore_ascii_case(key))
+                                    .and_then(|v| v.detail.as_ref())
+                            })
+                            .or_else(|| {
+                                server
+                                    .live
+                                    .cached_pr_views
+                                    .values()
+                                    .find(|v| v.key.eq_ignore_ascii_case(key))
+                                    .and_then(|v| v.detail.as_ref())
+                            })
+                    };
+                    let is_merged_globally = |repo: &str, num: u64| {
+                        !repo.is_empty()
+                            && (self
+                                .master_feed
+                                .is_pr_known_merged_in_feed(repo, num)
+                                || self.pull_requests.iter().any(|p| {
+                                    p.number == num
+                                        && p.repository.eq_ignore_ascii_case(repo)
+                                        && p.state.eq_ignore_ascii_case("merged")
+                                }))
+                    };
                     let mut synced_entries: Vec<crate::protocol::PullRequestEntry> = Vec::new();
                     if !merge && refresh_epoch == 0 {
                         let prior_entries = std::mem::take(&mut server.live.pull_requests);
@@ -931,22 +989,24 @@ impl AppState {
                                 incoming.project_id.clone(),
                             );
                             if seen.insert(key) {
-                                let prev_merged = prior_entries.iter().any(|e| {
+                                let existing = prior_entries.iter().find(|e| {
                                     e.number == incoming.number
                                         && e.repository.eq_ignore_ascii_case(&incoming.repository)
-                                        && e.state.eq_ignore_ascii_case("merged")
-                                }) || (!incoming.repository.is_empty()
-                                    && known_merged_in_threads.contains(&(
-                                        incoming.repository.to_ascii_lowercase(),
-                                        incoming.number,
-                                    )));
-                                if prev_merged && !incoming.state.eq_ignore_ascii_case("merged") {
-                                    incoming.state = "merged".to_owned();
-                                    incoming.is_draft = false;
-                                    incoming.auto_merge_enabled = Some(false);
-                                    incoming.auto_merge_method = None;
-                                    incoming.merge_queue = None;
-                                }
+                                        && (e.project_id == incoming.project_id
+                                            || e.project_id.is_empty()
+                                            || incoming.project_id.is_empty())
+                                });
+                                let entry_key = incoming.key();
+                                let cached_detail = lookup_cached_detail(&entry_key);
+                                let merged_globally =
+                                    is_merged_globally(&incoming.repository, incoming.number);
+                                super::events::reconcile_incoming_pr_list_entry_with_detail(
+                                    existing,
+                                    cached_detail,
+                                    &known_merged_in_threads,
+                                    merged_globally,
+                                    &mut incoming,
+                                );
                                 super::events::sync_pr_entry_to_threads(
                                     &mut server.threads,
                                     &mut server.live.archived_threads,
@@ -967,22 +1027,26 @@ impl AppState {
                                     incoming.number,
                                 ));
                             }
-                            let prev_merged = server.live.pull_requests.iter().any(|e| {
+                            let existing_idx = server.live.pull_requests.iter().position(|e| {
                                 e.number == incoming.number
                                     && e.repository.eq_ignore_ascii_case(&incoming.repository)
-                                    && e.state.eq_ignore_ascii_case("merged")
-                            }) || (!incoming.repository.is_empty()
-                                && known_merged_in_threads.contains(&(
-                                    incoming.repository.to_ascii_lowercase(),
-                                    incoming.number,
-                                )));
-                            if prev_merged && !incoming.state.eq_ignore_ascii_case("merged") {
-                                incoming.state = "merged".to_owned();
-                                incoming.is_draft = false;
-                                incoming.auto_merge_enabled = Some(false);
-                                incoming.auto_merge_method = None;
-                                incoming.merge_queue = None;
-                            }
+                                    && (e.project_id == incoming.project_id
+                                        || e.project_id.is_empty()
+                                        || incoming.project_id.is_empty())
+                            });
+                            let existing_clone =
+                                existing_idx.map(|i| server.live.pull_requests[i].clone());
+                            let entry_key = incoming.key();
+                            let cached_detail = lookup_cached_detail(&entry_key);
+                            let merged_globally =
+                                is_merged_globally(&incoming.repository, incoming.number);
+                            super::events::reconcile_incoming_pr_list_entry_with_detail(
+                                existing_clone.as_ref(),
+                                cached_detail,
+                                &known_merged_in_threads,
+                                merged_globally,
+                                &mut incoming,
+                            );
                             super::events::sync_pr_entry_to_threads(
                                 &mut server.threads,
                                 &mut server.live.archived_threads,
@@ -991,13 +1055,11 @@ impl AppState {
                             if sync_views {
                                 synced_entries.push(incoming.clone());
                             }
-                            super::upsert_by(&mut *server.live.pull_requests, incoming, |a, b| {
-                                a.number == b.number
-                                    && a.repository.eq_ignore_ascii_case(&b.repository)
-                                    && (a.project_id == b.project_id
-                                        || a.project_id.is_empty()
-                                        || b.project_id.is_empty())
-                            });
+                            if let Some(idx) = existing_idx {
+                                server.live.pull_requests[idx] = incoming;
+                            } else {
+                                server.live.pull_requests.push(incoming);
+                            }
                         }
                         if in_active_epoch
                             && server.live.pr_refresh_received_batches
@@ -1009,11 +1071,14 @@ impl AppState {
                             {
                                 if let Some(err) = server.live.pr_refresh_error.clone() {
                                     batch_error = Some(err);
-                                } else {
+                                } else if !server.live.pr_refresh_incomplete {
                                     let seen = &server.live.pr_refresh_seen_keys;
                                     let includes_done = server.live.pr_refresh_includes_done;
+                                    let errored_projects = &server.live.pr_refresh_errored_projects;
                                     server.live.pull_requests.retain(|pr| {
                                         (!includes_done && !pr.state.eq_ignore_ascii_case("open"))
+                                            || (!pr.project_id.is_empty()
+                                                && errored_projects.contains(&pr.project_id))
                                             || seen.contains(&(
                                                 pr.repository.to_ascii_lowercase(),
                                                 pr.number,
@@ -1058,7 +1123,7 @@ impl AppState {
                 if self.pr_page_key.is_none() {
                     self.sync_pr_page();
                 }
-                if let Some((prs, complete_refresh)) = self
+                if let Some((prs, complete_refresh, covered_projects, errored_projects)) = self
                     .other_servers
                     .get(id)
                     .filter(|s| {
@@ -1069,11 +1134,21 @@ impl AppState {
                     .map(|s| {
                         (
                             s.live.pull_requests.as_slice().to_vec(),
-                            s.live.pr_refresh_epoch > 0 && s.live.pr_refresh_error.is_none(),
+                            s.live.pr_refresh_epoch > 0
+                                && s.live.pr_refresh_error.is_none()
+                                && !s.live.pr_refresh_incomplete,
+                            s.live.pr_refresh_covered_projects.clone(),
+                            s.live.pr_refresh_errored_projects.clone(),
                         )
                     })
                 {
-                    self.observe_master_pr_changes_with_refresh(id, &prs, complete_refresh);
+                    self.observe_master_pr_changes_detailed(
+                        id,
+                        &prs,
+                        complete_refresh,
+                        &covered_projects,
+                        &errored_projects,
+                    );
                 }
                 return;
             }
@@ -2629,6 +2704,30 @@ impl AppState {
                 if thread.is_archived() || thread.deleted_at.is_some() {
                     server.threads.retain(|t| t.id != thread_id);
                 } else {
+                    for link in &thread.pull_requests {
+                        if link.number > 0
+                            && !link.repository.is_empty()
+                            && link
+                                .snapshot
+                                .as_deref()
+                                .and_then(|s| s.state.as_deref())
+                                .is_some_and(|st| st.eq_ignore_ascii_case("merged"))
+                        {
+                            for e in &mut server.live.pull_requests {
+                                if e.number == link.number
+                                    && e.repository.eq_ignore_ascii_case(&link.repository)
+                                    && !e.state.eq_ignore_ascii_case("merged")
+                                {
+                                    e.state = "merged".to_owned();
+                                    e.is_draft = false;
+                                    e.auto_merge_enabled = Some(false);
+                                    e.auto_merge_method = None;
+                                    e.merge_queue = None;
+                                    e.rebase_required = None;
+                                }
+                            }
+                        }
+                    }
                     super::upsert_by(&mut server.threads, *thread, |a, b| a.id == b.id);
                 }
                 Some(thread_id)

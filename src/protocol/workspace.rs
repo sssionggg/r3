@@ -828,7 +828,7 @@ pub struct PullRequestEntry {
     pub state: String,
     #[serde(default)]
     pub is_draft: bool,
-    #[serde(default)]
+    #[serde(default, alias = "mergeable")]
     pub mergeability: String,
     #[serde(default)]
     pub rebase_required: Option<bool>,
@@ -877,6 +877,66 @@ pub fn pr_identity_key(host: Option<&str>, repository: &str, number: u64) -> Str
     }
 }
 
+/// Zero-allocation comparison against a lowercase hyphenated token (`_`/`-` and ASCII case folded).
+#[inline]
+pub fn pr_token_eq(state: Option<&str>, target: &str) -> bool {
+    let Some(raw) = state.map(str::trim) else {
+        return target.is_empty();
+    };
+    let a = raw.as_bytes();
+    let b = target.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).all(|(&x, &y)| {
+        let fx = if x == b'_' { b'-' } else { x.to_ascii_lowercase() };
+        fx == y
+    })
+}
+
+/// Whether a PR `mergeability` or GitHub `mergeStateStatus` token indicates merge conflicts.
+#[inline]
+pub fn pr_mergeability_is_conflicting(mergeability: Option<&str>) -> bool {
+    pr_token_eq(mergeability, "conflicting") || pr_token_eq(mergeability, "dirty")
+}
+
+/// Whether a PR `mergeability` or GitHub `mergeStateStatus` token indicates a blocked merge gate.
+#[inline]
+pub fn pr_mergeability_is_blocked(mergeability: Option<&str>) -> bool {
+    pr_token_eq(mergeability, "blocked")
+}
+
+/// Whether a PR's mergeability, `rebase_required`, or `base_comparison` indicates it is behind base.
+#[inline]
+pub fn pr_is_behind(
+    mergeability: Option<&str>,
+    rebase_required: Option<bool>,
+    base_comparison: Option<&str>,
+) -> bool {
+    rebase_required == Some(true)
+        || pr_token_eq(mergeability, "behind")
+        || pr_token_eq(base_comparison, "behind")
+}
+
+/// Whether a `mergeability` string carries a concrete (non-empty, non-`unknown`) value.
+#[inline]
+pub fn pr_mergeability_is_known(mergeability: Option<&str>) -> bool {
+    mergeability
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestListProjectError {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub project_title: String,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullRequestListResult {
@@ -884,6 +944,8 @@ pub struct PullRequestListResult {
     pub viewers: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub entries: Vec<PullRequestEntry>,
+    #[serde(default)]
+    pub errors: Vec<PullRequestListProjectError>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
@@ -1174,6 +1236,10 @@ pub struct PullRequestDetail {
     pub mergeability: String,
     #[serde(default)]
     pub rebase_required: Option<bool>,
+    #[serde(default)]
+    pub base_comparison: Option<String>,
+    #[serde(default)]
+    pub merge_state_status: Option<String>,
     #[serde(default)]
     pub additions: usize,
     #[serde(default)]

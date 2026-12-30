@@ -980,26 +980,13 @@ impl AppState {
                 self.save_persisted();
 
                 // Quietly fetch open PRs (scoped to tracked projects, limit 99, unstarved by
-                // merged/closed history) plus open issues when off the PRs tab so the sidebar
-                // badge, Cmd+K, and first visit to Issues are warm immediately.
+                // merged/closed history) plus open issues when off the PRs tab so Hub, the sidebar
+                // badge, Cmd+K, and first visit to Issues are warm immediately, using an epoch so
+                // stale warm-cached open PRs that merged externally are pruned on completion.
                 if ws_live && self.active_tab != WorkspaceTab::PullRequests {
                     let now = Instant::now();
                     if !self.is_pr_env_rate_limited(None, now) {
-                        let project_ids = self.tracked_pr_project_ids();
-                        if self.send_live(ClientCommand::LoadPullRequests {
-                            state: "open".to_owned(),
-                            project_id: None,
-                            project_ids,
-                            limit: 99,
-                            cursors: HashMap::new(),
-                            page: 0,
-                            merge: true,
-                            refresh_epoch: 0,
-                        }) {
-                            self.prs_loaded_once = true;
-                            self.pr_last_refreshed_at = Some(now);
-                            self.pr_follow.reads_lists(now);
-                        }
+                        self.refresh_focused_pull_requests_opts(true, false, false, true);
                     }
                     if !self.is_issue_env_rate_limited(None, now)
                         && let Some(exclude_project_ids) = self.excluded_issue_projects_for_env(None)
@@ -3561,6 +3548,21 @@ impl AppState {
                     self.pr_refresh_expected_batches =
                         self.pr_refresh_expected_batches.saturating_add(1);
                 }
+                let in_active_epoch =
+                    refresh_epoch > 0 && refresh_epoch == self.pr_refresh_epoch;
+                if in_active_epoch {
+                    if res.truncated && follow_next.is_none() {
+                        self.pr_refresh_incomplete = true;
+                    }
+                    for proj_err in &res.errors {
+                        let pid = proj_err.project_id.trim();
+                        if pid.is_empty() {
+                            self.pr_refresh_incomplete = true;
+                        } else {
+                            self.pr_refresh_errored_projects.insert(pid.to_owned());
+                        }
+                    }
+                }
                 let known_merged_in_threads =
                     collect_merged_thread_pr_keys(&self.threads, &self.archived_threads);
                 let mut synced_entries: Vec<PullRequestEntry> = Vec::new();
@@ -3604,8 +3606,6 @@ impl AppState {
                     // Never wipe existing PRs on the first partial batch of a multi-state refresh;
                     // upsert each batch smoothly in-place and prune stale items only once all
                     // batches in this epoch have arrived.
-                    let in_active_epoch =
-                        refresh_epoch > 0 && refresh_epoch == self.pr_refresh_epoch;
                     for mut incoming in res.entries {
                         if in_active_epoch {
                             self.pr_refresh_seen_keys.insert((
@@ -3665,9 +3665,18 @@ impl AppState {
                     self.persist_warm_cache();
                     let env_id = self.environment.environment_id.clone();
                     let prs = self.pull_requests.as_slice().to_vec();
-                    let complete_refresh =
-                        self.pr_refresh_epoch > 0 && self.pr_refresh_error.is_none();
-                    self.observe_master_pr_changes_with_refresh(&env_id, &prs, complete_refresh);
+                    let complete_refresh = self.pr_refresh_epoch > 0
+                        && self.pr_refresh_error.is_none()
+                        && !self.pr_refresh_incomplete;
+                    let covered_projects = self.pr_refresh_covered_projects.clone();
+                    let errored_projects = self.pr_refresh_errored_projects.clone();
+                    self.observe_master_pr_changes_detailed(
+                        &env_id,
+                        &prs,
+                        complete_refresh,
+                        &covered_projects,
+                        &errored_projects,
+                    );
                 }
                 if self.pr_page_key.is_none() {
                     self.sync_pr_page();
@@ -4023,132 +4032,15 @@ impl AppState {
                     })
                     .and_then(|v| v.detail.as_ref())
             });
-
-        if !incoming.state.eq_ignore_ascii_case("merged") {
-            let merged_in_detail = cached_detail
-                .is_some_and(|d| d.state.eq_ignore_ascii_case("merged"));
-            let merged_in_threads = !incoming.repository.is_empty()
-                && known_merged_in_threads
-                    .contains(&(incoming.repository.to_ascii_lowercase(), incoming.number));
-            if merged_in_detail || merged_in_threads {
-                incoming.state = "merged".to_owned();
-                incoming.is_draft = false;
-                incoming.merge_queue = None;
-                incoming.auto_merge_enabled = Some(false);
-                incoming.auto_merge_method = None;
-                return;
-            }
-        }
-
-        if let Some(prev) = existing
-            && is_stale_pr_update(&prev.state, &prev.updated_at, &incoming.state, &incoming.updated_at)
-        {
-            incoming.state = prev.state.clone();
-            incoming.is_draft = prev.is_draft;
-            if !prev.title.is_empty() {
-                incoming.title = prev.title.clone();
-            }
-            if !prev.url.is_empty() {
-                incoming.url = prev.url.clone();
-            }
-            if !prev.head_branch.is_empty() {
-                incoming.head_branch = prev.head_branch.clone();
-            }
-            if !prev.base_branch.is_empty() {
-                incoming.base_branch = prev.base_branch.clone();
-            }
-            if !prev.mergeability.is_empty() {
-                incoming.mergeability = prev.mergeability.clone();
-            }
-            incoming.review_decision = prev.review_decision.clone();
-            if prev.checks_state.is_some() {
-                incoming.checks_state = prev.checks_state.clone();
-            }
-            incoming.rebase_required = prev.rebase_required;
-            incoming.auto_merge_enabled = prev.auto_merge_enabled;
-            incoming.auto_merge_method = prev.auto_merge_method.clone();
-            incoming.merge_queue = prev.merge_queue.clone();
-            if !prev.created_at.is_empty() {
-                incoming.created_at = prev.created_at.clone();
-            }
-            if !prev.updated_at.is_empty() {
-                incoming.updated_at = prev.updated_at.clone();
-            }
-            if prev.additions > 0 || prev.deletions > 0 {
-                incoming.additions = prev.additions;
-                incoming.deletions = prev.deletions;
-            }
-            return;
-        }
-
-        if !incoming.state.eq_ignore_ascii_case("open") {
-            incoming.merge_queue = None;
-            incoming.auto_merge_enabled = Some(false);
-            incoming.auto_merge_method = None;
-            return;
-        }
-
-        let detail_open = cached_detail.filter(|d| d.state.eq_ignore_ascii_case("open"));
-        let explicitly_disarmed = existing.is_some_and(|e| e.auto_merge_enabled == Some(false));
-
-        if incoming.merge_queue.is_none() {
-            incoming.merge_queue = existing
-                .and_then(|e| e.merge_queue.clone())
-                .or_else(|| {
-                    (!explicitly_disarmed)
-                        .then(|| detail_open.and_then(|d| d.merge_queue.clone().map(Box::new)))
-                        .flatten()
-                });
-        }
-        if incoming.auto_merge_enabled.is_none() {
-            incoming.auto_merge_enabled = existing
-                .and_then(|e| e.auto_merge_enabled)
-                .or_else(|| detail_open.and_then(|d| d.auto_merge_enabled));
-        }
-        if incoming.auto_merge_method.is_none() && incoming.auto_merge_enabled != Some(false) {
-            incoming.auto_merge_method = existing
-                .and_then(|e| e.auto_merge_method.clone())
-                .or_else(|| {
-                    (!explicitly_disarmed)
-                        .then(|| detail_open.and_then(|d| d.auto_merge_method.clone()))
-                        .flatten()
-                });
-        }
-        if incoming.rebase_required.is_none() {
-            incoming.rebase_required = existing
-                .and_then(|e| e.rebase_required)
-                .or_else(|| detail_open.and_then(|d| d.rebase_required));
-        }
-        if (incoming.mergeability.is_empty() || incoming.mergeability.eq_ignore_ascii_case("unknown"))
-            && let Some(known) = existing
-                .map(|e| e.mergeability.as_str())
-                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-                .or_else(|| {
-                    detail_open
-                        .map(|d| d.mergeability.as_str())
-                        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-                })
-        {
-            incoming.mergeability = known.to_owned();
-        }
-        if incoming.created_at.is_empty()
-            && let Some(ts) = existing
-                .map(|e| e.created_at.as_str())
-                .filter(|t| !t.is_empty())
-                .or_else(|| {
-                    cached_detail
-                        .map(|d| d.created_at.as_str())
-                        .filter(|t| !t.is_empty())
-                })
-        {
-            incoming.created_at = ts.to_owned();
-        }
-        if incoming.checks_state.is_none()
-            && let Some(prev) = existing
-            && prev.updated_at == incoming.updated_at
-        {
-            incoming.checks_state = prev.checks_state.clone();
-        }
+        let known_merged_globally = !incoming.repository.is_empty()
+            && self.is_pr_known_merged_globally(&incoming.repository, incoming.number);
+        reconcile_incoming_pr_list_entry_with_detail(
+            existing,
+            cached_detail,
+            known_merged_in_threads,
+            known_merged_globally,
+            incoming,
+        );
     }
 
     pub(super) fn handle_pr_summary_loaded(
@@ -4225,6 +4117,7 @@ impl AppState {
                         entry.auto_merge_enabled = Some(false);
                         entry.auto_merge_method = None;
                         entry.merge_queue = None;
+                        entry.rebase_required = None;
                     }
                     if !summary.updated_at.is_empty() {
                         entry.updated_at = summary.updated_at.clone();
@@ -4255,6 +4148,7 @@ impl AppState {
         }) {
             self.reconcile_pr_merge_ui();
         }
+        self.observe_master_single_pr(env_id, &summary);
     }
 
     pub(super) fn sync_pr_entry_to_view(
@@ -4450,6 +4344,9 @@ impl AppState {
         for v in self.cached_pr_views.values_mut() {
             mark_view_merged(v);
         }
+        for (repo_lower, num) in &merged {
+            self.note_master_pr_terminal(None, repo_lower, *num, "merged", false);
+        }
     }
 
     fn reconcile_threads_with_live_prs(&mut self) {
@@ -4537,6 +4434,29 @@ impl AppState {
             self.pr_page_detail_refresh_key = None;
         }
         let fresh_checks_state = PullRequestCheck::overall(&detail.checks).map(str::to_owned);
+        let detail_effective_mergeability: Option<&str> = crate::protocol::pr_mergeability_is_known(
+            Some(detail.mergeability.as_str()),
+        )
+        .then_some(detail.mergeability.as_str())
+        .or_else(|| {
+            detail
+                .merge_state_status
+                .as_deref()
+                .filter(|s| crate::protocol::pr_mergeability_is_known(Some(s)))
+        });
+        let detail_effective_rebase = detail.rebase_required.or_else(|| {
+            detail
+                .base_comparison
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("behind"))
+                .then_some(true)
+        });
+        let detail_master_snap = (
+            detail.repository.clone(),
+            detail.number,
+            detail.project_id.clone(),
+            super::master_feed::PrSignalSnapshot::from_detail(&detail),
+        );
         let apply_detail_to_env = |prs: &mut crate::tracked::TrackedVec<PullRequestEntry>,
                                    threads: &mut [ThreadShell],
                                    archived: &mut [ThreadShell]| {
@@ -4575,16 +4495,19 @@ impl AppState {
                         entry.checks_state = fresh_checks_state.clone();
                     }
                     entry.review_decision = detail.review_decision.clone();
-                    if !detail.mergeability.is_empty()
-                        && (!detail.mergeability.eq_ignore_ascii_case("unknown")
-                            || entry.mergeability.is_empty())
-                    {
+                    if let Some(m) = detail_effective_mergeability {
+                        entry.mergeability = m.to_owned();
+                    } else if !detail.mergeability.is_empty() && entry.mergeability.is_empty() {
                         entry.mergeability = detail.mergeability.clone();
                     }
                     if entry.created_at.is_empty() && !detail.created_at.is_empty() {
                         entry.created_at = detail.created_at.clone();
                     }
-                    entry.rebase_required = detail.rebase_required;
+                    if detail.state.eq_ignore_ascii_case("open") {
+                        entry.rebase_required = detail_effective_rebase;
+                    } else {
+                        entry.rebase_required = None;
+                    }
                     if detail.stack.is_some() {
                         entry.stack = detail.stack.clone().map(Box::new);
                     }
@@ -4640,8 +4563,17 @@ impl AppState {
                         if fresh_checks_state.is_some() {
                             snap.checks_state = fresh_checks_state.clone();
                         }
-                        if !detail.mergeability.is_empty() {
+                        if let Some(m) = detail_effective_mergeability {
+                            snap.mergeability = Some(m.to_owned());
+                        } else if !detail.mergeability.is_empty() && snap.mergeability.is_none() {
                             snap.mergeability = Some(detail.mergeability.clone());
+                        }
+                        if detail.state.eq_ignore_ascii_case("open") {
+                            if detail_effective_rebase.is_some() {
+                                snap.rebase_required = detail_effective_rebase;
+                            }
+                        } else {
+                            snap.rebase_required = None;
                         }
                     }
                 }
@@ -4742,6 +4674,8 @@ impl AppState {
             self.ensure_active_pr_review_guide_loaded();
         }
         self.reconcile_pr_merge_ui();
+        let (repo, num, proj_id, snap) = detail_master_snap;
+        self.observe_master_pr_snapshot(env_id, &repo, num, &proj_id, snap);
     }
 
     pub(super) fn handle_pr_detail_failed(&mut self, env_id: Option<&str>, key: String, error: String) {
@@ -4933,25 +4867,7 @@ impl AppState {
             self.send_to_pr_env(env_id, reload);
         }
         if !done.is_some_and(|action| action.contains(':')) && (!had_summary || is_merge_action) {
-            let env_key = self.env_follow_key(env_id);
-            let project_ids = match env_id {
-                Some(eid) if !self.is_focused_env(Some(eid)) => self.tracked_pr_project_ids_in_env(eid),
-                _ => self.tracked_pr_project_ids(),
-            };
-            self.pr_follow.reads_lists_for_env(env_key.as_deref(), now);
-            self.send_to_pr_env(
-                env_id,
-                ClientCommand::LoadPullRequests {
-                    state: "open".to_owned(),
-                    project_id: None,
-                    project_ids,
-                    limit: 99,
-                    cursors: HashMap::new(),
-                    page: 0,
-                    merge: true,
-                    refresh_epoch: 0,
-                },
-            );
+            self.refresh_open_pull_requests_for_env_opts(env_id, false);
         }
     }
 
@@ -5177,8 +5093,165 @@ pub(super) fn sync_pr_entry_to_threads(
                 {
                     snap.mergeability = Some(entry.mergeability.clone());
                 }
+                if entry.state.eq_ignore_ascii_case("open") {
+                    if entry.rebase_required.is_some() {
+                        snap.rebase_required = entry.rebase_required;
+                    }
+                } else {
+                    snap.rebase_required = None;
+                }
             }
         }
+    }
+}
+
+pub(super) fn reconcile_incoming_pr_list_entry_with_detail(
+    existing: Option<&PullRequestEntry>,
+    cached_detail: Option<&crate::protocol::PullRequestDetail>,
+    known_merged_in_threads: &HashSet<(String, u64)>,
+    known_merged_globally: bool,
+    incoming: &mut PullRequestEntry,
+) {
+    if !incoming.state.eq_ignore_ascii_case("merged") {
+        let merged_in_detail = cached_detail.is_some_and(|d| d.state.eq_ignore_ascii_case("merged"));
+        let merged_in_threads = !incoming.repository.is_empty()
+            && known_merged_in_threads
+                .contains(&(incoming.repository.to_ascii_lowercase(), incoming.number));
+        if merged_in_detail || merged_in_threads || known_merged_globally {
+            incoming.state = "merged".to_owned();
+            incoming.is_draft = false;
+            incoming.merge_queue = None;
+            incoming.auto_merge_enabled = Some(false);
+            incoming.auto_merge_method = None;
+            incoming.rebase_required = None;
+            return;
+        }
+    }
+
+    if let Some(prev) = existing
+        && is_stale_pr_update(&prev.state, &prev.updated_at, &incoming.state, &incoming.updated_at)
+    {
+        incoming.state = prev.state.clone();
+        incoming.is_draft = prev.is_draft;
+        if !prev.title.is_empty() {
+            incoming.title = prev.title.clone();
+        }
+        if !prev.url.is_empty() {
+            incoming.url = prev.url.clone();
+        }
+        if !prev.head_branch.is_empty() {
+            incoming.head_branch = prev.head_branch.clone();
+        }
+        if !prev.base_branch.is_empty() {
+            incoming.base_branch = prev.base_branch.clone();
+        }
+        if !prev.mergeability.is_empty() {
+            incoming.mergeability = prev.mergeability.clone();
+        }
+        incoming.review_decision = prev.review_decision.clone();
+        if prev.checks_state.is_some() {
+            incoming.checks_state = prev.checks_state.clone();
+        }
+        incoming.rebase_required = prev.rebase_required;
+        incoming.auto_merge_enabled = prev.auto_merge_enabled;
+        incoming.auto_merge_method = prev.auto_merge_method.clone();
+        incoming.merge_queue = prev.merge_queue.clone();
+        if !prev.created_at.is_empty() {
+            incoming.created_at = prev.created_at.clone();
+        }
+        if !prev.updated_at.is_empty() {
+            incoming.updated_at = prev.updated_at.clone();
+        }
+        if prev.additions > 0 || prev.deletions > 0 {
+            incoming.additions = prev.additions;
+            incoming.deletions = prev.deletions;
+        }
+        return;
+    }
+
+    if !incoming.state.eq_ignore_ascii_case("open") {
+        incoming.merge_queue = None;
+        incoming.auto_merge_enabled = Some(false);
+        incoming.auto_merge_method = None;
+        incoming.rebase_required = None;
+        return;
+    }
+
+    let detail_open = cached_detail.filter(|d| d.state.eq_ignore_ascii_case("open"));
+    let explicitly_disarmed = existing.is_some_and(|e| e.auto_merge_enabled == Some(false));
+
+    if incoming.merge_queue.is_none() {
+        incoming.merge_queue = existing
+            .and_then(|e| e.merge_queue.clone())
+            .or_else(|| {
+                (!explicitly_disarmed)
+                    .then(|| detail_open.and_then(|d| d.merge_queue.clone().map(Box::new)))
+                    .flatten()
+            });
+    }
+    if incoming.auto_merge_enabled.is_none() {
+        incoming.auto_merge_enabled = existing
+            .and_then(|e| e.auto_merge_enabled)
+            .or_else(|| detail_open.and_then(|d| d.auto_merge_enabled));
+    }
+    if incoming.auto_merge_method.is_none() && incoming.auto_merge_enabled != Some(false) {
+        incoming.auto_merge_method = existing
+            .and_then(|e| e.auto_merge_method.clone())
+            .or_else(|| {
+                (!explicitly_disarmed)
+                    .then(|| detail_open.and_then(|d| d.auto_merge_method.clone()))
+                    .flatten()
+            });
+    }
+    if incoming.rebase_required.is_none() {
+        incoming.rebase_required = existing
+            .and_then(|e| e.rebase_required)
+            .or_else(|| {
+                detail_open.and_then(|d| {
+                    d.rebase_required.or_else(|| {
+                        d.base_comparison
+                            .as_deref()
+                            .is_some_and(|c| c.eq_ignore_ascii_case("behind"))
+                            .then_some(true)
+                    })
+                })
+            });
+    }
+    if !crate::protocol::pr_mergeability_is_known(Some(&incoming.mergeability))
+        && let Some(known) = existing
+            .map(|e| e.mergeability.as_str())
+            .filter(|m| crate::protocol::pr_mergeability_is_known(Some(m)))
+            .or_else(|| {
+                detail_open.and_then(|d| {
+                    crate::protocol::pr_mergeability_is_known(Some(&d.mergeability))
+                        .then_some(d.mergeability.as_str())
+                        .or_else(|| {
+                            d.merge_state_status
+                                .as_deref()
+                                .filter(|s| crate::protocol::pr_mergeability_is_known(Some(s)))
+                        })
+                })
+            })
+    {
+        incoming.mergeability = known.to_owned();
+    }
+    if incoming.created_at.is_empty()
+        && let Some(ts) = existing
+            .map(|e| e.created_at.as_str())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                cached_detail
+                    .map(|d| d.created_at.as_str())
+                    .filter(|t| !t.is_empty())
+            })
+    {
+        incoming.created_at = ts.to_owned();
+    }
+    if incoming.checks_state.is_none()
+        && let Some(prev) = existing
+        && prev.updated_at == incoming.updated_at
+    {
+        incoming.checks_state = prev.checks_state.clone();
     }
 }
 

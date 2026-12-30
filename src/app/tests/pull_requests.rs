@@ -535,6 +535,8 @@ fn pr_switcher_scrolls_horizontally_with_mouse_wheel_and_reveals_active_pill() {
             base_branch: Some("main".to_owned()),
             checks_state: None,
             review_decision: None,
+            mergeability: None,
+            rebase_required: None,
             additions: None,
             deletions: None,
         })

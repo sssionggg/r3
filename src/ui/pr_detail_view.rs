@@ -2402,6 +2402,12 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         base_branch: view.detail.as_ref().map(|d| d.base_branch.clone()),
         checks_state: None,
         review_decision: view.detail.as_ref().and_then(|d| d.review_decision.clone()),
+        mergeability: view
+            .detail
+            .as_ref()
+            .map(|d| d.mergeability.clone())
+            .filter(|m| !m.is_empty()),
+        rebase_required: view.detail.as_ref().and_then(|d| d.rebase_required),
         additions: view.detail.as_ref().map(|d| d.additions),
         deletions: view.detail.as_ref().map(|d| d.deletions),
     };

@@ -14,6 +14,8 @@ use crate::app::{
 };
 use crate::protocol::{
     PullRequestCheck, ResolvedThreadPr, ThreadShell, editor_display_label, middle_truncate,
+    pr_is_behind, pr_mergeability_is_blocked, pr_mergeability_is_conflicting,
+    pr_mergeability_is_known, pr_token_eq,
 };
 use crate::ui::inspector::BranchPicker;
 use crate::ui::prs_issues_view::eq_folded;
@@ -55,6 +57,19 @@ pub(crate) fn pr_health_visual(
     if src.state.is_some_and(|st| st.eq_ignore_ascii_case("closed")) {
         return (&ICON_PR, c.text_faint, "Closed");
     }
+    if !pr.repository.is_empty()
+        && s.is_pr_known_closed_or_merged(
+            &s.environment.environment_id,
+            thread,
+            &pr.repository,
+            pr.number,
+        )
+    {
+        if s.is_pr_known_merged_globally(&pr.repository, pr.number) {
+            return (&ICON_PR_MERGED, merged_color(k), "Merged");
+        }
+        return (&ICON_PR, c.text_faint, "Closed");
+    }
     if src.is_draft {
         return (&ICON_PR, c.text_muted, "Draft");
     }
@@ -65,16 +80,36 @@ pub(crate) fn pr_health_visual(
 
     let detail_mergeability = detail
         .map(|d| d.mergeability.as_str())
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
+        .filter(|m| pr_mergeability_is_known(Some(m)));
     let entry_mergeability = entry
         .map(|e| e.mergeability.as_str())
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"));
+        .filter(|m| pr_mergeability_is_known(Some(m)));
     let mergeability = if src.prefer_entry {
         entry_mergeability.or(detail_mergeability)
     } else {
         detail_mergeability.or(entry_mergeability)
     }
-    .or_else(|| link_snap.and_then(|sn| sn.mergeability.as_deref()));
+    .or_else(|| {
+        link_snap
+            .and_then(|sn| sn.mergeability.as_deref())
+            .filter(|m| pr_mergeability_is_known(Some(m)))
+    })
+    .or_else(|| {
+        pr.mergeability
+            .as_deref()
+            .filter(|m| pr_mergeability_is_known(Some(m)))
+    });
+    let detail_merge_state = detail.and_then(|d| d.merge_state_status.as_deref());
+    let detail_base_cmp = detail.and_then(|d| d.base_comparison.as_deref());
+    let detail_rebase = detail.and_then(|d| d.rebase_required);
+    let entry_rebase = entry.and_then(|e| e.rebase_required);
+    let rebase_required = if src.prefer_entry {
+        entry_rebase.or(detail_rebase)
+    } else {
+        detail_rebase.or(entry_rebase)
+    }
+    .or_else(|| link_snap.and_then(|sn| sn.rebase_required))
+    .or(pr.rebase_required);
 
     let detail_checks = detail.and_then(|d| PullRequestCheck::overall(&d.checks));
     let entry_checks = entry.and_then(|e| e.checks_state.as_deref());
@@ -103,7 +138,9 @@ pub(crate) fn pr_health_visual(
     } else {
         detail_mq.or(entry_mq)
     };
-    if eq_folded(mergeability, "conflicting") {
+    if pr_mergeability_is_conflicting(mergeability)
+        || pr_mergeability_is_conflicting(detail_merge_state)
+    {
         return (&ICON_ALERT_TRIANGLE, c.danger.fg, "Conflicts");
     }
     if merge_queue.is_some_and(|mq| mq.is_unmergeable()) {
@@ -118,7 +155,9 @@ pub(crate) fn pr_health_visual(
     if merge_queue.is_some() {
         return (&ICON_PR_MERGED, c.info.fg, "Queued to merge");
     }
-    if eq_folded(mergeability, "behind") {
+    if pr_is_behind(mergeability, rebase_required, detail_base_cmp)
+        || pr_token_eq(detail_merge_state, "behind")
+    {
         return (&ICON_PR, c.warning.fg, "Behind base");
     }
     if eq_folded(checks, "pending") {
@@ -127,7 +166,7 @@ pub(crate) fn pr_health_visual(
     if eq_folded(review, "review-required") {
         return (&ICON_PR, c.warning.fg, "Review needed");
     }
-    if eq_folded(mergeability, "blocked") {
+    if pr_mergeability_is_blocked(mergeability) || pr_mergeability_is_blocked(detail_merge_state) {
         return (&ICON_PR, c.warning.fg, "Blocked");
     }
     if eq_folded(review, "approved") {
@@ -305,6 +344,7 @@ pub(super) fn render_thread_workspace_card(s: &AppState, k: &Kit) -> Option<El> 
     s.threads.rev().hash(&mut vh);
     s.archived_threads.rev().hash(&mut vh);
     s.pull_requests.rev().hash(&mut vh);
+    s.master_feed.rev.hash(&mut vh);
     s.environment.label.hash(&mut vh);
     primary_editor.hash(&mut vh);
     preparing_wt.hash(&mut vh);

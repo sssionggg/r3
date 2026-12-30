@@ -75,6 +75,10 @@ fn version(s: &AppState, it: &ThreadElsewhere<'_>, now_secs: i64, k: &Kit) -> u6
     let seconds = it.thread.is_working_or_waiting();
     if seconds { now_secs } else { now_secs / 60 }.hash(&mut h);
     hash_thread_shell_meta(it.thread, &mut h);
+    s.resolved_thread_pr_badge(Some(&it.server.id), it.thread)
+        .as_ref()
+        .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
+        .hash(&mut h);
     hash_child_ask(it.ask, &mut h);
     h.finish()
 }
@@ -181,7 +185,9 @@ pub(super) fn elsewhere_card(
                     .color(if live { c.text_base.alpha(0.92) } else { c.text_muted })
                     .truncate(),
             );
-        let badge = thread.pr_badge().map(|badge| {
+        let badge = s
+            .resolved_thread_pr_badge(Some(&it.server.id), thread)
+            .map(|badge| {
             let look = pr_look(Some(&badge.state), false, k);
             row()
                 .gap(3.0)

@@ -479,6 +479,8 @@ fn tier2_pr_review_completeness_viewed_comment_guide_and_artifacts_headlessly() 
         base_branch: Some("main".to_owned()),
         checks_state: None,
         review_decision: None,
+        mergeability: None,
+        rebase_required: None,
         additions: None,
         deletions: None,
     };
@@ -1039,6 +1041,8 @@ fn tier2_pr_review_guide_polls_running_state_head_generation_drops_stale_and_vie
         base_branch: Some("main".to_owned()),
         checks_state: None,
         review_decision: None,
+        mergeability: None,
+        rebase_required: None,
         additions: None,
         deletions: None,
     };

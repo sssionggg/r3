@@ -614,6 +614,11 @@ pub(super) fn lab_thread_card(
     };
     time_bucket.hash(&mut hasher);
     hash_thread_shell_meta(thread, &mut hasher);
+    let pr_badge = s.resolved_thread_pr_badge(None, thread);
+    pr_badge
+        .as_ref()
+        .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
+        .hash(&mut hasher);
     hash_child_ask(child_ask, &mut hasher);
     sc_expanded.hash(&mut hasher);
     sc_collapsed.hash(&mut hasher);
@@ -627,7 +632,6 @@ pub(super) fn lab_thread_card(
 
     memo(format!("thread/{}", thread.id), version, || {
         let c = &k.c;
-        let pr_badge = thread.pr_badge();
         let provider_id = thread.model_selection.provider_label();
         let show_provider = !provider_id.is_empty() && provider_id != "default";
         let has_side_chats = !side_chats.is_empty();
@@ -1094,6 +1098,11 @@ pub(super) fn lab_slim_row(
     };
     time_bucket.hash(&mut hasher);
     hash_thread_shell_meta(thread, &mut hasher);
+    let pr_badge = s.resolved_thread_pr_badge(None, thread);
+    pr_badge
+        .as_ref()
+        .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
+        .hash(&mut hasher);
     hash_child_ask(child_ask, &mut hasher);
     let version = hasher.finish();
 
@@ -1175,8 +1184,8 @@ pub(super) fn lab_slim_row(
             r = r.key(format!("thread/{}", thread.id));
         }
         if !hovered && !snooze_open {
-            if let Some(badge) = thread.pr_badge() {
-                r = r.child(pr_badge_el(&thread.id, &badge, k));
+            if let Some(badge) = pr_badge.as_ref() {
+                r = r.child(pr_badge_el(&thread.id, badge, k));
             }
             let show_group_child_status = in_group
                 && (has_status_label(thread, child_ask) || unseen_done);

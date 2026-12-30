@@ -337,6 +337,7 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
         }
         return match pr.state {
             HqPrState::ChecksFailed => format!("CI checks failed on PR #{}.", pr.number),
+            HqPrState::Conflicting => format!("Merge conflicts on PR #{}.", pr.number),
             HqPrState::ChangesRequested => {
                 format!("Reviewer requested changes on PR #{}.", pr.number)
             }
@@ -1637,7 +1638,17 @@ fn render_row_pr_facts(
     let alerts: Vec<&HqPrFact> = row_data
         .prs
         .iter()
-        .filter(|p| matches!(p.state, HqPrState::ChecksFailed | HqPrState::ChangesRequested))
+        .filter(|p| {
+            matches!(
+                p.state,
+                HqPrState::ChecksFailed | HqPrState::Conflicting | HqPrState::ChangesRequested
+            )
+        })
+        .collect();
+    let blocked: Vec<&HqPrFact> = row_data
+        .prs
+        .iter()
+        .filter(|p| matches!(p.state, HqPrState::Blocked | HqPrState::Behind))
         .collect();
     let ready: Vec<&HqPrFact> = row_data
         .prs
@@ -1654,6 +1665,11 @@ fn render_row_pr_facts(
         let (lbl, fg, bg) = match pr.state {
             HqPrState::ChecksFailed => (
                 format!("#{} CI failed", pr.number),
+                c.danger.fg,
+                c.danger.fg.alpha(0.14),
+            ),
+            HqPrState::Conflicting => (
+                format!("#{} conflicts", pr.number),
                 c.danger.fg,
                 c.danger.fg.alpha(0.14),
             ),
@@ -1685,6 +1701,43 @@ fn render_row_pr_facts(
                 .fill(bg)
                 .border(1.0, fg.alpha(0.24))
                 .hover_fill(fg.alpha(0.25))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
+                })
+                .child(text(lbl).font(k.ty.small.mono()).color(fg).nowrap()),
+        );
+    }
+
+    let blocked_limit = if alerts.is_empty() { 2 } else { 1 };
+    for pr in blocked.iter().take(blocked_limit) {
+        let lbl = match pr.state {
+            HqPrState::Blocked => format!("#{} blocked", pr.number),
+            _ => format!("#{} behind", pr.number),
+        };
+        let fg = c.warning.fg;
+        let bg = c.warning.fg.alpha(0.14);
+        let o_env = row_data.env_id.clone();
+        let o_repo = pr.repository.clone();
+        let o_num = pr.number;
+        let o_tid = row_data.thread_id.clone();
+        pills.push(
+            row()
+                .key(format!(
+                    "master-row-pr/{}/{}/{}",
+                    row_data.env_id, row_data.thread_id, pr.number
+                ))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open PR #{}", pr.number))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(bg)
+                .border(1.0, fg.alpha(0.24))
+                .hover_fill(fg.alpha(0.24))
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.open_pr_from_master(&o_env, &o_repo, o_num, Some(&o_tid), tx);
                 })
@@ -1757,7 +1810,7 @@ fn render_row_pr_facts(
         );
     }
 
-    if !open.is_empty() && alerts.is_empty() && ready.is_empty() {
+    if !open.is_empty() && alerts.is_empty() && blocked.is_empty() && ready.is_empty() {
         let first = open[0];
         let multi = open.len() >= 2;
         let lbl = if multi {
@@ -1865,7 +1918,9 @@ fn render_thread_row(
         .flatten();
 
     let decide_color = match row_data.decide_reason {
-        Some(HqDecideReason::Failed | HqDecideReason::ChecksFailed) => c.danger.fg,
+        Some(
+            HqDecideReason::Failed | HqDecideReason::ChecksFailed | HqDecideReason::Conflicting,
+        ) => c.danger.fg,
         Some(HqDecideReason::PlanReady) => c.text_accent,
         Some(HqDecideReason::ChangesRequested) => c.warning.fg,
         None => c.text_muted,
@@ -1995,7 +2050,9 @@ fn render_thread_row(
                     k,
                 ));
             }
-            HqDecideReason::ChecksFailed | HqDecideReason::ChangesRequested => {}
+            HqDecideReason::ChecksFailed
+            | HqDecideReason::Conflicting
+            | HqDecideReason::ChangesRequested => {}
         }
     }
     for pr_pill in render_row_pr_facts(row_data, &title, in_popout, k) {
@@ -2135,7 +2192,11 @@ fn render_thread_row(
                     .build(k),
                 )
             }
-            Some(HqDecideReason::ChecksFailed | HqDecideReason::ChangesRequested) => {
+            Some(
+                HqDecideReason::ChecksFailed
+                | HqDecideReason::Conflicting
+                | HqDecideReason::ChangesRequested,
+            ) => {
                 row_data.worst_alert_pr().map(|pr| {
                     let o_env = env_id.clone();
                     let o_repo = pr.repository.clone();
@@ -3666,6 +3727,8 @@ fn render_top_sheet_contents(
                     base_branch: None,
                     checks_state: None,
                     review_decision: None,
+                    mergeability: None,
+                    rebase_required: None,
                     additions: None,
                     deletions: None,
                 }
@@ -4817,7 +4880,10 @@ pub fn mount_master_pr_picker_popover(
             .unwrap_or_else(|| pr.repository.clone());
         let (status_lbl, status_fg, status_bg) = match pr.state {
             HqPrState::ChecksFailed => ("CI failed", c.danger.fg, c.danger.fg.alpha(0.14)),
+            HqPrState::Conflicting => ("Conflicts", c.danger.fg, c.danger.fg.alpha(0.14)),
             HqPrState::ChangesRequested => ("Changes", c.warning.fg, c.warning.fg.alpha(0.15)),
+            HqPrState::Blocked => ("Blocked", c.warning.fg, c.warning.fg.alpha(0.14)),
+            HqPrState::Behind => ("Behind", c.warning.fg, c.warning.fg.alpha(0.14)),
             HqPrState::ReadyToMerge => ("Ready", c.success.fg, c.success.fg.alpha(0.14)),
             HqPrState::Open => ("Open", c.text_muted, c.layer_02),
         };
