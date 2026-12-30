@@ -2,15 +2,17 @@
 
 use std::hash::{Hash, Hasher};
 
-use rune::{Color, Cursor, El, TextStyle, Tx, col, el, icon, row};
-use rune_kit::{Kit, Placement};
+use rune::{Color, Cursor, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, Placement, Popover};
 
-use crate::app::{ActiveModal, AppState, ConnectionState, WorkspaceTab};
+use crate::app::master_feed::norm_env_id;
+use crate::app::{ActiveModal, AppState, ConnectionState, Reach, WorkspaceTab};
 use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
-    ICON_CHART, ICON_GEAR, ICON_PR, ICON_SPARK, ICON_THREADS, ICON_ZAP, TabStop as _, icon_tooltip,
-    neutral_selection_fill, num,
+    CONTROL_H_TOOLBAR, ICON_CHART, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_GEAR, ICON_PLUS, ICON_PR,
+    ICON_SPARK, ICON_THREADS, ICON_ZAP, TabStop as _, h_hairline, icon_tooltip,
+    neutral_selection_fill, num, status_dot,
 };
 
 pub const RAIL_W: f32 = 52.0;
@@ -101,13 +103,19 @@ pub(crate) fn connection_status_look(conn: &ConnectionState, k: &Kit) -> (&'stat
     }
 }
 
-/// How much of the window's left and right edge the rail takes: it is on one of them, or hidden.
+/// How much of the window's left and right edge the rail takes. The pages are in the top bar, so
+/// there is none until the user's layout puts it on a side.
 pub fn sides(s: &AppState) -> [f32; 2] {
-    match s.custom.look.spec.layout.rail.unwrap_or(RailSide::Left) {
-        RailSide::Left => [RAIL_W, 0.0],
-        RailSide::Right => [0.0, RAIL_W],
-        RailSide::Hidden => [0.0, 0.0],
+    match s.custom.look.spec.layout.rail {
+        Some(RailSide::Left) => [RAIL_W, 0.0],
+        Some(RailSide::Right) => [0.0, RAIL_W],
+        Some(RailSide::Hidden) | None => [0.0, 0.0],
     }
+}
+
+/// Whether the pages are on a rail down the side, which the top bar then leaves out.
+pub fn is_shown(s: &AppState) -> bool {
+    sides(s) != [0.0, 0.0]
 }
 
 /// Where the rail's tooltips go, which is over the page.
@@ -248,4 +256,345 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             .child(el().key("rail-spacer-drag").w_full().grow(1.0).window_drag())
             .child(settings)
     })
+}
+
+/// How many there are, after the name of a page in the top bar.
+fn nav_count(key: &'static str, n: usize, is_urgent: bool, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let label = if n > 99 { "99+".to_owned() } else { n.to_string() };
+    let (ink, fill) = if is_urgent {
+        (c.warning.fg, c.warning.fg.alpha(0.16))
+    } else {
+        (c.text_muted, c.layer_03)
+    };
+    (n > 0).then(|| {
+        row()
+            .key(key)
+            .h(15.0)
+            .min_w(15.0)
+            .px(4.0)
+            .radius(7.5)
+            .center()
+            .shrink_by(0.0)
+            .fill(fill)
+            .child(num(label, TextStyle::new(10.0, 500.0).lh(12.0), ink))
+    })
+}
+
+/// The app's pages in the top bar, by name or, where there is no room for that, as icons.
+pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
+    let disconnected = s.needs_connection();
+    let needs_you = s.hub_needs_count();
+    let waiting_prs = s.prs_waiting_on_user();
+    let on_threads = s.on_threads_page();
+    let list_shown = s.is_thread_list_visible();
+    let ver = (
+        crate::ui::theme::is_dark(k),
+        has_labels,
+        disconnected,
+        s.active_tab,
+        list_shown,
+        needs_you,
+        waiting_prs,
+        s.custom.page.clone(),
+    );
+    custom::memo("nav-bar", ver, || {
+        let c = &k.c;
+        let button = |ic: &'static rune::Icon, name: &'static str, is_here: bool, badge: Option<El>| {
+            let is_here = is_here && !disconnected;
+            let selection = neutral_selection_fill(k);
+            let mut button = row()
+                .role("button")
+                .label(name)
+                .a11y_selected(is_here)
+                .tab_stop(k)
+                .h(CONTROL_H_TOOLBAR)
+                .gap(5.0)
+                .radius(k.radius.sm)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if is_here { selection } else { Color::TRANSPARENT })
+                .hover_fill(if is_here { selection } else { c.layer_02 });
+            button = if has_labels {
+                button.px(9.0).child(
+                    text(name)
+                        .font(k.ty.ui_medium)
+                        .color(if is_here { c.text_strong } else { c.text_muted })
+                        .nowrap(),
+                )
+            } else {
+                button
+                    .px(6.0)
+                    .min_w(CONTROL_H_TOOLBAR)
+                    .child(icon(ic, 16.0).color(if is_here { c.icon_accent } else { c.icon_muted }))
+            };
+            let button = button.children(badge);
+            if disconnected { button.opacity(0.48) } else { button }
+        };
+        let to_page = |tab: WorkspaceTab| {
+            move |s: &mut AppState, tx: &mut Tx| {
+                s.switch_tab(tab);
+                s.apply_pending_layout_effects(tx);
+            }
+        };
+        let hub = icon_tooltip(
+            button(
+                &ICON_SPARK,
+                "Hub",
+                s.active_tab == WorkspaceTab::Master,
+                nav_count("nav-hub-badge", needs_you, true, k),
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx)),
+            "nav-hub",
+            match needs_you {
+                0 => "Hub".to_owned(),
+                1 => "Hub: 1 needs you".to_owned(),
+                n => format!("Hub: {n} need you"),
+            },
+            Some("⌘0"),
+            Placement::Bottom,
+        );
+        let (action, shortcut) = match (on_threads && !disconnected, list_shown) {
+            (true, true) => ("Hide thread list", "⌘B"),
+            (true, false) => ("Show thread list", "⌘B"),
+            (false, _) => ("Threads", "⌘1"),
+        };
+        let threads = icon_tooltip(
+            button(&ICON_THREADS, "Threads", on_threads, None).on_press(
+                |s: &mut AppState, tx: &mut Tx| {
+                    if s.on_threads_page() {
+                        s.toggle_thread_list();
+                    } else {
+                        s.switch_tab(WorkspaceTab::Chat);
+                        s.apply_pending_layout_effects(tx);
+                    }
+                },
+            ),
+            "nav-threads",
+            action,
+            Some(shortcut),
+            Placement::Bottom,
+        );
+        let prs = icon_tooltip(
+            button(
+                &ICON_PR,
+                "Pull requests",
+                s.active_tab == WorkspaceTab::PullRequests,
+                nav_count("nav-prs-badge", waiting_prs, false, k),
+            )
+            .on_press(to_page(WorkspaceTab::PullRequests)),
+            "nav-prs",
+            "Pull requests & issues",
+            Some("⌘2"),
+            Placement::Bottom,
+        );
+        let automations = icon_tooltip(
+            button(&ICON_ZAP, "Automations", s.active_tab == WorkspaceTab::Automations, None)
+                .on_press(to_page(WorkspaceTab::Automations)),
+            "nav-automations",
+            "Automations",
+            Some("⌘3"),
+            Placement::Bottom,
+        );
+        row()
+            .role("navigation")
+            .label("Pages")
+            .gap(2.0)
+            .center_y()
+            .shrink_by(0.0)
+            .child(hub)
+            .child(threads)
+            .child(prs)
+            .child(automations)
+            // The user's own pages.
+            .children(custom::place::page_tiles(s, k))
+    })
+}
+
+fn server_name(s: &AppState) -> String {
+    let label = s.environment.label.trim();
+    if s.needs_connection() || label.is_empty() {
+        "No server".to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Which server this is and how it is doing. It opens the menu of everything that isn't a page.
+pub fn server_button(s: &AppState, has_name: bool, k: &Kit) -> El {
+    let c = &k.c;
+    let (status, color) = connection_status_look(&s.connection, k);
+    let name = server_name(s);
+    let button = row()
+        .role("button")
+        .label(format!("{name}, {}. Servers, usage and settings", status.to_lowercase()))
+        .expanded(s.nav_server_menu_open)
+        .tab_stop(k)
+        .h(CONTROL_H_TOOLBAR)
+        .px(8.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .center_y()
+        .shrink_by(0.0)
+        .cursor(Cursor::Pointer)
+        .fill(if s.nav_server_menu_open { neutral_selection_fill(k) } else { Color::TRANSPARENT })
+        .hover_fill(c.layer_02)
+        .on_press(|s: &mut AppState| {
+            s.clear_active_tooltip();
+            s.nav_server_menu_open = !s.nav_server_menu_open;
+        })
+        .child(status_dot(color))
+        .children(has_name.then(|| {
+            text(name.clone())
+                .max_w(120.0)
+                .font(k.ty.ui)
+                .color(c.text_base)
+                .truncate()
+                .shrink_by(0.0)
+        }))
+        .child(icon(&ICON_CHEVRON_DOWN, 10.0).color(c.icon_muted));
+    icon_tooltip(button, "nav-server", format!("{name}: {status}"), None, Placement::Bottom)
+}
+
+/// The servers to go to, then usage, settings, and what sets r3 up.
+pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    if !s.nav_server_menu_open {
+        return;
+    }
+    let c = &k.c;
+    let item = |key: String, lead: El, title: String, detail: Option<String>, keys: Option<&str>| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .tab_stop(k)
+            .label(title.clone())
+            .w_full()
+            .min_h(28.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.layer_02)
+            .child(row().w(14.0).center().shrink_by(0.0).child(lead))
+            .child(
+                text(title)
+                    .shrink()
+                    .min_w(0.0)
+                    .font(k.ty.ui)
+                    .color(c.text_strong)
+                    .truncate(),
+            )
+            .children(detail.map(|words| {
+                text(words).font(k.ty.small).color(c.text_faint).nowrap()
+            }))
+            .child(el().grow(1.0))
+            .children(keys.map(|keys| {
+                text(keys.to_owned()).font(k.ty.small).color(c.text_faint).nowrap()
+            }))
+    };
+    let choices = s.server_choices();
+    let home = s.home_master_env_id();
+    let detail = |id: &str, trouble: Option<&str>| {
+        let is_home = !choices.is_empty() && norm_env_id(id) == home;
+        let words: Vec<&str> = is_home.then_some("Hub home").into_iter().chain(trouble).collect();
+        (!words.is_empty()).then(|| words.join(" · "))
+    };
+    let (status, color) = connection_status_look(&s.connection, k);
+    let is_live = s.connection.is_live();
+    let mut servers = col().key("nav-server-list").w_full().gap(1.0).child(
+        item(
+            format!("nav-server-item/{}", s.environment.environment_id),
+            status_dot(color),
+            server_name(s),
+            detail(&s.environment.environment_id, (!is_live).then_some(status)),
+            None,
+        )
+        .child(icon(&ICON_CHECK, 11.0).color(c.text_accent))
+        .on_press(|s: &mut AppState| {
+            s.nav_server_menu_open = false;
+            if !s.connection.is_live() {
+                s.open_modal(ActiveModal::Connect);
+            }
+        }),
+    );
+    for server in &choices {
+        let is_live = server.reach == Some(Reach::Live);
+        let trouble = server.reach.map_or(Some("not connected"), Reach::trouble);
+        let id = server.id.clone();
+        servers = servers.child(
+            item(
+                format!("nav-server-item/{}", server.id),
+                status_dot(if is_live { c.success.fg } else { c.text_faint }),
+                server.label.clone(),
+                detail(&server.id, trouble),
+                None,
+            )
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.nav_server_menu_open = false;
+                if !s.focus_environment(&id, None) {
+                    s.open_modal(ActiveModal::Connect);
+                }
+                s.apply_pending_layout_effects(tx);
+            }),
+        );
+    }
+    if choices.len() > 7 {
+        servers = servers.h(240.0).scroll(ScrollSpec { stick_bottom: false });
+    }
+    let glyph = |ic: &'static rune::Icon| icon(ic, 14.0).color(c.icon_muted);
+    let entry = |key: &'static str, ic: &'static rune::Icon, title: &'static str, detail: Option<&'static str>, keys: Option<&'static str>| {
+        item(key.to_owned(), glyph(ic), title.to_owned(), detail.map(str::to_owned), keys)
+    };
+    let body = col()
+        .key("nav-server-menu")
+        .role("menu")
+        .w_full()
+        .gap(4.0)
+        .child(servers)
+        .child(entry("nav-server-add", &ICON_PLUS, "Add a server…", None, None).on_press(
+            |s: &mut AppState| {
+                s.nav_server_menu_open = false;
+                s.open_add_environment_modal();
+            },
+        ))
+        .child(h_hairline(k).key("nav-server-menu-div"))
+        .child(entry("nav-usage", &ICON_CHART, "Usage", None, Some("⌘4")).on_press(
+            |s: &mut AppState, tx: &mut Tx| {
+                s.nav_server_menu_open = false;
+                s.switch_tab(WorkspaceTab::Usage);
+                s.apply_pending_layout_effects(tx);
+            },
+        ))
+        .child(entry("nav-settings", &ICON_GEAR, "Settings", None, Some("⌘,")).on_press(
+            |s: &mut AppState| {
+                s.nav_server_menu_open = false;
+                s.open_modal(ActiveModal::Settings);
+            },
+        ))
+        .child(entry("nav-customize", &ICON_SPARK, "Customize r3", Some("/ui"), None).on_press(
+            |s: &mut AppState, tx: &mut Tx| {
+                s.nav_server_menu_open = false;
+                s.begin_ui_request_in_hub(tx);
+            },
+        ))
+        .child(entry("nav-github", &ICON_PR, "Set up GitHub → Hub", None, None).on_press(
+            |s: &mut AppState| {
+                s.nav_server_menu_open = false;
+                s.open_modal(ActiveModal::GitHubOnboarding);
+            },
+        ));
+    Popover::new("nav-server-popover")
+        .anchor_key("nav-server")
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .padding(6.0)
+        .width(280.0)
+        .label("Servers, usage and settings")
+        .close_on_escape(true)
+        .open(true)
+        .on_close(|s: &mut AppState| s.nav_server_menu_open = false)
+        .child(body)
+        .build_overlay(k, layer);
 }

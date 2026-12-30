@@ -2,7 +2,10 @@
 
 use rune::Runtime;
 
-use super::harness::{TICK, command, live, mount, settle_frames, sized, test_thread};
+use super::harness::{
+    TICK, click, command, info, live, mount, press, rect_of, settle_frames, shows, sized,
+    test_thread,
+};
 use super::*;
 use crate::client::{ClientCommand, ClientEvent, ComposerKind, MessageDraft};
 use crate::custom::fences::{MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN, strip_context};
@@ -13,10 +16,10 @@ use crate::ui::popout::{MASTER_POPOUT_KEY, popout_thread_view};
 fn option_c_dock_and_single_chatbox_work_across_tabs() {
     let mut rt = sized(AppState::new_with_fixtures(), 1280.0, 760.0);
 
-    // Threads page with sidebar open: pinned top-of-sidebar Master Home & rail tile are present;
-    // no floating pill clutter while sidebar is visible.
-    assert!(rt.find("sidebar-master-home").is_some());
-    assert!(rt.find("rail-master").is_some());
+    // Threads page with sidebar open: Hub is in the top bar, and there is no floating pill clutter
+    // while the sidebar has its dock.
+    assert!(rt.find("nav-hub").is_some());
+    assert!(rt.find("sidebar-master-home").is_none() && rt.find("nav-rail").is_none());
     assert!(rt.find("master-dock-pill").is_none());
     assert!(rt.find("toolbar-master").is_none());
 
@@ -26,7 +29,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
         s.apply_pending_layout_effects(tx);
     });
     rt.frame(TICK);
-    assert!(rt.find("sidebar-master-home").is_none());
+    assert!(rt.find("sidebar-shell").is_none());
     assert!(rt.find("master-dock-pill").is_some());
 
     // ⌘. opens the companion Master chatbox and hides the pill.
@@ -55,17 +58,22 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     command(&mut rt, '.', false);
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-chatbox").is_none());
-    assert!(rt.find("sidebar-master-home").is_some());
+    assert!(rt.find("sidebar-shell").is_some());
 
-    // ⌘0 opens the full-page Option D Master Control Center (leaving chatbox closed and sidebar visible).
+    // ⌘0 opens Hub (leaving the chatbox closed), which has no thread list beside it.
     command(&mut rt, '0', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-home-workspace").is_some());
     assert!(rt.find("master-home-stage-root").is_some());
-    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.find("sidebar-shell").is_none());
     assert!(rt.duplicate_keys().is_empty());
+
+    // ⌘B there goes to the threads and their list.
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_thread_list_visible());
 }
 
 #[test]
@@ -1187,4 +1195,139 @@ fn master_attachments_prelaunch_model_mode_history_queue_steer_and_dictation() {
     rt.state.clear_master_thread();
     assert!(!rt.state.dictating_master());
     assert!(rt.duplicate_keys().is_empty());
+}
+
+fn hub_page() -> (Runtime<AppState>, std::sync::mpsc::Receiver<ClientCommand>) {
+    let (mut state, sent) = live();
+    state.switch_tab(WorkspaceTab::Master);
+    let rt = sized(state, 1000.0, 860.0);
+    sent.try_iter().for_each(drop);
+    (rt, sent)
+}
+
+fn write_to_hub(rt: &mut Runtime<AppState>, words: &str) {
+    rt.update(|s, _| {
+        s.master.input = crate::composer_md::new_edit(words);
+        s.master.input.focused = true;
+    });
+    settle_frames(rt, 4);
+}
+
+fn starts_a_run(sent: &std::sync::mpsc::Receiver<ClientCommand>) -> bool {
+    sent.try_iter().any(|c| {
+        matches!(c, ClientCommand::SendMessage { .. } | ClientCommand::LaunchThread(_))
+    })
+}
+
+#[test]
+fn the_composer_is_above_the_stream_and_says_who_gets_the_message() {
+    let (mut rt, _sent) = hub_page();
+    rt.update(|s, _| {
+        s.push_hub_custom_events(
+            vec![crate::hub_events::CustomEventInput {
+                title: Some("Backup is done".to_owned()),
+                level: crate::hub_events::CustomEventLevel::Receipt,
+                ..Default::default()
+            }],
+            None,
+        );
+    });
+    settle_frames(&mut rt, 4);
+    let y = |rt: &Runtime<AppState>, key: &str| rect_of(rt, key).unwrap_or_else(|| panic!("{key}")).1;
+    assert!(y(&rt, "master-home-composer-wrap") < y(&rt, "hub-band-anchor"));
+    assert!(y(&rt, "hub-band-anchor") <= y(&rt, "hub-from"));
+    assert!(y(&rt, "hub-from") < y(&rt, "hub-scroll"));
+    assert!(y(&rt, "hub-scroll") < y(&rt, "hub-quiet"));
+
+    let label = |rt: &Runtime<AppState>, words: &str| {
+        let [x, y, w, h] = info(rt, "hub-to").rect;
+        rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(words)
+                && e.rect[0] >= x
+                && e.rect[0] <= x + w
+                && e.rect[1] >= y - 1.0
+                && e.rect[1] <= y + h
+        })
+    };
+    assert!(label(&rt, "To Hub"));
+    write_to_hub(&mut rt, "/ui make the rows taller");
+    assert!(label(&rt, "Changes r3"));
+    write_to_hub(&mut rt, "/hub Tell Sam");
+    assert!(label(&rt, "r3 hub"));
+    // A word that only starts like it is for Hub.
+    write_to_hub(&mut rt, "/hubris");
+    assert!(label(&rt, "To Hub"));
+}
+
+#[test]
+fn a_typed_hub_event_lands_in_the_stream_without_an_agent() {
+    let (mut rt, sent) = hub_page();
+    let sources = rt.state.hub_sources();
+    write_to_hub(&mut rt, "/hub Staging is frozen until Monday");
+    rt.key(rune::KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 20);
+
+    let ev = rt.state.master_feed.custom_events.last().expect("the event").clone();
+    assert_eq!(ev.title, "Staging is frozen until Monday");
+    assert_eq!(ev.level, crate::hub_events::CustomEventLevel::Unread);
+    assert!(shows(&rt, &format!("master-custom-row/{}", ev.id)));
+    assert!(rt.state.master.input.text.is_empty() && rt.state.master.input.focused);
+    assert_eq!(rt.state.notice_banner.as_deref(), Some("Added to Hub"));
+    assert!(!starts_a_run(&sent), "no agent hears of it");
+    assert_eq!(rt.state.hub_sources().len(), sources.len() + 1);
+
+    // Without a title there is nothing to add, and what was written stays.
+    let count = rt.state.master_feed.custom_events.len();
+    write_to_hub(&mut rt, "/hub ");
+    rt.key(rune::KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 4);
+    assert_eq!(rt.state.master_feed.custom_events.len(), count);
+    assert_eq!(rt.state.master.input.text.trim(), "/hub");
+
+    // The user's own rule for these is stronger.
+    rt.update(|s, _| s.set_hub_source_route(&ev.source, Some(crate::hub_events::HubRoute::Off)));
+    write_to_hub(&mut rt, "/hub Not this one");
+    rt.key(rune::KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 4);
+    assert_eq!(rt.state.master_feed.custom_events.len(), count);
+    assert!(rt.state.notice_banner.as_deref().is_some_and(|b| b.starts_with("Not added")));
+}
+
+#[test]
+fn a_message_can_go_to_a_new_thread_in_a_project() {
+    let (mut rt, sent) = hub_page();
+    let project = rt
+        .state
+        .projects
+        .iter()
+        .find(|p| p.archived_at.is_none() && !rt.state.is_project_scratch(p))
+        .unwrap()
+        .clone();
+    write_to_hub(&mut rt, "Fix the flaky login test");
+    click(&mut rt, "hub-to");
+    assert!(shows(&rt, "hub-to-menu") && shows(&rt, "hub-to-item/hub"));
+
+    // Escape closes the menu only.
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "hub-to-menu"));
+    assert_eq!(rt.state.master.input.text, "Fix the flaky login test");
+
+    click(&mut rt, "hub-to");
+    click(&mut rt, &format!("hub-to-item/project/{}", project.id));
+    let MasterComposerMode::NewWork(draft) = &rt.state.master_feed.composer_mode else {
+        panic!("the new work composer is open");
+    };
+    assert_eq!(draft.project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(rt.state.master_feed.new_work.input.text, "Fix the flaky login test");
+    assert!(rt.state.master.input.text.is_empty());
+    assert!(!starts_a_run(&sent), "nothing is sent yet");
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Back to Hub drops the command that named someone else.
+    rt.update(|s, _| s.reset_master_composer_mode());
+    write_to_hub(&mut rt, "/hub what is everyone doing?");
+    click(&mut rt, "hub-to");
+    click(&mut rt, "hub-to-item/hub");
+    assert_eq!(rt.state.master.input.text, "what is everyone doing?");
+    assert_eq!(rt.state.hub_recipient(), crate::app::HubRecipient::Hub);
 }

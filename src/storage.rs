@@ -539,6 +539,27 @@ pub struct PersistedState {
     /// User-resized width and height `(w, h)` for the floating Master chatbox.
     #[serde(default)]
     pub master_chatbox_size: Option<(f32, f32)>,
+    /// GitHub → Hub was set up once, so it isn't offered again by itself.
+    #[serde(default)]
+    pub github_onboarding_done: bool,
+    /// The user put GitHub → Hub off with "Not now".
+    #[serde(default)]
+    pub github_onboarding_dismissed: bool,
+    /// The user closed the line in Hub that offers GitHub → Hub again.
+    #[serde(default)]
+    pub github_setup_banner_hidden: bool,
+    /// Where the custom events of a source land in Hub, whatever level they were pushed with.
+    /// The keys are source names in lowercase.
+    #[serde(default, deserialize_with = "known_entries")]
+    pub hub_source_routes: Vec<HubSourceRoute>,
+}
+
+/// The user's own rule for one source of custom Hub events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubSourceRoute {
+    /// The source's name in lowercase.
+    pub source: String,
+    pub route: crate::hub_events::HubRoute,
 }
 
 impl fmt::Debug for PersistedState {
@@ -606,6 +627,10 @@ impl Default for PersistedState {
             primary_master_env_id: None,
             master_home_mode: true,
             master_chatbox_size: None,
+            github_onboarding_done: false,
+            github_onboarding_dismissed: false,
+            github_setup_banner_hidden: false,
+            hub_source_routes: Vec::new(),
         }
     }
 }
@@ -1857,6 +1882,13 @@ mod tests {
         let path = dir.join("state.json");
 
         let state = PersistedState {
+            github_onboarding_done: true,
+            github_onboarding_dismissed: false,
+            github_setup_banner_hidden: false,
+            hub_source_routes: vec![HubSourceRoute {
+                source: "github".to_owned(),
+                route: crate::hub_events::HubRoute::Off,
+            }],
             saved_environments: vec![SavedEnvironment {
                 id: "env-1".to_owned(),
                 label: "Workstation".to_owned(),
@@ -1935,6 +1967,8 @@ mod tests {
         );
         assert_eq!(loaded.master_chatbox_size, Some((460.0, 580.0)));
         assert_eq!(loaded.pr_thread_memory_version, 2);
+        assert!(loaded.github_onboarding_done);
+        assert_eq!(loaded.hub_source_routes, state.hub_source_routes);
         assert_eq!(loaded.saved_environments.len(), 1);
         assert!(loaded.saved_environments[0].paired_over_https);
         assert_eq!(loaded.saved_environments[0].bearer_token, "secret-tok-123");
