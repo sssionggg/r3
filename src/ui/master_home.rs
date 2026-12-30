@@ -3536,6 +3536,7 @@ fn render_master_sheet_overlay(
                 .map(|t| single_line_title(&t.title))
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Thread".to_owned()),
+            MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
             MasterSheetKind::Recap => "Morning recap".to_owned(),
         };
         let keep_len = idx + 1;
@@ -3569,6 +3570,7 @@ fn render_master_sheet_overlay(
                 .map(|t| single_line_title(&t.title))
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "Back".to_owned()),
+            MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
             MasterSheetKind::Recap => "Recap".to_owned(),
         };
         let short: String = prev_name.chars().take(18).collect();
@@ -3744,6 +3746,133 @@ fn render_top_sheet_contents(
                             .build(k),
                         ),
                 )
+        }
+        MasterSheetKind::PullRequest {
+            env_id,
+            thread_id,
+            pr_key,
+            repository,
+            number,
+        } => {
+            let cur_env = norm_env_id(env_id);
+            let owner_thread = thread_id
+                .as_deref()
+                .and_then(|tid| s.thread_in_env(&cur_env, tid));
+            let resolved_pr = top.pr.as_deref().cloned().unwrap_or_else(|| {
+                crate::protocol::ResolvedThreadPr {
+                    project_id: owner_thread
+                        .map(|t| t.project_id.clone())
+                        .unwrap_or_default(),
+                    host: Some("github.com".to_owned()),
+                    repository: repository.clone(),
+                    number: *number,
+                    url: format!("https://github.com/{repository}/pull/{number}"),
+                    state: None,
+                    is_draft: false,
+                    title: None,
+                    head_branch: None,
+                    base_branch: None,
+                    checks_state: None,
+                    review_decision: None,
+                    additions: None,
+                    deletions: None,
+                }
+            });
+            let (pr_icon, pr_color, _) =
+                crate::ui::timeline::pr_health_visual(s, owner_thread, &resolved_pr, k);
+            let active_title = s
+                .active_pr_view
+                .as_ref()
+                .filter(|v| v.key.eq_ignore_ascii_case(pr_key))
+                .map(crate::ui::pr_detail_view::view_title)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    resolved_pr
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| repository.clone());
+            let open_env = cur_env.clone();
+            let open_pr = resolved_pr.clone();
+            let esc_cap = SheetKeycapStyle::new(true, k);
+            let header = row()
+                .w_full()
+                .h(44.0)
+                .px(12.0)
+                .gap(8.0)
+                .center_y()
+                .shrink_by(0.0)
+                .fill(c.layer_01)
+                .child(
+                    small_button("master-sheet-back", back_label, ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.pop_master_sheet();
+                            s.focus_active_master_composer_in_window(tx);
+                        })
+                        .build(k),
+                )
+                .child(icon(pr_icon, 13.5).color(pr_color).shrink_by(0.0))
+                .child(
+                    text(format!("#{number}"))
+                        .font(k.ty.small_medium.mono())
+                        .color(pr_color)
+                        .nowrap(),
+                )
+                .child(
+                    text(active_title)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.ui_medium)
+                        .color(c.text_strong)
+                        .truncate(),
+                )
+                .child(icon_tooltip(
+                    small_button("", "↗", ButtonVariant::Ghost)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.open_full_pr_from_master(&open_env, open_pr.clone(), tx);
+                        })
+                        .build(k),
+                    "master-sheet-open",
+                    "Open full pull request",
+                    None,
+                    Placement::Bottom,
+                ))
+                .child(icon_tooltip(
+                    small_button("", "✕", ButtonVariant::Ghost)
+                        .leading_with(move |_| esc_cap.render("Esc"))
+                        .on_press(|s: &mut AppState, tx: &mut Tx| {
+                            s.pop_master_sheet();
+                            s.focus_active_master_composer_in_window(tx);
+                        })
+                        .build(k),
+                    "master-sheet-close",
+                    "Close sheet",
+                    Some("Esc"),
+                    Placement::Bottom,
+                ));
+            let body = crate::ui::pr_detail_view::pr_detail_drawer(s, k).unwrap_or_else(|| {
+                centered_status(
+                    Some(loading_spinner(13.0, c.text_muted)),
+                    "Loading pull request…",
+                    None,
+                    None,
+                    k,
+                )
+            });
+            col()
+                .key(format!("master-sheet-pr/{env_id}/{pr_key}"))
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(header)
+                .child(h_hairline(k).key("master-sheet-header-div"))
+                .child(col().w_full().grow(1.0).min_h(0.0).child(body))
         }
         MasterSheetKind::Thread {
             env_id,

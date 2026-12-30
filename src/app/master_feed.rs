@@ -64,6 +64,13 @@ pub enum MasterSheetKind {
         thread_id: String,
         show_diff: bool,
     },
+    PullRequest {
+        env_id: String,
+        thread_id: Option<String>,
+        pr_key: String,
+        repository: String,
+        number: u64,
+    },
     Recap,
 }
 
@@ -75,6 +82,7 @@ pub struct MasterSheetLayer {
     pub kind: MasterSheetKind,
     pub reply_input: rune::TextEdit,
     pub steer: bool,
+    pub pr: Option<Box<crate::protocol::ResolvedThreadPr>>,
 }
 
 impl MasterSheetLayer {
@@ -87,6 +95,29 @@ impl MasterSheetLayer {
             },
             reply_input: crate::composer_md::new_edit(""),
             steer: true,
+            pr: None,
+        }
+    }
+
+    pub fn pull_request(
+        env_id: String,
+        thread_id: Option<String>,
+        pr: crate::protocol::ResolvedThreadPr,
+    ) -> Self {
+        let pr_key = pr.key();
+        let repository = pr.repository.clone();
+        let number = pr.number;
+        Self {
+            kind: MasterSheetKind::PullRequest {
+                env_id,
+                thread_id,
+                pr_key,
+                repository,
+                number,
+            },
+            reply_input: crate::composer_md::new_edit(""),
+            steer: false,
+            pr: Some(Box::new(pr)),
         }
     }
 
@@ -95,6 +126,7 @@ impl MasterSheetLayer {
             kind: MasterSheetKind::Recap,
             reply_input: crate::composer_md::new_edit(""),
             steer: false,
+            pr: None,
         }
     }
 
@@ -106,6 +138,17 @@ impl MasterSheetLayer {
                 thread_id: t,
                 ..
             } if norm_env_id(e) == norm_env_id(env_id) && t == thread_id
+        )
+    }
+
+    pub fn matches_pr(&self, env_id: &str, pr_key: &str) -> bool {
+        matches!(
+            &self.kind,
+            MasterSheetKind::PullRequest {
+                env_id: e,
+                pr_key: k,
+                ..
+            } if norm_env_id(e) == norm_env_id(env_id) && k.eq_ignore_ascii_case(pr_key)
         )
     }
 }
@@ -673,7 +716,9 @@ impl MasterFeedState {
         self.sheet_stack.retain(|layer| {
             !matches!(
                 &layer.kind,
-                MasterSheetKind::Thread { env_id: e, .. } if norm_env_id(e) == env
+                MasterSheetKind::Thread { env_id: e, .. }
+                    | MasterSheetKind::PullRequest { env_id: e, .. }
+                    if norm_env_id(e) == env
             )
         });
         match &self.composer_mode {
@@ -2928,7 +2973,18 @@ impl AppState {
             MasterSheetKind::Thread {
                 env_id, thread_id, ..
             } => Some((env_id.as_str(), thread_id.as_str())),
-            MasterSheetKind::Recap => None,
+            MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+        }
+    }
+
+    /// Returns `(env_id, pr_key)` of the topmost stacked PR sheet, if any.
+    #[cfg(test)]
+    pub fn master_top_sheet_pr(&self) -> Option<(&str, &str)> {
+        match &self.master_feed.sheet_stack.last()?.kind {
+            MasterSheetKind::PullRequest { env_id, pr_key, .. } => {
+                Some((env_id.as_str(), pr_key.as_str()))
+            }
+            _ => None,
         }
     }
 
@@ -3015,6 +3071,7 @@ impl AppState {
                 MasterSheetKind::Thread {
                     show_diff: true, ..
                 }
+                | MasterSheetKind::PullRequest { .. }
                 | MasterSheetKind::Recap => {
                     self.master.input.focused = false;
                     self.composer.focused = false;
@@ -3035,16 +3092,27 @@ impl AppState {
                 self.composer.focused = false;
                 self.pending_focus_composer = false;
                 self.pending_focus_composer_passes = 0;
-                self.master.input.focused = true;
-                if self.is_master_page_active() {
-                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open() {
+                    // Preserve `j`/`k` keyboard triage mode across sheet dismissal: keep the Hub
+                    // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
+                    // driving triage instead of typing into the input box.
+                    self.master.input.focused = false;
+                    if self.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+                        self.pending_focus_key = None;
+                    }
+                } else {
+                    self.master.input.focused = true;
+                    if self.is_master_page_active() {
+                        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+                    }
                 }
             }
         }
     }
 
-    /// Focuses the active HQ / Slide-Over Sheet composer immediately on `tx` (supporting both the
-    /// main window and the detached HQ HUD pop-out window).
+    /// Focuses the active Hub / Slide-Over Sheet composer immediately on `tx` (supporting both the
+    /// main window and the detached Hub HUD pop-out window), while respecting active `j`/`k`
+    /// triage mode when returning to the base Hub stream.
     pub fn focus_active_master_composer_in_window(&mut self, tx: &mut rune::Tx) {
         self.focus_active_master_composer();
         if super::in_popout_window(tx) {
@@ -3061,6 +3129,19 @@ impl AppState {
                 tx.focus_when_shown(k, false);
             }
         } else {
+            let keep_unfocused = (self.master_feed.sheet_stack.is_empty()
+                && self.master_feed.focused_row_key.is_some())
+                || matches!(
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind),
+                    Some(
+                        MasterSheetKind::PullRequest { .. }
+                            | MasterSheetKind::Recap
+                            | MasterSheetKind::Thread { show_diff: true, .. }
+                    )
+                );
+            if keep_unfocused {
+                tx.blur();
+            }
             self.apply_pending_layout_effects(tx);
         }
     }
@@ -3104,20 +3185,54 @@ impl AppState {
         self.focus_active_master_composer();
     }
 
+    fn hydrate_master_sheet_pr(
+        &mut self,
+        env: &str,
+        thread_id: Option<String>,
+        pr: &crate::protocol::ResolvedThreadPr,
+    ) {
+        let env = norm_env_id(env);
+        let target_env = (norm_env_id(&self.environment.environment_id) != env).then_some(env);
+        self.ensure_pr_view_loaded_in_env(thread_id, target_env, pr.clone());
+        self.focus_active_master_composer();
+    }
+
     pub(crate) fn sync_top_master_sheet_native_thread(&mut self) {
-        if let Some((env, tid, show_diff)) = self.master_feed.sheet_stack.last().and_then(|layer| {
-            match &layer.kind {
+        enum TopSync {
+            Thread(String, String, bool),
+            PullRequest(String, Option<String>, Box<crate::protocol::ResolvedThreadPr>),
+            Other,
+        }
+        let next = match self.master_feed.sheet_stack.last() {
+            Some(layer) => match &layer.kind {
                 MasterSheetKind::Thread {
                     env_id,
                     thread_id,
                     show_diff,
-                } => Some((env_id.clone(), thread_id.clone(), *show_diff)),
-                MasterSheetKind::Recap => None,
+                } => TopSync::Thread(env_id.clone(), thread_id.clone(), *show_diff),
+                MasterSheetKind::PullRequest {
+                    env_id, thread_id, ..
+                } => {
+                    if let Some(pr) = layer.pr.clone() {
+                        TopSync::PullRequest(env_id.clone(), thread_id.clone(), pr)
+                    } else {
+                        TopSync::Other
+                    }
+                }
+                MasterSheetKind::Recap => TopSync::Other,
+            },
+            None => TopSync::Other,
+        };
+        match next {
+            TopSync::Thread(env, tid, show_diff) => {
+                self.hydrate_master_sheet_target(&env, &tid, show_diff);
             }
-        }) {
-            self.hydrate_master_sheet_target(&env, &tid, show_diff);
-        } else {
-            self.focus_active_master_composer();
+            TopSync::PullRequest(env, thread_id, pr) => {
+                self.hydrate_master_sheet_pr(&env, thread_id, &pr);
+            }
+            TopSync::Other => {
+                self.focus_active_master_composer();
+            }
         }
     }
 
@@ -3177,6 +3292,58 @@ impl AppState {
                 .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false);
+        self.master_feed.bump();
+    }
+
+    /// Pushes a Pull Request detail view as the next stacked Slide-Over Sheet layer on top of any
+    /// open thread sheet (pushing the thread sheet further to the left with a clickable peeking
+    /// edge). Switching between PRs of the same owning thread while a PR sheet is already on top
+    /// replaces the PR layer in place so `← <Thread>` / `Esc` still returns straight to the thread.
+    pub fn push_master_sheet_pr(
+        &mut self,
+        env_id: String,
+        thread_id: Option<String>,
+        pr: crate::protocol::ResolvedThreadPr,
+    ) {
+        let env = norm_env_id(&env_id);
+        let pr_key = pr.key();
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        self.master_feed.close_pr_picker();
+
+        if let Some(pos) = self
+            .master_feed
+            .sheet_stack
+            .iter()
+            .position(|layer| layer.matches_pr(&env, &pr_key))
+        {
+            self.master_feed.sheet_stack.truncate(pos + 1);
+            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                top.pr = Some(Box::new(pr.clone()));
+            }
+        } else if matches!(
+            self.master_feed.sheet_stack.last().map(|l| &l.kind),
+            Some(MasterSheetKind::PullRequest {
+                env_id: top_env,
+                thread_id: top_tid,
+                ..
+            }) if norm_env_id(top_env) == env && top_tid == &thread_id
+        ) {
+            if let Some(top) = self.master_feed.sheet_stack.last_mut() {
+                *top = MasterSheetLayer::pull_request(env.clone(), thread_id.clone(), pr.clone());
+            }
+        } else {
+            if self.master_feed.sheet_stack.len() >= 4 {
+                self.master_feed.sheet_stack.remove(0);
+            }
+            self.master_feed.sheet_stack.push(MasterSheetLayer::pull_request(
+                env.clone(),
+                thread_id.clone(),
+                pr.clone(),
+            ));
+        }
+        self.hydrate_master_sheet_pr(&env, thread_id, &pr);
         self.master_feed.bump();
     }
 
@@ -3271,7 +3438,7 @@ impl AppState {
                         .to_owned(),
                     layer.steer,
                 )),
-                MasterSheetKind::Recap => None,
+                MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
             },
         ) else {
             return false;
@@ -3323,6 +3490,9 @@ impl AppState {
             })
             .map(|(e, t, _)| (e.clone(), t.clone()));
         self.settle_from_master(&env, &tid);
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = next_target.clone();
+        }
         if self.master_feed.sheet_stack.len() > 1 {
             let _ = self.pop_master_sheet();
         } else if let Some((ne, nt)) = next_target {
@@ -3339,6 +3509,7 @@ impl AppState {
 
     /// Enters on-demand deterministic `+ New work` banner mode inside Master (0 tokens).
     pub fn enter_master_new_work_mode(&mut self) {
+        self.master_feed.focused_row_key = None;
         self.close_all_master_sheets();
         let tagged = self.master.attached_projects.first().cloned();
         let env_id = tagged
@@ -3407,6 +3578,9 @@ impl AppState {
             }
         };
         let (env, tid, row_key) = targets[next_idx].clone();
+        if self.master_feed.focused_row_key.is_some() {
+            self.master_feed.focused_row_key = Some((env.clone(), tid.clone()));
+        }
         self.master_peek_thread(env, tid);
         Some(row_key)
     }
@@ -3621,6 +3795,7 @@ impl AppState {
             .and_then(|t| t.active_run_id.as_deref())
             .map(str::to_owned);
         let steer = active_run_id.is_some();
+        self.master_feed.focused_row_key = None;
         self.master_feed.composer_mode = MasterComposerMode::ReplyThread(MasterReplyTarget {
             env_id: env,
             thread_id,
@@ -3668,6 +3843,7 @@ impl AppState {
         }
         self.clear_active_tooltip();
         if self.active_tab == WorkspaceTab::Master {
+            self.master_feed.focused_row_key = None;
             self.focus_active_master_composer_in_window(tx);
             return;
         }

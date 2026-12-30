@@ -633,6 +633,7 @@ impl AppState {
             );
         }
 
+        self.master_feed.focused_row_key = None;
         self.master_feed.composer_mode = MasterComposerMode::Master;
         self.master_feed.bump();
         if open_after && let Some(fid) = first_id {
@@ -783,6 +784,7 @@ impl AppState {
         }
         let title = single_line_title(&thr.title);
         if reset_composer_mode {
+            self.master_feed.focused_row_key = None;
             self.master_feed.composer_mode = MasterComposerMode::Master;
             self.master_feed.frozen_visible_refs = None;
         }
@@ -906,27 +908,17 @@ impl AppState {
         self.master_feed.bump();
     }
 
-    /// Opens a pull request directly from an HQ quiet strip or PR alert card into the PRs tab.
-    pub fn open_pr_from_master(
-        &mut self,
-        env_id: &str,
+    fn resolve_master_pr_link(
+        &self,
+        env: &str,
         repository: &str,
         number: u64,
         thread_id: Option<&str>,
-        tx: &mut Tx,
-    ) {
-        self.master_feed.close_pr_picker();
-        self.clear_master_sheets_without_focus();
-        let env = norm_env_id(env_id);
-        let target_env = if norm_env_id(&self.environment.environment_id) == env {
-            None
-        } else {
-            Some(env.clone())
-        };
-        let resolved = if let Some(entry) = self.live_pr_entry(&env, repository, number) {
+    ) -> crate::protocol::ResolvedThreadPr {
+        if let Some(entry) = self.live_pr_entry(env, repository, number) {
             crate::ui::prs_issues_view::make_resolved_pr_link(entry)
         } else if let Some(pr) = thread_id
-            .and_then(|tid| self.thread_in_env(&env, tid))
+            .and_then(|tid| self.thread_in_env(env, tid))
             .and_then(|thr| {
                 thr.active_pull_requests()
                     .into_iter()
@@ -936,7 +928,7 @@ impl AppState {
             pr
         } else {
             let project_id = thread_id
-                .and_then(|tid| self.thread_in_env(&env, tid))
+                .and_then(|tid| self.thread_in_env(env, tid))
                 .map(|thr| thr.project_id.clone())
                 .unwrap_or_default();
             crate::protocol::ResolvedThreadPr {
@@ -955,9 +947,49 @@ impl AppState {
                 additions: None,
                 deletions: None,
             }
+        }
+    }
+
+    /// Opens a pull request from Hub: stacks it onto Hub's Slide-Over Sheet stack when on the Hub
+    /// page (keeping the user in Hub with `Esc` / `←` returning cleanly), or opens the full PRs
+    /// tab when invoked from a detached HUD popout window.
+    pub fn open_pr_from_master(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
+        self.master_feed.close_pr_picker();
+        let env = norm_env_id(env_id);
+        let resolved = self.resolve_master_pr_link(&env, repository, number, thread_id);
+        if self.is_master_page_active() && !super::in_popout_window(tx) {
+            self.push_master_sheet_pr(env, thread_id.map(str::to_owned), resolved);
+            self.focus_active_master_composer_in_window(tx);
+            return;
+        }
+        self.open_full_pr_from_master(&env, resolved, tx);
+    }
+
+    /// Opens a pull request in the full Pull Requests tab (`WorkspaceTab::PullRequests`), clearing
+    /// any stacked Hub Slide-Over Sheets cleanly.
+    pub fn open_full_pr_from_master(
+        &mut self,
+        env_id: &str,
+        pr: crate::protocol::ResolvedThreadPr,
+        tx: &mut Tx,
+    ) {
+        self.master_feed.close_pr_picker();
+        self.clear_master_sheets_without_focus();
+        let env = norm_env_id(env_id);
+        let target_env = if norm_env_id(&self.environment.environment_id) == env {
+            None
+        } else {
+            Some(env)
         };
         self.switch_tab(WorkspaceTab::PullRequests);
-        self.open_thread_pr_in_env(None, target_env, resolved);
+        self.open_thread_pr_in_env(None, target_env, pr);
         if super::in_popout_window(tx) {
             tx.focus_window("main");
         } else {
@@ -1023,6 +1055,7 @@ impl AppState {
             ));
             return;
         }
+        self.master_feed.focused_row_key = None;
         self.master_feed.composer_mode = MasterComposerMode::Master;
         if !self
             .master

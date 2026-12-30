@@ -863,6 +863,11 @@ pub(crate) fn master_composer_area(
         .build(&input_k);
     let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
         .w_full()
+        .chain_on_focus_within_change(|s: &mut AppState, within, _| {
+            if within && s.master_feed.focused_row_key.take().is_some() {
+                s.master_feed.bump();
+            }
+        })
         .py(3.0)
         .key(input_key);
 

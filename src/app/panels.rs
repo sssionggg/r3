@@ -3115,6 +3115,14 @@ impl AppState {
     ) {
         self.note_user_activity();
         self.dismiss_pr_hover_card();
+        if self.is_master_page_active() {
+            let target_env = env_id
+                .as_deref()
+                .map(super::master_feed::norm_env_id)
+                .unwrap_or_else(|| super::master_feed::norm_env_id(&self.environment.environment_id));
+            self.push_master_sheet_pr(target_env, thread_id, pr);
+            return;
+        }
         if thread_id.is_none() && self.active_tab == WorkspaceTab::PullRequests {
             self.pr_issues_subtab = 0;
             self.pr_page_detail_open = true;

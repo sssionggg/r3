@@ -1794,20 +1794,28 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
     assert!(rt.find("master-row-pr-ready/env-home/t-review").is_some());
     assert!(rt.find("master-row-cta/env-home/t-review").is_some());
 
-    // Clicking an inline PR alert pill navigates directly to that PR in the PRs tab.
+    // Clicking an inline PR alert pill stacks the PR Slide-Over Sheet inside Hub (staying on Hub),
+    // and clicking `↗` opens the full PR page cleanly.
     rt.click("master-row-pr/env-home/t-review/254");
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/billing-api#254"))
+    );
     assert!(
         rt.state
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#254")),
-        "Clicking PR #254 pill must open PR #254"
+        "Clicking PR #254 pill must stack PR #254 sheet"
     );
+    rt.click("master-sheet-open");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
 
     // Clicking the grouped 5-PR ready pill opens the anchored multi-PR picker popover without
-    // peeking the thread; clicking PR #249 in the popover opens PR #249.
+    // peeking the thread; clicking PR #249 in the popover stacks PR #249 inside Hub.
     rt.state.switch_tab(WorkspaceTab::Master);
     settle_frames(&mut rt, 2);
     rt.click("master-row-pr-ready/env-home/t-review");
@@ -1822,19 +1830,24 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
     assert!(rt.find("master-pr-picker-item/253").is_some());
     rt.click("master-pr-picker-item/249");
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/billing-api#249"))
+    );
     assert!(rt.state.master_feed.pr_picker.is_none());
     assert!(
         rt.state
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#249")),
-        "Clicking PR #249 inside the multi-PR picker popover must open PR #249"
+        "Clicking PR #249 inside the multi-PR picker popover must stack PR #249"
     );
 
-    // Return to HQ; hovering `t-fin` reveals its hover dock and Hide (`×`) hides it WITHOUT
-    // settling the underlying thread.
-    rt.state.switch_tab(WorkspaceTab::Master);
+    // Close the stacked PR sheet back to Hub; hovering `t-fin` reveals its hover dock and Hide
+    // (`×`) hides it WITHOUT settling the underlying thread.
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 2);
     rt.state
         .set_master_hovered_row(Some(("env-home".to_owned(), "t-fin".to_owned())));
     settle_frames(&mut rt, 2);
@@ -2391,7 +2404,8 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     settle_frames(&mut rt, 2);
 
     // 4. `Enter` peeks focused row in Slide-Over Sheet and auto-focuses the sheet composer;
-    //    `Esc` closes the sheet back to Hub and auto-focuses Hub's composer.
+    //    `Esc` closes the sheet back to Hub WITHOUT re-focusing Hub's composer so `j`/`k` triage
+    //    continues uninterrupted on `t-k3`.
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2402,12 +2416,32 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
-    assert!(rt.state.master.input.focused);
+    assert!(
+        !rt.state.master.input.focused && !rt.state.composer.focused,
+        "Dismissing a sheet while browsing in j/k mode must keep Hub composer unfocused"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
 
-    // Blur the empty Hub composer with Esc again to continue base-stream keyboard triage.
-    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    // Continuing `k` immediately after Esc moves up to `t-k2` (never typing `"k"` into Hub input!).
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
-    assert!(!rt.state.master.input.focused);
+    assert!(
+        rt.state.master.input.text.is_empty(),
+        "Pressing k right after dismissing a sheet in j/k mode must NOT type into Hub composer"
+    );
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
 
     // 5. `e` settles focused bottom row (`t-k3`) in place while staying on Hub and stepping focus
     //    up cleanly to `t-k2`.
@@ -2419,6 +2453,12 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
+
+    // 6. Pressing `Esc` on base Hub while in j/k mode clears the triage cursor cleanly.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
+    assert!(!rt.state.master.input.focused);
     assert!(rt.duplicate_keys().is_empty());
 }
 
@@ -2600,29 +2640,40 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     rt.click("master-pr-picker-item/266");
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/billing-api#266"))
+    );
     assert!(
         rt.state
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#266")),
-        "Selecting #266 from the multi-PR popover must open PR #266"
+        "Selecting #266 from the multi-PR popover must stack PR #266 sheet"
     );
-
-    // D. Clicking a single-PR pill (#2267) opens PR #2267 directly without opening a popover.
-    rt.state.switch_tab(WorkspaceTab::Master);
+    rt.click("master-sheet-close");
     settle_frames(&mut rt, 2);
+
+    // D. Clicking a single-PR pill (#2267) stacks PR #2267 sheet directly without opening a popover.
     rt.click("master-row-pr/env-home/t-single/2267");
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/infra-ops#2267"))
+    );
     assert!(rt.state.master_feed.pr_picker.is_none());
     assert!(
         rt.state
             .active_pr_view
             .as_ref()
             .is_some_and(|v| v.key.ends_with("#2267")),
-        "Clicking single-PR pill #2267 must open PR #2267 directly"
+        "Clicking single-PR pill #2267 must stack PR #2267 directly"
     );
+    rt.click("master-sheet-open");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
 
     // E. Vanishing from a complete open-PR refresh also clears stale ready state even without a
     //    Merged receipt.
@@ -3540,5 +3591,141 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
         !any_exiting_turn_body,
         "Auto-collapse on send must land instantaneously with zero exiting turn ghost overlays"
     );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_triage() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+
+    let mut t1 = test_thread("t-older", "proj-t3code", "Older thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-pr", "proj-t3code", "Quote performance optimization");
+    t2.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+    for num in [4056u64, 4057] {
+        t2.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/core-rs".to_owned(),
+            number: num,
+            url: format!("https://github.com/acme/core-rs/pull/{num}"),
+            snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+                state: Some("open".to_owned()),
+                title: Some(format!("perf: accelerate quote engine #{num}")),
+                checks_state: Some("passing".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        state.pull_requests.push(PullRequestEntry {
+            repository: "acme/core-rs".to_owned(),
+            number: num,
+            title: format!("perf: accelerate quote engine #{num}"),
+            state: "open".to_owned(),
+            checks_state: Some("passing".to_owned()),
+            ..Default::default()
+        });
+    }
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-older", "t-pr"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
+    rt.state.master.input.focused = false;
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-pr".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Enter));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
+    assert!(rt.find("card-pr/acme/core-rs/4056").is_some());
+
+    // 1. Clicking PR #4056 in the Thread Details card pushes Layer 2 PR sheet onto the stack,
+    //    keeping us on Hub and pushing Layer 1 (`t-pr`) to the left with a clickable peeking edge.
+    rt.click("card-pr/acme/core-rs/4056");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/core-rs#4056"))
+    );
+    assert!(rt.find("master-sheet-under/0").is_some());
+    assert!(rt.find("master-sheet-pr/env-home/acme/core-rs#4056").is_some());
+    assert!(rt.find("pr-detail-drawer").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 2. Switching to sibling PR #4057 inside the PR switcher replaces Layer 2 in place so depth
+    //    stays 2 (not piling duplicate PR layers).
+    rt.click("pr-switch/acme/core-rs#4057");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/core-rs#4057"))
+    );
+
+    // 3. Pressing Esc pops Layer 2 PR sheet cleanly back to Layer 1 thread sheet.
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
+
+    // 4. Re-push #4056 and click the peeking left edge (`master-sheet-under/0`) to return to Layer 1.
+    rt.click("card-pr/acme/core-rs/4056");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    rt.click("master-sheet-under/0");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
+
+    // 5. Pressing Esc from Layer 1 returns to Hub while preserving j/k triage mode (Hub composer
+    //    unfocused, `t-pr` still highlighted, `k` steps cleanly to `t-older`).
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!rt.state.master.input.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-older".to_owned()))
+    );
+    assert!(rt.state.master.input.text.is_empty());
+
+    // 6. Explicitly clicking Hub's composer input clears j/k mode cleanly.
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+    assert!(rt.state.master_feed.focused_row_key.is_none());
     assert!(rt.duplicate_keys().is_empty());
 }

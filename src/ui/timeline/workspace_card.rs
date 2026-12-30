@@ -891,8 +891,9 @@ fn build_thread_workspace_card(
                         .center_y()
                         .cursor(Cursor::Pointer)
                         .hover_fill(c.layer_02)
-                        .on_press(move |s: &mut AppState| {
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
                             s.open_thread_pr(Some(tid_pr.clone()), pr_open.clone());
+                            s.apply_pending_layout_effects(tx);
                         })
                         .child(icon(pr_ic, 12.5).color(pr_color))
                         .child(
