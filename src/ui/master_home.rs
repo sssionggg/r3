@@ -6512,8 +6512,30 @@ pub fn master_home_workspace(
                 .child(master_composer_area(s, input_key, content_w, true, k)),
         );
 
-    // Panels that belong to Hub go in here, right under the composer.
-    let band_anchor = col().key("hub-band-anchor").w_full().shrink_by(0.0);
+    // Panels that belong to Hub (and the protected /ui preview bar) go right under the composer.
+    let ui_preview = (!in_popout)
+        .then(|| custom::card::hub_ui_preview_bar(s, k))
+        .flatten();
+    let hub_band = (!in_popout)
+        .then(|| custom::place::hub_band(s, k))
+        .flatten();
+    let band_anchor = col()
+        .key("hub-band-anchor")
+        .w_full()
+        .items_center()
+        .shrink_by(0.0)
+        .children(
+            (ui_preview.is_some() || hub_band.is_some()).then(|| {
+                col()
+                    .w_full()
+                    .max_w(STREAM_MAX_W)
+                    .px(16.0)
+                    .pb(6.0)
+                    .gap(6.0)
+                    .children(ui_preview)
+                    .children(hub_band)
+            }),
+        );
 
     let below = col()
         .key("master-home-stage")
@@ -6521,7 +6543,7 @@ pub fn master_home_workspace(
         .grow(1.0)
         .min_h(0.0)
         .child(band_anchor)
-        .children(github_setup_banner(s, k))
+        .children((!in_popout).then(|| github_setup_banner(s, k)).flatten())
         .child(hub_from_bar(s, k))
         .children(master_inline_needs_you_section(
             s,

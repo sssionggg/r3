@@ -297,6 +297,7 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
         needs_you,
         waiting_prs,
         s.custom.page.clone(),
+        s.custom.looks,
     );
     custom::memo("nav-bar", ver, || {
         let c = &k.c;
@@ -408,7 +409,7 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             .child(prs)
             .child(automations)
             // The user's own pages.
-            .children(custom::place::page_tiles(s, k))
+            .children(custom::place::top_bar_page_buttons(s, k))
     })
 }
 

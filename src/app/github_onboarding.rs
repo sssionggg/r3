@@ -225,7 +225,7 @@ impl GithubOnboarding {
     }
 
     /// The program for `gh --jq`: one line for each event, its key, a tab and its JSON.
-    fn jq_program(&self, delivery: GithubDelivery) -> String {
+    fn jq_program(&self, delivery: GithubDelivery, env_id: &str) -> String {
         let mut mine = Vec::new();
         if let Some(level) = self.level(GithubTrigger::ChangesRequested) {
             mine.push(format!(
@@ -276,9 +276,16 @@ impl GithubOnboarding {
         if parts.is_empty() {
             parts.push("empty".to_owned());
         }
-        let extra =
-            if delivery == GithubDelivery::Remote { " | . + {keep_thread_row: false}" } else { "" };
-        format!("{JQ_HELPERS}\n  {}\n){extra} | [.key, tojson] | join(\"\\t\")", parts.join(",\n  "))
+        let env_json = serde_json::to_string(env_id).unwrap_or_else(|_| "\"local\"".to_owned());
+        let extra = if delivery == GithubDelivery::Remote {
+            format!(" | . + {{env_id: {env_json}, keep_thread_row: false}}")
+        } else {
+            format!(" | . + {{env_id: {env_json}}}")
+        };
+        format!(
+            "{JQ_HELPERS}\n  {}\n){extra} | [.key, tojson] | join(\"\\t\"), (if ($d.asked.pageInfo.hasNextPage // false) or ($d.mine.pageInfo.hasNextPage // false) then \"__TRUNCATED__\\t1\" else empty end)",
+            parts.join(",\n  ")
+        )
     }
 
     fn graphql_query(repos: &[String]) -> String {
@@ -289,8 +296,8 @@ impl GithubOnboarding {
         const FIELDS: &str = "number title url author { login } repository { nameWithOwner }";
         format!(
             "query {{ viewer {{ login }}
-  asked: search(type: ISSUE, first: 50, query: \"is:pr is:open review-requested:@me{scope}\") {{ nodes {{ ... on PullRequest {{ {FIELDS} }} }} }}
-  mine: search(type: ISSUE, first: 50, query: \"is:pr is:open author:@me{scope}\") {{ nodes {{ ... on PullRequest {{ {FIELDS}
+  asked: search(type: ISSUE, first: 100, query: \"is:pr is:open review-requested:@me{scope}\") {{ pageInfo {{ hasNextPage }} nodes {{ ... on PullRequest {{ {FIELDS} }} }} }}
+  mine: search(type: ISSUE, first: 100, query: \"is:pr is:open author:@me{scope}\") {{ pageInfo {{ hasNextPage }} nodes {{ ... on PullRequest {{ {FIELDS}
     isDraft headRefOid mergeStateStatus reviewDecision
     commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ state }} }} }} }}
     comments(last: 1) {{ nodes {{ url createdAt author {{ login __typename }} }} }}
@@ -311,7 +318,7 @@ impl GithubOnboarding {
         r3: &str,
     ) -> String {
         let query = Self::graphql_query(repos);
-        let program = self.jq_program(delivery);
+        let program = self.jq_program(delivery, folder);
         let hand_over = if delivery == GithubDelivery::Remote {
             // The agent moves `seen.next` once it has read the events.
             "exit 0".to_owned()
@@ -345,16 +352,16 @@ else
   {{ grep -v '^gh:setup:gh' seen; printf 'gh:setup:gh\t%s\n' '{{"key":"gh:setup:gh","source":"github","badge":"Setup","title":"GitHub events stopped reaching Hub","summary":"gh failed three times in a row. Run gh auth status on the computer of the T3 server."}}'; }} > now
 fi
 
-# Only what changed since the last time. What is over is resolved.
-awk -F '\t' 'FILENAME == ARGV[1] {{ now[$1]; next }}
-  !($1 in now) && $1 !~ /:(merged|head)$/ {{ printf "%s\t{{\"action\":\"resolve\",\"key\":\"%s\",\"badge\":\"Done\"}}\n", $1, $1 }}' now seen > changed
-awk 'FILENAME == ARGV[1] {{ old[$0]; next }} !($0 in old)' seen now >> changed
+# Only what changed since the last time. Skip auto-resolve if GitHub truncated results past 100.
+awk -F '\t' 'FILENAME == ARGV[1] {{ if ($1 == "__TRUNCATED__") trunc = 1; else now[$1]; next }}
+  !trunc && !($1 in now) && $1 !~ /:(merged|head)$/ {{ printf "%s\t{{\"action\":\"resolve\",\"key\":\"%s\",\"badge\":\"Done\"}}\n", $1, $1 }}' now seen > changed
+awk -F '\t' 'FILENAME == ARGV[1] {{ old[$0]; next }} $1 != "__TRUNCATED__" && !($0 in old)' seen now >> changed
 [ -s changed ] || exit 1
 head -n 30 changed > send
 cut -f 2- send > send.jsonl
 awk -F '\t' '$1 ~ /:checks$/ && index($2, "{{\"action\"") != 1 {{ print $2 }}' send > failed.jsonl
 awk -F '\t' 'FILENAME == ARGV[1] {{ sent[$1]; if (index($2, "{{\"action\"") != 1) add[++n] = $0; next }}
-  FILENAME == ARGV[2] {{ now[$1]; next }}
+  FILENAME == ARGV[2] {{ if ($1 != "__TRUNCATED__") now[$1]; next }}
   !($1 in sent) && ($1 in now || $1 !~ /:(merged|head)$/)
   END {{ for (i = 1; i <= n; i++) print add[i] }}' send now seen > seen.next
 {hand_over}
@@ -411,7 +418,7 @@ awk -F '\t' 'FILENAME == ARGV[1] {{ sent[$1]; if (index($2, "{{\"action\"") != 1
         }
     }
 
-    fn webhook_schedule(&self, repos: &[String]) -> Value {
+    fn webhook_schedule(&self, repos: &[String], existing_signature: Option<&Value>) -> Value {
         let mut events: Vec<&str> = Vec::new();
         let mut actions: Vec<&str> = Vec::new();
         for trigger in GithubTrigger::ALL {
@@ -437,7 +444,7 @@ awk -F '\t' 'FILENAME == ARGV[1] {{ sent[$1]; if (index($2, "{{\"action\"") != 1
                 }
             }
         }
-        json!({
+        let mut schedule = json!({
             "type": "webhook",
             "dedupe": { "replayKey": "{{headers.x-github-delivery}}" },
             "filters": [
@@ -445,7 +452,13 @@ awk -F '\t' 'FILENAME == ARGV[1] {{ sent[$1]; if (index($2, "{{\"action\"") != 1
                 { "path": "body.action", "op": "in", "value": actions },
                 { "path": "body.repository.full_name", "op": "in", "value": repos },
             ],
-        })
+        });
+        if let Some(sig) = existing_signature
+            && let Some(obj) = schedule.as_object_mut()
+        {
+            obj.insert("signature".to_owned(), sig.clone());
+        }
+        schedule
     }
 }
 
@@ -471,19 +484,24 @@ impl AppState {
             .iter()
             .filter(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
             .filter_map(|p| {
-                let repo = Self::canonical_repo_key_for_project(p)
-                    .filter(|key| key.starts_with("github.com/") || key.matches('/').count() == 1)
-                    .and_then(|_| Self::canonical_repo_name_for_project(p))
-                    // A server that doesn't say it still lists the project's pull requests.
+                // Prefer exact-case `owner/repo` from GitHub PR metadata (webhook `in` filters
+                // are case-sensitive), falling back to canonical project repo name.
+                let repo = self
+                    .pull_requests
+                    .iter()
+                    .find(|pr| pr.project_id == p.id && pr.provider == "github")
+                    .map(|pr| pr.repository.trim().to_owned())
+                    .filter(|repo| is_plain_repo(repo))
                     .or_else(|| {
-                        self.pull_requests
-                            .iter()
-                            .find(|pr| pr.project_id == p.id && pr.provider == "github")
-                            .map(|pr| pr.repository.to_ascii_lowercase())
-                    })
-                    .filter(|repo| is_plain_repo(repo));
+                        Self::canonical_repo_key_for_project(p)
+                            .filter(|key| {
+                                key.starts_with("github.com/") || key.matches('/').count() == 1
+                            })
+                            .and_then(|_| Self::canonical_repo_name_for_project(p))
+                            .filter(|repo| is_plain_repo(repo))
+                    });
                 if let Some(repo) = &repo
-                    && !seen.insert(repo.clone())
+                    && !seen.insert(repo.to_ascii_lowercase())
                 {
                     return None;
                 }
@@ -566,9 +584,34 @@ impl AppState {
             })
     }
 
+    fn managed_github_task(&self) -> Option<&crate::protocol::ScheduledTaskSummary> {
+        let env_key = norm_env_id(&self.environment.environment_id);
+        if let Some(saved_id) = self.persisted.github_onboarding_task_ids.get(&env_key)
+            && let Some(task) = self.scheduled_tasks.iter().find(|t| t.id == *saved_id)
+        {
+            return Some(task);
+        }
+        self.scheduled_tasks.iter().find(|task| {
+            task.title == TASK_TITLE
+                && (task
+                    .gate_script
+                    .as_deref()
+                    .is_some_and(|g| g.contains("GitHub → Hub, made by r3"))
+                    || task.prompt.contains("```r3-hub")
+                    || task.prompt.contains("r3 hub push"))
+        })
+    }
+
     /// The automation that the setup makes, or why it can't.
     pub(super) fn github_task(&self) -> Result<ScheduledTaskInput, &'static str> {
         let ob = &self.github_onboarding;
+        let env_key = norm_env_id(&self.environment.environment_id);
+        if self.connection.is_live()
+            && self.scheduled_tasks_feed == super::FeedState::Loading
+            && self.persisted.github_onboarding_task_ids.contains_key(&env_key)
+        {
+            return Err("Still loading automations for this server. Try again in a moment.");
+        }
         let repos = self.github_chosen_repos();
         let Some(project_id) = self
             .github_repo_choices()
@@ -596,36 +639,32 @@ impl AppState {
         let starts_agents = delivery != GithubDelivery::Scheduled || ob.wake;
         let thread_modes = !self.connection.is_live()
             || capabilities.scheduled_task_thread_modes == Some(true);
+        let existing = self.managed_github_task();
+        let existing_sig = existing.and_then(|t| t.schedule.get("signature"));
+        // External GitHub titles, comments, and webhook bodies are untrusted content; never hand
+        // them to a full-access agent.
+        let runtime_mode = "approval-required".to_owned();
+        let unbind_thread = existing.is_some_and(|t| t.runtime_mode != runtime_mode);
         Ok(ScheduledTaskInput {
-            id: self
-                .scheduled_tasks
-                .iter()
-                .find(|task| task.title == TASK_TITLE)
-                .map(|task| task.id.clone()),
+            id: existing.map(|task| task.id.clone()),
             title: TASK_TITLE.to_owned(),
             prompt: ob.prompt(delivery, &self.github_check_folder(), self.github_viewer()),
             enabled: true,
             schedule: if delivery == GithubDelivery::Webhook {
-                ob.webhook_schedule(&repos)
+                ob.webhook_schedule(&repos, existing_sig)
             } else {
                 json!({ "type": "interval", "everyMs": CHECK_EVERY_MS })
             },
             project_id,
             workspace_strategy: json!({ "type": "root" }),
             model_selection,
-            // Titles and comments by strangers end up in a webhook's prompt, and the agent only
-            // has to write a reply.
-            runtime_mode: if delivery == GithubDelivery::Webhook && !ob.wake {
-                "approval-required".to_owned()
-            } else {
-                self.new_thread_runtime_mode.clone()
-            },
+            runtime_mode,
             interaction_mode: "default".to_owned(),
             // One thread for all of its runs, each starting without the ones before.
             thread_mode: (starts_agents && thread_modes).then(|| "fresh_session".to_owned()),
             send_mode: None,
             gate_script: Some(self.github_check_script()),
-            unbind_thread: false,
+            unbind_thread,
         })
     }
 
@@ -673,6 +712,10 @@ impl AppState {
             return;
         }
         self.persisted.github_onboarding_done = true;
+        if let Some(task) = self.managed_github_task() {
+            let env_key = norm_env_id(&self.environment.environment_id);
+            self.persisted.github_onboarding_task_ids.insert(env_key, task.id.clone());
+        }
         self.save_persisted();
         let delivery = self.github_delivery();
         let summary = match delivery {
@@ -682,13 +725,15 @@ impl AppState {
             }
             GithubDelivery::Remote => "The server checks GitHub every 5 minutes",
         };
+        let env_id = norm_env_id(&self.environment.environment_id);
         self.push_hub_custom_events(
             vec![CustomEventInput {
-                key: Some(CONNECTED_KEY.to_owned()),
+                key: Some(format!("{CONNECTED_KEY}:{env_id}")),
                 source: Some("github".to_owned()),
                 badge: Some("Setup".to_owned()),
                 title: Some("GitHub → r3 hub connected".to_owned()),
                 summary: Some(summary.to_owned()),
+                env_id: Some(env_id),
                 ..CustomEventInput::default()
             }],
             None,

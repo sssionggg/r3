@@ -133,10 +133,15 @@ pub fn linked_banner(thread: &str, k: &Kit) -> El {
 }
 
 /// Protected single-line live-preview & undo strip for `/ui` customizations inside Hub.
-#[allow(dead_code)]
 pub fn hub_ui_preview_bar(s: &AppState, k: &Kit) -> Option<El> {
     let has_custom = !s.custom.doc.is_plain();
-    let typing_ui = s.master.input.text.trim_start().starts_with("/ui");
+    let typing_ui = s
+        .master
+        .input
+        .text
+        .trim_start()
+        .strip_prefix("/ui")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
     let picking = s.custom.picking;
     if !has_custom && !typing_ui && !picking {
         return None;

@@ -619,25 +619,35 @@ pub struct HqThreadRow {
 }
 
 impl HqThreadRow {
-    /// Whether `event` is about a pull request of this thread.
+    /// Whether `event` is about a pull request of this thread (requiring matching environment and
+    /// unambiguous repository identity so number-only matches never cross repos or servers).
     fn is_about(&self, event: &HqCustomEventRow) -> bool {
         let Some(number) = event.pr.filter(|n| *n > 0) else {
             return false;
         };
+        if let Some(ev_env) = event.env_id.as_deref().map(str::trim).filter(|e| !e.is_empty())
+            && norm_env_id(ev_env) != norm_env_id(&self.env_id)
+        {
+            return false;
+        }
         let repo = event.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
         self.prs.iter().any(|pr| {
-            pr.number == number
-                && repo.is_none_or(|repo| {
-                    pr.repository.is_empty()
-                        || pr.repository.eq_ignore_ascii_case(repo)
-                        // A project's name instead of `owner/repo`.
-                        || (!repo.contains('/')
-                            && pr
-                                .repository
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(repo)))
-                })
+            if pr.number != number {
+                return false;
+            }
+            match repo {
+                Some(repo) => {
+                    !pr.repository.is_empty()
+                        && (pr.repository.eq_ignore_ascii_case(repo)
+                            || (!repo.contains('/')
+                                && pr
+                                    .repository
+                                    .rsplit('/')
+                                    .next()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))))
+                }
+                None => pr.repository.is_empty(),
+            }
         })
     }
 
@@ -6095,10 +6105,13 @@ impl AppState {
             draft.env_id = Some(home);
         }
         self.set_master_new_work_project(Some(project_id));
-        if !words.is_empty() && self.master_feed.new_work.input.text.trim().is_empty() {
+        if !words.is_empty() {
             self.master_feed.new_work.input = crate::composer_md::new_edit(&words);
             self.master_feed.new_work.input.focused = true;
             self.master.input = crate::composer_md::new_edit("");
+            for att in self.master_feed.new_work.attachments.drain(..) {
+                self.master_feed.attachment_envs.remove(&att.local_id);
+            }
         }
         self.focus_active_master_composer_in_window(tx);
         self.master_feed.bump();
@@ -7517,13 +7530,19 @@ impl AppState {
         let allow_alert = origin.as_ref().is_none_or(|o| o.allow_alert);
 
         for mut input in inputs {
+            let source_route = self.hub_source_route(&source_of(&input));
             if input.action == CustomEventAction::Upsert
-                && let Some(route) = self.hub_source_route(&source_of(&input))
+                && let Some(route) = source_route
             {
                 let Some(level) = route.level() else {
                     continue;
                 };
                 input.level = level;
+            }
+            if input.action == CustomEventAction::Resolve
+                && source_route == Some(crate::hub_events::HubRoute::Off)
+            {
+                continue;
             }
             let happened_ms = input.happened_ms.unwrap_or(default_now_ms);
             let env_id = input
@@ -7584,9 +7603,12 @@ impl AppState {
                                 matched = true;
                                 continue;
                             }
+                            if ev.dismissed {
+                                matched = true;
+                                continue;
+                            }
                             ev.resolved = true;
                             ev.read = true;
-                            ev.dismissed = false;
                             ev.happened_ms = happened_ms.max(ev.happened_ms);
                             ev.after_master_msg_id = anchor.clone();
                             ev.disclosed_to_master = false;
