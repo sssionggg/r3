@@ -1837,3 +1837,78 @@ fn master_option_a_pr_denoising_grouping_and_dismiss() {
     );
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn settling_selected_thread_from_hq_stays_on_hq() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-one", "proj-t3code", "First active thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-two", "proj-t3code", "Second active thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    let mut t3 = test_thread("t-three", "proj-t3code", "Third active thread");
+    t3.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.threads.push(t3);
+
+    // Select t-one first, then navigate to HQ (simulating coming to HQ from t-one).
+    state.select_thread("t-one".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-one", "t-two", "t-three"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-one"));
+
+    // 1. Clicking ✓ Settle on an HQ card whose thread happens to be `selected_thread` must stay on HQ.
+    rt.click("master-event-settle/ev-t-one");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Settle on an HQ card must NOT jump out of HQ into another thread"
+    );
+    assert!(rt.state.thread_by_id("t-one").expect("t-one").is_settled());
+
+    // 2. Peeking t-two in the HQ Slide-Over Sheet sets `selected_thread = Some("t-two")`;
+    //    clicking ✓ Settle & Next must settle t-two and stay on HQ (advancing the sheet to t-three).
+    rt.click("master-event-peek/ev-t-two");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-two"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    rt.click("master-sheet-settle-next");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Settle & Next inside HQ Slide-Over Sheet must NOT switch to Chat tab"
+    );
+    assert!(rt.state.thread_by_id("t-two").expect("t-two").is_settled());
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-three"))
+    );
+}

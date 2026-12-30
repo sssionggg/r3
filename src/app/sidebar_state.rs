@@ -3383,12 +3383,14 @@ impl AppState {
 
     /// Auto-advances selection to the immediately adjacent inbox thread when the user settles or
     /// snoozes the currently open thread (matching Electron's `shouldNavigateAfterThreadPark`).
+    /// Never leaves non-thread pages (such as HQ, PRs, Automations, or Usage) when settling from
+    /// there.
     pub(super) fn advance_selection_after_parking(
         &mut self,
         parked_id: &str,
         before_order: &[String],
     ) {
-        if self.selected_thread.as_deref() != Some(parked_id) {
+        if !self.on_threads_page() || self.selected_thread.as_deref() != Some(parked_id) {
             return;
         }
         let is_eligible = |id: &str| {
