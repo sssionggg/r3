@@ -2277,18 +2277,27 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     state.environment.environment_id = "env-home".to_owned();
     state.persisted.primary_master_env_id = Some("env-home".to_owned());
     state.threads.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-other".to_owned(),
+        title: "other-repo".to_owned(),
+        workspace_root: "/tmp/other-repo".to_owned(),
+        ..Default::default()
+    });
 
-    let mut t1 = test_thread("t-k1", "proj-t3code", "First triage row");
+    let mut t1 = test_thread("t-k1", "proj-t3code", "Oldest triage row");
     t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
-    let mut t2 = test_thread("t-k2", "proj-t3code", "Second triage row");
+    let mut t2 = test_thread("t-k2", "proj-other", "Middle triage row");
     t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    let mut t3 = test_thread("t-k3", "proj-t3code", "Newest triage row");
+    t3.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
     state.threads.push(t1);
     state.threads.push(t2);
+    state.threads.push(t3);
     state.switch_tab(WorkspaceTab::Master);
     state.master.input.focused = true;
 
     let now_ms = 1_798_607_500_000i64;
-    for (idx, tid) in ["t-k1", "t-k2"].into_iter().enumerate() {
+    for (idx, tid) in ["t-k1", "t-k2", "t-k3"].into_iter().enumerate() {
         state.master_feed.entries.push(MasterFeedEntry {
             id: format!("ev-{tid}"),
             env_id: "env-home".to_owned(),
@@ -2310,20 +2319,34 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.state.master.input.focused);
 
-    // 1. Esc from an empty focused HQ composer blurs the composer for keyboard triage.
+    // 1. Esc from an empty focused Hub composer blurs the composer for keyboard triage.
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
 
-    // 2. `j` focuses row 0 and reveals its inline hover/focus action dock; `j` moves to row 1; `k` back.
+    // 2. With no active cursor in bottom-anchored Feed, pressing `j` starts at the BOTTOM (newest)
+    //    row (`t-k3`) instead of jumping all the way up to the oldest row (`t-k1`).
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
+    );
+    assert!(rt.find("master-row-settle/env-home/t-k3").is_some());
+
+    // Pressing `k` walks upward through recent rows (`t-k3` -> `t-k2` -> `t-k1`); `j` walks down.
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k1".to_owned()))
     );
-    assert!(rt.find("master-row-settle/env-home/t-k1").is_some());
-
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2331,20 +2354,49 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
 
+    // Clearing the cursor and pressing `k` also starts at the bottom (newest) row (`t-k3`).
+    rt.state.master_feed.focused_row_key = None;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
-        Some(("env-home".to_owned(), "t-k1".to_owned()))
+        Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 3. `Enter` peeks focused row in Slide-Over Sheet and auto-focuses the sheet composer;
-    //    `Esc` closes the sheet back to HQ and auto-focuses HQ's composer.
+    // 3. In `By repo` mode: at bottom (`!away_from_bottom`), initial `j` starts at bottom; when
+    //    scrolled away from the bottom (`away_from_bottom`), `j` starts at the top while `k` starts
+    //    at the bottom.
+    rt.state.master_feed.group_by_repo = true;
+    rt.state.master_feed.focused_row_key = None;
+    rt.state.master.away_from_bottom = false;
+    let repo_targets = rt.state.master_triage_targets();
+    assert_eq!(repo_targets.len(), 3);
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some((repo_targets[2].0.clone(), repo_targets[2].1.clone()))
+    );
+    rt.state.master_feed.focused_row_key = None;
+    rt.state.master.away_from_bottom = true;
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some((repo_targets[0].0.clone(), repo_targets[0].1.clone()))
+    );
+    rt.state.master_feed.group_by_repo = false;
+    rt.state.master.away_from_bottom = false;
+    rt.state.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-k3".to_owned()));
+    settle_frames(&mut rt, 2);
+
+    // 4. `Enter` peeks focused row in Slide-Over Sheet and auto-focuses the sheet composer;
+    //    `Esc` closes the sheet back to Hub and auto-focuses Hub's composer.
     rt.key(rune::KeyEvent::from(rune::Key::Enter));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
-        Some(("env-home", "t-k1"))
+        Some(("env-home", "t-k3"))
     );
     assert!(rt.state.composer.focused);
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
@@ -2352,16 +2404,21 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(rt.state.master.input.focused);
 
-    // Blur the empty HQ composer with Esc again to continue base-stream keyboard triage.
+    // Blur the empty Hub composer with Esc again to continue base-stream keyboard triage.
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
 
-    // 4. `e` settles focused row in place while staying on HQ.
+    // 5. `e` settles focused bottom row (`t-k3`) in place while staying on Hub and stepping focus
+    //    up cleanly to `t-k2`.
     rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
-    assert!(rt.state.thread_by_id("t-k1").expect("t-k1").is_settled());
+    assert!(rt.state.thread_by_id("t-k3").expect("t-k3").is_settled());
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
     assert!(rt.duplicate_keys().is_empty());
 }
 

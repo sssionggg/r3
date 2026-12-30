@@ -3399,7 +3399,7 @@ impl AppState {
                 candidate
             }
             None => {
-                if delta >= 0 {
+                if self.master_feed.group_by_repo && self.master.away_from_bottom && delta >= 0 {
                     0
                 } else {
                     targets.len() - 1
@@ -3484,7 +3484,7 @@ impl AppState {
 
         // Base-stream keyboard triage (no sheet open, no text input focused).
         let targets = self.master_triage_targets();
-        let step_focus = |this: &mut Self, delta: isize| -> bool {
+        let step_focus = |this: &mut Self, delta: isize, tx: &mut rune::Tx| -> bool {
             if targets.is_empty() {
                 return false;
             }
@@ -3497,7 +3497,13 @@ impl AppState {
                     next.clamp(0, targets.len().saturating_sub(1) as isize) as usize
                 }
                 None => {
-                    if delta >= 0 {
+                    // Hub's chronological Feed is bottom-anchored (newest items right above the
+                    // composer), so initial j/k/Down/Up selection starts at the bottom (newest)
+                    // row instead of yanking the viewport up to the oldest row at index 0.
+                    // In `By repo` mode when scrolled up away from the bottom, `j`/`Down` starts
+                    // at the top so top-down repo scanning stays natural.
+                    if this.master_feed.group_by_repo && this.master.away_from_bottom && delta >= 0
+                    {
                         0
                     } else {
                         targets.len().saturating_sub(1)
@@ -3508,6 +3514,7 @@ impl AppState {
             this.master_feed.focused_row_key = Some((env, tid));
             this.master_feed.bump();
             this.pending_scroll_into_view.push(row_key);
+            this.apply_pending_layout_effects(tx);
             true
         };
 
@@ -3516,10 +3523,10 @@ impl AppState {
         });
 
         match ev.key {
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "j" => step_focus(self, 1),
-            rune::Key::Down if !ev.mods.shift => step_focus(self, 1),
-            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "k" => step_focus(self, -1),
-            rune::Key::Up if !ev.mods.shift => step_focus(self, -1),
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "j" => step_focus(self, 1, tx),
+            rune::Key::Down if !ev.mods.shift => step_focus(self, 1, tx),
+            rune::Key::Text(ref ch) if !ev.mods.shift && ch == "k" => step_focus(self, -1, tx),
+            rune::Key::Up if !ev.mods.shift => step_focus(self, -1, tx),
             rune::Key::Enter if !ev.mods.shift => {
                 if let Some((env, tid)) = focused_pair {
                     if !tx.key_repeat() {
@@ -3574,12 +3581,22 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "x" => {
                 if let Some((env, tid)) = focused_pair {
+                    let next_focus = targets
+                        .iter()
+                        .position(|(e, t, _)| e == &env && t == &tid)
+                        .and_then(|idx| {
+                            targets
+                                .get(idx + 1)
+                                .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
+                        })
+                        .map(|(e, t, _)| (e.clone(), t.clone()));
                     let proj = self.project_hq_stream();
                     if let Some(entry_ids) = proj.bands.into_iter().flat_map(|b| b.rows).find_map(
                         |r| (r.env_id == env && r.thread_id == tid).then_some(r.entry_ids),
                     ) {
                         self.dismiss_master_entries(&entry_ids);
                     }
+                    self.master_feed.focused_row_key = next_focus;
                     true
                 } else {
                     false
