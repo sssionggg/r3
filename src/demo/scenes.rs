@@ -801,6 +801,10 @@ pub const SCENES: &[SceneEntry] = &[
         s.start_new_draft_thread_for_project(None, true);
     }),
     ("dark", |s| preview_workspace(s, true)),
+    ("master-home", |s| {
+        preview_workspace(s, true);
+        s.switch_tab(WorkspaceTab::Master);
+    }),
     ("compact", |s| {
         preview_setup(s, true);
         s.persisted.compact_chat = true;

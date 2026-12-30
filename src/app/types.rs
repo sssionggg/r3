@@ -344,6 +344,7 @@ pub struct ThreadHistoryState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavEntry {
+    Master,
     Thread(String),
     PullRequests,
     Automations,
@@ -972,6 +973,7 @@ impl PrStatusFilter {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkspaceTab {
+    Master,
     #[default]
     Chat,
     Diff,

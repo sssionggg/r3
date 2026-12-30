@@ -22,6 +22,8 @@ mod idle_cache;
 mod issue_detail;
 mod item_details;
 mod line_notes;
+mod master_actions;
+pub mod master_feed;
 mod master_thread;
 mod message_drafts;
 mod open_file;
@@ -48,6 +50,7 @@ mod terminals;
 mod thread_alerts;
 mod threads;
 mod types;
+mod work_news;
 mod workspace_snapshots;
 #[cfg(test)]
 mod tests;
@@ -79,10 +82,18 @@ pub use environments::{
 };
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
+pub use master_feed::{
+    HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
+    HqRowLevel, HqThreadRow, HqTurnSpan, MasterComposerMode, MasterFeedEntry, MasterFeedKind,
+    MasterFeedState, MasterLaunchDraft, MasterSheetKind, MasterSheetLayer, MasterStreamFilter,
+    MasterStreamRef, NeedsYouSlot,
+};
+#[cfg(test)]
+pub use master_feed::PrFlipKind;
 pub use master_thread::{
-    MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
-    MASTER_ATTACHMENT_TARGET, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
-    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY,
+    MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H,
+    MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
+    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterMentionCandidate,
     MasterThreadState, in_popout_window,
 };
 #[cfg(test)]
@@ -957,6 +968,11 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub(super) pending_copy: Option<String>,
     /// Window-global Master Thread orchestrator (`⌘.` / `⌘0` floating chatbox, pop-out HUD).
     pub master: MasterThreadState,
+    /// App-global Master Control Center stream, Split Rail state, and composer modes (never
+    /// swapped out when focusing another server).
+    pub master_feed: MasterFeedState,
+    /// Unified thread transition detector feeding both macOS alerts and Master stream.
+    pub work_news: work_news::WorkNewsEngine,
     // Multi-model fan-out & Subagents strip (#11)
     pub composer_fanout_models: Vec<ModelSelection>,
     // Native macOS Speech dictation & Screenshot annotation (#12)
@@ -1441,6 +1457,15 @@ impl AppState {
         } else {
             Default::default()
         };
+        state.master_feed = if with_bridge && !is_headless_snap {
+            MasterFeedState::load_persisted()
+        } else {
+            MasterFeedState::default()
+        };
+        if with_bridge && !is_headless_snap && state.persisted.master_home_mode {
+            state.active_tab = WorkspaceTab::Master;
+            state.pending_focus_key = Some(MASTER_INPUT_KEY.to_owned());
+        }
         if with_bridge
             && !is_headless_snap
             && let Some(dir) = crate::storage::drafts_dir()
@@ -1592,6 +1617,7 @@ impl AppState {
             thread: self.selected_thread.clone(),
             cwd: self.active_workspace_cwd(),
         };
+        self.active_tab = WorkspaceTab::Chat;
     }
 
     #[cfg(test)]
@@ -3019,9 +3045,7 @@ impl AppState {
         if self.popout_threads.contains_key(thread_id) {
             return true;
         }
-        if (self.is_master_chatbox_visible() || self.is_master_popout_open())
-            && self.is_master_thread(thread_id)
-        {
+        if self.is_master_conversation_shown() && self.is_master_thread(thread_id) {
             return true;
         }
         self.is_side_chat_actively_visible(thread_id)
@@ -3105,6 +3129,7 @@ impl AppState {
     pub fn handle_power_event(&mut self, event: rune::PowerEvent) {
         if matches!(event, rune::PowerEvent::WillSleep | rune::PowerEvent::ScreenLocked) && self.bridge.is_some() {
             self.recent_activity.flush(true);
+            self.master_feed.flush(true);
         }
         self.recap_power_at(event, jiff::Zoned::now());
         match event {
@@ -3281,6 +3306,7 @@ impl AppState {
             self.save_pooled_drafts();
             self.draft_keeper.files.finish();
             self.recent_activity.flush(true);
+            self.master_feed.flush(true);
         }
         self.last_applied_dock_badge = None;
         if !cfg!(test) {
@@ -3470,7 +3496,7 @@ impl AppState {
         {
             self.master_popout = None;
             self.master_popout_focused = false;
-            let kept_in_master = self.is_master_chatbox_visible();
+            let kept_in_master = self.is_master_surface_visible();
             if !kept_in_master {
                 if self.dictating_master() {
                     self.stop_dictation();
@@ -3534,7 +3560,7 @@ impl AppState {
                 )
             })
         });
-        let kept_in_master = self.is_master_chatbox_visible() && self.is_master_thread(&tid);
+        let kept_in_master = self.is_master_surface_visible() && self.is_master_thread(&tid);
         if self.is_master_thread(&tid) && !kept_in_master {
             self.master.input.focused = false;
             self.master.switch_menu_open = false;

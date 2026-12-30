@@ -231,11 +231,12 @@ impl AppState {
             || self.image_lightbox.is_some()
     }
 
-    /// Whether the chat page lays out its composer, also behind an open dialog. What the page draws
-    /// goes by this, so that opening a dialog changes nothing behind it.
+    /// Whether the chat page (or a focused-server HQ Slide-Over Sheet in chat mode) lays out its
+    /// composer, also behind an open dialog. What the page draws goes by this, so that opening a
+    /// dialog changes nothing behind it.
     pub fn is_chat_composer_mounted(&self) -> bool {
-        self.active_tab == WorkspaceTab::Chat
-            && !self.is_right_panel_maximized()
+        ((self.active_tab == WorkspaceTab::Chat && !self.is_right_panel_maximized())
+            || self.is_master_focused_thread_chat_sheet_open())
             && self.renaming_thread.is_none()
             && self.selected_thread.is_some()
             && self.can_draft_composer()
@@ -467,11 +468,16 @@ impl AppState {
                 || self.active_modal == ActiveModal::Settings && focus_key == UI_REQUEST_FIELD)
             && self.renaming_thread.is_none()
         {
-            self.composer.focused = false;
+            self.composer.focused = focus_key == "composer-input";
             if focus_key == UI_REQUEST_FIELD {
                 tx.focus_when_shown(&focus_key, false);
                 // The user may have asked from further down the page.
                 tx.scroll_into_view(&focus_key);
+            } else if matches!(
+                focus_key.as_str(),
+                super::MASTER_INPUT_KEY | "master-sheet-reply-input" | "composer-input"
+            ) {
+                tx.focus_when_shown(&focus_key, false);
             } else {
                 tx.focus(&focus_key, false);
             }
@@ -485,7 +491,7 @@ impl AppState {
             self.pending_focus_composer_passes =
                 self.pending_focus_composer_passes.saturating_sub(1);
             self.composer.focused = true;
-            tx.focus("composer-input", false);
+            tx.focus_when_shown("composer-input", false);
             dirty = true;
         }
         dirty
@@ -873,6 +879,7 @@ impl AppState {
 
     pub(super) fn current_nav_entry(&self) -> Option<NavEntry> {
         match self.active_tab {
+            WorkspaceTab::Master => Some(NavEntry::Master),
             WorkspaceTab::PullRequests => Some(NavEntry::PullRequests),
             WorkspaceTab::Automations => Some(NavEntry::Automations),
             WorkspaceTab::Usage => Some(NavEntry::Usage),
@@ -885,6 +892,7 @@ impl AppState {
 
     pub(super) fn is_nav_entry_valid(&self, entry: &NavEntry) -> bool {
         match entry {
+            NavEntry::Master => true,
             NavEntry::Thread(tid) => {
                 self.all_threads_iter()
                     .any(|t| t.id == *tid && t.deleted_at.is_none())
@@ -949,6 +957,7 @@ impl AppState {
     pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) {
         self.nav_suppress_record = true;
         match entry {
+            NavEntry::Master => self.switch_tab(WorkspaceTab::Master),
             NavEntry::Thread(tid) => {
                 if self.thread_by_id(&tid).is_none()
                     && let Some(env_id) =
@@ -3175,6 +3184,63 @@ impl AppState {
 
     /// Navigates to a parsed T3 Code thread link (`t3-thread://v1/...`, `t3-thread://v2/...`, or
     /// hosted `/threads/{env}/{thread}`), matching Electron's `MarkdownThreadLink` behavior.
+    /// Opens a clickable `t3-context://v1/thread/...` pill from a sent user message, stacking it
+    /// as a Slide-Over Sheet when in HQ or navigating directly when in normal chat. Also recovers
+    /// legacy sanitized `thread_<clean_id>` references (where colons became `-`) cleanly.
+    pub fn open_user_thread_ref(
+        &mut self,
+        environment_id: Option<String>,
+        thread_id: String,
+        label: &str,
+        alt_open: bool,
+    ) {
+        let sanitize = |raw: &str| -> String {
+            raw.chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                        ch
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        };
+        let mut resolved_env = environment_id;
+        let mut resolved_tid = thread_id;
+        let check_env = resolved_env
+            .clone()
+            .unwrap_or_else(|| crate::app::master_feed::norm_env_id(&self.environment.environment_id));
+        if self.thread_in_env(&check_env, &resolved_tid).is_none() {
+            let clean_target = sanitize(&resolved_tid);
+            if let Some(found) = self
+                .threads_in_env(&check_env)
+                .iter()
+                .find(|t| sanitize(&t.id) == clean_target)
+                .or_else(|| {
+                    let trimmed = label.trim();
+                    (!trimmed.is_empty()).then(|| {
+                        self.threads_in_env(&check_env)
+                            .iter()
+                            .find(|t| crate::protocol::single_line_title(&t.title) == trimmed)
+                    })?
+                })
+            {
+                resolved_tid = found.id.clone();
+                if resolved_env.is_none() {
+                    resolved_env = Some(check_env);
+                }
+            }
+        }
+        self.open_thread_link(
+            crate::protocol::ParsedThreadLink {
+                environment_id: resolved_env,
+                thread_id: resolved_tid,
+                hosted: false,
+            },
+            alt_open,
+        );
+    }
+
     pub fn open_thread_link(&mut self, link: crate::protocol::ParsedThreadLink, alt_open: bool) {
         let candidates = link.candidates();
         if self.is_same_env_link(link.environment_id.as_deref()) {
@@ -3183,11 +3249,27 @@ impl AppState {
                 .find(|cid| self.resolve_local_thread_link(None, cid).is_some())
                 .cloned()
                 .unwrap_or_else(|| candidates[0].clone());
+            // When clicking a thread link inside Master Control Center (or inside an open
+            // Slide-Over Sheet), stack it right on top as the next slide-over layer instead of
+            // tearing away from Master (`⌥`-click still jumps to full Chat tab).
+            if self.is_master_page_active() && !alt_open && self.thread_by_id(&resolved).is_some() {
+                let env = crate::app::master_feed::norm_env_id(&self.environment.environment_id);
+                self.push_master_sheet_thread(env, resolved);
+                return;
+            }
             self.open_resolved_thread_in_current_env(resolved, alt_open);
             return;
         }
         let target_env = link.environment_id.as_deref().unwrap_or_default();
         let target_tid = candidates[0].clone();
+        if self.is_master_page_active()
+            && !alt_open
+            && !target_env.is_empty()
+            && self.thread_in_env(target_env, &target_tid).is_some()
+        {
+            self.push_master_sheet_thread(target_env.to_owned(), target_tid);
+            return;
+        }
         if !target_env.is_empty() && self.focus_environment(target_env, Some(target_tid.clone())) {
             return;
         }
@@ -4045,6 +4127,18 @@ impl AppState {
             self.sidebar_hovered_thread = None;
             self.clear_sidebar_drag();
         }
+        if tab != WorkspaceTab::Master {
+            self.master.input.focused = false;
+            if matches!(
+                self.pending_focus_key.as_deref(),
+                Some(super::MASTER_INPUT_KEY | "master-sheet-reply-input")
+            ) {
+                self.pending_focus_key = None;
+            }
+            for layer in &mut self.master_feed.sheet_stack {
+                layer.reply_input.focused = false;
+            }
+        }
         if tab != WorkspaceTab::PullRequests {
             self.pr_search_query.focused = false;
             self.pr_reply.focused = false;
@@ -4055,7 +4149,23 @@ impl AppState {
             self.record_nav_transition(prev_nav, next_nav);
         }
         match tab {
+            WorkspaceTab::Master => {
+                // Single active Master surface invariant: entering full Master closes the
+                // companion chatbox and docks any open HUD.
+                self.master.open = false;
+                self.master.mention_open = false;
+                self.master.switch_menu_open = false;
+                self.close_master_popout();
+                self.ensure_master_subscribed();
+                self.prefetch_recent_master_previews();
+                self.sync_top_master_sheet_native_thread();
+                self.master.pending_scroll_bottom = true;
+                self.sync_dock_badge();
+            }
             WorkspaceTab::Chat => {
+                if let Some(tid) = self.selected_thread.clone() {
+                    self.mark_thread_opened(&tid);
+                }
                 self.request_focus_composer();
             }
             WorkspaceTab::Diff | WorkspaceTab::Files => {}
@@ -5578,12 +5688,23 @@ impl AppState {
 
     pub fn toggle_thread_workspace_card(&mut self) {
         self.clear_active_tooltip();
+        let in_sheet = self.is_master_focused_thread_chat_sheet_open();
         if self.thread_card_fits.get() {
-            self.thread_workspace_card_open = !self.thread_workspace_card_open;
+            if in_sheet {
+                self.master_feed.sheet_details_open = !self.master_feed.sheet_details_open;
+                self.master_feed.bump();
+            } else {
+                self.thread_workspace_card_open = !self.thread_workspace_card_open;
+            }
             self.thread_card_popover = false;
         } else {
             self.thread_card_popover = !self.thread_card_popover;
-            self.thread_workspace_card_open = self.thread_card_popover;
+            if in_sheet {
+                self.master_feed.sheet_details_open = self.thread_card_popover;
+                self.master_feed.bump();
+            } else {
+                self.thread_workspace_card_open = self.thread_card_popover;
+            }
         }
         if self.thread_card_shown() {
             if self.diff_dirty {
@@ -5598,7 +5719,11 @@ impl AppState {
 
     pub fn thread_card_shown(&self) -> bool {
         if self.thread_card_fits.get() {
-            self.thread_workspace_card_open
+            if self.is_master_focused_thread_chat_sheet_open() {
+                self.master_feed.sheet_details_open
+            } else {
+                self.thread_workspace_card_open
+            }
         } else {
             self.thread_card_popover
         }
@@ -5753,11 +5878,14 @@ impl AppState {
 
     /// Whether a field that filters branches is on screen and typed in.
     pub(super) fn is_filtering_branches(&self) -> bool {
-        self.active_tab == WorkspaceTab::Chat
+        let on_chat =
+            self.active_tab == WorkspaceTab::Chat || self.is_master_focused_thread_chat_sheet_open();
+        on_chat
             && ((self.branch_filter.focused
                 && self.thread_card_menu == Some(ThreadCardMenu::Branch)
                 && self.thread_card_shown())
-                || (self.details_branch_filter.focused
+                || (self.active_tab == WorkspaceTab::Chat
+                    && self.details_branch_filter.focused
                     && self.is_right_panel_open()
                     && matches!(
                         self.active_right_panel_surface().map(|surface| &surface.kind),

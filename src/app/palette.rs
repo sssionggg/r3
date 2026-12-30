@@ -203,7 +203,7 @@ impl AppState {
         }
         let selected = |edit: &TextEdit| edit.focused && edit.anchor != edit.focus;
         if selected(&self.composer)
-            || (self.is_master_chatbox_visible() && selected(&self.master.input))
+            || (self.is_master_surface_visible() && selected(&self.master.input))
             || self.side_chat_composers.values().any(selected)
         {
             return false;
@@ -531,6 +531,7 @@ impl AppState {
         self.new_task.close_menus();
         self.master.mention_open = false;
         self.master.switch_menu_open = false;
+        self.thread_card_menu = None;
         self.resume_workspace_focus();
     }
 
@@ -573,14 +574,14 @@ impl AppState {
                 "Register a workspace folder on the connected server", None, OpenModal(ActiveModal::AddProject)),
         ]);
 
-        // Master Thread orchestrator actions
-        b.push_group("Master", &[
-            cmd("cmd-master-toggle", "Ask Master / Toggle Master chatbox",
-                "Open or minimize the floating Master Thread chatbox", Some("⌘."), ToggleMasterChatbox),
-            cmd("cmd-master-popout", "Float Master in separate window",
-                "Pop out Master Thread into a live-synced floating HUD window", None, PopOutMasterThread),
-            cmd("cmd-master-fresh", "Start fresh Master thread",
-                "Start a fresh Master Thread on your next message", None, StartFreshMasterThread),
+        // Hub orchestrator actions
+        b.push_group("Hub", &[
+            cmd("cmd-master-toggle", "Ask Hub / Toggle Hub chatbox",
+                "Open or minimize the floating Hub chatbox", Some("⌘."), ToggleMasterChatbox),
+            cmd("cmd-master-popout", "Float Hub in separate window",
+                "Pop out Hub into a live-synced floating HUD window", None, PopOutMasterThread),
+            cmd("cmd-master-fresh", "Start fresh Hub thread",
+                "Start a fresh Hub thread on your next message", None, StartFreshMasterThread),
         ]);
 
         // Active thread actions (Electron CommandPalette parity)
@@ -1912,6 +1913,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.new_task.menu_open()
             || s.master.mention_open
             || s.master.switch_menu_open
+            || s.thread_card_menu.is_some()
             || s.renaming_thread.is_some()
             || s.renaming_group.is_some()
         {
@@ -1920,7 +1922,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 || s.is_master_model_picker_open();
             s.side_chat_model_picker_thread = None;
             s.close_modals();
-            if master_popover_was_open && s.is_master_chatbox_visible() {
+            if master_popover_was_open && s.is_master_surface_visible() {
                 s.master.input.focused = true;
                 s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
             } else if tx.focused().is_none()
@@ -1931,6 +1933,60 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             s.apply_pending_layout_effects(tx);
             return true;
+        }
+        if s.is_master_page_active() {
+            if s.master_feed.pr_picker.is_some() {
+                s.master_feed.close_pr_picker();
+                return true;
+            }
+            if s.master_feed.working_popover_open {
+                s.master_feed.working_popover_open = false;
+                s.master_feed.bump();
+                return true;
+            }
+            if s.active_modal == ActiveModal::None && !s.master_feed.sheet_stack.is_empty() {
+                if s.is_master_focused_thread_chat_sheet_open()
+                    && s.detect_composer_trigger().is_some()
+                {
+                    s.dismiss_composer_menu();
+                    return true;
+                }
+                if s.thread_card_popover && !s.thread_card_fits.get() {
+                    s.close_thread_card_popover();
+                    return true;
+                }
+                if s.speech_listening && !s.dictating_master() {
+                    s.stop_dictation();
+                    return true;
+                }
+                if s.pop_master_sheet() {
+                    s.apply_pending_layout_effects(tx);
+                    return true;
+                }
+            }
+            if s.detect_master_trigger().is_some() {
+                s.dismiss_master_menu();
+                return true;
+            }
+            if s.speech_listening && s.dictating_master() {
+                s.stop_dictation();
+                return true;
+            }
+            if !matches!(s.master_feed.composer_mode, super::MasterComposerMode::Master) {
+                s.reset_master_composer_mode();
+                return true;
+            }
+            if s.esc_stop_target().is_none() {
+                if s.master.input.focused && s.master.input.text.is_empty() {
+                    s.master.input.focused = false;
+                    tx.blur();
+                    return true;
+                }
+                if s.master_feed.focused_row_key.take().is_some() {
+                    s.master_feed.bump();
+                    return true;
+                }
+            }
         }
         if s.is_master_chatbox_visible() {
             if s.detect_master_trigger().is_some() {
@@ -2002,7 +2058,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if cfg!(target_os = "macos")
-            && (s.is_chat_composer_on_screen() || s.is_master_chatbox_visible())
+            && (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
             && s.can("orchestration:operate")
             && !tx.key_repeat()
         {
@@ -2132,7 +2188,19 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !s.is_terminal_focused() {
         if !tx.key_repeat() {
-            s.toggle_master_chatbox();
+            s.open_master_home(tx);
+        }
+        return true;
+    }
+    if ev.is_command('n')
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && s.is_master_page_active()
+        && !s.is_terminal_focused()
+    {
+        if !tx.key_repeat() {
+            s.enter_master_new_work_mode();
             s.apply_pending_layout_effects(tx);
         }
         return true;
@@ -2476,7 +2544,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.diff_find.query.focused
             || s.is_typing_diff_note()
             || s.custom.is_typing()
-            || (s.is_master_chatbox_visible() && s.master.input.focused)
+            || (s.is_master_surface_visible() && s.master.input.focused)
             || s.side_chat_composers.values().any(|e| e.focused)
             || s.citation_editor.is_some()
             || s.editing_queued_run.is_some();
@@ -2576,6 +2644,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => {}
         }
+    }
+    // Master Control Center single-key triage (`j`/`k`/`Down`/`Up` peek, `r` reply, `e` settle, `Enter` open).
+    if s.handle_master_triage_key(ev, tx) {
+        return true;
     }
     // Pending composer question digit shortcuts (`1`-`9` when unfocused, `⌥1`-`⌥9` anywhere).
     if !s.is_any_text_input_focused() && s.handle_pending_question_shortcut(ev, tx, false) {

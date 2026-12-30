@@ -13,6 +13,7 @@ fn color(kind: AttentionKind, k: &Kit) -> Color {
     match kind {
         AttentionKind::Failed => k.c.danger.fg,
         AttentionKind::Approval | AttentionKind::Unloaded => k.c.warning.fg,
+        AttentionKind::PlanReady => k.c.text_accent,
         _ => k.c.info.fg,
     }
 }
@@ -64,6 +65,7 @@ fn item_row(s: &AppState, item: &AttentionItem, k: &Kit) -> El {
     let jump = item.clone();
     let there = match item.kind {
         AttentionKind::Workflow => "Open automations",
+        AttentionKind::PlanReady => "Review plan",
         AttentionKind::Unloaded | AttentionKind::Failed => "Open thread",
         _ => "Jump to thread",
     };

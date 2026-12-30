@@ -872,6 +872,7 @@ impl AppState {
             Command::ToggleDetails => self.toggle_thread_workspace_card(),
             Command::ToggleTheme => self.toggle_theme(),
             Command::Page(name) => match name.as_str() {
+                "master" => self.switch_tab(WorkspaceTab::Master),
                 "threads" => self.switch_tab(WorkspaceTab::Chat),
                 "pull-requests" => self.switch_tab(WorkspaceTab::PullRequests),
                 "automations" => self.switch_tab(WorkspaceTab::Automations),

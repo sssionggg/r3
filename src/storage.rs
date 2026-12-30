@@ -529,6 +529,13 @@ pub struct PersistedState {
     /// Designated Master Thread ID per server environment (`environment_id` -> `thread_id`).
     #[serde(default)]
     pub master_threads: HashMap<String, String>,
+    /// Pinned Home Master environment ID across multi-server setups so focusing another server
+    /// does not swap the user's Master conversation.
+    #[serde(default)]
+    pub primary_master_env_id: Option<String>,
+    /// Whether r3 opens directly on the Master Control Center (`⌘0`) on startup.
+    #[serde(default = "default_true")]
+    pub master_home_mode: bool,
     /// User-resized width and height `(w, h)` for the floating Master chatbox.
     #[serde(default)]
     pub master_chatbox_size: Option<(f32, f32)>,
@@ -596,6 +603,8 @@ impl Default for PersistedState {
             excluded_sidebar_environments: Vec::new(),
             catalog_migration_version: 0,
             master_threads: HashMap::new(),
+            primary_master_env_id: None,
+            master_home_mode: true,
             master_chatbox_size: None,
         }
     }
@@ -798,7 +807,7 @@ fn config_root() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
 }
 
-fn app_file_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn app_file_path(name: &str) -> Option<PathBuf> {
     Some(config_root()?.join("r3").join(name))
 }
 
@@ -806,7 +815,7 @@ fn legacy_app_file_path(name: &str) -> Option<PathBuf> {
     Some(config_root()?.join("t3-desktop-rune").join(name))
 }
 
-fn load_json_from<T: DeserializeOwned>(path: &Path) -> Option<T> {
+pub(crate) fn load_json_from<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1170,7 +1179,12 @@ pub fn clear_warm_cache() {
     *cached_server_config_mem()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
-    for name in ["recap-activity.json", "warm-cache.json", "thread-pages.json"] {
+    for name in [
+        "recap-activity.json",
+        "master-stream.json",
+        "warm-cache.json",
+        "thread-pages.json",
+    ] {
         if let Some(path) = app_file_path(name) {
             let _ = fs::remove_file(path);
         }
@@ -1245,6 +1259,7 @@ pub fn clear_warm_cache_for_env(env_id: &str) {
     {
         let _ = write_private_atomic(&path, &bytes);
     }
+    crate::app::master_feed::forget_master_stream_env_on_disk(env_id);
 }
 
 #[cfg(unix)]
@@ -1902,6 +1917,8 @@ mod tests {
             excluded_sidebar_environments: Vec::new(),
             catalog_migration_version: 0,
             master_threads: HashMap::from([("env-1".to_owned(), "thr-master-1".to_owned())]),
+            primary_master_env_id: Some("env-1".to_owned()),
+            master_home_mode: true,
             master_chatbox_size: Some((460.0, 580.0)),
         };
 

@@ -2024,6 +2024,9 @@ pub struct ThreadShell {
     /// The latest run answers a line of background output, such as a monitor's.
     #[serde(default)]
     pub latest_run_background_wake: Option<bool>,
+    /// Whether this thread currently has an unimplemented proposed plan waiting on the user.
+    #[serde(default)]
+    pub has_actionable_proposed_plan: Option<bool>,
     /// Active server-side title generation request, while the title is being generated.
     #[serde(default)]
     pub title_regeneration: Option<Box<ThreadTitleRegeneration>>,
@@ -2057,6 +2060,10 @@ impl ThreadShell {
         self.pending_background_tasks
             .iter()
             .any(|task| task.needs_user_action == Some(true))
+    }
+
+    pub fn has_actionable_plan(&self) -> bool {
+        self.has_actionable_proposed_plan == Some(true)
     }
 
     pub fn effective_runtime_status(&self) -> &str {
@@ -2618,6 +2625,7 @@ impl ThreadShell {
             opt_bool "latestRunPermissionDenied" => latest_run_permission_denied,
             opt_bool "latestRunStopRequested" => latest_run_stop_requested,
             opt_bool "latestRunBackgroundWake" => latest_run_background_wake,
+            opt_bool "hasActionableProposedPlan" => has_actionable_proposed_plan,
             opt_str "latestRunRequestedAt" => latest_run_requested_at,
             opt_str "latestRunStartedAt" => latest_run_started_at,
             opt_str "latestRunCompletedAt" => latest_run_completed_at,

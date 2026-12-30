@@ -626,6 +626,7 @@ pub fn chat_column_w() -> f32 {
 
 pub fn page_name(s: &AppState) -> &'static str {
     match s.active_tab {
+        WorkspaceTab::Master => "master",
         WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => "threads",
         WorkspaceTab::PullRequests => "pull-requests",
         WorkspaceTab::Automations => "automations",
