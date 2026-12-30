@@ -3189,7 +3189,15 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                     .hover_fill(c.layer_03)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_thread_with_prefill(tid.clone(), None, tx);
+                        if s.is_master_page_active() {
+                            let env = crate::app::master_feed::norm_env_id(
+                                &s.environment.environment_id,
+                            );
+                            s.push_master_sheet_thread(env, tid.clone());
+                            s.focus_active_master_composer_in_window(tx);
+                        } else {
+                            s.open_thread_with_prefill(tid.clone(), None, tx);
+                        }
                     })
                     .child(status_dot(dot_col))
                     .child(

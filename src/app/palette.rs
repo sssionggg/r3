@@ -1960,7 +1960,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     return true;
                 }
                 if s.pop_master_sheet() {
-                    s.apply_pending_layout_effects(tx);
+                    s.focus_active_master_composer_in_window(tx);
                     return true;
                 }
             }
