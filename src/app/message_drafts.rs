@@ -195,6 +195,18 @@ impl AppState {
     }
 
     /// Finds an attachment by its upload, wherever its draft waits.
+    pub fn draft_attachment(&self, local_id: &str) -> Option<&ComposerAttachment> {
+        self.composer_attachments
+            .iter()
+            .chain(self.master.attachments.iter())
+            .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
+            .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
+            .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
+            .chain(self.composer_drafts.values().flat_map(|c| &c.attachments))
+            .find(|a| a.local_id == local_id)
+    }
+
+    /// Finds an attachment by its upload, wherever its draft waits.
     pub(super) fn draft_attachment_mut(
         &mut self,
         local_id: &str,

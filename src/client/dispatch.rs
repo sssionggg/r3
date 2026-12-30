@@ -38,8 +38,8 @@ use crate::protocol::{
 use crate::storage::save_cached_server_config;
 
 use super::http::{
-    apply_http_auth, build_fresh_http_agent, fetch_shell, fetch_thread, now_epoch_ms,
-    read_http_error,
+    apply_http_auth, build_fresh_http_agent, build_fresh_upload_agent, fetch_shell, fetch_thread,
+    now_epoch_ms, read_http_error,
 };
 use super::outbox::SendFailure;
 use super::worker::load_and_subscribe_thread;
@@ -994,6 +994,53 @@ pub(super) fn fetch_asset_bytes(
                     }
                 };
                 last_err = read_http_error(err);
+                if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Uploads attachment bytes to a signed `/api/attachments/upload/<token>` endpoint.
+///
+/// Uses a fresh non-pooled agent with upload-sized write/read timeouts on every attempt: `ureq`
+/// 2.x never retries a non-empty `POST` on a stale pooled keep-alive socket, and upstream
+/// `storeAttachmentUpload` is idempotent for identical bytes (same size + SHA-256 returns `204`).
+/// Auth headers (including single-use DPoP proofs) are freshly signed on every attempt.
+pub(super) fn upload_attachment_bytes(
+    auth: &super::SessionAuth,
+    upload_url: &str,
+    mime_type: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    const MAX_ATTEMPTS: usize = 3;
+    const RETRY_BACKOFF_MS: u64 = 250;
+
+    let content_length = bytes.len().to_string();
+    let mut last_err = String::new();
+    for attempt in 0..MAX_ATTEMPTS {
+        if attempt >= 2 {
+            thread::sleep(Duration::from_millis(RETRY_BACKOFF_MS));
+        }
+        let fresh_agent = build_fresh_upload_agent(8, 60, 120);
+        let req = fresh_agent
+            .post(upload_url)
+            .set("Content-Type", mime_type)
+            .set("Content-Length", &content_length);
+        let authed = apply_http_auth(req, "POST", upload_url, auth).map_err(|e| e.message())?;
+        match authed.send_bytes(bytes) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                let retryable = match &err {
+                    ureq::Error::Transport(_) => true,
+                    ureq::Error::Status(code, _) => {
+                        matches!(*code, 408 | 429 | 500 | 502 | 503 | 504 | 520..=526 | 530)
+                    }
+                };
+                last_err = redact_sensitive_text(&read_http_error(err));
                 if retryable && attempt + 1 < MAX_ATTEMPTS {
                     continue;
                 }
@@ -2073,20 +2120,11 @@ pub(super) fn handle_rpc_success(
                 return;
             }
             let upload_url = format!("{}{}", session.base_url.trim_end_matches('/'), relative_url);
-            let agent = session.agent.clone();
             let auth = session.auth.clone();
             let sink = sink.clone();
             thread::spawn(move || {
-                let req = agent
-                    .post(&upload_url)
-                    .set("Content-Type", &mime_type)
-                    .set("Content-Length", &bytes.len().to_string());
-                let res = match apply_http_auth(req, "POST", &upload_url, &auth) {
-                    Ok(authed) => authed.send_bytes(&bytes).map_err(read_http_error),
-                    Err(err) => Err(err.message()),
-                };
-                match res {
-                    Ok(_) => sink.emit(ClientEvent::AttachmentUploadReady {
+                match upload_attachment_bytes(&auth, &upload_url, &mime_type, &bytes) {
+                    Ok(()) => sink.emit(ClientEvent::AttachmentUploadReady {
                         local_id,
                         attachment_id,
                     }),

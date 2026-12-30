@@ -29,7 +29,7 @@ use crate::protocol::{
 use crate::ui::line_notes::note_chip;
 use crate::ui::theme::{
     Button, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_COMPOSE, ICON_FILE,
-    ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_SEND,
+    ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_REFRESH, ICON_SEND,
     CONTROL_H_TOOLBAR, ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP, ICON_ZAP,
     SCROLL_FADE, TabStop as _, close_icon_btn, elevate_raised, group_label, h_rule, icon_tile, icon_tooltip,
     is_dark, loading_spinner, meta_font, meta_medium_font, provider_badge_mark, selection_fill,
@@ -368,15 +368,33 @@ fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32
     REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
 }
 
+fn short_attachment_error(err: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let collapsed = crate::protocol::collapse_whitespace(err);
+    if collapsed.is_empty() {
+        return "Upload failed".to_owned();
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
 pub(crate) fn render_attachment_chip(
     att: &ComposerAttachment, can_operate: bool, popout: Option<&str>, k: &Kit,
 ) -> El {
     let c = &k.c;
     let is_uploading = matches!(att.status, ComposerAttachmentStatus::Uploading);
-    let is_failed = matches!(att.status, ComposerAttachmentStatus::Failed(_));
+    let is_waiting = matches!(att.status, ComposerAttachmentStatus::Waiting);
+    let failed_err = att.failed_error();
+    let is_failed = failed_err.is_some();
+    let can_retry = can_operate && att.can_retry_upload();
     let border_color = if is_failed {
         c.danger.fg.alpha(0.65)
-    } else if is_uploading {
+    } else if is_uploading || is_waiting {
         c.bg_accent.alpha(0.55)
     } else {
         c.border_weak
@@ -391,6 +409,38 @@ pub(crate) fn render_attachment_chip(
         let open_name = att.name.clone();
         let ctx_id = att.local_id.clone();
         let ctx_name = att.name.clone();
+        let thumb_key = format!("att-thumb/{}", att.local_id);
+        let thumb = el()
+            .role("button")
+            .label(format!("Expand {}", att.name))
+            .size(64.0, 64.0)
+            .radius(9.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| {
+                s.open_image_lightbox(&open_id, &open_name);
+            })
+            .on_secondary_press(move |s: &mut AppState, at, tx| {
+                crate::ui::native_menus::open_image_context_menu(
+                    s,
+                    ctx_id.clone(),
+                    ctx_name.clone(),
+                    false,
+                    at,
+                    tx,
+                );
+            })
+            .pixels_fit(img.pixels(), SurfaceFit::Fill);
+        let thumb = if let Some(err) = failed_err {
+            icon_tooltip(
+                thumb,
+                thumb_key,
+                format!("Upload failed: {}", short_attachment_error(err)),
+                None,
+                Placement::Top,
+            )
+        } else {
+            thumb.key(thumb_key)
+        };
         let mut tile = col()
             .key(format!("att-chip/{}", att.local_id))
             .size(64.0, 64.0)
@@ -398,43 +448,63 @@ pub(crate) fn render_attachment_chip(
             .fill(c.layer_02)
             .border(1.0, border_color)
             .clip_rounded(10.0)
-            .child(
-                el().key(format!("att-thumb/{}", att.local_id))
-                    .role("button")
-                    .label(format!("Expand {}", att.name))
-                    .size(64.0, 64.0)
-                    .radius(9.0)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState| {
-                        s.open_image_lightbox(&open_id, &open_name);
-                    })
-                    .on_secondary_press(move |s: &mut AppState, at, tx| {
-                        crate::ui::native_menus::open_image_context_menu(
-                            s,
-                            ctx_id.clone(),
-                            ctx_name.clone(),
-                            false,
-                            at,
-                            tx,
-                        );
-                    })
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
-            );
+            .child(thumb);
 
-        if is_uploading || is_failed {
-            let status_label = if is_failed { "Failed" } else { "Sending" };
-            let status_color = if is_failed { c.danger.fg } else { Color::WHITE };
+        if let Some(err) = failed_err {
+            let short = short_attachment_error(err);
+            let bar = if can_retry {
+                let retry_id = att.local_id.clone();
+                icon_tooltip(
+                    row()
+                        .role("button")
+                        .label(format!("Retry upload for {}", att.name))
+                        .tab_stop(k)
+                        .absolute(0.0, 44.0)
+                        .size(64.0, 20.0)
+                        .gap(3.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .fill(Color::BLACK.alpha(0.76))
+                        .hover_fill(Color::BLACK.alpha(0.92))
+                        .on_press(move |s: &mut AppState| {
+                            s.retry_attachment_upload(&retry_id);
+                        })
+                        .child(icon(&ICON_REFRESH, 9.5).color(c.danger.fg))
+                        .child(text("Retry").font(k.ty.small).color(c.danger.fg)),
+                    format!("att-retry/{}", att.local_id),
+                    format!("Upload failed: {short} · Click to retry"),
+                    None,
+                    Placement::Top,
+                )
+            } else {
+                icon_tooltip(
+                    row()
+                        .absolute(0.0, 44.0)
+                        .size(64.0, 20.0)
+                        .center()
+                        .fill(Color::BLACK.alpha(0.68))
+                        .child(text("Failed").font(k.ty.small).color(c.danger.fg)),
+                    format!("att-failed/{}", att.local_id),
+                    format!("Upload failed: {short}"),
+                    None,
+                    Placement::Top,
+                )
+            };
+            tile = tile.child(bar);
+        } else if is_uploading || is_waiting {
+            let status_label = if is_uploading { "Sending" } else { "Waiting" };
+            let status_color = if is_uploading {
+                Color::WHITE
+            } else {
+                Color::WHITE.alpha(0.85)
+            };
             tile = tile.child(
                 row()
                     .absolute(0.0, 44.0)
                     .size(64.0, 20.0)
                     .center()
                     .fill(Color::BLACK.alpha(0.68))
-                    .child(
-                        text(status_label)
-                            .font(k.ty.small)
-                            .color(status_color),
-                    ),
+                    .child(text(status_label).font(k.ty.small).color(status_color)),
             );
         }
 
@@ -522,15 +592,42 @@ pub(crate) fn render_attachment_chip(
     if is_uploading {
         chip = chip.child(loading_spinner(11.0, c.bg_accent));
     }
-    chip = chip.child(
-        text(meta_text).font(k.ty.small).color(if is_failed {
-            c.danger.fg
-        } else if is_uploading {
-            c.bg_accent
-        } else {
-            c.text_faint
-        }),
-    );
+    let meta = text(meta_text).font(k.ty.small).color(if is_failed {
+        c.danger.fg
+    } else if is_uploading || is_waiting {
+        c.bg_accent
+    } else {
+        c.text_faint
+    });
+    chip = chip.child(if let Some(err) = failed_err {
+        icon_tooltip(
+            meta,
+            format!("att-failed/{}", att.local_id),
+            format!("Upload failed: {}", short_attachment_error(err)),
+            None,
+            Placement::Top,
+        )
+    } else {
+        meta
+    });
+
+    if can_retry && let Some(err) = failed_err {
+        let retry_id = att.local_id.clone();
+        chip = chip.child(icon_tooltip(
+            IconButton::new(&ICON_REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Retry upload for {}", att.name))
+                .on_press(move |s: &mut AppState| {
+                    s.retry_attachment_upload(&retry_id);
+                })
+                .build(k),
+            format!("att-retry/{}", att.local_id),
+            format!("Retry upload ({})", short_attachment_error(err)),
+            None,
+            Placement::Top,
+        ));
+    }
 
     if can_operate {
         let local_id = att.local_id.clone();
@@ -1153,6 +1250,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         && s.composer_citations.is_empty()
         && s.composer_line_notes.is_empty();
     let has_uploading = s.has_uploading_attachments();
+    let has_failed = s.has_failed_attachments();
     let can_esc_stop = s.can_esc_stop();
     let runtime_mode = active
         .map(|t| t.runtime_mode.as_str())
@@ -1176,6 +1274,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         can_send.hash(&mut vh);
         stop_only.hash(&mut vh);
         has_uploading.hash(&mut vh);
+        has_failed.hash(&mut vh);
         can_esc_stop.hash(&mut vh);
         plan_mode.hash(&mut vh);
         runtime_mode.hash(&mut vh);
@@ -1199,6 +1298,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             (&ICON_STOP, "Stop generation")
         } else if has_uploading {
             (&ICON_SEND, "Waiting for attachments to upload")
+        } else if has_failed {
+            (&ICON_SEND, "Retry or remove failed attachments before sending")
         } else if editing {
             (&ICON_CHECK, "Save queued message")
         } else if is_busy {

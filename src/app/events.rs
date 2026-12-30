@@ -870,7 +870,7 @@ impl AppState {
                     }
                 }
                 self.restore_drafts();
-                self.upload_restored_files();
+                let _ = self.upload_pending_attachments(same_environment);
                 self.hydrate_cached_thread_pages(&descriptor.environment_id);
                 self.detach_terminal();
                 if same_environment {
@@ -1314,7 +1314,7 @@ impl AppState {
                     self.reattach_terminal();
                     self.load_visible_workspace();
                     self.reload_after_reconnect();
-                    self.upload_restored_files();
+                    let retried_failed_uploads = self.upload_pending_attachments(true);
                     self.reload_item_details();
                     self.resume_open_issue();
                     self.pr_follow.clear_linked_reads();
@@ -1324,6 +1324,14 @@ impl AppState {
                     }
                     if !self.thread_search_pending {
                         self.retry_sidebar_search();
+                    }
+                    if retried_failed_uploads
+                        && self
+                            .error_banner
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("Attachment upload failed"))
+                    {
+                        self.clear_error_banner();
                     }
                 } else {
                     self.forget_requests_in_flight();
@@ -3122,6 +3130,10 @@ impl AppState {
                     return;
                 };
                 att.status = ComposerAttachmentStatus::Ready(attachment_id.clone());
+                if !att.is_image() {
+                    att.raw_bytes = None;
+                }
+                self.hide_attachment_tooltips(&local_id);
                 if local_id.starts_with("annotated-") {
                     self.set_notice_banner("Saved annotated screenshot");
                 }

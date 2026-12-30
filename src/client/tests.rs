@@ -3162,3 +3162,109 @@ fn thread_history_page_retries_stale_socket_reset_and_mid_body_drop() {
     );
     let _ = server_fail.join();
 }
+
+#[test]
+fn attachment_upload_retries_dropped_and_5xx_connections_and_redacts_upload_token() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let payload = b"\x89PNG\r\n\x1a\nfake-screenshot-bytes".to_vec();
+    let expected_payload = payload.clone();
+
+    // 1. Attempt 0 drops the connection with no response, attempt 1 returns HTTP 503, and
+    //    attempt 2 receives the full PNG body and returns 204 No Content.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test upload listener");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let n = hits_server.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let header_end = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(k) => {
+                        req_buf.extend_from_slice(&chunk[..k]);
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    }
+                }
+            };
+            match n {
+                0 => {
+                    drop(stream);
+                }
+                1 => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nUnavailable",
+                    );
+                }
+                _ => {
+                    let start = header_end.expect("HTTP request headers");
+                    let headers = String::from_utf8_lossy(&req_buf[..start]).to_ascii_lowercase();
+                    assert!(headers.starts_with("post /api/attachments/upload/"), "{headers}");
+                    assert!(headers.contains("content-type: image/png\r\n"), "{headers}");
+                    let need = start + expected_payload.len();
+                    while req_buf.len() < need {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => req_buf.extend_from_slice(&chunk[..k]),
+                        }
+                    }
+                    assert_eq!(&req_buf[start..], expected_payload.as_slice());
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+                }
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.uploadSig123");
+    super::dispatch::upload_attachment_bytes(&SessionAuth::None, &url, "image/png", &payload)
+        .expect("attachment upload must recover from dropped socket and transient 503");
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    let _ = server.join();
+
+    // 2. Non-retryable HTTP 400 fails immediately without retrying and never leaks the upload token.
+    let listener_400 = TcpListener::bind("127.0.0.1:0").expect("bind 400 listener");
+    let addr_400 = listener_400.local_addr().expect("400 addr");
+    let hits_400 = Arc::new(AtomicUsize::new(0));
+    let hits_400_srv = Arc::clone(&hits_400);
+    let server_400 = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener_400.accept() {
+            hits_400_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.read(&mut req_buf);
+            let body = b"Rejected /api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.secretUploadSig";
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    let url_400 =
+        format!("http://{addr_400}/api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.secretUploadSig");
+    let err = super::dispatch::upload_attachment_bytes(
+        &SessionAuth::None,
+        &url_400,
+        "image/png",
+        &payload,
+    )
+    .expect_err("400 must fail");
+    assert_eq!(hits_400.load(Ordering::SeqCst), 1, "400 must not be retried");
+    assert!(err.contains("HTTP 400"), "expected HTTP 400 status, got: {err}");
+    assert!(!err.contains("eyJ2ZXJzaW9u"), "signed upload token leaked: {err}");
+    assert!(!err.contains("secretUploadSig"), "signed upload signature leaked: {err}");
+    let _ = server_400.join();
+}

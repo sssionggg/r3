@@ -196,12 +196,23 @@ pub(super) fn build_http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent
 /// Builds a non-redirecting, non-pooling HTTP agent for fresh connections (avoiding `ureq` 2.x's
 /// stale pooled-socket `server_closed()?` failure after idle keep-alive timeouts or LAN resets).
 pub(super) fn build_fresh_http_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
+    build_fresh_upload_agent(connect_secs, 10, read_secs)
+}
+
+/// Builds a non-redirecting, non-pooling HTTP agent with explicit write/read timeouts for
+/// streaming uploads (where `ureq` 2.x never retries a non-empty `POST` on a recycled socket and
+/// a slow remote/relay link can outlast the default 10s write / 30s read timeouts).
+pub(super) fn build_fresh_upload_agent(
+    connect_secs: u64,
+    write_secs: u64,
+    read_secs: u64,
+) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
         .max_idle_connections(0)
         .timeout_connect(Duration::from_secs(connect_secs))
+        .timeout_write(Duration::from_secs(write_secs))
         .timeout_read(Duration::from_secs(read_secs))
-        .timeout_write(Duration::from_secs(10))
         .build()
 }
 
