@@ -2610,16 +2610,45 @@ impl AppState {
             })
     }
 
+    /// Returns whether single-key HQ Slide-Over Sheet triage shortcuts (`j`/`k`, `r`, `e`, `Enter`)
+    /// are currently armed (a thread sheet is open on HQ and no input, terminal, or popover owns
+    /// the keyboard).
+    pub fn is_master_sheet_triage_active(&self) -> bool {
+        self.is_master_page_active()
+            && self.master_top_sheet_thread().is_some()
+            && !self.is_any_text_input_focused()
+            && !self.is_terminal_focused()
+            && !self.master_feed.working_popover_open
+            && !self.master.switch_menu_open
+            && !self.is_master_model_picker_open()
+    }
+
+    fn clear_hq_composer_focus_for_sheet(&mut self) {
+        self.master.input.focused = false;
+        if self.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+            self.pending_focus_key = None;
+        }
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
+    }
+
     fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        self.clear_hq_composer_focus_for_sheet();
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
             // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`, and mark
             // it visited so HQ immediately demotes it from Unread -> Read.
             self.load_thread_for_master_sheet(thread_id.to_owned());
             self.mark_thread_visited(thread_id);
-        } else if !is_focused {
-            self.mark_thread_visited_elsewhere(env, thread_id);
+            if show_diff {
+                self.composer.focused = false;
+            }
+        } else {
+            self.composer.focused = false;
+            if !is_focused {
+                self.mark_thread_visited_elsewhere(env, thread_id);
+            }
         }
         if show_diff
             && is_focused
@@ -2750,6 +2779,8 @@ impl AppState {
 
     /// Opens Morning Recap in a Slide-Over Sheet on top of Master.
     pub fn master_peek_recap(&mut self) {
+        self.clear_hq_composer_focus_for_sheet();
+        self.composer.focused = false;
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
         self.master_feed.working_popover_open = false;

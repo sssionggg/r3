@@ -727,6 +727,19 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     {
         return;
     }
+    if tip.anchor_key.starts_with("master-sheet-")
+        && (!s.is_master_page_active() || s.master_feed.sheet_stack.is_empty())
+    {
+        return;
+    }
+    if tip.anchor_key == "composer-sheet-reply-hint"
+        && (!s.is_master_focused_thread_sheet_open() || !s.is_master_sheet_triage_active())
+    {
+        return;
+    }
+    if tip.anchor_key == "master-sheet-reply-hint" && !s.is_master_sheet_triage_active() {
+        return;
+    }
     if tip.anchor_key.starts_with("pr-page/") && s.active_tab != WorkspaceTab::PullRequests {
         return;
     }

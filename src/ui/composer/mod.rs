@@ -32,8 +32,8 @@ use crate::ui::theme::{
     ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_REFRESH,
     ICON_SEND, CONTROL_H_TOOLBAR, ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP,
     ICON_WIFI_OFF, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn, elevate_raised,
-    group_label, h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, meta_font,
-    meta_medium_font, provider_badge_mark, selection_fill, voice_listening_pill,
+    group_label, h_rule, icon_tile, icon_tooltip, is_dark, key_cap_mono, loading_spinner,
+    meta_font, meta_medium_font, provider_badge_mark, selection_fill, voice_listening_pill,
 };
 
 /// Attaches the main composer's file/image drag-hover and drop-to-attach handlers to `el`.
@@ -1756,8 +1756,13 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         );
     }
 
+    let in_hq_sheet = s.is_master_focused_thread_sheet_open();
+    let composer_active_on_screen = s.is_chat_composer_on_screen()
+        || (in_hq_sheet
+            && s.active_modal == crate::app::ActiveModal::None
+            && s.renaming_thread.is_none());
     let has_keyboard = s.composer.focused
-        && s.is_chat_composer_on_screen()
+        && composer_active_on_screen
         && (!pending_ui_expanded || !s.composer.text.is_empty());
     let mut card = typing_card("composer-card", Rim::of(has_keyboard, has_two_composers(s)), k);
     if s.composer_drop_hover {
@@ -1903,9 +1908,37 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             "Read-only session — orchestration:operate scope required"
         }
     });
-    let card = card
-        .child(col().w_full().py(4.0).child(with_disabled_hint(input, disabled_hint, &input_k)))
-        .child(action_row);
+    let show_sheet_reply_hint =
+        in_hq_sheet && s.is_master_sheet_triage_active() && disabled_hint.is_none();
+    let input_el = with_disabled_hint(input, disabled_hint, &input_k);
+    let input_box = if show_sheet_reply_hint {
+        let r_hint = icon_tooltip(
+            key_cap_mono("R", k)
+                .mt(1.0)
+                .role("button")
+                .label("Press R to focus reply input")
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_03)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.composer.focused = true;
+                    tx.focus("composer-input", false);
+                }),
+            "composer-sheet-reply-hint",
+            "Reply to thread",
+            Some("R"),
+            Placement::Top,
+        );
+        row()
+            .w_full()
+            .py(4.0)
+            .gap(8.0)
+            .items_start()
+            .child(input_el.grow(1.0).min_w(0.0))
+            .child(r_hint)
+    } else {
+        col().w_full().py(4.0).child(input_el)
+    };
+    let card = card.child(input_box).child(action_row);
 
     if let Some(offline_banner) = render_offline_composer_banner(
         s,

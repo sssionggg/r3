@@ -2257,3 +2257,195 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     assert!(rt.state.thread_by_id("t-k1").expect("t-k1").is_settled());
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hq_sheet_inline_shortcut_hints_track_focus_for_local_and_remote_sheets() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut t1 = test_thread("t-s1", "proj-t3code", "First sheet thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t2 = test_thread("t-s2", "proj-t3code", "Second sheet thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:01:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote =
+        crate::app::other_servers::OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_thr = test_thread("t-rem-1", "proj-remote", "Remote sheet thread");
+    r_thr.latest_run_completed_at = Some("2026-12-30T05:02:00Z".to_owned().into());
+    remote.threads = vec![r_thr];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    state.switch_tab(WorkspaceTab::Master);
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, (env_id, tid)) in [
+        ("env-home", "t-s1"),
+        ("env-home", "t-s2"),
+        ("env-remote", "t-rem-1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: env_id.to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+
+    // Focus the HQ composer first so we prove opening a sheet clears HQ focus cleanly.
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+
+    // 1. Open local focused-server sheet: inline `[R]` hint and all header buttons appear.
+    rt.click("master-row-peek/env-home/t-s2");
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master.input.focused);
+    assert!(rt.state.is_master_sheet_triage_active());
+    assert!(rt.find("composer-sheet-reply-hint").is_some());
+    assert!(rt.find("master-sheet-prev").is_some());
+    assert!(rt.find("master-sheet-next").is_some());
+    assert!(rt.find("master-sheet-settle-next").is_some());
+    assert!(rt.find("master-sheet-open").is_some());
+    assert!(rt.find("master-sheet-close").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Pressing `r` focuses the sheet's native composer (never typing into the hidden HQ box)
+    // and hides the `[R]` keycap immediately.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("r".into()),
+        mods: rune::Mods::default(),
+    });
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.state.master.input.text.is_empty(),
+        "Pressing R in a sheet must never leak into the dimmed Ask HQ composer behind it"
+    );
+    assert!(rt.state.composer.focused);
+    assert!(!rt.state.is_master_sheet_triage_active());
+    assert!(
+        rt.find("composer-sheet-reply-hint").is_none(),
+        "Inline [R] keycap must hide once the sheet composer has keyboard focus"
+    );
+
+    // Blurring the composer restores triage mode and brings `[R]` back cleanly.
+    rt.update(|s, tx| {
+        s.composer.focused = false;
+        tx.blur();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.is_master_sheet_triage_active());
+    assert!(rt.find("composer-sheet-reply-hint").is_some());
+
+    // Clicking the `[R]` keycap itself focuses `composer-input` and hides the badge.
+    rt.click("composer-sheet-reply-hint");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.composer.focused);
+    assert!(rt.find("composer-sheet-reply-hint").is_none());
+
+    // Empty focused sheet composer still closes on Esc cleanly.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+
+    // 2. Open remote-server sheet while HQ composer is focused: `[R]` hint appears in the remote
+    //    reply bar and pressing `r` focuses `master-sheet-reply-input` and hides `[R]`.
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+
+    rt.click("master-row-peek/env-remote/t-rem-1");
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master.input.focused);
+    assert!(rt.state.is_master_sheet_triage_active());
+    assert!(rt.find("master-sheet-reply-hint").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("r".into()),
+        mods: rune::Mods::default(),
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.text.is_empty());
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    assert!(rt.find("master-sheet-reply-hint").is_none());
+
+    // Clicking `[R]` on a blurred remote sheet also focuses `master-sheet-reply-input`.
+    rt.update(|s, tx| {
+        if let Some(top) = s.master_feed.sheet_stack.last_mut() {
+            top.reply_input.focused = false;
+        }
+        tx.blur();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-sheet-reply-hint").is_some());
+    rt.click("master-sheet-reply-hint");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.is_sheet_reply_focused());
+    assert!(rt.find("master-sheet-reply-hint").is_none());
+
+    // 3. Regular Chat tab must NEVER show `composer-sheet-reply-hint` even when composer is blurred.
+    rt.update(|s, tx| {
+        s.close_all_master_sheets();
+        s.select_thread("t-s2".to_owned());
+        s.composer.focused = false;
+        tx.blur();
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.find("composer-input").is_some());
+    assert!(rt.find("composer-sheet-reply-hint").is_none());
+
+    // 4. Narrow window (< 720px sheet width) renders header buttons and `[R]` cleanly without
+    //    duplicate keys.
+    let mut narrow_state = rt.state;
+    narrow_state.switch_tab(WorkspaceTab::Master);
+    narrow_state.master_peek_thread("env-home".to_owned(), "t-s2".to_owned());
+    let mut narrow = sized(narrow_state, 680.0, 760.0);
+    settle_frames(&mut narrow, 2);
+    assert!(narrow.find("composer-sheet-reply-hint").is_some());
+    assert!(narrow.find("master-sheet-prev").is_some());
+    assert!(narrow.find("master-sheet-next").is_some());
+    assert!(narrow.find("master-sheet-settle-next").is_some());
+    assert!(narrow.find("master-sheet-open").is_some());
+    assert!(narrow.find("master-sheet-close").is_some());
+    assert!(narrow.duplicate_keys().is_empty());
+}
