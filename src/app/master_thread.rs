@@ -2299,16 +2299,12 @@ impl AppState {
             return true;
         }
         if ev.is_command('n')
-            && ev.mods.shift
             && !ev.mods.alt
-            && !ev.mods.ctrl
-            && (self.active_tab == WorkspaceTab::Master || in_popout)
+            && (self.is_master_page_active() || in_popout)
         {
             if !tx.key_repeat() {
                 self.enter_master_new_work_mode();
-                if !in_popout {
-                    self.apply_pending_layout_effects(tx);
-                }
+                self.focus_active_master_composer_in_window(tx);
             }
             return true;
         }

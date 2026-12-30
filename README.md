@@ -173,7 +173,7 @@ cargo run -- --snap /tmp/r3-draft.png --size 940x620 --scale 1 --scene draft-nar
 | `⌘K` | Search commands, threads, pull requests, and issues. Start with `>` for commands only. (Clears the terminal while one has the keyboard.) |
 | `⌘P` | Open a file by its name. `main.rs:12` goes to line 12. |
 | `Tab` / `⇧Tab` | Change filters in the command palette |
-| `⌘N` / `⇧⌘N` | Start a draft in the current project (`⌘N` opens a new terminal while one has the keyboard) |
+| `⌘N` / `⇧⌘N` | Start a draft in the current project (activates `+ New work` while on Hub; `⌘N` opens a new terminal while one has the keyboard) |
 | `⇧⌘O` | Choose a project for a new thread. Search by name or folder path. |
 | `⌥⌘N` | Start a draft in the server’s scratch folder, when available |
 | `⇧⌘F` | Search threads and messages. Use `↑` / `↓` to select a result and `↩` to open it. |

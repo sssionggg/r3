@@ -557,15 +557,18 @@ fn master_header_bar(
             });
     }
 
-    let new_work_btn =
-        small_button("master-header-new-work", "+ New work", ButtonVariant::Outline)
+    let new_work_btn = icon_tooltip(
+        small_button("", "+ New work", ButtonVariant::Outline)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.enter_master_new_work_mode();
-                if !crate::app::in_popout_window(tx) {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.focus_active_master_composer_in_window(tx);
             })
-            .build(k);
+            .build(k),
+        "master-header-new-work",
+        "New work",
+        Some("⌘N"),
+        Placement::Bottom,
+    );
 
     let mut bar = row()
         .key("master-home-header")
