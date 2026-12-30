@@ -790,12 +790,18 @@ impl Blocker {
             ),
         };
         let key = view.key.clone();
+        let env = view.environment_id.clone();
         row_button(
             &format!("pr-blocker-add/{kind}"),
             "Add to message",
             k,
             move |s, tx| {
-                let Some(view) = s.active_pr_view.as_mut().filter(|v| v.key == key) else {
+                if !s.active_pr_view.as_ref().is_some_and(|v| {
+                    v.key == key && s.same_view_env(v.environment_id.as_deref(), env.as_deref())
+                }) {
+                    return;
+                }
+                let Some(view) = s.active_pr_view.as_mut() else {
                     return;
                 };
                 let edit = &mut view.message_input;
@@ -1257,6 +1263,7 @@ fn merge_buttons(s: &AppState, view: &OpenPullRequestView, gate: &PrGate, k: &Ki
     let auto_merge = gate.prefer_auto_merge;
     let method_label = crate::ui::pr_detail_view::merge_label(gate.merge_method.as_deref());
     let (label, tip) = merge_action_copy(view, gate, confirming, false);
+    let enabled = gate.merge_button_enabled();
     let mut out = row().gap(4.0).center_y();
     if confirming {
         out = out.child(merge_cancel_button("pr-page-merge-cancel", false, busy, k));
@@ -1265,7 +1272,7 @@ fn merge_buttons(s: &AppState, view: &OpenPullRequestView, gate: &PrGate, k: &Ki
             IconButton::new(&ICON_CHEVRON_DOWN)
                 .variant(IconButtonVariant::GhostMuted)
                 .label(format!("Merge method: {method_label}"))
-                .disabled(busy)
+                .disabled(busy || !enabled)
                 .on_press(|s: &mut AppState| s.toggle_pr_merge_menu())
                 .build(k)
                 .expanded(s.is_pr_merge_menu_open()),
@@ -1275,7 +1282,6 @@ fn merge_buttons(s: &AppState, view: &OpenPullRequestView, gate: &PrGate, k: &Ki
             Placement::Bottom,
         ));
     }
-    let enabled = gate.merge_button_enabled();
     out.child(icon_tooltip(
         Button::new(label)
             .icon(&ICON_PR_MERGED)
@@ -1304,6 +1310,7 @@ fn merge_buttons(s: &AppState, view: &OpenPullRequestView, gate: &PrGate, k: &Ki
 pub(crate) fn can_show_pr_merge_menu(s: &AppState, view: &OpenPullRequestView) -> bool {
     let gate = PrGate::of(s, view);
     gate.merge_methods.len() >= 2
+        && gate.merge_button_enabled()
         && !gate.is_draft
         && !gate.is_auto_merge_armed()
         && crate::ui::pr_detail_view::view_state(view).eq_ignore_ascii_case("open")
@@ -1419,11 +1426,19 @@ fn send_message(s: &mut AppState, key: &str, env: Option<&str>, target: Option<&
         let (project, _, tracked) = s.resolved_pr_project_in_env(eid, &pr);
         if tracked {
             link.project_id = project;
+        } else {
+            link.project_id.clear();
         }
     }
-    if s.ensure_pr_env_focused_for_thread_action(env, None, true)
-        && s.send_pr_message(target.map(str::to_owned), link, message)
-        && let Some(view) = s.active_pr_view.as_mut().filter(|v| v.key == key)
+    if !s.ensure_pr_env_focused_for_thread_action(env, None, true) {
+        s.set_error_banner("That server is unavailable right now. Reconnect and try sending again.");
+        return;
+    }
+    if s.send_pr_message(target.map(str::to_owned), link, message)
+        && s.active_pr_view
+            .as_ref()
+            .is_some_and(|v| v.key == key && s.same_view_env(v.environment_id.as_deref(), env))
+        && let Some(view) = s.active_pr_view.as_mut()
     {
         view.message_input = crate::composer_md::new_edit("");
     }
@@ -1487,6 +1502,7 @@ pub(crate) fn thread_bar(
         || !s.env_can(env.as_deref(), "orchestration:operate")
         || (thread.is_none() && pr.head_branch.trim().is_empty());
     let input_key = key.clone();
+    let input_env = env.clone();
     col()
         .key("pr-thread-bar")
         .w_full()
@@ -1527,10 +1543,16 @@ pub(crate) fn thread_bar(
                                 .auto_grow(1, 4)
                                 .return_inserts_newline(true)
                                 .on_edit_opt(move |s: &mut AppState| {
-                                    s.active_pr_view
-                                        .as_mut()
-                                        .filter(|v| v.key == input_key)
-                                        .map(|v| &mut v.message_input)
+                                    let matches = s.active_pr_view.as_ref().is_some_and(|v| {
+                                        v.key == input_key
+                                            && s.same_view_env(
+                                                v.environment_id.as_deref(),
+                                                input_env.as_deref(),
+                                            )
+                                    });
+                                    matches
+                                        .then(|| s.active_pr_view.as_mut().map(|v| &mut v.message_input))
+                                        .flatten()
                                 })
                                 .build(k)
                                 .grow(1.0)

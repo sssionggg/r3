@@ -651,7 +651,7 @@ impl UiSpec {
                 if let Some(why) = protect::why_protected(key) {
                     errors.push(format!("{at}: \"{key}\" can't be customized: {why}"));
                 }
-                if rule.set.hide == Some(true) && key == "nav-rail" {
+                if rule.set.hide == Some(true) && (key == "nav-rail" || key == "nav-bar") {
                     errors.push(format!("{at}: to hide the rail, set layout.rail to \"hidden\""));
                 }
                 let pane = match key {

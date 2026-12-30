@@ -3910,6 +3910,9 @@ impl AppState {
     /// Whether `view` has an active confirmation matching the exact merge/auto-merge operation
     /// currently rendered by its button.
     pub fn is_confirming_pr_merge(&self, view: &OpenPullRequestView, gate: &PrGate) -> bool {
+        if !gate.merge_button_enabled() {
+            return false;
+        }
         let Some(confirm) = self.pr_confirm_merge.as_ref() else {
             return false;
         };

@@ -41,9 +41,12 @@ const PROTECTED: &[(&str, &str)] = &[
     ("master-working-stop/*", ASKS),
     ("master-event-impl/*", ASKS),
     ("master-batch-settle/*", ASKS),
+    ("master-custom-cta/*", ASKS),
+    ("master-custom-open/*", ASKS),
     ("hub-needs*", ASKS),
     ("hub-ask*", ASKS),
     ("hub-to", TRUST),
+    ("hub-env-pill*", TRUST),
     ("hub-event-action/*", ASKS),
     ("github-setup*", TRUST),
     ("onboard-github*", TRUST),
@@ -217,11 +220,15 @@ pub fn key_aliases(key: &str) -> Vec<String> {
         push(format!("master-needs-you{rest}"));
     }
 
-    if let Some(rest) = key.strip_prefix("master-home-") {
+    if let Some(rest) = key.strip_prefix("master-home-")
+        && !rest.starts_with("env-pill/")
+    {
         push(format!("hub-{rest}"));
     } else if let Some(rest) = key.strip_prefix("master-") {
         push(format!("hub-{rest}"));
-    } else if let Some(rest) = key.strip_prefix("hub-") {
+    } else if let Some(rest) = key.strip_prefix("hub-")
+        && !rest.starts_with("env-pill")
+    {
         push(format!("master-home-{rest}"));
         push(format!("master-{rest}"));
     }

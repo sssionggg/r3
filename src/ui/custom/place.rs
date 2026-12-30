@@ -43,6 +43,8 @@ pub fn status_bar(s: &AppState, k: &Kit) -> Option<El> {
 }
 
 /// Full-width band in Hub (below the composer and above the stream), when a panel is in `hub-band`.
+/// Capped in height with scrolling so panels can never push protected `Needs you` controls or the
+/// composer out of the viewport.
 pub fn hub_band(s: &AppState, k: &Kit) -> Option<El> {
     let mut panels = in_slot(s, Slot::HubBand).peekable();
     panels.peek()?;
@@ -53,6 +55,9 @@ pub fn hub_band(s: &AppState, k: &Kit) -> Option<El> {
             .label("Hub band")
             .w_full()
             .min_w(0.0)
+            .min_h(0.0)
+            .max_h(220.0)
+            .scroll(rune::ScrollSpec::default())
             .shrink_by(0.0)
             .gap(8.0)
             .children(panels.map(|(id, panel)| {
@@ -285,13 +290,14 @@ fn anchors(slot: Slot) -> Vec<Anchor> {
 /// Puts the panels that go beside or in place of an element there.
 pub fn anchored(s: &AppState, root: &mut El, k: &Kit) {
     if !has_exact_key(root, "hub-band")
-        && let Some(band) = hub_band(s, k)
+        && in_slot(s, Slot::HubBand).next().is_some()
     {
         let found = anchors(Slot::HubBand)
             .into_iter()
             .find_map(|place| find(root, place.key(), true).map(|path| (place, path)));
         if let Some((place, target)) = found
             && let Some((parent, index)) = slot_at(root, &target, &place)
+            && let Some(band) = hub_band(s, k)
             && let Some(parent) = node_at(root, &parent)
         {
             let framed = if matches!(&place, Anchor::First(key) if key == "hub-band-anchor") {

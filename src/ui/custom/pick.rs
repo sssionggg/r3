@@ -105,20 +105,30 @@ impl AppState {
     fn finish_picking(&mut self, tx: &mut Tx) {
         self.custom.picking = false;
         if let Some((key, _)) = self.custom.picked.take() {
-            if self.active_tab == WorkspaceTab::Master {
+            if self.active_tab == WorkspaceTab::Master
+                && !self.is_master_focused_thread_chat_sheet_open()
+            {
                 self.reset_master_composer_mode();
                 let current = crate::composer_md::to_markdown(&self.master.input);
-                if current.trim().is_empty() {
-                    self.master.input = crate::composer_md::new_edit(&format!("/ui {key} "));
+                let trimmed_start = current.trim_start();
+                let has_ui_cmd = trimmed_start
+                    .strip_prefix("/ui")
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+                let next = if current.trim().is_empty() {
+                    format!("/ui {key} ")
                 } else {
-                    if !current.trim_start().starts_with("/ui") {
-                        self.master.input = crate::composer_md::new_edit(&format!("/ui {current}"));
-                    }
-                    if !self.master.input.text.ends_with(char::is_whitespace) {
-                        self.master.input.insert(" ");
-                    }
-                    self.master.input.insert(&format!("{key} "));
-                }
+                    let base = if has_ui_cmd {
+                        current
+                    } else {
+                        format!("/ui {current}")
+                    };
+                    let sep = if base.ends_with(char::is_whitespace) { "" } else { " " };
+                    format!("{base}{sep}{key} ")
+                };
+                self.master.input = crate::composer_md::new_edit(&next);
+                let end = self.master.input.text.len();
+                self.master.input.anchor = end;
+                self.master.input.focus = end;
                 self.master.input.focused = true;
                 self.pending_focus_key = Some(crate::app::MASTER_INPUT_KEY.to_owned());
             } else {
