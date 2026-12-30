@@ -657,6 +657,7 @@ impl AppState {
                     ));
                     return false;
                 }
+                self.note_news_elsewhere(&target_env, Some(&tid), Instant::now());
             }
             self.master_feed.record_launch(
                 &target_env,

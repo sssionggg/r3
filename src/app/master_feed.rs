@@ -46,6 +46,21 @@ pub(crate) fn norm_env_id(env_id: &str) -> String {
     }
 }
 
+fn running_sort_ms_for_thread(thr: &ThreadShell, fallback_ms: i64) -> i64 {
+    thr.activity_run_started_at
+        .as_deref()
+        .or(thr.latest_run_started_at.as_deref())
+        .or(thr.latest_run_requested_at.as_deref())
+        .and_then(parse_iso8601_utc_ms)
+        .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+        .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
+        .unwrap_or(fallback_ms)
+}
+
+fn active_run_id_for_thread(thr: &ThreadShell) -> Option<&str> {
+    thr.active_run_id.as_deref().filter(|s| !s.is_empty())
+}
+
 #[derive(Clone, Debug)]
 pub enum NeedsYouSlot {
     Live(AttentionItem),
@@ -198,6 +213,8 @@ pub enum MasterFeedKind {
         run_id: Option<String>,
     },
     Launched {
+        #[serde(default)]
+        run_id: Option<String>,
         #[serde(default)]
         batch_id: Option<String>,
         #[serde(default)]
@@ -1098,6 +1115,7 @@ impl MasterFeedState {
             env_id: env,
             thread_id: thread_id.to_owned(),
             kind: MasterFeedKind::Launched {
+                run_id: None,
                 batch_id,
                 group_id,
                 group_name,
@@ -2581,39 +2599,60 @@ impl AppState {
                 }
             }
         }
-        // When dismissing a live-synthesized inbox row (`live/{env}/{tid}/{ms}` or
-        // `woke/{env}/{tid}/{ms}`) that had no persisted journal entry yet, store a dismissed
-        // tombstone so explicit `Hide from Hub` persists cleanly until a new run finishes, a later
-        // snooze wakes, or it is marked unread.
-        let synthetic_to_tombstone: Vec<(String, String, String, i64, bool)> = entry_ids
+        // When dismissing a live-synthesized inbox row (`live/{env}/{tid}/{ms}`,
+        // `woke/{env}/{tid}/{ms}`, or `run/{env}/{tid}/{ms}`) that had no persisted journal entry
+        // yet, store a dismissed tombstone so explicit `Hide from Hub` persists cleanly until a
+        // new run starts/finishes, a later snooze wakes, or it is marked unread.
+        #[derive(Clone, Copy)]
+        enum SyntheticKind {
+            Live,
+            Woke,
+            Run,
+        }
+        let synthetic_to_tombstone: Vec<(String, String, String, i64, SyntheticKind)> = entry_ids
             .iter()
             .filter(|id| !matched.contains(id.as_str()))
             .filter_map(|id| {
-                let (is_woke, rest) = if let Some(r) = id.strip_prefix("woke/") {
-                    (true, r)
+                let (kind, rest) = if let Some(r) = id.strip_prefix("woke/") {
+                    (SyntheticKind::Woke, r)
+                } else if let Some(r) = id.strip_prefix("run/") {
+                    (SyntheticKind::Run, r)
                 } else {
-                    (false, id.strip_prefix("live/")?)
+                    (SyntheticKind::Live, id.strip_prefix("live/")?)
                 };
                 let (env_and_tid, ms_str) = rest.rsplit_once('/')?;
                 let (env, tid) = env_and_tid.split_once('/')?;
                 let ms = ms_str.parse::<i64>().ok()?;
-                Some((id.clone(), norm_env_id(env), tid.to_owned(), ms, is_woke))
+                Some((id.clone(), norm_env_id(env), tid.to_owned(), ms, kind))
             })
             .collect();
-        for (id, env, tid, ms, is_woke) in synthetic_to_tombstone {
+        for (id, env, tid, ms, synth_kind) in synthetic_to_tombstone {
             dismissed_threads.insert((env.clone(), tid.clone()));
-            let kind = if is_woke {
-                MasterFeedKind::Woke { woke_at_ms: ms }
-            } else {
-                let run_id = self
-                    .thread_in_env(&env, &tid)
-                    .and_then(|t| t.latest_run_id.as_deref())
-                    .map(str::to_owned);
-                MasterFeedKind::Finished {
-                    run_id,
-                    count: 1,
-                    group_id: None,
-                    group_name: None,
+            let kind = match synth_kind {
+                SyntheticKind::Woke => MasterFeedKind::Woke { woke_at_ms: ms },
+                SyntheticKind::Run => {
+                    let run_id = self
+                        .thread_in_env(&env, &tid)
+                        .and_then(active_run_id_for_thread)
+                        .map(str::to_owned);
+                    MasterFeedKind::Launched {
+                        run_id,
+                        batch_id: None,
+                        group_id: None,
+                        group_name: None,
+                    }
+                }
+                SyntheticKind::Live => {
+                    let run_id = self
+                        .thread_in_env(&env, &tid)
+                        .and_then(|t| t.latest_run_id.as_deref())
+                        .map(str::to_owned);
+                    MasterFeedKind::Finished {
+                        run_id,
+                        count: 1,
+                        group_id: None,
+                        group_name: None,
+                    }
                 }
             };
             self.master_feed.entries.push(MasterFeedEntry {
@@ -2633,18 +2672,18 @@ impl AppState {
         // entries, store a dismissed `Woke` tombstone so explicit `Hide from Hub` does not get
         // resurrected on the next projection pass.
         let wake_tombstones: Vec<(String, String, i64)> = dismissed_threads
-            .into_iter()
+            .iter()
             .filter_map(|(env, tid)| {
-                let thr = self.thread_in_env(&env, &tid)?;
-                let woke_ms = self.unseen_snooze_wake_ms_in_env(&env, thr)?;
+                let thr = self.thread_in_env(env, tid)?;
+                let woke_ms = self.unseen_snooze_wake_ms_in_env(env, thr)?;
                 let already = self.master_feed.entries.iter().any(|e| {
                     e.dismissed
-                        && e.env_id == env
-                        && e.thread_id == tid
+                        && e.env_id == *env
+                        && e.thread_id == *tid
                         && (matches!(e.kind, MasterFeedKind::Woke { woke_at_ms: w } if w == woke_ms)
                             || e.happened_ms >= woke_ms)
                 });
-                (!already).then_some((env, tid, woke_ms))
+                (!already).then(|| (env.clone(), tid.clone(), woke_ms))
             })
             .collect();
         for (env, tid, woke_ms) in wake_tombstones {
@@ -2656,6 +2695,59 @@ impl AppState {
                     woke_at_ms: woke_ms,
                 },
                 happened_ms: woke_ms,
+                after_master_msg_id: None,
+                disclosed_to_master: true,
+                superseded: false,
+                dismissed: true,
+            });
+            changed = true;
+        }
+        // If any dismissed thread is currently running (e.g., hiding a thread that already had an
+        // older Finished/Launched entry), store a dismissed `Launched` tombstone for the active
+        // run so live running reconciliation does not immediately resurrect it, while still
+        // allowing its completion or a subsequent run to surface normally.
+        let now_ms = self.adjusted_epoch_ms();
+        let running_tombstones: Vec<(String, String, Option<String>, i64)> = dismissed_threads
+            .into_iter()
+            .filter_map(|(env, tid)| {
+                let thr = self.thread_in_env(&env, &tid)?;
+                if !self.is_thread_running_for_hq(&env, thr) {
+                    return None;
+                }
+                let started_ms = running_sort_ms_for_thread(thr, now_ms);
+                let active_run = active_run_id_for_thread(thr).map(str::to_owned);
+                let already = self.master_feed.entries.iter().any(|e| {
+                    if !e.dismissed || e.env_id != env || e.thread_id != tid {
+                        return false;
+                    }
+                    match &e.kind {
+                        MasterFeedKind::Launched { run_id: entry_run, .. } => {
+                            if let (Some(er), Some(ar)) =
+                                (entry_run.as_deref(), active_run.as_deref())
+                            {
+                                er == ar
+                            } else {
+                                active_run.is_none() && e.happened_ms >= started_ms
+                            }
+                        }
+                        _ => false,
+                    }
+                });
+                (!already).then_some((env, tid, active_run, started_ms))
+            })
+            .collect();
+        for (env, tid, run_id, started_ms) in running_tombstones {
+            self.master_feed.entries.push(MasterFeedEntry {
+                id: format!("run/{env}/{tid}/{started_ms}"),
+                env_id: env,
+                thread_id: tid,
+                kind: MasterFeedKind::Launched {
+                    run_id,
+                    batch_id: None,
+                    group_id: None,
+                    group_name: None,
+                },
+                happened_ms: started_ms,
                 after_master_msg_id: None,
                 disclosed_to_master: true,
                 superseded: false,
@@ -3137,7 +3229,7 @@ impl AppState {
             return false;
         }
         if norm_env_id(&self.environment.environment_id) == env {
-            self.is_thread_effectively_busy(&thr.id)
+            self.is_thread_effectively_busy(&thr.id) || thr.is_waiting()
         } else {
             thr.is_working_or_waiting()
         }
@@ -3578,6 +3670,7 @@ impl AppState {
                     batch_id: Some(_),
                     group_id: Some(gid),
                     group_name,
+                    ..
                 } => {
                     acc.batch_group_id = Some(gid.clone());
                     if acc.batch_group_name.is_none() {
@@ -3635,99 +3728,153 @@ impl AppState {
             })
         };
 
+        let is_running_dismissed = |env: &str, thr: &ThreadShell, started_ms: i64| -> bool {
+            let active_run = active_run_id_for_thread(thr);
+            self.master_feed.entries.iter().any(|e| {
+                if !e.dismissed || e.env_id != env || e.thread_id != thr.id {
+                    return false;
+                }
+                match &e.kind {
+                    MasterFeedKind::Launched {
+                        run_id: entry_run, ..
+                    } => {
+                        if let (Some(er), Some(ar)) = (entry_run.as_deref(), active_run) {
+                            er == ar
+                        } else if entry_run.is_none() && thr.latest_run_completed_at.is_none() {
+                            started_ms.saturating_sub(e.happened_ms) <= 120_000
+                        } else {
+                            e.happened_ms >= started_ms
+                        }
+                    }
+                    _ => false,
+                }
+            })
+        };
+
         let wall_now_ms = crate::protocol::epoch_ms_now();
         let focused_env_norm = norm_env_id(&self.environment.environment_id);
-        let mut reconcile_thread = |env: &str, thr: &ThreadShell, is_unread_live: bool| {
-            if thr.deleted_at.is_some()
-                || !thr.is_listed()
-                || !thr.is_in_inbox()
-                || thr.is_settled()
-                || thr.is_archived()
-                || thr.is_snoozed()
-                || self.is_master_on(env, &thr.id)
-                || thr.is_waiting_on_user()
-                || self.draft_threads.contains(&thr.id)
-            {
-                return;
-            }
-            let woke_ms = self.unseen_snooze_wake_ms_in_env_at(env, thr, wall_now_ms);
-            let key = (env.to_owned(), thr.id.clone());
-            if let Some(acc) = thread_accs.get_mut(&key) {
-                if let Some(wms) = woke_ms {
-                    acc.woke_at_ms = Some(wms);
-                    if wms > acc.sort_ms {
-                        acc.sort_ms = wms;
-                        acc.has_meaningful_ts = true;
-                        acc.anchor = None;
-                        acc.is_seeded = false;
-                    }
-                }
-                return;
-            }
-            if let Some(wms) = woke_ms {
-                if is_wake_dismissed(env, &thr.id, wms) {
+        let mut reconcile_thread =
+            |env: &str, thr: &ThreadShell, is_unread_live: bool, is_draft: bool| {
+                if thr.deleted_at.is_some()
+                    || !thr.is_listed()
+                    || !thr.is_in_inbox()
+                    || thr.is_settled()
+                    || thr.is_archived()
+                    || thr.is_snoozed()
+                    || self.is_master_on(env, &thr.id)
+                    || thr.is_waiting_on_user()
+                    || is_draft
+                {
                     return;
                 }
-                let wake_id = format!("woke/{env}/{}/{wms}", thr.id);
+                let woke_ms = self.unseen_snooze_wake_ms_in_env_at(env, thr, wall_now_ms);
+                let key = (env.to_owned(), thr.id.clone());
+                let is_running = running_set.contains(&key);
+                if let Some(acc) = thread_accs.get_mut(&key) {
+                    if let Some(wms) = woke_ms {
+                        acc.woke_at_ms = Some(wms);
+                        if wms > acc.sort_ms {
+                            acc.sort_ms = wms;
+                            acc.has_meaningful_ts = true;
+                            acc.anchor = None;
+                            acc.is_seeded = false;
+                        }
+                    }
+                    return;
+                }
+                if let Some(wms) = woke_ms {
+                    if !is_wake_dismissed(env, &thr.id, wms) {
+                        let wake_id = format!("woke/{env}/{}/{wms}", thr.id);
+                        thread_accs.insert(
+                            key,
+                            ThreadAcc {
+                                env_id: env.to_owned(),
+                                thread_id: thr.id.clone(),
+                                pr_flips: Vec::new(),
+                                finish_count: 0,
+                                sort_ms: wms,
+                                woke_at_ms: Some(wms),
+                                has_meaningful_ts: true,
+                                anchor: None,
+                                is_seeded: false,
+                                primary_entry_id: wake_id.clone(),
+                                entry_ids: vec![wake_id],
+                                batch_group_id: None,
+                                batch_group_name: None,
+                            },
+                        );
+                        return;
+                    }
+                    if !is_running {
+                        return;
+                    }
+                }
+                if is_running {
+                    let started_ms = running_sort_ms_for_thread(thr, now_ms);
+                    if is_running_dismissed(env, thr, started_ms) {
+                        return;
+                    }
+                    let run_entry_id = format!("run/{env}/{}/{started_ms}", thr.id);
+                    thread_accs.insert(
+                        key,
+                        ThreadAcc {
+                            env_id: env.to_owned(),
+                            thread_id: thr.id.clone(),
+                            pr_flips: Vec::new(),
+                            finish_count: 0,
+                            sort_ms: started_ms,
+                            woke_at_ms: None,
+                            has_meaningful_ts: true,
+                            anchor: None,
+                            is_seeded: false,
+                            primary_entry_id: run_entry_id.clone(),
+                            entry_ids: vec![run_entry_id],
+                            batch_group_id: None,
+                            batch_group_name: None,
+                        },
+                    );
+                    return;
+                }
+                let is_actionable =
+                    thr.has_actionable_plan() || (thr.needs_attention() && !thr.is_busy());
+                let completed_at = thr
+                    .latest_result_completed_at()
+                    .or(thr.latest_run_completed_at.as_deref());
+                if !is_actionable && !(is_unread_live && completed_at.is_some()) {
+                    return;
+                }
+                let completed_ms = completed_at
+                    .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .unwrap_or(now_ms);
+                if is_dismissed_for(env, thr, completed_ms) {
+                    return;
+                }
+                let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
                 thread_accs.insert(
                     key,
                     ThreadAcc {
                         env_id: env.to_owned(),
                         thread_id: thr.id.clone(),
                         pr_flips: Vec::new(),
-                        finish_count: 0,
-                        sort_ms: wms,
-                        woke_at_ms: Some(wms),
+                        finish_count: 1,
+                        sort_ms: completed_ms,
+                        woke_at_ms: None,
                         has_meaningful_ts: true,
                         anchor: None,
-                        is_seeded: false,
-                        primary_entry_id: wake_id.clone(),
-                        entry_ids: vec![wake_id],
+                        is_seeded: true,
+                        primary_entry_id: live_id.clone(),
+                        entry_ids: vec![live_id],
                         batch_group_id: None,
                         batch_group_name: None,
                     },
                 );
-                return;
-            }
-            let is_actionable = thr.has_actionable_plan()
-                || (thr.needs_attention() && !thr.is_busy());
-            let completed_at = thr
-                .latest_result_completed_at()
-                .or(thr.latest_run_completed_at.as_deref());
-            if !is_actionable && !(is_unread_live && completed_at.is_some()) {
-                return;
-            }
-            let completed_ms = completed_at
-                .and_then(parse_iso8601_utc_ms)
-                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
-                .unwrap_or(now_ms);
-            if is_dismissed_for(env, thr, completed_ms) {
-                return;
-            }
-            let live_id = format!("live/{env}/{}/{completed_ms}", thr.id);
-            thread_accs.insert(
-                key,
-                ThreadAcc {
-                    env_id: env.to_owned(),
-                    thread_id: thr.id.clone(),
-                    pr_flips: Vec::new(),
-                    finish_count: 1,
-                    sort_ms: completed_ms,
-                    woke_at_ms: None,
-                    has_meaningful_ts: true,
-                    anchor: None,
-                    is_seeded: true,
-                    primary_entry_id: live_id.clone(),
-                    entry_ids: vec![live_id],
-                    batch_group_id: None,
-                    batch_group_name: None,
-                },
-            );
-        };
+            };
 
         for thr in self.threads.iter() {
             let unread = self.is_thread_unread(thr);
-            reconcile_thread(&focused_env_norm, thr, unread);
+            let is_draft = self.draft_threads.contains(&thr.id);
+            reconcile_thread(&focused_env_norm, thr, unread, is_draft);
         }
         for other in self.other_servers.list() {
             if other.reach != Reach::Live {
@@ -3736,7 +3883,8 @@ impl AppState {
             let env = norm_env_id(&other.id);
             for thr in other.threads.iter() {
                 let unread = self.is_unseen_elsewhere(other, thr);
-                reconcile_thread(&env, thr, unread);
+                let is_draft = other.live.draft_threads.contains(&thr.id);
+                reconcile_thread(&env, thr, unread, is_draft);
             }
         }
 
@@ -3892,7 +4040,7 @@ impl AppState {
             let mut read_count = 0usize;
             let mut repos: HashSet<String> = HashSet::new();
             for r in &rows {
-                if r.level == HqRowLevel::Read && !r.has_ready_pr() {
+                if r.level == HqRowLevel::Read && !r.has_ready_pr() && !r.is_running {
                     read_count += 1;
                     read_entry_ids.extend(r.entry_ids.iter().cloned());
                 }
@@ -4029,6 +4177,7 @@ impl AppState {
                 Some(HqDecideReason::ChangesRequested) => "changes_requested".to_owned(),
                 Some(HqDecideReason::Failed) => "failed".to_owned(),
                 Some(HqDecideReason::PlanReady) => "plan_ready".to_owned(),
+                None if row.is_running => "running".to_owned(),
                 None if row.woke_at_ms.is_some() => "woke".to_owned(),
                 None if row.has_ready_pr() => "ready_to_merge".to_owned(),
                 None if row.finish_count > 1 => format!("finished x{}", row.finish_count),
