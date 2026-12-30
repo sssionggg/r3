@@ -561,7 +561,7 @@ fn master_header_bar(
     let new_work_btn = icon_tooltip(
         small_button("", "+ New work", ButtonVariant::Outline)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
-                s.enter_master_new_work_mode();
+                s.enter_master_new_work_mode_in(crate::app::in_popout_window(tx));
                 s.focus_active_master_composer_in_window(tx);
             })
             .build(k),
@@ -4649,193 +4649,13 @@ fn render_top_sheet_contents(
     }
 }
 
-/// On-demand composer banner mounted above Master's composer ONLY when `+ New work` or `↪ Reply`
-/// is active. In default `Master` mode this returns `None` so the composer stays zero-chrome.
+/// On-demand composer banner mounted above Master's composer ONLY when `↪ Reply` is active.
+/// In `Master` and `NewWork` modes (where New Work opens its dedicated Draft-Hero-style popup)
+/// this returns `None` so Hub's composer stays zero-chrome.
 fn master_composer_banner(s: &AppState, k: &Kit) -> Option<El> {
     let c = &k.c;
     match &s.master_feed.composer_mode {
-        MasterComposerMode::Master => None,
-        MasterComposerMode::NewWork(draft) => {
-            let target_env = draft
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| s.home_master_env_id());
-            let env_label = s.env_label_for(&target_env);
-            let projects = s.projects_in_env(&target_env);
-            let resolved_proj = draft
-                .project_id
-                .as_deref()
-                .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
-                .or_else(|| {
-                    projects
-                        .iter()
-                        .find(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
-                });
-            let proj_name = resolved_proj
-                .map(|p| single_line_title(&p.title))
-                .unwrap_or_else(|| "No project".to_owned());
-            let is_focused_env = norm_env_id(&s.environment.environment_id) == target_env;
-            let base_label = if draft.use_worktree {
-                let br = draft
-                    .base_ref
-                    .as_deref()
-                    .filter(|b| !b.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if is_focused_env && let Some(p) = resolved_proj {
-                            s.resolve_worktree_base_ref(&p.id, None, None)
-                        } else {
-                            "HEAD".to_owned()
-                        }
-                    });
-                format!("Worktree · {br}")
-            } else {
-                "Shared checkout".to_owned()
-            };
-            let perm_label = match draft.runtime_mode.as_deref().unwrap_or("full-access") {
-                "full-access" => "Full access",
-                "auto-accept-edits" | "auto" => "Auto-accept",
-                _ => "Supervised",
-            };
-
-            let pills_scroll = row()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .scroll_x()
-                .scroll_x_wheel(true)
-                .scroll_edge_fade(SCROLL_FADE)
-                .child(
-                    text("New work")
-                        .font(k.ty.small_medium)
-                        .color(c.text_accent)
-                        .nowrap(),
-                )
-                .child(
-                    small_button(
-                        "master-launch-env",
-                        format!("Env: {env_label}"),
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| {
-                        let mut envs = vec![norm_env_id(&s.environment.environment_id)];
-                        for o in s.other_servers.list() {
-                            if o.reach == crate::app::Reach::Live {
-                                let id = norm_env_id(&o.id);
-                                if !envs.contains(&id) {
-                                    envs.push(id);
-                                }
-                            }
-                        }
-                        if let MasterComposerMode::NewWork(ref mut d) =
-                            s.master_feed.composer_mode
-                        {
-                            let cur = d
-                                .env_id
-                                .as_deref()
-                                .map(norm_env_id)
-                                .unwrap_or_else(|| envs[0].clone());
-                            let idx = envs.iter().position(|e| e == &cur).unwrap_or(0);
-                            let next = envs[(idx + 1) % envs.len()].clone();
-                            d.env_id = Some(next);
-                            d.project_id = None;
-                            d.base_ref = None;
-                        }
-                        s.master_feed.bump();
-                    })
-                    .build(k),
-                )
-                .child(
-                    small_button(
-                        "master-launch-project",
-                        format!("Repo: {proj_name}"),
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(|s: &mut AppState| {
-                        let env = match &s.master_feed.composer_mode {
-                            MasterComposerMode::NewWork(d) => d
-                                .env_id
-                                .as_deref()
-                                .map(norm_env_id)
-                                .unwrap_or_else(|| s.home_master_env_id()),
-                            _ => return,
-                        };
-                        let projs: Vec<String> = s
-                            .projects_in_env(&env)
-                            .into_iter()
-                            .filter(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
-                            .map(|p| p.id)
-                            .collect();
-                        if projs.is_empty() {
-                            return;
-                        }
-                        if let MasterComposerMode::NewWork(ref mut d) =
-                            s.master_feed.composer_mode
-                        {
-                            let idx = d
-                                .project_id
-                                .as_deref()
-                                .and_then(|cur| projs.iter().position(|id| id == cur))
-                                .unwrap_or(0);
-                            d.project_id = Some(projs[(idx + 1) % projs.len()].clone());
-                            d.base_ref = None;
-                        }
-                        s.master_feed.bump();
-                    })
-                    .build(k),
-                )
-                .child(
-                    small_button("master-launch-worktree", base_label, ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            if let MasterComposerMode::NewWork(ref mut d) =
-                                s.master_feed.composer_mode
-                            {
-                                d.use_worktree = !d.use_worktree;
-                            }
-                            s.master_feed.bump();
-                        })
-                        .build(k),
-                )
-                .child(
-                    small_button("master-launch-perm", perm_label, ButtonVariant::Outline)
-                        .on_press(|s: &mut AppState| {
-                            if let MasterComposerMode::NewWork(ref mut d) =
-                                s.master_feed.composer_mode
-                            {
-                                let next = if d.runtime_mode.as_deref() == Some("full-access") {
-                                    "approval-required"
-                                } else {
-                                    "full-access"
-                                };
-                                d.runtime_mode = Some(next.to_owned());
-                            }
-                            s.master_feed.bump();
-                        })
-                        .build(k),
-                );
-
-            Some(
-                row()
-                    .key("master-launch-bar")
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(6.0)
-                    .radius(7.0)
-                    .center_y()
-                    .fill(c.bg_accent.alpha(0.09))
-                    .border(1.0, c.bg_accent.alpha(0.35))
-                    .child(pills_scroll)
-                    .child(
-                        small_button("master-launch-cancel", "✕", ButtonVariant::Ghost)
-                            .on_press(|s: &mut AppState| s.reset_master_composer_mode())
-                            .build(k),
-                    ),
-            )
-        }
+        MasterComposerMode::Master | MasterComposerMode::NewWork(_) => None,
         MasterComposerMode::ReplyThread(target) => {
             let env_label = s.env_label_for(&target.env_id);
             let can_steer = target.active_run_id.is_some();

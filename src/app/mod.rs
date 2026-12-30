@@ -93,6 +93,7 @@ pub use master_feed::PrFlipKind;
 pub use master_thread::{
     MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H,
     MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
+    MASTER_NEW_WORK_ATTACHMENT_TARGET, MASTER_NEW_WORK_INPUT_KEY, MASTER_NEW_WORK_MODEL_TARGET,
     MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterMentionCandidate,
     MasterThreadState, in_popout_window,
 };
@@ -3513,6 +3514,9 @@ impl AppState {
             self.master_popout = None;
             self.master_popout_focused = false;
             self.master_feed.clear_popout_nav_history();
+            if self.master_feed.new_work.in_popout && self.is_master_new_work_active() {
+                self.reset_master_composer_mode();
+            }
             let kept_in_master = self.is_master_surface_visible();
             if !kept_in_master {
                 if self.dictating_master() {
@@ -4237,19 +4241,62 @@ impl AppState {
             .unwrap_or(&[])
     }
 
-    /// The agent on the server that a thread with this model runs on.
-    pub fn provider_of(&self, selection: &ModelSelection) -> Option<&ServerProvider> {
+    pub fn providers_for_env(&self, env_id: &str) -> &[ServerProvider] {
+        let env = master_feed::norm_env_id(env_id);
+        if master_feed::norm_env_id(&self.environment.environment_id) == env {
+            self.providers.as_slice()
+        } else {
+            self.other_servers
+                .get(&env)
+                .map(|o| o.live.providers.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    pub fn providers_for_target(&self, target_tid: Option<&str>) -> &[ServerProvider] {
+        if target_tid == Some(MASTER_NEW_WORK_MODEL_TARGET) {
+            let env = self.master_new_work_env_id();
+            self.providers_for_env(&env)
+        } else {
+            self.providers.as_slice()
+        }
+    }
+
+    pub fn provider_of_for_target(
+        &self,
+        target_tid: Option<&str>,
+        selection: &ModelSelection,
+    ) -> Option<&ServerProvider> {
+        Self::provider_in(self.providers_for_target(target_tid), selection)
+    }
+
+    fn provider_in<'a>(
+        providers: &'a [ServerProvider],
+        selection: &ModelSelection,
+    ) -> Option<&'a ServerProvider> {
         let provider = selection.provider_label();
-        self.providers
+        providers
             .iter()
             .find(|p| p.instance_id == provider)
-            .or_else(|| self.providers.iter().find(|p| p.driver == provider))
+            .or_else(|| providers.iter().find(|p| p.driver == provider))
     }
 
     /// The name people know a model by, or its id when the server didn't list it.
     pub fn model_name(&self, selection: &ModelSelection) -> String {
+        Self::model_name_in(self.providers.as_slice(), selection)
+    }
+
+    pub fn model_name_for_target(
+        &self,
+        target_tid: Option<&str>,
+        selection: &ModelSelection,
+    ) -> String {
+        Self::model_name_in(self.providers_for_target(target_tid), selection)
+    }
+
+    fn model_name_in(providers: &[ServerProvider], selection: &ModelSelection) -> String {
         let provider = selection.provider_label();
-        self.providers
+        providers
             .iter()
             .find(|p| p.instance_id == provider || p.driver == provider)
             .and_then(|p| p.models.iter().find(|m| m.slug == selection.model))

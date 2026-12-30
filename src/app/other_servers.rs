@@ -1421,6 +1421,29 @@ impl AppState {
                 }
                 return;
             }
+            ClientEvent::VcsRefsLoaded { ref cwd, ref refs } => {
+                self.record_vcs_refs_for_env(id, cwd, refs);
+                return;
+            }
+            ClientEvent::ScratchProjectResolved {
+                ref request_id,
+                ref result,
+            } if self
+                .master_feed
+                .new_work
+                .pending_scratch_req
+                .as_ref()
+                .is_some_and(|(e, rid)| {
+                    e == &super::master_feed::norm_env_id(id) && rid == request_id
+                }) =>
+            {
+                let _ = self.handle_master_new_work_scratch_resolved(
+                    id,
+                    request_id,
+                    result.as_deref().map_err(String::as_str),
+                );
+                return;
+            }
             ClientEvent::AttachmentUploadReady {
                 ref local_id,
                 ref attachment_id,
@@ -1434,6 +1457,7 @@ impl AppState {
                     .master
                     .attachments
                     .iter_mut()
+                    .chain(self.master_feed.new_work.attachments.iter_mut())
                     .find(|a| a.local_id == *local_id)
                 {
                     att.status = ComposerAttachmentStatus::Ready(attachment_id.clone());
@@ -1454,6 +1478,7 @@ impl AppState {
                     .master
                     .attachments
                     .iter_mut()
+                    .chain(self.master_feed.new_work.attachments.iter_mut())
                     .find(|a| a.local_id == *local_id)
                 {
                     att.status = ComposerAttachmentStatus::Failed(error.clone());

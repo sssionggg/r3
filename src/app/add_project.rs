@@ -1160,6 +1160,15 @@ impl AppState {
         }
         self.add_project.pending_open_project_id = None;
         self.add_project.pending_open_for_draft_id = None;
+        if for_draft_id.as_deref() == Some(super::MASTER_NEW_WORK_MODEL_TARGET)
+            && matches!(
+                self.master_feed.composer_mode,
+                super::MasterComposerMode::NewWork(_)
+            )
+        {
+            self.set_master_new_work_project(Some(project_id));
+            return;
+        }
         if let Some(draft_id) = for_draft_id
             && self.selected_thread.as_deref() == Some(draft_id.as_str())
             && self.draft_threads.contains(&draft_id)

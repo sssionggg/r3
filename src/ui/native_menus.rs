@@ -1102,6 +1102,111 @@ pub fn open_draft_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &
     });
 }
 
+/// Opens the native project picker menu on Hub's `+ New work` popup (mirroring
+/// `open_draft_project_menu`, targeting the popup's selected environment).
+pub fn open_master_new_work_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &mut Tx) {
+    s.clear_active_tooltip();
+    s.master_feed.new_work.project_menu_open = true;
+    s.master_feed.new_work.base_menu_open = false;
+    s.master_feed.new_work.env_menu_open = false;
+    if s.is_master_new_work_model_picker_open() {
+        s.side_chat_model_picker_thread = None;
+        s.model_picker_search.focused = false;
+        s.model_picker_permissions_open = false;
+    }
+
+    let target_env = s.master_new_work_env_id();
+    let is_focused_env =
+        crate::app::master_feed::norm_env_id(&s.environment.environment_id) == target_env;
+    let is_no_project = s.master_new_work_is_no_project();
+    let cur_proj_id = s
+        .master_new_work_project()
+        .map(|p| p.id)
+        .unwrap_or_default();
+
+    let all_projects = s.projects_in_env(&target_env);
+    let mut projects: Vec<&crate::protocol::ProjectShell> = all_projects
+        .iter()
+        .filter(|p| p.archived_at.is_none() && !s.is_project_scratch_in_env(&target_env, p))
+        .collect();
+    projects.sort_by(|a, b| {
+        let a_cur = !is_no_project && a.id == cur_proj_id;
+        let b_cur = !is_no_project && b.id == cur_proj_id;
+        b_cur
+            .cmp(&a_cur)
+            .then_with(|| b.pinned_at.is_some().cmp(&a.pinned_at.is_some()))
+            .then_with(|| {
+                a.title
+                    .to_ascii_lowercase()
+                    .cmp(&b.title.to_ascii_lowercase())
+            })
+    });
+
+    let mut menu = PopupMenu::new();
+    let mut seen = HashSet::new();
+    for proj in projects {
+        if proj.id.is_empty() || !seen.insert(proj.id.clone()) {
+            continue;
+        }
+        let selected = !is_no_project && proj.id == cur_proj_id;
+        menu = menu.item(
+            PopupItem::new(format!("project:{}", proj.id), &proj.title)
+                .checked(selected)
+                .symbol("folder"),
+        );
+    }
+
+    if s.scratch_workspace_root_in_env(&target_env).is_some() {
+        if !seen.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.item(
+            PopupItem::new("no-project", "No project")
+                .checked(is_no_project)
+                .symbol("tray"),
+        );
+    }
+
+    if is_focused_env {
+        if !seen.is_empty() || s.scratch_workspace_root_in_env(&target_env).is_some() {
+            menu = menu.separator();
+        }
+        menu = menu.item(PopupItem::new("add-project", "Add project…").symbol("plus"));
+    }
+
+    tx.popup_menu(menu, anchor_key, |s: &mut AppState, picked, tx: &mut Tx| {
+        s.master_feed.new_work.project_menu_open = false;
+        let Some(id) = picked else {
+            return;
+        };
+        match id {
+            "no-project" => {
+                s.set_master_new_work_project(None);
+                if crate::app::in_popout_window(tx) {
+                    tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                } else {
+                    s.apply_pending_layout_effects(tx);
+                }
+            }
+            "add-project" => {
+                s.open_add_project_modal(Some(
+                    crate::app::MASTER_NEW_WORK_MODEL_TARGET.to_owned(),
+                ));
+            }
+            other => {
+                if let Some(pid) = other.strip_prefix("project:") {
+                    s.set_master_new_work_project(Some(pid.to_owned()));
+                    if crate::app::in_popout_window(tx) {
+                        tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                    } else {
+                        s.apply_pending_layout_effects(tx);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Opens a native dropdown menu for one of the Thread & Git workspace card rows
 /// (`Editor`, `Actions`, `Branch`, or `Git`).
 pub fn open_workspace_card_menu(s: &mut AppState, which: ThreadCardMenu, tx: &mut Tx) {

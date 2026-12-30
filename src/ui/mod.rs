@@ -13,6 +13,7 @@ pub mod inspector;
 pub(crate) mod issue_view;
 pub(crate) mod line_notes;
 pub mod master_home;
+pub mod master_new_work;
 pub mod master_thread;
 pub mod native_menus;
 pub mod popout;
@@ -1617,6 +1618,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     timeline::mount_draft_hero_base_popover(s, &k, &mut layer);
     timeline::mount_draft_hero_env_popover(s, &k, &mut layer);
     master_home::mount_master_pr_picker_popover(s, false, &k, &mut layer);
+    let solid = custom::kit::solid(&k);
+    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), toolbar_h, false, &solid, &mut layer);
+    master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), false, &solid, &mut layer);
+    master_new_work::mount_master_new_work_base_popover(s, false, &solid, &mut layer);
+    master_new_work::mount_master_new_work_env_popover(s, false, &solid, &mut layer);
     mount_icon_tooltip(s, &k, &mut layer);
     if let Some(req) = &s.fallback_popup_menu {
         let _ = rune_kit::Menu::from_popup_menu(
@@ -1629,7 +1635,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         )
         .build(&k, &mut layer);
     }
-    let solid = custom::kit::solid(&k);
     pr_page::mount_merge_menu(s, &solid, &mut layer);
     dialogs::mount_dialogs(s, &solid, (win_w, win_h), &mut layer);
     usage_view::recaps::mount(s, &k, &mut layer);
@@ -1678,6 +1683,38 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         if s.is_page_focused() {
             s.paste_into_page(content.text());
+            return;
+        }
+        if s.is_master_new_work_popup_visible(false) {
+            let env = s.master_new_work_env_id();
+            if !s.can_operate_in_env(&env) {
+                return;
+            }
+            if let Some(img) = content.image() {
+                s.attach_pasted_png_to_master_new_work(img.png());
+                s.master_feed.new_work.input.focused = true;
+                s.master_feed.bump();
+                tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+            } else if !content.files().is_empty() {
+                let paths: Vec<std::path::PathBuf> = content.files().to_vec();
+                s.attach_files_to_master_new_work(&paths);
+                s.master_feed.new_work.input.focused = true;
+                s.master_feed.bump();
+                tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+            } else if !s.is_any_text_input_focused()
+                && (!content.text().is_empty()
+                    || content.html().is_some_and(|h| !h.is_empty()))
+            {
+                if !crate::composer_md::try_paste_html_fallback(
+                    &mut s.master_feed.new_work.input,
+                    content.text(),
+                    content.html(),
+                ) {
+                    s.master_feed.new_work.input.paste(content.text());
+                }
+                s.master_feed.new_work.input.focused = true;
+                tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+            }
             return;
         }
         // Pasting lands in the main chat only while its composer is there to show it.

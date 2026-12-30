@@ -27,10 +27,13 @@ use crate::protocol::{
 
 pub const MASTER_INPUT_KEY: &str = "master-chatbox-input";
 pub const MASTER_POPOUT_INPUT_KEY: &str = "master-popout-input";
+pub const MASTER_NEW_WORK_INPUT_KEY: &str = "master-launch-input";
 pub const MASTER_SCROLL_KEY: &str = "master-scroll";
 pub const MASTER_POPOUT_SCROLL_KEY: &str = "popout-scroll/master";
 pub const MASTER_ATTACHMENT_TARGET: &str = "__master__";
+pub const MASTER_NEW_WORK_ATTACHMENT_TARGET: &str = "__master_new_work__";
 pub const MASTER_MODEL_TARGET: &str = "__master__";
+pub const MASTER_NEW_WORK_MODEL_TARGET: &str = "__master_new_work__";
 pub const MASTER_COMMAND_LIST_KEY: &str = "master-command-list";
 pub const MASTER_CHATBOX_DEFAULT_W: f32 = 400.0;
 pub const MASTER_CHATBOX_DEFAULT_H: f32 = 520.0;
@@ -2315,7 +2318,7 @@ impl AppState {
             && (self.is_master_page_active() || in_popout)
         {
             if !tx.key_repeat() {
-                self.enter_master_new_work_mode();
+                self.enter_master_new_work_mode_in(in_popout);
                 self.focus_active_master_composer_in_window(tx);
             }
             return true;
@@ -2884,12 +2887,11 @@ impl AppState {
             tx.focus(key, false);
             return false;
         }
-        // On-demand `/new` or `/work` launches a background work thread at 0 Master tokens.
+        // On-demand `/new` or `/work` opens Hub's Draft-Hero-style `+ New work` popup (0 Hub tokens).
         if raw_text.eq_ignore_ascii_case("/new") || raw_text.eq_ignore_ascii_case("/work") {
             self.master.input = crate::composer_md::new_edit("");
-            self.enter_master_new_work_mode();
-            let key = self.master_input_key_for(tx);
-            tx.focus(key, false);
+            self.enter_master_new_work_mode_in(in_popout_window(tx));
+            self.focus_active_master_composer_in_window(tx);
             return false;
         }
         if let Some(rest) = raw_text

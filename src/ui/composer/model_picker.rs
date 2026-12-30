@@ -293,6 +293,10 @@ pub(super) fn render_picker_footer(
             pill_segment(format!("{kp}{key}"), label, checked, leading, k).on_press(
                 move |s: &mut AppState| {
                     let cur_bool = match target_owned.as_deref() {
+                        Some(tid) if tid == crate::app::MASTER_NEW_WORK_MODEL_TARGET => s
+                            .master_new_work_model_selection()
+                            .option_bool(&opt_id)
+                            .unwrap_or(default_val),
                         Some(tid) if tid == crate::app::MASTER_MODEL_TARGET => s
                             .master_model_selection()
                             .option_bool(&opt_id)
@@ -528,9 +532,9 @@ fn active_provider_rail<'a>(
     }
 }
 
-fn visible_model_choices(s: &AppState) -> Vec<ModelSelection> {
+fn visible_model_choices(s: &AppState, target_tid: Option<&str>) -> Vec<ModelSelection> {
     let usable_providers: Vec<_> = s
-        .providers
+        .providers_for_target(target_tid)
         .iter()
         .filter(|p| p.is_usable() && !p.models.is_empty())
         .collect();
@@ -586,7 +590,10 @@ fn apply_model_choice(
         return;
     };
     s.set_thread_model(&id, choice.clone());
-    let applied = if id == crate::app::MASTER_MODEL_TARGET {
+    let applied = if id == crate::app::MASTER_NEW_WORK_MODEL_TARGET {
+        let sel = s.master_new_work_model_selection();
+        sel.model == choice.model && sel.provider_label() == choice.provider_label()
+    } else if id == crate::app::MASTER_MODEL_TARGET {
         let sel = s.master_model_selection();
         sel.model == choice.model && sel.provider_label() == choice.provider_label()
     } else {
@@ -619,7 +626,7 @@ pub fn handle_model_picker_shortcut(
     {
         if !tx.key_repeat() {
             let usable: Vec<_> = s
-                .providers
+                .providers_for_target(target_tid)
                 .iter()
                 .filter(|p| p.is_usable() && !p.models.is_empty())
                 .collect();
@@ -644,7 +651,8 @@ pub fn handle_model_picker_shortcut(
         && let Some(digit) = (1..=9).find(|&i| ev.is_command((b'0' + i) as char))
     {
         if !tx.key_repeat()
-            && let Some(choice) = visible_model_choices(s).into_iter().nth((digit - 1) as usize)
+            && let Some(choice) =
+                visible_model_choices(s, target_tid).into_iter().nth((digit - 1) as usize)
         {
             apply_model_choice(s, target_tid, choice, tx);
         }
@@ -675,7 +683,7 @@ pub(super) fn render_model_picker_popover(
         .unwrap_or("");
 
     let usable_providers: Vec<_> = s
-        .providers
+        .providers_for_target(target_tid)
         .iter()
         .filter(|p| p.is_usable() && !p.models.is_empty())
         .collect();
@@ -1319,19 +1327,39 @@ pub(super) fn render_model_picker_popover(
 
 /// Shared 3-pane Model + Thinking Level + Speed + Permissions popover for Side Chat panes and Master.
 pub fn side_chat_model_picker_popover(s: &AppState, side_thread_id: &str, k: &Kit) -> El {
-    let synthetic = (side_thread_id == crate::app::MASTER_MODEL_TARGET)
-        .then(|| s.master_synthetic_shell());
+    let synthetic = match side_thread_id {
+        crate::app::MASTER_MODEL_TARGET => Some(s.master_synthetic_shell()),
+        crate::app::MASTER_NEW_WORK_MODEL_TARGET => Some(s.master_new_work_synthetic_shell()),
+        _ => None,
+    };
     let side_thr = synthetic
         .as_ref()
         .or_else(|| s.thread_by_id(side_thread_id))
         .or_else(|| s.active_thread());
-    let option_descriptors = s.model_option_descriptors_for_thread(side_thr);
+    let option_descriptors = s.model_option_descriptors_for_target(Some(side_thread_id), side_thr);
     render_model_picker_popover(
         s,
         Some(side_thread_id),
         side_thr,
         &option_descriptors,
         true,
+        k,
+    )
+}
+
+/// 3-pane Model + Reasoning Effort + Speed + Permissions popover for Hub's `+ New work` popup.
+pub fn master_new_work_model_picker_popover(s: &AppState, compact: bool, k: &Kit) -> El {
+    let synthetic = s.master_new_work_synthetic_shell();
+    let option_descriptors = s.model_option_descriptors_for_target(
+        Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET),
+        Some(&synthetic),
+    );
+    render_model_picker_popover(
+        s,
+        Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET),
+        Some(&synthetic),
+        &option_descriptors,
+        compact,
         k,
     )
 }

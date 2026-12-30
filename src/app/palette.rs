@@ -1837,6 +1837,26 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
+        if s.is_master_new_work_popup_visible(false) {
+            if s.is_master_new_work_model_picker_open() {
+                s.close_model_picker(tx);
+                return true;
+            }
+            if s.master_feed.new_work.has_open_submenu() {
+                s.master_feed.new_work.close_submenus();
+                s.request_focus_master_new_work_input();
+                s.apply_pending_layout_effects(tx);
+                s.master_feed.bump();
+                return true;
+            }
+            if s.speech_listening && s.dictating_master_new_work() {
+                s.stop_dictation();
+                return true;
+            }
+            s.reset_master_composer_mode();
+            s.focus_active_master_composer_in_window(tx);
+            return true;
+        }
         if s.draft_hero_env_menu_open {
             s.draft_hero_env_menu_open = false;
             return true;
@@ -2059,12 +2079,17 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if cfg!(target_os = "macos")
-            && (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
-            && s.can("orchestration:operate")
-            && !tx.key_repeat()
-        {
-            s.toggle_speech_dictation();
+        if cfg!(target_os = "macos") && !tx.key_repeat() {
+            if s.is_master_new_work_popup_visible(false) {
+                let env = s.master_new_work_env_id();
+                if s.can_operate_in_env(&env) {
+                    s.toggle_master_new_work_speech_dictation();
+                }
+            } else if (s.is_chat_composer_on_screen() || s.is_master_surface_visible())
+                && s.can("orchestration:operate")
+            {
+                s.toggle_speech_dictation();
+            }
         }
         return true;
     }
@@ -2314,7 +2339,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if ev.mods.shift && !tx.key_repeat() {
-            if s.is_active_thread_draft_hero() {
+            if s.is_master_new_work_popup_visible(false) {
+                if s.master_new_work_uses_worktree() {
+                    s.toggle_master_new_work_base_menu(tx);
+                    return true;
+                }
+            } else if s.is_active_thread_draft_hero() {
                 if s.active_thread()
                     .is_some_and(|t| s.draft_thread_uses_worktree(&t.id))
                 {
@@ -2331,13 +2361,21 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_chat_composer_on_screen() {
+        if s.is_master_new_work_popup_visible(false) {
+            if !tx.key_repeat() {
+                s.toggle_master_new_work_model_picker();
+                s.apply_pending_layout_effects(tx);
+            }
+        } else if s.is_chat_composer_on_screen() {
             s.toggle_model_picker();
         }
         return true;
     }
     if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_chat_composer_on_screen() && !tx.key_repeat() {
+        if s.is_master_new_work_popup_visible(false) && !tx.key_repeat() {
+            s.toggle_master_new_work_model_picker();
+            s.apply_pending_layout_effects(tx);
+        } else if s.is_chat_composer_on_screen() && !tx.key_repeat() {
             s.toggle_model_picker();
         }
         return true;
@@ -2349,7 +2387,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('x') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_active_thread_draft_hero() && !tx.key_repeat() {
+        if s.is_master_new_work_popup_visible(false) && !tx.key_repeat() {
+            s.toggle_master_new_work_worktree();
+            s.apply_pending_layout_effects(tx);
+        } else if s.is_active_thread_draft_hero() && !tx.key_repeat() {
             s.toggle_draft_thread_worktree();
             s.apply_pending_layout_effects(tx);
         }
@@ -2362,7 +2403,11 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('a') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_chat_composer_on_screen() {
+        if s.is_master_new_work_popup_visible(false) {
+            if !tx.key_repeat() {
+                s.toggle_master_new_work_interaction_mode();
+            }
+        } else if s.is_chat_composer_on_screen() {
             s.toggle_interaction_mode();
         }
         return true;

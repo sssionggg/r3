@@ -29,17 +29,21 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     assert!(wide.find("master-home-stage-root").is_some());
     assert!(wide.find("master-sheet-stack").is_none());
     assert!(wide.find("master-header-new-work").is_some());
-    assert!(wide.find("master-launch-bar").is_none());
+    assert!(wide.find("master-launch-popup").is_none());
     assert!(wide.find("master-reply-banner").is_none());
     assert!(wide.duplicate_keys().is_empty());
 
-    // Clicking on-demand + New work slides in the launch bar; Esc cancel hides it back to zero chrome.
+    // Clicking on-demand + New work opens the Draft-Hero-style popup; cancel hides it cleanly.
     wide.click("master-header-new-work");
     settle_frames(&mut wide, 2);
-    assert!(wide.find("master-launch-bar").is_some());
+    assert!(wide.find("master-launch-popup").is_some());
+    assert!(wide.find("master-launch-heading").is_some());
+    assert!(wide.find("master-launch-project").is_some());
+    assert!(wide.find("master-launch-composer-card").is_some());
+    assert!(wide.find("master-launch-workspace-bar").is_some());
     wide.click("master-launch-cancel");
     settle_frames(&mut wide, 2);
-    assert!(wide.find("master-launch-bar").is_none());
+    assert!(wide.find("master-launch-popup").is_none());
     assert!(wide.duplicate_keys().is_empty());
 
     // Open Working popover cleanly.
@@ -438,10 +442,12 @@ fn master_phase2_cross_server_inline_approval_launch_reply_and_peer_link_guard()
         let draft = MasterLaunchDraft {
             env_id: Some("env-remote".to_owned()),
             project_id: Some("proj-remote".to_owned()),
+            no_project: false,
             use_worktree: true,
             base_ref: Some("origin/main".to_owned()),
             model_selection: None,
             runtime_mode: Some("approval-required".to_owned()),
+            interaction_mode: None,
             batch_models: vec![
                 ModelSelection::new("codex", "gpt-6.3-astra"),
                 ModelSelection::new("claude-code", "claude-opus-5-6"),
@@ -3976,12 +3982,14 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.draft_threads.is_empty());
-    assert!(rt.find("master-launch-bar").is_none());
+    assert!(rt.find("master-launch-popup").is_none());
 
-    // 1. While Hub composer is focused, Cmd+N activates + New work without leaving Hub.
+    // 1. While Hub composer is focused (even with an in-progress draft), Cmd+N opens the New Work
+    //    popup without leaving Hub or clobbering Hub's draft, and focuses the popup input.
     rt.click(MASTER_INPUT_KEY);
     settle_frames(&mut rt, 2);
     assert!(rt.state.master.input.focused);
+    rt.state.master.input = crate::composer_md::new_edit("hub draft");
     command(&mut rt, 'n', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.draft_threads.is_empty());
@@ -3989,25 +3997,29 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         rt.state.master_feed.composer_mode,
         MasterComposerMode::NewWork(_)
     ));
-    assert!(rt.find("master-launch-bar").is_some());
-    assert!(rt.state.master.input.focused);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
+    assert!(!rt.state.master.input.focused);
     rt.key(KeyEvent::from(Key::Text("a".into())));
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.master.input.text, "a");
+    assert_eq!(rt.state.master_feed.new_work.input.text, "a");
+    assert_eq!(rt.state.master.input.text, "hub draft");
 
-    // Esc exits + New work cleanly back to default Hub mode.
-    rt.state.master.input = crate::composer_md::new_edit("");
+    // Esc exits + New work cleanly back to default Hub mode while preserving Hub's draft.
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("");
     rt.key(KeyEvent::from(Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(matches!(
         rt.state.master_feed.composer_mode,
         MasterComposerMode::Master
     ));
-    assert!(rt.find("master-launch-bar").is_none());
+    assert!(rt.find("master-launch-popup").is_none());
+    assert_eq!(rt.state.master.input.text, "hub draft");
 
     // 2. While in j/k triage mode (composer unfocused), Cmd+N (including Mod+N with ctrl held as
-    //    on Windows/Linux) exits triage, activates + New work, and focuses Hub composer so typing
+    //    on Windows/Linux) exits triage, opens the New Work popup, and focuses its input so typing
     //    "j" enters text instead of stepping rows.
+    rt.state.master.input = crate::composer_md::new_edit("");
     rt.key(KeyEvent::from(Key::Escape));
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
@@ -4033,17 +4045,17 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         rt.state.master_feed.composer_mode,
         MasterComposerMode::NewWork(_)
     ));
-    assert!(rt.find("master-launch-bar").is_some());
-    assert!(rt.state.master.input.focused);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
     rt.key(KeyEvent::from(Key::Text("j".into())));
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.master.input.text, "j");
+    assert_eq!(rt.state.master_feed.new_work.input.text, "j");
     assert!(rt.state.master_feed.focused_row_key.is_none());
 
     // 3. While a focused-server thread Slide-Over Sheet (and transient popover) is open and its
     //    native thread composer is focused, Cmd+N dismisses the sheet & popover, stays on Hub,
-    //    activates + New work, and focuses Hub's composer.
-    rt.state.master.input = crate::composer_md::new_edit("");
+    //    opens the New Work popup, and focuses its input.
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("");
     rt.state.reset_master_composer_mode();
     rt.state.master_peek_thread("env-home".to_owned(), "t-hub-2".to_owned());
     rt.state.master_feed.working_popover_open = true;
@@ -4060,16 +4072,16 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         rt.state.master_feed.composer_mode,
         MasterComposerMode::NewWork(_)
     ));
-    assert!(rt.find("master-launch-bar").is_some());
-    assert!(rt.state.master.input.focused);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.state.master_feed.new_work.input.focused);
     rt.key(KeyEvent::from(Key::Text("x".into())));
     settle_frames(&mut rt, 2);
-    assert_eq!(rt.state.master.input.text, "x");
+    assert_eq!(rt.state.master_feed.new_work.input.text, "x");
     assert!(rt.duplicate_keys().is_empty());
 
     // 4. Outside Hub (WorkspaceTab::Chat, even with the companion floating Hub chatbox focused),
     //    Cmd+N keeps opening a regular new draft thread as before.
-    rt.state.master.input = crate::composer_md::new_edit("");
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("");
     rt.state.reset_master_composer_mode();
     rt.state.switch_tab(WorkspaceTab::Chat);
     rt.state.open_master_chatbox();
@@ -4088,8 +4100,8 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         MasterComposerMode::Master
     ));
 
-    // 5. Detached Hub HUD popout window (`popout:master`): Cmd+N activates + New work and focuses
-    //    the popout composer without touching main-window `pending_focus_key`.
+    // 5. Detached Hub HUD popout window (`popout:master`): Cmd+N opens the New Work popup inside
+    //    the popout and focuses its input without touching main-window `pending_focus_key`.
     let (pop_state, _pop_rx) = live();
     let mut pop = Runtime::new(
         pop_state,
@@ -4107,11 +4119,12 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         pop.state.master_feed.composer_mode,
         MasterComposerMode::NewWork(_)
     ));
-    assert!(pop.find("master-launch-bar").is_some());
+    assert!(pop.find("master-launch-popup").is_some());
     assert!(pop.state.pending_focus_key.is_none());
     pop.key(KeyEvent::from(Key::Text("p".into())));
     settle_frames(&mut pop, 2);
-    assert_eq!(pop.state.master.input.text, "p");
+    assert_eq!(pop.state.master_feed.new_work.input.text, "p");
+    assert!(pop.duplicate_keys().is_empty());
 }
 
 #[test]
@@ -5542,4 +5555,325 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
         }]
     );
     assert!(pop.state.nav_history.is_empty());
+}
+
+#[test]
+fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
+    use super::harness::{command, key_ev, popup_has_item};
+    use crate::protocol::{ServerProvider, ServerProviderModel, VcsRef};
+    use rune::{Key, KeyEvent};
+
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.label = "Mac Studio".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
+    state.projects = crate::tracked::TrackedVec::from(vec![
+        ProjectShell {
+            id: "proj-alpha".to_owned(),
+            title: "alpha-service".to_owned(),
+            workspace_root: "/work/alpha".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-beta".to_owned(),
+            title: "beta-web".to_owned(),
+            workspace_root: "/work/beta".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-scratch".to_owned(),
+            title: "Scratch".to_owned(),
+            workspace_root: "/tmp/scratch".to_owned(),
+            ..ProjectShell::default()
+        },
+    ]);
+    state.providers = crate::tracked::TrackedVec::from(vec![
+        ServerProvider {
+            instance_id: "claude-code".to_owned(),
+            driver: "claude-code".to_owned(),
+            enabled: Some(true),
+            status: Some("ready".to_owned()),
+            models: vec![ServerProviderModel {
+                slug: "claude-opus-5-6".to_owned(),
+                name: "Claude Opus 5.6".to_owned(),
+                ..ServerProviderModel::default()
+            }],
+            ..ServerProvider::default()
+        },
+        ServerProvider {
+            instance_id: "codex".to_owned(),
+            driver: "codex".to_owned(),
+            enabled: Some(true),
+            status: Some("ready".to_owned()),
+            models: vec![ServerProviderModel {
+                slug: "gpt-6.3-astra".to_owned(),
+                name: "GPT-6.3 Astra".to_owned(),
+                ..ServerProviderModel::default()
+            }],
+            ..ServerProvider::default()
+        },
+    ]);
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "proj-beta".to_owned(),
+        repository: "acme/beta-web".to_owned(),
+        number: 3892,
+        title: "Refactor checkout flow".to_owned(),
+        state: "open".to_owned(),
+        head_branch: "feat/checkout-v2".to_owned(),
+        base_branch: "main".to_owned(),
+        ..PullRequestEntry::default()
+    });
+    state.record_vcs_refs_for_env(
+        "env-home",
+        "/work/beta",
+        &[
+            VcsRef {
+                name: "main".to_owned(),
+                is_default: true,
+                current: true,
+                ..VcsRef::default()
+            },
+            VcsRef {
+                name: "release/2.0".to_owned(),
+                ..VcsRef::default()
+            },
+            VcsRef {
+                name: "origin/feat/checkout-v2".to_owned(),
+                ..VcsRef::default()
+            },
+        ],
+    );
+
+    // Register a second live remote environment with its own repo and provider catalog.
+    let (remote_bridge, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Linux Box".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-api".to_owned(),
+        workspace_root: "/srv/remote-api".to_owned(),
+        ..ProjectShell::default()
+    }];
+    remote.live.providers = crate::tracked::TrackedVec::from(vec![ServerProvider {
+        instance_id: "codex".to_owned(),
+        driver: "codex".to_owned(),
+        enabled: Some(true),
+        status: Some("ready".to_owned()),
+        models: vec![ServerProviderModel {
+            slug: "gpt-6.3-astra".to_owned(),
+            name: "GPT-6.3 Astra".to_owned(),
+            ..ServerProviderModel::default()
+        }],
+        ..ServerProvider::default()
+    }]);
+    remote
+        .live
+        .project_default_branches
+        .insert("proj-rem".to_owned(), "develop".to_owned());
+    state.other_servers.list_mut().push(remote);
+
+    // Give Hub its own model & Build mode so we prove the popup never mutates Hub's settings.
+    state.master.pending_model_selection =
+        Some(ModelSelection::new("claude-code", "claude-opus-5-6"));
+    state.master.pending_interaction_mode = "default".to_owned();
+    state.master.pending_runtime_mode = Some("full-access".to_owned());
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = mount_sized(state, 1280.0, 820.0);
+    rt.on_key = Some(crate::app::handle_key);
+    while rx_home.try_recv().is_ok() {}
+    while rx_remote.try_recv().is_ok() {}
+
+    // 1. Open popup via `+ New work` button.
+    rt.click("master-header-new-work");
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_some());
+    assert!(rt.find("master-launch-project").is_some());
+    assert!(rt.find("master-launch-no-project").is_some());
+    assert!(rt.find("master-launch-local-btn").is_some());
+    assert!(rt.find("master-launch-worktree").is_some());
+    assert!(rt.find("master-launch-env").is_some());
+    assert!(rt.find("master-launch-perm").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 2. Native project picker menu switches to `beta-web`, and "No project" hides worktree controls.
+    rt.click("master-launch-project");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.new_work.project_menu_open);
+    let menu = rt.popup_menu().expect("new work native project menu");
+    assert!(popup_has_item(menu, "project:proj-alpha"));
+    assert!(popup_has_item(menu, "project:proj-beta"));
+    assert!(popup_has_item(menu, "no-project"));
+    assert!(popup_has_item(menu, "add-project"));
+    rt.resolve_popup(Some("no-project")).unwrap();
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_new_work_is_no_project());
+    assert!(rt.find("master-launch-worktree").is_none());
+    assert!(rt.find("master-launch-base-branch-btn").is_none());
+
+    // Switch to `beta-web` -> Local/Worktree & Base branch reappear.
+    rt.update(|s, _| s.set_master_new_work_project(Some("proj-beta".to_owned())));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_new_work_is_no_project());
+    assert!(rt.find("master-launch-worktree").is_some());
+
+    // 3. Toggle Local <-> Worktree and open searchable Base Branch & #PR popover.
+    if !rt.state.master_new_work_uses_worktree() {
+        rt.click("master-launch-worktree");
+        settle_frames(&mut rt, 2);
+    }
+    assert!(rt.state.master_new_work_uses_worktree());
+    assert!(rt.find("master-launch-base-branch-btn").is_some());
+    rt.click("master-launch-base-branch-btn");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.new_work.base_menu_open);
+    assert!(rt.find("master-launch-base-search").is_some());
+    assert!(rt.find("master-launch-base-pr/3892").is_some());
+    assert!(rt.find("master-launch-base-opt/release/2.0").is_some());
+
+    // Esc closes the base-branch popover WITHOUT closing the New Work popup!
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_feed.new_work.base_menu_open);
+    assert!(rt.find("master-launch-popup").is_some());
+
+    // Re-open base popover and pick PR #3892 head branch.
+    rt.click("master-launch-base-branch-btn");
+    settle_frames(&mut rt, 2);
+    rt.click("master-launch-base-pr/3892");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_new_work_resolved_base_ref(),
+        "origin/feat/checkout-v2"
+    );
+
+    // 4. Toggle Plan mode, Permissions, and choose a different model inside the popup —
+    //    Hub's own model, interaction mode, and runtime mode must remain untouched!
+    rt.click(&format!("side-chat-plan/{MASTER_NEW_WORK_MODEL_TARGET}"));
+    rt.click("master-launch-perm");
+    rt.click(&format!(
+        "side-chat-model-trigger/{MASTER_NEW_WORK_MODEL_TARGET}"
+    ));
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.is_master_new_work_model_picker_open());
+    assert!(rt.find("master-launch-model-popover").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+    rt.update(|s, tx| {
+        s.set_thread_model(
+            MASTER_NEW_WORK_MODEL_TARGET,
+            ModelSelection::new("codex", "gpt-6.3-astra"),
+        );
+        s.close_model_picker(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_new_work_interaction_mode(), "plan");
+    assert_eq!(rt.state.master_new_work_runtime_mode(), "approval-required");
+    assert_eq!(rt.state.master_new_work_model_selection().model, "gpt-6.3-astra");
+    // Hub's own settings did NOT change:
+    assert_eq!(rt.state.master_interaction_mode(), "default");
+    assert_eq!(rt.state.master_runtime_mode(), "full-access");
+    assert_eq!(rt.state.master_model_selection().model, "claude-opus-5-6");
+
+    // 5. Submit with Enter -> launches in background (stays on Hub!) with exact draft config.
+    assert!(
+        rt.state.master_feed.new_work.input.focused,
+        "closing model picker must keep New Work input focused"
+    );
+    rt.state.master_feed.new_work.input =
+        crate::composer_md::new_edit("Plan the checkout migration");
+    rt.state.master_feed.new_work.input.focused = true;
+    settle_frames(&mut rt, 1);
+    rt.key(KeyEvent::from(Key::Enter));
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(
+        rt.find("master-launch-popup").is_none(),
+        "popup still open! mode={:?} focused={} text={:?} err={:?} notice={:?}",
+        rt.state.master_feed.composer_mode,
+        rt.state.master_feed.new_work.input.focused,
+        rt.state.master_feed.new_work.input.text,
+        rt.state.error_banner,
+        rt.state.notice_banner,
+    );
+    assert!(rt.state.master_feed.new_work.input.text.is_empty());
+    let mut launched = None;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            launched = Some(*req);
+        }
+    }
+    let req = launched.expect("Enter in New Work popup must dispatch LaunchThread");
+    assert!(req.background, "plain Enter must launch in background");
+    assert_eq!(req.project_id, "proj-beta");
+    assert!(req.use_worktree);
+    assert_eq!(
+        req.worktree_base_ref.as_deref(),
+        Some("origin/feat/checkout-v2")
+    );
+    assert_eq!(req.interaction_mode, "plan");
+    assert_eq!(req.runtime_mode, "approval-required");
+    assert_eq!(req.model_selection.model, "gpt-6.3-astra");
+
+    // 6. Re-open popup, switch to remote environment via Env popover, and submit with Cmd+Enter.
+    command(&mut rt, 'n', false);
+    assert!(rt.find("master-launch-popup").is_some());
+    rt.click("master-launch-env");
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.state.master_feed.new_work.env_menu_open,
+        "env_menu_open=false! live_count={} envs={:?} el={:?}",
+        rt.state.live_environment_count(),
+        rt.state
+            .connected_environment_summaries()
+            .iter()
+            .map(|e| (&e.environment_id, e.reach))
+            .collect::<Vec<_>>(),
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("master-launch-env")),
+    );
+    assert!(rt.find("master-launch-env-opt/env-home").is_some());
+    assert!(rt.find("master-launch-env-opt/env-remote").is_some());
+    rt.click("master-launch-env-opt/env-remote");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_new_work_env_id(), "env-remote");
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-rem".to_owned())
+    );
+    assert_eq!(rt.state.master_new_work_resolved_base_ref(), "develop");
+
+    // Clicking the dimmed scrim outside the popup closes it cleanly.
+    rt.pointer_down(12.0, 12.0);
+    rt.pointer_up(12.0, 12.0);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_none());
+
+    // Re-open, switch to remote env again, and submit with Cmd+Enter -> launches & opens Chat.
+    command(&mut rt, 'n', false);
+    rt.update(|s, tx| {
+        s.set_master_new_work_env("env-remote");
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.new_work.input.focused);
+    rt.state.master_feed.new_work.input = crate::composer_md::new_edit("Check remote logs");
+    rt.state.master_feed.new_work.input.focused = true;
+    settle_frames(&mut rt, 1);
+    rt.key(key_ev(Key::Enter, true, false, false));
+    settle_frames(&mut rt, 3);
+    assert!(rt.find("master-launch-popup").is_none());
+    let mut remote_launch = None;
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            remote_launch = Some(*req);
+        }
+    }
+    let rreq = remote_launch.expect("Cmd+Enter on remote env must dispatch LaunchThread");
+    assert_eq!(rreq.project_id, "proj-rem");
+    assert_eq!(rreq.worktree_base_ref.as_deref(), Some("develop"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.duplicate_keys().is_empty());
 }

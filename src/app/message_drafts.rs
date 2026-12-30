@@ -138,7 +138,7 @@ impl AppState {
 
     /// Puts what the open thread's composer holds away for when the thread opens again.
     pub(super) fn stow_composer(&mut self) {
-        if !self.dictating_master() {
+        if !self.dictating_master() && !self.dictating_master_new_work() {
             self.stop_dictation();
         }
         self.close_diff_note();
@@ -199,6 +199,7 @@ impl AppState {
         self.composer_attachments
             .iter()
             .chain(self.master.attachments.iter())
+            .chain(self.master_feed.new_work.attachments.iter())
             .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
             .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
             .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
@@ -214,6 +215,7 @@ impl AppState {
         self.composer_attachments
             .iter_mut()
             .chain(self.master.attachments.iter_mut())
+            .chain(self.master_feed.new_work.attachments.iter_mut())
             .chain(self.composer_stashes.iter_mut().flat_map(|s| &mut s.content.attachments))
             .chain(self.composer_aside.iter_mut().flat_map(|c| &mut c.attachments))
             .chain(self.returned_messages.values_mut().flat_map(|c| &mut c.attachments))

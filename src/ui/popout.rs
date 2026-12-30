@@ -148,12 +148,40 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
 
     let mut layer = Vec::new();
     let solid = crate::ui::custom::kit::solid(k);
-    let win_w = cx.window_size().0;
+    let (win_w, win_h) = cx.window_size();
     if let Some(ref tid) = master_id {
         dialogs::mount_approval(s, Some(tid.as_str()), &solid, &mut layer);
         dialogs::mount_confirm_rollback(s, Some(tid.as_str()), &solid, &mut layer);
     }
     master_home::mount_master_pr_picker_popover(s, true, k, &mut layer);
+    crate::ui::master_new_work::mount_master_new_work_popup(
+        s,
+        (win_w, win_h),
+        44.0,
+        true,
+        &solid,
+        &mut layer,
+    );
+    crate::ui::master_new_work::mount_master_new_work_model_popover(
+        s,
+        (win_w, win_h),
+        true,
+        &solid,
+        &mut layer,
+    );
+    crate::ui::master_new_work::mount_master_new_work_base_popover(s, true, &solid, &mut layer);
+    crate::ui::master_new_work::mount_master_new_work_env_popover(s, true, &solid, &mut layer);
+    if let Some(req) = &s.fallback_popup_menu {
+        let _ = rune_kit::Menu::from_popup_menu(
+            "native-popup-fallback",
+            req,
+            |s: &mut AppState, picked, tx: &mut Tx| {
+                s.fallback_popup_menu = None;
+                tx.resolve_popup_menu(picked);
+            },
+        )
+        .build(k, &mut layer);
+    }
     crate::ui::mount_floating_toasts(s, win_w, &solid, &mut layer);
     if s.quit_hold.hint_visible() {
         layer.push(crate::ui::quit_hint(s, &solid));
@@ -173,6 +201,26 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
                     s.close_approval_review(Some(&tid));
                     return true;
                 }
+            }
+            if s.is_master_new_work_popup_visible(true) {
+                if s.is_master_new_work_model_picker_open() {
+                    s.close_model_picker(tx);
+                    return true;
+                }
+                if s.master_feed.new_work.has_open_submenu() {
+                    s.master_feed.new_work.close_submenus();
+                    s.master_feed.new_work.input.focused = true;
+                    tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                    s.master_feed.bump();
+                    return true;
+                }
+                if s.speech_listening && s.dictating_master_new_work() {
+                    s.stop_dictation();
+                    return true;
+                }
+                s.reset_master_composer_mode();
+                s.focus_active_master_composer_in_window(tx);
+                return true;
             }
             if s.is_master_model_picker_open() {
                 s.close_model_picker(tx);
@@ -425,6 +473,16 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
         {
             return false;
         }
+        if s.is_master_new_work_model_picker_open()
+            && crate::ui::composer::handle_model_picker_shortcut(
+                s,
+                Some(crate::app::MASTER_NEW_WORK_MODEL_TARGET),
+                ev,
+                tx,
+            )
+        {
+            return true;
+        }
         let picker_target = s.master_model_picker_key().to_owned();
         if s.side_chat_model_picker_thread.as_deref() == Some(picker_target.as_str())
             && crate::ui::composer::handle_model_picker_shortcut(
@@ -446,10 +504,49 @@ pub fn handle_popout_key(s: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::T
         }
         if ev.is_command('n') && !ev.mods.alt {
             if !tx.key_repeat() {
-                s.enter_master_new_work_mode();
+                s.enter_master_new_work_mode_in(true);
                 s.focus_active_master_composer_in_window(tx);
             }
             return true;
+        }
+        if s.is_master_new_work_popup_visible(true) {
+            if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
+                if !tx.key_repeat() {
+                    s.toggle_master_new_work_model_picker();
+                    if s.is_master_new_work_model_picker_open() {
+                        tx.focus("sc-model-picker-search", false);
+                    } else {
+                        tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                    }
+                }
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
+                if !tx.key_repeat() {
+                    s.toggle_master_new_work_interaction_mode();
+                }
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('x') {
+                if !tx.key_repeat() {
+                    s.toggle_master_new_work_worktree();
+                    tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
+                }
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('g') {
+                if !tx.key_repeat() && s.master_new_work_uses_worktree() {
+                    s.toggle_master_new_work_base_menu(tx);
+                }
+                return true;
+            }
+            if ev.mods.shift && !ev.mods.alt && ev.is_command('d') {
+                let env = s.master_new_work_env_id();
+                if cfg!(target_os = "macos") && s.can_operate_in_env(&env) && !tx.key_repeat() {
+                    s.toggle_master_new_work_speech_dictation();
+                }
+                return true;
+            }
         }
         if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
             if !tx.key_repeat() {
