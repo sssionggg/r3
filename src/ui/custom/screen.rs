@@ -40,7 +40,7 @@ pub fn general(key: &str) -> String {
     }
     if let Some((kind, rest)) = key.split_once('/') {
         return match rest.rsplit_once('/') {
-            _ if matches!(kind, "panel" | "rail-page") => key.to_owned(),
+            _ if matches!(kind, "panel" | "rail-page" | "nav-page") => key.to_owned(),
             Some((_, last)) if WORD_LAST.contains(&kind) => format!("{kind}/*/{last}"),
             _ => format!("{kind}/*"),
         };
@@ -139,6 +139,20 @@ impl Tree {
         out.truncate(out.trim_end().len());
         out
     }
+
+    fn strip_protected(&mut self) {
+        self.0.retain(|(key, _)| !is_protected(key));
+        for (_, inside) in &mut self.0 {
+            inside.strip_protected();
+        }
+    }
+}
+
+/// [`MAP`] with any newly protected subtrees stripped, mirroring [`Tree::add`].
+pub fn active_map() -> String {
+    let mut tree = Tree::parse(MAP);
+    tree.strip_protected();
+    tree.outline()
 }
 
 thread_local! {

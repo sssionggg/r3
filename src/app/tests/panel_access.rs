@@ -1106,3 +1106,178 @@ fn panel_pr_job_refuses_to_run_after_environment_hot_swap() {
         "expected cross-environment rejection banner, got: {why}"
     );
 }
+
+#[test]
+fn hub_events_api_exposes_redacted_bounded_filtered_events_without_secrets_or_prompts() {
+    use crate::hub_events::{CustomEventAction, CustomEventInput, CustomEventLevel};
+
+    let (mut state, _sent) = live();
+    let base_ms = crate::protocol::epoch_ms_now() - 60_000;
+    // Seed 55 events (> 50 cap), including one dismissed, one resolved receipt, and one with secrets + prompt + url.
+    for i in 0..52i64 {
+        state.push_hub_custom_events(
+            vec![CustomEventInput {
+                action: CustomEventAction::Upsert,
+                key: Some(format!("ci:job-{i}")),
+                source: Some("ci".to_owned()),
+                title: Some(format!("Job {i} passed")),
+                summary: Some(format!("Run #{i}")),
+                badge: Some("ok".to_owned()),
+                repo: Some("acme/api".to_owned()),
+                pr: Some((i + 1) as u64),
+                level: CustomEventLevel::Unread,
+                happened_ms: Some(base_ms + i),
+                ..Default::default()
+            }],
+            None,
+        );
+    }
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                action: CustomEventAction::Upsert,
+                key: Some("deploy:token=super-secret-key-999".to_owned()),
+                source: Some("deploy".to_owned()),
+                title: Some("Deploy failed with Authorization: Bearer top-secret-jwt-123".to_owned()),
+                summary: Some("Webhook secret=very-secret-value-456".to_owned()),
+                badge: Some("api_key=badge-secret-789".to_owned()),
+                repo: Some("acme/web".to_owned()),
+                pr: Some(412),
+                url: Some("https://ci.example.com/run?token=never-expose-url".to_owned()),
+                prompt: Some("SECRET PROMPT PAYLOAD NEVER EXPOSE".to_owned()),
+                level: CustomEventLevel::Decide,
+                happened_ms: Some(base_ms + 9_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                action: CustomEventAction::Upsert,
+                key: Some("src-redact-test".to_owned()),
+                source: Some("hook?token=source-secret-111".to_owned()),
+                title: Some("Source check".to_owned()),
+                level: CustomEventLevel::Unread,
+                happened_ms: Some(base_ms + 8_500),
+                ..Default::default()
+            },
+            CustomEventInput {
+                action: CustomEventAction::Upsert,
+                key: Some("gh:resolved-1".to_owned()),
+                source: Some("github".to_owned()),
+                title: Some("PR merged".to_owned()),
+                level: CustomEventLevel::Receipt,
+                happened_ms: Some(base_ms + 8_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                action: CustomEventAction::Upsert,
+                key: Some("dismissed-key".to_owned()),
+                source: Some("deploy".to_owned()),
+                title: Some("Should not appear".to_owned()),
+                level: CustomEventLevel::Unread,
+                happened_ms: Some(base_ms + 9_500),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+    // Mark one resolved and dismiss the dismissed one.
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                action: CustomEventAction::Resolve,
+                key: Some("gh:resolved-1".to_owned()),
+                happened_ms: Some(base_ms + 8_000),
+                ..Default::default()
+            },
+            CustomEventInput {
+                action: CustomEventAction::Dismiss,
+                key: Some("dismissed-key".to_owned()),
+                ..Default::default()
+            },
+        ],
+        None,
+    );
+
+    let mut rt = runtime(state);
+    let source = r#"
+const ui = require("@rune/ui");
+const r3 = require("@r3/host");
+module.exports = {
+  render() {
+    const all = r3.events();
+    const raw = r3.hubEvents();
+    const deploy = r3.events("DEPLOY");
+    const gh = r3.events("github");
+    r3.save("snapshot", {
+      total: all.length,
+      rawTotal: raw.length,
+      deployCount: deploy.length,
+      first: deploy[0] || null,
+      firstKeys: deploy[0] ? Object.keys(deploy[0]).sort() : [],
+      ghFirst: gh[0] || null,
+      sourceRedacted: all[1] ? all[1].source : null,
+      newestMs: all[0] ? all[0].happenedMs : null,
+      oldestMs: all.length ? all[all.length - 1].happenedMs : null,
+    });
+    return ui.text(`events:${all.length}`);
+  },
+};
+"#;
+    let mut change = Change::parse(
+        r#"{"name":"Events","panels":{"evpanel":{"place":"hub-band","title":"Events"}}}"#,
+    )
+    .unwrap();
+    change.sources.insert("evpanel".to_owned(), source.to_owned());
+    assert!(
+        rt.state.apply_ui_change(A, "ev#0", &change),
+        "{:?}",
+        rt.state.custom.threads.failures
+    );
+    rt.state.switch_tab(WorkspaceTab::Master);
+    settle(&mut rt);
+
+    let snap = rt
+        .state
+        .custom
+        .panels
+        .get("evpanel")
+        .unwrap()
+        .keeps("snapshot")
+        .expect("panel saved snapshot");
+    assert_eq!(snap["total"], 50, "must cap exposed events to newest 50");
+    assert_eq!(snap["rawTotal"], 50);
+    assert_eq!(snap["deployCount"], 1, "case-insensitive source filter excludes dismissed");
+    assert_eq!(snap["newestMs"], base_ms + 9_000, "newest event first");
+    assert_eq!(
+        snap["firstKeys"],
+        json!(["badge", "happenedMs", "id", "key", "level", "pr", "repo", "resolved", "source", "summary", "title"]),
+        "must expose ONLY the 11 safe fields (no url/prompt/env/thread/fingerprint)"
+    );
+
+    let serialized = serde_json::to_string(&snap).unwrap();
+    for secret in [
+        "top-secret-jwt-123",
+        "very-secret-value-456",
+        "super-secret-key-999",
+        "badge-secret-789",
+        "source-secret-111",
+        "never-expose-url",
+        "SECRET PROMPT PAYLOAD",
+        "Should not appear",
+    ] {
+        assert!(!serialized.contains(secret), "secret/disallowed text leaked: {secret} in {serialized}");
+    }
+    assert_eq!(snap["first"]["key"], "deploy:token=[REDACTED]");
+    assert_eq!(snap["first"]["badge"], "api_key=[REDACTED]");
+    assert_eq!(snap["first"]["summary"], "Webhook secret=[REDACTED]");
+    assert!(
+        snap["first"]["title"].as_str().unwrap().contains("Bearer [REDACTED]"),
+        "{}",
+        snap["first"]["title"]
+    );
+    assert_eq!(snap["sourceRedacted"], "hook?token=[REDACTED]");
+    assert_eq!(snap["first"]["level"], "decide");
+    assert_eq!(snap["first"]["pr"], 412);
+    assert_eq!(snap["first"]["resolved"], false);
+    assert_eq!(snap["ghFirst"]["level"], "receipt");
+    assert_eq!(snap["ghFirst"]["resolved"], true);
+}
