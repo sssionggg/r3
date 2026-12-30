@@ -6181,3 +6181,449 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     );
     assert!(rt.find("master-row/env-home/t-read").is_none());
 }
+
+#[test]
+fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreography() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+
+    let mut t1 = test_thread("t-anim-1", "proj-t3code", "First stacked sheet thread");
+    t1.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    for num in [5001u64, 5002] {
+        t1.pull_requests.push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/core-rs".to_owned(),
+            number: num,
+            url: format!("https://github.com/acme/core-rs/pull/{num}"),
+            snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
+                state: Some("open".to_owned()),
+                title: Some(format!("Redo Hub sheet stack motion #{num}")),
+                checks_state: Some("passing".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        state.pull_requests.push(PullRequestEntry {
+            repository: "acme/core-rs".to_owned(),
+            number: num,
+            title: format!("Redo Hub sheet stack motion #{num}"),
+            state: "open".to_owned(),
+            checks_state: Some("passing".to_owned()),
+            ..Default::default()
+        });
+    }
+    let mut t2 = test_thread("t-anim-2", "proj-t3code", "Second stacked sheet thread");
+    t2.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert(
+        "t-anim-1".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-anim-1".to_owned(),
+            message_id: "u-anim-1".to_owned(),
+            text: "Inspect the stacked slide-over animation".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "2026-12-30T05:00:00Z".to_owned(),
+            automation: None,
+        }],
+    );
+    state.timelines.insert(
+        "t-anim-2".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-anim-2".to_owned(),
+            message_id: "u-anim-2".to_owned(),
+            text: "Second thread for lateral stepping".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "2026-12-30T05:05:00Z".to_owned(),
+            automation: None,
+        }],
+    );
+    state.thread_diffs.insert(
+        "t-anim-1".to_owned(),
+        "diff --git a/src/ui/master_home.rs b/src/ui/master_home.rs\n--- a/src/ui/master_home.rs\n+++ b/src/ui/master_home.rs\n@@ -1 +1 @@\n-old\n+new\n".to_owned(),
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-anim-1", "t-anim-2"].into_iter().enumerate() {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
+    let stage_right = stage_rect[0] + stage_rect[2];
+    let expected_sheet_w = crate::ui::master_home::master_sheet_width(stage_rect[2]);
+    let expected_rest_x = stage_right - 10.0 - expected_sheet_w;
+
+    // 1. Open Layer 1: slides in smoothly from the right edge at full opacity while dim fades in.
+    rt.click("master-row-peek/env-home/t-anim-1");
+    let layer1_id = rt.state.master_feed.sheet_stack[0].id;
+    let layer1_key = format!("master-sheet-layer/{layer1_id}");
+    let veil1_key = format!("master-sheet-veil/{layer1_id}");
+
+    let (r_open_1, op_open_1) = rt.presented(&layer1_key).expect("layer 1 mounted on frame 1");
+    let (_, dim_op_1) = rt.presented("master-sheet-dim").expect("dim mounted on frame 1");
+    assert!(
+        r_open_1[0] > expected_rest_x + 200.0 && r_open_1[0] < stage_right,
+        "layer 1 must enter immediately from the right edge (x={}, rest_x={}, stage_right={})",
+        r_open_1[0],
+        expected_rest_x,
+        stage_right
+    );
+    assert!(
+        op_open_1 >= 0.99,
+        "entering sheet must stay opaque while sliding in, got opacity={op_open_1}"
+    );
+    assert!(
+        dim_op_1 > 0.0 && dim_op_1 < 0.99,
+        "backdrop dim must fade in smoothly on open, got opacity={dim_op_1}"
+    );
+
+    let mut prev_x = r_open_1[0];
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+        let (r, op) = rt.presented(&layer1_key).expect("layer 1 during enter");
+        assert!(
+            r[0] <= prev_x + 0.05 && r[0] >= expected_rest_x - 0.5,
+            "layer 1 enter must glide monotonically leftward without overshoot (prev={prev_x}, cur={}, rest={expected_rest_x})",
+            r[0]
+        );
+        assert!(op >= 0.99, "layer 1 must remain opaque throughout slide-in (op={op})");
+        prev_x = r[0];
+    }
+    let (r_rest, _) = rt.presented(&layer1_key).expect("layer 1 settled");
+    assert!(
+        (r_rest[0] - expected_rest_x).abs() < 1.0,
+        "layer 1 must land at expected_rest_x ({expected_rest_x}), got {}",
+        r_rest[0]
+    );
+    let rest_h = r_rest[3];
+    let (_, dim_settled) = rt.presented("master-sheet-dim").expect("dim settled");
+    assert!(dim_settled >= 0.99);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 2. Push Layer 2 PR sheet: Layer 1 keeps its identity, glides left & tucks via scale,
+    //    its veil fades in over its retiring body, and Layer 2 slides in from the right edge.
+    rt.click("card-pr/acme/core-rs/5001");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert_eq!(rt.state.master_feed.sheet_stack[0].id, layer1_id);
+    let layer2_id = rt.state.master_feed.sheet_stack[1].id;
+    assert_ne!(layer2_id, layer1_id);
+    let layer2_key = format!("master-sheet-layer/{layer2_id}");
+
+    let (r1_push_1, _) = rt.presented(&layer1_key).expect("layer 1 stays mounted on push");
+    let (r2_push_1, op2_push_1) = rt.presented(&layer2_key).expect("layer 2 enters on push");
+    let (_, veil1_push_1) = rt.presented(&veil1_key).expect("veil 1 present on push");
+    assert!(
+        r1_push_1[0] < expected_rest_x - 0.1,
+        "layer 1 must begin gliding left immediately on push (x={}, rest_x={expected_rest_x})",
+        r1_push_1[0]
+    );
+    assert!(
+        r1_push_1[3] < rest_h - 0.1,
+        "layer 1 must begin scaling/tucking down smoothly on push (h={}, rest_h={rest_h})",
+        r1_push_1[3]
+    );
+    assert!(
+        veil1_push_1 > 0.0 && veil1_push_1 < 0.99,
+        "receding veil must fade in smoothly on push, got {veil1_push_1}"
+    );
+    assert!(
+        r2_push_1[0] > expected_rest_x + 200.0 && op2_push_1 >= 0.99,
+        "layer 2 must slide in opaque from the right edge (x={}, op={op2_push_1})",
+        r2_push_1[0]
+    );
+    let (_, dim_during_push) = rt.presented("master-sheet-dim").expect("dim steady on push");
+    assert!(dim_during_push >= 0.99, "dim backdrop must stay steady across stack push");
+
+    // Mid-flight at ~100ms: Layer 1's retiring body is still opaque behind the rising veil.
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let exiting_body_mid = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.exiting && e.key.as_deref() == Some("master-sheet-top"));
+    assert!(
+        exiting_body_mid.is_some_and(|e| e.opacity >= 0.95),
+        "receding layer's body must remain opaque while layer 2 glides over it"
+    );
+
+    // Finish push settle.
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (r1_stacked, _) = rt.presented(&layer1_key).expect("layer 1 settled stacked");
+    let (r2_stacked, _) = rt.presented(&layer2_key).expect("layer 2 settled stacked");
+    let (_, veil1_stacked) = rt.presented(&veil1_key).expect("veil 1 settled opaque");
+    assert!(
+        (r1_stacked[0] - (expected_rest_x - 24.0)).abs() < 1.0,
+        "layer 1 must rest 24pt left of top sheet (got {}, expected {})",
+        r1_stacked[0],
+        expected_rest_x - 24.0
+    );
+    assert!(
+        r1_stacked[3] < rest_h - 10.0,
+        "layer 1 must rest subtly tucked vertically (h={}, rest_h={rest_h})",
+        r1_stacked[3]
+    );
+    assert!(veil1_stacked >= 0.99, "veil 1 must settle fully opaque");
+    assert!((r2_stacked[0] - expected_rest_x).abs() < 1.0);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.exiting && e.key.as_deref() == Some("master-sheet-top")),
+        "retired layer 1 body must unmount cleanly after push settles"
+    );
+    let (under_x, _) = rt.find("master-sheet-under/0").expect("peeking edge hit strip");
+    assert!(
+        under_x < r2_stacked[0],
+        "master-sheet-under/0 click center ({under_x}) must be strictly left of top sheet ({})",
+        r2_stacked[0]
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 3. Sibling PR switch replaces Layer 2 in place without flying off-screen or ghost cross-fading.
+    rt.click("pr-switch/acme/core-rs#5002");
+    assert_eq!(rt.state.master_feed.sheet_stack[1].id, layer2_id);
+    let (r2_sib, _) = rt.presented(&layer2_key).expect("layer 2 anchored on sibling PR switch");
+    assert!(
+        (r2_sib[0] - expected_rest_x).abs() < 1.0,
+        "sibling PR switch must keep Layer 2 anchored in place (x={})",
+        r2_sib[0]
+    );
+    assert!(
+        !rt.elements().iter().any(|e| {
+            e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("master-sheet-pr/"))
+        }),
+        "sibling PR switch must cut cleanly with zero exiting PR ghost overlap"
+    );
+
+    // 4. Pop Layer 2 by clicking the peeking strip: Layer 2 exits rightward opaque while Layer 1
+    //    glides forward and its veil dissolves over its immediately live content.
+    rt.click("master-sheet-under/0");
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    let (r2_pop_1, op2_pop_1) = rt.presented(&layer2_key).expect("layer 2 exiting on pop");
+    let (r1_pop_1, _) = rt.presented(&layer1_key).expect("layer 1 returning on pop");
+    let (_, veil1_pop_1) = rt.presented(&veil1_key).expect("veil 1 dissolving on pop");
+    assert!(
+        r2_pop_1[0] > expected_rest_x + 40.0 && op2_pop_1 >= 0.99,
+        "popped sheet must slide cleanly right at full opacity (x={}, op={op2_pop_1})",
+        r2_pop_1[0]
+    );
+    assert!(
+        r1_pop_1[0] > r1_stacked[0] + 0.1 && r1_pop_1[0] < expected_rest_x,
+        "revealed layer 1 must glide rightward back toward foreground (x={})",
+        r1_pop_1[0]
+    );
+    assert!(
+        veil1_pop_1 < 0.99,
+        "receding veil must begin dissolving immediately on pop (op={veil1_pop_1})"
+    );
+    assert!(
+        rt.find("master-sheet-top").is_some(),
+        "layer 1 live content must mount whole immediately on pop"
+    );
+
+    // Step forward: Layer 2 slides monotonically right, staying opaque while still on-stage.
+    let mut prev_exit_x = r2_pop_1[0];
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+        if let Some((r, op)) = rt.presented(&layer2_key) {
+            assert!(
+                r[0] >= prev_exit_x - 0.05,
+                "exiting sheet must move monotonically right (prev={prev_exit_x}, cur={})",
+                r[0]
+            );
+            if r[0] < stage_right {
+                assert!(
+                    op >= 0.99,
+                    "exiting sheet must remain opaque while visible on stage (x={}, op={op})",
+                    r[0]
+                );
+            }
+            prev_exit_x = r[0];
+        }
+    }
+    for _ in 0..50 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented(&layer2_key).is_none(), "popped layer 2 must fully retire");
+    let (r1_back, _) = rt.presented(&layer1_key).expect("layer 1 back at foreground");
+    assert!((r1_back[0] - expected_rest_x).abs() < 1.0);
+    assert!((r1_back[3] - rest_h).abs() < 1.0);
+    let (_, veil1_clear) = rt.presented(&veil1_key).expect("veil 1 settled transparent");
+    assert!(veil1_clear <= 0.01);
+
+    // 5. Lateral in-place swaps (Chat <-> Diff and next thread) stay anchored with zero ghost overlap.
+    rt.click("master-sheet-diff-toggle");
+    assert_eq!(rt.state.master_feed.sheet_stack[0].id, layer1_id);
+    assert!(
+        !rt.elements().iter().any(|e| {
+            e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("master-sheet-mode/"))
+        }),
+        "Chat <-> Diff toggle inside sheet must cut cleanly with zero ghost overlap"
+    );
+    rt.click("master-sheet-diff-toggle");
+    rt.click("master-sheet-next");
+    assert_eq!(rt.state.master_feed.sheet_stack[0].id, layer1_id);
+    let (r1_stepped, _) = rt.presented(&layer1_key).expect("layer 1 anchored on step");
+    assert!((r1_stepped[0] - expected_rest_x).abs() < 1.0);
+    assert!(
+        !rt.elements().iter().any(|e| {
+            e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("master-sheet/"))
+        }),
+        "stepping between threads must not cross-fade overlapping thread ghosts"
+    );
+    rt.click("master-sheet-prev");
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 6. Mid-flight reversal: push Layer 2, then press Esc after 4 frames (~67ms) before it lands.
+    rt.click("card-pr/acme/core-rs/5001");
+    let rev_layer2_id = rt.state.master_feed.sheet_stack[1].id;
+    let rev_layer2_key = format!("master-sheet-layer/{rev_layer2_id}");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    let (r2_mid, _) = rt.presented(&rev_layer2_key).expect("layer 2 mid-flight");
+    assert!(r2_mid[0] > expected_rest_x + 20.0);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(rt.duplicate_keys().is_empty());
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented(&rev_layer2_key).is_none());
+    let (r1_after_rev, _) = rt.presented(&layer1_key).expect("layer 1 restored after reversal");
+    assert!((r1_after_rev[0] - expected_rest_x).abs() < 1.0);
+
+    // 7. Close all from depth 2 via scrim: BOTH sheets slide off rightward at full opacity while
+    //    dim fades out independently.
+    rt.click("card-pr/acme/core-rs/5001");
+    let close_layer2_id = rt.state.master_feed.sheet_stack[1].id;
+    let close_layer2_key = format!("master-sheet-layer/{close_layer2_id}");
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.click("master-sheet-scrim");
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    let (r1_close, op1_close) = rt.presented(&layer1_key).expect("layer 1 sliding out on scrim close");
+    let (r2_close, op2_close) = rt.presented(&close_layer2_key).expect("layer 2 sliding out on scrim close");
+    let (_, dim_close) = rt.presented("master-sheet-dim").expect("dim fading out on scrim close");
+    assert!(r1_close[0] > expected_rest_x - 24.0 + 30.0 && op1_close >= 0.99);
+    assert!(r2_close[0] > expected_rest_x + 40.0 && op2_close >= 0.99);
+    assert!(
+        dim_close > 0.0 && dim_close < 0.99,
+        "dim backdrop must fade out independently while sheets slide off (op={dim_close})"
+    );
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented(&layer1_key).is_none());
+    assert!(rt.presented(&close_layer2_key).is_none());
+    assert!(rt.presented("master-sheet-dim").is_none());
+    assert!(rt.find("master-sheet-stack").is_none());
+
+    // 7b. 3-layer stack (depth 1 -> 2 -> 3) gives crisp monotonic depth steps (-48, -24, 0) with
+    //     both peeking strips unoccluded, and Esc from focused `composer-input` at depth 1 slides out.
+    rt.click("master-row-peek/env-home/t-anim-1");
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    let d3_l1_id = rt.state.master_feed.sheet_stack[0].id;
+    let d3_l1_key = format!("master-sheet-layer/{d3_l1_id}");
+    rt.click("card-pr/acme/core-rs/5001");
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    let d3_l2_id = rt.state.master_feed.sheet_stack[1].id;
+    let d3_l2_key = format!("master-sheet-layer/{d3_l2_id}");
+    rt.update(|s, tx| {
+        s.push_master_sheet_thread("env-home".to_owned(), "t-anim-2".to_owned());
+        s.focus_active_master_composer_in_window(tx);
+    });
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 3);
+    let d3_l3_id = rt.state.master_feed.sheet_stack[2].id;
+    let d3_l3_key = format!("master-sheet-layer/{d3_l3_id}");
+    let (r_d3_1, _) = rt.presented(&d3_l1_key).expect("depth-3 layer 0");
+    let (r_d3_2, _) = rt.presented(&d3_l2_key).expect("depth-3 layer 1");
+    let (r_d3_3, _) = rt.presented(&d3_l3_key).expect("depth-3 layer 2");
+    assert!((r_d3_1[0] - (expected_rest_x - 48.0)).abs() < 1.0);
+    assert!((r_d3_2[0] - (expected_rest_x - 24.0)).abs() < 1.0);
+    assert!((r_d3_3[0] - expected_rest_x).abs() < 1.0);
+    assert!(r_d3_1[3] < r_d3_2[3] - 5.0 && r_d3_2[3] < r_d3_3[3] - 5.0);
+    let (under0_x, _) = rt.find("master-sheet-under/0").expect("under/0 strip");
+    let (under1_x, _) = rt.find("master-sheet-under/1").expect("under/1 strip");
+    assert!(under0_x < r_d3_2[0] && under1_x > r_d3_2[0] && under1_x < r_d3_3[0]);
+
+    // Click `master-sheet-under/0` to collapse layers 2 & 3 together back to Layer 1, then press
+    // Esc while focused on `composer-input` and confirm animated slide-out (not instant cut).
+    rt.click("master-sheet-under/0");
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+    assert!(rt.state.composer.focused);
+    rt.key(rune::KeyEvent::from(rune::Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    let (r_esc_exit, op_esc_exit) = rt
+        .presented(&d3_l1_key)
+        .expect("Esc from focused composer must animate sheet slide-out");
+    let (_, dim_esc_exit) = rt
+        .presented("master-sheet-dim")
+        .expect("Esc from focused composer must fade out backdrop");
+    assert!(r_esc_exit[0] > expected_rest_x + 40.0 && op_esc_exit >= 0.99);
+    assert!(dim_esc_exit > 0.0 && dim_esc_exit < 0.99);
+    for _ in 0..55 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented(&d3_l1_key).is_none());
+
+    // 8. Reduce Motion: opening a sheet avoids off-stage horizontal travel.
+    rt.set_system_reduced_motion(true);
+    rt.click("master-row-peek/env-home/t-anim-1");
+    let rm_layer_id = rt.state.master_feed.sheet_stack[0].id;
+    let rm_layer_key = format!("master-sheet-layer/{rm_layer_id}");
+    let (r_rm, _) = rt.presented(&rm_layer_key).expect("reduced motion layer present");
+    assert!(
+        (r_rm[0] - expected_rest_x).abs() < 1.0,
+        "under Reduce Motion, sheet must not travel horizontally from off-stage (x={}, rest_x={expected_rest_x})",
+        r_rm[0]
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}

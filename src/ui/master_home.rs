@@ -16,7 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, GrowthSpec, Key, ScrollSpec, Spring, Tx, col, el, icon, row, text};
+use rune::{
+    Anim, Color, Cursor, Curve, Easing, El, GrowthSpec, Key, ScrollSpec, Spring, Transition, Tx,
+    col, el, icon, row, text,
+};
 use rune_kit::{ButtonVariant, ControlSize, Kit, Placement, Popover, TextArea};
 
 use crate::app::{
@@ -3588,9 +3591,32 @@ fn master_inline_needs_you_section(
     )
 }
 
+/// Critically-damped slide-in spring for newly pushed Hub Slide-Over Sheets (zero bounce).
+const SHEET_ENTER_SPRING: Spring = Spring::new(0.30, 0.0);
+/// Slightly crisper exit spring so popping or dismissing a sheet feels immediate and light.
+const SHEET_EXIT_SPRING: Spring = Spring::new(0.22, 0.0);
+/// Shared deck spring for underlying sheets gliding left/right and scaling in lockstep.
+const SHEET_STACK_SPRING: Spring = Spring::new(0.30, 0.0);
+/// Subtle scale tuck per layer below the active top sheet (kept >= 0.90 per Rune Kit rules).
+const SHEET_DEPTH_SCALE_STEP: f32 = 0.026;
+/// Exposed peeking left-edge strip width per underlying sheet on wide desktop stages.
+const SHEET_PEEK_STEP_MAX: f32 = 24.0;
+
 /// Renders the elevated stackable Slide-Over Sheet overlay pulled in from the right on top of
 /// Master (Direction 1). Clicking the dimmed left Master strip, an underlying stacked sheet edge,
 /// `← Back`, or pressing `Esc` pops back cleanly.
+///
+/// Emits the backdrop, clickable scrim, and each per-layer card directly into the persistent
+/// clipped Hub stage (`master-home-stage-root`) so every layer owns its own independent Rune
+/// slide/fade/recede physics:
+/// - Opening / pushing slides the new top sheet cleanly in from the right edge at full opacity
+///   while existing layers stay mounted, glide left, tuck slightly (`origin(0, 0.5)` + `scale`),
+///   and smoothly fade under a calm receding veil.
+/// - Popping / closing slides the removed sheet(s) cleanly off past the right edge (`fade_last`)
+///   while the revealed underlying sheet glides smoothly back to `(0, 0)` and `scale(1.0)` with
+///   its real live content mounted whole beneath the dissolving veil.
+/// - Lateral in-place swaps (`‹`/`›`, `j`/`k`, `Settle & Next`, sibling PR switch, `Chat ↔ Diff`)
+///   keep the anchored sheet shell still and cut cleanly with zero overlapping ghost cross-fades.
 pub(crate) fn master_sheet_width(stage_w: f32) -> f32 {
     if stage_w >= 860.0 {
         (stage_w * 0.84).clamp(560.0, 1140.0).round()
@@ -3605,9 +3631,11 @@ fn render_master_sheet_overlay(
     stage_w: f32,
     in_popout: bool,
     k: &Kit,
-) -> Option<El> {
+) -> Vec<El> {
     let stack = &s.master_feed.sheet_stack;
-    let top = stack.last()?;
+    if stack.is_empty() {
+        return Vec::new();
+    }
     let solid = crate::ui::custom::kit::solid(k);
     let k = &solid;
     let c = &k.c;
@@ -3616,25 +3644,61 @@ fn render_master_sheet_overlay(
 
     let sheet_w = master_sheet_width(stage_w);
     let margin = if stage_w >= 760.0 { 10.0 } else { 6.0 };
-    let max_sheet_w = if depth > 1 {
-        (sheet_w + (depth - 1) as f32 * 22.0).min((stage_w - 28.0).max(sheet_w))
+    let avail_left = (stage_w - sheet_w - margin - 12.0).max(0.0);
+    let peek_step = if depth > 1 {
+        (avail_left / (depth - 1) as f32).clamp(12.0, SHEET_PEEK_STEP_MAX)
     } else {
-        sheet_w
+        SHEET_PEEK_STEP_MAX
     };
+    let max_sheet_w = sheet_w + (depth.saturating_sub(1) as f32) * peek_step;
+    // Start entrances flush at the stage's right edge for zero frame-1 dead latency, and exit
+    // slightly further right so drop shadows and recessed layers clear the stage cleanly.
+    let enter_dx = sheet_w + margin;
+    let exit_dx = sheet_w + margin + 80.0;
+    let sheet_transition = Transition::asymmetric(
+        Transition::offset(enter_dx, 0.0),
+        Transition::offset(exit_dx, 0.0).fade_last(0.01),
+    );
+
+    let mut out = Vec::with_capacity(depth + 3);
+
+    // Lightweight presence marker kept for selectors/tests without wrapping the animated layers
+    // in a parent whose removal would override their independent slide/fade exit transitions.
+    out.push(
+        el().key("master-sheet-stack")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .transition(Transition::none())
+            .inert()
+            .a11y_hidden(),
+    );
 
     // Pure visual dim across the entire stage (including top/bottom/right margins around the sheet)
-    // plus a clickable left scrim strictly outside the sheet so clicks on empty sheet areas or
-    // disabled header buttons can never fall through and dismiss the sheet.
+    // plus a clickable left scrim strictly outside the leftmost sheet edge so clicks on empty sheet
+    // areas or disabled header buttons can never fall through and dismiss the sheet.
     let dim_layer = el()
         .key("master-sheet-dim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(if dark { 0.50 } else { 0.24 }))
-        .inert();
+        .fill(Color::BLACK.alpha(if dark { 0.48 } else { 0.22 }))
+        .transition(Transition::opacity())
+        .transition_motion(
+            Curve::tween(0.22, Easing::EASE_OUT),
+            Curve::tween(0.18, Easing::EASE_IN),
+        )
+        .inert()
+        .a11y_hidden();
+    out.push(dim_layer);
+
     let mut scrim = row()
         .key("master-sheet-scrim")
         .role("button")
         .label("Return to Hub")
         .pin(Some(0.0), Some(0.0), Some(max_sheet_w + margin), Some(0.0))
+        .frame_motion(SHEET_STACK_SPRING)
+        .transition(Transition::opacity())
+        .transition_motion(
+            Curve::tween(0.18, Easing::EASE_OUT),
+            Curve::tween(0.14, Easing::EASE_IN),
+        )
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState, tx: &mut Tx| {
             s.close_all_master_sheets();
@@ -3663,47 +3727,7 @@ fn render_master_sheet_overlay(
                 ),
         );
     }
-
-    let mut overlay = el()
-        .key("master-sheet-stack")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(dim_layer)
-        .child(scrim);
-
-    // Visible peeking edges for any underlying stacked sheets (when depth >= 2).
-    for (idx, under) in stack[..depth - 1].iter().enumerate() {
-        let levels_below = (depth - 1 - idx) as f32;
-        let under_w = (sheet_w + levels_below * 22.0).min((stage_w - 28.0).max(sheet_w));
-        let inset_y = margin + levels_below * 6.0;
-        let under_title = match &under.kind {
-            MasterSheetKind::Thread {
-                env_id, thread_id, ..
-            } => s
-                .thread_in_env(env_id, thread_id)
-                .map(|t| single_line_title(&t.title))
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| "Thread".to_owned()),
-            MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
-            MasterSheetKind::Recap => "Morning recap".to_owned(),
-        };
-        let keep_len = idx + 1;
-        overlay = overlay.child(
-            el()
-                .key(format!("master-sheet-under/{idx}"))
-                .role("button")
-                .label(format!("Return to {under_title}"))
-                .pin(None, Some(inset_y), Some(margin), Some(inset_y))
-                .w(under_w)
-                .radius(12.0)
-                .fill(c.bg_deep)
-                .border(1.0, c.border_weak)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.pop_master_sheet_to(keep_len);
-                    s.focus_active_master_composer_in_window(tx);
-                }),
-        );
-    }
+    out.push(scrim);
 
     let back_label = if depth <= 1 {
         "← Hub".to_owned()
@@ -3728,23 +3752,128 @@ fn render_master_sheet_overlay(
         }
     };
 
-    let sheet_inner =
-        render_top_sheet_contents(s, top, slots, depth, back_label, sheet_w, in_popout, k);
-    let top_sheet = elevate_overlay(
-        col()
-            .key("master-sheet-top")
+    for (idx, layer) in stack.iter().enumerate() {
+        let levels_below = depth - 1 - idx;
+        let is_top = levels_below == 0;
+        let offset_x = -(levels_below as f32) * peek_step;
+        let scale = (1.0 - (levels_below as f32) * SHEET_DEPTH_SCALE_STEP).max(0.90);
+
+        let mut card = col()
+            .key(format!("master-sheet-layer/{}", layer.id))
             .pin(None, Some(margin), Some(margin), Some(margin))
             .w(sheet_w)
+            .origin(0.0, 0.5)
+            .offset(offset_x, 0.0)
+            .offset_motion(SHEET_STACK_SPRING)
+            .scale(scale)
+            .scale_motion(SHEET_STACK_SPRING)
+            .transition(sheet_transition)
+            .transition_motion(SHEET_ENTER_SPRING, SHEET_EXIT_SPRING)
             .radius(12.0)
             .clip_rounded(12.0)
             .fill(c.bg_base)
-            .border(1.0, c.border_muted)
-            .hit()
-            .child(sheet_inner),
-        k,
-    );
+            .border(1.0, if is_top { c.border_weak } else { c.border_muted })
+            .hit();
 
-    Some(overlay.child(top_sheet))
+        if is_top {
+            let sheet_inner = render_top_sheet_contents(
+                s,
+                layer,
+                slots,
+                depth,
+                back_label.clone(),
+                sheet_w,
+                in_popout,
+                k,
+            );
+            // Hold the live body fully opaque for the first ~210ms if another sheet pushes over
+            // this layer so the receding card keeps its real content intact while the veil fades
+            // over it and the new top sheet glides across from the right.
+            let top_body = col()
+                .key("master-sheet-top")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .paint_order(0)
+                .mount_whole()
+                .transition(Transition::opacity().fade_last(0.25))
+                .transition_motion(Anim::INSTANT, Curve::tween(0.28, Easing::LINEAR))
+                .child(sheet_inner);
+            card = card.child(top_body);
+        }
+
+        // Persistent receding cover painted strictly above `master-sheet-top` (paint_order 1):
+        // transparent on the foreground sheet, smoothly veiling the card as it glides left into
+        // the stack and dissolving quickly as it glides back forward on pop.
+        let veil_fill = if dark {
+            if levels_below <= 1 {
+                c.bg_deep
+            } else {
+                c.bg_base
+            }
+        } else if levels_below <= 1 {
+            c.layer_02
+        } else {
+            c.layer_03
+        };
+        let veil = el()
+            .key(format!("master-sheet-veil/{}", layer.id))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .paint_order(1)
+            .fill(veil_fill)
+            .opacity(if is_top { 0.0 } else { 1.0 })
+            .opacity_motion(if is_top {
+                Curve::tween(0.15, Easing::EASE_OUT)
+            } else {
+                Curve::tween(0.18, Easing::EASE_OUT)
+            })
+            .transition(Transition::none())
+            .inert()
+            .a11y_hidden();
+        card = card.child(veil);
+
+        if !is_top {
+            let under_title = match &layer.kind {
+                MasterSheetKind::Thread {
+                    env_id, thread_id, ..
+                } => s
+                    .thread_in_env(env_id, thread_id)
+                    .map(|t| single_line_title(&t.title))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Thread".to_owned()),
+                MasterSheetKind::PullRequest { number, .. } => format!("PR #{number}"),
+                MasterSheetKind::Recap => "Morning recap".to_owned(),
+            };
+            let keep_len = idx + 1;
+            // Strictly sized to the exposed peeking left strip so empty clicks inside higher
+            // sheets can never fall through to pop the stack, while keeping the strip's center
+            // completely unoccluded for both pointer clicks and automated tests.
+            let strip_w = (peek_step / scale).ceil() + 2.0;
+            let peek_strip = el()
+                .key(format!("master-sheet-under/{idx}"))
+                .role("button")
+                .label(format!("Return to {under_title}"))
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(strip_w)
+                .paint_order(2)
+                .hover_fill(if dark {
+                    Color::WHITE.alpha(0.06)
+                } else {
+                    Color::BLACK.alpha(0.05)
+                })
+                .transition(Transition::none())
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.pop_master_sheet_to(keep_len);
+                    s.focus_active_master_composer_in_window(tx);
+                });
+            card = card.child(peek_strip);
+        }
+
+        out.push(elevate_overlay(card, k));
+    }
+
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3815,6 +3944,8 @@ fn render_top_sheet_contents(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .transition(Transition::none())
+                .mount_whole()
                 .child(header)
                 .child(h_hairline(k).key("master-sheet-header-div"))
                 .child(
@@ -3967,6 +4098,8 @@ fn render_top_sheet_contents(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .transition(Transition::none())
+                .mount_whole()
                 .child(header)
                 .child(h_hairline(k).key("master-sheet-header-div"))
                 .child(col().w_full().grow(1.0).min_h(0.0).child(body))
@@ -4400,14 +4533,28 @@ fn render_top_sheet_contents(
                 } else {
                     timeline::chat_workspace(s, sheet_w, false, k)
                 };
+                let mode_body = col()
+                    .key(if is_diff {
+                        "master-sheet-mode/diff"
+                    } else {
+                        "master-sheet-mode/chat"
+                    })
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .transition(Transition::none())
+                    .mount_whole()
+                    .child(native_body);
                 return col()
                     .key(format!("master-sheet/{env_id}/{thread_id}"))
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
+                    .transition(Transition::none())
+                    .mount_whole()
                     .child(header)
                     .child(h_hairline(k).key("master-sheet-header-div"))
-                    .child(native_body);
+                    .child(mode_body);
             }
 
             // Remote-server (or HUD popout) threads still use native r3 timeline Markdown/tool
@@ -4628,14 +4775,29 @@ fn render_top_sheet_contents(
                         .key("master-sheet-reply-send"),
                 );
 
+            let mode_content = col()
+                .key(if is_diff {
+                    "master-sheet-mode/diff"
+                } else {
+                    "master-sheet-mode/chat"
+                })
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .transition(Transition::none())
+                .mount_whole()
+                .child(content);
+
             col()
                 .key(format!("master-sheet/{env_id}/{thread_id}"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .transition(Transition::none())
+                .mount_whole()
                 .child(header)
                 .child(h_hairline(k).key("master-sheet-header-div"))
-                .child(content)
+                .child(mode_content)
                 .child(h_hairline(k).key("master-sheet-composer-div"))
                 .child(composer_row)
         }
@@ -4750,7 +4912,7 @@ pub fn master_home_workspace(
         .fill(c.bg_base)
         .child(composer_inner);
 
-    let base_col = col()
+    let mut base_col = col()
         .key("master-home-stream-col")
         .w_full()
         .grow(1.0)
@@ -4774,12 +4936,16 @@ pub fn master_home_workspace(
         ))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);
+    if !s.master_feed.sheet_stack.is_empty() {
+        base_col = base_col.inert();
+    }
 
     let stage = col()
         .key("master-home-stage-root")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .clip_soft(0.0)
         .child(base_col)
         .children(render_master_sheet_overlay(s, &slots, stage_w, in_popout, k));
 

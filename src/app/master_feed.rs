@@ -74,6 +74,8 @@ pub enum MasterSheetKind {
 /// collides with Master's composer underneath.
 #[derive(Clone, Debug)]
 pub struct MasterSheetLayer {
+    /// Stable monotonic sheet identity for continuous Rune slide/stack choreography.
+    pub id: u64,
     pub kind: MasterSheetKind,
     pub reply_input: rune::TextEdit,
     pub steer: bool,
@@ -81,8 +83,9 @@ pub struct MasterSheetLayer {
 }
 
 impl MasterSheetLayer {
-    pub fn thread(env_id: String, thread_id: String, show_diff: bool) -> Self {
+    pub fn thread(id: u64, env_id: String, thread_id: String, show_diff: bool) -> Self {
         Self {
+            id,
             kind: MasterSheetKind::Thread {
                 env_id,
                 thread_id,
@@ -95,6 +98,7 @@ impl MasterSheetLayer {
     }
 
     pub fn pull_request(
+        id: u64,
         env_id: String,
         thread_id: Option<String>,
         pr: crate::protocol::ResolvedThreadPr,
@@ -103,6 +107,7 @@ impl MasterSheetLayer {
         let repository = pr.repository.clone();
         let number = pr.number;
         Self {
+            id,
             kind: MasterSheetKind::PullRequest {
                 env_id,
                 thread_id,
@@ -116,8 +121,9 @@ impl MasterSheetLayer {
         }
     }
 
-    pub fn recap() -> Self {
+    pub fn recap(id: u64) -> Self {
         Self {
+            id,
             kind: MasterSheetKind::Recap,
             reply_input: crate::composer_md::new_edit(""),
             steer: false,
@@ -635,6 +641,8 @@ pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
     /// Stack of Slide-Over Sheets pulled in from the right on top of Master (empty = base Master).
     pub sheet_stack: Vec<MasterSheetLayer>,
+    /// Monotonic allocator for `MasterSheetLayer::id`.
+    next_sheet_id: u64,
     /// Cached resolved PR metadata keyed by `(norm_env_id, pr_key_lower)` so `Cmd+[` / `Cmd+]`
     /// restores PR Slide-Over Sheets faithfully even when a PR is no longer in the live open list.
     pub(super) sheet_pr_cache: HashMap<(String, String), crate::protocol::ResolvedThreadPr>,
@@ -722,6 +730,7 @@ impl Default for MasterFeedState {
         Self {
             entries: TrackedVec::default(),
             sheet_stack: Vec::new(),
+            next_sheet_id: 1,
             sheet_pr_cache: HashMap::new(),
             popout_nav_history: Vec::new(),
             popout_nav_index: 0,
@@ -801,6 +810,12 @@ impl MasterFeedState {
                 } if *n == number && repository.eq_ignore_ascii_case(repo)
             )
         })
+    }
+
+    pub(super) fn alloc_sheet_id(&mut self) -> u64 {
+        let id = self.next_sheet_id.max(1);
+        self.next_sheet_id = id.wrapping_add(1).max(1);
+        id
     }
 
     pub fn bump(&mut self) {
@@ -4342,6 +4357,11 @@ impl AppState {
         self.master_feed.close_pr_picker();
 
         let existing_layers = std::mem::take(&mut self.master_feed.sheet_stack);
+        // Pure depth-1 lateral navigation (e.g. Cmd+[ / Cmd+] between two single-sheet threads)
+        // keeps the anchored sheet shell in place instead of flying off-screen and back on.
+        let lateral_single_id = (existing_layers.len() == 1 && kinds.len() == 1)
+            .then(|| existing_layers[0].id);
+        let mut used_ids: Vec<u64> = Vec::with_capacity(kinds.len());
         let mut restored = Vec::with_capacity(kinds.len());
         for kind in kinds {
             let layer = match kind {
@@ -4353,7 +4373,7 @@ impl AppState {
                     let env = norm_env_id(env_id);
                     if let Some(mut existing) = existing_layers
                         .iter()
-                        .find(|l| l.matches_thread(&env, thread_id))
+                        .find(|l| l.matches_thread(&env, thread_id) && !used_ids.contains(&l.id))
                         .cloned()
                     {
                         if let MasterSheetKind::Thread {
@@ -4363,9 +4383,14 @@ impl AppState {
                         {
                             *existing_diff = *show_diff;
                         }
+                        used_ids.push(existing.id);
                         existing
                     } else {
-                        MasterSheetLayer::thread(env, thread_id.clone(), *show_diff)
+                        let id = lateral_single_id
+                            .filter(|id| !used_ids.contains(id))
+                            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+                        used_ids.push(id);
+                        MasterSheetLayer::thread(id, env, thread_id.clone(), *show_diff)
                     }
                 }
                 MasterSheetKind::PullRequest {
@@ -4376,6 +4401,9 @@ impl AppState {
                     number,
                 } => {
                     let env = norm_env_id(env_id);
+                    let existing_match = existing_layers
+                        .iter()
+                        .find(|l| l.matches_pr(&env, pr_key) && !used_ids.contains(&l.id));
                     let pr = if let Some(entry) = self.live_pr_entry(&env, repository, *number) {
                         crate::ui::prs_issues_view::make_resolved_pr_link(entry)
                     } else if let Some(cached) = self
@@ -4385,20 +4413,33 @@ impl AppState {
                         .cloned()
                     {
                         cached
-                    } else if let Some(existing_pr) = existing_layers
-                        .iter()
-                        .find(|l| l.matches_pr(&env, pr_key))
-                        .and_then(|l| l.pr.as_deref())
-                        .cloned()
+                    } else if let Some(existing_pr) =
+                        existing_match.and_then(|l| l.pr.as_deref()).cloned()
                     {
                         existing_pr
                     } else {
                         self.resolve_master_pr_link(&env, repository, *number, thread_id.as_deref())
                     };
                     self.master_feed.cache_sheet_pr(&env, &pr);
-                    MasterSheetLayer::pull_request(env, thread_id.clone(), pr)
+                    let id = existing_match
+                        .map(|l| l.id)
+                        .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
+                        .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+                    used_ids.push(id);
+                    MasterSheetLayer::pull_request(id, env, thread_id.clone(), pr)
                 }
-                MasterSheetKind::Recap => MasterSheetLayer::recap(),
+                MasterSheetKind::Recap => {
+                    let id = existing_layers
+                        .iter()
+                        .find(|l| {
+                            matches!(l.kind, MasterSheetKind::Recap) && !used_ids.contains(&l.id)
+                        })
+                        .map(|l| l.id)
+                        .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
+                        .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+                    used_ids.push(id);
+                    MasterSheetLayer::recap(id)
+                }
             };
             restored.push(layer);
         }
@@ -4520,10 +4561,21 @@ impl AppState {
                 *show_diff = false;
             }
         } else {
-            self.master_feed.sheet_stack.clear();
-            self.master_feed
+            // Keep Layer 0's shell identity when stepping/switching laterally while a sheet is
+            // already open; allocate a fresh ID when opening from base Hub so it slides in cleanly.
+            let id = self
+                .master_feed
                 .sheet_stack
-                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
+                .first()
+                .map(|l| l.id)
+                .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+            self.master_feed.sheet_stack.clear();
+            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
+                id,
+                env.clone(),
+                thread_id.clone(),
+                false,
+            ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
@@ -4557,9 +4609,13 @@ impl AppState {
             if self.master_feed.sheet_stack.len() >= 4 {
                 self.master_feed.sheet_stack.remove(0);
             }
-            self.master_feed
-                .sheet_stack
-                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), false));
+            let id = self.master_feed.alloc_sheet_id();
+            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
+                id,
+                env.clone(),
+                thread_id.clone(),
+                false,
+            ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, false);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
@@ -4606,13 +4662,21 @@ impl AppState {
             }) if norm_env_id(top_env) == env && top_tid == &thread_id
         ) {
             if let Some(top) = self.master_feed.sheet_stack.last_mut() {
-                *top = MasterSheetLayer::pull_request(env.clone(), thread_id.clone(), pr.clone());
+                let keep_id = top.id;
+                *top = MasterSheetLayer::pull_request(
+                    keep_id,
+                    env.clone(),
+                    thread_id.clone(),
+                    pr.clone(),
+                );
             }
         } else {
             if self.master_feed.sheet_stack.len() >= 4 {
                 self.master_feed.sheet_stack.remove(0);
             }
+            let id = self.master_feed.alloc_sheet_id();
             self.master_feed.sheet_stack.push(MasterSheetLayer::pull_request(
+                id,
                 env.clone(),
                 thread_id.clone(),
                 pr.clone(),
@@ -4641,10 +4705,19 @@ impl AppState {
                 *show_diff = true;
             }
         } else {
-            self.master_feed.sheet_stack.clear();
-            self.master_feed
+            let id = self
+                .master_feed
                 .sheet_stack
-                .push(MasterSheetLayer::thread(env.clone(), thread_id.clone(), true));
+                .first()
+                .map(|l| l.id)
+                .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+            self.master_feed.sheet_stack.clear();
+            self.master_feed.sheet_stack.push(MasterSheetLayer::thread(
+                id,
+                env.clone(),
+                thread_id.clone(),
+                true,
+            ));
         }
         self.hydrate_master_sheet_target(&env, &thread_id, true);
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
@@ -4658,8 +4731,14 @@ impl AppState {
         self.master_feed.needs_you_hover_frozen = false;
         self.master_feed.frozen_needs_you_keys.clear();
         self.master_feed.working_popover_open = false;
+        let id = self
+            .master_feed
+            .sheet_stack
+            .first()
+            .map(|l| l.id)
+            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
         self.master_feed.sheet_stack.clear();
-        self.master_feed.sheet_stack.push(MasterSheetLayer::recap());
+        self.master_feed.sheet_stack.push(MasterSheetLayer::recap(id));
         self.focus_active_master_composer();
         self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
         self.master_feed.bump();
