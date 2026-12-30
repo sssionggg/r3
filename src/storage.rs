@@ -1182,6 +1182,7 @@ pub fn clear_warm_cache() {
     for name in [
         "recap-activity.json",
         "master-stream.json",
+        "hub-events.json",
         "warm-cache.json",
         "thread-pages.json",
     ] {

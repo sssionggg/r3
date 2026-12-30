@@ -1695,6 +1695,20 @@ impl AppState {
                 {
                     return;
                 }
+                let hub_scan_items = page
+                    .items
+                    .iter()
+                    .any(|it| {
+                        matches!(
+                            it,
+                            TimelineItem::AssistantMessage {
+                                text,
+                                streaming: false,
+                                ..
+                            } if crate::hub_events::mentions_hub_event(text)
+                        )
+                    })
+                    .then(|| page.items.clone());
                 let seq = page.snapshot_sequence;
                 let prev_seq = self.thread_sequences.get(&thread_id).copied();
                 let is_selected = self.selected_thread.as_deref() == Some(thread_id.as_str());
@@ -1766,11 +1780,19 @@ impl AppState {
                             }
                             self.store_cached_thread_page(thread_id.clone(), page);
                             self.thread_sequences
-                                .entry(thread_id)
+                                .entry(thread_id.clone())
                                 .and_modify(|cur| *cur = (*cur).max(seq))
                                 .or_insert(seq);
                         }
                     }
+                }
+                if let Some(scan_items) = hub_scan_items {
+                    let _ = self.scan_thread_hub_events_in_slice(
+                        &finished_env,
+                        &thread_id,
+                        &scan_items,
+                        true,
+                    );
                 }
             }
             ClientEvent::RecapActivity { environment_id, thread_id, activity } => {
@@ -2588,6 +2610,8 @@ impl AppState {
                     self.prefetch_thread_media(&thread_id);
                     self.ensure_scheduled_tasks_for_timeline(&thread_id);
                 }
+                let env_id = self.environment.environment_id.clone();
+                let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, false);
             }
             ClientEvent::ThreadHistoryPageLoaded {
                 thread_id,
@@ -2887,6 +2911,14 @@ impl AppState {
                     TimelineItem::AssistantMessage { text, .. } => text.contains("!["),
                     _ => false,
                 };
+                let may_have_hub_event = matches!(
+                    &item,
+                    TimelineItem::AssistantMessage {
+                        streaming: false,
+                        text,
+                        ..
+                    } if crate::hub_events::mentions_hub_event(text)
+                );
                 let item_id_for_media = may_have_media.then(|| item.id().to_owned());
                 upsert_by(items, item, |a, b| a.id() == b.id());
                 if question || user_msg {
@@ -2920,6 +2952,10 @@ impl AppState {
                         .and_then(|tl| tl.iter().rposition(|it| it.id() == mid))
                 {
                     self.prefetch_media_in_range(&thread_id, idx..idx + 1);
+                }
+                if may_have_hub_event {
+                    let env_id = self.environment.environment_id.clone();
+                    let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, true);
                 }
             }
             ClientEvent::ThreadItemRemoved {
@@ -3103,6 +3139,10 @@ impl AppState {
                     && let Some(idx) = touched_idx
                 {
                     self.prefetch_media_in_range(&thread_id, idx..idx + 1);
+                }
+                if done && target == "message" {
+                    let env_id = self.environment.environment_id.clone();
+                    let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, true);
                 }
             }
             ClientEvent::CommandOutputArrived { item_id, frame } => {

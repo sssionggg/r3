@@ -6,6 +6,7 @@ mod composer_md;
 mod custom;
 #[cfg(any(test, debug_assertions))]
 mod demo;
+mod hub_events;
 mod local_server;
 #[cfg(test)]
 mod perf_bench;
@@ -50,6 +51,7 @@ fn setup(s: &mut AppState, waker: Waker) {
     s.set_image_waker(img_waker);
     s.custom.watch(waker.clone());
     s.custom.panels.set_waker(waker.clone());
+    s.master_feed.watch_hub_inbox(waker.clone());
     let speech_waker = waker.clone();
     s.speech.set_waker(speech_waker);
     if let Some(handle) = MAIN_APP_HANDLE.get() {
@@ -76,6 +78,7 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     dirty |= s.recaps.poll_share();
     dirty |= s.poll_scratch();
     dirty |= s.poll_master_thread();
+    dirty |= s.poll_hub_inbox();
     dirty |= s.poll_workspace_snapshot_refreshes();
     dirty |= s.poll_speech();
     dirty |= s.poll_esc_stop(std::time::Instant::now(), tx);
@@ -111,6 +114,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "ui") {
         std::process::exit(custom::cli::run(&args[1..]));
+    }
+    if args.first().is_some_and(|arg| arg == "hub") {
+        std::process::exit(hub_events::cli::run(&args[1..]));
     }
     if !crate::app::is_headless_cli_invocation() {
         rune::url_schemes(["t3", "r3"]);

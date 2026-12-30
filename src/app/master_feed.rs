@@ -18,6 +18,11 @@ use super::{
     ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
 };
 use crate::client::ClientCommand;
+use crate::hub_events::{
+    CustomEventAction, CustomEventInput, CustomEventLevel, HUB_EVENTS_FILE, HubCustomEvent,
+    HubInboxWatcher, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
+    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, validate_http_url,
+};
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectShell, PullRequestEntry, ThreadShell,
     TimelineItem, VcsRef, is_runtime_request_pending, parse_iso8601_utc_ms, single_line_title,
@@ -27,8 +32,14 @@ use crate::tracked::TrackedVec;
 
 const MASTER_STREAM_FILE: &str = "master-stream.json";
 const MAX_FEED_ENTRIES: usize = 250;
+const MAX_CUSTOM_EVENTS: usize = 250;
+const MAX_PROCESSED_HUB_MESSAGES: usize = 500;
+const MAX_SUPPRESSED_RUNS: usize = 250;
 const FEED_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const MAX_CONCURRENT_PREFETCHES: usize = 4;
+
+/// Sentinel `env_id` identifying a standalone custom Hub event row in hover/focus/triage state.
+pub const CUSTOM_EVENT_ROW_ENV: &str = "__custom__";
 
 pub(super) fn now_epoch_ms() -> i64 {
     SystemTime::now()
@@ -594,6 +605,73 @@ impl HqThreadRow {
     }
 }
 
+/// Origin metadata when a custom Hub event is emitted from a thread reply (`` ```r3-hub ``).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubEventOrigin {
+    pub env_id: String,
+    pub thread_id: String,
+    pub message_id: Option<String>,
+    pub run_id: Option<String>,
+    pub default_suppress_thread_row: bool,
+    pub allow_alert: bool,
+}
+
+/// Active standalone custom event row projected into a chronological Hub band.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqCustomEventRow {
+    pub id: String,
+    pub key: Option<String>,
+    pub source: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub badge: Option<String>,
+    pub repo: Option<String>,
+    pub pr: Option<u64>,
+    pub url: Option<String>,
+    pub prompt: Option<String>,
+    pub level: HqRowLevel,
+    pub env_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub sort_ms: i64,
+    pub anchor: Option<String>,
+}
+
+impl HqCustomEventRow {
+    pub fn has_pr_target(&self) -> bool {
+        self.pr.is_some_and(|n| n > 0)
+            && self
+                .repo
+                .as_deref()
+                .is_some_and(|r| r.contains('/') && !r.trim().is_empty())
+    }
+}
+
+/// Resolved or `receipt`-level custom Hub event projected into a band's Receipts drawer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HqCustomReceipt {
+    pub id: String,
+    pub key: Option<String>,
+    pub source: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub repo: Option<String>,
+    pub pr: Option<u64>,
+    pub url: Option<String>,
+    pub env_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub can_reopen: bool,
+}
+
+impl HqCustomReceipt {
+    pub fn has_pr_target(&self) -> bool {
+        self.pr.is_some_and(|n| n > 0)
+            && self
+                .repo
+                .as_deref()
+                .is_some_and(|r| r.contains('/') && !r.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HqReceiptItem {
     pub entry_id: String,
@@ -601,6 +679,7 @@ pub struct HqReceiptItem {
     pub thread_id: String,
     pub happened_ms: i64,
     pub merged_pr: Option<(String, u64)>,
+    pub custom_event: Option<HqCustomReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -630,6 +709,7 @@ pub struct HqStreamBand {
     pub is_tail: bool,
     pub turn: Option<HqTurnSpan>,
     pub rows: Vec<HqThreadRow>,
+    pub custom_events: Vec<HqCustomEventRow>,
     pub receipts: Vec<HqReceiptItem>,
     pub read_entry_ids: Vec<String>,
     pub read_count: usize,
@@ -656,6 +736,19 @@ pub struct HqProjection {
 /// focusing another server).
 pub struct MasterFeedState {
     pub entries: TrackedVec<MasterFeedEntry>,
+    /// Standalone custom Hub events pushed via `` ```r3-hub `` thread replies or `r3 hub push`.
+    pub custom_events: TrackedVec<HubCustomEvent>,
+    /// Chronological ring + O(1) lookup set of already-scanned `(env/thread/msg)` keys so
+    /// reopening or reconnecting never re-ingests old `` ```r3-hub `` replies.
+    processed_hub_messages: VecDeque<String>,
+    processed_hub_message_set: HashSet<String>,
+    /// Latest suppressed run per `(env_id, thread_id)` for threads whose completion emitted
+    /// custom Hub events with `keep_thread_row != Some(true)`.
+    suppressed_runs: HashMap<(String, String), (Option<String>, i64)>,
+    /// Background watcher draining `hub-inbox/` spool files written by `r3 hub push`.
+    hub_inbox_watcher: Option<HubInboxWatcher>,
+    /// Threads already prefetched once for long-reply `` ```r3-hub `` scanning.
+    custom_scan_prefetched: HashSet<(String, String, String)>,
     /// Stack of Slide-Over Sheets pulled in from the right on top of Master (empty = base Master).
     pub sheet_stack: Vec<MasterSheetLayer>,
     /// Monotonic allocator for `MasterSheetLayer::id`.
@@ -739,6 +832,8 @@ pub struct MasterFeedState {
     pub rev: u64,
     dirty: bool,
     last_save: Option<Instant>,
+    custom_dirty: bool,
+    last_custom_save: Option<Instant>,
     pub persist_enabled: bool,
 }
 
@@ -746,6 +841,12 @@ impl Default for MasterFeedState {
     fn default() -> Self {
         Self {
             entries: TrackedVec::default(),
+            custom_events: TrackedVec::default(),
+            processed_hub_messages: VecDeque::new(),
+            processed_hub_message_set: HashSet::new(),
+            suppressed_runs: HashMap::new(),
+            hub_inbox_watcher: None,
+            custom_scan_prefetched: HashSet::new(),
             sheet_stack: Vec::new(),
             next_sheet_id: 1,
             sheet_pr_cache: HashMap::new(),
@@ -788,6 +889,8 @@ impl Default for MasterFeedState {
             rev: 0,
             dirty: false,
             last_save: None,
+            custom_dirty: false,
+            last_custom_save: None,
             persist_enabled: false,
         }
     }
@@ -797,15 +900,113 @@ impl MasterFeedState {
     pub fn load_persisted() -> Self {
         let mut st = Self {
             persist_enabled: true,
+            hub_inbox_watcher: default_inbox_dir().map(HubInboxWatcher::new),
             ..Self::default()
         };
+        let now_ms = now_epoch_ms();
         if let Some(path) = app_file_path(MASTER_STREAM_FILE)
             && let Some(saved) = load_json_from::<PersistedMasterStream>(&path)
         {
             st.entries = TrackedVec::from(saved.entries);
-            st.prune(now_epoch_ms());
         }
+        if let Some(path) = app_file_path(HUB_EVENTS_FILE)
+            && let Some(saved) = load_json_from::<PersistedHubEvents>(&path)
+        {
+            st.custom_events = TrackedVec::from(saved.events);
+            for msg_key in saved.processed_messages {
+                st.mark_message_hub_processed_inner(msg_key);
+            }
+            for sup in saved.suppressed_runs {
+                st.suppressed_runs.insert(
+                    (norm_env_id(&sup.env_id), sup.thread_id),
+                    (sup.run_id, sup.happened_ms),
+                );
+            }
+        }
+        st.prune(now_ms);
         st
+    }
+
+    pub fn watch_hub_inbox(&mut self, waker: rune::Waker) {
+        if let Some(watcher) = self.hub_inbox_watcher.as_mut() {
+            watcher.start(waker);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_hub_inbox_dir_for_test(&mut self, dir: std::path::PathBuf) {
+        self.hub_inbox_watcher = Some(HubInboxWatcher::new(dir));
+    }
+
+    pub fn unread_decide_custom_count(&self) -> usize {
+        self.custom_events
+            .iter()
+            .filter(|e| e.is_active() && !e.is_receipt() && e.level == CustomEventLevel::Decide)
+            .count()
+    }
+
+    fn is_message_hub_processed(&self, msg_key: &str) -> bool {
+        self.processed_hub_message_set.contains(msg_key)
+    }
+
+    fn mark_message_hub_processed_inner(&mut self, msg_key: String) -> bool {
+        if !self.processed_hub_message_set.insert(msg_key.clone()) {
+            return false;
+        }
+        self.processed_hub_messages.push_back(msg_key);
+        while self.processed_hub_messages.len() > MAX_PROCESSED_HUB_MESSAGES {
+            if let Some(old) = self.processed_hub_messages.pop_front() {
+                self.processed_hub_message_set.remove(&old);
+            }
+        }
+        true
+    }
+
+    fn record_suppressed_run(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        run_id: Option<String>,
+        happened_ms: i64,
+    ) {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.suppressed_runs
+            .entry(key)
+            .and_modify(|cur| {
+                if happened_ms >= cur.1 {
+                    *cur = (run_id.clone(), happened_ms);
+                }
+            })
+            .or_insert((run_id, happened_ms));
+        if self.suppressed_runs.len() > MAX_SUPPRESSED_RUNS
+            && let Some(oldest) = self
+                .suppressed_runs
+                .iter()
+                .min_by_key(|(_, (_, ms))| *ms)
+                .map(|(k, _)| k.clone())
+        {
+            self.suppressed_runs.remove(&oldest);
+        }
+    }
+
+    pub fn is_thread_run_suppressed(
+        &self,
+        env_id: &str,
+        thread_id: &str,
+        latest_run_id: Option<&str>,
+        row_sort_ms: i64,
+    ) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        let Some((sup_run, sup_ms)) = self.suppressed_runs.get(&key) else {
+            return false;
+        };
+        match (
+            sup_run.as_deref().filter(|s| !s.is_empty()),
+            latest_run_id.filter(|s| !s.is_empty()),
+        ) {
+            (Some(sr), Some(lr)) => sr == lr,
+            _ => row_sort_ms <= sup_ms.saturating_add(5_000),
+        }
     }
 
     pub fn is_pr_known_merged_in_feed(&self, repo: &str, number: u64) -> bool {
@@ -863,39 +1064,72 @@ impl MasterFeedState {
         self.bump();
     }
 
+    fn mark_custom_dirty(&mut self) {
+        self.custom_dirty = true;
+        self.bump();
+    }
+
     pub fn flush(&mut self, force: bool) {
-        if !self.persist_enabled || !self.dirty {
+        if !self.persist_enabled {
             return;
         }
-        if !force && self.last_save.is_some_and(|t| t.elapsed().as_secs() < 15) {
-            return;
-        }
-        self.prune(now_epoch_ms());
-        self.last_save = Some(Instant::now());
-        if let Some(path) = app_file_path(MASTER_STREAM_FILE) {
-            // Strip prompt-derived `group_name` before persisting so `master-stream.json` stores
-            // strictly metadata (ids, kinds, timestamps) and zero prompt prose.
-            let entries: Vec<MasterFeedEntry> = self
-                .entries
-                .as_slice()
-                .iter()
-                .cloned()
-                .map(|mut e| {
-                    match &mut e.kind {
-                        MasterFeedKind::Finished { group_name, .. }
-                        | MasterFeedKind::Launched { group_name, .. } => {
-                            *group_name = None;
+        let now_ms = now_epoch_ms();
+        if self.dirty && (force || self.last_save.is_none_or(|t| t.elapsed().as_secs() >= 15)) {
+            self.prune(now_ms);
+            self.last_save = Some(Instant::now());
+            if let Some(path) = app_file_path(MASTER_STREAM_FILE) {
+                // Strip prompt-derived `group_name` before persisting so `master-stream.json` stores
+                // strictly metadata (ids, kinds, timestamps) and zero prompt prose.
+                let entries: Vec<MasterFeedEntry> = self
+                    .entries
+                    .as_slice()
+                    .iter()
+                    .cloned()
+                    .map(|mut e| {
+                        match &mut e.kind {
+                            MasterFeedKind::Finished { group_name, .. }
+                            | MasterFeedKind::Launched { group_name, .. } => {
+                                *group_name = None;
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    }
-                    e
-                })
-                .collect();
-            let payload = PersistedMasterStream { entries };
-            if let Ok(bytes) = serde_json::to_vec(&payload)
-                && write_private_atomic(&path, &bytes).is_ok()
-            {
-                self.dirty = false;
+                        e
+                    })
+                    .collect();
+                let payload = PersistedMasterStream { entries };
+                if let Ok(bytes) = serde_json::to_vec(&payload)
+                    && write_private_atomic(&path, &bytes).is_ok()
+                {
+                    self.dirty = false;
+                }
+            }
+        }
+        if self.custom_dirty
+            && (force || self.last_custom_save.is_none_or(|t| t.elapsed().as_secs() >= 5))
+        {
+            self.prune(now_ms);
+            self.last_custom_save = Some(Instant::now());
+            if let Some(path) = app_file_path(HUB_EVENTS_FILE) {
+                let suppressed_runs: Vec<SuppressedThreadRun> = self
+                    .suppressed_runs
+                    .iter()
+                    .map(|((env_id, thread_id), (run_id, happened_ms))| SuppressedThreadRun {
+                        env_id: env_id.clone(),
+                        thread_id: thread_id.clone(),
+                        run_id: run_id.clone(),
+                        happened_ms: *happened_ms,
+                    })
+                    .collect();
+                let payload = PersistedHubEvents {
+                    events: self.custom_events.as_slice().to_vec(),
+                    processed_messages: self.processed_hub_messages.iter().cloned().collect(),
+                    suppressed_runs,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&payload)
+                    && write_private_atomic(&path, &bytes).is_ok()
+                {
+                    self.custom_dirty = false;
+                }
             }
         }
     }
@@ -904,6 +1138,11 @@ impl MasterFeedState {
     /// a subsequent flush never re-persists cleared journal data).
     pub fn clear_all(&mut self) {
         self.entries = TrackedVec::default();
+        self.custom_events = TrackedVec::default();
+        self.processed_hub_messages.clear();
+        self.processed_hub_message_set.clear();
+        self.suppressed_runs.clear();
+        self.custom_scan_prefetched.clear();
         self.seeded_envs.clear();
         self.pr_seeded_envs.clear();
         self.pr_snapshots.clear();
@@ -938,13 +1177,25 @@ impl MasterFeedState {
         self.composer_mode = MasterComposerMode::Master;
         self.new_work = MasterNewWorkPopupState::default();
         self.dirty = false;
+        self.custom_dirty = false;
         self.bump();
     }
 
     pub fn forget_env(&mut self, env_id: &str) {
         let env = norm_env_id(env_id);
         let before = self.entries.len();
+        let before_custom = self.custom_events.len();
         self.entries.retain(|e| e.env_id != env);
+        self.custom_events
+            .retain(|e| e.env_id.as_deref().map(norm_env_id).as_deref() != Some(env.as_str()));
+        let msg_prefix = format!("{env}/");
+        let prev_prefix = format!("preview/{env}/");
+        self.processed_hub_messages
+            .retain(|k| !k.starts_with(&msg_prefix) && !k.starts_with(&prev_prefix));
+        self.processed_hub_message_set
+            .retain(|k| !k.starts_with(&msg_prefix) && !k.starts_with(&prev_prefix));
+        self.suppressed_runs.retain(|(e, _), _| e != &env);
+        self.custom_scan_prefetched.retain(|(e, _, _)| e != &env);
         self.seeded_envs.remove(&env);
         self.pr_seeded_envs.remove(&env);
         self.pr_snapshots.retain(|(e, _, _), _| e != &env);
@@ -1016,7 +1267,10 @@ impl MasterFeedState {
         }
         if self.entries.len() != before {
             self.mark_dirty();
-        } else {
+        }
+        if self.custom_events.len() != before_custom {
+            self.mark_custom_dirty();
+        } else if self.entries.len() == before {
             self.bump();
         }
     }
@@ -1031,6 +1285,14 @@ impl MasterFeedState {
             next.shrink_to_fit();
             self.entries = TrackedVec::from(next);
         }
+        self.custom_events.retain(|e| e.happened_ms >= cutoff);
+        if self.custom_events.len() > MAX_CUSTOM_EVENTS {
+            let drop_n = self.custom_events.len() - MAX_CUSTOM_EVENTS;
+            let mut next = self.custom_events.as_slice()[drop_n..].to_vec();
+            next.shrink_to_fit();
+            self.custom_events = TrackedVec::from(next);
+        }
+        self.suppressed_runs.retain(|_, (_, ms)| *ms >= cutoff);
     }
 
     pub fn is_approval_expanded(&self, stable_key: &str, is_first_pending: bool) -> bool {
@@ -1145,6 +1407,28 @@ pub(crate) fn forget_master_stream_env_on_disk(env_id: &str) {
             let _ = write_private_atomic(&path, &bytes);
         }
     }
+    if let Some(path) = app_file_path(HUB_EVENTS_FILE)
+        && let Some(mut saved) = load_json_from::<PersistedHubEvents>(&path)
+    {
+        let before = saved.events.len() + saved.processed_messages.len() + saved.suppressed_runs.len();
+        saved
+            .events
+            .retain(|e| e.env_id.as_deref().map(norm_env_id).as_deref() != Some(env.as_str()));
+        let msg_prefix = format!("{env}/");
+        let prev_prefix = format!("preview/{env}/");
+        saved
+            .processed_messages
+            .retain(|k| !k.starts_with(&msg_prefix) && !k.starts_with(&prev_prefix));
+        saved
+            .suppressed_runs
+            .retain(|s| norm_env_id(&s.env_id) != env);
+        let after = saved.events.len() + saved.processed_messages.len() + saved.suppressed_runs.len();
+        if after != before
+            && let Ok(bytes) = serde_json::to_vec(&saved)
+        {
+            let _ = write_private_atomic(&path, &bytes);
+        }
+    }
 }
 
 impl AppState {
@@ -1247,6 +1531,7 @@ impl AppState {
             existing.after_master_msg_id = anchor;
             existing.disclosed_to_master = false;
             self.master_feed.mark_dirty();
+            self.scan_thread_preview_or_prefetch_hub_events(&key.env_id, &key.thread_id, true, true);
             return;
         }
 
@@ -1306,6 +1591,9 @@ impl AppState {
         });
         self.master_feed.prune(now_epoch_ms());
         self.master_feed.mark_dirty();
+        if matches!(why, Why::Finished | Why::PlanReady) {
+            self.scan_thread_preview_or_prefetch_hub_events(&key.env_id, &key.thread_id, true, true);
+        }
         if self.is_master_page_active() {
             self.prefetch_recent_master_previews();
         }
@@ -1535,6 +1823,57 @@ impl AppState {
         if added {
             self.master_feed.prune(now_epoch_ms());
             self.master_feed.mark_dirty();
+        }
+        let mut scan_ids: Vec<String> = threads
+            .iter()
+            .filter(|thr| {
+                thr.deleted_at.is_none()
+                    && !thr.is_archived()
+                    && thr.is_listed()
+                    && !self.is_master_on(&env, &thr.id)
+                    && thr
+                        .latest_visible_message
+                        .as_deref()
+                        .is_some_and(|m| mentions_hub_event(&m.text))
+            })
+            .map(|thr| thr.id.clone())
+            .collect();
+        // Also scan up to 6 most recent unread finished inbox threads whose shell preview hit the
+        // 512-char truncation cap, so ```r3-hub blocks at the bottom of long replies that finished
+        // while r3 was closed or disconnected are caught automatically on reconnect.
+        let mut truncated_unread: Vec<(i64, String)> = threads
+            .iter()
+            .filter(|thr| {
+                thr.deleted_at.is_none()
+                    && !thr.is_archived()
+                    && thr.is_listed()
+                    && thr.is_in_inbox()
+                    && !thr.is_working_or_waiting()
+                    && !self.is_master_on(&env, &thr.id)
+                    && !scan_ids.iter().any(|id| id == &thr.id)
+                    && self.timeline_slice_in_env(&env, &thr.id).is_empty()
+                    && thr.latest_visible_message.as_deref().is_some_and(|m| {
+                        (m.role.is_empty() || m.role.eq_ignore_ascii_case("assistant"))
+                            && m.text.chars().count() >= 500
+                    })
+                    && self.is_thread_unread_in_env(&env, thr)
+            })
+            .map(|thr| {
+                let ts = thr
+                    .latest_result_completed_at()
+                    .or(thr.latest_run_completed_at.as_deref())
+                    .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .unwrap_or(0);
+                (ts, thr.id.clone())
+            })
+            .collect();
+        truncated_unread.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, tid) in truncated_unread.into_iter().take(6) {
+            scan_ids.push(tid);
+        }
+        for tid in scan_ids {
+            self.scan_thread_preview_or_prefetch_hub_events(&env, &tid, false, true);
         }
         self.prefetch_recent_master_previews();
     }
@@ -2768,10 +3107,23 @@ impl AppState {
             return;
         }
         let mut cleared = Vec::new();
+        let mut cleared_entries = false;
+        let mut cleared_custom = false;
         for e in self.master_feed.entries.iter_mut() {
             if e.is_active() && entry_ids.iter().any(|id| id == &e.id) {
                 e.dismissed = true;
                 cleared.push(e.id.clone());
+                cleared_entries = true;
+            }
+        }
+        for ev in self.master_feed.custom_events.iter_mut() {
+            if ev.is_active() && !ev.is_receipt() {
+                let prefixed = format!("custom:{}", ev.id);
+                if entry_ids.iter().any(|id| id == &prefixed || id == &ev.id) {
+                    ev.dismissed = true;
+                    cleared.push(prefixed);
+                    cleared_custom = true;
+                }
             }
         }
         if !cleared.is_empty() {
@@ -2783,7 +3135,12 @@ impl AppState {
                 n,
                 if n == 1 { "row" } else { "rows" }
             ));
-            self.master_feed.mark_dirty();
+            if cleared_entries {
+                self.master_feed.mark_dirty();
+            }
+            if cleared_custom {
+                self.master_feed.mark_custom_dirty();
+            }
         }
     }
 
@@ -2794,16 +3151,34 @@ impl AppState {
             return false;
         }
         let mut restored = 0usize;
+        let mut restored_entries = false;
+        let mut restored_custom = false;
         for e in self.master_feed.entries.iter_mut() {
             if e.dismissed && ids.iter().any(|id| id == &e.id) {
                 e.dismissed = false;
                 restored += 1;
+                restored_entries = true;
+            }
+        }
+        for ev in self.master_feed.custom_events.iter_mut() {
+            if ev.dismissed {
+                let prefixed = format!("custom:{}", ev.id);
+                if ids.iter().any(|id| id == &prefixed || id == &ev.id) {
+                    ev.dismissed = false;
+                    restored += 1;
+                    restored_custom = true;
+                }
             }
         }
         if restored > 0 {
             self.master_feed.frozen_visible_refs = None;
             self.clear_notice_banner();
-            self.master_feed.mark_dirty();
+            if restored_entries {
+                self.master_feed.mark_dirty();
+            }
+            if restored_custom {
+                self.master_feed.mark_custom_dirty();
+            }
             true
         } else {
             false
@@ -2824,11 +3199,19 @@ impl AppState {
         self.master_feed.stream_hover_frozen = hovered;
         if hovered {
             let proj = self.project_hq_stream();
-            self.master_feed.frozen_row_order = proj
-                .bands
-                .into_iter()
-                .flat_map(|b| b.rows.into_iter().map(|r| (r.env_id, r.thread_id)))
-                .collect();
+            let mut order = Vec::new();
+            for b in proj.bands {
+                let mut band_items: Vec<(i64, String, String)> = Vec::new();
+                for r in b.rows {
+                    band_items.push((r.sort_ms, r.env_id, r.thread_id));
+                }
+                for ev in b.custom_events {
+                    band_items.push((ev.sort_ms, CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id));
+                }
+                band_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                order.extend(band_items.into_iter().map(|(_, e, t)| (e, t)));
+            }
+            self.master_feed.frozen_row_order = order;
         } else {
             self.master_feed.frozen_row_order.clear();
             self.master_feed.hovered_row_key = None;
@@ -3585,6 +3968,7 @@ impl AppState {
                         thread_id: e.thread_id.clone(),
                         happened_ms: e.happened_ms,
                         merged_pr: Some((repository.clone(), *number)),
+                        custom_event: None,
                     },
                     e.after_master_msg_id.clone(),
                     e.id.starts_with("seed/"),
@@ -3608,6 +3992,7 @@ impl AppState {
                         thread_id: e.thread_id.clone(),
                         happened_ms: e.happened_ms,
                         merged_pr: None,
+                        custom_event: None,
                     },
                     e.after_master_msg_id.clone(),
                     e.id.starts_with("seed/"),
@@ -3919,6 +4304,20 @@ impl AppState {
                 HqRowLevel::Read
             };
             let is_running = running_set.contains(&(acc.env_id.clone(), acc.thread_id.clone()));
+            let is_suppressed = !is_running
+                && decide_reason.is_none()
+                && acc.woke_at_ms.is_none()
+                && prs.is_empty()
+                && acc.batch_group_id.is_none()
+                && self.master_feed.is_thread_run_suppressed(
+                    &acc.env_id,
+                    &acc.thread_id,
+                    thr.latest_run_id.as_deref(),
+                    acc.sort_ms,
+                );
+            if is_suppressed {
+                continue;
+            }
             let row = HqThreadRow {
                 env_id: acc.env_id,
                 thread_id: acc.thread_id,
@@ -3937,6 +4336,76 @@ impl AppState {
                 batch_group_name: acc.batch_group_name,
             };
             all_rows.push(row);
+        }
+
+        // Project standalone custom Hub events into active rows or band receipts.
+        let mut all_custom_rows: Vec<HqCustomEventRow> = Vec::new();
+        for ev in self.master_feed.custom_events.iter() {
+            if !ev.is_active() {
+                continue;
+            }
+            if ev.is_receipt() {
+                raw_receipts.push((
+                    HqReceiptItem {
+                        entry_id: format!("custom:{}", ev.id),
+                        env_id: ev
+                            .env_id
+                            .as_deref()
+                            .map(norm_env_id)
+                            .unwrap_or_else(|| CUSTOM_EVENT_ROW_ENV.to_owned()),
+                        thread_id: ev
+                            .thread_id
+                            .clone()
+                            .unwrap_or_else(|| format!("custom:{}", ev.id)),
+                        happened_ms: ev.happened_ms,
+                        merged_pr: None,
+                        custom_event: Some(HqCustomReceipt {
+                            id: ev.id.clone(),
+                            key: ev.key.clone(),
+                            source: ev.source.clone(),
+                            title: ev.title.clone(),
+                            summary: ev.summary.clone(),
+                            repo: ev.repo.clone(),
+                            pr: ev.pr,
+                            url: ev.url.clone(),
+                            env_id: ev.env_id.clone(),
+                            thread_id: ev.thread_id.clone(),
+                            can_reopen: ev.resolved && ev.level != CustomEventLevel::Receipt,
+                        }),
+                    },
+                    ev.after_master_msg_id.clone(),
+                    false,
+                ));
+                continue;
+            }
+            let level = match ev.level {
+                CustomEventLevel::Decide => HqRowLevel::Decide,
+                CustomEventLevel::Unread => {
+                    if ev.read {
+                        HqRowLevel::Read
+                    } else {
+                        HqRowLevel::Unread
+                    }
+                }
+                CustomEventLevel::Receipt => continue,
+            };
+            all_custom_rows.push(HqCustomEventRow {
+                id: ev.id.clone(),
+                key: ev.key.clone(),
+                source: ev.source.clone(),
+                title: ev.title.clone(),
+                summary: ev.summary.clone(),
+                badge: ev.badge.clone(),
+                repo: ev.repo.clone(),
+                pr: ev.pr,
+                url: ev.url.clone(),
+                prompt: ev.prompt.clone(),
+                level,
+                env_id: ev.env_id.clone(),
+                thread_id: ev.thread_id.clone(),
+                sort_ms: ev.happened_ms,
+                anchor: ev.after_master_msg_id.clone(),
+            });
         }
 
         // Partition rows & receipts into chronological bands around HQ chat turns.
@@ -3992,6 +4461,7 @@ impl AppState {
                              is_tail: bool,
                              turn: Option<HqTurnSpan>,
                              mut rows: Vec<HqThreadRow>,
+                             mut custom_events: Vec<HqCustomEventRow>,
                              receipts_in: Vec<HqReceiptItem>|
          -> HqStreamBand {
             if self.master_feed.stream_hover_frozen && !frozen_rank.is_empty() {
@@ -4008,22 +4478,41 @@ impl AppState {
                         .then_with(|| a.sort_ms.cmp(&b.sort_ms))
                         .then_with(|| a.thread_id.cmp(&b.thread_id))
                 });
+                custom_events.sort_by(|a, b| {
+                    let ra = frozen_rank
+                        .get(&(CUSTOM_EVENT_ROW_ENV, a.id.as_str()))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    let rb = frozen_rank
+                        .get(&(CUSTOM_EVENT_ROW_ENV, b.id.as_str()))
+                        .copied()
+                        .unwrap_or(usize::MAX);
+                    ra.cmp(&rb)
+                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
             } else {
                 rows.sort_by(|a, b| {
                     a.sort_ms
                         .cmp(&b.sort_ms)
                         .then_with(|| a.thread_id.cmp(&b.thread_id))
                 });
+                custom_events.sort_by(|a, b| {
+                    a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id))
+                });
             }
 
             // Deduplicate receipts once per band (merged PRs globally by repo/number, settled
-            // threads by env/thread).
+            // threads by env/thread, custom events by id).
             let mut receipts: Vec<HqReceiptItem> = Vec::new();
             let mut seen_r: HashMap<String, usize> = HashMap::new();
             for item in receipts_in {
-                let dkey = match &item.merged_pr {
-                    Some((repo, num)) => format!("pr/{}/{num}", repo.to_ascii_lowercase()),
-                    None => format!("thr/{}/{}", item.env_id, item.thread_id),
+                let dkey = if let Some(ref cev) = item.custom_event {
+                    format!("custom/{}", cev.id)
+                } else if let Some((repo, num)) = &item.merged_pr {
+                    format!("pr/{}/{num}", repo.to_ascii_lowercase())
+                } else {
+                    format!("thr/{}/{}", item.env_id, item.thread_id)
                 };
                 if let Some(&idx) = seen_r.get(&dkey) {
                     if item.happened_ms >= receipts[idx].happened_ms {
@@ -4054,6 +4543,33 @@ impl AppState {
                     repo
                 });
             }
+            for ev in &custom_events {
+                if ev.level == HqRowLevel::Read {
+                    read_count += 1;
+                    read_entry_ids.push(format!("custom:{}", ev.id));
+                }
+                let repo = ev
+                    .repo
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ev.env_id.as_deref().zip(ev.thread_id.as_deref()).and_then(|(e, t)| {
+                            self.thread_in_env(e, t)
+                                .map(|thr| self.project_title_in_env(e, &thr.project_id))
+                                .filter(|p| !p.is_empty())
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        if ev.source.is_empty() {
+                            "General".to_owned()
+                        } else {
+                            ev.source.clone()
+                        }
+                    });
+                repos.insert(repo);
+            }
 
             HqStreamBand {
                 band_id,
@@ -4061,6 +4577,7 @@ impl AppState {
                 is_tail,
                 turn,
                 rows,
+                custom_events,
                 receipts,
                 read_entry_ids,
                 read_count,
@@ -4078,6 +4595,14 @@ impl AppState {
                     None => pre_rows.push(row),
                 }
             }
+            let mut pre_custom = Vec::new();
+            let mut post_custom: Vec<Vec<HqCustomEventRow>> = vec![Vec::new(); turn_spans.len()];
+            for ev in all_custom_rows {
+                match resolve_slot(false, ev.anchor.as_deref(), ev.sort_ms) {
+                    Some(idx) => post_custom[idx].push(ev),
+                    None => pre_custom.push(ev),
+                }
+            }
             let mut pre_receipts = Vec::new();
             let mut post_receipts: Vec<Vec<HqReceiptItem>> = vec![Vec::new(); turn_spans.len()];
             for (rcpt, anchor, is_seed) in raw_receipts {
@@ -4086,20 +4611,23 @@ impl AppState {
                     None => pre_receipts.push(rcpt),
                 }
             }
-            if !pre_rows.is_empty() || !pre_receipts.is_empty() {
+            if !pre_rows.is_empty() || !pre_custom.is_empty() || !pre_receipts.is_empty() {
                 bands.push(finalize_band(
                     "pre".to_owned(),
                     false,
                     false,
                     None,
                     pre_rows,
+                    pre_custom,
                     pre_receipts,
                 ));
             }
-            for (span, (r_rows, r_rcpts)) in turn_spans
-                .into_iter()
-                .zip(post_rows.into_iter().zip(post_receipts))
-            {
+            for (span, ((r_rows, r_custom), r_rcpts)) in turn_spans.into_iter().zip(
+                post_rows
+                    .into_iter()
+                    .zip(post_custom)
+                    .zip(post_receipts),
+            ) {
                 let is_last = span.is_last;
                 let band_id = if is_last {
                     "tail".to_owned()
@@ -4112,10 +4640,12 @@ impl AppState {
                     is_last,
                     Some(span),
                     r_rows,
+                    r_custom,
                     r_rcpts,
                 ));
             }
         } else if !all_rows.is_empty()
+            || !all_custom_rows.is_empty()
             || !raw_receipts.is_empty()
             || !self.master_feed.last_cleared_read_ids.is_empty()
         {
@@ -4126,6 +4656,7 @@ impl AppState {
                 true,
                 None,
                 all_rows,
+                all_custom_rows,
                 rcpts,
             ));
         }
@@ -6324,8 +6855,12 @@ impl AppState {
             rune::Key::Enter if !ev.mods.shift => {
                 if let Some((env, tid)) = focused_pair {
                     if !tx.key_repeat() {
-                        self.master_peek_thread(env, tid);
-                        self.apply_pending_layout_effects(tx);
+                        if env == CUSTOM_EVENT_ROW_ENV {
+                            self.activate_custom_hub_event(&tid, tx);
+                        } else {
+                            self.master_peek_thread(env, tid);
+                            self.apply_pending_layout_effects(tx);
+                        }
                     }
                     true
                 } else {
@@ -6334,8 +6869,12 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "r" => {
                 if let Some((env, tid)) = focused_pair {
-                    self.enter_master_reply_mode(env, tid);
-                    self.apply_pending_layout_effects(tx);
+                    if env == CUSTOM_EVENT_ROW_ENV {
+                        self.launch_work_from_custom_hub_event(&tid, tx);
+                    } else {
+                        self.enter_master_reply_mode(env, tid);
+                        self.apply_pending_layout_effects(tx);
+                    }
                     true
                 } else {
                     false
@@ -6343,13 +6882,17 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "a" => {
                 if let Some((env, tid)) = focused_pair {
-                    let title = self
-                        .thread_in_env(&env, &tid)
-                        .map(|t| single_line_title(&t.title))
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| "Thread".to_owned());
-                    self.ask_master_about_thread(&env, &tid, title);
-                    self.apply_pending_layout_effects(tx);
+                    if env == CUSTOM_EVENT_ROW_ENV {
+                        self.ask_master_about_custom_hub_event(&tid, tx);
+                    } else {
+                        let title = self
+                            .thread_in_env(&env, &tid)
+                            .map(|t| single_line_title(&t.title))
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "Thread".to_owned());
+                        self.ask_master_about_thread(&env, &tid, title);
+                        self.apply_pending_layout_effects(tx);
+                    }
                     true
                 } else {
                     false
@@ -6366,7 +6909,11 @@ impl AppState {
                                 .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
                         })
                         .map(|(e, t, _)| (e.clone(), t.clone()));
-                    self.settle_from_master(&env, &tid);
+                    if env == CUSTOM_EVENT_ROW_ENV {
+                        self.resolve_custom_hub_event(&tid);
+                    } else {
+                        self.settle_from_master(&env, &tid);
+                    }
                     self.master_feed.focused_row_key = next_focus;
                     true
                 } else {
@@ -6375,6 +6922,7 @@ impl AppState {
             }
             rune::Key::Text(ref ch) if !ev.mods.shift && ch == "s" => {
                 if let Some((env, tid)) = focused_pair
+                    && env != CUSTOM_EVENT_ROW_ENV
                     && self
                         .thread_in_env(&env, &tid)
                         .is_some_and(|t| self.can_snooze_thread_in_env(&env, t))
@@ -6399,11 +6947,15 @@ impl AppState {
                                 .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
                         })
                         .map(|(e, t, _)| (e.clone(), t.clone()));
-                    let proj = self.project_hq_stream();
-                    if let Some(entry_ids) = proj.bands.into_iter().flat_map(|b| b.rows).find_map(
-                        |r| (r.env_id == env && r.thread_id == tid).then_some(r.entry_ids),
-                    ) {
-                        self.dismiss_master_entries(&entry_ids);
+                    if env == CUSTOM_EVENT_ROW_ENV {
+                        self.dismiss_custom_hub_event(&tid);
+                    } else {
+                        let proj = self.project_hq_stream();
+                        if let Some(entry_ids) = proj.bands.into_iter().flat_map(|b| b.rows).find_map(
+                            |r| (r.env_id == env && r.thread_id == tid).then_some(r.entry_ids),
+                        ) {
+                            self.dismiss_master_entries(&entry_ids);
+                        }
                     }
                     self.master_feed.focused_row_key = next_focus;
                     true
@@ -6499,5 +7051,926 @@ impl AppState {
         }
         self.switch_tab(WorkspaceTab::Master);
         self.apply_pending_layout_effects(tx);
+    }
+
+    /// Drains any spooled CLI events (`r3 hub push/resolve/dismiss`) written into `hub-inbox/`,
+    /// and performs debounced background flushes so UI/remote-server custom event updates persist
+    /// cleanly even without focused-server bridge traffic.
+    pub fn poll_hub_inbox(&mut self) -> bool {
+        let incoming = self
+            .master_feed
+            .hub_inbox_watcher
+            .as_mut()
+            .map(HubInboxWatcher::take_incoming)
+            .unwrap_or_default();
+        if incoming.is_empty() {
+            self.master_feed.flush(false);
+            return false;
+        }
+        let applied = self.push_hub_custom_events(incoming, None);
+        if applied > 0 {
+            self.master_feed.flush(true);
+            true
+        } else {
+            self.master_feed.flush(false);
+            false
+        }
+    }
+
+    /// Ingests validated custom Hub events from either a thread reply (`origin = Some(...)`) or
+    /// the local CLI spool (`origin = None`), handling keyed upserts, resolves, dismisses,
+    /// source-thread row suppression, and optional `Decide` desktop alerts.
+    pub fn push_hub_custom_events(
+        &mut self,
+        inputs: Vec<CustomEventInput>,
+        origin: Option<HubEventOrigin>,
+    ) -> usize {
+        if inputs.is_empty() {
+            return 0;
+        }
+        let anchor = self.latest_master_turn_anchor();
+        let default_now_ms = now_epoch_ms();
+        let mut applied = 0usize;
+        let mut to_alert: Vec<HubCustomEvent> = Vec::new();
+        let allow_alert = origin.as_ref().is_none_or(|o| o.allow_alert);
+
+        for input in inputs {
+            let happened_ms = input.happened_ms.unwrap_or(default_now_ms);
+            let env_id = input
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .or_else(|| origin.as_ref().map(|o| norm_env_id(&o.env_id)));
+            let thread_id = input
+                .thread_id
+                .clone()
+                .or_else(|| origin.as_ref().map(|o| o.thread_id.clone()));
+            let source_msg_id = origin.as_ref().and_then(|o| o.message_id.clone());
+            let source_run_id = origin.as_ref().and_then(|o| o.run_id.clone());
+            let suppress_thread_row = origin
+                .as_ref()
+                .is_some_and(|o| o.default_suppress_thread_row)
+                && input.keep_thread_row != Some(true);
+
+            match input.action {
+                CustomEventAction::Dismiss => {
+                    let Some(ref key) = input.key else {
+                        continue;
+                    };
+                    let mut changed = false;
+                    for ev in self.master_feed.custom_events.iter_mut() {
+                        if ev.key.as_deref() == Some(key.as_str())
+                            && !ev.dismissed
+                            && (origin.is_none() || happened_ms >= ev.happened_ms)
+                        {
+                            ev.dismissed = true;
+                            ev.disclosed_to_master = false;
+                            changed = true;
+                        }
+                    }
+                    if suppress_thread_row
+                        && let Some(ref o) = origin
+                    {
+                        self.master_feed.record_suppressed_run(
+                            &o.env_id,
+                            &o.thread_id,
+                            o.run_id.clone(),
+                            happened_ms,
+                        );
+                        changed = true;
+                    }
+                    if changed {
+                        applied += 1;
+                    }
+                }
+                CustomEventAction::Resolve => {
+                    let Some(ref key) = input.key else {
+                        continue;
+                    };
+                    let mut matched = false;
+                    for ev in self.master_feed.custom_events.iter_mut() {
+                        if ev.key.as_deref() == Some(key.as_str()) {
+                            if origin.is_some() && happened_ms < ev.happened_ms {
+                                matched = true;
+                                continue;
+                            }
+                            ev.resolved = true;
+                            ev.read = true;
+                            ev.dismissed = false;
+                            ev.happened_ms = happened_ms.max(ev.happened_ms);
+                            ev.after_master_msg_id = anchor.clone();
+                            ev.disclosed_to_master = false;
+                            if let Some(ref t) = input.title {
+                                ev.title = t.clone();
+                            }
+                            if input.summary.is_some() {
+                                ev.summary = input.summary.clone();
+                            }
+                            if input.badge.is_some() {
+                                ev.badge = input.badge.clone();
+                            }
+                            matched = true;
+                        }
+                    }
+                    if !matched && let Some(title) = input.title.clone() {
+                        let source = input.source.clone().unwrap_or_else(|| {
+                            if input.pr.is_some() {
+                                "github".to_owned()
+                            } else {
+                                "custom".to_owned()
+                            }
+                        });
+                        let fp = content_fingerprint(&input);
+                        self.master_feed.custom_events.push(HubCustomEvent {
+                            id: format!("custom-{}", Uuid::new_v4()),
+                            key: Some(key.clone()),
+                            source,
+                            title,
+                            summary: input.summary.clone(),
+                            badge: input.badge.clone(),
+                            repo: input.repo.clone(),
+                            pr: input.pr,
+                            url: input.url.clone(),
+                            prompt: input.prompt.clone(),
+                            level: CustomEventLevel::Receipt,
+                            env_id: env_id.clone(),
+                            thread_id: thread_id.clone(),
+                            source_msg_id: source_msg_id.clone(),
+                            source_run_id: source_run_id.clone(),
+                            suppress_thread_row,
+                            happened_ms,
+                            after_master_msg_id: anchor.clone(),
+                            read: true,
+                            resolved: true,
+                            dismissed: false,
+                            disclosed_to_master: false,
+                            fingerprint: Some(fp),
+                        });
+                        matched = true;
+                    }
+                    if suppress_thread_row
+                        && let Some(ref o) = origin
+                    {
+                        self.master_feed.record_suppressed_run(
+                            &o.env_id,
+                            &o.thread_id,
+                            o.run_id.clone(),
+                            happened_ms,
+                        );
+                        matched = true;
+                    }
+                    if matched {
+                        applied += 1;
+                    }
+                }
+                CustomEventAction::Upsert => {
+                    let Some(title) = input.title.clone() else {
+                        continue;
+                    };
+                    let source = input.source.clone().unwrap_or_else(|| {
+                        if input.pr.is_some() {
+                            "github".to_owned()
+                        } else {
+                            "custom".to_owned()
+                        }
+                    });
+                    let fp = content_fingerprint(&input);
+                    let is_receipt = input.level == CustomEventLevel::Receipt;
+
+                    if let Some(ref key) = input.key
+                        && let Some(existing) = self
+                            .master_feed
+                            .custom_events
+                            .iter_mut()
+                            .rev()
+                            .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    {
+                        let same_scan = existing.fingerprint == Some(fp)
+                            && ((source_msg_id.is_some()
+                                && existing.source_msg_id == source_msg_id)
+                                || (existing.env_id == env_id
+                                    && existing.thread_id == thread_id
+                                    && ((source_run_id.is_some()
+                                        && existing.source_run_id == source_run_id)
+                                        || (happened_ms - existing.happened_ms).abs() <= 60_000)));
+                        let stale_from_history =
+                            origin.is_some() && happened_ms < existing.happened_ms;
+                        if same_scan || stale_from_history {
+                            if same_scan && existing.source_msg_id.is_none() && source_msg_id.is_some() {
+                                existing.source_msg_id = source_msg_id.clone();
+                            }
+                            if suppress_thread_row
+                                && let Some(ref o) = origin
+                            {
+                                self.master_feed.record_suppressed_run(
+                                    &o.env_id,
+                                    &o.thread_id,
+                                    o.run_id.clone(),
+                                    happened_ms,
+                                );
+                            }
+                            continue;
+                        }
+                        let escalated_to_decide = input.level == CustomEventLevel::Decide
+                            && (existing.level != CustomEventLevel::Decide
+                                || existing.resolved
+                                || existing.dismissed
+                                || existing.title != title
+                                || existing.summary != input.summary);
+                        let content_changed = existing.title != title
+                            || existing.summary != input.summary
+                            || existing.badge != input.badge
+                            || existing.level != input.level
+                            || existing.resolved != is_receipt
+                            || existing.dismissed;
+                        existing.source = source;
+                        existing.title = title;
+                        existing.summary = input.summary.clone();
+                        existing.badge = input.badge.clone();
+                        existing.repo = input.repo.clone().or(existing.repo.clone());
+                        existing.pr = input.pr.or(existing.pr);
+                        existing.url = input.url.clone().or(existing.url.clone());
+                        existing.prompt = input.prompt.clone().or(existing.prompt.clone());
+                        existing.level = input.level;
+                        if env_id.is_some() {
+                            existing.env_id = env_id.clone();
+                        }
+                        if thread_id.is_some() {
+                            existing.thread_id = thread_id.clone();
+                        }
+                        if source_msg_id.is_some() {
+                            existing.source_msg_id = source_msg_id.clone();
+                        }
+                        if source_run_id.is_some() {
+                            existing.source_run_id = source_run_id.clone();
+                        }
+                        existing.suppress_thread_row |= suppress_thread_row;
+                        existing.happened_ms = happened_ms.max(existing.happened_ms);
+                        existing.after_master_msg_id = anchor.clone();
+                        existing.resolved = is_receipt;
+                        existing.dismissed = false;
+                        if is_receipt {
+                            existing.read = true;
+                        } else if content_changed {
+                            existing.read = false;
+                        }
+                        existing.disclosed_to_master = false;
+                        existing.fingerprint = Some(fp);
+                        if allow_alert
+                            && escalated_to_decide
+                            && input.notify != Some(false)
+                        {
+                            to_alert.push(existing.clone());
+                        }
+                        if suppress_thread_row
+                            && let Some(ref o) = origin
+                        {
+                            self.master_feed.record_suppressed_run(
+                                &o.env_id,
+                                &o.thread_id,
+                                o.run_id.clone(),
+                                happened_ms,
+                            );
+                        }
+                        applied += 1;
+                        continue;
+                    }
+
+                    // Deduplicate unkeyed events emitted by the same thread run (e.g. preview scan
+                    // followed by full timeline hydration).
+                    if input.key.is_none()
+                        && let Some(ref tid) = thread_id
+                        && self.master_feed.custom_events.iter().any(|e| {
+                            e.key.is_none()
+                                && e.fingerprint == Some(fp)
+                                && e.thread_id.as_deref() == Some(tid.as_str())
+                                && e.env_id == env_id
+                                && ((source_run_id.is_some() && e.source_run_id == source_run_id)
+                                    || (happened_ms - e.happened_ms).abs() <= 60_000)
+                        })
+                    {
+                        if suppress_thread_row
+                            && let Some(ref o) = origin
+                        {
+                            self.master_feed.record_suppressed_run(
+                                &o.env_id,
+                                &o.thread_id,
+                                o.run_id.clone(),
+                                happened_ms,
+                            );
+                        }
+                        continue;
+                    }
+
+                    let ev = HubCustomEvent {
+                        id: format!("custom-{}", Uuid::new_v4()),
+                        key: input.key.clone(),
+                        source,
+                        title,
+                        summary: input.summary.clone(),
+                        badge: input.badge.clone(),
+                        repo: input.repo.clone(),
+                        pr: input.pr,
+                        url: input.url.clone(),
+                        prompt: input.prompt.clone(),
+                        level: input.level,
+                        env_id,
+                        thread_id,
+                        source_msg_id,
+                        source_run_id,
+                        suppress_thread_row,
+                        happened_ms,
+                        after_master_msg_id: anchor.clone(),
+                        read: is_receipt,
+                        resolved: is_receipt,
+                        dismissed: false,
+                        disclosed_to_master: false,
+                        fingerprint: Some(fp),
+                    };
+                    if allow_alert
+                        && ev.level == CustomEventLevel::Decide
+                        && input.notify != Some(false)
+                    {
+                        to_alert.push(ev.clone());
+                    }
+                    self.master_feed.custom_events.push(ev);
+                    if suppress_thread_row
+                        && let Some(ref o) = origin
+                    {
+                        self.master_feed.record_suppressed_run(
+                            &o.env_id,
+                            &o.thread_id,
+                            o.run_id.clone(),
+                            happened_ms,
+                        );
+                    }
+                    applied += 1;
+                }
+            }
+        }
+
+        if applied > 0 {
+            self.master_feed.prune(now_epoch_ms());
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+        for ev in to_alert {
+            self.alert_custom_hub_event(&ev);
+        }
+        applied
+    }
+
+    /// Scans completed assistant messages in `items` for `` ```r3-hub `` fenced blocks and
+    /// auto-ingests them into Hub's stream, tracking processed message IDs so they are never
+    /// re-ingested on reconnect or revisit.
+    pub(crate) fn scan_thread_hub_events_in_slice(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        items: &[TimelineItem],
+        allow_alert: bool,
+    ) -> usize {
+        let env = norm_env_id(env_id);
+        if self.is_master_on(&env, thread_id) {
+            return 0;
+        }
+        if let Some(thr) = self.thread_in_env(&env, thread_id)
+            && (thr.deleted_at.is_some() || thr.is_archived())
+        {
+            return 0;
+        }
+        let thread_busy = self
+            .thread_in_env(&env, thread_id)
+            .is_some_and(ThreadShell::is_busy);
+        let latest_run_id = self
+            .thread_in_env(&env, thread_id)
+            .and_then(|t| t.latest_run_id.as_deref())
+            .map(str::to_owned);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        let run_map: Option<&HashMap<String, String>> = if is_focused {
+            self.timeline_run_ids.get(thread_id)
+        } else {
+            self.other_servers
+                .get(&env)
+                .and_then(|o| o.live.timeline_run_ids.get(thread_id))
+        };
+        let last_assistant_idx = items.iter().rposition(|it| {
+            matches!(
+                it,
+                TimelineItem::AssistantMessage {
+                    streaming: false,
+                    ..
+                }
+            )
+        });
+        let now_ms = now_epoch_ms();
+        let cutoff = now_ms.saturating_sub(FEED_RETENTION_MS);
+
+        struct Candidate {
+            msg_key: String,
+            message_id: String,
+            run_id: Option<String>,
+            is_latest_assistant: bool,
+            events: Vec<CustomEventInput>,
+            mark_done: bool,
+        }
+
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            let TimelineItem::AssistantMessage {
+                id: item_id,
+                message_id,
+                text,
+                streaming: false,
+                timestamp,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if !mentions_hub_event(text) {
+                continue;
+            }
+            let msg_key = format!("{env}/{thread_id}/{message_id}");
+            if self.master_feed.is_message_hub_processed(&msg_key) {
+                continue;
+            }
+            let msg_ts = parse_iso8601_utc_ms(timestamp);
+            if msg_ts.is_some_and(|ts| ts < cutoff) {
+                candidates.push(Candidate {
+                    msg_key,
+                    message_id: message_id.clone(),
+                    run_id: None,
+                    is_latest_assistant: false,
+                    events: Vec::new(),
+                    mark_done: true,
+                });
+                continue;
+            }
+            let blocks = find_hub_event_blocks(text);
+            if blocks.is_empty() {
+                candidates.push(Candidate {
+                    msg_key,
+                    message_id: message_id.clone(),
+                    run_id: None,
+                    is_latest_assistant: false,
+                    events: Vec::new(),
+                    mark_done: true,
+                });
+                continue;
+            }
+            let all_closed = blocks.iter().all(|b| b.closed);
+            if !all_closed && thread_busy {
+                continue;
+            }
+            let happened_ms = msg_ts.unwrap_or(now_ms);
+            let mut events = Vec::new();
+            for block in blocks {
+                if block.closed
+                    && let Ok(mut parsed) = block.events
+                {
+                    for ev in &mut parsed {
+                        if ev.happened_ms.is_none() {
+                            ev.happened_ms = Some(happened_ms);
+                        }
+                    }
+                    events.extend(parsed);
+                }
+            }
+            let is_latest_assistant = last_assistant_idx == Some(idx);
+            let item_run_id = run_map
+                .and_then(|m| m.get(item_id).cloned())
+                .or_else(|| is_latest_assistant.then(|| latest_run_id.clone()).flatten());
+            candidates.push(Candidate {
+                msg_key,
+                message_id: message_id.clone(),
+                run_id: item_run_id,
+                is_latest_assistant,
+                events,
+                mark_done: true,
+            });
+        }
+
+        let mut total = 0usize;
+        let mut marked_any = false;
+        for cand in candidates {
+            if cand.mark_done && self.master_feed.mark_message_hub_processed_inner(cand.msg_key) {
+                marked_any = true;
+            }
+            if !cand.events.is_empty() {
+                let origin = HubEventOrigin {
+                    env_id: env.clone(),
+                    thread_id: thread_id.to_owned(),
+                    message_id: Some(cand.message_id),
+                    run_id: cand.run_id,
+                    default_suppress_thread_row: cand.is_latest_assistant,
+                    allow_alert: allow_alert && cand.is_latest_assistant,
+                };
+                total += self.push_hub_custom_events(cand.events, Some(origin));
+            }
+        }
+        if marked_any && total == 0 {
+            self.master_feed.mark_custom_dirty();
+        }
+        total
+    }
+
+    /// Scans the currently loaded timeline slice for `(env_id, thread_id)` (zero allocation when
+    /// no unprocessed `r3-hub` blocks exist).
+    pub(crate) fn scan_thread_hub_events_in_env(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        allow_alert: bool,
+    ) -> usize {
+        let env = norm_env_id(env_id);
+        if self.is_master_on(&env, thread_id) {
+            return 0;
+        }
+        let has_candidate = self.timeline_slice_in_env(&env, thread_id).iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::AssistantMessage {
+                    message_id,
+                    text,
+                    streaming: false,
+                    ..
+                } if mentions_hub_event(text)
+                    && !self
+                        .master_feed
+                        .is_message_hub_processed(&format!("{env}/{thread_id}/{message_id}"))
+            )
+        });
+        if !has_candidate {
+            return 0;
+        }
+        let items = self.timeline_slice_in_env(&env, thread_id).to_vec();
+        self.scan_thread_hub_events_in_slice(&env, thread_id, &items, allow_alert)
+    }
+
+    /// Inspects a finished thread's loaded timeline or `latest_visible_message` for `` ```r3-hub ``
+    /// blocks, triggering a single bounded snapshot prefetch when a long reply may have truncated
+    /// a block past the 512-char shell preview cap.
+    pub(crate) fn scan_thread_preview_or_prefetch_hub_events(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        allow_alert: bool,
+        fetch_if_truncated: bool,
+    ) {
+        let env = norm_env_id(env_id);
+        if self.is_master_on(&env, thread_id) {
+            return;
+        }
+        let is_stale_remote = norm_env_id(&self.environment.environment_id) != env
+            && self
+                .other_servers
+                .get(&env)
+                .is_some_and(|o| o.live.stale_timeline_threads.contains(thread_id));
+        if !is_stale_remote {
+            let _ = self.scan_thread_hub_events_in_env(&env, thread_id, allow_alert);
+        }
+
+        let Some(thr) = self.thread_in_env(&env, thread_id).cloned() else {
+            return;
+        };
+        if thr.deleted_at.is_some() || thr.is_archived() {
+            return;
+        }
+        let Some(preview) = thr.latest_visible_message.as_deref() else {
+            return;
+        };
+        if !preview.role.is_empty() && !preview.role.eq_ignore_ascii_case("assistant") {
+            return;
+        }
+        let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
+        let stamp = run_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(thr.latest_run_completed_at.as_deref())
+            .or((!preview.updated_at.is_empty()).then_some(preview.updated_at.as_str()))
+            .unwrap_or(thr.updated_at.as_str())
+            .to_owned();
+        let text = &preview.text;
+        let char_len = text.chars().count();
+        let mentions = mentions_hub_event(text);
+
+        if mentions && char_len < 500 {
+            let prev_key = format!("preview/{env}/{thread_id}/{stamp}");
+            if !self.master_feed.is_message_hub_processed(&prev_key) {
+                let blocks = find_hub_event_blocks(text);
+                let all_closed = !blocks.is_empty() && blocks.iter().all(|b| b.closed);
+                if all_closed {
+                    let happened_ms = parse_iso8601_utc_ms(&preview.updated_at)
+                        .or_else(|| {
+                            thr.latest_run_completed_at
+                                .as_deref()
+                                .and_then(parse_iso8601_utc_ms)
+                        })
+                        .unwrap_or_else(now_epoch_ms);
+                    let mut events = Vec::new();
+                    for block in blocks {
+                        if let Ok(mut parsed) = block.events {
+                            for ev in &mut parsed {
+                                if ev.happened_ms.is_none() {
+                                    ev.happened_ms = Some(happened_ms);
+                                }
+                            }
+                            events.extend(parsed);
+                        }
+                    }
+                    self.master_feed.mark_message_hub_processed_inner(prev_key);
+                    if !events.is_empty() {
+                        let origin = HubEventOrigin {
+                            env_id: env,
+                            thread_id: thread_id.to_owned(),
+                            message_id: None,
+                            run_id,
+                            default_suppress_thread_row: true,
+                            allow_alert,
+                        };
+                        let _ = self.push_hub_custom_events(events, Some(origin));
+                    } else {
+                        self.master_feed.mark_custom_dirty();
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        // If the preview either mentions `r3-hub` near/at the 512-char cap or is a long reply
+        // that may contain an `r3-hub` block past char 512, fetch its bounded snapshot once for
+        // this run stamp so the full assistant message gets scanned automatically.
+        let needs_full_fetch = mentions || (fetch_if_truncated && char_len >= 500);
+        if needs_full_fetch {
+            let dedup = (env.clone(), thread_id.to_owned(), stamp);
+            if self.master_feed.custom_scan_prefetched.insert(dedup) {
+                self.enqueue_master_waiting_prefetch(&env, thread_id);
+            }
+        }
+    }
+
+    pub fn mark_custom_hub_event_read(&mut self, event_id: &str) {
+        if let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            && !ev.read
+        {
+            ev.read = true;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn resolve_custom_hub_event(&mut self, event_id: &str) {
+        if let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            && !ev.resolved
+        {
+            ev.resolved = true;
+            ev.read = true;
+            ev.dismissed = false;
+            ev.disclosed_to_master = false;
+            if self
+                .master_feed
+                .hovered_row_key
+                .as_ref()
+                .is_some_and(|(e, t)| e == CUSTOM_EVENT_ROW_ENV && t == event_id)
+            {
+                self.master_feed.hovered_row_key = None;
+            }
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn reopen_custom_hub_event(&mut self, event_id: &str) {
+        if let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            && ev.resolved
+            && ev.level != CustomEventLevel::Receipt
+        {
+            ev.resolved = false;
+            ev.dismissed = false;
+            ev.disclosed_to_master = false;
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn dismiss_custom_hub_event(&mut self, event_id: &str) {
+        if let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter_mut()
+            .find(|e| e.id == event_id)
+            && !ev.dismissed
+        {
+            ev.dismissed = true;
+            if self
+                .master_feed
+                .hovered_row_key
+                .as_ref()
+                .is_some_and(|(e, t)| e == CUSTOM_EVENT_ROW_ENV && t == event_id)
+            {
+                self.master_feed.hovered_row_key = None;
+            }
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    /// Primary click / Enter handler for a custom Hub event row: marks it read, then opens the
+    /// native PR sheet (when `repo` + `pr` are set), peeks the source thread (when live), opens
+    /// the `http(s)://` URL, or prefills `+ New work` when `prompt` is set.
+    pub fn activate_custom_hub_event(&mut self, event_id: &str, tx: &mut rune::Tx) {
+        let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.mark_custom_hub_event_read(event_id);
+        if ev.has_pr_target()
+            && let (Some(repo), Some(num)) = (ev.repo.as_deref(), ev.pr)
+        {
+            let env = ev
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| self.home_master_env_id());
+            self.open_pr_from_master(&env, repo, num, ev.thread_id.as_deref(), tx);
+            return;
+        }
+        if let Some(tid) = ev.thread_id.as_deref() {
+            let env = ev
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| self.home_master_env_id());
+            if self.thread_in_env(&env, tid).is_some() {
+                self.master_peek_thread(env, tid.to_owned());
+                self.focus_active_master_composer_in_window(tx);
+                return;
+            }
+        }
+        if let Some(url) = ev.url.as_deref().and_then(validate_http_url) {
+            if let Err(why) = tx.open_url(&url) {
+                self.set_error_banner(format!("Couldn't open {url}: {why}"));
+            }
+            return;
+        }
+        if ev.prompt.is_some() {
+            self.launch_work_from_custom_hub_event(event_id, tx);
+        }
+    }
+
+    pub fn open_custom_hub_event_url(&mut self, event_id: &str, tx: &mut rune::Tx) {
+        let Some(url) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .and_then(|e| e.url.as_deref())
+            .and_then(validate_http_url)
+        else {
+            return;
+        };
+        self.mark_custom_hub_event_read(event_id);
+        if let Err(why) = tx.open_url(&url) {
+            self.set_error_banner(format!("Couldn't open {url}: {why}"));
+        }
+    }
+
+    /// Enters Hub's deterministic `+ New work` popup mode prefilled from a custom event's
+    /// `prompt` (or a clean starter prompt referencing its title/PR/URL) and matching its repo.
+    pub fn launch_work_from_custom_hub_event(&mut self, event_id: &str, tx: &mut rune::Tx) {
+        let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.mark_custom_hub_event_read(event_id);
+        let in_popout = super::in_popout_window(tx);
+        self.enter_master_new_work_mode_in(in_popout);
+        let target_env = ev
+            .env_id
+            .as_deref()
+            .map(norm_env_id)
+            .filter(|e| self.can_operate_in_env(e))
+            .unwrap_or_else(|| self.home_master_env_id());
+        let matched_project = ev.repo.as_deref().and_then(|repo| {
+            let repo_l = repo.to_ascii_lowercase();
+            let short = repo_l.rsplit('/').next().unwrap_or(&repo_l);
+            self.projects_in_env(&target_env)
+                .into_iter()
+                .find(|p| {
+                    p.archived_at.is_none()
+                        && (Self::canonical_repo_name_for_project(p)
+                            .is_some_and(|c| c == repo_l)
+                            || p.title.eq_ignore_ascii_case(repo)
+                            || p.title.eq_ignore_ascii_case(short))
+                })
+                .map(|p| p.id)
+        });
+        if let MasterComposerMode::NewWork(ref mut draft) = self.master_feed.composer_mode {
+            let env_changed = draft.env_id.as_deref() != Some(target_env.as_str());
+            draft.env_id = Some(target_env);
+            if let Some(pid) = matched_project {
+                let proj_changed =
+                    env_changed || draft.project_id.as_deref() != Some(pid.as_str());
+                draft.project_id = Some(pid);
+                draft.no_project = false;
+                draft.use_worktree = self.new_thread_worktree;
+                if proj_changed {
+                    draft.base_ref = None;
+                }
+            }
+        }
+        let starter = ev.prompt.clone().unwrap_or_else(|| {
+            let mut parts = vec![ev.title.clone()];
+            if let (Some(repo), Some(pr)) = (ev.repo.as_deref(), ev.pr) {
+                parts.push(format!("({repo}#{pr})"));
+            }
+            if let Some(ref url) = ev.url {
+                parts.push(url.clone());
+            }
+            if let Some(ref summary) = ev.summary {
+                parts.push(format!("— {summary}"));
+            }
+            parts.join(" ")
+        });
+        self.master_feed.new_work.input = crate::composer_md::new_edit(&starter);
+        self.master_feed.new_work.input.focused = true;
+        self.ensure_master_new_work_vcs_refs();
+        self.focus_active_master_composer_in_window(tx);
+        self.master_feed.bump();
+    }
+
+    /// Focuses the Hub composer with context from a custom event (and attaches its source thread
+    /// when live and peer-linked to Home Hub).
+    pub fn ask_master_about_custom_hub_event(&mut self, event_id: &str, tx: &mut rune::Tx) {
+        let Some(ev) = self
+            .master_feed
+            .custom_events
+            .iter()
+            .find(|e| e.id == event_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.mark_custom_hub_event_read(event_id);
+        if let Some(tid) = ev.thread_id.as_deref() {
+            let env = ev
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| self.home_master_env_id());
+            if let Some(thr) = self.thread_in_env(&env, tid)
+                && self.is_env_peer_linked_to_home(&env)
+            {
+                let t_title = single_line_title(&thr.title);
+                let t_title = if t_title.is_empty() {
+                    "Thread".to_owned()
+                } else {
+                    t_title
+                };
+                self.ask_master_about_thread(&env, tid, t_title);
+            }
+        }
+        self.master_feed.focused_row_key = None;
+        self.master_feed.composer_mode = MasterComposerMode::Master;
+        let mut ref_line = format!("Regarding [{}] {}", ev.source, ev.title);
+        if let (Some(repo), Some(pr)) = (ev.repo.as_deref(), ev.pr) {
+            ref_line.push_str(&format!(" ({repo}#{pr})"));
+        }
+        if let Some(ref url) = ev.url {
+            ref_line.push_str(&format!(" {url}"));
+        }
+        ref_line.push_str(": ");
+        if self.master.input.text.trim().is_empty() {
+            self.prefill_master_prompt(&ref_line, false, tx);
+        } else {
+            self.master.input.focused = true;
+            self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+            self.apply_pending_layout_effects(tx);
+        }
+        self.master_feed.bump();
     }
 }

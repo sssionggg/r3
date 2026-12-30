@@ -242,6 +242,36 @@ impl AppState {
         self.alerts.post(&server_id, alert, at);
     }
 
+    /// Posts a macOS desktop notification for an incoming `Decide`-level custom Hub event when
+    /// notifications are enabled and r3 is unfocused.
+    pub(super) fn alert_custom_hub_event(&mut self, ev: &crate::hub_events::HubCustomEvent) {
+        if self.persisted.alert_when == AlertWhen::Never || self.any_window_focused() {
+            return;
+        }
+        let label = ev
+            .badge
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .or((!ev.source.is_empty()).then_some(ev.source.as_str()))
+            .unwrap_or("Event");
+        let title = format!("Hub · {label}");
+        let body = match ev.summary.as_deref().filter(|s| !s.is_empty()) {
+            Some(summary) => format!("{} — {summary}", ev.title),
+            None => ev.title.clone(),
+        };
+        let alert = Alert {
+            thread_id: format!("__hub_event__:{}", ev.id),
+            title,
+            body,
+            sound: self.persisted.alert_sound,
+        };
+        let server_id = ev
+            .env_id
+            .clone()
+            .unwrap_or_else(|| self.environment.environment_id.clone());
+        self.alerts.post(&server_id, alert, Instant::now());
+    }
+
     fn thread_in_env_with_server(
         &self,
         env_id: &str,
@@ -267,6 +297,13 @@ impl AppState {
 
     /// Whether the notification of a thread still says something the user doesn't know.
     fn is_still_news(&self, thread_id: &str) -> bool {
+        if let Some(ev_id) = thread_id.strip_prefix("__hub_event__:") {
+            return self
+                .master_feed
+                .custom_events
+                .iter()
+                .any(|e| e.id == ev_id && e.is_active() && !e.is_receipt() && !e.read);
+        }
         if let Some((Some(server), thread)) = self.thread_anywhere(thread_id) {
             return thread.needs_attention()
                 || self.is_unseen_elsewhere(server, thread)
@@ -328,6 +365,15 @@ impl AppState {
         match signal {
             AlertSignal::Permission(permission) => self.alerts.permission = Some(permission),
             AlertSignal::Pressed { server, thread } => {
+                if thread.starts_with("__hub_event__:") {
+                    if self.alerts.system.is_some() {
+                        rune_notify::bring_to_front();
+                    }
+                    tx.focus_window("main");
+                    self.close_modals();
+                    self.open_master_home(tx);
+                    return;
+                }
                 // It is in a window of its own already.
                 if self.popout_threads.get(&thread).is_some_and(|w| !w.is_closed()) {
                     self.pop_out_thread(&thread, tx);

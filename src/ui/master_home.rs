@@ -23,10 +23,11 @@ use rune::{
 use rune_kit::{ButtonVariant, ControlSize, Kit, Placement, Popover, TextArea};
 
 use crate::app::{
-    AppState, AttentionItem, AttentionKind, HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState,
-    HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY,
-    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
-    MasterSheetKind, MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
+    AppState, AttentionItem, AttentionKind, CUSTOM_EVENT_ROW_ENV, HqCustomEventRow,
+    HqDecideReason, HqLiveItem, HqPrFact, HqPrPickerState, HqPrState, HqProjection, HqReceiptItem,
+    HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
+    MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterComposerMode, MasterSheetKind,
+    MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
 };
 use crate::protocol::{ThreadShell, TimelineItem, plain_user_message_text, single_line_title};
 use crate::ui::composer::flush_textarea_kit;
@@ -86,6 +87,11 @@ enum MasterVirtualRow {
         hide_repo: bool,
         is_last_in_group: bool,
     },
+    CustomEventRow {
+        row: HqCustomEventRow,
+        hide_repo: bool,
+        is_last_in_group: bool,
+    },
 }
 
 /// Formats sorted PR numbers compactly (e.g. `#249–#253` for 3+ consecutive PRs, or
@@ -130,6 +136,7 @@ impl MasterVirtualRow {
             Self::RepoSubheader { band_id, repo, .. } => format!("master-repo/{band_id}/{repo}"),
             Self::BatchGroup { key, .. } => format!("master-batch/{key}"),
             Self::ThreadRow { row, .. } => format!("master-row/{}/{}", row.env_id, row.thread_id),
+            Self::CustomEventRow { row, .. } => format!("master-custom-row/{}", row.id),
         }
     }
 }
@@ -840,24 +847,33 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             });
         }
 
-        let has_band_content =
-            !band.rows.is_empty() || !band.receipts.is_empty() || (band.is_tail && show_undo_clear);
+        let has_band_content = !band.rows.is_empty()
+            || !band.custom_events.is_empty()
+            || !band.receipts.is_empty()
+            || (band.is_tail && show_undo_clear);
         if !has_band_content {
             continue;
         }
 
+        let latest_row_ms = match (band.rows.last(), band.custom_events.last()) {
+            (Some(r), Some(c)) => Some(r.sort_ms.max(c.sort_ms)),
+            (Some(r), None) => Some(r.sort_ms),
+            (None, Some(c)) => Some(c.sort_ms),
+            (None, None) => None,
+        };
         let band_label = if band.after_turn {
             "SINCE YOUR LAST MESSAGE"
-        } else if let Some(latest) = band.rows.last() {
-            time_section_label(latest.sort_ms, now_sec)
+        } else if let Some(latest_ms) = latest_row_ms {
+            time_section_label(latest_ms, now_sec)
         } else if let Some(rcpt) = band.receipts.first() {
             time_section_label(rcpt.happened_ms, now_sec)
         } else {
             "JUST NOW"
         };
 
-        let show_repo_toggle =
-            !emitted_repo_toggle && has_any_repo_choice && (band.is_tail || !band.rows.is_empty());
+        let show_repo_toggle = !emitted_repo_toggle
+            && has_any_repo_choice
+            && (band.is_tail || !band.rows.is_empty() || !band.custom_events.is_empty());
         if show_repo_toggle {
             emitted_repo_toggle = true;
         }
@@ -881,8 +897,33 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             });
         }
 
+        enum BandRowItem<'a> {
+            Thread(&'a HqThreadRow),
+            Custom(&'a HqCustomEventRow),
+        }
+        impl BandRowItem<'_> {
+            fn sort_ms(&self) -> i64 {
+                match self {
+                    Self::Thread(r) => r.sort_ms,
+                    Self::Custom(c) => c.sort_ms,
+                }
+            }
+            fn tie_id(&self) -> &str {
+                match self {
+                    Self::Thread(r) => r.thread_id.as_str(),
+                    Self::Custom(c) => c.id.as_str(),
+                }
+            }
+            fn freeze_key(&self) -> (&str, &str) {
+                match self {
+                    Self::Thread(r) => (r.env_id.as_str(), r.thread_id.as_str()),
+                    Self::Custom(c) => (CUSTOM_EVENT_ROW_ENV, c.id.as_str()),
+                }
+            }
+        }
+
         let mut seen_batches: HashSet<(String, String)> = HashSet::new();
-        let mut plain_rows: Vec<&HqThreadRow> = Vec::new();
+        let mut plain_items: Vec<BandRowItem<'_>> = Vec::new();
         for row in &band.rows {
             if let Some(ref gid) = row.batch_group_id {
                 let gkey = (row.env_id.clone(), gid.clone());
@@ -925,22 +966,73 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     continue;
                 }
             }
-            plain_rows.push(row);
+            plain_items.push(BandRowItem::Thread(row));
+        }
+        for cev in &band.custom_events {
+            plain_items.push(BandRowItem::Custom(cev));
+        }
+
+        if s.master_feed.stream_hover_frozen && !s.master_feed.frozen_row_order.is_empty() {
+            let frozen_rank: HashMap<(&str, &str), usize> = s
+                .master_feed
+                .frozen_row_order
+                .iter()
+                .enumerate()
+                .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
+                .collect();
+            plain_items.sort_by(|a, b| {
+                let ra = frozen_rank.get(&a.freeze_key()).copied().unwrap_or(usize::MAX);
+                let rb = frozen_rank.get(&b.freeze_key()).copied().unwrap_or(usize::MAX);
+                ra.cmp(&rb)
+                    .then_with(|| a.sort_ms().cmp(&b.sort_ms()))
+                    .then_with(|| a.tie_id().cmp(b.tie_id()))
+            });
+        } else {
+            plain_items.sort_by(|a, b| {
+                a.sort_ms()
+                    .cmp(&b.sort_ms())
+                    .then_with(|| a.tie_id().cmp(b.tie_id()))
+            });
         }
 
         if group_by_repo && band.distinct_repo_count >= 2 {
             let mut order: Vec<String> = Vec::new();
-            let mut grouped: HashMap<String, Vec<&HqThreadRow>> = HashMap::new();
-            for row in plain_rows {
-                let repo = s
-                    .thread_in_env(&row.env_id, &row.thread_id)
-                    .map(|t| s.project_title_in_env(&row.env_id, &t.project_id))
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or_else(|| "General".to_owned());
+            let mut grouped: HashMap<String, Vec<BandRowItem<'_>>> = HashMap::new();
+            for item in plain_items {
+                let repo = match item {
+                    BandRowItem::Thread(row) => s
+                        .thread_in_env(&row.env_id, &row.thread_id)
+                        .map(|t| s.project_title_in_env(&row.env_id, &t.project_id))
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "General".to_owned()),
+                    BandRowItem::Custom(ev) => ev
+                        .repo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            ev.env_id
+                                .as_deref()
+                                .zip(ev.thread_id.as_deref())
+                                .and_then(|(e, t)| {
+                                    s.thread_in_env(e, t)
+                                        .map(|thr| s.project_title_in_env(e, &thr.project_id))
+                                        .filter(|p| !p.is_empty())
+                                })
+                        })
+                        .unwrap_or_else(|| {
+                            if ev.source.is_empty() {
+                                "General".to_owned()
+                            } else {
+                                ev.source.clone()
+                            }
+                        }),
+                };
                 if !grouped.contains_key(&repo) {
                     order.push(repo.clone());
                 }
-                grouped.entry(repo).or_default().push(row);
+                grouped.entry(repo).or_default().push(item);
             }
             for repo in order {
                 if let Some(items) = grouped.remove(&repo) {
@@ -951,22 +1043,40 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     });
                     let len = items.len();
                     for (idx, item) in items.into_iter().enumerate() {
-                        rows.push(MasterVirtualRow::ThreadRow {
-                            row: item.clone(),
-                            hide_repo: true,
-                            is_last_in_group: idx + 1 == len,
-                        });
+                        let is_last = idx + 1 == len;
+                        match item {
+                            BandRowItem::Thread(r) => rows.push(MasterVirtualRow::ThreadRow {
+                                row: r.clone(),
+                                hide_repo: true,
+                                is_last_in_group: is_last,
+                            }),
+                            BandRowItem::Custom(c) => {
+                                rows.push(MasterVirtualRow::CustomEventRow {
+                                    row: c.clone(),
+                                    hide_repo: true,
+                                    is_last_in_group: is_last,
+                                })
+                            }
+                        }
                     }
                 }
             }
         } else {
-            let len = plain_rows.len();
-            for (idx, item) in plain_rows.into_iter().enumerate() {
-                rows.push(MasterVirtualRow::ThreadRow {
-                    row: item.clone(),
-                    hide_repo: false,
-                    is_last_in_group: idx + 1 == len,
-                });
+            let len = plain_items.len();
+            for (idx, item) in plain_items.into_iter().enumerate() {
+                let is_last = idx + 1 == len;
+                match item {
+                    BandRowItem::Thread(r) => rows.push(MasterVirtualRow::ThreadRow {
+                        row: r.clone(),
+                        hide_repo: false,
+                        is_last_in_group: is_last,
+                    }),
+                    BandRowItem::Custom(c) => rows.push(MasterVirtualRow::CustomEventRow {
+                        row: c.clone(),
+                        hide_repo: false,
+                        is_last_in_group: is_last,
+                    }),
+                }
             }
         }
     }
@@ -1000,6 +1110,12 @@ pub(crate) fn visible_master_triage_targets(s: &AppState) -> Vec<(String, String
                         row.thread_id.clone(),
                         format!("master-row/{env}/{}", row.thread_id),
                     ));
+                }
+            }
+            MasterVirtualRow::CustomEventRow { row, .. } => {
+                let env = CUSTOM_EVENT_ROW_ENV.to_owned();
+                if seen.insert((env.clone(), row.id.clone())) {
+                    out.push((env, row.id.clone(), format!("master-custom-row/{}", row.id)));
                 }
             }
             MasterVirtualRow::BatchGroup {
@@ -1385,13 +1501,20 @@ fn render_band_header(
 
     if !receipts.is_empty() {
         let merged = receipts.iter().filter(|r| r.merged_pr.is_some()).count();
-        let settled = receipts.len().saturating_sub(merged);
+        let custom = receipts.iter().filter(|r| r.custom_event.is_some()).count();
+        let settled = receipts.len().saturating_sub(merged + custom);
         let mut parts = Vec::new();
         if merged > 0 {
             parts.push(format!("{merged} merged"));
         }
         if settled > 0 {
             parts.push(format!("{settled} settled"));
+        }
+        if custom > 0 {
+            parts.push(format!(
+                "{custom} {}",
+                if custom == 1 { "event" } else { "events" }
+            ));
         }
         let summary = parts.join(" · ");
         let toggle_id = band_id.to_owned();
@@ -1515,6 +1638,111 @@ fn render_receipt_drawer(
 
     for item in receipts {
         let age = format_age_bucket(item.happened_ms, now_sec);
+        if let Some(ref cev) = item.custom_event {
+            let mut label = if cev.source.is_empty() {
+                cev.title.clone()
+            } else {
+                format!("[{}] {}", cev.source, cev.title)
+            };
+            if let Some(ref sum) = cev.summary
+                && !sum.is_empty()
+            {
+                label.push_str(&format!(" · {sum}"));
+            }
+            let act_id = cev.id.clone();
+            let has_primary = cev.has_pr_target()
+                || cev.url.is_some()
+                || cev.thread_id.as_deref().is_some_and(|tid| {
+                    let e = cev
+                        .env_id
+                        .as_deref()
+                        .map(norm_env_id)
+                        .unwrap_or_else(|| s.home_master_env_id());
+                    s.thread_in_env(&e, tid).is_some()
+                });
+            let mut left_hit = row()
+                .key(format!("master-receipt-peek/{band_id}/{}", item.entry_id))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .min_h(24.0)
+                .px(6.0)
+                .py(3.0)
+                .gap(8.0)
+                .radius(5.0)
+                .center_y()
+                .child(icon(&ICON_CHECK, 10.5).color(c.success.fg))
+                .child(
+                    text(label)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(text(age).font(k.ty.small.mono()).color(c.text_faint).nowrap());
+            if has_primary {
+                left_hit = left_hit
+                    .role("button")
+                    .tab_stop(k)
+                    .label(format!("Open {}", cev.title))
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(c.layer_02)
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.activate_custom_hub_event(&act_id, tx);
+                    });
+            }
+            let mut line = row().w_full().gap(4.0).center_y().child(left_hit);
+            if cev.has_pr_target()
+                && let (Some(repo), Some(num)) = (cev.repo.clone(), cev.pr)
+            {
+                let o_env = cev
+                    .env_id
+                    .as_deref()
+                    .map(norm_env_id)
+                    .unwrap_or_else(|| s.home_master_env_id());
+                let o_tid = cev.thread_id.clone();
+                line = line.child(
+                    small_button(
+                        format!("master-receipt-open/{band_id}/{}", item.entry_id),
+                        "Open PR",
+                        ButtonVariant::Ghost,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                    })
+                    .build(k),
+                );
+            } else if cev.url.is_some() {
+                let u_id = cev.id.clone();
+                line = line.child(
+                    small_button(
+                        format!("master-receipt-open/{band_id}/{}", item.entry_id),
+                        "Open",
+                        ButtonVariant::Ghost,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_custom_hub_event_url(&u_id, tx);
+                    })
+                    .build(k),
+                );
+            }
+            if cev.can_reopen {
+                let r_id = cev.id.clone();
+                line = line.child(
+                    small_button(
+                        format!("master-receipt-undo/{band_id}/{}", item.entry_id),
+                        "Undo",
+                        ButtonVariant::Ghost,
+                    )
+                    .on_press(move |s: &mut AppState| s.reopen_custom_hub_event(&r_id))
+                    .build(k),
+                );
+            }
+            drawer = drawer.child(line);
+            continue;
+        }
         let thr = s.thread_in_env(&item.env_id, &item.thread_id);
         let linked_thread = !item.thread_id.starts_with("pr:") && thr.is_some();
         let is_remote = norm_env_id(&s.environment.environment_id) != norm_env_id(&item.env_id);
@@ -2477,6 +2705,467 @@ fn render_thread_row(
         }))
 }
 
+/// Renders one calm hairline custom Hub event row (58px 2-line for `Decide`/`Unread`, 28px 1-line
+/// for `Read`), visually aligned with `render_thread_row` and supporting hover/focus actions.
+fn render_custom_event_row(
+    s: &AppState,
+    row_data: &HqCustomEventRow,
+    hide_repo: bool,
+    is_last_in_group: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let ev_id = &row_data.id;
+    let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+    let age = format_age_bucket(row_data.sort_ms, now_sec);
+    let hovered = s
+        .master_feed
+        .hovered_row_key
+        .as_ref()
+        .is_some_and(|(he, ht)| he == CUSTOM_EVENT_ROW_ENV && ht == ev_id);
+    let focused = s
+        .master_feed
+        .focused_row_key
+        .as_ref()
+        .is_some_and(|(fe, ft)| fe == CUSTOM_EVENT_ROW_ENV && ft == ev_id);
+    let show_actions = hovered || focused;
+    let is_read = row_data.level == HqRowLevel::Read;
+    let is_decide = row_data.level == HqRowLevel::Decide;
+
+    let badge_danger = row_data.badge.as_deref().is_some_and(|b| {
+        let low = b.to_ascii_lowercase();
+        low.contains("fail") || low.contains("error") || low.contains("conflict") || low.contains("alert")
+    });
+    let decide_color = if badge_danger { c.danger.fg } else { c.warning.fg };
+    let stripe_color = if is_decide {
+        decide_color
+    } else if focused {
+        c.bg_accent.alpha(0.75)
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let lead_indicator = row()
+        .size(ROW_LEAD_GUTTER_W, ROW_LEAD_GUTTER_W)
+        .center()
+        .shrink_by(0.0)
+        .children(if is_read {
+            None
+        } else if is_decide {
+            Some(status_dot(decide_color))
+        } else {
+            Some(status_dot(c.text_accent))
+        });
+
+    let row_fill = if focused {
+        c.layer_02
+    } else if hovered {
+        c.layer_01
+    } else {
+        Color::TRANSPARENT
+    };
+
+    let live_source_thread: Option<(String, String, String)> = row_data
+        .thread_id
+        .as_deref()
+        .and_then(|tid| {
+            let env = row_data
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| s.home_master_env_id());
+            let thr = s.thread_in_env(&env, tid)?;
+            let t = single_line_title(&thr.title);
+            let t = if t.is_empty() { "Thread".to_owned() } else { t };
+            Some((env, tid.to_owned(), t))
+        });
+    let is_remote = row_data
+        .env_id
+        .as_deref()
+        .is_some_and(|e| norm_env_id(e) != norm_env_id(&s.environment.environment_id));
+    let env_label = is_remote
+        .then(|| row_data.env_id.as_deref().map(|e| s.env_label_for(e)))
+        .flatten();
+
+    let repo_display = (!hide_repo)
+        .then(|| row_data.repo.as_deref().map(str::trim).filter(|r| !r.is_empty()))
+        .flatten()
+        .map(str::to_owned);
+
+    let mut line1_left = row()
+        .key(format!("master-custom-peek/{ev_id}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(22.0)
+        .gap(ROW_LEAD_GAP)
+        .center_y()
+        .child(lead_indicator);
+
+    if !row_data.source.is_empty() {
+        line1_left = line1_left.child(chip_pill(
+            row_data.source.clone(),
+            if is_read { c.text_faint } else { c.text_muted },
+            c.layer_02,
+            k,
+        ));
+    }
+    line1_left = line1_left.child(
+        text(row_data.title.clone())
+            .key(format!("master-custom-title/{ev_id}"))
+            .shrink()
+            .min_w(0.0)
+            .font(if is_read { k.ty.small } else { k.ty.ui_medium })
+            .color(if is_read { c.text_muted } else { c.text_strong })
+            .truncate(),
+    );
+    if let Some(repo_name) = repo_display {
+        line1_left = line1_left.child(
+            text(repo_name)
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .nowrap(),
+        );
+    }
+    if let Some(elbl) = env_label {
+        line1_left = line1_left.child(chip_pill(elbl, c.text_accent, c.bg_accent.alpha(0.14), k));
+    }
+    line1_left = line1_left.child(el().grow(1.0));
+
+    let mut line1_right = row()
+        .key(format!("master-custom-meta/{ev_id}"))
+        .h(22.0)
+        .gap(5.0)
+        .center_y()
+        .shrink_by(0.0);
+    if let Some(ref badge) = row_data.badge {
+        let (fg, bg) = if is_decide {
+            (decide_color, decide_color.alpha(0.15))
+        } else {
+            (c.text_accent, c.bg_accent.alpha(0.14))
+        };
+        line1_right = line1_right.child(chip_pill(badge.clone(), fg, bg, k));
+    }
+    if row_data.has_pr_target()
+        && let (Some(repo), Some(num)) = (row_data.repo.clone(), row_data.pr)
+    {
+        let o_env = row_data
+            .env_id
+            .as_deref()
+            .map(norm_env_id)
+            .unwrap_or_else(|| s.home_master_env_id());
+        let o_tid = row_data.thread_id.clone();
+        let read_id = ev_id.clone();
+        line1_right = line1_right.child(
+            row()
+                .key(format!("master-custom-pr/{ev_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Open PR #{num}"))
+                .h(18.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .hover_fill(c.layer_03)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.mark_custom_hub_event_read(&read_id);
+                    s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                })
+                .child(
+                    text(format!("#{num}"))
+                        .font(k.ty.small.mono())
+                        .color(c.text_muted)
+                        .nowrap(),
+                ),
+        );
+    }
+    line1_right = line1_right.child(
+        text(age)
+            .font(k.ty.small.mono())
+            .color(c.text_faint)
+            .nowrap(),
+    );
+
+    let hover_dock = show_actions.then(|| {
+        let dock_pill = |key: String, lbl: &'static str, accent: bool| {
+            row()
+                .key(key)
+                .role("button")
+                .tab_stop(k)
+                .label(lbl)
+                .h(20.0)
+                .px(6.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .fill(if accent { c.layer_02 } else { Color::TRANSPARENT })
+                .border(1.0, if accent { c.border_weak } else { Color::TRANSPARENT })
+                .hover_fill(c.layer_03)
+                .child(
+                    text(lbl)
+                        .font(k.ty.small_medium)
+                        .color(if accent { c.text_base } else { c.text_muted })
+                        .nowrap(),
+                )
+        };
+        let mut dock = row()
+            .key(format!("master-custom-dock/{ev_id}"))
+            .h(20.0)
+            .gap(5.0)
+            .center_y()
+            .shrink_by(0.0);
+
+        if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
+            let read_id = ev_id.clone();
+            dock = dock.child(
+                dock_pill(format!("master-custom-thread/{ev_id}"), "Thread", true).on_press(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.mark_custom_hub_event_read(&read_id);
+                        s.master_peek_thread(t_env.clone(), t_tid.clone());
+                        s.focus_active_master_composer_in_window(tx);
+                    },
+                ),
+            );
+        }
+        if row_data.url.is_some() {
+            let u_id = ev_id.clone();
+            dock = dock.child(
+                dock_pill(format!("master-custom-open/{ev_id}"), "Open", true).on_press(
+                    move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_custom_hub_event_url(&u_id, tx);
+                    },
+                ),
+            );
+        }
+        let w_id = ev_id.clone();
+        let a_id = ev_id.clone();
+        let res_id = ev_id.clone();
+        let dis_id = ev_id.clone();
+        dock.child(
+            dock_pill(format!("master-custom-work/{ev_id}"), "Work", true).on_press(
+                move |s: &mut AppState, tx: &mut Tx| {
+                    s.launch_work_from_custom_hub_event(&w_id, tx);
+                },
+            ),
+        )
+        .child(
+            dock_pill(format!("master-custom-ask/{ev_id}"), "Ask Hub", true).on_press(
+                move |s: &mut AppState, tx: &mut Tx| {
+                    s.ask_master_about_custom_hub_event(&a_id, tx);
+                },
+            ),
+        )
+        .child(
+            dock_pill(format!("master-custom-resolve/{ev_id}"), "✓ Resolve", false)
+                .on_press(move |s: &mut AppState| s.resolve_custom_hub_event(&res_id)),
+        )
+        .child(
+            row()
+                .key(format!("master-custom-hide/{ev_id}"))
+                .role("button")
+                .tab_stop(k)
+                .label(format!("Dismiss {}", row_data.title))
+                .size(20.0, 20.0)
+                .radius(4.5)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_03)
+                .on_press(move |s: &mut AppState| s.dismiss_custom_hub_event(&dis_id))
+                .child(icon(&ICON_CLOSE, 9.5).color(c.text_faint)),
+        )
+    });
+
+    let (line1_dock, line2_dock) = if is_read {
+        (hover_dock, None)
+    } else {
+        (None, hover_dock)
+    };
+
+    let line1 = row()
+        .key(format!("master-custom-l1/{ev_id}"))
+        .w_full()
+        .h(22.0)
+        .gap(8.0)
+        .center_y()
+        .child(line1_left)
+        .children(line1_dock)
+        .child(line1_right);
+
+    let line2 = if is_read {
+        None
+    } else {
+        let detail = match (
+            row_data.summary.as_deref().filter(|s| !s.is_empty()),
+            live_source_thread.as_ref().map(|(_, _, t)| t.as_str()),
+        ) {
+            (Some(sum), Some(thr_t)) => format!("{sum} · via {thr_t}"),
+            (Some(sum), None) => sum.to_owned(),
+            (None, Some(thr_t)) => format!("via {thr_t}"),
+            (None, None) => row_data.url.clone().unwrap_or_default(),
+        };
+        let cta: Option<El> = if is_decide {
+            if row_data.has_pr_target()
+                && let (Some(repo), Some(num)) = (row_data.repo.clone(), row_data.pr)
+            {
+                let o_env = row_data
+                    .env_id
+                    .as_deref()
+                    .map(norm_env_id)
+                    .unwrap_or_else(|| s.home_master_env_id());
+                let o_tid = row_data.thread_id.clone();
+                let read_id = ev_id.clone();
+                Some(
+                    small_button(
+                        format!("master-custom-cta/{ev_id}"),
+                        format!("Open #{num}"),
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.mark_custom_hub_event_read(&read_id);
+                        s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                    })
+                    .build(k),
+                )
+            } else if row_data.prompt.is_some() {
+                let w_id = ev_id.clone();
+                Some(
+                    small_button(
+                        format!("master-custom-cta/{ev_id}"),
+                        "Launch work",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.launch_work_from_custom_hub_event(&w_id, tx);
+                    })
+                    .build(k),
+                )
+            } else if row_data.url.is_some() {
+                let u_id = ev_id.clone();
+                Some(
+                    small_button(
+                        format!("master-custom-cta/{ev_id}"),
+                        "Open",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.open_custom_hub_event_url(&u_id, tx);
+                    })
+                    .build(k),
+                )
+            } else if let Some((t_env, t_tid, _)) = live_source_thread {
+                let read_id = ev_id.clone();
+                Some(
+                    small_button(
+                        format!("master-custom-cta/{ev_id}"),
+                        "Peek",
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                        s.mark_custom_hub_event_read(&read_id);
+                        s.master_peek_thread(t_env.clone(), t_tid.clone());
+                        s.focus_active_master_composer_in_window(tx);
+                    })
+                    .build(k),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(
+            row()
+                .key(format!("master-custom-l2/{ev_id}"))
+                .w_full()
+                .h(22.0)
+                .pl(ROW_LEAD_GUTTER_W + ROW_LEAD_GAP)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key(format!("master-custom-takeaway/{ev_id}"))
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .h(22.0)
+                        .center_y()
+                        .child(
+                            text(detail)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                )
+                .children(line2_dock)
+                .children(cta),
+        )
+    };
+
+    let act_row = ev_id.clone();
+    let h_id = ev_id.clone();
+    let inner = row()
+        .key(format!("master-custom-hit/{ev_id}"))
+        .role("button")
+        .label(format!("Open {}", row_data.title))
+        .w_full()
+        .items_stretch()
+        .radius(k.radius.sm)
+        .cursor(Cursor::Pointer)
+        .fill(row_fill)
+        .hover_fill(if focused { c.layer_02 } else { c.layer_01 })
+        .on_hover_change(move |s: &mut AppState, over, _| {
+            if over {
+                s.set_master_hovered_row(Some((CUSTOM_EVENT_ROW_ENV.to_owned(), h_id.clone())));
+            } else if s
+                .master_feed
+                .hovered_row_key
+                .as_ref()
+                .is_some_and(|(ce, ct)| ce == CUSTOM_EVENT_ROW_ENV && ct == &h_id)
+            {
+                s.set_master_hovered_row(None);
+            }
+        })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.activate_custom_hub_event(&act_row, tx);
+        })
+        .child(
+            el().w(2.5)
+                .my(if is_read { 3.0 } else { 5.0 })
+                .radius(1.5)
+                .shrink_by(0.0)
+                .fill(stripe_color),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .pl(8.0)
+                .pr(6.0)
+                .py(if is_read { 3.0 } else { 6.0 })
+                .gap(2.0)
+                .child(line1)
+                .children(line2),
+        );
+
+    col()
+        .w_full()
+        .child(inner)
+        .children((!is_last_in_group).then(|| {
+            h_hairline(k).key(format!("master-custom-div/{ev_id}"))
+        }))
+}
+
 fn render_starter_empty(k: &Kit) -> El {
     let c = &k.c;
     let prompts: [(&str, &str, bool); 3] = [
@@ -2577,6 +3266,18 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
             88.0 + member_ids.len().min(6) as f32 * 26.0
         }
         MasterVirtualRow::ThreadRow {
+            row,
+            is_last_in_group,
+            ..
+        } => {
+            let base = if row.level == HqRowLevel::Read {
+                28.0
+            } else {
+                58.0
+            };
+            if *is_last_in_group { base } else { base + 1.0 }
+        }
+        MasterVirtualRow::CustomEventRow {
             row,
             is_last_in_group,
             ..
@@ -2814,6 +3515,11 @@ fn master_virtual_stream(
                         in_popout,
                         &k_rc,
                     ),
+                    MasterVirtualRow::CustomEventRow {
+                        row: row_data,
+                        hide_repo,
+                        is_last_in_group,
+                    } => render_custom_event_row(st, row_data, *hide_repo, *is_last_in_group, &k_rc),
                 };
                 custom::list_row("master-stream/", &row_key, built)
             },
@@ -5030,11 +5736,19 @@ pub fn sidebar_master_home(s: &AppState, k: &Kit) -> El {
         )
         .child(el().grow(1.0));
 
+    let decide_custom = s.master_feed.unread_decide_custom_count();
     if waiting > 0 {
         row_btn = row_btn.child(chip_pill(
             waiting.to_string(),
             c.warning.fg,
             c.warning.fg.alpha(0.16),
+            k,
+        ));
+    } else if decide_custom > 0 {
+        row_btn = row_btn.child(chip_pill(
+            decide_custom.to_string(),
+            c.text_accent,
+            c.bg_accent.alpha(0.16),
             k,
         ));
     } else {
@@ -5213,6 +5927,7 @@ mod tests {
                 thread_id: "pr:acme/market-svc:4072".to_owned(),
                 happened_ms: 1_798_607_500_000,
                 merged_pr: Some(("acme/market-svc".to_owned(), 4072)),
+                custom_event: None,
             }];
             col()
                 .w_full()
