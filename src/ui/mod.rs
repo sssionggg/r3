@@ -728,6 +728,17 @@ fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if tip.anchor_key.starts_with("pr-page/") && s.active_tab != WorkspaceTab::PullRequests {
         return;
     }
+    if let Some(id) = tip
+        .anchor_key
+        .strip_prefix("att-retry/")
+        .or_else(|| tip.anchor_key.strip_prefix("att-failed/"))
+        .or_else(|| tip.anchor_key.strip_prefix("att-thumb/"))
+        && !s
+            .draft_attachment(id)
+            .is_some_and(|a| a.failed_error().is_some())
+    {
+        return;
+    }
     let c = &k.c;
     let mut content = row().key("icon-tooltip-body").gap(6.0).center_y().child(
         text(tip.action.clone())

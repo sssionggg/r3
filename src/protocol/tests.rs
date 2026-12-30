@@ -514,6 +514,7 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
         "https://host/pair?TOKEN=q1&Code=p2 ",
         r#"{"accessToken":"json-secret-3","secret":"s4"} "#,
         "http://192.168.11.191:55568/api/assets/eyJ2ZXJzaW9uIjoxfQ.assetSig99/report.html ",
+        "http://192.168.11.191:55568/api/attachments/upload/eyJ2ZXJzaW9uIjoxfQ.uploadSig88 ",
         "eyJhbGciOiJFUzI1NiJ9.payload12345.signature67890"
     );
     let clean = redact_sensitive_text(raw);
@@ -527,6 +528,7 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
         "s4",
         "eyJ2ZXJzaW9uIjoxfQ",
         "assetSig99",
+        "uploadSig88",
         "eyJhbGciOiJFUzI1NiJ9",
         "payload12345",
         "signature67890",
@@ -534,6 +536,7 @@ fn redact_sensitive_text_covers_headers_query_json_and_raw_jwts_case_insensitive
         assert!(!clean.contains(secret), "secret leaked: {secret} in {clean}");
     }
     assert!(clean.contains("/api/assets/[REDACTED]/report.html"), "{clean}");
+    assert!(clean.contains("/api/attachments/upload/[REDACTED]"), "{clean}");
     assert!(clean.contains("bearer [REDACTED]"), "{clean}");
     assert!(clean.contains("Basic [REDACTED]"), "{clean}");
     assert!(clean.contains("DPoP [REDACTED]"), "{clean}");

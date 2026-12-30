@@ -739,8 +739,9 @@ impl AppState {
             ComposerAttachmentStatus::Ready(id) => Some(id.clone()),
             _ => None,
         };
-        let uploading = self.connection.is_live() && self.bridge.is_some();
-        if uploading && let Some(bridge) = self.bridge.as_ref() {
+        let connected = self.connection.is_live() && self.bridge.is_some();
+        let socket_live = connected && !self.connection.is_offline_or_reconnecting();
+        if socket_live && let Some(bridge) = self.bridge.as_ref() {
             if !bridge.try_send(ClientCommand::UploadAttachment {
                 local_id: local_id.clone(),
                 kind: "image".to_owned(),
@@ -762,19 +763,22 @@ impl AppState {
         att.mime_type = "image/png".to_owned();
         att.preview = Some(preview.clone());
         att.raw_bytes = Some(Arc::clone(&baked));
-        att.status = if uploading {
+        att.status = if socket_live {
             ComposerAttachmentStatus::Uploading
+        } else if connected {
+            ComposerAttachmentStatus::Waiting
         } else {
             ComposerAttachmentStatus::Ready(local_id.clone())
         };
         self.evict_attachment_cache_key(&old_local_id);
+        self.hide_attachment_tooltips(&old_local_id);
         if let Some(old_server_id) = old_server_id.as_deref() {
             self.evict_attachment_cache_key(old_server_id);
         }
         self.cache_attachment_preview(local_id.clone(), preview);
         self.keep_attached_file(&local_id, Arc::clone(&baked));
         self.cache_attachment_raw_bytes(local_id, baked);
-        if !uploading {
+        if !connected {
             self.set_notice_banner("Saved annotated screenshot");
         }
         true
@@ -1179,6 +1183,12 @@ impl AppState {
         }
         if self.has_uploading_attachments() {
             self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        if let Some(err) = self.first_failed_attachment_error().map(str::to_owned) {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
             return false;
         }
         let raw_text = crate::composer_md::to_markdown(&self.composer).trim().to_owned();
@@ -2232,6 +2242,18 @@ impl AppState {
             })
     }
 
+    pub fn has_failed_attachments(&self) -> bool {
+        self.composer_attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Failed(_)))
+    }
+
+    pub fn first_failed_attachment_error(&self) -> Option<&str> {
+        self.composer_attachments
+            .iter()
+            .find_map(ComposerAttachment::failed_error)
+    }
+
     pub fn has_ready_attachments(&self) -> bool {
         self.composer_attachments
             .iter()
@@ -2239,7 +2261,10 @@ impl AppState {
     }
 
     pub fn can_send_composer(&self) -> bool {
-        if self.has_uploading_attachments() || self.is_connection_offline() {
+        if self.has_uploading_attachments()
+            || self.has_failed_attachments()
+            || self.is_connection_offline()
+        {
             return false;
         }
         !self.composer.text.trim().is_empty()
@@ -2256,6 +2281,20 @@ impl AppState {
                 ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
             )
         })
+    }
+
+    pub fn has_failed_master_attachments(&self) -> bool {
+        self.master
+            .attachments
+            .iter()
+            .any(|a| matches!(a.status, ComposerAttachmentStatus::Failed(_)))
+    }
+
+    pub fn first_failed_master_attachment_error(&self) -> Option<&str> {
+        self.master
+            .attachments
+            .iter()
+            .find_map(ComposerAttachment::failed_error)
     }
 
     pub fn has_ready_master_attachments(&self) -> bool {
@@ -2370,14 +2409,22 @@ impl AppState {
             return;
         }
         self.keep_attached_file(&local_id, Arc::clone(&bytes));
-        let raw_bytes = is_image.then(|| Arc::clone(&bytes));
-        let status = if self.connection.is_live() {
+        let socket_live = self.connection.is_live() && !self.connection.is_offline_or_reconnecting();
+        let status = if socket_live {
             ComposerAttachmentStatus::Uploading
+        } else if self.connection.is_live() {
+            // Keep attachments queued while the WebSocket is temporarily reconnecting so they
+            // upload automatically as soon as `WsStatus(true)` arrives instead of failing at once.
+            ComposerAttachmentStatus::Waiting
         } else {
             // Headless tests & offline fixture mode mark attachments ready locally.
             ComposerAttachmentStatus::Ready(local_id.clone())
         };
-        let upload = self.connection.is_live().then(|| ClientCommand::UploadAttachment {
+        // Keep raw bytes in memory for images (preview/lightbox/annotate) and for any pending or
+        // failed file until its upload completes, avoiding races with the async draft writer.
+        let raw_bytes = (is_image || !matches!(status, ComposerAttachmentStatus::Ready(_)))
+            .then(|| Arc::clone(&bytes));
+        let upload = socket_live.then(|| ClientCommand::UploadAttachment {
             local_id: local_id.clone(),
             kind: kind.clone(),
             name: name.clone(),
@@ -2404,6 +2451,84 @@ impl AppState {
         }
     }
 
+    pub(super) fn hide_attachment_tooltips(&mut self, local_id: &str) {
+        self.hide_tooltip(&format!("att-retry/{local_id}"));
+        self.hide_tooltip(&format!("att-thumb/{local_id}"));
+        self.hide_tooltip(&format!("att-failed/{local_id}"));
+    }
+
+    pub fn retry_attachment_upload(&mut self, local_id: &str) -> bool {
+        self.hide_attachment_tooltips(local_id);
+        if !self.can("orchestration:operate") {
+            return false;
+        }
+        let Some((is_failed, mem_bytes, kind, name, mime_type)) =
+            self.draft_attachment(local_id).map(|att| {
+                (
+                    matches!(att.status, ComposerAttachmentStatus::Failed(_)),
+                    att.raw_bytes.clone(),
+                    att.kind.clone(),
+                    att.name.clone(),
+                    att.mime_type.clone(),
+                )
+            })
+        else {
+            return false;
+        };
+        if !is_failed {
+            return false;
+        }
+        let Some(bytes) =
+            mem_bytes.or_else(|| self.draft_keeper.files.read_file(local_id).map(Arc::from))
+        else {
+            if let Some(att) = self.draft_attachment_mut(local_id) {
+                att.status = ComposerAttachmentStatus::Failed(super::ATTACHMENT_FILE_GONE.to_owned());
+            }
+            self.set_error_banner(super::ATTACHMENT_FILE_GONE);
+            return false;
+        };
+        if self.is_connection_offline() && self.bridge.is_some() {
+            self.set_error_banner("Server is offline — reconnect before retrying the upload.");
+            return false;
+        }
+        if !self.connection.is_live() && self.bridge.is_some() {
+            self.set_error_banner("Connect to a T3 Code server before retrying the upload.");
+            return false;
+        }
+        let socket_live =
+            self.connection.is_live() && !self.is_connection_offline_or_reconnecting();
+        let next_status = if socket_live {
+            ComposerAttachmentStatus::Uploading
+        } else if self.connection.is_live() {
+            ComposerAttachmentStatus::Waiting
+        } else {
+            ComposerAttachmentStatus::Ready(local_id.to_owned())
+        };
+        if let Some(att) = self.draft_attachment_mut(local_id) {
+            att.status = next_status;
+            if att.is_image() || !matches!(att.status, ComposerAttachmentStatus::Ready(_)) {
+                att.raw_bytes = Some(Arc::clone(&bytes));
+            }
+        }
+        if self
+            .error_banner
+            .as_deref()
+            .is_some_and(|e| e.starts_with("Attachment upload failed"))
+        {
+            self.clear_error_banner();
+        }
+        if socket_live {
+            self.send_live(ClientCommand::UploadAttachment {
+                local_id: local_id.to_owned(),
+                kind,
+                name,
+                mime_type,
+                bytes,
+            });
+        }
+        true
+    }
+
     pub fn remove_attachment_from(&mut self, popout: Option<&str>, local_id: &str) {
         let attachments = match popout {
             Some(id) if id == super::MASTER_ATTACHMENT_TARGET => &mut self.master.attachments,
@@ -2412,6 +2537,7 @@ impl AppState {
         };
         if let Some(pos) = attachments.iter().position(|a| a.local_id == local_id) {
             let removed = attachments.remove(pos);
+            self.hide_attachment_tooltips(&removed.local_id);
             self.evict_attachment_cache_key(&removed.local_id);
             if let ComposerAttachmentStatus::Ready(server_id) = removed.status {
                 self.evict_attachment_cache_key(&server_id);
@@ -3159,6 +3285,26 @@ impl AppState {
     }
 
     pub fn send_popout_message(&mut self, thread_id: &str) {
+        if self.popout_attachments(thread_id).iter().any(|a| {
+            matches!(
+                a.status,
+                ComposerAttachmentStatus::Uploading | ComposerAttachmentStatus::Waiting
+            )
+        }) {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return;
+        }
+        if let Some(err) = self
+            .popout_attachments(thread_id)
+            .iter()
+            .find_map(ComposerAttachment::failed_error)
+            .map(str::to_owned)
+        {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
+            return;
+        }
         if !self.can_send_popout(thread_id) || self.needs_server_to_send() {
             return;
         }
@@ -3288,6 +3434,12 @@ impl AppState {
         }
         if self.has_uploading_attachments() {
             self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        if let Some(err) = self.first_failed_attachment_error().map(str::to_owned) {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
             return false;
         }
         let raw_text = crate::composer_md::to_markdown(&self.composer).trim().to_owned();

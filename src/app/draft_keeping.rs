@@ -17,7 +17,7 @@ use crate::saved_drafts::{
 };
 use crate::ui::theme::FastHasher;
 
-const FILE_GONE: &str = "The file is no longer there. Attach it again.";
+use super::ATTACHMENT_FILE_GONE as FILE_GONE;
 
 /// How long typing goes on before it is written down.
 const SAVE_DELAY: Duration = Duration::from_millis(800);
@@ -693,15 +693,20 @@ impl AppState {
                 .then(|| self.draft_keeper.files.read_file(&file.local_id))
                 .flatten();
             let is_gone = on_server.is_none() && bytes.is_none();
-            let bytes: Option<Arc<[u8]>> = bytes.filter(|_| is_image).map(Arc::from);
-            let preview = bytes.as_ref().map(|bytes| {
-                let preview = self.image_cache.load_scaled(Arc::clone(bytes), 96.0, 2.0);
-                for key in std::iter::once(&file.local_id).chain(&on_server) {
-                    self.cache_attachment_preview(key.clone(), preview.clone());
-                    self.cache_attachment_raw_bytes(key.clone(), Arc::clone(bytes));
-                }
-                preview
-            });
+            let bytes: Option<Arc<[u8]>> =
+                bytes.filter(|_| is_image || on_server.is_none()).map(Arc::from);
+            let preview = is_image
+                .then(|| {
+                    bytes.as_ref().map(|bytes| {
+                        let preview = self.image_cache.load_scaled(Arc::clone(bytes), 96.0, 2.0);
+                        for key in std::iter::once(&file.local_id).chain(&on_server) {
+                            self.cache_attachment_preview(key.clone(), preview.clone());
+                            self.cache_attachment_raw_bytes(key.clone(), Arc::clone(bytes));
+                        }
+                        preview
+                    })
+                })
+                .flatten();
             if let (Some(id), Some((_, at))) = (&on_server, file.uploaded) {
                 self.draft_keeper.uploaded_at.insert(id.clone(), at);
             }
@@ -732,34 +737,65 @@ impl AppState {
 
     /// Uploads files again that the server no longer has, or never got.
     pub(super) fn upload_restored_files(&mut self) {
+        let _ = self.upload_pending_attachments(false);
+    }
+
+    /// Uploads queued (`Waiting`) attachments and, when `retry_failed` is true (on reconnect),
+    /// also retries retryable failed uploads across every draft surface. Returns `true` if any
+    /// previously failed upload was retried.
+    pub(super) fn upload_pending_attachments(&mut self, retry_failed: bool) -> bool {
         if !self.connection.is_live() || self.connection.is_offline_or_reconnecting() {
-            return;
+            return false;
         }
-        let waiting: Vec<ComposerAttachment> = self
+        let pending: Vec<(ComposerAttachment, bool)> = self
             .composer_attachments
             .iter()
+            .chain(self.master.attachments.iter())
             .chain(self.composer_drafts.values().flat_map(|c| &c.attachments))
+            .chain(self.composer_aside.iter().flat_map(|c| &c.attachments))
+            .chain(self.returned_messages.values().flat_map(|c| &c.attachments))
             .chain(self.composer_stashes.iter().flat_map(|s| &s.content.attachments))
-            .filter(|a| a.status == ComposerAttachmentStatus::Waiting)
-            .cloned()
+            .filter_map(|a| match &a.status {
+                ComposerAttachmentStatus::Waiting => Some((a.clone(), false)),
+                ComposerAttachmentStatus::Failed(err)
+                    if retry_failed && super::is_auto_retryable_attachment_error(err) =>
+                {
+                    Some((a.clone(), true))
+                }
+                _ => None,
+            })
             .collect();
-        for file in waiting {
-            let bytes = self.draft_keeper.files.read_file(&file.local_id);
+        let mut retried_any_failed = false;
+        for (file, was_failed) in pending {
+            let bytes = file
+                .raw_bytes
+                .clone()
+                .or_else(|| self.draft_keeper.files.read_file(&file.local_id).map(Arc::from));
             if let Some(attachment) = self.draft_attachment_mut(&file.local_id) {
-                attachment.status = match bytes {
-                    Some(_) => ComposerAttachmentStatus::Uploading,
+                attachment.status = match &bytes {
+                    Some(b) => {
+                        if attachment.is_image() || attachment.raw_bytes.is_none() {
+                            attachment.raw_bytes = Some(Arc::clone(b));
+                        }
+                        ComposerAttachmentStatus::Uploading
+                    }
                     None => ComposerAttachmentStatus::Failed(FILE_GONE.to_owned()),
                 };
             }
             if let Some(bytes) = bytes {
+                self.hide_attachment_tooltips(&file.local_id);
+                if was_failed {
+                    retried_any_failed = true;
+                }
                 self.send_live(ClientCommand::UploadAttachment {
                     local_id: file.local_id,
                     kind: file.kind,
                     name: file.name,
                     mime_type: file.mime_type,
-                    bytes: Arc::from(bytes),
+                    bytes,
                 });
             }
         }
+        retried_any_failed
     }
 }

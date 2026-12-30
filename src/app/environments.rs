@@ -1556,31 +1556,41 @@ impl AppState {
                         )
                     })
                     .collect();
+                let socket_live =
+                    self.connection.is_live() && !self.connection.is_offline_or_reconnecting();
                 for (local_id, _, _, _, bytes) in &uploads {
                     if let Some(att) = carried
                         .attachments
                         .iter_mut()
                         .find(|a| a.local_id == *local_id)
                     {
-                        att.status = if bytes.is_some() {
-                            super::ComposerAttachmentStatus::Uploading
-                        } else {
-                            super::ComposerAttachmentStatus::Failed(
-                                "Re-attach file on this environment.".to_owned(),
-                            )
+                        att.status = match bytes {
+                            Some(b) => {
+                                att.raw_bytes = Some(Arc::clone(b));
+                                if socket_live {
+                                    super::ComposerAttachmentStatus::Uploading
+                                } else {
+                                    super::ComposerAttachmentStatus::Waiting
+                                }
+                            }
+                            None => super::ComposerAttachmentStatus::Failed(
+                                super::ATTACHMENT_REATTACH_ON_ENV.to_owned(),
+                            ),
                         };
                     }
                 }
                 self.set_composer(carried);
-                for (local_id, kind, name, mime_type, bytes) in uploads {
-                    if let Some(bytes) = bytes {
-                        self.send_live(ClientCommand::UploadAttachment {
-                            local_id,
-                            kind,
-                            name,
-                            mime_type,
-                            bytes,
-                        });
+                if socket_live {
+                    for (local_id, kind, name, mime_type, bytes) in uploads {
+                        if let Some(bytes) = bytes {
+                            self.send_live(ClientCommand::UploadAttachment {
+                                local_id,
+                                kind,
+                                name,
+                                mime_type,
+                                bytes,
+                            });
+                        }
                     }
                 }
             }

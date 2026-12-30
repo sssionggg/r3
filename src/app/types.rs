@@ -826,6 +826,25 @@ pub struct OfflineBannerCopy {
     pub reconnecting: bool,
 }
 
+pub(crate) const ATTACHMENT_FILE_GONE: &str = "The file is no longer there. Attach it again.";
+pub(crate) const ATTACHMENT_REATTACH_ON_ENV: &str = "Re-attach file on this environment.";
+
+/// Whether an attachment upload failure cannot be recovered without the user re-attaching the file.
+pub(crate) fn is_missing_attachment_error(error: &str) -> bool {
+    error == ATTACHMENT_FILE_GONE || error == ATTACHMENT_REATTACH_ON_ENV
+}
+
+/// Whether a failed attachment upload should automatically retry when the server socket reconnects.
+pub(crate) fn is_auto_retryable_attachment_error(error: &str) -> bool {
+    if is_missing_attachment_error(error) {
+        return false;
+    }
+    !matches!(
+        error.get(..8),
+        Some("HTTP 400" | "HTTP 403" | "HTTP 413" | "HTTP 415" | "HTTP 422")
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerAttachmentStatus {
     /// Kept from an earlier session, and to be uploaded once the server can be reached.
@@ -859,6 +878,18 @@ pub struct ComposerAttachment {
 impl ComposerAttachment {
     pub fn is_image(&self) -> bool {
         self.kind == "image"
+    }
+
+    pub fn failed_error(&self) -> Option<&str> {
+        match &self.status {
+            ComposerAttachmentStatus::Failed(err) => Some(err.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn can_retry_upload(&self) -> bool {
+        self.failed_error()
+            .is_some_and(|err| !is_missing_attachment_error(err))
     }
 
     pub fn to_summary(&self) -> Option<ChatAttachmentSummary> {
