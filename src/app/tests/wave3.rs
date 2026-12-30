@@ -224,6 +224,11 @@ fn hand_made_buttons_are_reached_with_tab() {
     for button in ["palette-toggle", "toolbar-diff", "toolbar-files", "banner-notice-dismiss"] {
         assert!(focusable(&rt, button), "{button}");
     }
+    for page in ["nav-hub", "nav-threads", "nav-prs", "nav-automations", "nav-server"] {
+        assert!(focusable(&rt, page), "{page}");
+    }
+    let mut rt = rt;
+    apply_look(&mut rt, RAIL_ON_THE_LEFT);
     for tile in ["rail-threads", "rail-prs", "rail-attention-badge"] {
         assert!(focusable(&rt, tile), "{tile}");
     }
@@ -236,10 +241,13 @@ fn hand_made_buttons_are_reached_with_tab() {
 
 // The approvals inbox
 
+const RAIL_ON_THE_LEFT: &str = r#"{"name":"r","layout":{"rail":"left"}}"#;
+
 #[test]
 fn the_inbox_lists_what_every_thread_asks_and_leads_there() {
     let (state, sent) = live();
     let mut rt = runtime(state);
+    apply_look(&mut rt, RAIL_ON_THE_LEFT);
     let list = rt.state.is_thread_list_visible();
     click(&mut rt, "rail-attention-badge");
     assert_eq!(rt.state.active_modal, ActiveModal::ApprovalsInbox);
@@ -265,6 +273,7 @@ fn the_inbox_lists_what_every_thread_asks_and_leads_there() {
 fn the_badge_says_what_it_opens() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
+    apply_look(&mut rt, RAIL_ON_THE_LEFT);
     let hint = |rt: &Runtime<AppState>| rt.state.active_tooltip.as_ref().map(|t| t.anchor_key.clone());
     let (x, y) = rt.find("rail-attention-badge").expect("something waits");
     rt.pointer_move(x, y);
@@ -384,13 +393,16 @@ fn no_customization_touches_the_inbox() {
 fn the_threads_tile_still_does_what_it_did() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    let shown = rt.state.is_thread_list_visible();
-    let [x, y, _, h] = info(&rt, "rail-threads").rect;
-    rt.pointer_down(x + 6.0, y + h - 6.0);
-    rt.pointer_up(x + 6.0, y + h - 6.0);
-    settle(&mut rt);
-    assert_ne!(rt.state.is_thread_list_visible(), shown);
-    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    for tile in ["nav-threads", "rail-threads"] {
+        let shown = rt.state.is_thread_list_visible();
+        let [x, y, _, h] = info(&rt, tile).rect;
+        rt.pointer_down(x + 6.0, y + h - 6.0);
+        rt.pointer_up(x + 6.0, y + h - 6.0);
+        settle(&mut rt);
+        assert_ne!(rt.state.is_thread_list_visible(), shown, "{tile}");
+        assert_eq!(rt.state.active_modal, ActiveModal::None);
+        apply_look(&mut rt, RAIL_ON_THE_LEFT);
+    }
 }
 
 // Snoozing for a time that is typed
@@ -1295,4 +1307,80 @@ fn prompt_history_is_per_thread_recalls_loaded_turns_and_skips_automations() {
     state.select_thread(QUIET.to_owned());
     assert!(state.prompt_history_step(-1));
     assert_eq!(crate::composer_md::to_markdown(&state.composer), "Fresh prompt on quiet");
+}
+
+// Hub events on the Automations page
+
+#[test]
+fn a_test_push_lands_in_hub_and_can_be_resolved() {
+    let (mut state, sent) = live();
+    state.switch_tab(WorkspaceTab::Automations);
+    let mut rt = sized(state, (1200.0, 1600.0));
+    assert!(shows(&rt, "hub-source/github") && !shows(&rt, "hub-tester"));
+    click(&mut rt, "hub-test-toggle");
+    assert!(says(&rt, "r3 hub push --key test:alert"));
+    commands(&sent);
+    let needs = rt.state.hub_needs_count();
+    click(&mut rt, "hub-test-run");
+    assert_eq!(rt.state.hub_needs_count(), needs + 1);
+    assert!(says(&rt, "under Needs you") && shows(&rt, "hub-source/monitor"));
+    assert!(commands(&sent).iter().all(|c| !matches!(c, ClientCommand::SendMessage { .. })));
+
+    click(&mut rt, "hub-test-preset/resolve");
+    assert!(says(&rt, "r3 hub resolve test:alert"));
+    click(&mut rt, "hub-test-run");
+    assert_eq!(rt.state.hub_needs_count(), needs);
+
+    for (preset, source) in [("deploy", "deploys"), ("pr-check", "github")] {
+        click(&mut rt, &format!("hub-test-preset/{preset}"));
+        click(&mut rt, "hub-test-run");
+        assert!(rt.state.hub_sources().iter().any(|(name, _)| name == source), "{preset}");
+    }
+
+    // What isn't an event can't run, and says why.
+    rt.update(|s, _| s.hub_tester.json = rune::TextEdit::new("{ \"title\": "));
+    settle(&mut rt);
+    assert!(shows(&rt, "hub-test-problem") && !shows(&rt, "hub-test-command"));
+    let count = rt.state.master_feed.custom_events.len();
+    rt.click("hub-test-run");
+    assert_eq!(rt.state.master_feed.custom_events.len(), count);
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn a_rule_for_a_source_is_stronger_than_the_level_of_its_events() {
+    let (mut state, _sent) = live();
+    state.switch_tab(WorkspaceTab::Automations);
+    let mut rt = sized(state, (1200.0, 1600.0));
+    click(&mut rt, "hub-test-toggle");
+    click(&mut rt, "hub-source-route/github/off");
+    click(&mut rt, "hub-test-preset/pr-check");
+    let count = rt.state.master_feed.custom_events.len();
+    click(&mut rt, "hub-test-run");
+    assert_eq!(rt.state.master_feed.custom_events.len(), count);
+    assert!(says(&rt, "events from this source are off"));
+
+    click(&mut rt, "hub-source-route/github/receipt");
+    click(&mut rt, "hub-test-run");
+    assert!(says(&rt, "quiet receipts"));
+    assert!(rt.state.master_feed.custom_events.last().unwrap().is_receipt());
+
+    click(&mut rt, "hub-source-route/github/as-sent");
+    assert_eq!(rt.state.hub_source_route("github"), None);
+    click(&mut rt, "hub-github-open");
+    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
+}
+
+#[test]
+fn the_guide_to_hub_events_can_be_copied() {
+    let (mut state, _sent) = live();
+    state.switch_tab(WorkspaceTab::Automations);
+    let mut rt = sized(state, (1200.0, 1600.0));
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    click(&mut rt, "hub-guide-toggle");
+    assert!(shows(&rt, "hub-guide-text"));
+    click(&mut rt, "hub-guide-copy");
+    let copied = clipboard.content().unwrap().text().to_owned();
+    assert!(copied.contains("r3 hub push") && copied.contains("```r3-hub"));
 }

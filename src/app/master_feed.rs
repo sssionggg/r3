@@ -20,8 +20,8 @@ use super::{
 use crate::client::ClientCommand;
 use crate::hub_events::{
     CustomEventAction, CustomEventInput, CustomEventLevel, HUB_EVENTS_FILE, HubCustomEvent,
-    HubInboxWatcher, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
-    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, validate_http_url,
+    HubInboxWatcher, HubRoute, PersistedHubEvents, SuppressedThreadRun, content_fingerprint,
+    default_inbox_dir, find_hub_event_blocks, mentions_hub_event, source_of, validate_http_url,
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectShell, PullRequestEntry, ThreadShell,
@@ -93,6 +93,18 @@ pub enum MasterSheetKind {
         number: u64,
     },
     Recap,
+    /// What one custom Hub event says, and where events like it should land.
+    CustomEvent { event_id: String },
+}
+
+/// Whose rows the Hub stream shows. "Needs you" is there whatever it says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HubFrom {
+    #[default]
+    Everything,
+    Agents,
+    /// Custom events of one source, by its name in lowercase.
+    Source(String),
 }
 
 /// One stacked Slide-Over Sheet pulled in from the right on top of Master Control Center.
@@ -155,6 +167,20 @@ impl MasterSheetLayer {
             steer: false,
             pr: None,
         }
+    }
+
+    pub fn custom_event(id: u64, event_id: String) -> Self {
+        Self {
+            id,
+            kind: MasterSheetKind::CustomEvent { event_id },
+            reply_input: crate::composer_md::new_edit(""),
+            steer: false,
+            pr: None,
+        }
+    }
+
+    pub fn matches_custom_event(&self, id: &str) -> bool {
+        matches!(&self.kind, MasterSheetKind::CustomEvent { event_id } if event_id == id)
     }
 
     pub fn matches_thread(&self, env_id: &str, thread_id: &str) -> bool {
@@ -588,9 +614,52 @@ pub struct HqThreadRow {
     /// Explicit parallel fan-out batch metadata when launched as a multi-model batch.
     pub batch_group_id: Option<String>,
     pub batch_group_name: Option<String>,
+    /// Custom events about one of its pull requests, newest first. They have no row of their own.
+    pub folded: Vec<HqCustomEventRow>,
 }
 
 impl HqThreadRow {
+    /// Whether `event` is about a pull request of this thread.
+    fn is_about(&self, event: &HqCustomEventRow) -> bool {
+        let Some(number) = event.pr.filter(|n| *n > 0) else {
+            return false;
+        };
+        let repo = event.repo.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        self.prs.iter().any(|pr| {
+            pr.number == number
+                && repo.is_none_or(|repo| {
+                    pr.repository.is_empty()
+                        || pr.repository.eq_ignore_ascii_case(repo)
+                        // A project's name instead of `owner/repo`.
+                        || (!repo.contains('/')
+                            && pr
+                                .repository
+                                .rsplit('/')
+                                .next()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(repo)))
+                })
+        })
+    }
+
+    /// Takes in what a custom event says about it.
+    fn fold(&mut self, event: HqCustomEventRow) {
+        if event.level == HqRowLevel::Unread {
+            if self.level == HqRowLevel::Read {
+                self.level = HqRowLevel::Unread;
+            }
+            if event.sort_ms > self.sort_ms {
+                self.sort_ms = event.sort_ms;
+                // It goes where the news belongs, not where the thread was last.
+                self.anchor.clone_from(&event.anchor);
+                self.is_seeded = false;
+            }
+        }
+        // Hiding the row hides them too, or each would come back as a row of its own.
+        self.entry_ids.push(format!("custom:{}", event.id));
+        self.folded.push(event);
+        self.folded.sort_by(|a, b| b.sort_ms.cmp(&a.sort_ms).then_with(|| a.id.cmp(&b.id)));
+    }
+
     pub fn has_ready_pr(&self) -> bool {
         self.prs.iter().any(|p| p.state == HqPrState::ReadyToMerge)
     }
@@ -711,8 +780,6 @@ pub struct HqStreamBand {
     pub rows: Vec<HqThreadRow>,
     pub custom_events: Vec<HqCustomEventRow>,
     pub receipts: Vec<HqReceiptItem>,
-    pub read_entry_ids: Vec<String>,
-    pub read_count: usize,
     pub distinct_repo_count: usize,
 }
 
@@ -745,6 +812,12 @@ pub struct MasterFeedState {
     /// Latest suppressed run per `(env_id, thread_id)` for threads whose completion emitted
     /// custom Hub events with `keep_thread_row != Some(true)`.
     suppressed_runs: HashMap<(String, String), (Option<String>, i64)>,
+    /// Whose rows the stream shows.
+    pub from: HubFrom,
+    /// The menu of the composer's recipient is open.
+    pub to_menu_open: bool,
+    /// Threads whose older folded events are shown.
+    pub expanded_folds: HashSet<(String, String)>,
     /// Background watcher draining `hub-inbox/` spool files written by `r3 hub push`.
     hub_inbox_watcher: Option<HubInboxWatcher>,
     /// Threads already prefetched once for long-reply `` ```r3-hub `` scanning.
@@ -845,6 +918,9 @@ impl Default for MasterFeedState {
             processed_hub_messages: VecDeque::new(),
             processed_hub_message_set: HashSet::new(),
             suppressed_runs: HashMap::new(),
+            from: HubFrom::default(),
+            to_menu_open: false,
+            expanded_folds: HashSet::new(),
             hub_inbox_watcher: None,
             custom_scan_prefetched: HashSet::new(),
             sheet_stack: Vec::new(),
@@ -1139,6 +1215,9 @@ impl MasterFeedState {
     pub fn clear_all(&mut self) {
         self.entries = TrackedVec::default();
         self.custom_events = TrackedVec::default();
+        self.from = HubFrom::default();
+        self.to_menu_open = false;
+        self.expanded_folds.clear();
         self.processed_hub_messages.clear();
         self.processed_hub_message_set.clear();
         self.suppressed_runs.clear();
@@ -2953,6 +3032,19 @@ impl AppState {
         if entry_ids.is_empty() {
             return;
         }
+        // News that was folded onto a hidden row would come back as a row of its own.
+        let mut hid_custom = false;
+        for ev in self.master_feed.custom_events.iter_mut() {
+            if !ev.dismissed
+                && entry_ids.iter().any(|id| id.strip_prefix("custom:") == Some(ev.id.as_str()))
+            {
+                ev.dismissed = true;
+                hid_custom = true;
+            }
+        }
+        if hid_custom {
+            self.master_feed.mark_custom_dirty();
+        }
         let mut changed = false;
         let mut matched: HashSet<&str> = HashSet::new();
         let mut dismissed_threads: HashSet<(String, String)> = HashSet::new();
@@ -3338,8 +3430,9 @@ impl AppState {
         self.master_feed.stream_hover_frozen = hovered;
         if hovered {
             let proj = self.project_hq_stream();
+            // As on screen, newest first.
             let mut order = Vec::new();
-            for b in proj.bands {
+            for b in proj.bands.into_iter().rev() {
                 let mut band_items: Vec<(i64, String, String)> = Vec::new();
                 for r in b.rows {
                     band_items.push((r.sort_ms, r.env_id, r.thread_id));
@@ -3347,7 +3440,7 @@ impl AppState {
                 for ev in b.custom_events {
                     band_items.push((ev.sort_ms, CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id));
                 }
-                band_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                band_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
                 order.extend(band_items.into_iter().map(|(_, e, t)| (e, t)));
             }
             self.master_feed.frozen_row_order = order;
@@ -3688,6 +3781,11 @@ impl AppState {
                 NeedsYouSlot::ResolvedPlaceholder { .. } => None,
             })
             .collect()
+    }
+
+    /// How much is under `Needs you` in Hub: what the threads ask, and what came from outside.
+    pub fn hub_needs_count(&self) -> usize {
+        self.attention_items().len() + self.master_feed.unread_decide_custom_count()
     }
 
     /// Hover-frozen slot list that preserves resolved items as inert placeholders while the pointer
@@ -4494,6 +4592,7 @@ impl AppState {
                 entry_ids: acc.entry_ids,
                 batch_group_id: acc.batch_group_id,
                 batch_group_name: acc.batch_group_name,
+                folded: Vec::new(),
             };
             all_rows.push(row);
         }
@@ -4549,7 +4648,7 @@ impl AppState {
                 }
                 CustomEventLevel::Receipt => continue,
             };
-            all_custom_rows.push(HqCustomEventRow {
+            let row = HqCustomEventRow {
                 id: ev.id.clone(),
                 key: ev.key.clone(),
                 source: ev.source.clone(),
@@ -4565,7 +4664,23 @@ impl AppState {
                 thread_id: ev.thread_id.clone(),
                 sort_ms: ev.happened_ms,
                 anchor: ev.after_master_msg_id.clone(),
-            });
+            };
+            // News about a pull request goes on the row of the thread that works on it. What
+            // needs the user keeps its own place.
+            let subject = (level != HqRowLevel::Decide)
+                .then(|| {
+                    all_rows
+                        .iter_mut()
+                        .filter(|thread| thread.is_about(&row))
+                        .max_by(|a, b| {
+                            a.sort_ms.cmp(&b.sort_ms).then_with(|| b.thread_id.cmp(&a.thread_id))
+                        })
+                })
+                .flatten();
+            match subject {
+                Some(thread) => thread.fold(row),
+                None => all_custom_rows.push(row),
+            }
         }
 
         // Partition rows & receipts into chronological bands around HQ chat turns.
@@ -4605,17 +4720,6 @@ impl AppState {
             }
         };
 
-        let frozen_rank: HashMap<(&str, &str), usize> = if self.master_feed.stream_hover_frozen {
-            self.master_feed
-                .frozen_row_order
-                .iter()
-                .enumerate()
-                .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-
         let finalize_band = |band_id: String,
                              after_turn: bool,
                              is_tail: bool,
@@ -4624,43 +4728,12 @@ impl AppState {
                              mut custom_events: Vec<HqCustomEventRow>,
                              receipts_in: Vec<HqReceiptItem>|
          -> HqStreamBand {
-            if self.master_feed.stream_hover_frozen && !frozen_rank.is_empty() {
-                rows.sort_by(|a, b| {
-                    let ra = frozen_rank
-                        .get(&(a.env_id.as_str(), a.thread_id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    let rb = frozen_rank
-                        .get(&(b.env_id.as_str(), b.thread_id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    ra.cmp(&rb)
-                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-                custom_events.sort_by(|a, b| {
-                    let ra = frozen_rank
-                        .get(&(CUSTOM_EVENT_ROW_ENV, a.id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    let rb = frozen_rank
-                        .get(&(CUSTOM_EVENT_ROW_ENV, b.id.as_str()))
-                        .copied()
-                        .unwrap_or(usize::MAX);
-                    ra.cmp(&rb)
-                        .then_with(|| a.sort_ms.cmp(&b.sort_ms))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-            } else {
-                rows.sort_by(|a, b| {
-                    a.sort_ms
-                        .cmp(&b.sort_ms)
-                        .then_with(|| a.thread_id.cmp(&b.thread_id))
-                });
-                custom_events.sort_by(|a, b| {
-                    a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id))
-                });
-            }
+            rows.sort_by(|a, b| {
+                a.sort_ms.cmp(&b.sort_ms).then_with(|| a.thread_id.cmp(&b.thread_id))
+            });
+            custom_events.sort_by(|a, b| {
+                a.sort_ms.cmp(&b.sort_ms).then_with(|| a.id.cmp(&b.id))
+            });
 
             // Deduplicate receipts once per band (merged PRs globally by repo/number, settled
             // threads by env/thread, custom events by id).
@@ -4685,14 +4758,8 @@ impl AppState {
             }
             receipts.sort_by_key(|a| std::cmp::Reverse(a.happened_ms));
 
-            let mut read_entry_ids = Vec::new();
-            let mut read_count = 0usize;
             let mut repos: HashSet<String> = HashSet::new();
             for r in &rows {
-                if r.level == HqRowLevel::Read && !r.has_ready_pr() && !r.is_running {
-                    read_count += 1;
-                    read_entry_ids.extend(r.entry_ids.iter().cloned());
-                }
                 let repo = self
                     .thread_in_env(&r.env_id, &r.thread_id)
                     .map(|t| self.project_title_in_env(&r.env_id, &t.project_id))
@@ -4704,10 +4771,6 @@ impl AppState {
                 });
             }
             for ev in &custom_events {
-                if ev.level == HqRowLevel::Read {
-                    read_count += 1;
-                    read_entry_ids.push(format!("custom:{}", ev.id));
-                }
                 let repo = ev
                     .repo
                     .as_deref()
@@ -4739,8 +4802,6 @@ impl AppState {
                 rows,
                 custom_events,
                 receipts,
-                read_entry_ids,
-                read_count,
                 distinct_repo_count: repos.len(),
             }
         };
@@ -4893,7 +4954,9 @@ impl AppState {
             MasterSheetKind::Thread {
                 env_id, thread_id, ..
             } => Some((env_id.as_str(), thread_id.as_str())),
-            MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+            MasterSheetKind::PullRequest { .. }
+            | MasterSheetKind::Recap
+            | MasterSheetKind::CustomEvent { .. } => None,
         }
     }
 
@@ -4978,7 +5041,8 @@ impl AppState {
                     show_diff: true, ..
                 }
                 | MasterSheetKind::PullRequest { .. }
-                | MasterSheetKind::Recap => {
+                | MasterSheetKind::Recap
+                | MasterSheetKind::CustomEvent { .. } => {
                     self.master.input.focused = false;
                     self.composer.focused = false;
                     self.pending_focus_composer = false;
@@ -5058,6 +5122,7 @@ impl AppState {
                         Some(
                             MasterSheetKind::PullRequest { .. }
                                 | MasterSheetKind::Recap
+                                | MasterSheetKind::CustomEvent { .. }
                                 | MasterSheetKind::Thread { show_diff: true, .. }
                         )
                     ));
@@ -5069,6 +5134,7 @@ impl AppState {
     }
 
     fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
+        self.mark_folded_hub_events_read(env, thread_id);
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
@@ -5141,7 +5207,7 @@ impl AppState {
                         TopSync::Other
                     }
                 }
-                MasterSheetKind::Recap => TopSync::Other,
+                MasterSheetKind::Recap | MasterSheetKind::CustomEvent { .. } => TopSync::Other,
             },
             None => TopSync::Other,
         };
@@ -5184,6 +5250,9 @@ impl AppState {
                         .any(|o| norm_env_id(&o.id) == env)
             }
             MasterSheetKind::Recap => true,
+            MasterSheetKind::CustomEvent { event_id } => {
+                self.custom_hub_event(event_id).is_some_and(HubCustomEvent::is_active)
+            }
         }
     }
 
@@ -5279,6 +5348,16 @@ impl AppState {
                         .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
                     used_ids.push(id);
                     MasterSheetLayer::recap(id)
+                }
+                MasterSheetKind::CustomEvent { event_id } => {
+                    let id = existing_layers
+                        .iter()
+                        .find(|l| l.matches_custom_event(event_id) && !used_ids.contains(&l.id))
+                        .map(|l| l.id)
+                        .or_else(|| lateral_single_id.filter(|id| !used_ids.contains(id)))
+                        .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+                    used_ids.push(id);
+                    MasterSheetLayer::custom_event(id, event_id.clone())
                 }
             };
             restored.push(layer);
@@ -5584,6 +5663,154 @@ impl AppState {
         self.master_feed.bump();
     }
 
+    pub fn custom_hub_event(&self, event_id: &str) -> Option<&HubCustomEvent> {
+        self.master_feed.custom_events.iter().find(|e| e.id == event_id)
+    }
+
+    /// Opens what a custom event says in a Slide-Over Sheet on top of Hub.
+    pub fn master_peek_custom_event(&mut self, event_id: &str) {
+        if self.custom_hub_event(event_id).is_none() {
+            return;
+        }
+        let prev_nav = self.current_nav_entry();
+        let prev_kinds = self.current_master_sheet_kinds();
+        self.mark_custom_hub_event_read(event_id);
+        self.master_feed.needs_you_hover_frozen = false;
+        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.working_popover_open = false;
+        self.master_feed.pr_picker = None;
+        let id = self
+            .master_feed
+            .sheet_stack
+            .first()
+            .map(|l| l.id)
+            .unwrap_or_else(|| self.master_feed.alloc_sheet_id());
+        self.master_feed.sheet_stack = vec![MasterSheetLayer::custom_event(id, event_id.to_owned())];
+        self.focus_active_master_composer();
+        self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
+        self.master_feed.bump();
+    }
+
+    /// Closes the sheet about `event_id`, once it is settled there.
+    pub fn leave_custom_event_sheet(&mut self, event_id: &str) {
+        if self.master_feed.sheet_stack.last().is_some_and(|l| l.matches_custom_event(event_id)) {
+            self.pop_master_sheet();
+        }
+    }
+
+    /// The sources of the custom events in Hub, with their number, by name.
+    pub fn hub_sources(&self) -> Vec<(String, usize)> {
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for ev in self.master_feed.custom_events.iter().filter(|e| e.is_active()) {
+            *counts.entry(ev.source.trim().to_ascii_lowercase()).or_default() += 1;
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Whose rows the stream shows now. A source without events left counts as everything.
+    pub fn hub_from(&self) -> HubFrom {
+        match &self.master_feed.from {
+            HubFrom::Source(source)
+                if !self
+                    .master_feed
+                    .custom_events
+                    .iter()
+                    .any(|e| e.is_active() && e.source.trim().eq_ignore_ascii_case(source)) =>
+            {
+                HubFrom::Everything
+            }
+            from => from.clone(),
+        }
+    }
+
+    pub fn set_hub_from(&mut self, from: HubFrom) {
+        self.master_feed.from = from;
+        self.master_feed.focused_row_key = None;
+        self.master_feed.bump();
+    }
+
+    /// The user's own rule for a source, if they made one.
+    pub fn hub_source_route(&self, source: &str) -> Option<HubRoute> {
+        self.persisted
+            .hub_source_routes
+            .iter()
+            .find(|r| r.source.eq_ignore_ascii_case(source.trim()))
+            .map(|r| r.route)
+    }
+
+    /// From now on, events of `source` land in `route`. `None` lets each event say it itself.
+    pub fn set_hub_source_route(&mut self, source: &str, route: Option<HubRoute>) {
+        let source = source.trim().to_ascii_lowercase();
+        self.persisted.hub_source_routes.retain(|r| r.source != source);
+        if let Some(route) = route {
+            self.persisted.hub_source_routes.push(crate::storage::HubSourceRoute { source, route });
+        }
+        self.save_persisted();
+        self.master_feed.bump();
+    }
+
+    /// The choice on an event's sheet: a rule for its source, which this event follows too.
+    pub fn route_custom_hub_event(&mut self, event_id: &str, route: HubRoute) {
+        let Some(source) = self.custom_hub_event(event_id).map(|ev| ev.source.clone()) else {
+            return;
+        };
+        self.set_hub_source_route(&source, Some(route));
+        if let Some(level) = route.level()
+            && let Some(ev) = self.master_feed.custom_events.iter_mut().find(|e| e.id == event_id)
+            && (ev.level != level || ev.resolved)
+        {
+            ev.level = level;
+            ev.resolved = level == CustomEventLevel::Receipt;
+            ev.disclosed_to_master = false;
+            self.master_feed.frozen_visible_refs = None;
+            self.master_feed.mark_custom_dirty();
+        }
+    }
+
+    pub fn toggle_hub_fold(&mut self, env_id: &str, thread_id: &str) {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        if !self.master_feed.expanded_folds.remove(&key) {
+            self.master_feed.expanded_folds.insert(key);
+        }
+        self.master_feed.bump();
+    }
+
+    /// Whoever opens a thread has seen the news that its row carried.
+    fn mark_folded_hub_events_read(&mut self, env_id: &str, thread_id: &str) {
+        for id in self.folded_hub_event_ids(env_id, thread_id) {
+            self.mark_custom_hub_event_read(&id);
+        }
+    }
+
+    /// The events on the row of a thread, which have no row of their own.
+    fn folded_hub_event_ids(&self, env_id: &str, thread_id: &str) -> Vec<String> {
+        let has_any = self
+            .master_feed
+            .custom_events
+            .iter()
+            .any(|e| e.is_active() && !e.is_receipt() && e.pr.is_some());
+        if !has_any {
+            return Vec::new();
+        }
+        let env = norm_env_id(env_id);
+        self.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|band| band.rows)
+            .find(|row| row.env_id == env && row.thread_id == thread_id)
+            .map(|row| row.folded.into_iter().map(|ev| ev.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Settles a thread from its row or sheet. The news on the row is done with too, or it would
+    /// come back as rows of its own.
+    pub fn settle_with_folded_events(&mut self, env_id: &str, thread_id: &str) {
+        for id in self.folded_hub_event_ids(env_id, thread_id) {
+            self.resolve_custom_hub_event(&id);
+        }
+        self.settle_from_master(env_id, thread_id);
+    }
+
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
         let prev_nav = self.current_nav_entry();
@@ -5648,7 +5875,9 @@ impl AppState {
                         .to_owned(),
                     layer.steer,
                 )),
-                MasterSheetKind::PullRequest { .. } | MasterSheetKind::Recap => None,
+                MasterSheetKind::PullRequest { .. }
+                | MasterSheetKind::Recap
+                | MasterSheetKind::CustomEvent { .. } => None,
             },
         ) else {
             return false;
@@ -5699,7 +5928,7 @@ impl AppState {
                     .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
             })
             .map(|(e, t, _)| (e.clone(), t.clone()));
-        self.settle_from_master(&env, &tid);
+        self.settle_with_folded_events(&env, &tid);
         if self.master_feed.focused_row_key.is_some() {
             self.master_feed.focused_row_key = next_target.clone();
         }
@@ -5837,6 +6066,41 @@ impl AppState {
             self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         }
         self.ensure_master_new_work_vcs_refs();
+        self.master_feed.bump();
+    }
+
+    /// The choice in the composer's recipient menu: Hub, or a new thread in a project of Hub's
+    /// server. What is written goes along.
+    pub fn address_hub_message(&mut self, project_id: Option<String>, tx: &mut rune::Tx) {
+        self.master_feed.to_menu_open = false;
+        let written = self.master.input.text.trim_start().to_owned();
+        let words = match self.hub_recipient() {
+            super::HubRecipient::Hub => written.as_str(),
+            // Without the command that named the recipient.
+            _ => written.split_once(char::is_whitespace).map_or("", |(_, rest)| rest.trim_start()),
+        };
+        let Some(project_id) = project_id else {
+            if words != self.master.input.text {
+                self.master.input = crate::composer_md::new_edit(words);
+            }
+            self.reset_master_composer_mode();
+            self.focus_active_master_composer_in_window(tx);
+            self.master_feed.bump();
+            return;
+        };
+        let words = words.to_owned();
+        self.enter_master_new_work_mode_in(super::in_popout_window(tx));
+        let home = self.home_master_env_id();
+        if let MasterComposerMode::NewWork(draft) = &mut self.master_feed.composer_mode {
+            draft.env_id = Some(home);
+        }
+        self.set_master_new_work_project(Some(project_id));
+        if !words.is_empty() && self.master_feed.new_work.input.text.trim().is_empty() {
+            self.master_feed.new_work.input = crate::composer_md::new_edit(&words);
+            self.master_feed.new_work.input.focused = true;
+            self.master.input = crate::composer_md::new_edit("");
+        }
+        self.focus_active_master_composer_in_window(tx);
         self.master_feed.bump();
     }
 
@@ -6839,12 +7103,17 @@ impl AppState {
         if targets.is_empty() {
             return None;
         }
-        let current = self.master_top_sheet_thread().and_then(|(env_id, thread_id)| {
-            let cur_env = norm_env_id(env_id);
-            targets
-                .iter()
-                .position(|(e, t, _)| e == &cur_env && t == thread_id)
-        });
+        let shown = match self.master_feed.sheet_stack.last().map(|layer| &layer.kind) {
+            Some(MasterSheetKind::Thread { env_id, thread_id, .. }) => {
+                Some((norm_env_id(env_id), thread_id.clone()))
+            }
+            Some(MasterSheetKind::CustomEvent { event_id }) => {
+                Some((CUSTOM_EVENT_ROW_ENV.to_owned(), event_id.clone()))
+            }
+            _ => None,
+        };
+        let current = shown
+            .and_then(|(env, id)| targets.iter().position(|(e, t, _)| *e == env && *t == id));
         let next_idx = match current {
             Some(idx) => {
                 let candidate = idx.checked_add_signed(delta)?;
@@ -6853,19 +7122,18 @@ impl AppState {
                 }
                 candidate
             }
-            None => {
-                if self.master_feed.group_by_repo && self.master.away_from_bottom && delta >= 0 {
-                    0
-                } else {
-                    targets.len() - 1
-                }
-            }
+            // The newest is at the top.
+            None => 0,
         };
         let (env, tid, row_key) = targets[next_idx].clone();
         if self.master_feed.focused_row_key.is_some() {
             self.master_feed.focused_row_key = Some((env.clone(), tid.clone()));
         }
-        self.master_peek_thread(env, tid);
+        if env == CUSTOM_EVENT_ROW_ENV {
+            self.master_peek_custom_event(&tid);
+        } else {
+            self.master_peek_thread(env, tid);
+        }
         Some(row_key)
     }
 
@@ -6879,6 +7147,8 @@ impl AppState {
             || self.is_terminal_focused()
             || self.is_master_new_work_active()
             || self.master_feed.working_popover_open
+            || self.master_feed.to_menu_open
+            || self.nav_server_menu_open
             || self.master_feed.snooze_menu_target.is_some()
             || self.master_feed.pr_picker.is_some()
             || self.master.switch_menu_open
@@ -6925,6 +7195,13 @@ impl AppState {
                     if top_pair.is_some() {
                         self.settle_and_advance_master_sheet();
                         self.apply_pending_layout_effects(tx);
+                        return true;
+                    }
+                    if let Some(MasterSheetKind::CustomEvent { event_id }) =
+                        self.master_feed.sheet_stack.last().map(|layer| layer.kind.clone())
+                    {
+                        self.resolve_custom_hub_event(&event_id);
+                        self.leave_custom_event_sheet(&event_id);
                         return true;
                     }
                     false
@@ -6974,19 +7251,8 @@ impl AppState {
                     let next = idx as isize + delta;
                     next.clamp(0, targets.len().saturating_sub(1) as isize) as usize
                 }
-                None => {
-                    // Hub's chronological Feed is bottom-anchored (newest items right above the
-                    // composer), so initial j/k/Down/Up selection starts at the bottom (newest)
-                    // row instead of yanking the viewport up to the oldest row at index 0.
-                    // In `By repo` mode when scrolled up away from the bottom, `j`/`Down` starts
-                    // at the top so top-down repo scanning stays natural.
-                    if this.master_feed.group_by_repo && this.master.away_from_bottom && delta >= 0
-                    {
-                        0
-                    } else {
-                        targets.len().saturating_sub(1)
-                    }
-                }
+                // The newest is at the top, right under the composer.
+                None => 0,
             };
             let (env, tid, row_key) = targets[next_idx].clone();
             this.master_feed.focused_row_key = Some((env, tid));
@@ -7065,7 +7331,7 @@ impl AppState {
                     if env == CUSTOM_EVENT_ROW_ENV {
                         self.resolve_custom_hub_event(&tid);
                     } else {
-                        self.settle_from_master(&env, &tid);
+                        self.settle_with_folded_events(&env, &tid);
                     }
                     self.master_feed.focused_row_key = next_focus;
                     true
@@ -7210,6 +7476,9 @@ impl AppState {
     /// and performs debounced background flushes so UI/remote-server custom event updates persist
     /// cleanly even without focused-server bridge traffic.
     pub fn poll_hub_inbox(&mut self) -> bool {
+        if self.offer_github_onboarding() {
+            return true;
+        }
         let incoming = self
             .master_feed
             .hub_inbox_watcher
@@ -7247,7 +7516,15 @@ impl AppState {
         let mut to_alert: Vec<HubCustomEvent> = Vec::new();
         let allow_alert = origin.as_ref().is_none_or(|o| o.allow_alert);
 
-        for input in inputs {
+        for mut input in inputs {
+            if input.action == CustomEventAction::Upsert
+                && let Some(route) = self.hub_source_route(&source_of(&input))
+            {
+                let Some(level) = route.level() else {
+                    continue;
+                };
+                input.level = level;
+            }
             let happened_ms = input.happened_ms.unwrap_or(default_now_ms);
             let env_id = input
                 .env_id
@@ -7326,13 +7603,7 @@ impl AppState {
                         }
                     }
                     if !matched && let Some(title) = input.title.clone() {
-                        let source = input.source.clone().unwrap_or_else(|| {
-                            if input.pr.is_some() {
-                                "github".to_owned()
-                            } else {
-                                "custom".to_owned()
-                            }
-                        });
+                        let source = source_of(&input);
                         let fp = content_fingerprint(&input);
                         self.master_feed.custom_events.push(HubCustomEvent {
                             id: format!("custom-{}", Uuid::new_v4()),
@@ -7380,13 +7651,7 @@ impl AppState {
                     let Some(title) = input.title.clone() else {
                         continue;
                     };
-                    let source = input.source.clone().unwrap_or_else(|| {
-                        if input.pr.is_some() {
-                            "github".to_owned()
-                        } else {
-                            "custom".to_owned()
-                        }
-                    });
+                    let source = source_of(&input);
                     let fp = content_fingerprint(&input);
                     let is_receipt = input.level == CustomEventLevel::Receipt;
 
@@ -7943,8 +8208,7 @@ impl AppState {
     }
 
     /// Primary click / Enter handler for a custom Hub event row: marks it read, then opens the
-    /// native PR sheet (when `repo` + `pr` are set), peeks the source thread (when live), opens
-    /// the `http(s)://` URL, or prefills `+ New work` when `prompt` is set.
+    /// native PR sheet (when `repo` + `pr` are set) or the sheet with all the event says.
     pub fn activate_custom_hub_event(&mut self, event_id: &str, tx: &mut rune::Tx) {
         let Some(ev) = self
             .master_feed
@@ -7967,27 +8231,8 @@ impl AppState {
             self.open_pr_from_master(&env, repo, num, ev.thread_id.as_deref(), tx);
             return;
         }
-        if let Some(tid) = ev.thread_id.as_deref() {
-            let env = ev
-                .env_id
-                .as_deref()
-                .map(norm_env_id)
-                .unwrap_or_else(|| self.home_master_env_id());
-            if self.thread_in_env(&env, tid).is_some() {
-                self.master_peek_thread(env, tid.to_owned());
-                self.focus_active_master_composer_in_window(tx);
-                return;
-            }
-        }
-        if let Some(url) = ev.url.as_deref().and_then(validate_http_url) {
-            if let Err(why) = tx.open_url(&url) {
-                self.set_error_banner(format!("Couldn't open {url}: {why}"));
-            }
-            return;
-        }
-        if ev.prompt.is_some() {
-            self.launch_work_from_custom_hub_event(event_id, tx);
-        }
+        self.master_peek_custom_event(event_id);
+        self.focus_active_master_composer_in_window(tx);
     }
 
     pub fn open_custom_hub_event_url(&mut self, event_id: &str, tx: &mut rune::Tx) {

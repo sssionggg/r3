@@ -18,6 +18,7 @@ mod environments;
 mod events;
 mod file_edit;
 mod file_tree;
+pub mod github_onboarding;
 mod idle_cache;
 mod issue_detail;
 mod item_details;
@@ -64,6 +65,7 @@ pub use add_project::{
 };
 pub use attention::{AttentionItem, AttentionKind};
 pub use automations::{
+    HubTestPreset, HubTester,
     TaskForm, TaskRepeat, TaskWorkspace, WorkflowDefinitionsState, WorkflowReply,
     workflow_reason_key,
 };
@@ -83,7 +85,7 @@ pub use environments::{
 pub use item_details::{DetailStatus, ItemDetails};
 pub use line_notes::{DIFF_NOTE_FIELD, DiffNote};
 pub use master_feed::{
-    CUSTOM_EVENT_ROW_ENV, HqCustomEventRow, HqDecideReason, HqLiveItem, HqPrFact,
+    CUSTOM_EVENT_ROW_ENV, HubFrom, HqCustomEventRow, HqDecideReason, HqLiveItem, HqPrFact,
     HqPrPickerState, HqPrState, HqProjection, HqReceiptItem, HqRowLevel, HqThreadRow, HqTurnSpan,
     MasterComposerMode, MasterFeedEntry, MasterFeedKind, MasterFeedState, MasterLaunchDraft,
     MasterSheetKind, MasterSheetLayer, MasterStreamRef, NeedsYouSlot,
@@ -94,7 +96,8 @@ pub use master_thread::{
     MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H,
     MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_MODEL_TARGET,
     MASTER_NEW_WORK_ATTACHMENT_TARGET, MASTER_NEW_WORK_INPUT_KEY, MASTER_NEW_WORK_MODEL_TARGET,
-    MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY, MASTER_SCROLL_KEY, MasterMentionCandidate,
+    HUB_SCROLL_KEY, HubRecipient, MASTER_POPOUT_INPUT_KEY, MASTER_POPOUT_SCROLL_KEY,
+    MASTER_SCROLL_KEY, MasterMentionCandidate,
     MasterThreadState, in_popout_window,
 };
 #[cfg(test)]
@@ -646,6 +649,12 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub workflow_replies: HashMap<(String, String), WorkflowReply>,
     /// Workflow definition files editor state (`workflows.getDefinition` / save / delete).
     pub workflow_defs: WorkflowDefinitionsState,
+    /// Setting up GitHub → Hub.
+    pub github_onboarding: github_onboarding::GithubOnboarding,
+    /// The menu under the server's name in the top bar.
+    pub nav_server_menu_open: bool,
+    /// The `r3 hub` tester on the Automations page.
+    pub hub_tester: HubTester,
     pub scheduled_tasks: Vec<ScheduledTaskSummary>,
     pub scheduled_tasks_feed: FeedState,
     /// Whether `SubscribeScheduledTasks` has already been requested for the current connection.
@@ -1469,6 +1478,7 @@ impl AppState {
         } else {
             Default::default()
         };
+        state.github_onboarding.may_offer = with_bridge && !is_headless_snap;
         state.master_feed = if with_bridge && !is_headless_snap {
             MasterFeedState::load_persisted()
         } else {

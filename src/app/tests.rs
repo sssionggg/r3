@@ -257,9 +257,13 @@ fn switches_new_hub_tabs_prs_automations_and_usage() {
     rt.frame(0.0);
 
     for (key, expected) in [
-        ("rail-prs", WorkspaceTab::PullRequests),
-        ("rail-automations", WorkspaceTab::Automations),
-        ("rail-usage", WorkspaceTab::Usage),
+        ("nav-prs", WorkspaceTab::PullRequests),
+        ("nav-automations", WorkspaceTab::Automations),
+        ("nav-hub", WorkspaceTab::Master),
+        ("nav-threads", WorkspaceTab::Chat),
+        // Usage is in the menu under the server's name.
+        ("nav-server", WorkspaceTab::Chat),
+        ("nav-usage", WorkspaceTab::Usage),
     ] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} should exist"));
         rt.pointer_down(x, y);
@@ -1260,10 +1264,10 @@ fn floating_thread_workspace_card_actions_and_toggle() {
     rt.click("thread-card-toggle");
     rt.frame(7.0 / 60.0);
     assert!(!rt.state.thread_workspace_card_open);
-    rt.click("rail-prs");
+    rt.click("nav-prs");
     rt.frame(8.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    rt.click("rail-threads");
+    rt.click("nav-threads");
     rt.frame(9.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.find("thread-workspace-card").is_none());
@@ -3623,7 +3627,7 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
 
     // Simulate coming back from PRs -> Threads via sidebar nav button: composer must regain focus!
     rt.update(|s, _| s.composer.focused = false);
-    rt.click("rail-threads");
+    rt.click("nav-threads");
     rt.frame(4.0 / 60.0);
     rt.update(|s, tx| {
         s.apply_pending_layout_effects(tx);
@@ -10575,7 +10579,11 @@ fn window_chrome_enables_drag_regions_and_titlebar_areas_drag_cleanly() {
         assert!(POPOUT_WINDOW_CHROME.drag_regions);
     }
 
-    let state = AppState::new_with_fixtures();
+    // The pages are in the top bar until the user's layout asks for a rail.
+    let mut state = AppState::new_with_fixtures();
+    let mut spec = state.custom.doc.spec.clone();
+    spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
+    state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
     let mut rt = mount(state);
 
     // Rail top & spacer drag regions span the full rail width with no dead side margins.
@@ -10592,8 +10600,9 @@ fn window_chrome_enables_drag_regions_and_titlebar_areas_drag_cleanly() {
         rt.pointer_up(x + 2.0, y + h * 0.5);
     }
 
-    // Bare toolbar spacer and sidebar titlebar start a window drag.
-    for key in ["spacer", "sidebar-titlebar"] {
+    // Bare toolbar space starts a window drag.
+    {
+        let key = "spacer";
         let (x, y, w, h) = rect_of(&rt, key).unwrap_or_else(|| panic!("missing {key}"));
         let px = x + w * 0.5;
         let py = y + h * 0.5;

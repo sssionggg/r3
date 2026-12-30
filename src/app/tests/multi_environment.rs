@@ -8,7 +8,8 @@ use std::sync::mpsc::Receiver;
 use rune::Runtime;
 
 use super::harness::{
-    click, commands, forget, live, runtime, says, settle, shows, shows_text, test_thread, write,
+    click, commands, forget, live, press, runtime, says, settle, shows, shows_text, test_thread,
+    write,
 };
 use super::*;
 use crate::app::env_catalog::{
@@ -1017,9 +1018,12 @@ fn draft_hero_toolbar_rail_hubs_and_approvals_inbox_work_across_multiple_environ
         .unwrap();
     settle(&mut rt);
 
-    // 1. Rail stays clean without the redundant server button; Settings remains in the rail.
-    assert!(!shows(&rt, "rail-server"));
-    assert!(shows(&rt, "rail-settings"));
+    // 1. One button names the server; the others, and the settings, are in its menu.
+    assert!(!shows(&rt, "rail-server") && !shows(&rt, "nav-server-menu"));
+    click(&mut rt, "nav-server");
+    assert!(shows(&rt, &format!("nav-server-item/{STUDIO_ID}")) && shows(&rt, "nav-settings"));
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "nav-server-menu"));
 
     // 2. Toolbar stays clean (no redundant toolbar environment switcher pill); focusing STUDIO
     //    directly hot-swaps with 0 reconnects.

@@ -8,11 +8,13 @@ use rune_kit::{
 use serde_json::Value;
 
 use crate::app::{
-    AppState, DeleteTarget, FeedState, RefreshTarget, TaskForm, TaskRepeat, TaskWorkspace,
+    ActiveModal, AppState, DeleteTarget, FeedState, HubTestPreset, RefreshTarget, TaskForm, TaskRepeat, TaskWorkspace,
     open_external_url, workflow_reason_key,
 };
+use crate::hub_events::{HubRoute, cli::GUIDE, source_label};
 use crate::protocol::{ScheduledTaskSummary, WorkflowQuestion, format_next_run_in};
 use crate::ui::custom::kit::solid;
+use crate::ui::master_home::{hub_route_choice, row_glyph, source_mark};
 use crate::ui::theme::{
     Button, CONTROL_H_MD, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_PLUS, ICON_TRASH, TabStop as _,
     count_label, elevate_raised, field_kit, h_hairline, icon_tooltip, meta_font, meta_text, num,
@@ -1753,6 +1755,268 @@ fn workflow_definitions_panel(s: &AppState, k: &Kit) -> El {
     panel
 }
 
+/// A source of events and where all of its events land, if the user made a rule for it.
+fn hub_source_row(s: &AppState, source: &str, active: usize, k: &Kit) -> El {
+    let c = &k.c;
+    let is_github = source == "github";
+    let route = s.hub_source_route(source);
+    let in_hub = match active {
+        0 => "Nothing in Hub now".to_owned(),
+        n => count(n, "event in Hub", "events in Hub"),
+    };
+    let about = if is_github && !s.persisted.github_onboarding_done {
+        "Reviews, checks and comments on your pull requests".to_owned()
+    } else {
+        in_hub
+    };
+    let name = source.to_owned();
+    let mut item = row()
+        .key(format!("hub-source/{source}"))
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .gap(10.0)
+        .center_y()
+        .flex_wrap()
+        .child(row_glyph(
+            format!("hub-source-glyph/{source}"),
+            false,
+            false,
+            None,
+            source_mark(source, false, c.text_muted, k),
+            k,
+        ))
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .flex_basis(150.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(source_label(source)).font(k.ty.ui_medium).color(c.text_strong).truncate(),
+                )
+                .child(text(about).font(k.ty.small).color(c.text_muted).truncate()),
+        );
+    item = item.child(hub_route_choice(
+        &format!("hub-source-route/{source}"),
+        route,
+        &std::array::from_fn::<_, 5, _>(|i| i.checked_sub(1).map(|i| HubRoute::ALL[i])),
+        move |s: &mut AppState, route| s.set_hub_source_route(&name, route),
+        k,
+    ));
+    if is_github {
+        item = item.child(
+            small_button("hub-github-open", "Setup", ButtonVariant::Outline)
+                .on_press(|s: &mut AppState| s.open_modal(ActiveModal::GitHubOnboarding))
+                .build(k),
+        );
+    }
+    item
+}
+
+fn hub_code(key: &str, words: String, k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .child(
+            text(words)
+                .w_full()
+                .font(k.ty.small.mono())
+                .color(c.text_base)
+                .selectable(true)
+                .wrap_anywhere(),
+        )
+}
+
+/// Pushes an event by hand, and shows the command that would do the same.
+fn hub_tester_card(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let k = &solid(k);
+    let fk = field_kit(k);
+    let tester = &s.hub_tester;
+    let presets = row().key("hub-test-presets").w_full().gap(6.0).flex_wrap().children(
+        HubTestPreset::ALL.map(|preset| {
+            small_button(
+                format!("hub-test-preset/{}", preset.name()),
+                preset.label(),
+                if tester.preset == preset { ButtonVariant::Neutral } else { ButtonVariant::Ghost },
+            )
+            .on_press(move |s: &mut AppState| s.pick_hub_test(preset))
+            .build(k)
+            .a11y_selected(tester.preset == preset)
+        }),
+    );
+    let commands = s.hub_test_commands();
+    let can_run = commands.is_ok();
+    let same = match commands {
+        Ok(commands) => hub_code("hub-test-command", commands.join("\n"), k),
+        Err(error) => text(error)
+            .key("hub-test-problem")
+            .w_full()
+            .font(k.ty.small)
+            .color(c.danger.fg)
+            .wrap(),
+    };
+    let result = tester.result.as_ref().map(|result| {
+        let (words, color) = match result {
+            Ok(words) => (words, c.success.fg),
+            Err(words) => (words, c.danger.fg),
+        };
+        text(words.clone())
+            .key("hub-test-result")
+            .role("status")
+            .shrink()
+            .min_w(0.0)
+            .font(k.ty.small)
+            .color(color)
+            .wrap()
+    });
+    let went = matches!(tester.result, Some(Ok(_)));
+    col()
+        .key("hub-tester")
+        .w_full()
+        .px(16.0)
+        .py(14.0)
+        .gap(12.0)
+        .radius(k.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(presets)
+        .child(
+            TextArea::new(&tester.json)
+                .width(None)
+                .label("Event as JSON")
+                .placeholder("{ \"title\": \"…\" }")
+                .auto_grow(4, 14)
+                .return_inserts_newline(true)
+                .on_edit(|s: &mut AppState| &mut s.hub_tester.json)
+                .on_submit(|s: &mut AppState, _: &mut Tx| s.run_hub_test())
+                .build(&fk)
+                .key("hub-test-json")
+                .w_full(),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("The same from a script").font(k.ty.small_medium).color(c.text_muted))
+                .child(same),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    small_button("hub-test-run", "Run", ButtonVariant::Contrast)
+                        .disabled(!can_run)
+                        .on_press(AppState::run_hub_test)
+                        .build(k),
+                )
+                .children(result)
+                .children(went.then(|| {
+                    small_button("hub-test-show", "Show in Hub", ButtonVariant::Ghost)
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx))
+                        .build(k)
+                })),
+        )
+}
+
+/// What reaches Hub from outside: where each source lands, a push to try it, and how scripts and
+/// agents do it.
+fn hub_events_section(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let tester = &s.hub_tester;
+    let mut sources = s.hub_sources();
+    for rule in &s.persisted.hub_source_routes {
+        if !sources.iter().any(|(source, _)| *source == rule.source) {
+            sources.push((rule.source.clone(), 0));
+        }
+    }
+    let github = sources.iter().position(|(source, _)| source == "github");
+    let github = github.map_or(("github".to_owned(), 0), |at| sources.remove(at));
+    let rows = std::iter::once(github)
+        .chain(sources)
+        .map(|(source, active)| hub_source_row(s, &source, active, k))
+        .collect();
+    col()
+        .key("hub-events-section")
+        .w_full()
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text("Hub events").font(k.ty.ui_medium).color(c.text_strong).nowrap())
+                .child(text("r3 hub").font(k.ty.small.mono()).color(c.text_faint).nowrap())
+                .child(el().grow(1.0))
+                .child(
+                    small_button(
+                        "hub-guide-toggle",
+                        if tester.shows_guide { "Hide guide" } else { "CLI & r3-hub guide" },
+                        ButtonVariant::Ghost,
+                    )
+                    .on_press(|s: &mut AppState| s.hub_tester.shows_guide ^= true)
+                    .build(k)
+                    .expanded(tester.shows_guide),
+                )
+                .child(
+                    small_button(
+                        "hub-test-toggle",
+                        if tester.is_open { "Hide test" } else { "Test r3 hub push" },
+                        ButtonVariant::Outline,
+                    )
+                    .on_press(|s: &mut AppState| s.hub_tester.is_open ^= true)
+                    .build(k)
+                    .expanded(tester.is_open),
+                ),
+        )
+        .child(grouped_list_card(rows, k))
+        .children(tester.is_open.then(|| hub_tester_card(s, k)))
+        .children(tester.shows_guide.then(|| {
+            col()
+                .key("hub-guide")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("For scripts, and for an agent to read. r3 hub guide prints it too.")
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0)
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .truncate(),
+                        )
+                        .child(
+                            small_button("hub-guide-copy", "Copy guide", ButtonVariant::Outline)
+                                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                                    tx.copy(GUIDE.to_owned());
+                                    s.set_notice_banner("Guide copied");
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(
+                    hub_code("hub-guide-text", GUIDE.trim_end().to_owned(), k)
+                        .max_h(300.0)
+                        .scroll(ScrollSpec { stick_bottom: false }),
+                )
+        }))
+}
+
 pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
@@ -1962,6 +2226,9 @@ pub fn automations_workspace(s: &AppState, k: &Kit) -> El {
     }
 
     content = content.child(sched_col);
+
+    // 4. What reaches Hub from outside
+    content = content.child(hub_events_section(s, k));
 
     let scroll = scroll_pane(
         "automations-area",

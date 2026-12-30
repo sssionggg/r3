@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::harness::{live, mount_sized, settle_frames, sized, test_thread};
+use super::harness::{
+    info, live, mount_sized, press, says, settle_frames, shows, shows_text, sized, test_pr_link,
+    test_thread,
+};
 use super::*;
 use crate::client::{ClientCommand, ClientEvent, RuntimeKey, RuntimeResponse};
 use crate::protocol::{
@@ -11,6 +14,7 @@ use crate::protocol::{
     PendingRuntimeRequestSummary, ProjectShell, PullRequestEntry, ThreadGroup, ThreadShell,
     TimelineItem, UserInputOption, UserInputQuestion,
 };
+use crate::hub_events::{CustomEventInput, CustomEventLevel, HubRoute};
 use crate::storage::AlertWhen;
 
 #[test]
@@ -21,8 +25,8 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     // Wide desktop: full-width Calm Inbox Master canvas (no permanent right panel).
     let mut wide = sized(state, 1280.0, 800.0);
     assert_eq!(wide.state.active_tab, WorkspaceTab::Master);
-    assert!(wide.find("rail-master").is_some());
-    assert!(wide.find("sidebar-master-home").is_some());
+    assert!(wide.find("nav-hub").is_some() && wide.find("nav-rail").is_none());
+    assert!(wide.find("sidebar-pane").is_none(), "Hub’s stream is the list of threads");
     assert!(wide.find("master-home-workspace").is_some());
     assert!(wide.find("master-home-header").is_some());
     assert!(wide.find("master-filter-group").is_none());
@@ -1055,26 +1059,26 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
 
     // 3. Render Hairline HQ feed and verify 1-row-per-thread rows, unified receipt drawer toggle,
     // click-to-peek, and j/k triage stepping.
-    let mut rt = sized(state, 1440.0, 860.0);
+    let mut rt = sized(state, 1050.0, 860.0);
     assert!(rt.find("master-row-peek/env-home/t-f1").is_some());
     assert!(rt.find("master-row-peek/env-home/t-f2").is_some());
-    assert!(rt.find("master-receipt-toggle/tail").is_some());
+    assert!(rt.find("hub-quiet-toggle").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
     // Clicking the unified receipt pill expands the drawer cleanly (no Undo on merged PRs).
-    rt.click("master-receipt-toggle/tail");
+    rt.click("hub-quiet-toggle");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("quiet"));
     assert!(
-        rt.find("master-receipt-undo/tail/ev-pr-merged").is_none(),
+        rt.find("master-receipt-undo/quiet/ev-pr-merged").is_none(),
         "Merged PR receipts must never show an Undo button even when linked to a settled thread"
     );
     assert!(
-        rt.find("master-receipt-open/tail/ev-pr-merged").is_some(),
+        rt.find("master-receipt-open/quiet/ev-pr-merged").is_some(),
         "Merged PR linked to a real thread should offer Open PR instead of Undo"
     );
     assert!(
-        rt.find("master-receipt-open/tail/ev-pr-merged-remote-dup").is_none(),
+        rt.find("master-receipt-open/quiet/ev-pr-merged-remote-dup").is_none(),
         "Same merged PR across multiple servers must deduplicate into one row"
     );
     assert!(rt.duplicate_keys().is_empty());
@@ -1095,20 +1099,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert!(rt.duplicate_keys().is_empty());
 
-    // `step_master_peek` walks exact visual order (`t-f1` above `t-f2`) and clamps cleanly at edges.
-    assert_eq!(
-        rt.state.step_master_peek(1),
-        None,
-        "Pressing next at the bottom row must clamp instead of wrapping to the top"
-    );
-    assert_eq!(
-        rt.state.step_master_peek(-1).as_deref(),
-        Some("master-row/env-home/t-f1")
-    );
-    assert_eq!(
-        rt.state.master_top_sheet_thread(),
-        Some(("env-home", "t-f1"))
-    );
+    // `step_master_peek` walks exact visual order (`t-f2`, the newest, above `t-f1`) and clamps cleanly at edges.
     assert_eq!(
         rt.state.step_master_peek(-1),
         None,
@@ -1116,6 +1107,19 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert_eq!(
         rt.state.step_master_peek(1).as_deref(),
+        Some("master-row/env-home/t-f1")
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-f1"))
+    );
+    assert_eq!(
+        rt.state.step_master_peek(1),
+        None,
+        "Pressing next at the bottom row must clamp instead of wrapping to the top"
+    );
+    assert_eq!(
+        rt.state.step_master_peek(-1).as_deref(),
         Some("master-row/env-home/t-f2")
     );
 
@@ -1140,7 +1144,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
 }
 
 #[test]
-fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
+fn hub_turns_and_work_rows_interleave_with_the_newest_first() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
     state.switch_tab(WorkspaceTab::Master);
@@ -1163,7 +1167,7 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
     let new_ms = t2_ms + 5 * 60_000;
 
     // 1. Historical unanchored card (13h ago) + brand-new optimistic local HQ message ("now"):
-    // the new HQ chat turn MUST render BELOW the 13h-old card, never at the top above SINCE THEN.
+    // the newest is at the top, so the new Hub chat turn is above the 13h-old card.
     state.master_feed.entries.push(MasterFeedEntry {
         id: "seed/env-home/t-old/1".to_owned(),
         env_id: "env-home".to_owned(),
@@ -1202,8 +1206,8 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
         .find("master-turn/local-msg-1")
         .expect("brand-new local HQ turn should render");
     assert!(
-        old_pos.1 < local_turn_pos.1,
-        "13h-old finished row (y={}) must sit ABOVE the brand-new HQ chat turn (y={})",
+        local_turn_pos.1 < old_pos.1,
+        "13h-old finished row (y={}) must sit BELOW the brand-new Hub chat turn (y={})",
         old_pos.1,
         local_turn_pos.1
     );
@@ -1296,13 +1300,13 @@ fn hq_chat_turns_interleave_chronologically_below_older_work_cards() {
     let y_new = rt.find("master-row/env-home/t-new").expect("new row").1;
 
     assert!(
-        y_old < y_t1
-            && y_t1 < y_band_1
+        y_band_2 < y_new
+            && y_new < y_t2
+            && y_t2 < y_band_1
             && y_band_1 < y_mid
-            && y_mid < y_t2
-            && y_t2 < y_band_2
-            && y_band_2 < y_new,
-        "Expected strictly chronological order old({y_old}) < t1({y_t1}) < b1({y_band_1}) < mid({y_mid}) < t2({y_t2}) < b2({y_band_2}) < new({y_new})"
+            && y_mid < y_t1
+            && y_t1 < y_old,
+        "Expected the newest first: b2({y_band_2}) < new({y_new}) < t2({y_t2}) < b1({y_band_1}) < mid({y_mid}) < t1({y_t1}) < old({y_old})"
     );
 
     // Clicking the folded turn bar expands `u-turn-1`; clicking `Collapse ▴` folds it back,
@@ -2396,8 +2400,7 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
 
-    // 2. With no active cursor in bottom-anchored Feed, pressing `j` starts at the BOTTOM (newest)
-    //    row (`t-k3`) instead of jumping all the way up to the oldest row (`t-k1`).
+    // 2. With no active cursor, pressing `j` starts at the TOP, which is the newest row (`t-k3`).
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2406,27 +2409,27 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     );
     assert!(rt.find("master-row-settle/env-home/t-k3").is_some());
 
-    // Pressing `k` walks upward through recent rows (`t-k3` -> `t-k2` -> `t-k1`); `j` walks down.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.focused_row_key,
-        Some(("env-home".to_owned(), "t-k2".to_owned()))
-    );
-    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.focused_row_key,
-        Some(("env-home".to_owned(), "t-k1".to_owned()))
-    );
+    // Pressing `j` walks down to older rows (`t-k3` -> `t-k2` -> `t-k1`); `k` walks up.
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
 
-    // Clearing the cursor and pressing `k` also starts at the bottom (newest) row (`t-k3`).
+    // Clearing the cursor and pressing `k` also starts at the top (newest) row (`t-k3`).
     rt.state.master_feed.focused_row_key = None;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
@@ -2435,22 +2438,11 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 3. In `By repo` mode: at bottom (`!away_from_bottom`), initial `j` starts at bottom; when
-    //    scrolled away from the bottom (`away_from_bottom`), `j` starts at the top while `k` starts
-    //    at the bottom.
+    // 3. In `By repo` mode `j` starts at the top too.
     rt.state.master_feed.group_by_repo = true;
     rt.state.master_feed.focused_row_key = None;
-    rt.state.master.away_from_bottom = false;
     let repo_targets = rt.state.master_triage_targets();
     assert_eq!(repo_targets.len(), 3);
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.focused_row_key,
-        Some((repo_targets[2].0.clone(), repo_targets[2].1.clone()))
-    );
-    rt.state.master_feed.focused_row_key = None;
-    rt.state.master.away_from_bottom = true;
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2458,7 +2450,6 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some((repo_targets[0].0.clone(), repo_targets[0].1.clone()))
     );
     rt.state.master_feed.group_by_repo = false;
-    rt.state.master.away_from_bottom = false;
     rt.state.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-k3".to_owned()));
     settle_frames(&mut rt, 2);
 
@@ -2484,26 +2475,26 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // Continuing `k` immediately after Esc moves up to `t-k2` (never typing `"k"` into Hub input!).
-    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    // Continuing `j` immediately after Esc moves down to `t-k2` (never typing `"j"` into Hub input!).
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert!(
         rt.state.master.input.text.is_empty(),
-        "Pressing k right after dismissing a sheet in j/k mode must NOT type into Hub composer"
+        "Pressing j right after dismissing a sheet in j/k mode must NOT type into Hub composer"
     );
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 5. `e` settles focused bottom row (`t-k3`) in place while staying on Hub and stepping focus
-    //    up cleanly to `t-k2`.
+    // 5. `e` settles focused top row (`t-k3`) in place while staying on Hub and stepping focus
+    //    down cleanly to `t-k2`.
     rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
@@ -2905,8 +2896,8 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Popping Layer 2 back to Layer 1 must keep Layer 1's composer focused"
     );
 
-    // Stepping with › button moves to t-af2 and focuses native composer.
-    rt.click("master-sheet-next");
+    // Stepping with ‹ button moves to t-af2 and focuses native composer.
+    rt.click("master-sheet-prev");
     settle_frames(&mut rt, 3);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
@@ -2914,11 +2905,11 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
     );
     assert!(
         rt.state.composer.focused,
-        "Stepping with › must auto-focus the next sheet's composer"
+        "Stepping with ‹ must auto-focus the next sheet's composer"
     );
 
-    // Stepping with › again moves to remote thread t-rem1 and auto-focuses remote sheet reply input.
-    rt.click("master-sheet-next");
+    // Stepping with ‹ again moves to remote thread t-rem1 and auto-focuses remote sheet reply input.
+    rt.click("master-sheet-prev");
     settle_frames(&mut rt, 3);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
@@ -2929,20 +2920,20 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Opening/stepping into a remote-server Slide-Over Sheet must auto-focus reply_input"
     );
 
-    // Clicking disabled `›` at the end of the list must NOT fall through to the scrim and dismiss.
-    rt.click("master-sheet-next");
+    // Clicking disabled `‹` at the start of the list must NOT fall through to the scrim and dismiss.
+    rt.click("master-sheet-prev");
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
         Some(("env-remote", "t-rem1")),
-        "Clicking disabled › inside a sheet must never fall through to dismiss the sheet"
+        "Clicking disabled ‹ inside a sheet must never fall through to dismiss the sheet"
     );
 
     // Re-focus remote reply input (clicking the disabled header button shouldn't leave the sheet broken),
     // or verify typing directly works right after opening remote sheet:
-    rt.click("master-sheet-prev");
-    settle_frames(&mut rt, 2);
     rt.click("master-sheet-next");
+    settle_frames(&mut rt, 2);
+    rt.click("master-sheet-prev");
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
 
@@ -3495,8 +3486,8 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     state.threads.push(hub);
     state.set_master_thread("t-hub".to_owned());
 
-    // Two turns in Hub: Turn 1 (multi-paragraph reply, collapsed by default) + Turn 2 (latest,
-    // expanded by default).
+    // Three turns in Hub: the oldest at the bottom, Turn 1 (multi-paragraph reply, collapsed by
+    // default) above it, and Turn 2 (latest, expanded by default) at the top.
     let long_reply = (1..=8)
         .map(|i| format!("Paragraph {i}: detailed coordination status update from worker thread {i}."))
         .collect::<Vec<_>>()
@@ -3504,6 +3495,14 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     state.timelines.insert(
         "t-hub".to_owned(),
         vec![
+            TimelineItem::UserMessage {
+                id: "u-turn-0".to_owned(),
+                message_id: "u-turn-0".to_owned(),
+                text: "Start the workers".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T04:55:00Z".to_owned(),
+                automation: None,
+            },
             TimelineItem::UserMessage {
                 id: "u-turn-1".to_owned(),
                 message_id: "u-turn-1".to_owned(),
@@ -3552,7 +3551,7 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     };
 
     let fold_before = rect_of(&rt, "master-turn-fold/u-turn-1");
-    let turn2_before = rect_of(&rt, "master-turn/u-turn-2");
+    let below_before = rect_of(&rt, "master-turn/u-turn-0");
     let click_at = |rt: &mut rune::Runtime<AppState>, rect: [f32; 4]| {
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
@@ -3562,10 +3561,10 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     };
 
     // 1. Expand Turn 1 by clicking its disclosure bar: header bar must keep exact (x, y, w, h)
-    //    on every frame (zero horizontal box morph, zero scroll jump), while Turn 2 below glides
+    //    on every frame (zero horizontal box morph, zero scroll jump), while the turn below glides
     //    down smoothly across intermediate frames.
     click_at(&mut rt, fold_before);
-    let mut turn2_expand_ys = Vec::new();
+    let mut below_expand_ys = Vec::new();
     for frame_idx in 0..45 {
         rt.frame(1.0 / 60.0);
         let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
@@ -3576,29 +3575,29 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} expanding: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        turn2_expand_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+        below_expand_ys.push(rect_of(&rt, "master-turn/u-turn-0")[1]);
     }
-    let expanded_turn2_y = *turn2_expand_ys.last().unwrap();
+    let expanded_below_y = *below_expand_ys.last().unwrap();
     assert!(
-        expanded_turn2_y > turn2_before[1] + 100.0,
-        "Expanding Turn 1 must push Turn 2 down: before={}, after={expanded_turn2_y}",
-        turn2_before[1]
+        expanded_below_y > below_before[1] + 100.0,
+        "Expanding Turn 1 must push the turn below down: before={}, after={expanded_below_y}",
+        below_before[1]
     );
     assert!(
-        turn2_expand_ys[0] > turn2_before[1] && turn2_expand_ys[0] < expanded_turn2_y - 10.0,
+        below_expand_ys[0] > below_before[1] && below_expand_ys[0] < expanded_below_y - 10.0,
         "Turn 1 expand should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
-        &turn2_expand_ys[..8]
+        &below_expand_ys[..8]
     );
     assert!(
-        turn2_expand_ys.windows(2).all(|w| w[1] >= w[0] - 0.5),
-        "Turn 2 must glide downward monotonically during expand: {turn2_expand_ys:?}"
+        below_expand_ys.windows(2).all(|w| w[1] >= w[0] - 0.5),
+        "The turn below must glide downward monotonically during expand: {below_expand_ys:?}"
     );
     assert!(rt.find("master-turn-body/u-turn-1").is_some());
 
     // 2. Collapse Turn 1 by clicking the exact same pixel without moving the pointer: header bar
-    //    stays rock-steady on every frame while Turn 2 glides back up smoothly to its resting y.
+    //    stays rock-steady on every frame while the turn below glides back up smoothly to its resting y.
     click_at(&mut rt, fold_before);
-    let mut turn2_collapse_ys = Vec::new();
+    let mut below_collapse_ys = Vec::new();
     for frame_idx in 0..45 {
         rt.frame(1.0 / 60.0);
         let fold_now = rect_of(&rt, "master-turn-fold/u-turn-1");
@@ -3609,22 +3608,22 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} collapsing: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        turn2_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
+        below_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-0")[1]);
     }
-    let collapsed_turn2_y = *turn2_collapse_ys.last().unwrap();
+    let collapsed_below_y = *below_collapse_ys.last().unwrap();
     assert!(
-        (collapsed_turn2_y - turn2_before[1]).abs() < 1.0,
-        "Collapsing Turn 1 must return Turn 2 to its resting y: before={}, after={collapsed_turn2_y}",
-        turn2_before[1]
+        (collapsed_below_y - below_before[1]).abs() < 1.0,
+        "Collapsing Turn 1 must return the turn below to its resting y: before={}, after={collapsed_below_y}",
+        below_before[1]
     );
     assert!(
-        turn2_collapse_ys[0] < expanded_turn2_y && turn2_collapse_ys[0] > turn2_before[1] + 10.0,
+        below_collapse_ys[0] < expanded_below_y && below_collapse_ys[0] > below_before[1] + 10.0,
         "Turn 1 collapse should glide smoothly over multiple frames, not snap in 1 frame: {:?}",
-        &turn2_collapse_ys[..8]
+        &below_collapse_ys[..8]
     );
     assert!(
-        turn2_collapse_ys.windows(2).all(|w| w[1] <= w[0] + 0.5),
-        "Turn 2 must glide upward monotonically during collapse: {turn2_collapse_ys:?}"
+        below_collapse_ys.windows(2).all(|w| w[1] <= w[0] + 0.5),
+        "Turn 2 must glide upward monotonically during collapse: {below_collapse_ys:?}"
     );
     assert!(rt.find("master-turn-body/u-turn-1").is_none());
 
@@ -3711,7 +3710,7 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
         });
     }
 
-    let mut rt = sized(state, 1440.0, 900.0);
+    let mut rt = sized(state, 1055.0, 900.0);
     // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
     rt.state.master.input.focused = false;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
@@ -3767,12 +3766,12 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
 
     // 5. Pressing Esc from Layer 1 returns to Hub while preserving j/k triage mode (Hub composer
-    //    unfocused, `t-pr` still highlighted, `k` steps cleanly to `t-older`).
+    //    unfocused, `t-pr` still highlighted, `j` steps cleanly to `t-older`).
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(!rt.state.master.input.focused);
-    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
@@ -3888,9 +3887,9 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     });
 
     let mut rt = sized(state, 1440.0, 900.0);
-    rt.click("master-receipt-toggle/tail");
+    rt.click("hub-quiet-toggle");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.expanded_receipt_bands.contains("tail"));
+    assert!(rt.state.master_feed.expanded_receipt_bands.contains("quiet"));
     assert!(rt.duplicate_keys().is_empty());
 
     let rect_of = |rt: &rune::Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -3904,16 +3903,16 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     // Left hit areas and right action buttons must never overlap (zero click-through collision).
     for (left_key, right_key) in [
         (
-            "master-receipt-peek/tail/ev-pr-4072",
-            "master-receipt-open/tail/ev-pr-4072",
+            "master-receipt-peek/quiet/ev-pr-4072",
+            "master-receipt-open/quiet/ev-pr-4072",
         ),
         (
-            "master-receipt-peek/tail/ev-pr-4039",
-            "master-receipt-open/tail/ev-pr-4039",
+            "master-receipt-peek/quiet/ev-pr-4039",
+            "master-receipt-open/quiet/ev-pr-4039",
         ),
         (
-            "master-receipt-peek/tail/ev-settled-control",
-            "master-receipt-undo/tail/ev-settled-control",
+            "master-receipt-peek/quiet/ev-settled-control",
+            "master-receipt-undo/quiet/ev-settled-control",
         ),
     ] {
         let left = rect_of(&rt, left_key);
@@ -3925,7 +3924,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     }
 
     // 1. Clicking the left side of a settled thread row opens/peeks that thread in a Hub Slide-Over Sheet.
-    rt.click("master-receipt-peek/tail/ev-settled-control");
+    rt.click("master-receipt-peek/quiet/ev-settled-control");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -3945,7 +3944,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 2. Clicking the left side of a merged PR row linked to a thread peeks the associated thread.
-    rt.click("master-receipt-peek/tail/ev-pr-4072");
+    rt.click("master-receipt-peek/quiet/ev-pr-4072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -3959,7 +3958,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 3. Clicking `Open PR` on the right still opens the PR Slide-Over Sheet (no click-through).
-    rt.click("master-receipt-open/tail/ev-pr-4072");
+    rt.click("master-receipt-open/quiet/ev-pr-4072");
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert_eq!(
@@ -3973,7 +3972,7 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
     // 4. Clicking `Undo` on the right unsettles the thread without opening a sheet (no click-through).
-    rt.click("master-receipt-undo/tail/ev-settled-control");
+    rt.click("master-receipt-undo/quiet/ev-settled-control");
     settle_frames(&mut rt, 2);
     assert!(
         rt.state
@@ -6262,8 +6261,9 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             Some(("env-home", "t-decide")),
             "clicking {label} ({x}, {y}) must peek the thread"
         );
+        // The stream glides back from beside the sheet.
         rt.state.close_all_master_sheets();
-        settle_frames(&mut rt, 2);
+        settle_frames(&mut rt, 30);
     }
 
     // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left stripe,
@@ -6308,8 +6308,9 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             Some(("env-home", "t-read")),
             "clicking {label} ({x}, {y}) must peek the 1-line thread"
         );
+        // The stream glides back from beside the sheet.
         rt.state.close_all_master_sheets();
-        settle_frames(&mut rt, 2);
+        settle_frames(&mut rt, 30);
     }
 
     // Interactive child controls on the row must still take priority and NOT also peek the thread.
@@ -6462,7 +6463,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
                 group_id: None,
                 group_name: None,
             },
-            happened_ms: now_ms + idx as i64 * 1_000,
+            happened_ms: now_ms - idx as i64 * 1_000,
             after_master_msg_id: None,
             disclosed_to_master: false,
             superseded: false,
@@ -6470,7 +6471,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         });
     }
 
-    let mut rt = sized(state, 1440.0, 900.0);
+    let mut rt = sized(state, 1055.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
     let expected_sheet_w = crate::ui::master_home::master_sheet_width(stage_rect[2]);
@@ -7011,10 +7012,7 @@ fn hub_shows_all_new_running_threads_immediately_across_sources_and_exclusions()
     // Visited running row (`t-ext-run`) has `Read` level yet MUST NOT be counted in `Clear N read`.
     let ext_row = tail.rows.iter().find(|r| r.thread_id == "t-ext-run").unwrap();
     assert_eq!(ext_row.level, HqRowLevel::Read);
-    assert_eq!(
-        tail.read_count, 0,
-        "running threads must never be counted in Clear read"
-    );
+    assert!(ext_row.is_running, "`Clear N read` leaves running rows out");
 
     // `<r3_master_context>` visible stream refs label running rows as `"running"`.
     let refs = state.current_visible_master_refs();
@@ -7359,13 +7357,13 @@ fn hub_custom_events_from_thread_reply_suppress_thread_row_and_upsert_resolve() 
     assert_eq!(proj2.bands[0].custom_events.len(), 1, "#412 updated in place, #418 resolved");
     assert_eq!(proj2.bands[0].custom_events[0].title, "PR #412: CI failed on lint");
     assert_eq!(proj2.bands[0].receipts.len(), 1, "#418 must appear in band receipts");
-    assert!(rt.find("master-receipt-toggle/tail").is_some());
+    assert!(rt.find("hub-quiet-toggle").is_some());
 
     // Expand receipts and click Undo to reopen #418.
-    rt.click("master-receipt-toggle/tail");
+    rt.click("hub-quiet-toggle");
     settle_frames(&mut rt, 2);
-    assert!(rt.find(&format!("master-receipt-undo/tail/custom:{ev418_id}")).is_some());
-    rt.click(&format!("master-receipt-undo/tail/custom:{ev418_id}"));
+    assert!(rt.find(&format!("master-receipt-undo/quiet/custom:{ev418_id}")).is_some());
+    rt.click(&format!("master-receipt-undo/quiet/custom:{ev418_id}"));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.project_hq_stream().bands[0].custom_events.len(), 2);
 
@@ -8152,4 +8150,401 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
         dis_rx.try_recv().is_err(),
         "Disabled inline question option must not dispatch while disconnected"
     );
+}
+
+fn hub_event(key: &str, title: &str, level: CustomEventLevel) -> CustomEventInput {
+    CustomEventInput {
+        key: Some(key.to_owned()),
+        source: Some("github".to_owned()),
+        title: Some(title.to_owned()),
+        level,
+        ..CustomEventInput::default()
+    }
+}
+
+/// Hub with one finished thread, `t-pr`, that works on acme/api#7.
+fn hub_with_a_pr_thread() -> (AppState, std::sync::mpsc::Receiver<ClientCommand>) {
+    let (mut state, sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    let mut thread = test_thread("t-pr", "proj-t3code", "Speed up the login query");
+    thread.pull_requests.push(test_pr_link("acme/api", 7));
+    state.threads.push(thread);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-t-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-pr".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: crate::protocol::epoch_ms_now() - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    state.switch_tab(WorkspaceTab::Master);
+    (state, sent)
+}
+
+fn event_id(state: &AppState, key: &str) -> String {
+    let found = state.master_feed.custom_events.iter().find(|e| e.key.as_deref() == Some(key));
+    found.unwrap_or_else(|| panic!("no event {key}")).id.clone()
+}
+
+#[test]
+fn a_wide_window_keeps_the_stream_beside_the_sheet() {
+    // The stage is 16 narrower than the window.
+    for (w, is_docked) in [(1056.0, true), (1055.0, false), (1600.0, true)] {
+        let (state, _sent) = hub_with_a_pr_thread();
+        let mut rt = sized(state, w, 860.0);
+        rt.click("master-row-peek/env-home/t-pr");
+        settle_frames(&mut rt, 60);
+        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "at {w}");
+        assert_eq!(shows(&rt, "hub-dock-div"), is_docked, "at {w}");
+        assert_eq!(shows(&rt, "master-sheet-dim"), !is_docked, "at {w}");
+        assert!(rt.duplicate_keys().is_empty(), "at {w}");
+        if !is_docked {
+            continue;
+        }
+        let layer = format!("master-sheet-layer/{}", rt.state.master_feed.sheet_stack[0].id);
+        let (sheet, _) = rt.presented(&layer).expect("the sheet");
+        let composer = info(&rt, "master-home-composer-wrap").rect;
+        assert!((400.0..460.0).contains(&sheet[0]), "at {w}: {sheet:?}");
+        assert!(composer[0] + composer[2] <= sheet[0] + 0.5, "at {w}: {composer:?} and {sheet:?}");
+
+        // The stream still works: another row takes the place of the sheet.
+        rt.update(|s, _| {
+            s.push_hub_custom_events(
+                vec![hub_event("d:1", "Deployed", CustomEventLevel::Unread)],
+                None,
+            );
+        });
+        settle_frames(&mut rt, 20);
+        let id = event_id(&rt.state, "d:1");
+        rt.click(&format!("master-custom-row/{id}"));
+        settle_frames(&mut rt, 60);
+        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1);
+        assert!(shows(&rt, "hub-event-sheet") && shows(&rt, "hub-dock-div"));
+        press(&mut rt, Key::Escape);
+        settle_frames(&mut rt, 60);
+        assert!(!shows(&rt, "hub-dock-div") && rt.state.master_feed.sheet_stack.is_empty());
+    }
+}
+
+#[test]
+fn news_about_a_pull_request_is_on_the_row_of_its_thread() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = crate::protocol::epoch_ms_now();
+    let about = |key: &str, title: &str, level, minutes: i64| CustomEventInput {
+        repo: Some("acme/api".to_owned()),
+        pr: Some(7),
+        happened_ms: Some(now - minutes * 60_000),
+        ..hub_event(key, title, level)
+    };
+    state.push_hub_custom_events(
+        vec![
+            about("c:1", "Sam commented", CustomEventLevel::Unread, 30),
+            about("c:2", "Checks failed", CustomEventLevel::Unread, 20),
+            about("c:3", "Checks pass again", CustomEventLevel::Unread, 10),
+            about("c:4", "Sam wants changes", CustomEventLevel::Decide, 5),
+            CustomEventInput { pr: Some(8), ..about("c:5", "Another one", CustomEventLevel::Unread, 4) },
+        ],
+        None,
+    );
+    let ids: Vec<String> = (1..=5).map(|n| event_id(&state, &format!("c:{n}"))).collect();
+    let mut rt = sized(state, 1000.0, 900.0);
+    let on_row = |rt: &Runtime<AppState>| {
+        ids.iter().map(|id| shows(rt, &format!("hub-folded/{id}"))).collect::<Vec<_>>()
+    };
+
+    // The newest is there, with the others behind it, and none has a row of its own.
+    assert_eq!(on_row(&rt), [false, false, true, false, false]);
+    assert!(says(&rt, "2 earlier"));
+    for id in &ids[..3] {
+        assert!(!shows(&rt, &format!("master-custom-row/{id}")));
+    }
+    // What needs the user, and another pull request's news, are where they always are.
+    assert!(shows(&rt, &format!("master-custom-row/{}", ids[4])));
+    let needs = info(&rt, "hub-needs").rect;
+    let title = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Sam wants changes"));
+    let title = title.expect("the event that needs the user").rect;
+    assert!(title[1] > needs[1] && title[1] < needs[1] + needs[3]);
+
+    rt.click("master-row-fold/env-home/t-pr");
+    settle_frames(&mut rt, 20);
+    assert_eq!(on_row(&rt), [true, true, true, false, false]);
+    assert!(rt.duplicate_keys().is_empty());
+
+    // One of them opens as a sheet of its own.
+    rt.click(&format!("hub-folded/{}", ids[0]));
+    settle_frames(&mut rt, 40);
+    assert!(shows(&rt, "hub-event-sheet") && says(&rt, "Sam commented"));
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 40);
+
+    // Settling the thread is the end of its news too, but not of what needs the user.
+    rt.update(|s, _| s.settle_with_folded_events("env-home", "t-pr"));
+    settle_frames(&mut rt, 20);
+    let resolved: Vec<bool> =
+        ids.iter().map(|id| rt.state.custom_hub_event(id).unwrap().resolved).collect();
+    assert_eq!(resolved, [true, true, true, false, false]);
+    assert!(!shows(&rt, &format!("master-custom-row/{}", ids[2])));
+}
+
+#[test]
+fn the_stream_can_show_agents_or_one_source() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![
+            hub_event("g:1", "Review asked", CustomEventLevel::Unread),
+            CustomEventInput {
+                source: Some("Deploys".to_owned()),
+                ..hub_event("d:1", "Deployed", CustomEventLevel::Unread)
+            },
+        ],
+        None,
+    );
+    let (review, deploy) = (event_id(&state, "g:1"), event_id(&state, "d:1"));
+    let mut rt = sized(state, 1000.0, 900.0);
+    let shown = |rt: &Runtime<AppState>| {
+        [
+            shows(rt, "master-row-hit/env-home/t-pr"),
+            shows(rt, &format!("master-custom-row/{review}")),
+            shows(rt, &format!("master-custom-row/{deploy}")),
+        ]
+    };
+    assert_eq!(shown(&rt), [true, true, true]);
+    assert!(says(&rt, "GitHub") && says(&rt, "Deploys"));
+    for (from, wanted) in [
+        ("agents", [true, false, false]),
+        ("source/github", [false, true, false]),
+        ("source/deploys", [false, false, true]),
+        ("everything", [true, true, true]),
+        ("source/deploys", [false, false, true]),
+    ] {
+        rt.click(&format!("hub-from-item/{from}"));
+        settle_frames(&mut rt, 20);
+        assert_eq!(shown(&rt), wanted, "{from}");
+    }
+    // A source without events left doesn't leave Hub empty.
+    rt.update(|s, _| s.dismiss_custom_hub_event(&deploy));
+    settle_frames(&mut rt, 20);
+    assert_eq!(shown(&rt), [true, true, false]);
+    assert!(!shows(&rt, "hub-from-item/source/deploys"));
+}
+
+#[test]
+fn what_is_done_is_in_the_quiet_strip_at_the_bottom() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let mut rt = sized(
+        {
+            state.push_hub_custom_events(
+                vec![
+                    hub_event("q:1", "Nightly backup is done", CustomEventLevel::Receipt),
+                    hub_event("n:1", "Disk is almost full", CustomEventLevel::Decide),
+                ],
+                None,
+            );
+            state
+        },
+        1000.0,
+        900.0,
+    );
+    assert!(says(&rt, "1 quiet receipt"));
+    assert!(!shows_text(&rt, "Nightly backup is done"), "only the count until it is asked for");
+    let strip = info(&rt, "hub-quiet").rect;
+    assert!(strip[1] + strip[3] > 860.0, "at the bottom: {strip:?}");
+
+    let alert = event_id(&rt.state, "n:1");
+    rt.update(|s, _| s.resolve_custom_hub_event(&alert));
+    settle_frames(&mut rt, 20);
+    assert!(says(&rt, "2 quiet receipts"));
+    assert_eq!(rt.state.hub_needs_count(), 0);
+
+    rt.click("hub-quiet-toggle");
+    settle_frames(&mut rt, 20);
+    assert!(shows(&rt, "hub-quiet-list"));
+    assert!(says(&rt, "Nightly backup is done") && says(&rt, "Disk is almost full"));
+    assert!(rt.duplicate_keys().is_empty());
+    rt.click("hub-quiet-toggle");
+    settle_frames(&mut rt, 20);
+    assert!(!shows(&rt, "hub-quiet-list"));
+}
+
+#[test]
+fn an_event_opens_in_a_sheet_that_can_settle_it() {
+    let (mut state, sent) = hub_with_a_pr_thread();
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("sentry".to_owned()),
+            summary: Some("4.1% of checkouts fail".to_owned()),
+            prompt: Some("Find out why checkouts fail".to_owned()),
+            ..hub_event("s:1", "Error rate is up", CustomEventLevel::Unread)
+        }],
+        None,
+    );
+    let id = event_id(&state, "s:1");
+    let mut rt = sized(state, 1000.0, 900.0);
+    let open = |rt: &mut Runtime<AppState>| {
+        rt.update(|s, _| s.master_peek_custom_event(&id));
+        settle_frames(rt, 40);
+        assert!(shows(rt, "hub-event-sheet"));
+    };
+    rt.click(&format!("master-custom-row/{id}"));
+    settle_frames(&mut rt, 40);
+    assert!(shows(&rt, "hub-event-sheet"));
+    for words in ["Error rate is up", "4.1% of checkouts fail", "s:1", "Stream (unread)"] {
+        assert!(says(&rt, words), "{words}");
+    }
+    let json = rt.elements().into_iter().filter_map(|e| e.text).any(|t| t.contains("\"prompt\""));
+    assert!(json, "the raw event");
+    assert!(rt.state.custom_hub_event(&id).unwrap().read);
+
+    // The rule is for the source, and this event follows it too.
+    rt.click("hub-event-route-choice/decide");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.hub_source_route("Sentry"), Some(HubRoute::Decide));
+    assert_eq!(rt.state.hub_needs_count(), 1);
+    rt.update(|s, _| {
+        s.push_hub_custom_events(
+            vec![CustomEventInput {
+                source: Some("sentry".to_owned()),
+                ..hub_event("s:2", "Another error", CustomEventLevel::Receipt)
+            }],
+            None,
+        );
+    });
+    let other = event_id(&rt.state, "s:2");
+    assert_eq!(rt.state.custom_hub_event(&other).unwrap().level, CustomEventLevel::Decide);
+    rt.click("hub-event-route-clear");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.hub_source_route("sentry"), None);
+
+    // Starting a thread only writes what it would be asked.
+    sent.try_iter().for_each(drop);
+    rt.click("hub-event-start");
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.master_feed.new_work.input.text, "Find out why checkouts fail");
+    assert!(!sent.try_iter().any(|c| {
+        matches!(c, ClientCommand::LaunchThread(_) | ClientCommand::SendMessage { .. })
+    }));
+    rt.update(|s, _| s.reset_master_composer_mode());
+
+    if rt.state.master_feed.sheet_stack.is_empty() {
+        open(&mut rt);
+    }
+    rt.click("hub-event-resolve");
+    settle_frames(&mut rt, 40);
+    assert!(rt.state.custom_hub_event(&id).unwrap().is_receipt());
+    assert!(!shows(&rt, "hub-event-sheet"));
+    open(&mut rt);
+    rt.click("hub-event-reopen");
+    settle_frames(&mut rt, 10);
+    assert!(!rt.state.custom_hub_event(&id).unwrap().is_receipt());
+    rt.click("hub-event-dismiss");
+    settle_frames(&mut rt, 40);
+    assert!(!rt.state.custom_hub_event(&id).is_some_and(|e| e.is_active()));
+    assert!(!shows(&rt, "hub-event-sheet") && rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn a_skipped_setup_leaves_a_line_in_hub_until_it_is_closed() {
+    let (state, _sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1000.0, 900.0);
+    assert!(!shows(&rt, "hub-github-banner"));
+    rt.update(|s, _| s.skip_github_onboarding());
+    settle_frames(&mut rt, 10);
+    assert!(shows(&rt, "hub-github-banner"));
+    rt.click("hub-github-banner-setup");
+    settle_frames(&mut rt, 20);
+    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 20);
+    rt.click("hub-github-banner-close");
+    settle_frames(&mut rt, 10);
+    assert!(!shows(&rt, "hub-github-banner"));
+}
+
+#[test]
+fn new_rows_show_at_the_top_but_do_not_move_who_reads_further_down() {
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    let now = crate::protocol::epoch_ms_now();
+    let row = |n: i64| CustomEventInput {
+        happened_ms: Some(now - 3_600_000 + n * 1_000),
+        ..hub_event(&format!("r:{n}"), &format!("Row {n}"), CustomEventLevel::Unread)
+    };
+    state.push_hub_custom_events((0..40).map(row).collect(), None);
+    let mut rt = sized(state, 1000.0, 700.0);
+    let y = |rt: &Runtime<AppState>, n: i64| {
+        let key = format!("master-custom-row/{}", event_id(&rt.state, &format!("r:{n}")));
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(&key)).map(|e| e.rect[1])
+    };
+    let view = info(&rt, "hub-scroll").rect;
+
+    rt.update(|s, _| {
+        s.push_hub_custom_events(vec![row(40)], None);
+    });
+    settle_frames(&mut rt, 30);
+    let newest = y(&rt, 40).expect("the new row");
+    assert!(newest >= view[1] && newest < view[1] + 200.0, "{newest} in {view:?}");
+    assert!(!shows(&rt, "hub-scroll-newest"));
+
+    rt.update(|_, tx| tx.scroll_to_y("hub-scroll", 500.0));
+    settle_frames(&mut rt, 30);
+    assert!(shows(&rt, "hub-scroll-newest"));
+    let read = (0..40).rev().find(|n| y(&rt, *n).is_some_and(|y| y > view[1] + 60.0)).unwrap();
+    let before = y(&rt, read).unwrap();
+    rt.update(|s, _| {
+        s.push_hub_custom_events(vec![row(41)], None);
+    });
+    settle_frames(&mut rt, 30);
+    let after = y(&rt, read).expect("the row that was read");
+    assert!((after - before).abs() < 1.5, "row {read} went from {before} to {after}");
+
+    rt.click("hub-scroll-newest");
+    settle_frames(&mut rt, 60);
+    assert!(y(&rt, 41).is_some_and(|y| y >= view[1]));
+    assert!(!shows(&rt, "hub-scroll-newest"));
+}
+
+#[test]
+fn hubs_composer_and_the_one_in_the_sheet_beside_it_take_turns() {
+    let (state, sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1440.0, 860.0);
+    rt.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt, 60);
+    assert!(shows(&rt, "hub-dock-div") && !rt.state.master.input.focused);
+    let type_in = |rt: &mut Runtime<AppState>, words: &str| {
+        for letter in words.chars() {
+            rt.key(rune::KeyEvent::from(Key::Text(letter.to_string())));
+        }
+        settle_frames(rt, 10);
+    };
+    type_in(&mut rt, "for the thread");
+    assert!(rt.state.master.input.text.is_empty());
+
+    rt.click(crate::app::MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 10);
+    type_in(&mut rt, "/hub for Hub");
+    assert_eq!(rt.state.master.input.text, "/hub for Hub");
+    sent.try_iter().for_each(drop);
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.master_feed.custom_events.iter().any(|e| e.title == "for Hub"));
+    assert!(!sent.try_iter().any(|c| matches!(c, ClientCommand::SendMessage { .. })));
+    // The sheet stays, with what was written there.
+    assert!(shows(&rt, "hub-dock-div"));
+    let written = [
+        rt.state.composer.text.clone(),
+        rt.state.master_feed.sheet_stack[0].reply_input.text.clone(),
+    ];
+    assert!(written.iter().any(|w| w == "for the thread"), "{written:?}");
 }

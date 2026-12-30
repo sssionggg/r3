@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use super::harness::{
-    self, TICK, command, connected, key_ev, press, scene, settle, settle_frames, sized,
-    test_thread,
+    self, TICK, click, command, connected, info, key_ev, press, rect_of, scene, settle,
+    settle_frames, shows, sized, test_thread,
 };
 use super::*;
+use crate::custom::spec::RailSide;
 
 fn runtime(state: AppState) -> Runtime<AppState> {
     sized(state, 940.0, 620.0)
@@ -717,4 +718,154 @@ fn sidebar_search_separates_active_and_settled_with_status_filter_pills() {
     rt.click("search-clear-btn");
     settle(&mut rt);
     assert_eq!(rt.state.search_status_filter, SearchStatusFilter::All);
+}
+
+fn with_rail(mut state: AppState, side: Option<RailSide>) -> AppState {
+    let mut spec = state.custom.doc.spec.clone();
+    spec.layout.rail = side;
+    state.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
+    state
+}
+
+#[test]
+fn the_pages_are_in_the_top_bar_and_a_rail_is_there_only_when_asked_for() {
+    for side in [None, Some(RailSide::Hidden)] {
+        let mut rt = sized(with_rail(connected(), side), 1360.0, 860.0);
+        assert!(!shows(&rt, "nav-rail"), "{side:?}");
+        assert_eq!(rect_of(&rt, "toolbar").unwrap().0, 0.0);
+        for (key, page) in [
+            ("nav-prs", WorkspaceTab::PullRequests),
+            ("nav-automations", WorkspaceTab::Automations),
+            ("nav-hub", WorkspaceTab::Master),
+            ("nav-threads", WorkspaceTab::Chat),
+        ] {
+            click(&mut rt, key);
+            assert_eq!(rt.state.active_tab, page, "{key}");
+            assert!(shows(&rt, "nav-bar") && shows(&rt, "nav-server"), "{key}");
+            // What belongs to a thread is there with the thread only.
+            assert_eq!(shows(&rt, "toolbar-diff"), page == WorkspaceTab::Chat, "{key}");
+            assert!(rt.duplicate_keys().is_empty(), "{key}: {:?}", rt.duplicate_keys());
+        }
+    }
+    for side in [RailSide::Left, RailSide::Right] {
+        let rt = sized(with_rail(connected(), Some(side)), 1360.0, 860.0);
+        assert!(shows(&rt, "nav-rail") && shows(&rt, "rail-threads"), "{side:?}");
+        assert!(!shows(&rt, "nav-hub") && shows(&rt, "nav-server"), "{side:?}");
+        let (x, _, w, _) = rect_of(&rt, "nav-rail").unwrap();
+        assert_eq!(x > 600.0, side == RailSide::Right, "{side:?}: {x}");
+        assert!(w > 40.0);
+        assert!(rt.duplicate_keys().is_empty());
+    }
+}
+
+#[test]
+fn the_top_bar_fits_in_windows_of_every_width() {
+    for page in [WorkspaceTab::Chat, WorkspaceTab::Master, WorkspaceTab::Automations] {
+        for w in [640.0, 760.0, 900.0, 1100.0, 1240.0, 1440.0, 1720.0] {
+            let mut state = connected();
+            state.switch_tab(page);
+            let rt = sized(state, w, 700.0);
+            let mut last = 0.0;
+            for key in ["nav-hub", "nav-threads", "nav-prs", "nav-automations", "nav-server"] {
+                let (x, _, kw, _) = rect_of(&rt, key).unwrap_or_else(|| panic!("{key} at {w}"));
+                assert!(x >= last && x + kw <= w, "{page:?} at {w}: {key} is at {x}..{}", x + kw);
+                last = x + kw;
+            }
+        }
+    }
+}
+
+#[test]
+fn hub_counts_what_needs_the_user_in_the_top_bar() {
+    let mut state = connected();
+    state.switch_tab(WorkspaceTab::Automations);
+    let before = state.hub_needs_count();
+    state.push_hub_custom_events(
+        vec![crate::hub_events::CustomEventInput {
+            key: Some("deploy:1".to_owned()),
+            title: Some("Approve the deploy".to_owned()),
+            level: crate::hub_events::CustomEventLevel::Decide,
+            ..Default::default()
+        }],
+        None,
+    );
+    assert_eq!(state.hub_needs_count(), before + 1);
+    let rt = sized(state, 1360.0, 860.0);
+    let badge = info(&rt, "nav-hub-badge");
+    let words: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.rect[0] >= badge.rect[0] && e.rect[0] + e.rect[2] <= badge.rect[0] + badge.rect[2] + 0.5
+                && e.rect[1] >= badge.rect[1] - 0.5
+                && e.rect[1] + e.rect[3] <= badge.rect[1] + badge.rect[3] + 0.5
+        })
+        .filter_map(|e| e.text.as_deref().map(str::to_owned))
+        .collect();
+    assert_eq!(words, [(before + 1).to_string()]);
+}
+
+#[test]
+fn the_server_menu_leads_to_what_the_rail_had() {
+    let mut state = connected();
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1360.0, 860.0);
+    let open = |rt: &mut Runtime<AppState>| {
+        click(rt, "nav-server");
+        assert!(shows(rt, "nav-server-menu"));
+    };
+
+    // Escape and the button itself close it, and nothing under it hears of that.
+    let row = rt.state.project_hq_stream().bands.iter().flat_map(|b| &b.rows).next().cloned();
+    if let Some(row) = row {
+        rt.update(|s, _| s.master_peek_thread(row.env_id.clone(), row.thread_id.clone()));
+        settle(&mut rt);
+    }
+    let sheets = rt.state.master_feed.sheet_stack.len();
+    open(&mut rt);
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "nav-server-menu"));
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), sheets);
+    open(&mut rt);
+    click(&mut rt, "nav-server");
+    assert!(!shows(&rt, "nav-server-menu"));
+    rt.update(|s, _| s.close_all_master_sheets());
+
+    open(&mut rt);
+    click(&mut rt, "nav-usage");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Usage);
+    assert!(!rt.state.nav_server_menu_open);
+
+    open(&mut rt);
+    click(&mut rt, "nav-settings");
+    assert_eq!(rt.state.active_modal, ActiveModal::Settings);
+    press(&mut rt, Key::Escape);
+
+    open(&mut rt);
+    click(&mut rt, "nav-github");
+    assert_eq!(rt.state.active_modal, ActiveModal::GitHubOnboarding);
+    press(&mut rt, Key::Escape);
+
+    open(&mut rt);
+    click(&mut rt, "nav-customize");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.master.input.text, "/ui ");
+    assert!(rt.state.master.input.focused);
+    assert_eq!(rt.state.hub_recipient(), crate::app::HubRecipient::R3);
+}
+
+#[test]
+fn the_list_of_threads_is_one_key_away_from_hub() {
+    let mut state = connected();
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1360.0, 860.0);
+    assert!(!shows(&rt, "sidebar-shell") && !shows(&rt, "sidebar-toggle"));
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(shows(&rt, "sidebar-shell") && shows(&rt, "sidebar-toggle"));
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+    // Threads opens the list again, as its tile in the rail did.
+    click(&mut rt, "nav-threads");
+    assert!(rt.state.is_thread_list_visible());
 }

@@ -6,6 +6,9 @@ use super::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::hub_events::{
+    CustomEventAction, CustomEventLevel, HubRoute, cli_command, parse_payload, source_of,
+};
 use crate::client::{ClientCommand, ScheduledTaskInput, build_launch_workspace_strategy};
 use crate::protocol::{
     ScheduledTaskListResult, ServerProviderModel, WorkflowChoice, WorkflowDefinitionChangeResult,
@@ -474,9 +477,15 @@ impl AppState {
         {
             return Some(kept.clone());
         }
-        let project = self.new_task_project();
+        if let Some(picked) = self.new_task.model.as_ref().filter(|m| self.can_run_unattended(m)) {
+            return Some(picked.clone());
+        }
+        self.default_task_model(self.new_task_project())
+    }
+
+    /// The model for a task in `project` when nobody picked one.
+    pub(super) fn default_task_model(&self, project: Option<&ProjectShell>) -> Option<ModelSelection> {
         [
-            self.new_task.model.as_ref(),
             project.and_then(|p| self.default_models.by_project.get(&p.id)),
             project.and_then(|p| p.default_model_selection.as_deref()),
             self.default_models.server.as_ref(),
@@ -853,7 +862,7 @@ impl AppState {
         }
     }
 
-    fn save_demo_task(&mut self, input: ScheduledTaskInput) {
+    pub(super) fn save_demo_task(&mut self, input: ScheduledTaskInput) {
         let at = self.scheduled_tasks.iter().position(|t| Some(&t.id) == input.id.as_ref());
         let before = at.map(|i| self.scheduled_tasks.remove(i)).unwrap_or_else(|| {
             ScheduledTaskSummary {
@@ -892,6 +901,10 @@ impl AppState {
 
     /// The form keeps what was written until the server has the task.
     pub(super) fn finish_scheduled_task(&mut self, result: Result<(), String>) {
+        if self.github_onboarding.installing {
+            self.finish_github_onboarding(result);
+            return;
+        }
         // The form can be about another server's task by now.
         let was_saving = std::mem::take(&mut self.new_task.saving);
         match result {
@@ -1570,6 +1583,7 @@ impl AppState {
         } else {
             self.workflow_defs = WorkflowDefinitionsState::default();
         }
+        self.github_onboarding.installing = false;
         self.scheduled_tasks.clear();
         self.scheduled_tasks_feed = FeedState::Loading;
         self.scheduled_tasks_subscribed = false;
@@ -1600,4 +1614,148 @@ impl AppState {
 /// The key of the field that takes the reason for an answer.
 pub fn workflow_reason_key(run_id: &str, name: &str) -> String {
     format!("wf-reason/{run_id}/{name}")
+}
+
+/// What the tester on the Automations page starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HubTestPreset {
+    Alert,
+    Deploy,
+    PrCheck,
+    Resolve,
+}
+
+impl HubTestPreset {
+    pub const ALL: [Self; 4] = [Self::Alert, Self::Deploy, Self::PrCheck, Self::Resolve];
+
+    /// The name in element keys.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Deploy => "deploy",
+            Self::PrCheck => "pr-check",
+            Self::Resolve => "resolve",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Alert => "Push alert",
+            Self::Deploy => "Push deploy",
+            Self::PrCheck => "PR check",
+            Self::Resolve => "Resolve key",
+        }
+    }
+
+    fn json(self) -> &'static str {
+        match self {
+            Self::Alert => {
+                r#"{
+  "key": "test:alert",
+  "level": "decide",
+  "source": "monitor",
+  "badge": "Alert",
+  "title": "Error rate is above 2%",
+  "summary": "A test from r3’s Automations page",
+  "prompt": "Find out why the error rate went up."
+}"#
+            }
+            Self::Deploy => {
+                r#"{
+  "key": "test:deploy",
+  "level": "unread",
+  "source": "deploys",
+  "badge": "Live",
+  "title": "Deployed to production",
+  "summary": "A test from r3’s Automations page"
+}"#
+            }
+            Self::PrCheck => {
+                r#"{
+  "key": "test:checks",
+  "level": "unread",
+  "source": "github",
+  "badge": "CI failed",
+  "title": "Check failed on #412",
+  "summary": "A test from r3’s Automations page",
+  "repo": "acme/api",
+  "pr": 412
+}"#
+            }
+            Self::Resolve => {
+                r#"{
+  "action": "resolve",
+  "key": "test:alert",
+  "summary": "Handled"
+}"#
+            }
+        }
+    }
+}
+
+/// Trying `r3 hub` out from the Automations page.
+#[derive(Clone, Debug)]
+pub struct HubTester {
+    pub is_open: bool,
+    pub shows_guide: bool,
+    pub preset: HubTestPreset,
+    pub json: TextEdit,
+    /// What the last run did, or why it couldn't.
+    pub result: Option<Result<String, String>>,
+}
+
+impl Default for HubTester {
+    fn default() -> Self {
+        let preset = HubTestPreset::Alert;
+        Self {
+            is_open: false,
+            shows_guide: false,
+            preset,
+            json: TextEdit::new(preset.json()),
+            result: None,
+        }
+    }
+}
+
+impl AppState {
+    pub fn pick_hub_test(&mut self, preset: HubTestPreset) {
+        self.hub_tester.preset = preset;
+        self.hub_tester.json = TextEdit::new(preset.json());
+        self.hub_tester.result = None;
+    }
+
+    /// The commands that do what the tester's JSON does.
+    pub fn hub_test_commands(&self) -> Result<Vec<String>, String> {
+        let events = parse_payload(&self.hub_tester.json.text)?;
+        Ok(events.iter().map(cli_command).collect())
+    }
+
+    /// Does what the command would do, right here.
+    pub fn run_hub_test(&mut self) {
+        let events = match parse_payload(&self.hub_tester.json.text) {
+            Ok(events) => events,
+            Err(error) => {
+                self.hub_tester.result = Some(Err(error));
+                return;
+            }
+        };
+        let is_push = events.iter().any(|e| e.action == CustomEventAction::Upsert);
+        let landed = events
+            .iter()
+            .find(|e| e.action == CustomEventAction::Upsert)
+            .map(|e| self.hub_source_route(&source_of(e)).and_then(HubRoute::level).unwrap_or(e.level));
+        let applied = self.push_hub_custom_events(events, None);
+        self.master_feed.flush(true);
+        self.hub_tester.result = Some(match (applied, is_push) {
+            (0, true) => Err("Nothing went to Hub: events from this source are off.".to_owned()),
+            (0, false) => Err("Nothing in Hub has that key. Push it first.".to_owned()),
+            (_, true) => Ok(match landed.unwrap_or_default() {
+                CustomEventLevel::Decide => "It is in Hub, under Needs you.",
+                CustomEventLevel::Unread => "It is in Hub’s stream.",
+                CustomEventLevel::Receipt => "It is with Hub’s quiet receipts.",
+            }
+            .to_owned()),
+            (_, false) => Ok("Done. Hub moved it out of the way.".to_owned()),
+        });
+    }
 }
