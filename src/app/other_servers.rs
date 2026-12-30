@@ -2295,6 +2295,9 @@ impl AppState {
                     && att.status == ComposerAttachmentStatus::Uploading
                 {
                     att.status = ComposerAttachmentStatus::Ready(attachment_id);
+                    if !att.is_image() {
+                        att.raw_bytes = None;
+                    }
                 }
                 return;
             }

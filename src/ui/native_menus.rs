@@ -1465,7 +1465,17 @@ pub fn open_image_context_menu(
         && s.image_lightbox
             .as_ref()
             .is_some_and(|lb| (lb.zoom - 1.0).abs() > 0.01);
-    let mut menu = PopupMenu::new().item(with_hint(
+    let can_retry_upload = !in_lightbox
+        && s.can("orchestration:operate")
+        && s.draft_attachment(&cache_key)
+            .is_some_and(crate::app::ComposerAttachment::can_retry_upload);
+    let mut menu = PopupMenu::new();
+    if can_retry_upload {
+        menu = menu
+            .item(PopupItem::new("retry-upload", "Retry upload").symbol("arrow.clockwise"))
+            .separator();
+    }
+    menu = menu.item(with_hint(
         PopupItem::new("copy-image", "Copy image").symbol("doc.on.doc"),
         in_lightbox.then_some("mod+c"),
     ));
@@ -1482,6 +1492,9 @@ pub fn open_image_context_menu(
     }
     tx.popup_menu(menu, anchor, move |s: &mut AppState, picked, tx: &mut Tx| {
         match picked {
+            Some("retry-upload") => {
+                s.retry_attachment_upload(&cache_key);
+            }
             Some("copy-image") => {
                 s.copy_image_to_clipboard(&cache_key, tx);
             }

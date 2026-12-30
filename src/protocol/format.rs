@@ -762,6 +762,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         "\"token\":\"",
         "\"token\": \"",
         "/api/assets/",
+        "/api/attachments/upload/",
     ];
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
@@ -790,7 +791,7 @@ pub fn redact_sensitive_text(input: &str) -> String {
         out.push_str(&input[cursor..end_of_prefix]);
         out.push_str("[REDACTED]");
         let after = &input[end_of_prefix..];
-        let stop_at_slash = marker == "/api/assets/";
+        let stop_at_slash = matches!(marker, "/api/assets/" | "/api/attachments/upload/");
         let skip = after
             .find(|c: char| {
                 c.is_whitespace()

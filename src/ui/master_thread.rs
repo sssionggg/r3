@@ -636,6 +636,7 @@ pub(crate) fn master_composer_area(
     let is_busy = s.is_master_busy();
     let can_send = s.can_send_master();
     let has_uploading = s.has_uploading_master_attachments();
+    let has_failed = s.has_failed_master_attachments();
     let master_id = s.master_thread_id().map(str::to_owned);
     let model_target = s.master_model_picker_key().to_owned();
     let plan_mode = s.master_interaction_mode() == "plan";
@@ -725,6 +726,8 @@ pub(crate) fn master_composer_area(
         (&ICON_STOP, "Stop HQ")
     } else if has_uploading {
         (&ICON_SEND, "Waiting for attachments to upload")
+    } else if has_failed {
+        (&ICON_SEND, "Retry or remove failed attachments before sending")
     } else if is_busy {
         (&ICON_SEND, "Send now to steer HQ")
     } else {

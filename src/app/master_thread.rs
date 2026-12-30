@@ -1879,6 +1879,12 @@ impl AppState {
             self.set_notice_banner("Waiting for attachments to finish uploading…");
             return false;
         }
+        if let Some(err) = self.first_failed_master_attachment_error().map(str::to_owned) {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
+            return false;
+        }
         if !self.verify_master_attachments_for_env(&home_env) {
             return false;
         }
@@ -2497,6 +2503,7 @@ impl AppState {
         self.can("orchestration:operate")
             && self.master.pending_launch.is_none()
             && !self.has_uploading_master_attachments()
+            && !self.has_failed_master_attachments()
             && (!self.master.input.text.trim().is_empty() || self.has_ready_master_attachments())
     }
 
@@ -2667,6 +2674,12 @@ impl AppState {
         }
         if self.has_uploading_master_attachments() {
             self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        if let Some(err) = self.first_failed_master_attachment_error().map(str::to_owned) {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
             return false;
         }
         if !self.verify_master_attachments_for_env(&home_env) {

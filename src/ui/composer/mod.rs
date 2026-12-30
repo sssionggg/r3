@@ -29,11 +29,11 @@ use crate::protocol::{
 use crate::ui::line_notes::note_chip;
 use crate::ui::theme::{
     Button, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CLOSE, ICON_COMPOSE, ICON_FILE,
-    ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_SEND,
-    CONTROL_H_TOOLBAR, ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP, ICON_ZAP,
-    SCROLL_FADE, TabStop as _, close_icon_btn, elevate_raised, group_label, h_rule, icon_tile, icon_tooltip,
-    is_dark, loading_spinner, meta_font, meta_medium_font, provider_badge_mark, selection_fill,
-    voice_listening_pill,
+    ICON_IMAGE, ICON_LIST_TODO, ICON_MIC, ICON_PAPERCLIP, ICON_PEN, ICON_QUOTE, ICON_REFRESH,
+    ICON_SEND, CONTROL_H_TOOLBAR, ICON_SHIELD, ICON_SPARK, ICON_STASH, ICON_STASHED, ICON_STOP,
+    ICON_WIFI_OFF, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn, elevate_raised,
+    group_label, h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, meta_font,
+    meta_medium_font, provider_badge_mark, selection_fill, voice_listening_pill,
 };
 
 /// Attaches the main composer's file/image drag-hover and drop-to-attach handlers to `el`.
@@ -42,7 +42,7 @@ pub(crate) fn attach_composer_file_drop(el: El) -> El {
         s.composer_drop_hover = hovered;
     })
     .on_drop_files(|s: &mut AppState, paths, tx| {
-        if s.can("orchestration:operate") {
+        if s.can_draft_composer() {
             s.attach_files_from_paths(paths);
             s.composer.focused = true;
             tx.focus("composer-input", false);
@@ -368,15 +368,33 @@ fn model_button_room(s: &AppState, thread: Option<&ThreadShell>, k: &Kit) -> f32
     REST + (name.chars().count() as f32 * 6.9).min(READABLE) * scale
 }
 
+fn short_attachment_error(err: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    let collapsed = crate::protocol::collapse_whitespace(err);
+    if collapsed.is_empty() {
+        return "Upload failed".to_owned();
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
 pub(crate) fn render_attachment_chip(
     att: &ComposerAttachment, can_operate: bool, popout: Option<&str>, k: &Kit,
 ) -> El {
     let c = &k.c;
     let is_uploading = matches!(att.status, ComposerAttachmentStatus::Uploading);
-    let is_failed = matches!(att.status, ComposerAttachmentStatus::Failed(_));
+    let is_waiting = matches!(att.status, ComposerAttachmentStatus::Waiting);
+    let failed_err = att.failed_error();
+    let is_failed = failed_err.is_some();
+    let can_retry = can_operate && att.can_retry_upload();
     let border_color = if is_failed {
         c.danger.fg.alpha(0.65)
-    } else if is_uploading {
+    } else if is_uploading || is_waiting {
         c.bg_accent.alpha(0.55)
     } else {
         c.border_weak
@@ -391,6 +409,38 @@ pub(crate) fn render_attachment_chip(
         let open_name = att.name.clone();
         let ctx_id = att.local_id.clone();
         let ctx_name = att.name.clone();
+        let thumb_key = format!("att-thumb/{}", att.local_id);
+        let thumb = el()
+            .role("button")
+            .label(format!("Expand {}", att.name))
+            .size(64.0, 64.0)
+            .radius(9.0)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| {
+                s.open_image_lightbox(&open_id, &open_name);
+            })
+            .on_secondary_press(move |s: &mut AppState, at, tx| {
+                crate::ui::native_menus::open_image_context_menu(
+                    s,
+                    ctx_id.clone(),
+                    ctx_name.clone(),
+                    false,
+                    at,
+                    tx,
+                );
+            })
+            .pixels_fit(img.pixels(), SurfaceFit::Fill);
+        let thumb = if let Some(err) = failed_err {
+            icon_tooltip(
+                thumb,
+                thumb_key,
+                format!("Upload failed: {}", short_attachment_error(err)),
+                None,
+                Placement::Top,
+            )
+        } else {
+            thumb.key(thumb_key)
+        };
         let mut tile = col()
             .key(format!("att-chip/{}", att.local_id))
             .size(64.0, 64.0)
@@ -398,43 +448,63 @@ pub(crate) fn render_attachment_chip(
             .fill(c.layer_02)
             .border(1.0, border_color)
             .clip_rounded(10.0)
-            .child(
-                el().key(format!("att-thumb/{}", att.local_id))
-                    .role("button")
-                    .label(format!("Expand {}", att.name))
-                    .size(64.0, 64.0)
-                    .radius(9.0)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState| {
-                        s.open_image_lightbox(&open_id, &open_name);
-                    })
-                    .on_secondary_press(move |s: &mut AppState, at, tx| {
-                        crate::ui::native_menus::open_image_context_menu(
-                            s,
-                            ctx_id.clone(),
-                            ctx_name.clone(),
-                            false,
-                            at,
-                            tx,
-                        );
-                    })
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill),
-            );
+            .child(thumb);
 
-        if is_uploading || is_failed {
-            let status_label = if is_failed { "Failed" } else { "Sending" };
-            let status_color = if is_failed { c.danger.fg } else { Color::WHITE };
+        if let Some(err) = failed_err {
+            let short = short_attachment_error(err);
+            let bar = if can_retry {
+                let retry_id = att.local_id.clone();
+                icon_tooltip(
+                    row()
+                        .role("button")
+                        .label(format!("Retry upload for {}", att.name))
+                        .tab_stop(k)
+                        .absolute(0.0, 44.0)
+                        .size(64.0, 20.0)
+                        .gap(3.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .fill(Color::BLACK.alpha(0.76))
+                        .hover_fill(Color::BLACK.alpha(0.92))
+                        .on_press(move |s: &mut AppState| {
+                            s.retry_attachment_upload(&retry_id);
+                        })
+                        .child(icon(&ICON_REFRESH, 9.5).color(c.danger.fg))
+                        .child(text("Retry").font(k.ty.small).color(c.danger.fg)),
+                    format!("att-retry/{}", att.local_id),
+                    format!("Upload failed: {short} · Click to retry"),
+                    None,
+                    Placement::Top,
+                )
+            } else {
+                icon_tooltip(
+                    row()
+                        .absolute(0.0, 44.0)
+                        .size(64.0, 20.0)
+                        .center()
+                        .fill(Color::BLACK.alpha(0.68))
+                        .child(text("Failed").font(k.ty.small).color(c.danger.fg)),
+                    format!("att-failed/{}", att.local_id),
+                    format!("Upload failed: {short}"),
+                    None,
+                    Placement::Top,
+                )
+            };
+            tile = tile.child(bar);
+        } else if is_uploading || is_waiting {
+            let status_label = if is_uploading { "Sending" } else { "Waiting" };
+            let status_color = if is_uploading {
+                Color::WHITE
+            } else {
+                Color::WHITE.alpha(0.85)
+            };
             tile = tile.child(
                 row()
                     .absolute(0.0, 44.0)
                     .size(64.0, 20.0)
                     .center()
                     .fill(Color::BLACK.alpha(0.68))
-                    .child(
-                        text(status_label)
-                            .font(k.ty.small)
-                            .color(status_color),
-                    ),
+                    .child(text(status_label).font(k.ty.small).color(status_color)),
             );
         }
 
@@ -522,15 +592,42 @@ pub(crate) fn render_attachment_chip(
     if is_uploading {
         chip = chip.child(loading_spinner(11.0, c.bg_accent));
     }
-    chip = chip.child(
-        text(meta_text).font(k.ty.small).color(if is_failed {
-            c.danger.fg
-        } else if is_uploading {
-            c.bg_accent
-        } else {
-            c.text_faint
-        }),
-    );
+    let meta = text(meta_text).font(k.ty.small).color(if is_failed {
+        c.danger.fg
+    } else if is_uploading || is_waiting {
+        c.bg_accent
+    } else {
+        c.text_faint
+    });
+    chip = chip.child(if let Some(err) = failed_err {
+        icon_tooltip(
+            meta,
+            format!("att-failed/{}", att.local_id),
+            format!("Upload failed: {}", short_attachment_error(err)),
+            None,
+            Placement::Top,
+        )
+    } else {
+        meta
+    });
+
+    if can_retry && let Some(err) = failed_err {
+        let retry_id = att.local_id.clone();
+        chip = chip.child(icon_tooltip(
+            IconButton::new(&ICON_REFRESH)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .label(format!("Retry upload for {}", att.name))
+                .on_press(move |s: &mut AppState| {
+                    s.retry_attachment_upload(&retry_id);
+                })
+                .build(k),
+            format!("att-retry/{}", att.local_id),
+            format!("Retry upload ({})", short_attachment_error(err)),
+            None,
+            Placement::Top,
+        ));
+    }
 
     if can_operate {
         let local_id = att.local_id.clone();
@@ -552,7 +649,7 @@ pub(crate) fn render_attachment_chip(
 /// Anchor to the card itself so both the centered draft and bottom composer
 /// can use the space above or below it without moving the chat scroll position.
 pub(super) fn composer_popover(s: &AppState, available_width: f32, k: &Kit) -> Option<El> {
-    if !s.can("orchestration:operate") || s.active_modal != crate::app::ActiveModal::None {
+    if !s.can_draft_composer() || s.active_modal != crate::app::ActiveModal::None {
         return None;
     }
     let width = composer_width(available_width);
@@ -647,6 +744,133 @@ fn composer_status(s: &AppState, k: &Kit) -> El {
         );
     }
     status
+}
+
+/// Electron-style warm-amber offline/reconnecting banner tucked directly onto the top rim of a
+/// composer card (`ComposerBanner.Attachment` + `ComposerBanner.Root` with `variant="warning"`).
+fn render_offline_composer_banner(
+    s: &AppState,
+    available_width: f32,
+    keys: (impl Into<String>, impl Into<String>, impl Into<String>),
+    shell_gap: f32,
+    k: &Kit,
+) -> Option<El> {
+    let copy = s.offline_banner_copy()?;
+    let (banner_key, disconnect_key, retry_key) = keys;
+    let c = &k.c;
+    let dark = is_dark(k);
+    let amber = if dark {
+        rune::color::hex("#f59e0b").unwrap_or(c.warning.fg)
+    } else {
+        rune::color::hex("#d97706").unwrap_or(c.warning.fg)
+    };
+    let surface_fill = c.layer_01.mix(amber, if dark { 0.11 } else { 0.09 });
+    let surface_border = c.layer_01.mix(amber, if dark { 0.38 } else { 0.36 });
+    let retry_label = if copy.reconnecting {
+        "Retry now"
+    } else {
+        "Reconnect"
+    };
+    let show_desc = available_width >= 440.0;
+
+    // Tuck the lower edge cleanly behind `composer-card`'s flat top rim so there is never a
+    // fractional-DPI gap, while horizontal inset (`>= k.radius.xl`) keeps both vertical edges
+    // inside the card's corner arcs.
+    const TUCK: f32 = 4.0;
+    let inset = if available_width < 360.0 { 16.0 } else { 20.0 };
+
+    let action_btn = |key: String, label: &'static str, spoken: &'static str, on_press: fn(&mut AppState)| {
+        row()
+            .key(key)
+            .role("button")
+            .label(spoken)
+            .tab_stop(k)
+            .h(24.0)
+            .px(8.0)
+            .radius(k.radius.sm)
+            .center_y()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.hover)
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .font(meta_medium_font(k))
+                    .color(c.text_strong),
+            )
+    };
+
+    let mut content = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(7.0)
+        .center_y()
+        .child(
+            text(copy.title.clone())
+                .font(meta_medium_font(k))
+                .color(c.text_strong)
+                .min_w(0.0)
+                .shrink_by(0.05)
+                .truncate()
+                .help_when_truncated(copy.title),
+        );
+    if show_desc
+        && let Some(desc) = copy.description
+    {
+        content = content.child(
+            text(desc.clone())
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .font(meta_font(k))
+                .color(c.text_muted)
+                .truncate()
+                .help_when_truncated(desc),
+        );
+    }
+
+    let actions = row()
+        .gap(2.0)
+        .center_y()
+        .shrink_by(0.0)
+        .child(action_btn(
+            disconnect_key.into(),
+            "Disconnect server",
+            "Disconnect server",
+            AppState::disconnect_active_offline_server,
+        ))
+        .child(action_btn(
+            retry_key.into(),
+            retry_label,
+            retry_label,
+            AppState::reconnect_now,
+        ));
+
+    let banner = row()
+        .key(banner_key.into())
+        .role("alert")
+        .w_full()
+        .pt(7.0)
+        .pb(7.0 + TUCK)
+        .pl(12.0)
+        .pr(6.0)
+        .gap(8.0)
+        .center_y()
+        .corners([k.radius.xl, k.radius.xl, 0.0, 0.0])
+        .fill(surface_fill)
+        .border_sides([1.0, 1.0, 0.0, 1.0], surface_border)
+        .child(icon(&ICON_WIFI_OFF, 13.0).color(c.icon_muted).shrink_by(0.0))
+        .child(content)
+        .child(actions);
+
+    Some(
+        col()
+            .w_full()
+            .px(inset)
+            .mb(-(shell_gap + TUCK))
+            .child(banner),
+    )
 }
 
 pub(crate) fn model_button(s: &AppState, side: Option<&str>, compact: bool, k: &Kit) -> El {
@@ -892,6 +1116,8 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let active = s.active_thread();
     let is_busy = active.is_some_and(ThreadShell::is_busy);
     let can_operate = s.can("orchestration:operate");
+    let can_draft = s.can_draft_composer();
+    let is_offline = s.is_connection_offline();
     let frame = col()
         .key("composer-shell")
         .w_full()
@@ -920,7 +1146,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         return frame.child(shell);
     }
 
-    if !can_operate {
+    if !can_draft {
         return frame.child(shell.child(composer_status(s, k)));
     }
 
@@ -967,7 +1193,7 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             s.after_composer_text_edit(tx);
         })
         .on_input_paste(|s: &mut AppState, content, tx| {
-            if !s.can("orchestration:operate") {
+            if !s.can_draft_composer() {
                 return false;
             }
             if let Some(img) = content.image() {
@@ -1144,7 +1370,9 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let editing = s.editing_queued_run.is_some();
     // An incomplete draft (e.g. uploading or editing) must never turn Send into Stop.
     let has_text = !s.composer.text.trim().is_empty();
-    let stop_only = is_busy
+    let stop_only = can_operate
+        && !is_offline
+        && is_busy
         && !editing
         && !can_send
         && !has_text
@@ -1153,12 +1381,13 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         && s.composer_citations.is_empty()
         && s.composer_line_notes.is_empty();
     let has_uploading = s.has_uploading_attachments();
+    let has_failed = s.has_failed_attachments();
     let can_esc_stop = s.can_esc_stop();
     let runtime_mode = active
         .map(|t| t.runtime_mode.as_str())
         .unwrap_or("full-access");
     let show_permissions = active.is_some() && !s.is_active_thread_draft_hero();
-    let show_run_controls = is_busy && !stop_only && !editing;
+    let show_run_controls = can_operate && !is_offline && is_busy && !stop_only && !editing;
 
     let action_bar_ver = {
         use std::hash::{Hash, Hasher};
@@ -1171,11 +1400,14 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
         s.archived_threads.rev().hash(&mut vh);
         s.providers.rev().hash(&mut vh);
         s.model_capability_profiles.rev().hash(&mut vh);
+        can_operate.hash(&mut vh);
+        is_offline.hash(&mut vh);
         editing.hash(&mut vh);
         is_busy.hash(&mut vh);
         can_send.hash(&mut vh);
         stop_only.hash(&mut vh);
         has_uploading.hash(&mut vh);
+        has_failed.hash(&mut vh);
         can_esc_stop.hash(&mut vh);
         plan_mode.hash(&mut vh);
         runtime_mode.hash(&mut vh);
@@ -1197,8 +1429,12 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let action_row = crate::ui::custom::memo("composer-action-bar", action_bar_ver, || {
         let (send_icon, send_label) = if stop_only {
             (&ICON_STOP, "Stop generation")
+        } else if is_offline {
+            (&ICON_SEND, "Server is offline")
         } else if has_uploading {
             (&ICON_SEND, "Waiting for attachments to upload")
+        } else if has_failed {
+            (&ICON_SEND, "Retry or remove failed attachments before sending")
         } else if editing {
             (&ICON_CHECK, "Save queued message")
         } else if is_busy {
@@ -1654,13 +1890,13 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             att_strip = att_strip.child(chip);
         }
         for att in &s.composer_attachments {
-            att_strip = att_strip.child(render_attachment_chip(att, can_operate, None, k));
+            att_strip = att_strip.child(render_attachment_chip(att, can_draft, None, k));
         }
         att_strip = att_strip.child(el().grow(1.0));
         card = card.child(att_strip);
     }
 
-    let disabled_hint = (!can_operate && s.composer.text.is_empty()).then(|| {
+    let disabled_hint = (!can_draft && s.composer.text.is_empty()).then(|| {
         if !s.connection.is_live() && s.bridge.is_some() {
             "Connect to a T3 Code server (⇧⌘,) to start messaging…"
         } else {
@@ -1670,6 +1906,16 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
     let card = card
         .child(col().w_full().py(4.0).child(with_disabled_hint(input, disabled_hint, &input_k)))
         .child(action_row);
+
+    if let Some(offline_banner) = render_offline_composer_banner(
+        s,
+        width,
+        ("banner-offline", "banner-offline-disconnect", "banner-offline-retry"),
+        6.0,
+        k,
+    ) {
+        shell = shell.child(offline_banner);
+    }
 
     frame.child(shell.child(card))
 }
@@ -2044,7 +2290,7 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
         .px(14.0)
         .py(12.0)
         .fill(k.c.bg_deep);
-    if !s.can("orchestration:operate") {
+    if !s.can_draft_composer() {
         return shell.child(composer_status(s, k).key(format!("popout-status/{thread_id}")));
     }
 
@@ -2073,7 +2319,7 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
     let input = popout_area
         .on_edit(move |s: &mut AppState| s.popout_composer_mut(&edit))
         .on_input_paste(move |s: &mut AppState, content, _| {
-            if !s.can("orchestration:operate") {
+            if !s.can_draft_composer() {
                 return true;
             }
             if !content.files().is_empty() {
@@ -2166,6 +2412,17 @@ pub(super) fn popout_composer(s: &AppState, thread_id: &str, scroll_key: &str, k
     shell
         .gap(6.0)
         .children(render_run_stop(s, thread_id, k))
+        .children(render_offline_composer_banner(
+            s,
+            520.0,
+            (
+                format!("banner-offline-popout/{thread_id}"),
+                format!("banner-offline-popout-disconnect/{thread_id}"),
+                format!("banner-offline-popout-retry/{thread_id}"),
+            ),
+            6.0,
+            k,
+        ))
         .child(card.child(input).child(actions))
 }
 
@@ -2177,7 +2434,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
         .px(16.0)
         .pb(14.0)
         .pt(6.0);
-    if !s.can("orchestration:operate") {
+    if !s.can_draft_composer() {
         return shell.child(composer_status(s, k).key(format!("side-chat-status/{thread_id}")));
     }
     let side_thr = s.thread_by_id(thread_id).or_else(|| s.active_thread());
@@ -2192,7 +2449,8 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
         .get(thread_id)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let can_send = !edit_ref.text.trim().is_empty() || !side_citations.is_empty();
+    let can_send = !s.is_connection_offline()
+        && (!edit_ref.text.trim().is_empty() || !side_citations.is_empty());
     let plan_mode = side_thr.is_some_and(|t| t.interaction_mode == "plan");
 
     let tid_edit = thread_id.to_owned();
@@ -2213,7 +2471,7 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
     let input = sc_area
         .on_edit(move |s: &mut AppState| s.side_chat_composer_mut(&tid_edit))
         .on_input_paste(move |s: &mut AppState, content, _| {
-            if !s.can("orchestration:operate") {
+            if !s.can_draft_composer() {
                 return false;
             }
             // Side chats take text only. Left unclaimed, a file would go to the main chat.

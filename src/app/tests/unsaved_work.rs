@@ -773,3 +773,135 @@ fn environment_identity_distinguishes_a_reconnect_from_a_switch_at_the_same_addr
     state.apply_event(connected("new-env"));
     assert!(state.composer_is_empty());
 }
+
+#[test]
+fn attachment_upload_waits_while_reconnecting_and_failed_chips_show_reason_and_retry() {
+    let mut state = live();
+    let (bridge, sent) = ServerBridge::recording();
+    state.bridge = Some(bridge);
+    let png = rune_codecs::png::encode_rgba8(8, 8, &[255; 256]).unwrap();
+
+    // 1. Pasting while the WebSocket is temporarily reconnecting queues the attachment as Waiting
+    //    instead of failing immediately against a closed socket, and uploads automatically on WsStatus(true).
+    state.apply_event(ClientEvent::WsStatus(false));
+    state.attach_pasted_png(&png);
+    let img_id = state.composer_attachments[0].local_id.clone();
+    assert_eq!(state.composer_attachments[0].status, ComposerAttachmentStatus::Waiting);
+    assert!(sent.try_iter().next().is_none(), "must not dispatch upload while ws_live == false");
+    assert!(!state.can_send_composer());
+
+    state.apply_event(ClientEvent::WsStatus(true));
+    assert_eq!(state.composer_attachments[0].status, ComposerAttachmentStatus::Uploading);
+    let uploaded_on_reconnect = sent.try_iter().any(|cmd| {
+        matches!(cmd, crate::client::ClientCommand::UploadAttachment { local_id, .. } if local_id == img_id)
+    });
+    assert!(uploaded_on_reconnect, "WsStatus(true) must start queued Waiting uploads");
+
+    // 2. When an upload fails, sending is blocked (never silently dropping the attachment),
+    //    the chip exposes a Retry button whose hover tooltip shows the exact failure reason,
+    //    and clicking Retry re-uploads and recovers cleanly.
+    write(&mut state, "check this screenshot");
+    state.apply_event(ClientEvent::AttachmentUploadFailed {
+        local_id: img_id.clone(),
+        error: "Network error: Connection reset by peer".into(),
+    });
+    assert!(!state.can_send_composer(), "failed attachment must block send");
+    assert!(!state.submit_composer(), "submit must refuse to drop a failed attachment");
+    assert!(
+        state
+            .error_banner
+            .as_deref()
+            .is_some_and(|e| e.contains("Connection reset by peer")),
+        "submit must surface the failure reason: {:?}",
+        state.error_banner
+    );
+
+    let mut rt = runtime(state);
+    let retry_key = format!("att-retry/{img_id}");
+    let (rx, ry) = rt.find(&retry_key).expect("failed thumbnail must render clickable Retry bar");
+    rt.pointer_move(rx, ry);
+    rt.frame(0.2);
+    rt.frame(0.2);
+    let tip = rt
+        .state
+        .active_tooltip
+        .as_ref()
+        .expect("hovering Retry bar must show failure reason tooltip");
+    assert_eq!(tip.anchor_key, retry_key);
+    assert!(
+        tip.action.contains("Connection reset by peer"),
+        "tooltip must include failure reason: {}",
+        tip.action
+    );
+
+    rt.click(&retry_key);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.composer_attachments[0].status, ComposerAttachmentStatus::Uploading);
+    assert!(rt.state.active_tooltip.is_none(), "clicking Retry must clear failure tooltip");
+    assert!(
+        sent.try_iter().any(|cmd| {
+            matches!(cmd, crate::client::ClientCommand::UploadAttachment { local_id, .. } if local_id == img_id)
+        }),
+        "clicking Retry must dispatch UploadAttachment"
+    );
+
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::AttachmentUploadReady {
+            local_id: img_id.clone(),
+            attachment_id: "srv-img-1".into(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&retry_key).is_none());
+    assert!(rt.state.can_send_composer());
+
+    // 3. Reconnecting retries retryable failed uploads (including Master composer) and leaves
+    //    permanent client rejections (HTTP 413) alone.
+    let state = &mut rt.state;
+    state.attach_pasted_png_to_master(&png);
+    let master_id = state.master.attachments[0].local_id.clone();
+    let _ = sent.try_iter().count();
+    state.apply_event(ClientEvent::AttachmentUploadFailed {
+        local_id: master_id.clone(),
+        error: "The connection dropped before the attachment upload could start.".into(),
+    });
+    assert!(!state.can_send_master());
+
+    let tmp_file = std::env::temp_dir().join(format!("r3-upload-retry-{}.txt", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp_file, b"hello attachment").unwrap();
+    state.attach_files_from_paths(std::slice::from_ref(&tmp_file));
+    let _ = std::fs::remove_file(&tmp_file);
+    let file_id = state.composer_attachments.last().unwrap().local_id.clone();
+    let _ = sent.try_iter().count();
+    state.apply_event(ClientEvent::AttachmentUploadFailed {
+        local_id: file_id.clone(),
+        error: "HTTP 413: Payload Too Large".into(),
+    });
+
+    state.apply_event(ClientEvent::WsStatus(false));
+    state.apply_event(ClientEvent::WsStatus(true));
+    let retried: Vec<String> = sent
+        .try_iter()
+        .filter_map(|cmd| match cmd {
+            crate::client::ClientCommand::UploadAttachment { local_id, .. } => Some(local_id),
+            _ => None,
+        })
+        .collect();
+    assert!(retried.contains(&master_id), "transient Master upload failure must auto-retry on reconnect");
+    assert!(!retried.contains(&file_id), "permanent HTTP 413 failure must not auto-retry on reconnect");
+
+    // Manual retry of the non-image file still has raw_bytes in memory and frees them once Ready.
+    assert!(state.retry_attachment_upload(&file_id));
+    assert!(state.composer_attachments.iter().any(|a| a.local_id == file_id && a.raw_bytes.is_some()));
+    state.apply_event(ClientEvent::AttachmentUploadReady {
+        local_id: file_id.clone(),
+        attachment_id: "srv-file-1".into(),
+    });
+    assert!(
+        state
+            .composer_attachments
+            .iter()
+            .any(|a| a.local_id == file_id && a.raw_bytes.is_none()),
+        "non-image raw_bytes must be released once uploaded"
+    );
+}

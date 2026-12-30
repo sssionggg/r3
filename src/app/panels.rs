@@ -238,7 +238,7 @@ impl AppState {
             && !self.is_right_panel_maximized()
             && self.renaming_thread.is_none()
             && self.selected_thread.is_some()
-            && self.can("orchestration:operate")
+            && self.can_draft_composer()
     }
 
     /// Whether the chat composer can take the keyboard and what is pasted, which it can't behind a
@@ -248,7 +248,7 @@ impl AppState {
     }
 
     pub fn request_focus_composer(&mut self) {
-        if self.can("orchestration:operate") && self.renaming_thread.is_none() {
+        if self.can_draft_composer() && self.renaming_thread.is_none() {
             self.composer.focused = true;
             self.pending_focus_composer = true;
             // Apply on the triggering event AND reinforce on the post-mount frame so tab switches
@@ -1220,7 +1220,7 @@ impl AppState {
     }
 
     pub fn send_side_chat_message(&mut self, side_thread_id: &str) {
-        if !self.can("orchestration:operate") {
+        if !self.can("orchestration:operate") || self.is_connection_offline() {
             return;
         }
         let raw_text = self
