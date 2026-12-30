@@ -496,6 +496,7 @@ impl AppState {
 
     /// Goes to where a request is answered.
     pub fn open_attention_item(&mut self, item: &AttentionItem, tx: &mut Tx) {
+        self.seed_nav_history_for_master_exit();
         self.clear_master_sheets_without_focus();
         if let Some(env_id) = item.environment_id.as_deref()
             && env_id != self.environment.environment_id

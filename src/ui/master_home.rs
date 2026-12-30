@@ -4114,28 +4114,11 @@ fn render_top_sheet_contents(
                     })
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
                         if is_diff {
-                            if let Some(layer) = s.master_feed.sheet_stack.last_mut()
-                                && let MasterSheetKind::Thread {
-                                    ref mut show_diff, ..
-                                } = layer.kind
-                            {
-                                *show_diff = false;
-                                s.master_feed.bump();
-                            } else {
-                                s.master_peek_thread(t_env.clone(), t_tid.clone());
-                            }
-                            s.focus_active_master_composer_in_window(tx);
+                            s.master_peek_thread(t_env.clone(), t_tid.clone());
                         } else {
-                            if let Some(layer) = s.master_feed.sheet_stack.last_mut()
-                                && let MasterSheetKind::Thread {
-                                    ref mut show_diff, ..
-                                } = layer.kind
-                            {
-                                *show_diff = true;
-                            }
                             s.master_peek_diff(d_env.clone(), d_tid.clone());
-                            s.focus_active_master_composer_in_window(tx);
                         }
+                        s.focus_active_master_composer_in_window(tx);
                     });
                 if is_diff {
                     diff_btn = diff_btn.child(
@@ -4562,6 +4545,14 @@ fn render_top_sheet_contents(
                 .scroll_bar(true)
                 .on_edit(|s: &mut AppState| s.master_feed.top_sheet_reply_edit_mut())
                 .on_key_preview(move |s: &mut AppState, ev, tx| {
+                    if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+                        s.navigate_back_in_window(tx);
+                        return true;
+                    }
+                    if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+                        s.navigate_forward_in_window(tx);
+                        return true;
+                    }
                     if ev.key == Key::Escape
                         && s.master_feed
                             .sheet_stack

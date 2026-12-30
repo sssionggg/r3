@@ -975,7 +975,7 @@ impl AppState {
         self.master_feed.bump();
     }
 
-    fn resolve_master_pr_link(
+    pub(super) fn resolve_master_pr_link(
         &self,
         env: &str,
         repository: &str,
@@ -1050,6 +1050,7 @@ impl AppState {
         tx: &mut Tx,
     ) {
         self.master_feed.close_pr_picker();
+        self.seed_nav_history_for_master_exit();
         self.clear_master_sheets_without_focus();
         let env = norm_env_id(env_id);
         let target_env = if norm_env_id(&self.environment.environment_id) == env {
@@ -1069,6 +1070,7 @@ impl AppState {
     /// Opens a work thread on either the focused server or a pooled server in `WorkspaceTab::Chat`.
     pub fn open_thread_from_master(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
+        self.seed_nav_history_for_master_exit();
         self.clear_master_sheets_without_focus();
         let env = norm_env_id(env_id);
         if norm_env_id(&self.environment.environment_id) == env {
@@ -1091,6 +1093,7 @@ impl AppState {
     /// chatbox, and focusing `"main"` when invoked from a detached HQ HUD pop-out window.
     pub fn open_secret_owning_thread(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
+        self.seed_nav_history_for_master_exit();
         self.clear_master_sheets_without_focus();
         self.master.open = false;
         self.close_modals();

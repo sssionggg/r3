@@ -1244,6 +1244,14 @@ pub fn composer(s: &AppState, available_width: f32, k: &Kit) -> El {
             if s.handle_thread_list_key(ev) {
                 return true;
             }
+            if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_back_in_window(tx);
+                return true;
+            }
+            if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_forward_in_window(tx);
+                return true;
+            }
             // If the composer is completely untouched (empty with no text undo/redo history,
             // e.g. auto-focused when selecting a thread after a sidebar drag), let ⌘Z / ⇧⌘Z
             // undo or redo sidebar thread group moves. Once the user edits text in the composer,
@@ -2512,6 +2520,14 @@ pub fn side_chat_composer(s: &AppState, thread_id: &str, scroll_key: &str, k: &K
         })
         .on_key_preview(move |s: &mut AppState, ev, tx| {
             if s.handle_thread_list_key(ev) {
+                return true;
+            }
+            if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_back_in_window(tx);
+                return true;
+            }
+            if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+                s.navigate_forward_in_window(tx);
                 return true;
             }
             if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {

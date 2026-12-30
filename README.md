@@ -200,7 +200,7 @@ cargo run -- --snap /tmp/r3-draft.png --size 940x620 --scale 1 --scene draft-nar
 | `⇧⌘[` / `⇧⌘]` (`⌃⇧Tab` / `⌃Tab`) | Previous / next terminal while one has the keyboard, otherwise previous / next thread |
 | `⌘`-click | Open the web address or file under the pointer in a terminal |
 | `⌘L` / `⌘R` / `⇧⌘R` | Go to the address / reload / reload without the cache, while the browser has the keyboard |
-| `⌘[` / `⌘]` | Back / forward in the browser (or between visited threads) |
+| `⌘[` / `⌘]` | Back / forward in the browser (or between visited threads, pages, and Hub sheets) |
 | `⌘T` / `⌘W` / `⇧⌘[` / `⇧⌘]` | New / close / previous / next browser tab, while the browser has the keyboard (`⌘T` opens the right-panel `+` menu when unfocused) |
 | `⇧Esc` | From a web page back to the composer |
 | `⌘B` | Toggle the thread list or bold selected text in the composer (`⌘I` italic, `⌘E` inline code) |

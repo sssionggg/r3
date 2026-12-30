@@ -554,6 +554,7 @@ impl AppState {
             handle.close();
         }
         self.master_popout_focused = false;
+        self.master_feed.clear_popout_nav_history();
     }
 
     /// Whether the full-page Master Control Center (`WorkspaceTab::Master`) is currently open.
@@ -868,6 +869,7 @@ impl AppState {
     pub fn dock_master_from_popout(&mut self, tx: &mut Tx) {
         self.master_popout = None;
         self.master_popout_focused = false;
+        self.master_feed.clear_popout_nav_history();
         self.master.open = false;
         self.switch_tab(WorkspaceTab::Master);
         self.master.pending_scroll_bottom = true;
@@ -890,6 +892,8 @@ impl AppState {
         self.master.mention_open = false;
         if !from_popout {
             self.close_master_popout();
+        } else {
+            self.master_feed.clear_popout_nav_history();
         }
         self.switch_tab(WorkspaceTab::Master);
         if from_popout {
@@ -2296,6 +2300,14 @@ impl AppState {
             if !tx.key_repeat() {
                 self.open_master_home(tx);
             }
+            return true;
+        }
+        if ev.is_command('[') && !ev.mods.shift && !ev.mods.alt {
+            self.navigate_back_in_window(tx);
+            return true;
+        }
+        if ev.is_command(']') && !ev.mods.shift && !ev.mods.alt {
+            self.navigate_forward_in_window(tx);
             return true;
         }
         if ev.is_command('n')

@@ -5120,3 +5120,426 @@ fn snooze_expiration_hand_raising_and_sidebar_wake_repartition() {
     );
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
+    use super::harness::{command, key_ev};
+    use crate::protocol::ResolvedThreadPr;
+    use rune::{Key, Runtime};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+
+    let mut t_chat = test_thread("t-chat-origin", "proj-t3code", "Origin chat thread");
+    t_chat.latest_run_completed_at = Some("2026-12-30T04:50:00Z".to_owned().into());
+    let mut t_a = test_thread("t-hub-nav-a", "proj-t3code", "Hub sheet alpha");
+    t_a.latest_run_completed_at = Some("2026-12-30T05:00:00Z".to_owned().into());
+    let mut t_b = test_thread("t-hub-nav-b", "proj-t3code", "Hub sheet beta");
+    t_b.latest_run_completed_at = Some("2026-12-30T05:05:00Z".to_owned().into());
+    let mut t_del = test_thread("t-hub-nav-del", "proj-t3code", "Deleted sheet");
+    t_del.latest_run_completed_at = Some("2026-12-30T05:06:00Z".to_owned().into());
+    state.threads.push(t_chat);
+    state.threads.push(t_a);
+    state.threads.push(t_b);
+    state.threads.push(t_del);
+
+    // Add a pooled remote environment so we also test remote `master-sheet-reply-input` focus.
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Remote Repo".to_owned(),
+        workspace_root: "/srv/remote".to_owned(),
+        ..Default::default()
+    }];
+    remote.threads = vec![test_thread("t-remote-nav", "proj-remote", "Remote nav sheet")];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    // Seed diff stats for t-hub-nav-a so the sheet header renders `master-sheet-diff-toggle`.
+    state.thread_diffs.insert(
+        "t-hub-nav-a".to_owned(),
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n fn a() {}\n+fn b() {}\n".to_owned(),
+    );
+
+    let now_ms = 1_798_607_500_000i64;
+    for (idx, tid) in ["t-hub-nav-a", "t-hub-nav-b", "t-hub-nav-del"]
+        .into_iter()
+        .enumerate()
+    {
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-nav-{tid}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid.to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-nav-{tid}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms + idx as i64 * 1_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    // Start cleanly on origin Chat thread, then enter Hub.
+    state.select_thread("t-chat-origin".to_owned());
+    state.nav_history.clear();
+    state.nav_index = 0;
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(rt.state.can_navigate_back());
+    assert!(!rt.state.can_navigate_forward());
+
+    let sample_pr = ResolvedThreadPr {
+        project_id: "proj-t3code".to_owned(),
+        host: Some("github.com".to_owned()),
+        repository: "sssionggg/r3".to_owned(),
+        number: 1423,
+        url: "https://github.com/sssionggg/r3/pull/1423".to_owned(),
+        state: Some("open".to_owned()),
+        is_draft: false,
+        title: Some("Hub nav history PR".to_owned()),
+        head_branch: Some("t3/hub-nav".to_owned()),
+        base_branch: Some("main".to_owned()),
+        checks_state: Some("failing".to_owned()),
+        review_decision: None,
+        mergeability: None,
+        rebase_required: None,
+        additions: Some(42),
+        deletions: Some(3),
+    };
+
+    // 1. Hub base -> Thread A (Chat) -> Thread A (Diff via UI button) -> Thread B -> stacked PR #1423
+    //    -> remote Thread sheet -> close back to Hub base.
+    rt.state
+        .master_peek_thread("env-home".to_owned(), "t-hub-nav-a".to_owned());
+    settle_frames(&mut rt, 3);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }]
+    );
+    assert!(
+        rt.state.composer.focused,
+        "focused-server Hub thread sheet must focus native composer"
+    );
+
+    // Toggle Diff via the actual sheet header button (verifies no inline mutation bypass).
+    rt.click("master-sheet-diff-toggle");
+    settle_frames(&mut rt, 3);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: true,
+        }]
+    );
+    assert!(
+        !rt.state.composer.focused,
+        "Diff sheet must not leave native composer focused"
+    );
+
+    // Open Thread B, then stack PR #1423 on top of Thread B.
+    rt.state
+        .master_peek_thread("env-home".to_owned(), "t-hub-nav-b".to_owned());
+    settle_frames(&mut rt, 2);
+    rt.state.push_master_sheet_pr(
+        "env-home".to_owned(),
+        Some("t-hub-nav-b".to_owned()),
+        sample_pr.clone(),
+    );
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+
+    // Open a remote thread sheet (which focuses `master-sheet-reply-input`), then close to base.
+    rt.state
+        .master_peek_thread("env-remote".to_owned(), "t-remote-nav".to_owned());
+    settle_frames(&mut rt, 3);
+    assert!(
+        rt.state.master_feed.is_sheet_reply_focused(),
+        "remote sheet must focus master-sheet-reply-input"
+    );
+
+    // Press Cmd+[ while `master-sheet-reply-input` is focused -> returns to stacked [Thread B, PR #1423].
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(matches!(
+        &rt.state.master_feed.sheet_stack[1].kind,
+        MasterSheetKind::PullRequest { number: 1423, .. }
+    ));
+    assert_eq!(
+        rt.state.master_feed.sheet_stack[1]
+            .pr
+            .as_deref()
+            .and_then(|p| p.title.as_deref()),
+        Some("Hub nav history PR"),
+        "PR sheet restoration must preserve cached PR metadata"
+    );
+    assert!(rt.state.can_navigate_forward());
+
+    // Press Cmd+] -> forward back to remote sheet (`t-remote-nav`).
+    command(&mut rt, ']', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-remote".to_owned(),
+            thread_id: "t-remote-nav".to_owned(),
+            show_diff: false,
+        }]
+    );
+
+    // Close sheet back to Hub base, focus Hub composer, then walk ALL the way back with Cmd+[ and toolbar.
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    rt.click(MASTER_INPUT_KEY);
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master.input.focused);
+
+    // From focused Hub composer: Cmd+[ -> remote sheet.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-remote".to_owned(),
+            thread_id: "t-remote-nav".to_owned(),
+            show_diff: false,
+        }]
+    );
+    // Toolbar `nav-back` -> stacked [Thread B, PR #1423].
+    rt.click("nav-back");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 2);
+    assert!(matches!(
+        &rt.state.master_feed.sheet_stack[1].kind,
+        MasterSheetKind::PullRequest { number: 1423, .. }
+    ));
+    // Cmd+[ -> Thread B (Chat) with native composer focused.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 3);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-b".to_owned(),
+            show_diff: false,
+        }]
+    );
+    assert!(rt.state.composer.focused);
+    // From focused native composer inside Hub sheet: Cmd+[ -> Thread A (Diff).
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: true,
+        }]
+    );
+    // Cmd+[ -> Thread A (Chat).
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }]
+    );
+    // Cmd+[ -> Hub base.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    // Cmd+[ -> Origin Chat thread (`t-chat-origin`) outside Hub!
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-chat-origin"));
+    assert!(!rt.state.can_navigate_back());
+    assert!(rt.state.can_navigate_forward());
+
+    // Toolbar `nav-forward` -> Hub base -> Cmd+] -> Thread A (Chat).
+    rt.click("nav-forward");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    command(&mut rt, ']', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }]
+    );
+
+    // 2. Branching from Thread A (Chat): opening Recap truncates forward history.
+    rt.state.master_peek_recap();
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Recap]
+    );
+    assert!(
+        !rt.state.can_navigate_forward(),
+        "opening a new sheet after going back must truncate forward history"
+    );
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }]
+    );
+
+    // 3. Cross-tab `↗` Open full thread from Hub sheet -> Cmd+[ returns directly to Hub sheet A!
+    rt.click("master-sheet-open");
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-nav-a"));
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }]
+    );
+    command(&mut rt, ']', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-hub-nav-a"));
+
+    // 4. Deleted thread in Hub sheet history is skipped cleanly without breaking Back/Forward.
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    rt.state
+        .master_peek_thread("env-home".to_owned(), "t-hub-nav-del".to_owned());
+    rt.state
+        .master_peek_thread("env-home".to_owned(), "t-hub-nav-b".to_owned());
+    settle_frames(&mut rt, 2);
+    if let Some(thr) = rt.state.threads.iter_mut().find(|t| t.id == "t-hub-nav-del") {
+        thr.deleted_at = Some("2026-12-30T06:00:00Z".to_owned().into());
+    }
+    command(&mut rt, '[', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-hub-nav-a".to_owned(),
+            show_diff: false,
+        }],
+        "Back must skip deleted Hub sheet threads and land on the previous valid sheet"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 5. Detached Hub popout (`popout:master`) tracks its own Cmd+[ / Cmd+] sheet history
+    //    without polluting main window `nav_history`.
+    let (mut pop_state, _pop_rx) = live();
+    pop_state.environment.environment_id = "env-home".to_owned();
+    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    pop_state
+        .threads
+        .push(test_thread("t-pop-1", "proj-t3code", "Popout sheet 1"));
+    pop_state
+        .threads
+        .push(test_thread("t-pop-2", "proj-t3code", "Popout sheet 2"));
+    pop_state.nav_history.clear();
+    pop_state.nav_index = 0;
+
+    let mut pop = Runtime::new(
+        pop_state,
+        crate::ui::popout::popout_thread_view,
+        (760.0, 680.0),
+        rune::Env::new(true, 1.0),
+    );
+    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
+    pop.on_key = Some(crate::ui::popout::handle_popout_key);
+    pop.frame(0.0);
+    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
+
+    pop.state
+        .master_peek_thread("env-home".to_owned(), "t-pop-1".to_owned());
+    pop.state
+        .master_peek_thread("env-home".to_owned(), "t-pop-2".to_owned());
+    settle_frames(&mut pop, 2);
+    assert!(
+        pop.state.nav_history.is_empty(),
+        "detached Hub popout sheets must never pollute main window nav_history"
+    );
+    assert!(pop.state.can_navigate_master_popout_back());
+    assert!(!pop.state.can_navigate_master_popout_forward());
+
+    pop.key(key_ev(Key::Command('['), true, false, false));
+    settle_frames(&mut pop, 2);
+    assert_eq!(
+        pop.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pop-1".to_owned(),
+            show_diff: false,
+        }]
+    );
+    pop.key(key_ev(Key::Command('['), true, false, false));
+    settle_frames(&mut pop, 2);
+    assert!(pop.state.master_feed.sheet_stack.is_empty());
+    pop.key(key_ev(Key::Command(']'), true, false, false));
+    settle_frames(&mut pop, 2);
+    assert_eq!(
+        pop.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pop-1".to_owned(),
+            show_diff: false,
+        }]
+    );
+    pop.key(key_ev(Key::Command(']'), true, false, false));
+    settle_frames(&mut pop, 2);
+    assert_eq!(
+        pop.state.current_master_sheet_kinds(),
+        vec![MasterSheetKind::Thread {
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pop-2".to_owned(),
+            show_diff: false,
+        }]
+    );
+    assert!(pop.state.nav_history.is_empty());
+}

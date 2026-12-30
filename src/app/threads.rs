@@ -1148,10 +1148,31 @@ impl AppState {
         self.composer_citation_drafts.remove(thread_id);
         self.prompt_history.remove(thread_id);
         self.thread_scroll_positions.borrow_mut().remove(thread_id);
-        self.nav_history.retain(|entry| match entry {
-            NavEntry::Thread(id) => id != thread_id,
-            _ => true,
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
+        let mut removed_before = 0usize;
+        let mut pos = 0usize;
+        self.nav_history.retain(|entry| {
+            let keep = match entry {
+                NavEntry::Thread(id) => id != thread_id,
+                NavEntry::Master(stack) => !stack.iter().any(|kind| {
+                    matches!(
+                        kind,
+                        super::MasterSheetKind::Thread {
+                            env_id,
+                            thread_id: tid,
+                            ..
+                        } if tid == thread_id && super::master_feed::norm_env_id(env_id) == focused_env
+                    )
+                }),
+                _ => true,
+            };
+            if !keep && pos < self.nav_index {
+                removed_before += 1;
+            }
+            pos += 1;
+            keep
         });
+        self.nav_index = self.nav_index.saturating_sub(removed_before);
         if self.nav_index >= self.nav_history.len() {
             self.nav_index = self.nav_history.len().saturating_sub(1);
         }
