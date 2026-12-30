@@ -5329,28 +5329,46 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
     let mut rt = Runtime::new(state, view, (1360.0, 860.0), env);
     rt.frame(0.0);
 
-    // 1. Intermediate commentary AssistantMessage must NOT reserve a tall inline footer;
-    //    hovering it floats a compact top-right pill with zero vertical shift, while hovering
-    //    the final AssistantMessage reveals its inline footer row.
+    // 1. Intermediate commentary AssistantMessage uses a compact non-overlapping footer row
+    //    below its text (shorter than the final reply's full footer) with zero vertical shift
+    //    on hover and zero overlap with the message body.
+    let (_, comm_md_y, _, comm_md_h) = rect_of(&rt, "md/a-commentary").expect("commentary text");
+    let (_, comm_meta_y, _, comm_meta_h) =
+        rect_of(&rt, "asst-meta/a-commentary").expect("commentary footer");
+    let (_, final_md_y, _, final_md_h) = rect_of(&rt, "md/a-final").expect("final text");
+    let (_, final_meta_y, _, final_meta_h) =
+        rect_of(&rt, "asst-meta/a-final").expect("final footer");
     assert!(
-        rt.find("asst-meta/a-commentary").is_none(),
-        "intermediate assistant commentary must not show an inline footer when unhovered"
+        comm_meta_y >= comm_md_y + comm_md_h - 0.5,
+        "commentary hover bar must sit below text (meta_y={comm_meta_y}, md_bottom={})",
+        comm_md_y + comm_md_h
+    );
+    assert!(
+        final_meta_y >= final_md_y + final_md_h - 0.5,
+        "final hover bar must sit below text (meta_y={final_meta_y}, md_bottom={})",
+        final_md_y + final_md_h
+    );
+    assert!(
+        comm_meta_h <= final_meta_h,
+        "intermediate commentary footer ({comm_meta_h}) should not exceed final footer ({final_meta_h})"
     );
     let (_, final_y_before) = rt
         .find("item/a-final")
         .expect("final assistant message rendered");
     rt.update(|s, _| s.hovered_timeline_item = Some("a-commentary".to_owned()));
     rt.frame(0.5 / 60.0);
+    let (_, comm_meta_y_hover, _, _) =
+        rect_of(&rt, "asst-meta/a-commentary").expect("commentary footer hovered");
     assert!(
-        rt.find("asst-meta/a-commentary").is_some(),
-        "hovering intermediate assistant commentary floats its compact action pill"
+        comm_meta_y_hover >= comm_md_y + comm_md_h - 0.5,
+        "hovered commentary action bar must never overlap text"
     );
     let (_, final_y_during_hover) = rt
         .find("item/a-final")
         .expect("final assistant message still rendered");
     assert!(
         (final_y_before - final_y_during_hover).abs() < 0.5,
-        "floating commentary pill must not shift content below ({final_y_before} -> {final_y_during_hover})"
+        "hovering commentary must not shift content below ({final_y_before} -> {final_y_during_hover})"
     );
     rt.update(|s, _| s.hovered_timeline_item = Some("a-final".to_owned()));
     rt.frame(0.75 / 60.0);
@@ -6018,6 +6036,298 @@ fn footer_sits_beside_the_bubble(compact: bool) {
     rt.click(&format!("msg-copy/{id}"));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.copied_message_id.as_deref(), Some(id.as_str()));
+}
+
+#[test]
+fn assistant_hover_actions_never_overlap_text_across_modes_and_widths() {
+    let long_reply = "Based on the live `stable-public` nodes in `onchain-frankfurt-production` \
+        (Prometheus) and AWS (`eu-central-1`) Linux On-Demand rates (`730 hr/mo`): \
+        here is the full breakdown of current fleet allocation and monthly cost.";
+    let long_commentary = "Checking live Prometheus metrics across `onchain-frankfurt-production` \
+        nodes and reconciling instance pricing before producing the final summary table.";
+
+    let make_items = || {
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-hover".to_owned(),
+                message_id: "um-hover".to_owned(),
+                text: "Summarize the live stable-public fleet pricing and check every node.".to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T15:55:00Z".to_owned(),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-comm".to_owned(),
+                message_id: "am-comm".to_owned(),
+                text: long_commentary.to_owned(),
+                streaming: false,
+                timestamp: "2026-12-30T15:56:00Z".to_owned(),
+                meta: None,
+            },
+            TimelineItem::CommandExecution(Box::new(crate::protocol::CommandExecutionItem {
+                id: "cmd-hover".to_owned(),
+                command: "kubectl get nodes".to_owned(),
+                title: Some("Ran kubectl get nodes".to_owned()),
+                description: None,
+                output: Some("ready".to_owned()),
+                running: false,
+                output_from: None,
+                exit_code: Some(0),
+                started_at: Some("2026-12-30T15:56:05Z".to_owned()),
+                updated_at: Some("2026-12-30T15:57:00Z".to_owned()),
+            })),
+            TimelineItem::AssistantMessage {
+                id: "a-reply".to_owned(),
+                message_id: "am-reply".to_owned(),
+                text: long_reply.to_owned(),
+                streaming: false,
+                timestamp: "2026-12-30T15:57:00Z".to_owned(),
+                meta: None,
+            },
+            TimelineItem::Checkpoint {
+                id: "chk-hover".to_owned(),
+                checkpoint_id: "chk-1".to_owned(),
+                scope_id: "default".to_owned(),
+                turn_count: 1,
+                files_count: 0,
+            },
+        ]
+    };
+
+    // 1. Main chat across Comfortable & Compact modes and both wide & narrow window widths.
+    for (compact, win) in [
+        (false, (1360.0, 960.0)),
+        (true, (1360.0, 960.0)),
+        (false, (680.0, 960.0)),
+        (true, (680.0, 960.0)),
+    ] {
+        let mut state = AppState::new_with_fixtures();
+        state.persisted.compact_chat = compact;
+        let tid = state.selected_thread.clone().expect("active thread");
+        if let Some(thr) = state.threads.iter_mut().find(|t| t.id == tid) {
+            thr.status = "completed".to_owned();
+        }
+        state.timelines.insert(tid, make_items());
+        let mut rt = Runtime::new(state, view, win, Env::new(true, 1.0));
+        settle_frames(&mut rt, 10);
+
+        // Final reply followed by a Checkpoint must still receive the full footer in Comfortable mode.
+        let (_, _, _, comm_h) = rect_of(&rt, "asst-meta/a-comm").expect("comm meta");
+        let (_, _, _, reply_h) = rect_of(&rt, "asst-meta/a-reply").expect("reply meta");
+        if !compact {
+            assert!(
+                reply_h > comm_h,
+                "final reply before Checkpoint should get full footer ({reply_h} > {comm_h})"
+            );
+        }
+
+        for id in ["a-comm", "a-reply"] {
+            let (item_x, item_y_before, item_w, item_h_before) =
+                rect_of(&rt, &format!("item/{id}")).expect("assistant item");
+            let (_, chk_y_before, _, _) = rect_of(&rt, "item/chk-hover").expect("checkpoint row");
+
+            rt.update(|s, _| s.hovered_timeline_item = Some(id.to_owned()));
+            settle_frames(&mut rt, 4);
+
+            let (_, item_y_hover, _, item_h_hover) =
+                rect_of(&rt, &format!("item/{id}")).expect("assistant item hovered");
+            let (_, chk_y_hover, _, _) =
+                rect_of(&rt, "item/chk-hover").expect("checkpoint row hovered");
+            let (_, md_y, _, md_h) =
+                rect_of(&rt, &format!("md/{id}")).expect("assistant markdown");
+            let (meta_x, meta_y, meta_w, meta_h) =
+                rect_of(&rt, &format!("asst-meta/{id}")).expect("assistant meta");
+
+            assert!(
+                (item_y_before - item_y_hover).abs() < 0.5
+                    && (item_h_before - item_h_hover).abs() < 0.5
+                    && (chk_y_before - chk_y_hover).abs() < 0.5,
+                "hovering {id} (compact={compact}, win={win:?}) must cause zero layout shift"
+            );
+            assert!(
+                meta_y >= md_y + md_h - 0.5,
+                "hover bar for {id} (compact={compact}, win={win:?}) overlaps text: meta_y={meta_y}, md_bottom={}",
+                md_y + md_h
+            );
+            assert!(
+                meta_y + meta_h <= item_y_hover + item_h_hover + 0.5,
+                "hover bar for {id} extends outside item bounds"
+            );
+            assert!(
+                meta_x >= item_x - 0.5 && meta_x + meta_w <= item_x + item_w + 1.0,
+                "hover bar for {id} overflows horizontally: meta=[{meta_x}..{}], item=[{item_x}..{}]",
+                meta_x + meta_w,
+                item_x + item_w
+            );
+
+            rt.click(&format!("asst-copy/{id}"));
+            settle_frames(&mut rt, 2);
+            assert_eq!(rt.state.copied_message_id.as_deref(), Some(id));
+            rt.update(|s, _| {
+                s.hovered_timeline_item = None;
+                s.copied_message_id = None;
+            });
+            settle_frames(&mut rt, 2);
+        }
+    }
+
+    // 2. Slide-Over Sheet (Hub) at narrow/standard width: hover bar sits strictly below text.
+    {
+        let mut state = AppState::new_with_fixtures();
+        state.persisted.compact_chat = true;
+        let env_id = state.environment.environment_id.clone();
+        let tid = state.selected_thread.clone().expect("active thread");
+        state.timelines.insert(tid.clone(), make_items());
+        state.switch_tab(WorkspaceTab::Master);
+        state.push_master_sheet_thread(env_id, tid);
+        let mut rt = Runtime::new(state, view, (920.0, 900.0), Env::new(true, 1.0));
+        settle_frames(&mut rt, 10);
+
+        let (item_x, item_y, item_w, item_h) =
+            rect_of(&rt, "item/a-reply").expect("sheet assistant item");
+        rt.update(|s, _| s.hovered_timeline_item = Some("a-reply".to_owned()));
+        settle_frames(&mut rt, 4);
+        let (_, item_y_after, _, item_h_after) =
+            rect_of(&rt, "item/a-reply").expect("sheet assistant item hovered");
+        let (_, md_y, _, md_h) = rect_of(&rt, "md/a-reply").expect("sheet assistant markdown");
+        let (meta_x, meta_y, meta_w, _) =
+            rect_of(&rt, "asst-meta/a-reply").expect("sheet assistant meta");
+        assert!((item_y - item_y_after).abs() < 0.5 && (item_h - item_h_after).abs() < 0.5);
+        assert!(
+            meta_y >= md_y + md_h - 0.5,
+            "sheet hover bar must not overlap text: meta_y={meta_y}, md_bottom={}",
+            md_y + md_h
+        );
+        assert!(meta_x >= item_x - 0.5 && meta_x + meta_w <= item_x + item_w + 1.0);
+    }
+}
+
+#[test]
+fn user_hover_actions_never_overlap_bubble_at_wide_and_narrow_widths() {
+    let long_prompt = "Can we check every stable-public node in onchain-frankfurt-production \
+        and compare its live Prometheus usage against AWS On-Demand pricing across the fleet?";
+
+    // 1. Wide main chat: meta sits cleanly beside the user bubble without overlapping it.
+    {
+        let mut state = AppState::new_with_fixtures();
+        let tid = state.selected_thread.clone().expect("active thread");
+        state.timelines.insert(
+            tid,
+            vec![TimelineItem::UserMessage {
+                id: "u-wide".to_owned(),
+                message_id: "um-wide".to_owned(),
+                text: long_prompt.to_owned(),
+                attachments: Vec::new(),
+                timestamp: "2026-12-30T15:57:00Z".to_owned(),
+                automation: None,
+            }],
+        );
+        let mut rt = Runtime::new(state, view, (1360.0, 900.0), Env::new(true, 1.0));
+        settle_frames(&mut rt, 10);
+
+        let (item_x, item_y, item_w, item_h) = rect_of(&rt, "item/u-wide").expect("user row");
+        rt.update(|s, _| s.hovered_timeline_item = Some("u-wide".to_owned()));
+        settle_frames(&mut rt, 4);
+        let (_, item_y_hover, _, item_h_hover) =
+            rect_of(&rt, "item/u-wide").expect("user row hovered");
+        let (meta_x, meta_y, meta_w, meta_h) =
+            rect_of(&rt, "msg-meta/u-wide").expect("user meta");
+        let (bubble_x, _, _, _) = rect_of(&rt, "user-bubble").expect("user bubble");
+
+        assert!((item_y - item_y_hover).abs() < 0.5 && (item_h - item_h_hover).abs() < 0.5);
+        assert!(
+            meta_x + meta_w <= bubble_x + 0.5,
+            "beside user meta must sit strictly left of bubble: meta_right={}, bubble_x={bubble_x}",
+            meta_x + meta_w
+        );
+        assert!(meta_x >= item_x - 0.5 && meta_x + meta_w <= item_x + item_w + 1.0);
+        assert!(meta_y >= item_y_hover - 0.5 && meta_y + meta_h <= item_y_hover + item_h_hover + 0.5);
+    }
+
+    // 2. Narrow Side Chat pane (`340px`, `feed_w = 308px`): user meta stacks cleanly below
+    //    the bubble so it never covers or crushes the bubble text, and assistant meta sits
+    //    strictly below assistant prose without overflowing horizontally.
+    {
+        let mut state = AppState::new_with_fixtures();
+        let parent_thr = state.active_thread().expect("parent shell").clone();
+        let side_id = "thr-side-narrow".to_owned();
+        let mut side_thr = parent_thr.clone();
+        side_thr.id = side_id.clone();
+        side_thr.lineage = Some(Box::new(crate::protocol::ThreadLineage::side_chat_of(&parent_thr)));
+        side_thr.title = "Narrow side chat".to_owned();
+        state.threads.push(side_thr);
+        state.timelines.insert(
+            side_id.clone(),
+            vec![
+                TimelineItem::UserMessage {
+                    id: "u-narrow".to_owned(),
+                    message_id: "um-narrow".to_owned(),
+                    text: long_prompt.to_owned(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-30T15:57:00Z".to_owned(),
+                    automation: None,
+                },
+                TimelineItem::AssistantMessage {
+                    id: "a-narrow".to_owned(),
+                    message_id: "am-narrow".to_owned(),
+                    text: "Based on the live `stable-public` nodes in `onchain-frankfurt-production`, \
+                        all instances are running within budget."
+                        .to_owned(),
+                    streaming: false,
+                    timestamp: "2026-12-30T15:58:00Z".to_owned(),
+                    meta: None,
+                },
+            ],
+        );
+        state.inspector.set_width(340.0);
+        state.open_side_chat_from_sidebar(&side_id);
+        let mut rt = Runtime::new(state, view, (1360.0, 900.0), Env::new(true, 1.0));
+        settle_frames(&mut rt, 10);
+
+        let (u_item_x, u_item_y, u_item_w, u_item_h) =
+            rect_of(&rt, "item/u-narrow").expect("narrow user row");
+        rt.update(|s, _| s.hovered_timeline_item = Some("u-narrow".to_owned()));
+        settle_frames(&mut rt, 4);
+        let (_, u_item_y_h, _, u_item_h_h) =
+            rect_of(&rt, "item/u-narrow").expect("narrow user row hovered");
+        let (u_meta_x, u_meta_y, u_meta_w, _) =
+            rect_of(&rt, "msg-meta/u-narrow").expect("narrow user meta");
+        let (_, u_bubble_y, _, u_bubble_h) = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some("user-bubble"))
+            .find(|e| e.rect[0] >= u_item_x - 1.0 && e.rect[0] + e.rect[2] <= u_item_x + u_item_w + 1.0)
+            .map(|e| (e.rect[0], e.rect[1], e.rect[2], e.rect[3]))
+            .expect("narrow user bubble");
+
+        assert!((u_item_y - u_item_y_h).abs() < 0.5 && (u_item_h - u_item_h_h).abs() < 0.5);
+        assert!(
+            u_meta_y >= u_bubble_y + u_bubble_h - 0.5,
+            "narrow user meta must stack strictly below bubble: meta_y={u_meta_y}, bubble_bottom={}",
+            u_bubble_y + u_bubble_h
+        );
+        assert!(u_meta_x >= u_item_x - 0.5 && u_meta_x + u_meta_w <= u_item_x + u_item_w + 1.0);
+        rt.click("msg-copy/u-narrow");
+        settle_frames(&mut rt, 2);
+        assert_eq!(rt.state.copied_message_id.as_deref(), Some("u-narrow"));
+
+        let (a_item_x, a_item_y, a_item_w, a_item_h) =
+            rect_of(&rt, "item/a-narrow").expect("narrow assistant row");
+        rt.update(|s, _| s.hovered_timeline_item = Some("a-narrow".to_owned()));
+        settle_frames(&mut rt, 4);
+        let (_, a_item_y_h, _, a_item_h_h) =
+            rect_of(&rt, "item/a-narrow").expect("narrow assistant row hovered");
+        let (_, a_md_y, _, a_md_h) = rect_of(&rt, "md/a-narrow").expect("narrow assistant md");
+        let (a_meta_x, a_meta_y, a_meta_w, _) =
+            rect_of(&rt, "asst-meta/a-narrow").expect("narrow assistant meta");
+        assert!((a_item_y - a_item_y_h).abs() < 0.5 && (a_item_h - a_item_h_h).abs() < 0.5);
+        assert!(
+            a_meta_y >= a_md_y + a_md_h - 0.5,
+            "narrow assistant meta must sit below text: meta_y={a_meta_y}, md_bottom={}",
+            a_md_y + a_md_h
+        );
+        assert!(a_meta_x >= a_item_x - 0.5 && a_meta_x + a_meta_w <= a_item_x + a_item_w + 1.0);
+    }
 }
 
 #[test]
