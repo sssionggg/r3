@@ -159,6 +159,7 @@ pub(crate) fn review_button(
     s: &AppState,
     view: &OpenPullRequestView,
     gate: &PrGate,
+    compact: bool,
     k: &Kit,
 ) -> Option<El> {
     let waiting = s.pr_reviews.comments(&view.key).len();
@@ -172,14 +173,15 @@ pub(crate) fn review_button(
         format!("Finish review ({waiting})")
     } else if started {
         "Finish review".to_owned()
-    } else if gate.verdicts == [ReviewVerdict::Comment] {
-        "Comment…".to_owned()
     } else {
-        // "Review PR" beside it has an agent do it.
-        "Write review…".to_owned()
+        "Review".to_owned()
     };
+    let mut button = Button::new(label);
+    if compact {
+        button = button.control_size(ControlSize::Small);
+    }
     Some(
-        Button::new(label)
+        button
             .variant(if started { ButtonVariant::Contrast } else { ButtonVariant::Outline })
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.open_pr_review(None);

@@ -14,14 +14,12 @@ use crate::protocol::{
     ThreadShell,
     auto_merge_badge_label, format_relative_time, parse_iso8601_utc_ms,
 };
-use crate::ui::pr_review::{more_button, reopen_button};
-use crate::ui::prs_issues_view::{
-    PrLane, PrSmartAction, folded, make_resolved_pr_link, pr_quick_action_thread_title,
-    resolve_pr_smart_action,
-};
+use crate::ui::pr_review::{more_button, reopen_button, review_button};
+use crate::ui::pr_page::{drawer_blockers, message_thread, open_thread, open_thread_button, thread_bar};
+use crate::ui::prs_issues_view::{PrFacts, folded};
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_ALERT_TRIANGLE, ICON_BRANCH, ICON_CHECK, ICON_CHEVRON_DOWN,
-    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, ICON_PR_MERGED, ICON_SPARK,
+    ICON_CHEVRON_RIGHT, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, ICON_PR_MERGED,
     SCROLL_FADE, TabStop as _, centered_status, check_box, count_label, diff_stat, faint_meta,
     group_digits, group_label, h_hairline, icon_tooltip, loading_spinner, meta_font,
     meta_medium_font, mono_tiny, num, pr_look, refresh_icon_button, sentence_case, small_button,
@@ -168,8 +166,7 @@ pub(crate) fn view_entry(s: &AppState, view: &OpenPullRequestView) -> PullReques
             state: view_state(view).to_owned(),
             ..PullRequestEntry::default()
         });
-    // Always overlay fresh live fields from `view.detail` so the PR detail header and smart
-    // action button never stay stuck on stale list-cache values (e.g. outdated Conflicts).
+    // Fresh detail takes precedence over the list, including resolved conflicts.
     if let Some(d) = view.detail.as_ref() {
         if !d.title.is_empty() {
             entry.title = d.title.clone();
@@ -262,6 +259,7 @@ pub(crate) struct PrGate {
     pub can_reopen: bool,
     pub can_mark_ready: bool,
     pub can_merge: bool,
+    pub merge_blocker: Option<&'static str>,
     pub can_enable_auto_merge: bool,
     pub can_disable_auto_merge: bool,
     pub prefer_auto_merge: bool,
@@ -384,12 +382,8 @@ impl PrGate {
         let may_change = |action: &str| may_explicit(action) || (!live && can_operate);
         let merge_methods = view.allowed_merge_methods();
         let merge_method = view.effective_merge_method();
-        let detail_mergeability = detail.map(|d| folded(Some(&d.mergeability))).unwrap_or_default();
-        let effective_mergeability = if !detail_mergeability.is_empty() {
-            detail_mergeability
-        } else {
-            folded(list_entry.map(|e| e.mergeability.as_str()))
-        };
+        let entry = view_entry(s, view);
+        let facts = PrFacts::of(&entry);
         let stack_position = view.stack_position(list_entry.and_then(|e| e.stack.as_deref()));
         let stack_base = view
             .stack
@@ -410,9 +404,8 @@ impl PrGate {
         } else {
             (None, None)
         };
-        let is_draft = detail.is_some_and(|d| d.is_draft)
-            || (detail.is_none() && list_entry.is_some_and(|e| e.is_draft));
-        let conflicting = matches!(effective_mergeability.as_str(), "conflicting" | "dirty");
+        let is_draft = entry.is_draft;
+        let conflicting = facts.conflicting;
         let unresolved_threads_block_merge =
             detail.is_some_and(|d| d.unresolved_threads_block_merge == Some(true));
         let merge_queue = detail
@@ -433,23 +426,39 @@ impl PrGate {
         };
         let can_enable_auto_merge = may_explicit("enable-auto-merge") && merge_method.is_some();
         let can_disable_auto_merge = detail.is_some() && may("disable-auto-merge");
-        let checks_pending = detail.map_or_else(
-            || folded(list_entry.and_then(|e| e.checks_state.as_deref())) == "pending",
-            |d| {
-                d.checks.iter().any(|ck| {
-                    matches!(
-                        ck.outcome(),
-                        CheckOutcome::Pending | CheckOutcome::ActionRequired
-                    )
-                })
-            },
-        );
+        let merge_blocker = if conflicting {
+            Some("Merge opens when conflicts are resolved")
+        } else if facts.checks_failing {
+            Some("Merge opens when checks pass")
+        } else if facts.changes_requested {
+            Some("Merge opens when requested changes are approved")
+        } else if facts.behind {
+            Some("Merge opens when the branch is up to date")
+        } else if unresolved_threads_block_merge {
+            Some("Resolve all threads before merging")
+        } else if facts.checks_pending {
+            Some("Merge opens when checks pass")
+        } else if facts.review_required {
+            Some("Merge opens once approved")
+        } else if facts.blocked {
+            Some("Branch rules are blocking this merge")
+        } else if live && detail.is_none() {
+            Some("Merge requires pull request details")
+        } else if merge_method.is_none() {
+            Some("No merge method is available for this repository")
+        } else if !may("merge") {
+            Some("You don’t have permission to merge this pull request")
+        } else {
+            None
+        };
         let prefer_auto_merge = auto_merge_enabled == Some(false)
             && merge_queue.is_none()
-            && checks_pending
+            && facts.checks_pending
             && can_enable_auto_merge
             && !is_draft
-            && !conflicting;
+            && !conflicting
+            && !facts.changes_requested
+            && !facts.behind;
         Self {
             can_approve,
             verdicts,
@@ -459,6 +468,7 @@ impl PrGate {
             can_reopen: state.eq_ignore_ascii_case("closed") && may_change("reopen"),
             can_mark_ready: may("ready"),
             can_merge: may("merge") && merge_method.is_some(),
+            merge_blocker,
             can_enable_auto_merge,
             can_disable_auto_merge,
             prefer_auto_merge,
@@ -479,13 +489,19 @@ impl PrGate {
         }
     }
 
-    /// Whether the merge button works right now.
+    /// Host permissions used by merge commands, including confirmed panel actions.
     pub fn merge_ready(&self) -> bool {
         self.can_merge
             && !self.is_draft
             && !self.conflicting
             && !self.unresolved_threads_block_merge
             && self.merge_pending.is_none()
+    }
+
+    /// The native controls also wait on checks and reviews, even if the host allows an override.
+    pub fn merge_button_enabled(&self) -> bool {
+        self.stack_merge_blocked.is_none()
+            && (self.prefer_auto_merge || (self.merge_ready() && self.merge_blocker.is_none()))
     }
 }
 
@@ -619,7 +635,6 @@ pub(crate) fn merge_action_copy(
     gate: &PrGate,
     confirming: bool,
     compact: bool,
-    ready_highlight: bool,
 ) -> (String, String) {
     let auto_merge = gate.prefer_auto_merge;
     let full_method = merge_label(gate.merge_method.as_deref());
@@ -642,10 +657,10 @@ pub(crate) fn merge_action_copy(
         } else {
             "Merge stack".to_owned()
         }
-    } else if compact {
-        "Merge PR".to_owned()
-    } else {
+    } else if confirming {
         full_method.to_owned()
+    } else {
+        "Merge".to_owned()
     };
 
     let label = if view.action_busy.as_deref() == Some("enable-auto-merge") {
@@ -674,8 +689,8 @@ pub(crate) fn merge_action_copy(
         )
     } else if gate.is_draft {
         "Mark PR ready for review before merging".to_owned()
-    } else if gate.unresolved_threads_block_merge {
-        "Resolve all threads before merging".to_owned()
+    } else if let Some(reason) = gate.merge_blocker {
+        reason.to_owned()
     } else if let Some(count) = gate.stack_merge_count {
         let base = gate.stack_base.as_deref().unwrap_or("base");
         format!(
@@ -684,8 +699,6 @@ pub(crate) fn merge_action_copy(
             count_label(count, "PR", "PRs"),
             full_method.to_lowercase()
         )
-    } else if compact && !ready_highlight {
-        "Merge pull request (still waiting on review or checks)".to_owned()
     } else if compact {
         format!("Merge this pull request on {}", host_name(view))
     } else {
@@ -693,6 +706,21 @@ pub(crate) fn merge_action_copy(
     };
 
     (label, tooltip)
+}
+
+/// Keep the reason visible even when a disabled button cannot receive pointer events.
+pub(crate) fn merge_explanation(gate: &PrGate, open: bool, k: &Kit) -> Option<El> {
+    if !open || gate.is_draft || gate.is_auto_merge_armed() || gate.merge_button_enabled() {
+        return None;
+    }
+    let reason = gate.stack_merge_blocked.as_deref().or(gate.merge_blocker)?;
+    Some(
+        text(reason.to_owned())
+            .key("pr-merge-reason")
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap(),
+    )
 }
 
 /// Ghost "Cancel" button paired with a pending merge confirmation.
@@ -706,50 +734,6 @@ pub(crate) fn merge_cancel_button(key: &'static str, compact: bool, busy: bool, 
         btn = btn.control_size(ControlSize::Small);
     }
     btn.build(k)
-}
-
-/// Renders an "Open PR thread" button (`Needs you` / `Working…` / `PR thread`) opening `thr` with
-/// an untouched composer.
-pub(crate) fn pr_thread_button(
-    thr: &ThreadShell,
-    key: &'static str,
-    compact: bool,
-    reflect_live_state: bool,
-    shortcut: Option<&'static str>,
-    k: &Kit,
-) -> El {
-    let tid = thr.id.clone();
-    let title = if thr.title.trim().is_empty() {
-        "PR thread"
-    } else {
-        thr.title.as_str()
-    };
-    let active = reflect_live_state && (thr.is_working_or_waiting() || thr.needs_attention());
-    let btn_lbl = if !reflect_live_state {
-        "PR thread"
-    } else if thr.needs_attention() {
-        "Needs you"
-    } else if thr.is_working_or_waiting() {
-        "Working…"
-    } else {
-        "PR thread"
-    };
-    let mut btn = Button::new(btn_lbl)
-        .icon(if active { &ICON_BRANCH } else { &ICON_SPARK })
-        .variant(ButtonVariant::Outline)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.open_thread_with_prefill(tid.clone(), None, tx);
-        });
-    if compact {
-        btn = btn.control_size(ControlSize::Small);
-    }
-    icon_tooltip(
-        btn.build(k),
-        key,
-        format!("Open PR thread: {title}"),
-        shortcut,
-        Placement::Bottom,
-    )
 }
 
 /// Approve / Approved button shared between the PR drawer and full PR page. Pass `""` for `key`
@@ -795,7 +779,7 @@ pub(crate) fn pr_ready_button(
     let label = if view.action_busy.as_deref() == Some("ready") {
         "Marking ready…"
     } else {
-        "Ready for review"
+        "Mark ready"
     };
     let mut btn = Button::new(label)
         .key(key)
@@ -1084,55 +1068,6 @@ pub(crate) fn pr_markdown_memo(key: String, body: &str, text_w: f32, k: &Kit) ->
     let dark = crate::ui::theme::is_dark(k);
     let ver = (dark, text_w.to_bits(), hash_str(body), body.len());
     crate::ui::custom::memo(key, ver, || pr_markdown(body, text_w, k))
-}
-
-/// Runs the PR smart action button according to the 3-state PR thread contract:
-/// 1. If the PR already has a dedicated PR action thread (`existing_pr_action`), reuse it.
-/// 2. Otherwise, fork a new isolated-worktree PR thread from `fork_parent` (if a linked parent
-///    thread exists) or launch a fresh isolated-worktree PR thread, and remember it for this PR.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn launch_pr_agent(
-    s: &mut AppState,
-    tx: &mut Tx,
-    pr: &PullRequestEntry,
-    existing_pr_action: Option<String>,
-    fork_parent: Option<String>,
-    action: Option<&PrSmartAction>,
-    prompt: &str,
-    background: bool,
-) {
-    let label = action.map(|a| a.label);
-    let title = pr_quick_action_thread_title(label, pr.number, &pr.title);
-    let link = Some(make_resolved_pr_link(pr));
-    let reusable = existing_pr_action.filter(|tid| {
-        s.thread_by_id(tid)
-            .is_some_and(|t| t.deleted_at.is_none() && !t.is_archived() && !t.is_side_chat())
-    });
-    if let Some(tid) = reusable {
-        if background {
-            s.send_pr_followup_in_background(
-                tid,
-                prompt.to_owned(),
-                link,
-                label.unwrap_or("PR thread"),
-            );
-        } else {
-            s.continue_thread_for_pr(tid, prompt.to_owned(), link, tx);
-        }
-    } else if background {
-        s.launch_pr_thread_in_background(
-            fork_parent,
-            pr.project_id.clone(),
-            title,
-            prompt.to_owned(),
-            link,
-            label.unwrap_or("PR thread"),
-        );
-    } else if let Some(parent_tid) = fork_parent.filter(|pid| s.thread_by_id(pid).is_some()) {
-        s.fork_thread_for_pr(parent_tid, title, prompt.to_owned(), link, tx);
-    } else {
-        s.start_thread_for_pr_with_prefill(pr.project_id.clone(), title, prompt.to_owned(), link, tx);
-    }
 }
 
 pub(crate) fn render_overview(
@@ -1461,7 +1396,7 @@ fn render_review_guide_card(s: &AppState, view: &OpenPullRequestView, k: &Kit) -
                 .gap(8.0)
                 .center_y()
                 .fill(c.layer_02.alpha(0.32))
-                .child(icon(&ICON_SPARK, 12.5).color(c.icon_accent).shrink_by(0.0))
+                .child(icon(&ICON_FILE, 12.5).color(c.icon_accent).shrink_by(0.0))
                 .child(
                     text("Review guide")
                         .font(meta_medium_font(k))
@@ -2494,7 +2429,6 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     );
 
     let is_open = state.eq_ignore_ascii_case("open");
-    let shows_actions = is_open && (view.detail.is_some() || !view.loading);
     let gate = PrGate::of(s, view);
     let mut header_meta = row().w_full().gap(6.0).center_y().flex_wrap();
     header_meta = header_meta.child(status_label(look.label, look.color, k));
@@ -2564,7 +2498,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         header_meta = header_meta.child(diff_stat(detail.additions, detail.deletions, k));
         // An open PR's Approve button already says when it's approved.
         if let Some(dec) = detail.review_decision.as_deref()
-            && !(shows_actions && dec == "approved")
+            && !(is_open && dec == "approved")
         {
             let variant = match dec {
                 "approved" => BadgeVariant::Success,
@@ -2634,15 +2568,14 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         .min_h(0.0)
         .fill(c.bg_deep);
 
-
-    // Linked Threads & Side Chats + Quick-Suggest into Side Chat right on the PR detail header.
+    // Keep navigation to other linked threads and side chats alongside the PR metadata.
     let env_id = view.environment_id.as_deref();
     let synthetic_pr = view_entry(s, view);
-
+    let thread = message_thread(s, view, &synthetic_pr);
     let mut linked_threads: Vec<&ThreadShell> = s.threads_linked_to_pr_in_env(env_id, &synthetic_pr);
     if let Some(tid) = view.thread_id.as_deref()
         && !linked_threads.iter().any(|t| t.id == tid)
-        && let Some(thr) = s.thread_by_id(tid)
+        && let Some(thr) = s.thread_in_env(env_id.unwrap_or(&s.environment.environment_id), tid)
         && !thr.is_side_chat()
     {
         linked_threads.insert(0, thr);
@@ -2652,70 +2585,21 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
     } else {
         Vec::new()
     };
-    let authored_by_other = s.is_pr_authored_by_other_user_in_env(
-        env_id.unwrap_or(s.environment.environment_id.as_str()),
-        &synthetic_pr,
-    );
-    let pr_action_thr = s.pr_action_thread_for_pr_in_env(env_id, &synthetic_pr).or_else(|| {
-        view.thread_id
-            .as_deref()
-            .and_then(|tid| s.thread_by_id(tid))
-            .filter(|t| {
-                t.deleted_at.is_none()
-                    && !t.is_archived()
-                    && !t.is_side_chat()
-                    && AppState::is_pr_action_title(&t.title, &synthetic_pr)
-            })
-    });
-    let existing_pr_action_tid = pr_action_thr.map(|t| t.id.clone());
-    let fork_parent_tid: Option<String> = linked_threads
-        .iter()
-        .find(|t| existing_pr_action_tid.as_deref() != Some(t.id.as_str()))
-        .map(|t| t.id.clone());
-    let smart_action = resolve_pr_smart_action(
-        &synthetic_pr,
-        existing_pr_action_tid.is_some(),
-        authored_by_other,
-    );
-    let can_operate_links = s.env_can(env_id, "orchestration:operate");
-
-    let lane = crate::ui::prs_issues_view::classify_pr_lane_in_env(
-        s,
-        env_id.unwrap_or(s.environment.environment_id.as_str()),
-        &synthetic_pr,
-    );
-    let active_pr_action_thr =
-        pr_action_thr.filter(|t| t.is_working_or_waiting() || t.needs_attention());
-    let top_bar_owns_smart_action = is_open
-        && can_operate_links
-        && (lane == PrLane::FixAndShip || (authored_by_other && smart_action.is_some()));
-
-    let action_bar: Option<El> = if shows_actions || gate.can_reopen || pr_action_thr.is_some() {
+    let action_bar = if is_open || gate.can_reopen || s.pr_reviews.is_started(&view.key) {
         let busy = view.action_busy.is_some();
-        let (is_draft, conflicting) = (gate.is_draft, gate.conflicting);
-        let can_merge_now = gate.merge_ready()
-            && !busy
-            && gate.stack_merge_blocked.is_none();
-
-        let mut bar = row().key("pr-view-actions-bar").gap(6.0).center_y().shrink_by(0.0);
-        let mut has_actions = false;
-
-        // Only offer Approve when the viewer actually has permission to approve (never show a
-        // confusing Approve/Approved button on your own PR where GitHub forbids self-approval).
-        if shows_actions && gate.can_approve {
-            has_actions = true;
-            let approve_primary = lane == PrLane::ReviewQueue && !gate.approved;
+        let mut bar = row()
+            .key("pr-view-actions-bar")
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .children(review_button(s, view, &gate, true, k));
+        if is_open && gate.can_approve {
             bar = bar.child(icon_tooltip(
                 pr_approve_button(
                     view,
                     &gate,
-                    if gate.approved {
-                        ButtonVariant::Ghost
-                    } else if approve_primary {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    },
+                    ButtonVariant::Outline,
                     busy || gate.approved,
                     true,
                     "",
@@ -2731,218 +2615,16 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 Placement::Bottom,
             ));
         }
-
-        if shows_actions && is_draft && gate.can_mark_ready {
-            has_actions = true;
-            bar = bar.child(icon_tooltip(
-                pr_ready_button(
-                    view,
-                    if lane == PrLane::Draft {
-                        ButtonVariant::Contrast
-                    } else {
-                        ButtonVariant::Outline
-                    },
-                    busy,
-                    true,
-                    "",
-                    k,
-                ),
+        if is_open && gate.is_draft {
+            bar = bar.child(pr_ready_button(
+                view,
+                ButtonVariant::Outline,
+                busy || !gate.can_mark_ready,
+                true,
                 "pr-view-ready",
-                "Mark draft pull request ready for review",
-                None,
-                Placement::Bottom,
-            ));
-        }
-
-        // Status-driven PR magic action button (3-rule contract):
-        // 1. No dedicated PR thread yet + action needed -> fork a new dedicated PR thread.
-        // 2. Dedicated PR thread exists + action needed -> reuse it (or open if working).
-        // 3. Nothing needs to be acted on -> link via `PR thread` if a dedicated thread exists,
-        //    otherwise stay hidden.
-        if shows_actions && conflicting {
-            if can_operate_links {
-                if let Some(fix_thr) = active_pr_action_thr {
-                    has_actions = true;
-                    bar = bar.child(pr_thread_button(
-                        fix_thr,
-                        "pr-view-resolve-conflicts",
-                        true,
-                        true,
-                        None,
-                        k,
-                    ));
-                } else {
-                    has_actions = true;
-                    let pr_for_resolve = synthetic_pr.clone();
-                    let env_for_resolve = view.environment_id.clone();
-                    let existing_for_resolve = existing_pr_action_tid.clone();
-                    let parent_for_resolve = fork_parent_tid.clone();
-                    let base_ref = if pr_for_resolve.base_branch.trim().is_empty() {
-                        "its base branch".to_owned()
-                    } else {
-                        format!("`{}`", pr_for_resolve.base_branch)
-                    };
-                    let resolve_prompt = smart_action
-                        .as_ref()
-                        .map(|a| a.prompt.clone())
-                        .unwrap_or_else(|| {
-                            format!(
-                                "Resolve the merge conflicts on PR #{} ({}) by rebasing `{}` onto {}, verifying tests/checks pass, and pushing the updated branch.",
-                                pr_for_resolve.number,
-                                pr_for_resolve.repository,
-                                pr_for_resolve.head_branch,
-                                base_ref,
-                            )
-                        });
-                    let resolve_label = smart_action
-                        .as_ref()
-                        .map_or("Resolve conflicts", |a| a.label);
-                    let resolve_action = PrSmartAction {
-                        label: resolve_label,
-                        hint: "Rebase and resolve conflicts",
-                        prompt: resolve_prompt.clone(),
-                    };
-                    let resolve_tip = if existing_for_resolve.is_some() {
-                        "Continue in this PR's thread to resolve conflicts · ⌘-click to run in background"
-                    } else {
-                        "Fork a new thread to resolve merge conflicts · ⌘-click to run in background"
-                    };
-                    bar = bar.child(icon_tooltip(
-                        row()
-                            .role("button")
-                            .tab_stop(k)
-                            .label(resolve_label)
-                            .h(26.0)
-                            .px(9.0)
-                            .gap(5.5)
-                            .radius(6.0)
-                            .center_y()
-                            .cursor(Cursor::Pointer)
-                            .fill(c.danger.bg.alpha(0.18))
-                            .border(1.0, c.danger.fg.alpha(0.55))
-                            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                let mods = tx.mods();
-                                let background = mods.cmd || mods.ctrl;
-                                if !s.ensure_pr_env_focused_for_thread_action(
-                                    env_for_resolve.as_deref(),
-                                    None,
-                                    background,
-                                ) {
-                                    return;
-                                }
-                                launch_pr_agent(
-                                    s,
-                                    tx,
-                                    &pr_for_resolve,
-                                    existing_for_resolve.clone(),
-                                    parent_for_resolve.clone(),
-                                    Some(&resolve_action),
-                                    &resolve_prompt,
-                                    background,
-                                );
-                            })
-                            .child(icon(&ICON_ALERT_TRIANGLE, 13.0).color(c.danger.fg))
-                            .child(
-                                text(resolve_label)
-                                    .font(k.ty.small_medium)
-                                    .color(c.danger.fg),
-                            ),
-                        "pr-view-resolve-conflicts",
-                        resolve_tip,
-                        None,
-                        Placement::Bottom,
-                    ));
-                }
-            }
-        } else if shows_actions && top_bar_owns_smart_action {
-            if let Some(fix_thr) = active_pr_action_thr {
-                has_actions = true;
-                bar = bar.child(pr_thread_button(
-                    fix_thr,
-                    "pr-detail-quick-side-chat",
-                    true,
-                    true,
-                    None,
-                    k,
-                ));
-            } else if let Some(act) = smart_action.as_ref() {
-                has_actions = true;
-                let primary_magic = lane == PrLane::FixAndShip
-                    || (authored_by_other && !(gate.can_approve && !gate.approved));
-                let btn_label = act.label.to_owned();
-                let btn_tip = if existing_pr_action_tid.is_some() {
-                    format!(
-                        "Continue in PR thread ({}) · ⌘-click to send in background",
-                        act.hint
-                    )
-                } else {
-                    format!(
-                        "Fork a new thread for this PR ({}) · ⌘-click to run in background",
-                        act.hint
-                    )
-                };
-                let existing_opt = existing_pr_action_tid.clone();
-                let parent_opt = fork_parent_tid.clone();
-                let env_for_agent = view.environment_id.clone();
-                let (pr_for_agent, action_for_agent, prompt) =
-                    (synthetic_pr.clone(), act.clone(), act.prompt.clone());
-                bar = bar.child(icon_tooltip(
-                    small_button(
-                        "",
-                        btn_label,
-                        if primary_magic {
-                            ButtonVariant::Contrast
-                        } else {
-                            ButtonVariant::Outline
-                        },
-                    )
-                    .icon(&ICON_SPARK)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        let mods = tx.mods();
-                        let background = mods.cmd || mods.ctrl;
-                        if !s.ensure_pr_env_focused_for_thread_action(
-                            env_for_agent.as_deref(),
-                            None,
-                            background,
-                        ) {
-                            return;
-                        }
-                        launch_pr_agent(
-                            s,
-                            tx,
-                            &pr_for_agent,
-                            existing_opt.clone(),
-                            parent_opt.clone(),
-                            Some(&action_for_agent),
-                            &prompt,
-                            background,
-                        );
-                    })
-                    .build(k),
-                    "pr-detail-quick-side-chat",
-                    btn_tip,
-                    None,
-                    Placement::Bottom,
-                ));
-            }
-        } else if let Some(pr_thr) = pr_action_thr {
-            // Rule 3: Nothing needs to be acted on -> link directly to this PR's dedicated thread.
-            has_actions = true;
-            bar = bar.child(pr_thread_button(
-                pr_thr,
-                "pr-detail-quick-side-chat",
-                true,
-                true,
-                None,
                 k,
             ));
-        }
-
-        // Show Merge / Queued controls on open PRs. When the PR is already queued in the host's
-        // merge queue or has auto-merge armed, display its live queue status badge instead of a
-        // Merge button (matching Electron's `PullRequestPrimaryAction`).
-        if shows_actions && !is_draft && gate.is_auto_merge_armed() {
-            has_actions = true;
+        } else if is_open && gate.is_auto_merge_armed() {
             bar = bar.child(queued_merge_controls(
                 view,
                 &gate,
@@ -2951,139 +2633,66 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 "pr-view-cancel-auto-merge",
                 k,
             ));
-        } else {
-            // Show Merge controls only when the PR is open & isn't blocked by conflicts or active
-            // `FixAndShip` blockers (changes requested / failing CI / behind base). Highlight Merge as
-            // Contrast ONLY when ReadyToMerge; keep it Outline when waiting on review/checks.
-            let show_merge_controls = shows_actions && !conflicting && lane != PrLane::FixAndShip;
-            if show_merge_controls {
-                // What was asked for stays as it is until it's confirmed or called off.
-                let confirming = view.action_busy.is_none()
-                    && s.is_confirming_pr_merge(view, &gate);
-                if gate.merge_methods.len() > 1
-                    && (gate.can_merge || gate.prefer_auto_merge)
-                    && !is_draft
-                    && !confirming
-                {
-                    has_actions = true;
-                    let method_label = gate
-                        .merge_method
-                        .as_deref()
-                        .map_or("Merge", merge_method_short)
-                        .to_owned();
-                    let methods_for_cycle = gate.merge_methods.clone();
-                    bar = bar.child(icon_tooltip(
-                        row()
-                            .role("button")
-                            .tab_stop(k)
-                            .label(format!("Merge method: {method_label} (click to switch)"))
-                            .h(26.0)
-                            .px(8.0)
-                            .radius(6.0)
-                            .center_y()
-                            .cursor(Cursor::Pointer)
-                            .fill(c.layer_02)
-                            .hover_fill(c.layer_03)
-                            .border(1.0, c.border_weak)
-                            .on_press(move |s: &mut AppState| {
-                                s.cycle_active_pr_merge_method(&methods_for_cycle);
-                            })
-                            .child(
-                                text(method_label)
-                                    .font(k.ty.small_medium)
-                                    .color(c.text_muted),
-                            ),
-                        "pr-view-merge-method",
-                        "Click to cycle merge method (Squash / Merge / Rebase)",
-                        None,
-                        Placement::Bottom,
-                    ));
-                }
-
-                if gate.prefer_auto_merge {
-                    has_actions = true;
-                    let (auto_label, auto_tip) =
-                        merge_action_copy(view, &gate, confirming, true, false);
-                    bar = bar.child(icon_tooltip(
-                        small_button(
-                            "",
-                            auto_label,
-                            if confirming {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Outline
-                            },
-                        )
-                        .icon(&ICON_PR_MERGED)
-                        .disabled(busy || gate.stack_merge_blocked.is_some())
-                        .on_press(|s: &mut AppState| s.confirm_or_enable_auto_merge_active_pr())
+        } else if is_open {
+            let confirming = !busy && s.is_confirming_pr_merge(view, &gate);
+            let enabled = gate.merge_button_enabled();
+            if gate.merge_methods.len() > 1 && enabled && !confirming {
+                let method = gate
+                    .merge_method
+                    .as_deref()
+                    .map_or("Merge", merge_method_short);
+                let methods = gate.merge_methods.clone();
+                bar = bar.child(icon_tooltip(
+                    small_button("", method, ButtonVariant::Outline)
+                        .disabled(busy)
+                        .on_press(move |s: &mut AppState| s.cycle_active_pr_merge_method(&methods))
                         .build(k),
-                        "pr-view-merge",
-                        auto_tip,
-                        None,
-                        Placement::Bottom,
-                    ));
-                } else if gate.can_merge {
-                    has_actions = true;
-                    let merge_primary =
-                        confirming || (lane == PrLane::ReadyToMerge && !is_draft);
-                    let (display_label, merge_tip) = merge_action_copy(
-                        view,
-                        &gate,
-                        confirming && !busy,
-                        true,
-                        merge_primary,
-                    );
-                    bar = bar.child(icon_tooltip(
-                        small_button(
-                            "",
-                            display_label,
-                            if merge_primary {
-                                ButtonVariant::Contrast
-                            } else {
-                                ButtonVariant::Outline
-                            },
-                        )
-                        .icon(&ICON_PR_MERGED)
-                        .disabled(!can_merge_now)
-                        .on_press(|s: &mut AppState| s.confirm_or_merge_active_pr())
-                        .build(k),
-                        "pr-view-merge",
-                        merge_tip,
-                        None,
-                        Placement::Bottom,
-                    ));
-                }
-                if confirming && !busy && (gate.prefer_auto_merge || gate.can_merge) {
-                    bar = bar.child(merge_cancel_button(
-                        "pr-view-merge-cancel",
-                        true,
-                        busy,
-                        k,
-                    ));
-                }
+                    "pr-view-merge-method",
+                    "Click to cycle merge method",
+                    None,
+                    Placement::Bottom,
+                ));
+            }
+            let (label, tip) = merge_action_copy(view, &gate, confirming, true);
+            let auto = gate.prefer_auto_merge;
+            bar = bar.child(icon_tooltip(
+                small_button(
+                    "",
+                    label,
+                    if enabled {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Outline
+                    },
+                )
+                .icon(&ICON_PR_MERGED)
+                .disabled(busy || !enabled)
+                .on_press(move |s: &mut AppState| {
+                    if auto {
+                        s.confirm_or_enable_auto_merge_active_pr();
+                    } else {
+                        s.confirm_or_merge_active_pr();
+                    }
+                })
+                .build(k),
+                "pr-view-merge",
+                tip,
+                None,
+                Placement::Bottom,
+            ));
+            if confirming {
+                bar = bar.child(merge_cancel_button("pr-view-merge-cancel", true, busy, k));
             }
         }
-        for button in [reopen_button(view, &gate, true, k), more_button(&gate, true, k)] {
-            has_actions |= button.is_some();
-            bar = bar.children(button);
-        }
-
-        has_actions.then_some(bar)
+        Some(
+            bar.children(reopen_button(view, &gate, true, k))
+                .children(more_button(&gate, true, k)),
+        )
     } else {
         None
     };
 
-    let show_linked_start_pill = is_open
-        && can_operate_links
-        && !top_bar_owns_smart_action
-        && pr_action_thr.is_none()
-        && linked_threads.is_empty()
-        && linked_side_chats.is_empty();
-    let linked_bar: Option<El> = if !linked_threads.is_empty()
-        || !linked_side_chats.is_empty()
-        || show_linked_start_pill
-    {
+    let linked_bar = if linked_threads.len() > 1 || !linked_side_chats.is_empty() {
         // Says how many are left out, and which when it's pointed at.
         let more = |key: &'static str, rest: &[&ThreadShell], what: &str| {
             let titles = rest
@@ -3167,6 +2776,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         }
         for thr in linked_threads.iter().take(LINKED_THREADS_SHOWN) {
             let tid = thr.id.clone();
+            let env = view.environment_id.clone();
             let thr_title = if thr.title.trim().is_empty() {
                 "Linked thread".to_owned()
             } else {
@@ -3195,15 +2805,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                     .hover_fill(c.layer_03)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if s.is_master_page_active() {
-                            let env = crate::app::master_feed::norm_env_id(
-                                &s.environment.environment_id,
-                            );
-                            s.push_master_sheet_thread(env, tid.clone());
-                            s.focus_active_master_composer_in_window(tx);
-                        } else {
-                            s.open_thread_with_prefill(tid.clone(), None, tx);
-                        }
+                        open_thread(s, tx, env.as_deref(), tid.clone());
                     })
                     .child(status_dot(dot_col))
                     .child(
@@ -3220,66 +2822,6 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
             strip = strip.child(more("pr-view-more-threads", rest, "Linked thread"));
         }
 
-        // Only show a compact `Start thread` pill here when there are no linked threads yet and
-        // the top bar isn't already showing a concrete smart action (`Address feedback`, `Fix CI`,
-        // `Resolve conflicts`, `Review PR`, etc.). When linked threads exist, clicking them is pure
-        // navigation (no redundant dangling `Continue thread` button).
-        if show_linked_start_pill {
-            let default_prompt = format!(
-                "Review PR #{} ({}): {}",
-                synthetic_pr.number, synthetic_pr.repository, synthetic_pr.title
-            );
-            let pr_for_agent = synthetic_pr.clone();
-            let env_for_agent = view.environment_id.clone();
-            strip = strip.child(icon_tooltip(
-                row()
-                    .role("button")
-                    .tab_stop(k)
-                    .label("Start thread")
-                    .h(22.0)
-                    .px(8.0)
-                    .gap(5.0)
-                    .radius(999.0)
-                    .center_y()
-                    .shrink_by(0.0)
-                    .cursor(Cursor::Pointer)
-                    .fill(c.layer_02)
-                    .border(1.0, c.border_base)
-                    .hover_fill(c.layer_03)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        let mods = tx.mods();
-                        let background = mods.cmd || mods.ctrl;
-                        if !s.ensure_pr_env_focused_for_thread_action(
-                            env_for_agent.as_deref(),
-                            None,
-                            background,
-                        ) {
-                            return;
-                        }
-                        launch_pr_agent(
-                            s,
-                            tx,
-                            &pr_for_agent,
-                            None,
-                            None,
-                            None,
-                            &default_prompt,
-                            background,
-                        );
-                    })
-                    .child(icon(&ICON_SPARK, 11.0).color(c.icon_muted))
-                    .child(
-                        text("Start thread")
-                            .font(k.ty.small_medium)
-                            .color(c.text_base),
-                    ),
-                "pr-detail-quick-side-chat",
-                "Start a new worktree thread linked to this pull request · ⌘-click to run in background",
-                None,
-                Placement::Bottom,
-            ));
-        }
-
         Some(strip)
     } else {
         None
@@ -3294,7 +2836,7 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
         .center_y()
         .child(pr_header_link)
         .child(el().grow(1.0))
-        .children(action_bar)
+        .children(thread.map(|t| open_thread_button("pr-page-open-agent", view, t, k)))
         .child(refresh_btn);
 
     let switcher_bar = view
@@ -3319,6 +2861,8 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                         .wrap(),
                 )
                 .child(header_meta)
+                .children(action_bar)
+                .children(merge_explanation(&gate, is_open, k))
                 .children(linked_bar),
         );
 
@@ -3337,8 +2881,10 @@ pub fn pr_detail_drawer(s: &AppState, k: &Kit) -> Option<El> {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .children(drawer_blockers(view, &synthetic_pr, k))
                 .child(content),
-        );
+        )
+        .child(thread_bar(s, view, &synthetic_pr, thread, DRAWER_INSET, k));
 
     Some(drawer)
 }

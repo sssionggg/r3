@@ -2444,64 +2444,57 @@ impl AppState {
         tx.focus("composer-input", false);
     }
 
-    /// Reuses an existing remembered/linked PR thread instead of spawning a new thread/worktree:
-    /// unsettles it if settled, remembers it for future reviews, and prefills the composer.
-    pub fn continue_thread_for_pr(
+    /// Send only the contents of the PR editor. Leave the chat composer and its drafts alone.
+    pub(crate) fn send_pr_message(
         &mut self,
-        thread_id: String,
-        prefill: String,
-        pr_link: Option<ResolvedThreadPr>,
-        tx: &mut Tx,
-    ) {
-        if self.thread_by_id(&thread_id).is_some_and(ThreadShell::is_settled) {
-            self.set_thread_settled(&thread_id, false);
+        thread_id: Option<String>,
+        pr: ResolvedThreadPr,
+        message: String,
+    ) -> bool {
+        if message.trim().is_empty()
+            || !self.can("orchestration:operate")
+            || self.needs_server_to_send()
+        {
+            return false;
         }
-        if let Some(pr) = pr_link {
-            self.record_pr_quick_fix_thread(&pr, &thread_id);
-            self.apply_pr_link_local_only(&thread_id, pr);
+        let Some(thread_id) = thread_id else {
+            let Some(project) = self.project_to_start_in(&pr.project_id) else {
+                return false;
+            };
+            if pr
+                .head_branch
+                .as_deref()
+                .is_none_or(|branch| branch.trim().is_empty())
+            {
+                self.set_error_banner("The head branch for this pull request isn’t available yet.");
+                return false;
+            }
+            let title = crate::ui::prs_issues_view::pr_quick_action_thread_title(
+                None,
+                pr.number,
+                pr.title.as_deref().unwrap_or_default(),
+            );
+            let number = pr.number;
+            self.launch_background_thread(project, title, message, Some(pr));
+            self.set_notice_banner(format!("Started a thread for PR #{number}"));
+            return true;
+        };
+        let Some(thr_snapshot) = self.thread_by_id(&thread_id).cloned() else {
+            return false;
+        };
+        if self.in_flight_launches.contains_key(&thread_id) {
+            self.set_notice_banner("This thread is still starting. Try again in a moment.");
+            return false;
         }
-        self.open_thread_with_prefill(thread_id, Some(prefill), tx);
-    }
-
-    /// Sends a follow-up PR fix/review prompt directly to an existing remembered/linked thread
-    /// in the background without creating a new thread or leaving the PR page.
-    pub fn send_pr_followup_in_background(
-        &mut self,
-        thread_id: String,
-        prompt: String,
-        pr_link: Option<ResolvedThreadPr>,
-        action_label: &str,
-    ) -> Option<String> {
-        let prompt_clean = prompt.trim().to_owned();
-        if prompt_clean.is_empty() {
-            return None;
-        }
-        if self.needs_server_to_send() {
-            return None;
-        }
-        let thr_snapshot = self.thread_by_id(&thread_id).cloned()?;
         if thr_snapshot.is_settled() {
             self.set_thread_settled(&thread_id, false);
         }
-        if let Some(pr) = pr_link.as_ref() {
-            self.record_pr_quick_fix_thread(pr, &thread_id);
-            self.apply_pr_link_local_only(&thread_id, pr.clone());
-        }
-        let thread_title = if thr_snapshot.title.trim().is_empty() {
-            "linked thread".to_owned()
-        } else {
-            thr_snapshot.title.clone()
-        };
-        if thr_snapshot.is_busy() {
-            self.set_notice_banner(format!("Agent is already working in \"{thread_title}\""));
-            return Some(thread_id);
-        }
-
+        let number = pr.number;
         let msg_id = Uuid::new_v4().to_string();
         let now = now_iso8601_utc();
-        let waiting = self.take_waiting_launch(&thread_id, true, pr_link.clone());
+        let waiting = self.take_waiting_launch(&thread_id, true, Some(pr));
         let is_draft = waiting.as_ref().is_some_and(|w| w.was_draft);
-        let title_seed = super::composer_state::derive_title_seed(&prompt_clean, &[], 60);
+        let title_seed = super::composer_state::derive_title_seed(&message, &[], 60);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             if is_draft
@@ -2526,12 +2519,12 @@ impl AppState {
             .or_default()
             .push(Self::local_user_message(
                 msg_id.clone(),
-                prompt_clean.clone(),
+                message.clone(),
                 Vec::new(),
             ));
 
         if self.connection.is_live() {
-            let draft = MessageDraft::text_only(ComposerKind::Main, prompt_clean);
+            let draft = MessageDraft::text_only(ComposerKind::Main, message);
             if let Some(launch) = waiting {
                 self.background_launched_threads.insert(thread_id.clone());
                 self.launch_waiting_thread(thr_snapshot, launch, msg_id, draft, title_seed, None);
@@ -2550,109 +2543,36 @@ impl AppState {
             }
         }
 
-        let notice = if let Some(pr) = pr_link.as_ref() {
-            format!("Sent follow-up on PR #{} to \"{thread_title}\"", pr.number)
-        } else {
-            format!("Sent {action_label} to \"{thread_title}\"")
-        };
-        self.set_notice_banner(notice);
-        Some(thread_id)
+        self.set_notice_banner(format!("Sent a message to the thread for PR #{number}"));
+        true
     }
 
-    /// Opens a fresh isolated worktree thread grouped under the PR's linked parent thread
-    /// (with parent thread context attached), so quick fixes never reuse or dirty the parent
-    /// worktree and always respond immediately in 0ms.
-    pub fn fork_thread_for_pr(
+    /// Starts work from a PR or issue without taking focus away from the page. A PR
+    /// always gets an isolated worktree based on the head the user is looking at.
+    fn launch_background_thread(
         &mut self,
-        parent_thread_id: String,
+        project: ProjectShell,
         title: String,
-        prefill: String,
+        message: String,
         pr_link: Option<ResolvedThreadPr>,
-        tx: &mut Tx,
     ) {
-        if self.thread_by_id(&parent_thread_id).is_none() {
-            if let Some(pr) = pr_link.as_ref() {
-                self.start_thread_for_pr_with_prefill(
-                    pr.project_id.clone(),
-                    title,
-                    prefill,
-                    pr_link,
-                    tx,
-                );
-            }
-            return;
-        }
-        self.start_worktree_draft_in_parent_group(&parent_thread_id, title, prefill, pr_link);
-        self.apply_pending_layout_effects(tx);
-        tx.focus("composer-input", false);
-    }
-
-    /// Immediately launches an isolated worktree thread (grouped under `parent_thread_id` when
-    /// provided) and starts the turn in the background without navigating away from the current
-    /// view or thread. Triggered by `⌘+Click` (`Ctrl+Click` on non-macOS) on PR quick actions.
-    pub fn launch_pr_thread_in_background(
-        &mut self,
-        parent_thread_id: Option<String>,
-        project_id: String,
-        title: String,
-        prompt: String,
-        pr_link: Option<ResolvedThreadPr>,
-        action_label: &str,
-    ) -> Option<String> {
-        let prompt_clean = prompt.trim().to_owned();
-        if prompt_clean.is_empty() {
-            return None;
-        }
-        if self.needs_server_to_send() {
-            return None;
-        }
-        let parent = parent_thread_id
-            .as_deref()
-            .and_then(|pid| self.thread_by_id(pid).cloned());
-        let project = parent
-            .as_ref()
-            .and_then(|p| self.project_for(&p.project_id).cloned())
-            .or_else(|| self.project_for(&project_id).cloned())
-            .or_else(|| self.projects.first().cloned())?;
-
-        let (group, model_selection, runtime_mode, lineage, context_threads) =
-            if let Some(ref p) = parent {
-                let grp = self.ensure_parent_thread_group(p);
-                let ms = if !p.model_selection.model.is_empty() {
-                    (*p.model_selection).clone()
-                } else {
-                    self.preferred_new_thread_model(&project)
-                };
-                let ctx: Vec<_> = self.parent_context_ref(p).into_iter().collect();
-                (
-                    Some(grp),
-                    ms,
-                    p.runtime_mode.clone(),
-                    Some(ThreadLineage::fork_of(p)),
-                    ctx,
-                )
-            } else {
-                // Nobody sees this one start, so it may do what new threads may, whatever the
-                // thread that happens to be open is allowed.
-                let ms = self.preferred_new_thread_model(&project);
-                (None, ms, self.new_thread_runtime_mode.clone(), None, Vec::new())
-            };
-        // A pull request's code never lands in the main checkout. Anything else goes where new
-        // threads do.
-        let use_worktree = pr_link.is_some()
-            || parent.is_some()
-            || (self.new_thread_worktree && !self.is_project_scratch(&project));
-
+        let model_selection = self.preferred_new_thread_model(&project);
+        let use_worktree =
+            pr_link.is_some() || (self.new_thread_worktree && !self.is_project_scratch(&project));
         let live = self.connection.is_live();
         let id = self.new_local_thread_id();
         let msg_id = Uuid::new_v4().to_string();
-        let worktree_base_ref = use_worktree
-            .then(|| self.resolve_worktree_base_ref(&project.id, None, pr_link.as_ref()));
+        let worktree_base_ref = use_worktree.then(|| {
+            pr_link
+                .as_ref()
+                .and_then(|pr| pr.head_branch.clone())
+                .unwrap_or_else(|| self.resolve_worktree_base_ref(&project.id, None, None))
+        });
         let has_explicit_title = super::composer_state::has_explicit_thread_title(&title);
         let launch_title = if has_explicit_title {
             title.trim().to_owned()
         } else {
-            super::composer_state::derive_title_seed(&prompt_clean, &[], 60)
+            super::composer_state::derive_title_seed(&message, &[], 60)
                 .unwrap_or_else(|| "New thread".to_owned())
         };
 
@@ -2662,7 +2582,7 @@ impl AppState {
             title: launch_title,
             generate_title: !has_explicit_title,
             model_selection,
-            runtime_mode,
+            runtime_mode: self.new_thread_runtime_mode.clone(),
             interaction_mode: "default".to_owned(),
             use_worktree,
             worktree_base_ref,
@@ -2672,33 +2592,27 @@ impl AppState {
                     .and_then(|p| p.head_branch.clone())
                     .filter(|b| !b.is_empty())
                     .unwrap_or_else(|| {
-                        if use_worktree { "worktree/pr-fix" } else { "main" }.to_owned()
+                        if use_worktree {
+                            "worktree/pr-fix"
+                        } else {
+                            "main"
+                        }
+                        .to_owned()
                     })
             }),
             worktree_path: (!live && use_worktree)
                 .then(|| format!("{}-wt", project.workspace_root)),
-            group,
-            lineage,
+            group: None,
+            lineage: None,
             link_pr: pr_link.clone(),
             msg_id,
-            shown_prompt: prompt_clean.clone(),
-            draft: MessageDraft {
-                context_threads,
-                ..MessageDraft::text_only(ComposerKind::Main, prompt_clean)
-            },
+            shown_prompt: message.clone(),
+            draft: MessageDraft::text_only(ComposerKind::Main, message),
             background: true,
         });
         if let Some(pr) = pr_link.as_ref() {
             self.record_pr_quick_fix_thread(pr, &id);
         }
-
-        let notice = if let Some(pr) = pr_link.as_ref() {
-            format!("Started an agent on PR #{} in the background", pr.number)
-        } else {
-            format!("Started {action_label} in background")
-        };
-        self.set_notice_banner(notice);
-        Some(id)
     }
 
     /// Creates an instant isolated-worktree draft thread sharing the parent's sidebar thread group
@@ -2762,46 +2676,6 @@ impl AppState {
         }
     }
 
-    pub fn start_thread_for_pr_with_prefill(
-        &mut self,
-        project_id: String,
-        title: String,
-        prefill: String,
-        pr_link: Option<ResolvedThreadPr>,
-        tx: &mut Tx,
-    ) {
-        let Some(project) = self
-            .projects
-            .iter()
-            .find(|p| p.id == project_id)
-            .or_else(|| self.projects.first())
-            .cloned()
-        else {
-            self.set_error_banner("Add a project first before creating a thread.");
-            return;
-        };
-        let model_selection = self.preferred_new_thread_model(&project);
-        let runtime_mode = self.new_thread_runtime_mode.clone();
-        // PR review/action threads always launch into a fresh isolated worktree so checking out
-        // or editing PR code never dirties the main checkout.
-        let created_id = self.create_or_launch_thread(
-            project,
-            title,
-            model_selection,
-            runtime_mode,
-            true,
-            None,
-            None,
-            Some(prefill),
-            pr_link.clone(),
-        );
-        if let (Some(tid), Some(pr)) = (created_id.as_deref(), pr_link.as_ref()) {
-            self.record_pr_quick_fix_thread(pr, tid);
-        }
-        self.apply_pending_layout_effects(tx);
-        tx.focus("composer-input", false);
-    }
-
     /// The project that something from a list belongs to, or `None` after saying that it isn't on
     /// this server: another project's code is the wrong place for it.
     fn project_to_start_in(&mut self, project_id: &str) -> Option<ProjectShell> {
@@ -2847,9 +2721,13 @@ impl AppState {
 
     /// Starts a thread on `prompt` in that project straight away, without leaving the page.
     pub fn launch_thread_from_prompt(&mut self, project_id: &str, title: String, prompt: String) {
-        if let Some(project) = self.project_to_start_in(project_id) {
-            let started = format!("“{title}”");
-            self.launch_pr_thread_in_background(None, project.id, title, prompt, None, &started);
+        let message = prompt.trim();
+        if !message.is_empty() && !self.needs_server_to_send()
+            && let Some(project) = self.project_to_start_in(project_id)
+        {
+            let notice = format!("Started “{title}” in background");
+            self.launch_background_thread(project, title, message.to_owned(), None);
+            self.set_notice_banner(notice);
         }
     }
 }

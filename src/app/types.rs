@@ -409,6 +409,7 @@ pub struct PrDiffMeta {
 
 #[derive(Debug)]
 pub struct OpenPullRequestView {
+    pub message_input: rune::TextEdit,
     pub key: String,
     /// Owning environment ID (`None` = currently focused environment).
     pub environment_id: Option<String>,
@@ -477,6 +478,7 @@ impl OpenPullRequestView {
         url: String,
     ) -> Self {
         Self {
+            message_input: crate::composer_md::new_edit(""),
             key: crate::protocol::pr_identity_key(host.as_deref(), &repository, number),
             environment_id: None,
             thread_id: None,

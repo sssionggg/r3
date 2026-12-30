@@ -2361,7 +2361,7 @@ fn side_chat_electron_parity_dedups_user_message_adds_context_chip_and_reopens_f
 }
 
 #[test]
-fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_and_project_filter() {
+fn pull_requests_grouped_by_next_step_with_linked_threads_and_project_filter() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
     state.pr_viewers.insert("github.com".to_owned(), "octocat".to_owned());
@@ -2452,12 +2452,13 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
     // The page opens on the first pull request that needs the viewer, grouped by what's next.
     assert_eq!(rt.state.pr_page_key.as_deref(), Some("acme/orders-core-rs#104"));
     let y_of = |rt: &Runtime<AppState>, key: &str| rt.find(key).unwrap_or_else(|| panic!("{key}")).1;
-    assert!(y_of(&rt, "pr-lane-hdr/fix-ship") < y_of(&rt, "pr-lane-hdr/review-queue"));
-    assert!(y_of(&rt, "pr-lane-hdr/review-queue") < y_of(&rt, "pr-lane-hdr/ready"));
+    let ready = y_of(&rt, "pr-row/acme/billing-api-204");
+    assert!(y_of(&rt, "pr-lane-hdr/your-move") < ready);
+    assert!(ready < y_of(&rt, "pr-lane-hdr/review-queue"));
     assert!(rt.find("pr-row/acme/orders-core-rs-101").is_none(), "finished work starts folded");
     rt.click("pr-done-toggle");
     rt.frame(1.0 / 60.0);
-    assert!(y_of(&rt, "pr-lane-hdr/ready") < y_of(&rt, "pr-row/acme/orders-core-rs-101"));
+    assert!(y_of(&rt, "pr-lane-hdr/review-queue") < y_of(&rt, "pr-row/acme/orders-core-rs-101"));
     assert!(rt.find("pr-row/acme/billing-api-201").is_some());
 
     rt.click("pr-proj-dropdown-btn");
@@ -2470,123 +2471,36 @@ fn pull_requests_grouped_by_attention_ready_merged_closed_with_linked_threads_an
     rt.update(|s, _| s.pr_project_menu_open = false);
     rt.frame(4.0 / 60.0);
 
-    rt.click("pr-page-open-thread/thr-pr-104");
+    rt.click("pr-page-open-agent");
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-pr-104"));
     assert!(rt.state.composer.focused);
 
-    // Rule 1: PR #104 only has a general parent thread (`thr-pr-104`) and no dedicated
-    // auto-suggest thread yet -> clicking `pr-page/agent` FORKS a new auto-suggest thread grouped
-    // under `thr-pr-104` and persists it in `pr_thread_memory`.
-    let thread_count_before_104 = rt.state.threads.len();
+    let count = rt.state.threads.len();
     rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
     rt.frame(6.0 / 60.0);
-    rt.click("pr-page/agent");
+    assert!(rt.find("pr-page/agent").is_none());
+    rt.click("pr-blocker-add/changes-requested");
     rt.frame(7.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    let forked_104 = rt
-        .state
-        .selected_thread
-        .clone()
-        .expect("forked auto-suggest thread selected");
-    assert_ne!(
-        forked_104, "thr-pr-104",
-        "first click on PR auto-suggest must fork a dedicated thread instead of polluting parent"
-    );
-    assert_eq!(rt.state.threads.len(), thread_count_before_104 + 1);
-    let forked_shell = rt.state.thread_by_id(&forked_104).unwrap();
-    assert_eq!(
-        forked_shell
-            .lineage
-            .as_ref()
-            .and_then(|l| l.relationship_to_parent.as_deref()),
-        Some("fork")
-    );
-    let composer_lower = rt.state.composer.text.to_ascii_lowercase();
-    assert!(
-        composer_lower.contains("address all requested changes")
-            && rt.state.composer.text.contains("PR #104"),
-        "forked changes-requested PR thread must prefill review fixes, got: {}",
-        rt.state.composer.text
-    );
-    assert!(rt.state.composer.focused);
-
-    // Rule 2: Returning to PR #104 remembers `forked_104` and subsequent clicks REUSE it!
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
-    rt.frame(8.0 / 60.0);
-    let pr_104 = rt
-        .state
-        .pull_requests
-        .iter()
-        .find(|p| p.number == 104)
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        rt.state.pr_action_thread_for_pr(&pr_104).map(|t| t.id.as_str()),
-        Some(forked_104.as_str()),
-        "PR #104 must remember its forked PR action thread for subsequent review rounds"
-    );
-    assert_eq!(
-        rt.state
-            .persisted
-            .pr_thread_memory
-            .get("acme/orders-core-rs#104")
-            .map(String::as_str),
-        Some(forked_104.as_str()),
-        "PR auto-suggest thread memory must persist across restarts"
-    );
-    let count_before_reuse_104 = rt.state.threads.len();
-    rt.click("pr-page/agent");
-    rt.frame(8.2 / 60.0);
-    assert_eq!(rt.state.selected_thread.as_deref(), Some(forked_104.as_str()));
-    assert_eq!(
-        rt.state.threads.len(),
-        count_before_reuse_104,
-        "second click on PR auto-suggest must reuse the existing auto-suggest thread"
-    );
-    assert!(
-        !rt.state.composer.text.to_ascii_lowercase().contains("check out branch"),
-        "reusing existing auto-suggest thread must use concise follow-up prompt without checkout boilerplate"
-    );
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
-    rt.frame(8.3 / 60.0);
-
-    // Clicking `Resolve conflicts` on linked conflicting PR #105 forks a dedicated auto-suggest thread.
+    let draft = |rt: &Runtime<AppState>| rt.state.active_pr_view.as_ref().unwrap().message_input.text.clone();
+    assert!(draft(&rt).contains("PR #104"));
     rt.click("pr-row/acme/orders-core-rs-105");
-    rt.frame(8.5 / 60.0);
-    rt.click("pr-page/agent");
+    rt.frame(8.0 / 60.0);
+    assert!(draft(&rt).is_empty());
+    rt.click("pr-blocker-add/conflicts");
     rt.frame(9.0 / 60.0);
-    let rebase_lower = rt.state.composer.text.to_ascii_lowercase();
-    assert!(
-        rebase_lower.contains("rebase")
-            && rebase_lower.contains("merge conflicts")
-            && rt.state.composer.text.contains("PR #105"),
-        "conflicting PR must prefill conflict-resolution prompt, got: {}",
-        rt.state.composer.text
-    );
-    assert!(rt.state.composer.focused);
-
-    // Clicking an unlinked PR authored by another user (@monalisa, #118) launches a new
-    // worktree thread with a prefilled PR REVIEW prompt (NOT rebase/fix even if conflicting)!
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
-    rt.frame(10.0 / 60.0);
+    assert!(draft(&rt).contains("PR #105"));
     rt.click("pr-row/acme/orders-core-rs-118");
-    rt.frame(10.5 / 60.0);
+    rt.frame(10.0 / 60.0);
     assert!(rt.find("pr-page-approve").is_some());
-    rt.click("pr-page/agent");
+    assert!(rt.find("pr-page-review").is_some());
+    assert!(draft(&rt).is_empty());
+    rt.click("pr-row/acme/orders-core-rs-104");
     rt.frame(11.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    assert!(
-        rt.state.composer.text.starts_with("Review PR #118")
-            && rt.state.composer.text.contains("@monalisa")
-            && rt.state.composer.text.contains("post comments")
-            && rt.state.composer.text.contains("submit your review on GitHub")
-            && !rt.state.composer.text.contains("Do not post comments"),
-        "unlinked PR by another author must prefill review prompt that posts comments and submits review, got: {}",
-        rt.state.composer.text
-    );
-    assert!(rt.state.composer.focused);
+    assert!(draft(&rt).contains("PR #104"));
+    assert_eq!(rt.state.threads.len(), count);
+    assert!(rt.state.composer.text.is_empty());
 }
 
 #[test]
@@ -2705,7 +2619,7 @@ fn pull_request_page_answers_comments_on_the_code_and_moves_on_after_a_merge() {
         rt.key(key_ev(Key::Enter, true, false, false));
         rt.frame(frame / 60.0);
     }
-    assert_eq!(rt.state.threads.len(), threads + 1, "one agent, however often it's pressed");
+    assert_eq!(rt.state.threads.len(), threads, "⌘↩ never starts work on the PR page");
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
 
     rt.key(KeyEvent::from(Key::Text("j".into())));
@@ -3171,14 +3085,17 @@ fn latest_ux_and_github_pr_batch_regressions() {
         additions: Some(120),
         deletions: Some(14),
     };
-    rt.update(|s, tx| {
-        s.start_thread_for_pr_with_prefill(
-            "proj-t3code".to_owned(),
+    rt.update(|s, _| {
+        s.create_or_launch_thread(
+            proj,
             "PR #118: perf(cache)".to_owned(),
-            "Review PR #118: post comments for any actionable feedback and submit your review on GitHub."
-                .to_owned(),
+            preferred,
+            s.new_thread_runtime_mode.clone(),
+            true,
+            None,
+            None,
+            Some("Review PR #118".to_owned()),
             Some(target_pr),
-            tx,
         );
     });
     let pr_tid = rt.state.selected_thread.clone().unwrap();
@@ -3607,8 +3524,7 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
         "thinking-live-row (and its animated GPU shader) must unmount when idle for 0% idle GPU"
     );
 
-    // 10. PR Detail Drawer shows linked Side Chat + linked Main Thread pills + Quick-Suggest
-    // button that opens a PR-linked Side Chat prefilled with review fixes!
+    // 10. The drawer can quote review feedback without starting a thread or editing the chat.
     rt.update(|s, _| {
         let pr_3813 = PullRequestEntry {
             review_decision: Some("changes-requested".to_owned()),
@@ -3623,101 +3539,17 @@ fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_
         s.open_pull_request_entry(&pr_3813);
     });
     rt.frame(12.0 / 60.0);
-    assert!(rt.find("pr-view-linked-bar").is_some());
-    assert!(rt.find("pr-detail-thread/thr-rune-port").is_some());
-    assert!(rt.find("pr-detail-quick-side-chat").is_some());
-
-    // Rule 1: Clicking Quick-Suggest when PR #3813 only has a parent thread (`thr-rune-port`)
-    // forks a dedicated auto-suggest thread grouped under `thr-rune-port`!
-    let thread_count_before_3813 = rt.state.threads.len();
-    rt.click("pr-detail-quick-side-chat");
+    assert!(rt.find("pr-page-open-agent").is_some());
+    assert!(rt.find("pr-detail-quick-side-chat").is_none());
+    let before = rt.state.threads.len();
+    let composer = rt.state.composer.text.clone();
+    rt.click("pr-blocker-add/changes-requested");
     rt.frame(13.0 / 60.0);
-    let forked_3813 = rt
-        .state
-        .selected_thread
-        .clone()
-        .expect("quick suggest forks dedicated auto-suggest thread");
-    assert_ne!(forked_3813, "thr-rune-port");
-    assert_eq!(rt.state.threads.len(), thread_count_before_3813 + 1);
-    assert!(rt.state.composer.text.contains("PR #3813"));
-    assert!(
-        rt.state
-            .thread_by_id(&forked_3813)
-            .unwrap()
-            .active_pull_requests()
-            .iter()
-            .any(|p| p.number == 3813),
-        "Forked auto-suggest thread must remain linked to PR #3813"
-    );
-
-    // Rule 2: Re-opening PR #3813 remembers `forked_3813` and clicking auto-suggest again REUSES it!
-    rt.update(|s, _| {
-        let pr_3813 = s
-            .pull_requests
-            .iter()
-            .find(|p| p.number == 3813)
-            .cloned()
-            .unwrap();
-        s.open_pull_request_entry(&pr_3813);
-    });
-    rt.frame(14.0 / 60.0);
-    let pr_3813_ref = rt
-        .state
-        .pull_requests
-        .iter()
-        .find(|p| p.number == 3813)
-        .cloned()
-        .unwrap();
-    assert_eq!(
-        rt.state
-            .pr_action_thread_for_pr(&pr_3813_ref)
-            .map(|t| t.id.as_str()),
-        Some(forked_3813.as_str()),
-        "PR detail must remember its forked PR action thread for subsequent reviews"
-    );
-    let count_before_reuse_3813 = rt.state.threads.len();
-    rt.click("pr-detail-quick-side-chat");
-    rt.frame(14.5 / 60.0);
-    assert_eq!(
-        rt.state.selected_thread.as_deref(),
-        Some(forked_3813.as_str()),
-        "second click must reuse the existing auto-suggest thread"
-    );
-    assert_eq!(rt.state.threads.len(), count_before_reuse_3813);
-
-    // Rule 3: When nothing needs to be acted on (PR becomes approved/ready), the auto-suggest
-    // button stays visible as a direct link back to `forked_3813` with an untouched composer!
-    rt.update(|s, _| {
-        s.select_thread("thr-rune-port".to_owned());
-        s.composer_drafts.remove(&forked_3813);
-        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 3813) {
-            p.review_decision = Some("approved".to_owned());
-            p.mergeability = "mergeable".to_owned();
-        }
-        let pr_3813 = s
-            .pull_requests
-            .iter()
-            .find(|p| p.number == 3813)
-            .cloned()
-            .unwrap();
-        s.open_pull_request_entry(&pr_3813);
-    });
-    rt.frame(15.0 / 60.0);
-    assert!(
-        rt.find("pr-detail-quick-side-chat").is_some(),
-        "Rule 3: auto-suggest button must still link to the PR auto-suggest thread when nothing needs action"
-    );
-    rt.click("pr-detail-quick-side-chat");
-    rt.frame(15.5 / 60.0);
-    assert_eq!(
-        rt.state.selected_thread.as_deref(),
-        Some(forked_3813.as_str()),
-        "clicking PR thread link when nothing needs action must open the auto-suggest thread"
-    );
-    assert!(
-        rt.state.composer.text.is_empty(),
-        "linking back to the auto-suggest thread when nothing needs action must leave composer untouched"
-    );
+    let input = &rt.state.active_pr_view.as_ref().unwrap().message_input;
+    assert!(input.text.contains("PR #3813"));
+    assert!(input.focused);
+    assert_eq!(rt.state.composer.text, composer);
+    assert_eq!(rt.state.threads.len(), before);
 }
 
 #[test]
@@ -3982,7 +3814,7 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
 }
 
 #[test]
-fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_scroll() {
+fn worktree_base_ref_pr_draft_recovery_and_smooth_earlier_history_scroll() {
     // 1. Worktree workspaceStrategy wire payload ALWAYS includes a non-empty `baseRef`
     // (fixing server `Select a base branch before sending in New worktree mode.` error).
     let strat_branch = crate::client::build_launch_workspace_strategy(true, Some("main"));
@@ -3998,7 +3830,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
     let strat_root = crate::client::build_launch_workspace_strategy(false, Some("main"));
     assert_eq!(strat_root["type"], "root");
 
-    // 2. Holistic PR quick fix prompt covers rebase + PR review feedback + CI checks together.
+    // 2. A worktree draft with a PR link and an explicit message.
     let conflict_pr = PullRequestEntry {
         mergeability: "conflicting".to_owned(),
         review_decision: Some("changes-requested".to_owned()),
@@ -4006,28 +3838,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
         base_branch: "main".to_owned(),
         ..test_pr("proj-t3code", "acme/orders-core-rs", 142, "feat(cache): deterministic eviction")
     };
-    let act = crate::ui::prs_issues_view::resolve_pr_smart_action(&conflict_pr, true, false)
-        .expect("conflicting PR resolves concise follow-up action");
-    assert_eq!(act.label, "Rebase & fix");
-    let p_low = act.prompt.to_ascii_lowercase();
-    assert!(
-        p_low.contains("rebase")
-            && p_low.contains("requested changes")
-            && !p_low.contains("check out branch"),
-        "linked PR follow-up must target actual blockers (rebase + requested changes) without checkout boilerplate, got: {}",
-        act.prompt
-    );
-    let fresh_act = crate::ui::prs_issues_view::resolve_pr_smart_action(&conflict_pr, false, false)
-        .expect("unlinked PR resolves full initial fix prompt");
-    let fresh_low = fresh_act.prompt.to_ascii_lowercase();
-    assert!(
-        fresh_low.contains("check out branch")
-            && fresh_low.contains("rebase")
-            && fresh_low.contains("requested changes")
-            && fresh_low.contains("ci checks"),
-        "fresh unlinked PR prompt must include checkout + holistic rebase/review/CI steps, got: {}",
-        fresh_act.prompt
-    );
+    let message = "Please investigate the conflicts on PR #142.".to_owned();
 
     // 3. ThreadLaunchFailed restores exact draft state, worktree baseRef, PR link, and unsent prompt.
     let mut live_state = AppState::new_with_fixtures();
@@ -4035,13 +3846,12 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
     live_state.environment.environment_id = "env-local".to_owned();
     let pr_link = crate::ui::prs_issues_view::make_resolved_pr_link(&conflict_pr);
     let mut rt = mount(live_state);
-    rt.update(|s, tx| {
-        s.fork_thread_for_pr(
-            "thr-rune-port".to_owned(),
+    rt.update(|s, _| {
+        s.start_worktree_draft_in_parent_group(
+            "thr-rune-port",
             "PR #142: feat(cache)".to_owned(),
-            act.prompt.clone(),
+            message.clone(),
             Some(pr_link.clone()),
-            tx,
         );
     });
     rt.frame(1.0 / 60.0);
@@ -4077,7 +3887,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
                     context_threads: s.composer_context_threads.clone(),
                     ..crate::client::MessageDraft::text_only(
                         crate::client::ComposerKind::Main,
-                        act.prompt.clone(),
+                        message.clone(),
                     )
                 },
             },
@@ -4095,7 +3905,7 @@ fn worktree_base_ref_pr_row_highlight_holistic_fix_and_smooth_earlier_history_sc
         rt.state.draft_thread_base_ref.get(&forked_id).map(String::as_str),
         Some("main")
     );
-    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), act.prompt);
+    assert_eq!(crate::composer_md::to_markdown(&rt.state.composer), message);
 
     // 3b. Waiting status (Electron parity): idle thread with pending subagent/background task
     // shows `◌ Waiting <dur>` in Working shelf and does NOT falsely mark Done until tasks clear.
@@ -4728,85 +4538,22 @@ fn electron_parity_find_history_stash_queues_setup_and_quit_guard() {
 #[test]
 fn electron_parity_pr_bg_launch_sidebar_cleanup_and_group_menu() {
     let mut state = AppState::new_with_fixtures();
-    // 1. PR smart action titles (`Review ...`) & re-review prompt
+    // Sending an explicit PR message keeps the PR selected across ThreadLaunched.
     let pr = PullRequestEntry {
-        provider: "github".to_owned(),
-        project_title: "t3code".to_owned(),
         head_branch: "perf/delta-caches".to_owned(),
         base_branch: "main".to_owned(),
-        author: Some(Box::new(crate::protocol::PullRequestActor {
-            login: "alice".to_owned(),
-            name: None,
-        })),
-        checks_state: Some("passing".to_owned()),
-        review_decision: Some("changes_requested".to_owned()),
-        mergeability: "mergeable".to_owned(),
-        rebase_required: Some(false),
-        viewer_review_requested: false,
-        additions: 140,
-        deletions: 32,
-        updated_at: "2026-12-20T01:00:00Z".to_owned(),
-        labels: Vec::new(),
-        ..test_pr("proj-t3", "pingdotgg/t3code", 991, "Delta updates for top 5 caches")
+        ..test_pr("proj-t3code", "pingdotgg/t3code", 991, "Delta updates for top 5 caches")
     };
-    let smart = crate::ui::prs_issues_view::resolve_pr_smart_action(&pr, true, false)
-        .expect("changes_requested PR must offer smart action");
-    assert_eq!(smart.label, "Address feedback");
-    assert!(
-        smart.prompt.contains("re-request review"),
-        "PR quick-fix prompt must instruct agent to re-request review: {}",
-        smart.prompt
-    );
-    assert_eq!(
-        crate::ui::prs_issues_view::pr_quick_action_thread_title(
-            Some(smart.label),
-            pr.number,
-            &pr.title
-        ),
-        "Fix review Delta updates for top 5 caches"
-    );
-    assert_eq!(
-        crate::ui::prs_issues_view::pr_quick_action_thread_title(
-            Some("Rebase & fix"),
-            pr.number,
-            &pr.title
-        ),
-        "Rebase & fix Delta updates for top 5 caches"
-    );
-
-    // 2. ⌘+Click background PR launch keeps user on PRs tab & doesn't hijack focus on ThreadLaunched
     state.switch_tab(WorkspaceTab::PullRequests);
     state.pull_requests.push(pr.clone());
     let prev_selected = state.selected_thread.clone();
     let link = crate::ui::prs_issues_view::make_resolved_pr_link(&pr);
-    let bg_tid = state
-        .launch_pr_thread_in_background(
-            prev_selected.clone(),
-            pr.project_id.clone(),
-            "Review Delta updates for top 5 caches".to_owned(),
-            smart.prompt.clone(),
-            Some(link),
-            "Fix review",
-        )
-        .expect("background PR fork must return spawned thread id");
+    assert!(state.send_pr_message(None, link, "Check the cache".to_owned()));
+    let bg_tid = state.remembered_thread_for_pr(&pr).unwrap().id.clone();
+    assert_eq!(state.selected_thread, prev_selected);
+    state.apply_event(ClientEvent::ThreadLaunched(bg_tid));
     assert_eq!(state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(
-        state.selected_thread, prev_selected,
-        "background PR launch must not switch selected thread"
-    );
-    assert!(
-        state
-            .threads
-            .iter()
-            .any(|t| t.id == bg_tid && t.title == "Review Delta updates for top 5 caches"),
-        "background PR fork thread must exist with Review title"
-    );
-    state.apply_event(ClientEvent::ThreadLaunched(bg_tid.clone()));
-    assert_eq!(
-        state.active_tab,
-        WorkspaceTab::PullRequests,
-        "ThreadLaunched for background PR fork must NOT steal focus from PRs tab"
-    );
+    assert_eq!(state.selected_thread, prev_selected);
 
     // 3. Sidebar cleanup 1 + 2 + 4 (promoted parent header, no duplicate parent child, group menu)
     let group = crate::protocol::ThreadGroup {
@@ -7233,7 +6980,7 @@ fn floating_toasts_never_push_workspace_content_down() {
         .expect("PR page rendered")
         .1;
 
-    // Show notice toast (like "Started an agent on PR #3782 in the background"):
+    // Show a long notice above the PR editor.
     // PR page y-coordinate must stay byte-for-byte identical!
     rt.update(|s, _| {
         s.set_notice_banner(
@@ -7252,9 +6999,10 @@ fn floating_toasts_never_push_workspace_content_down() {
         (after_notice_y - baseline_pr_y).abs() < 0.5,
         "floating notice toast must NEVER push view down (before={baseline_pr_y}, after={after_notice_y})"
     );
+    let bar = rect_of(&rt, "pr-thread-bar").expect("PR editor");
     assert!(
-        notice_rect.1 > 650.0 && notice_rect.0 > 700.0,
-        "PR-page toast should float in the bottom-right corner clear of header actions, got rect={notice_rect:?}"
+        notice_rect.1 + notice_rect.3 <= bar.1 && notice_rect.0 > 700.0,
+        "The PR toast {notice_rect:?} must clear the editor {bar:?}"
     );
     assert!(
         notice_rect.2 >= 300.0 && notice_rect.3 < 140.0,
@@ -7482,7 +7230,7 @@ fn pr_page_excludes_umbrella_catch_all_project_and_filters_external_prs_by_repo(
 }
 
 #[test]
-fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
+fn pr_messages_reuse_the_linked_thread_across_review_rounds() {
     let mut state = AppState::new_with_fixtures();
     state.pr_viewers.insert("github.com".to_owned(), "alice".to_owned());
     let unlinked_pr = PullRequestEntry {
@@ -7503,133 +7251,40 @@ fn pr_agent_reuses_and_remembers_same_thread_across_review_rounds() {
     let mut rt = mount_sized(state, 1400.0, 900.0);
     let initial_threads = rt.state.threads.len();
 
-    // Round 1: unlinked PR has no remembered thread yet -> creates ONE new worktree thread and persists memory.
-    rt.click("pr-page/agent");
+    rt.click("pr-blocker-add/conflicts");
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    assert_eq!(rt.state.threads.len(), initial_threads + 1);
-    let first_tid = rt.state.selected_thread.clone().expect("created thread selected");
-    assert_eq!(
-        rt.state
-            .persisted
-            .pr_thread_memory
-            .get("acme/t3code#777")
-            .map(String::as_str),
-        Some(first_tid.as_str()),
-        "first review must persist PR -> thread memory"
-    );
-
-    // Suppose the user finishes Round 1 and settles that thread.
-    rt.update(|s, _| {
-        s.set_thread_settled(&first_tid, true);
-        s.switch_tab(WorkspaceTab::PullRequests);
-    });
+    assert_eq!(rt.state.threads.len(), initial_threads);
+    rt.click("pr-thread-send");
     rt.frame(2.0 / 60.0);
-    assert!(
-        rt.state.thread_by_id(&first_tid).unwrap().is_settled(),
-        "thread settled after round 1"
-    );
-
-    // Round 2a (pure navigation): `Open thread` is available beside the specific blocker action
-    // (`Rebase & fix`, never vague `Continue in thread`) and switches with an untouched composer.
-    assert!(rt.find("pr-page-open-agent").is_some());
-    assert!(rt.find("pr-page/agent").is_some());
-    let pr_action_texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        pr_action_texts.iter().any(|t| t == "Rebase & fix"),
-        "PR blocker button should name the concrete action (`Rebase & fix`)"
-    );
-    assert!(
-        !pr_action_texts.iter().any(|t| t == "Continue in thread"),
-        "PR header must not use generic `Continue in thread` label"
-    );
-    rt.update(|s, _| {
-        s.composer_drafts.remove(&first_tid);
-    });
-    rt.click("pr-page-open-agent");
-    rt.frame(2.5 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    assert_eq!(rt.state.selected_thread.as_deref(), Some(first_tid.as_str()));
-    assert!(
-        rt.state.composer.text.is_empty(),
-        "Open thread must navigate without prefilling a prompt, got: {}",
-        rt.state.composer.text
-    );
-
-    // Return to Pull Requests and click the explicit blocker action (`Rebase & fix`).
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
-    rt.frame(2.8 / 60.0);
-
-    // Round 2b (normal click on blocker action): PR still needs fixing -> reuses the EXACT SAME
-    // remembered thread, automatically unsettles it, prefills a concise follow-up prompt without
-    // cold-start checkout boilerplate, and creates ZERO new threads!
-    assert!(rt.find("pr-page/agent").is_some());
-    rt.click("pr-page/agent");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+    let first_tid = rt.state.remembered_thread_for_pr(&unlinked_pr).unwrap().id.clone();
+    assert_eq!(rt.state.persisted.pr_thread_memory.get("acme/t3code#777"), Some(&first_tid));
+    assert_eq!(rt.state.timelines[&first_tid].len(), 1);
+    assert!(rt.state.active_pr_view.as_ref().unwrap().message_input.text.is_empty());
+    rt.update(|s, _| s.set_thread_settled(&first_tid, true));
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    assert_eq!(
-        rt.state.selected_thread.as_deref(),
-        Some(first_tid.as_str()),
-        "round 2 must reuse the remembered thread instead of opening a new one"
-    );
-    assert_eq!(
-        rt.state.threads.len(),
-        initial_threads + 1,
-        "round 2 must not spawn a duplicate thread"
-    );
-    assert!(
-        !rt.state.thread_by_id(&first_tid).unwrap().is_settled(),
-        "reusing a settled PR thread must automatically unsettle it"
-    );
-    assert!(rt.state.composer.text.contains("PR #777"));
-    assert!(
-        !rt.state.composer.text.to_ascii_lowercase().contains("check out branch"),
-        "follow-up in existing PR thread must skip cold-start checkout boilerplate: {}",
-        rt.state.composer.text
-    );
-
-    // Round 3 (background ⌘↩ / Cmd+click): stays on Pull Requests, sends follow-up directly to
-    // the SAME thread without spawning a duplicate, and marks it running.
-    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    assert!(rt.state.thread_by_id(&first_tid).unwrap().is_settled());
+    rt.click("pr-blocker-add/changes-requested");
     rt.frame(4.0 / 60.0);
-    let msgs_before = rt
-        .state
-        .timelines
-        .get(&first_tid)
-        .map_or(0, |v| v.len());
-    rt.update(crate::ui::pr_page::start_agent_in_background);
+    assert!(rt.state.thread_by_id(&first_tid).unwrap().is_settled());
+    rt.click("pr-thread-send");
     rt.frame(5.0 / 60.0);
-    assert_eq!(
-        rt.state.active_tab,
-        WorkspaceTab::PullRequests,
-        "background follow-up must keep user on Pull Requests page"
-    );
-    assert_eq!(
-        rt.state.threads.len(),
-        initial_threads + 1,
-        "background follow-up must reuse the remembered thread, not create a new one"
-    );
-    assert!(
-        rt.state.thread_by_id(&first_tid).unwrap().is_busy(),
-        "background follow-up must start running in the remembered thread"
-    );
-    assert_eq!(
-        rt.state.timelines.get(&first_tid).map_or(0, |v| v.len()),
-        msgs_before + 1,
-        "background follow-up must append the UserMessage to the remembered thread"
-    );
-    // While running, the top-right action switches to `Open thread` instead of double-sending.
+    assert!(!rt.state.thread_by_id(&first_tid).unwrap().is_settled());
+    assert_eq!(rt.state.threads.len(), initial_threads + 1);
+    assert_eq!(rt.state.timelines[&first_tid].len(), 2);
     assert!(rt.find("pr-page-open-agent").is_some());
     assert!(rt.find("pr-page/agent").is_none());
 
     // Pressing `O` on the Pull Requests view opens the linked thread without prefilling a prompt.
     rt.on_key = Some(handle_key);
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.composer = rune::TextEdit::new("");
         s.composer_drafts.remove(&first_tid);
+        tx.blur();
     });
+    harness::settle(&mut rt);
     rt.key(KeyEvent::from(Key::Text("o".into())));
-    rt.frame(6.0 / 60.0);
+    harness::settle(&mut rt);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert_eq!(
         rt.state.selected_thread.as_deref(),
@@ -8442,7 +8097,7 @@ fn inline_markdown_pr_link_hover_shows_preview_card() {
 }
 
 #[test]
-fn conflicting_own_pr_shows_resolve_conflicts_and_hides_approve_and_merge() {
+fn conflicting_own_pr_offers_a_quote_and_disables_merge() {
     let mut state = AppState::new_with_fixtures();
     state
         .pr_viewers
@@ -8491,16 +8146,16 @@ fn conflicting_own_pr_shows_resolve_conflicts_and_hides_approve_and_merge() {
     let mut rt = mount(state);
 
     assert!(
-        rt.find("pr-view-resolve-conflicts").is_some(),
-        "conflicting PR must display Resolve conflicts as primary action"
+        rt.find("pr-blocker-add/conflicts").is_some(),
+        "conflicts can be quoted in the PR message"
     );
     assert!(
         rt.find("pr-view-approve").is_none(),
         "own PR with empty viewerPermissions.verdicts must NOT show Approve button"
     );
     assert!(
-        rt.find("pr-view-merge").is_none(),
-        "conflicting PR must replace disabled Merge button with Resolve conflicts"
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-view-merge") && e.disabled),
+        "conflicting PR must keep Merge disabled"
     );
     assert!(
         rt.find("pr-view-merge-method").is_none(),
@@ -9331,8 +8986,7 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
         "open PRs should sort ahead of merged/closed PRs in the switcher strip"
     );
 
-    // When a PR has `changes-requested` (#502), the top-bar main button must be the magic
-    // `Address feedback` action rather than `Merge PR`.
+    // A new review decision changes the blocker without replacing the merge control.
     rt.update(|s, _| {
         let tid = s.selected_thread.clone().unwrap();
         if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
@@ -9344,22 +8998,10 @@ fn workspace_card_pr_health_colors_and_pr_detail_header_layout() {
         }
     });
     rt.frame(1.0 / 60.0);
-    let (_, gh_cy2) = rt.find("pr-view-open-github").expect("top bar github link");
-    let (_, magic_cy) = rt
-        .find("pr-detail-quick-side-chat")
-        .expect("Address feedback primary action button");
-    assert!(
-        (magic_cy - gh_cy2).abs() < 10.0,
-        "Address feedback button (cy={magic_cy}) must live in the top action bar (cy={gh_cy2})"
-    );
-    assert!(
-        rt.find("pr-view-merge").is_none(),
-        "Merge PR must not be the primary button when changes are requested"
-    );
-    assert!(
-        shows_text(&rt, "Address feedback"),
-        "top action bar primary button must read `Address feedback`"
-    );
+    assert!(rt.find("pr-detail-quick-side-chat").is_none());
+    assert!(rt.find("pr-blocker-add/changes-requested").is_some());
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("pr-view-merge") && e.disabled));
+
 }
 
 #[test]
@@ -9488,7 +9130,7 @@ fn waiting_user_input_request_renders_electron_composer_drawer_steps_and_submits
 }
 
 #[test]
-fn pr_magic_button_rejects_parent_threads_stays_hidden_without_action_and_forks_single_pr_parents() {
+fn pr_messages_target_linked_threads_even_with_stale_fork_memory() {
     let mut state = AppState::new_with_fixtures();
     let project_id = state.projects[0].id.clone();
 
@@ -9575,93 +9217,27 @@ fn pr_magic_button_rejects_parent_threads_stays_hidden_without_action_and_forks_
         "stale legacy single-PR parent thread must NEVER be treated as a dedicated PR action thread"
     );
 
-    // 1. Nothing needs action & no dedicated PR thread yet -> magic button stays HIDDEN!
     state.open_pull_request_entry(&pr_221);
     let mut rt = mount_sized(state, 1400.0, 900.0);
-    assert!(
-        rt.find("pr-detail-quick-side-chat").is_none(),
-        "magic button must stay hidden on PR #221 when nothing needs action and no PR thread was forked"
-    );
-
-    // Same for single-PR parent on PR #223 when waiting for review (nothing needs action).
-    rt.update(|s, _| s.open_pull_request_entry(&pr_223));
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.find("pr-detail-quick-side-chat").is_none(),
-        "magic button must stay hidden on single-PR #223 when nothing needs action and no fork exists"
-    );
-
-    // 2. When PR #223 DOES need action (changes requested), clicking the magic button MUST fork
-    // a new dedicated thread even though its parent only had a single PR!
-    rt.update(|s, _| {
-        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 223) {
-            p.review_decision = Some("changes-requested".to_owned());
-        }
-        let updated = s
-            .pull_requests
-            .iter()
-            .find(|p| p.number == 223)
-            .cloned()
-            .unwrap();
-        s.open_pull_request_entry(&updated);
-    });
-    rt.frame(2.0 / 60.0);
-    assert!(
-        rt.find("pr-detail-quick-side-chat").is_some(),
-        "changes-requested PR #223 must show magic button"
-    );
-    rt.click("pr-detail-quick-side-chat");
-    rt.frame(3.0 / 60.0);
-    let forked_223 = rt
-        .state
-        .selected_thread
-        .clone()
-        .expect("forked thread selected");
-    assert_ne!(
-        forked_223, "thr-single-parent",
-        "single-PR parent must still fork a new dedicated thread on first magic button click"
-    );
-    assert_eq!(
-        rt.state.persisted.pr_thread_memory_version, 2,
-        "recording a forked PR thread must upgrade memory schema to v2"
-    );
-    assert!(
-        !rt.state
-            .pr_quick_fix_threads
-            .contains_key(&("acme/orders-core-rs".to_owned(), 221)),
-        "upgrading memory to v2 must prune stale legacy multi-PR parent entries"
-    );
-
-    // 3. Once PR #223 is approved (nothing needs action), the magic button shows `PR thread`
-    // linking back to `forked_223` without any `auto-suggest` copy!
-    rt.update(|s, _| {
-        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 223) {
-            p.review_decision = Some("approved".to_owned());
-        }
-        let updated = s
-            .pull_requests
-            .iter()
-            .find(|p| p.number == 223)
-            .cloned()
-            .unwrap();
-        s.open_pull_request_entry(&updated);
-    });
-    rt.frame(4.0 / 60.0);
-    assert!(
-        rt.find("pr-detail-quick-side-chat").is_some(),
-        "approved PR with an existing dedicated PR thread must show `PR thread` button"
-    );
-    let texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        texts.iter().any(|t| t == "PR thread"),
-        "dedicated PR thread link must use `PR thread` label, got: {texts:?}"
-    );
-    assert!(
-        !texts
-            .iter()
-            .any(|t| t.to_ascii_lowercase().contains("auto-suggest")),
-        "UI must never render literal `auto-suggest` copy"
-    );
+    let before = rt.state.threads.len();
+    for (entry, target) in [
+        (&pr_221, "thr-perf-overhaul"),
+        (&pr_223, "thr-single-parent"),
+    ] {
+        rt.update(|s, _| {
+            s.open_pull_request_entry(entry);
+            s.active_pr_view.as_mut().unwrap().message_input = crate::composer_md::new_edit("Check this branch.");
+        });
+        harness::settle(&mut rt);
+        assert!(rt.find("pr-detail-quick-side-chat").is_none());
+        assert!(rt.find("pr-page-open-agent").is_some());
+        harness::click(&mut rt, "pr-thread-send");
+        assert_eq!(rt.state.threads.len(), before);
+        assert!(matches!(
+            rt.state.timelines[target].last(),
+            Some(TimelineItem::UserMessage { text, .. }) if text == "Check this branch."
+        ));
+    }
 }
 
 #[test]
@@ -9709,16 +9285,9 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
 
-    // 1. Conflicting stacked PR with waiting dedicated thread must show `Working…`, NOT `Rebase & fix`.
-    let texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        texts.iter().any(|t| t == "Working…"),
-        "waiting dedicated PR thread must render `Working…` on conflicting PR, got: {texts:?}"
-    );
-    assert!(
-        !texts.iter().any(|t| t == "Rebase & fix"),
-        "conflicting PR must not offer `Rebase & fix` while its dedicated PR thread is working"
-    );
+    assert!(rt.find("pr-page-open-agent").is_some());
+    assert!(rt.find("pr-blocker-add/conflicts").is_some());
+    assert!(shows_text(&rt, "Waiting"));
 
     // 2. When that thread completes (`activity_run_status = Some("completed")`) and the user sends
     // a background follow-up, optimistic status must override stale `activity_run_status` immediately!
@@ -9730,32 +9299,14 @@ fn conflicting_pr_shows_working_for_stacked_waiting_and_optimistic_followup_thre
         }
     });
     rt.frame(1.0 / 60.0);
-    let idle_texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        idle_texts.iter().any(|t| t == "Resolve conflicts" || t == "Rebase & fix"),
-        "idle conflicting PR must restore conflict action button, got: {idle_texts:?}"
-    );
-
+    assert!(shows_text(&rt, "Idle"));
     rt.update(|s, _| {
-        let link = crate::ui::prs_issues_view::make_resolved_pr_link(&pr_6);
-        s.send_pr_followup_in_background(
-            "thr-rebase-3906".to_owned(),
-            "Please rebase again".to_owned(),
-            Some(link),
-            "Rebase & fix",
-        );
+        s.active_pr_view.as_mut().unwrap().message_input = crate::composer_md::new_edit("Please rebase again");
     });
-    rt.frame(2.0 / 60.0);
-    let thr_after_send = rt.state.thread_by_id("thr-rebase-3906").unwrap();
-    assert!(
-        thr_after_send.is_busy(),
-        "optimistic background follow-up must override stale `activity_run_status = completed`"
-    );
-    let busy_texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        busy_texts.iter().any(|t| t == "Working…"),
-        "after background follow-up, button must immediately switch back to `Working…`, got: {busy_texts:?}"
-    );
+    harness::settle(&mut rt);
+    harness::click(&mut rt, "pr-thread-send");
+    assert!(rt.state.thread_by_id("thr-rebase-3906").unwrap().is_busy());
+    assert!(visible_texts(&rt).iter().any(|t| t.starts_with("Working")));
 
     // 3. While an in-flight LaunchThread is creating a worktree, an intermediate `ThreadUpdated`
     // with `status: "idle"` must NOT reset the thread back to idle.
@@ -9938,7 +9489,7 @@ fn markdown_thread_links_parse_relabel_and_open_like_electron() {
 }
 
 #[test]
-fn pr_detail_loaded_overlays_stale_conflicts_and_flips_rebase_to_address_feedback() {
+fn pr_detail_loaded_replaces_stale_conflicts_and_keeps_requested_changes() {
     let mut state = AppState::new_with_fixtures();
     let project_id = state.projects[0].id.clone();
 
@@ -9960,11 +9511,8 @@ fn pr_detail_loaded_overlays_stale_conflicts_and_flips_rebase_to_address_feedbac
     state.open_pull_request_entry(&stale_pr);
 
     let mut rt = mount_sized(state, 1400.0, 900.0);
-    let before_texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        before_texts.iter().any(|t| t == "Rebase & fix"),
-        "before fresh detail arrives, stale conflicting entry shows Rebase & fix"
-    );
+    assert!(rt.find("pr-blocker-add/conflicts").is_some());
+    assert!(rt.find("pr-blocker-add/changes-requested").is_some());
 
     // Fresh `PullRequestDetailLoaded` arrives: conflicts are resolved (`mergeable`,
     // `rebase_required: Some(false)`), only `changes-requested` remains!
@@ -9988,30 +9536,12 @@ fn pr_detail_loaded_overlays_stale_conflicts_and_flips_rebase_to_address_feedbac
     rt.frame(1.0);
     rt.frame(2.0);
 
-    // Both `s.pull_requests` AND the rendered PR detail header must immediately flip from
-    // `Conflicts` + `Rebase & fix` to `Address feedback` (no stale `Conflicts` badge!).
-    let synced = rt
-        .state
-        .pull_requests
-        .iter()
-        .find(|p| p.number == 1260)
-        .unwrap();
+    let synced = rt.state.pull_requests.iter().find(|p| p.number == 1260).unwrap();
     assert_eq!(synced.mergeability, "mergeable");
     assert_eq!(synced.rebase_required, Some(false));
-    assert!(
-        rt.find("pr-view-resolve-conflicts").is_none(),
-        "conflict action button must be removed once fresh detail is mergeable"
-    );
-
-    let after_texts: Vec<String> = visible_texts(&rt);
-    assert!(
-        after_texts.iter().any(|t| t == "Address feedback"),
-        "fresh non-conflicting changes-requested PR must switch from Rebase & fix to Address feedback, got: {after_texts:?}"
-    );
-    assert!(
-        !after_texts.iter().any(|t| t == "Rebase & fix" || t == "Conflicts"),
-        "fresh mergeable PR must clear stale Conflicts badge and Rebase & fix button, got: {after_texts:?}"
-    );
+    assert!(rt.find("pr-blocker-add/conflicts").is_none());
+    assert!(rt.find("pr-blocker-add/changes-requested").is_some());
+    assert!(!shows_text(&rt, "Conflicts"));
 }
 
 #[test]
@@ -10693,7 +10223,7 @@ fn icon_tooltip_clears_on_press_and_same_frame_unmount_without_orphaned_anchor()
     assert!(rt.find("icon-tooltip-body").is_none());
 
     // 3. Even WITHOUT a click or pointer-leave (e.g. a background server update removing
-    //    `pr-page/agent` while the user stays on the PR page), `on_unmount` clears `active_tooltip`
+    //    `pr-page-merge` while the user stays on the PR page), `on_unmount` clears `active_tooltip`
     //    synchronously in the same frame before paint!
     rt.update(|s, _| {
         let pr = PullRequestEntry {
@@ -10709,27 +10239,27 @@ fn icon_tooltip_clears_on_press_and_same_frame_unmount_without_orphaned_anchor()
     });
     rt.frame(0.5);
     assert!(
-        rt.find("pr-page/agent").is_some(),
-        "pr-page/agent must be mounted for changes-requested PR"
+        rt.find("pr-page-merge").is_some(),
+        "pr-page-merge must be mounted for changes-requested PR"
     );
     rt.update(|s, _| {
         s.show_tooltip(
-            "pr-page/agent",
-            "PR agent action",
+            "pr-page-merge",
+            "Merge pull request",
             None,
             rune_kit::Placement::Bottom,
         );
     });
     rt.frame(0.6);
     assert!(rt.find("icon-tooltip-body").is_some());
-    // Asynchronously remove the open PR view so `pr-page/agent` unmounts without any pointer event.
+    // Asynchronously remove the open PR view so `pr-page-merge` unmounts without any pointer event.
     rt.update(|s, _| {
         s.active_pr_view = None;
     });
     rt.frame(0.7);
     assert!(
         rt.state.active_tooltip.is_none(),
-        "unmounting pr-page/agent must clear active_tooltip in the same frame before paint"
+        "unmounting pr-page-merge must clear active_tooltip in the same frame before paint"
     );
     assert!(rt.find("icon-tooltip-body").is_none());
 }
@@ -11860,7 +11390,7 @@ fn sidebar_group_drag_supports_cmd_z_undo_redo_and_preserves_composer_undo() {
 }
 
 #[test]
-fn pr_page_cmd_enter_starts_an_agent_and_enter_only_writes_its_prompt() {
+fn pr_page_return_shortcuts_never_create_or_prefill_a_thread() {
     let mut state = AppState::new_with_fixtures();
     let project_id = state.projects[0].id.clone();
     let make_pr = |number: u64, title: &str| PullRequestEntry {
@@ -11915,37 +11445,20 @@ fn pr_page_cmd_enter_starts_an_agent_and_enter_only_writes_its_prompt() {
         "Enter while PR filter dropdown is open must not start a background agent"
     );
 
-    // ⌘Enter, and Ctrl+Enter, start the agent in the background and stay on the page.
     rt.update(|s, _| s.pr_project_menu_open = false);
     rt.frame(5.0 / 60.0);
-    rt.key(key_ev(Key::Enter, true, false, false));
-    rt.frame(6.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    assert_eq!(
-        rt.state.threads.len(),
-        initial_threads + 1,
-        "⌘+Enter on PR view must start a background agent thread for PR #901"
-    );
-    assert!(
-        rt.state
-            .remembered_thread_for_pr(&pr1)
-            .is_some_and(ThreadShell::is_busy),
-        "PR #901 background thread must be running"
-    );
-
-    // Plain Enter is what a press on the button is: the prompt is there to send, and nothing runs.
-    rt.update(|s, _| s.open_pull_request_entry(&pr2));
-    rt.frame(7.0 / 60.0);
-    rt.key(KeyEvent::from(Key::Enter));
-    rt.frame(8.0 / 60.0);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
-    let draft = rt.state.selected_thread.clone().expect("a thread to send it in");
-    assert!(rt.state.composer.text.contains("902"), "{}", rt.state.composer.text);
-    assert!(rt.state.timelines.get(&draft).is_none_or(|v| v.is_empty()), "nothing was sent");
-    assert!(
-        rt.state.thread_by_id(&draft).is_some_and(|t| !t.is_busy()),
-        "no agent may run before the user sends the prompt"
-    );
+    for mods in [
+        rune::Mods { cmd: true, ..Default::default() },
+        rune::Mods { ctrl: true, ..Default::default() },
+        rune::Mods::default(),
+    ] {
+        rt.key(KeyEvent { key: Key::Enter, mods });
+        harness::settle(&mut rt);
+        assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
+        assert_eq!(rt.state.threads.len(), initial_threads);
+        assert!(rt.state.composer.text.is_empty());
+        assert!(rt.state.active_pr_view.as_ref().unwrap().message_input.text.is_empty());
+    }
 }
 
 #[test]
