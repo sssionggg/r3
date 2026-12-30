@@ -50,7 +50,16 @@ pub fn is_loopback_host(host: &str) -> bool {
 
 pub fn is_tailnet_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-    trimmed.ends_with(".ts.net")
+    if trimmed.ends_with(".ts.net") {
+        return true;
+    }
+    matches!(
+        trimmed.parse::<IpAddr>(),
+        Ok(IpAddr::V6(v6))
+            if v6.segments()[0] == 0xfd7a
+                && v6.segments()[1] == 0x115c
+                && v6.segments()[2] == 0xa1e0
+    )
 }
 
 pub fn is_shared_address_space_host(host: &str) -> bool {
@@ -601,6 +610,14 @@ pub fn merge_learned_routes(
 
     for mut route in env.routes.drain(..) {
         if !route.learned {
+            // Allow display-only refinement of a manual 100.64.0.0/10 (`Vpn`) route to `Tailnet`
+            // when the server confirms it; never touch `tailscale_network` or relax TLS checks.
+            if route.kind == RouteKind::Vpn
+                && let Some(o) = route.base_url.as_deref().and_then(normalize_origin)
+                && tailscale_origins.contains(&o)
+            {
+                route.kind = RouteKind::Tailnet;
+            }
             kept.push(route);
             continue;
         }

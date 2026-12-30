@@ -950,7 +950,7 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                 None => title,
             };
             asks = asks.child(
-                text(where_from)
+                text(shown(&where_from))
                     .key("approval-review-source")
                     .w_full()
                     .font(meta_font(k))
@@ -1049,7 +1049,7 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                             .grow(1.0)
                             .shrink()
                             .min_w(0.0)
-                            .wrap(),
+                            .wrap_anywhere(),
                     );
                 }
                 actions = actions.child(choice);

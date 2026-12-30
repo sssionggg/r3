@@ -14,8 +14,16 @@ pub fn is_unsafe_display_char(c: char) -> bool {
         // Soft hyphen, zero-width space and joiners; word joiner, invisible operators, isolates and
         // deprecated format characters; byte order mark.
         '\u{00AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}' => true,
-        // Fillers that look like nothing or a space, then line separators and annotation anchors.
-        '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{180E}' | '\u{3164}' | '\u{FFA0}' => true,
+        // Fillers that look like nothing or a space, Mongolian/shorthand/musical invisible format
+        // controls, then line separators and annotation anchors.
+        '\u{034F}'
+        | '\u{115F}'
+        | '\u{1160}'
+        | '\u{180B}'..='\u{180F}'
+        | '\u{3164}'
+        | '\u{FFA0}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' => true,
         '\u{2028}' | '\u{2029}' | '\u{FFF9}'..='\u{FFFB}' => true,
         // Tags, which spell ASCII out invisibly, and the variation selectors next to them.
         '\u{E0000}'..='\u{E0FFF}' => true,

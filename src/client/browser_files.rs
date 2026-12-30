@@ -150,30 +150,38 @@ fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Marks a downloaded file with macOS `com.apple.quarantine` so Gatekeeper checks it on first open
-/// even when `r3` is run outside an app bundle. Some file systems can't hold the mark; the file is
-/// still the user's to have, so that is only noted.
+/// even when `r3` is run outside an app bundle. Filesystems that report extended attributes as
+/// unsupported log a warning; unexpected failures abort before the file is published at its final path.
 #[cfg(target_os = "macos")]
-fn mark_quarantined(path: &Path) {
+fn mark_quarantined(path: &Path) -> io::Result<()> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let value = format!("0081;{secs:08x};r3;");
-    let marked = std::process::Command::new("/usr/bin/xattr")
+    let done = std::process::Command::new("/usr/bin/xattr")
         .args(["-w", "com.apple.quarantine", &value, "--"])
         .arg(path)
-        .output();
-    match marked {
-        Ok(done) if done.status.success() => {}
-        Ok(done) => eprintln!(
-            "[r3] couldn't quarantine a download: {}",
-            String::from_utf8_lossy(&done.stderr).trim()
-        ),
-        Err(e) => eprintln!("[r3] couldn't quarantine a download: {e}"),
+        .output()?;
+    if done.status.success() {
+        return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("operation not supported") || lower.contains("not supported") {
+        eprintln!("[r3] filesystem does not support quarantine xattr: {stderr}");
+        return Ok(());
+    }
+    Err(io::Error::other(if stderr.is_empty() {
+        format!("could not apply macOS quarantine attribute ({})", done.status)
+    } else {
+        format!("could not apply macOS quarantine attribute: {stderr}")
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn mark_quarantined(_path: &Path) {}
+fn mark_quarantined(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 /// Gives a page the files it asked for. With none, its question is taken back.
 pub(super) fn give(
@@ -242,7 +250,7 @@ pub(super) fn save(
         file.flush()?;
         drop(file);
         // Before it gets its name: under that name, nobody can open it without the mark.
-        mark_quarantined(&part);
+        mark_quarantined(&part)?;
         fs::rename(&part, to)?;
         created_part = false;
         Ok(())
@@ -286,7 +294,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let (part, to) = (dir.join("-w.part"), dir.join("-d.txt"));
         fs::write(&part, "hello").unwrap();
-        mark_quarantined(&part);
+        mark_quarantined(&part).unwrap();
         fs::rename(&part, &to).unwrap();
         let read = std::process::Command::new("/usr/bin/xattr")
             .args(["-p", "com.apple.quarantine", "--"])
@@ -295,8 +303,8 @@ mod tests {
             .unwrap();
         let value = String::from_utf8_lossy(&read.stdout).into_owned();
         assert!(value.starts_with("0081;") && value.trim_end().ends_with(";r3;"), "{value:?}");
-        // One that can't be marked is noted, and no more.
-        mark_quarantined(&dir.join("gone"));
+        // Unexpected quarantine failures must surface as errors instead of publishing unmarked files.
+        assert!(mark_quarantined(&dir.join("gone")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -506,18 +506,36 @@ pub fn is_transient_connect_error(msg: &str) -> bool {
 
 const MAX_CONNECT_JSON_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Distinct failure modes for [`read_http_body_bounded`] so callers can retry transport/TLS
+/// errors (including `rustls`'s `io::ErrorKind::InvalidData`) without retrying oversize bodies.
+#[derive(Debug)]
+pub(crate) enum BoundedBodyError {
+    TooLarge(u64),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for BoundedBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(limit) => write!(f, "JSON response exceeded {limit} bytes"),
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
 /// Bound the decoded body, including gzip expansion, before parsing any HTTP JSON.
 /// The extra byte distinguishes an exact fit from a truncated, possibly valid JSON prefix.
-pub(crate) fn read_http_body_bounded(resp: ureq::Response, max_bytes: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_http_body_bounded(
+    resp: ureq::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedBodyError> {
     let mut bytes = Vec::new();
     resp.into_reader()
         .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(BoundedBodyError::Io)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("JSON response exceeded {max_bytes} bytes"),
-        ));
+        return Err(BoundedBodyError::TooLarge(max_bytes));
     }
     Ok(bytes)
 }

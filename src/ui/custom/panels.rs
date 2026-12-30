@@ -976,6 +976,10 @@ impl Panels {
         let k = crate::ui::theme::t3_kit(true);
         let mut errors = Vec::new();
         for (id, source) in &doc.sources {
+            if !is_valid_id(id) {
+                errors.push(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+                continue;
+            }
             if self.live.get(id).is_some_and(|live| live.source == *source) {
                 continue;
             }

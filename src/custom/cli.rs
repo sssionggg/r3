@@ -125,7 +125,11 @@ pub fn command(
                 Ok(now) => (now.clone(), entry.undone(&now)),
                 Err(_) => (UiDoc::default(), entry.before.clone()),
             };
-            before.validate()?;
+            before.validate().map_err(|errs| {
+                errs.into_iter()
+                    .map(|why| format!("Couldn’t undo “{}”: {why}", entry.name))
+                    .collect::<Vec<_>>()
+            })?;
             let kept = store.write_doc(&now, &before).map_err(one)?;
             store.write_history(&mut history);
             Ok(format!("Undid “{}”.\n{}", entry.name, kept_words(&kept)))
@@ -262,8 +266,13 @@ mod tests {
         )
         .unwrap();
 
-        assert!(ui(&store, &["undo"], "").is_err());
+        let errs = ui(&store, &["undo"], "").expect_err("invalid history entry must fail");
+        assert!(
+            errs.join("\n").contains("Couldn’t undo “evil”"),
+            "must report validation failure naming entry: {errs:?}"
+        );
         assert!(!base.join("escaped.js").exists());
+        assert_eq!(store.read_history().len(), 1, "failed undo must leave history intact");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -166,9 +166,9 @@ static T3SpeechSession *currentSession;
     NSError *startErr = nil;
     if (![engine startAndReturnError:&startErr]) {
         NSString *msg = startErr.localizedDescription ?: @"Could not start microphone capture.";
+        self.active = NO;
         [self teardownEngine];
         self.recognizer = nil;
-        self.active = NO;
         [self emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
         [self emitKind:T3_SPEECH_STOPPED text:nil level:0.0f];
         return;
@@ -176,17 +176,20 @@ static T3SpeechSession *currentSession;
 
     [self emitKind:T3_SPEECH_STARTED text:nil level:0.0f];
 
-    // The recognizer calls back on a queue of its own. Everything a session holds belongs to the
-    // main queue, where `t3_speech_stop` can end it at any time, so only what the result says is
-    // read here.
+    // The recognizer may call back on the main queue or an internal queue. Process inline when
+    // already on the main thread so a queued manual stop cannot race ahead of a final result.
     self.task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
         @autoreleasepool {
             NSString *formatted = result ? (result.bestTranscription.formattedString ?: @"") : nil;
             BOOL isFinal = result.isFinal;
             NSString *failure = error ? (error.localizedDescription ?: @"Speech recognition error.") : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
+            if ([NSThread isMainThread]) {
                 [weakSelf recognized:formatted isFinal:isFinal failure:failure];
-            });
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf recognized:formatted isFinal:isFinal failure:failure];
+                });
+            }
         }
     }];
 }

@@ -1670,8 +1670,23 @@ pub(super) fn handle_rpc_success(
                 result: Ok(providers),
             });
         }
-        PendingRpc::ProviderAuthStart { instance_id }
-        | PendingRpc::ProviderAuthCancel { instance_id }
+        PendingRpc::ProviderAuthStart { instance_id } => {
+            let result = serde_json::from_value::<ProviderAuthState>(val)
+                .map(Box::new)
+                .map_err(|err| format!("Invalid provider auth reply: {err}"));
+            if let Ok(st) = &result {
+                if st.is_active() {
+                    let _ = session.subscribe_provider_auth(&instance_id);
+                } else {
+                    session.unsubscribe_provider_auth(&instance_id);
+                }
+            }
+            sink.emit(ClientEvent::ProviderAuthStateLoaded {
+                instance_id,
+                result,
+            });
+        }
+        PendingRpc::ProviderAuthCancel { instance_id }
         | PendingRpc::ProviderAuthLogout { instance_id } => {
             let result = serde_json::from_value::<ProviderAuthState>(val)
                 .map(Box::new)

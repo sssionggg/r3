@@ -95,6 +95,10 @@ impl UiDoc {
         for (id, source) in &self.sources {
             if !is_valid_id(id) && !self.spec.panels.contains_key(id) {
                 errors.push(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+            } else if !self.spec.panels.contains_key(id) {
+                errors.push(format!(
+                    "there is source for panel \"{id}\", but panels.{id} doesn't say where it goes"
+                ));
             }
             if source.len() > MAX_PANEL_BYTES {
                 errors.push(format!(
@@ -703,10 +707,16 @@ impl UiSpec {
         if self.panels.len() > MAX_PANELS {
             errors.push(format!("there are {} panels; the most is {MAX_PANELS}", self.panels.len()));
         }
+        let mut seen_panel_lower: std::collections::BTreeMap<String, &str> =
+            std::collections::BTreeMap::new();
         for (id, panel) in &self.panels {
             let at = format!("panels.{id}");
             if !is_valid_id(id) {
                 errors.push(format!("{at}: a panel's name is letters, digits, - and _"));
+            } else if let Some(prev) = seen_panel_lower.insert(id.to_ascii_lowercase(), id) {
+                errors.push(format!(
+                    "{at}: \"{id}\" collides with panel \"{prev}\" on case-insensitive file systems"
+                ));
             }
             check_range(&format!("{at}.width"), panel.width, 24.0, 1600.0, errors);
             check_range(&format!("{at}.height"), panel.height, 12.0, 2000.0, errors);

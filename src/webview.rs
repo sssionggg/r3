@@ -606,8 +606,8 @@ mod macos {
     use rune_objc::class_builder::ivar_ptr_mut;
     use rune_objc::foundation::{NSThread, NSURL};
     use rune_objc::{
-        AnyObject, Block, CGPoint, CGRect, CGSize, Class, Imp, NO, NSInteger, RcBlock, Retained,
-        Sel, class, msg_send, msg_send_super, register_once, sel,
+        AnyObject, BOOL, Block, CGPoint, CGRect, CGSize, Class, Imp, NO, NSInteger, RcBlock,
+        Retained, Sel, class, from_objc_bool, msg_send, msg_send_super, register_once, sel,
     };
 
     use crate::app::{QuitKey, QuitKeyInput, QuitKeyTracker};
@@ -661,8 +661,9 @@ mod macos {
         let name = ns_string_to_rust(&name_ns);
 
         if name == "t3Height" {
-            let responds: i8 = unsafe { msg_send![body_raw, respondsToSelector: sel!(doubleValue)] };
-            if responds != 0 {
+            let responds: BOOL =
+                unsafe { msg_send![body_raw, respondsToSelector: sel!(doubleValue)] };
+            if from_objc_bool(responds) {
                 let h: f64 = unsafe { msg_send![body_raw, doubleValue] };
                 if h.is_finite() && (80.0..=20_000.0).contains(&h) {
                     let h_f32 = h.ceil() as f32;
@@ -753,8 +754,8 @@ mod macos {
         let from_main_frame = if source_frame.is_null() {
             false
         } else {
-            let main: i8 = unsafe { msg_send![source_frame, isMainFrame] };
-            main != 0
+            let main: BOOL = unsafe { msg_send![source_frame, isMainFrame] };
+            from_objc_bool(main)
         };
 
         match super::decide_webview_navigation(
@@ -1008,8 +1009,8 @@ mod macos {
             let preferences: *mut AnyObject = msg_send![config, preferences];
             let setter = sel!(_setPeerConnectionEnabled:);
             if !preferences.is_null() {
-                let responds: i8 = msg_send![preferences, respondsToSelector: setter];
-                if responds != 0 {
+                let responds: BOOL = msg_send![preferences, respondsToSelector: setter];
+                if from_objc_bool(responds) {
                     let (): () = msg_send![preferences, _setPeerConnectionEnabled: NO];
                 }
             }
@@ -1057,7 +1058,9 @@ mod macos {
                 false
             }
             RemoteBlock::Compiling(waiting) => {
-                waiting.push(content_controller.clone());
+                if waiting.len() < 64 {
+                    waiting.push(content_controller.clone());
+                }
                 false
             }
             RemoteBlock::Unavailable => false,

@@ -2486,11 +2486,12 @@ impl AppState {
     }
 
     /// Collects candidate HTTP/HTTPS base URLs by which another machine can reach `target_env_id`.
-    /// Excludes loopback and tries every HTTPS endpoint before any plain HTTP address.
+    /// Excludes loopback and tries every HTTPS endpoint first, then plain-HTTP tailnet, then LAN.
     pub(crate) fn peer_link_urls_for_target(&self, target_env_id: &str) -> Vec<String> {
         let mut preferred: Vec<String> = Vec::new();
+        let mut plain_tailnet: Vec<String> = Vec::new();
         let mut plain_lan: Vec<String> = Vec::new();
-        let mut push_unique = |raw: &str| {
+        let mut push_unique = |raw: &str, is_tailnet: bool| {
             let Some(norm) = normalize_origin(raw) else {
                 return;
             };
@@ -2501,24 +2502,29 @@ impl AppState {
                 if !preferred.contains(&norm) {
                     preferred.push(norm);
                 }
-            } else if !plain_lan.contains(&norm) {
+            } else if is_tailnet {
+                if !plain_tailnet.contains(&norm) {
+                    plain_lan.retain(|u| u != &norm);
+                    plain_tailnet.push(norm);
+                }
+            } else if !plain_tailnet.contains(&norm) && !plain_lan.contains(&norm) {
                 plain_lan.push(norm);
             }
         };
         // 1. Reported direct endpoints and the current connection
         if self.environment.environment_id == target_env_id {
             for ep in &self.direct_endpoints {
-                push_unique(&ep.http_base_url);
+                push_unique(&ep.http_base_url, ep.kind.eq_ignore_ascii_case("tailnet"));
             }
             if let ConnectionState::Connected { base_url, .. } = &self.connection {
-                push_unique(base_url);
+                push_unique(base_url, false);
             }
         } else if let Some(other) = self.other_servers.get(target_env_id) {
             for ep in &other.live.direct_endpoints {
-                push_unique(&ep.http_base_url);
+                push_unique(&ep.http_base_url, ep.kind.eq_ignore_ascii_case("tailnet"));
             }
             if let ConnectionState::Connected { base_url, .. } = &other.live.connection {
-                push_unique(base_url);
+                push_unique(base_url, false);
             }
         }
         // 2. Catalog direct routes
@@ -2530,21 +2536,22 @@ impl AppState {
         {
             for r in &cat.routes {
                 if let Some(u) = r.base_url.as_deref() {
-                    push_unique(u);
+                    push_unique(u, r.tailscale_network || r.kind == RouteKind::Tailnet);
                 }
             }
         }
         // 3. Cached T3 Connect relay endpoint (HTTPS)
         if let Some(sess) = self.persisted.cached_connect_sessions.get(target_env_id) {
-            push_unique(&sess.http_base_url);
+            push_unique(&sess.http_base_url, false);
         }
         if let Some(cloud) = self
             .cloud_environments
             .iter()
             .find(|c| c.environment_id == target_env_id)
         {
-            push_unique(&cloud.endpoint.http_base_url);
+            push_unique(&cloud.endpoint.http_base_url, false);
         }
+        preferred.extend(plain_tailnet);
         preferred.extend(plain_lan);
         preferred
     }

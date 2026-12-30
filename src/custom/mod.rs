@@ -255,6 +255,9 @@ impl Custom {
                 return Ok(None);
             };
             let target = if known { entry.undone(&self.doc) } else { entry.before.clone() };
+            if let Err(errors) = target.validate() {
+                return Err(format!("Couldn’t undo “{}”: {}.", entry.name, errors.join("; ")));
+            }
             self.put(target)?;
             store.write_history(&mut full);
             self.history_stamp = store.history_stamp();

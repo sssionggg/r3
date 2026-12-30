@@ -56,11 +56,10 @@ fn read_json_response<T: DeserializeOwned>(
     max_bytes: u64,
     label: &str,
 ) -> Result<T, (bool, String)> {
-    let bytes = read_http_body_bounded(resp, max_bytes).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::InvalidData {
-            (false, format!("Invalid {label}: {e}"))
-        } else {
-            (true, format!("Network error reading {label}: {e}"))
+    let bytes = read_http_body_bounded(resp, max_bytes).map_err(|e| match e {
+        crate::t3_connect::BoundedBodyError::TooLarge(_) => (false, format!("Invalid {label}: {e}")),
+        crate::t3_connect::BoundedBodyError::Io(io_err) => {
+            (true, format!("Network error reading {label}: {io_err}"))
         }
     })?;
     serde_json::from_slice(&bytes).map_err(|e| (false, format!("Invalid {label}: {e}")))

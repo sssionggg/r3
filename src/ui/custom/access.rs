@@ -124,13 +124,17 @@ fn threads(s: &AppState, question: &[&Ask], k: &Kit) -> El {
         _ => None,
     });
     let lines = lines.map(|thread| {
-        let project = s.project_for(&thread.project_id).map(|p| p.title.clone());
+        let project = s
+            .project_for(&thread.project_id)
+            .map(|p| crate::protocol::sanitize_for_security_display(&single_line_title(&p.title)).0);
+        let thread_title =
+            crate::protocol::sanitize_for_security_display(&single_line_title(&thread.title)).0;
         row()
             .w_full()
             .gap(10.0)
             .center_y()
             .child(
-                text(single_line_title(&thread.title))
+                text(thread_title)
                     .font(k.ty.ui)
                     .color(k.c.text_base)
                     .grow(1.0)

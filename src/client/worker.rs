@@ -3136,9 +3136,6 @@ pub(super) fn worker_loop(
                     );
                 }
                 ClientCommand::ProviderAuthStart { instance_id } => {
-                    if let Some(s) = session.as_mut() {
-                        let _ = s.subscribe_provider_auth(&instance_id);
-                    }
                     request(
                         session.as_mut(),
                         ("prov-auth", "provider.auth.start"),

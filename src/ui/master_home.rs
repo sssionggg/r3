@@ -3577,14 +3577,7 @@ fn decide_as_reviewed(
     reviewed: &str,
     revision: u64,
 ) {
-    if let Some(TimelineItem::ApprovalRequest(req)) = s.pending_request_in_env(env_id, &key)
-        && approval_revision_hash(req) != revision
-    {
-        s.set_error_banner("The request changed. Review it again.");
-        s.master_feed.bump();
-        return;
-    }
-    s.decide_inline_approval(env_id, key, decision, reviewed);
+    s.decide_inline_approval(env_id, key, decision, reviewed, revision);
 }
 
 /// Renders one live inline-actionable card (`Needs you` inline section OR inside a stacked sheet).
@@ -3601,9 +3594,11 @@ fn render_needs_you_card(
     let focused_env = norm_env_id(&s.environment.environment_id);
     let env_id = norm_env_id(item.resolved_env_id(&focused_env));
     let stable_key = item.stable_key(&focused_env);
-    let (source, title) = s.attention_source(item);
+    let (raw_source, raw_title) = s.attention_source(item);
+    let source = sanitize_for_security_display(&raw_source).0;
+    let title = sanitize_for_security_display(&raw_title).0;
     let is_remote = env_id != focused_env;
-    let env_label = s.env_label_for(&env_id);
+    let env_label = sanitize_for_security_display(&s.env_label_for(&env_id)).0;
     let runtime_key = item.runtime_key();
     let can_respond = s.can_respond_in_env(&env_id);
 
@@ -3778,7 +3773,7 @@ fn render_needs_you_card(
                                         .grow(1.0)
                                         .shrink()
                                         .min_w(0.0)
-                                        .wrap(),
+                                        .wrap_anywhere(),
                                 );
                             }
                             choices_col = choices_col.child(choice_row);
