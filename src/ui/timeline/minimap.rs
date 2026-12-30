@@ -17,7 +17,7 @@ use crate::app::{
     AppState, WorkspaceTab,
 };
 use crate::protocol::{
-    TimelineItem, clean_user_message_text,
+    TimelineItem, plain_user_message_text,
 };
 use crate::ui::theme::{
     ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, icon_tile, is_dark,
@@ -230,7 +230,7 @@ pub(super) fn minimap_turn_preview(
             _ => {}
         }
     }
-    let cleaned = clean_user_message_text(text);
+    let cleaned = plain_user_message_text(text);
     let user_preview = if let Some(auto) = automation.as_deref() {
         let summary = super::items::automation_summary_text(s, auto, &cleaned);
         if summary.is_empty() {

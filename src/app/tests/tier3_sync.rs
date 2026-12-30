@@ -918,6 +918,8 @@ fn tier3_focus_unsaved_work_folding_and_customization_protection() {
             is_error: false,
             is_subtle: false,
             source_kind: Some("background-job-complete".to_owned()),
+            source_thread_id: None,
+            source_environment_id: None,
         },
         TimelineItem::AssistantMessage {
             id: "a1".to_owned(),
@@ -934,6 +936,8 @@ fn tier3_focus_unsaved_work_folding_and_customization_protection() {
             is_error: false,
             is_subtle: false,
             source_kind: Some("background-job-complete".to_owned()),
+            source_thread_id: None,
+            source_environment_id: None,
         },
         TimelineItem::AssistantMessage {
             id: "a2".to_owned(),

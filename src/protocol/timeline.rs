@@ -456,6 +456,10 @@ pub enum TimelineItem {
         is_error: bool,
         is_subtle: bool,
         source_kind: Option<String>,
+        #[serde(default)]
+        source_thread_id: Option<String>,
+        #[serde(default)]
+        source_environment_id: Option<String>,
     },
 }
 
@@ -589,8 +593,9 @@ impl TimelineItem {
         let is_running = matches!(status.as_str(), "in_progress" | "running" | "pending");
         let started_at_opt = first_str(obj, &["startedAt", "createdAt"]).map(str::to_owned);
         let updated_at_opt =
-            first_str(obj, &["completedAt", "updatedAt", "startedAt"]).map(str::to_owned);
-        let timestamp = updated_at_opt.clone().unwrap_or_default();
+            first_str(obj, &["completedAt", "updatedAt", "startedAt", "createdAt"])
+                .map(str::to_owned);
+        let mut timestamp = updated_at_opt.clone().unwrap_or_default();
 
         match kind {
             "user_message" => {
@@ -620,8 +625,18 @@ impl TimelineItem {
                     if created_by.is_none() && !msg.created_by.is_empty() {
                         created_by = Some(msg.created_by.clone());
                     }
+                    if timestamp.is_empty() {
+                        timestamp = if !msg.created_at.is_empty() {
+                            msg.created_at.clone()
+                        } else {
+                            msg.updated_at.clone()
+                        };
+                    }
                 }
-                let text = lower_line_notes(strip_context(&text), context);
+                let text = resolve_thread_context_links(
+                    &lower_line_notes(strip_context(&text), context),
+                    context,
+                );
                 let (text, automation) = resolve_automation_prompt(
                     &message_id,
                     &id,
@@ -641,10 +656,19 @@ impl TimelineItem {
             "assistant_message" => {
                 let message_id = str_or(obj, "messageId", &id);
                 let mut text = str_or(obj, "text", "");
-                if text.is_empty()
+                if (text.is_empty() || timestamp.is_empty())
                     && let Some(msg) = find_message(&message_id)
                 {
-                    text = msg.text.clone();
+                    if text.is_empty() {
+                        text = msg.text.clone();
+                    }
+                    if timestamp.is_empty() {
+                        timestamp = if !msg.updated_at.is_empty() {
+                            msg.updated_at.clone()
+                        } else {
+                            msg.created_at.clone()
+                        };
+                    }
                 }
                 let streaming = bool_opt(obj, "streaming").unwrap_or(status == "in_progress");
                 let phase = str_opt(obj, "phase");
@@ -1003,6 +1027,8 @@ impl TimelineItem {
                     is_error: true,
                     is_subtle: false,
                     source_kind: None,
+                    source_thread_id: None,
+                    source_environment_id: None,
                 })
             }
             "system_notice" => {
@@ -1036,13 +1062,27 @@ impl TimelineItem {
                     is_error,
                     is_subtle: !is_error && !is_warning,
                     source_kind: Some("system".to_owned()),
+                    source_thread_id: None,
+                    source_environment_id: None,
                 })
             }
             "notification" => {
-                let source_kind = obj
-                    .get("source")
-                    .and_then(Value::as_object)
-                    .and_then(|s| str_trimmed(s, "kind"));
+                let source_obj = obj.get("source").and_then(Value::as_object);
+                let source_kind = source_obj.and_then(|s| str_trimmed(s, "kind"));
+                let first_thread = obj
+                    .get("threads")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_object);
+                // Only true server LaunchNotice items (`source.launchedThreadId`) carry a launch
+                // dedup source thread id, matching upstream `NotificationMailbox.ts`.
+                let launched_tid = source_obj.and_then(|s| str_trimmed(s, "launchedThreadId"));
+                let source_thread_id = launched_tid;
+                let source_environment_id = source_thread_id.as_ref().and_then(|_| {
+                    first_thread
+                        .and_then(|t| str_trimmed(t, "environmentId"))
+                        .or_else(|| source_obj.and_then(|s| str_trimmed(s, "environmentId")))
+                });
                 let outcome = str_ref(obj, "outcome").unwrap_or("updated");
                 let summary = first_trimmed(obj, &["summary", "title", "message"]).map(str::to_owned);
                 let detail = str_trimmed(obj, "detail");
@@ -1076,6 +1116,8 @@ impl TimelineItem {
                     is_error,
                     is_subtle: !is_error,
                     source_kind,
+                    source_thread_id,
+                    source_environment_id,
                 })
             }
             _ => None,
@@ -1294,6 +1336,390 @@ fn strip_attachment_only_bootstrap_prompt(raw: &str) -> &str {
     raw
 }
 
+/// A thread reference (`[Title](t3-context://v1/thread/...)`) extracted from a sent user message
+/// so timelines can render it as a clickable thread chip outside the text bubble instead of ugly
+/// monospace inline code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UserThreadRef {
+    pub label: String,
+    pub environment_id: Option<String>,
+    pub thread_id: String,
+}
+
+/// A project reference (`[Title](t3-context://v1/project/...)`) extracted from a sent user message
+/// so timelines can render it as a calm folder/repo chip above the text bubble instead of inline
+/// monospace code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UserProjectRef {
+    pub label: String,
+    pub environment_id: Option<String>,
+    pub project_id: String,
+}
+
+fn encode_ctx_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_ctx_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+const THREAD_CTX_PREFIX: &str = "t3-context://v1/thread/";
+const PROJECT_CTX_PREFIX: &str = "t3-context://v1/project/";
+
+/// Formats a tagged project reference as a standalone `t3-context://v1/project/...` link token.
+pub fn format_project_context_link(env_id: &str, project_id: &str, title: &str) -> String {
+    let clean_label = title
+        .replace(['[', ']', '(', ')', '\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let label = if clean_label.is_empty() {
+        "Project"
+    } else {
+        clean_label.as_str()
+    };
+    let enc_env = encode_ctx_segment(env_id.trim());
+    let enc_pid = encode_ctx_segment(project_id.trim());
+    if enc_env.is_empty() {
+        format!("[{label}]({PROJECT_CTX_PREFIX}{enc_pid})")
+    } else {
+        format!("[{label}]({PROJECT_CTX_PREFIX}{enc_env}/{enc_pid})")
+    }
+}
+
+/// Enriches `[label](t3-context://v1/thread/<ctx_id>)` links with exact `(environmentId, threadId)`
+/// from the server's `context.records` payload so clicking a sent thread pill opens the exact
+/// target thread even when its ID contains characters sanitized in `contextId` or lives on another
+/// environment.
+pub fn resolve_thread_context_links(text: &str, context: Option<&Value>) -> String {
+    if !text.contains(THREAD_CTX_PREFIX) {
+        return text.to_owned();
+    }
+    let Some(records) = context
+        .and_then(|c| c.get("records"))
+        .and_then(Value::as_array)
+    else {
+        return text.to_owned();
+    };
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && (i == 0 || bytes[i - 1] != b'!')
+            && let Some(rel_close) = text[i + 1..].find("](")
+        {
+            let close_bracket = i + 1 + rel_close;
+            let url_start = close_bracket + 2;
+            if text[url_start..].starts_with(THREAD_CTX_PREFIX)
+                && let Some(rel_paren) = text[url_start..].find(')')
+            {
+                let url_end = url_start + rel_paren;
+                let ctx_id = &text[url_start + THREAD_CTX_PREFIX.len()..url_end];
+                if let Some(rec) = records.iter().find(|r| {
+                    r.get("kind").and_then(Value::as_str) == Some("thread")
+                        && r.get("contextId").and_then(Value::as_str) == Some(ctx_id)
+                }) && let Some(real_tid) = rec
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let real_env = rec
+                        .get("environmentId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    out.push_str(&text[i..url_start + THREAD_CTX_PREFIX.len()]);
+                    if let Some(env) = real_env {
+                        out.push_str(&encode_ctx_segment(env));
+                        out.push('/');
+                    }
+                    out.push_str(&encode_ctx_segment(real_tid));
+                    out.push(')');
+                    i = url_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extracts `[label](t3-context://v1/thread/...)` tokens from a user message into structured
+/// [`UserThreadRef`] pills and returns the remaining message text.
+///
+/// Standalone attached-thread lines (the standard composer wire format) are stripped cleanly so
+/// the text bubble hugs only the user's message; if a token appears inline inside surrounding
+/// prose on the same line, its plain label is preserved inline while still exposing the pill.
+pub fn extract_user_thread_refs(raw: &str) -> (Vec<UserThreadRef>, String) {
+    if !raw.contains(THREAD_CTX_PREFIX) {
+        return (Vec::new(), raw.to_owned());
+    }
+    let mut refs: Vec<UserThreadRef> = Vec::new();
+    let mut seen: std::collections::HashSet<(Option<String>, String)> =
+        std::collections::HashSet::new();
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in raw.split('\n') {
+        if !line.contains(THREAD_CTX_PREFIX) {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut line_tokens: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'['
+                && (i == 0 || bytes[i - 1] != b'!')
+                && let Some(rel_close) = line[i + 1..].find("](")
+            {
+                let close_bracket = i + 1 + rel_close;
+                let url_start = close_bracket + 2;
+                if line[url_start..].starts_with(THREAD_CTX_PREFIX)
+                    && let Some(rel_paren) = line[url_start..].find(')')
+                {
+                    let url_end = url_start + rel_paren;
+                    let token_end = url_end + 1;
+                    let raw_label = line[i + 1..close_bracket].trim();
+                    let label = if raw_label.is_empty() {
+                        "Thread".to_owned()
+                    } else {
+                        raw_label.to_owned()
+                    };
+                    let rest = &line[url_start + THREAD_CTX_PREFIX.len()..url_end];
+                    let (environment_id, thread_id) = match rest.split_once('/') {
+                        Some((env_p, tid_p)) => (
+                            Some(decode_ctx_segment(env_p)).filter(|s| !s.is_empty()),
+                            decode_ctx_segment(tid_p),
+                        ),
+                        None => (
+                            None,
+                            decode_ctx_segment(rest.strip_prefix("thread_").unwrap_or(rest)),
+                        ),
+                    };
+                    if !thread_id.is_empty()
+                        && seen.insert((environment_id.clone(), thread_id.clone()))
+                    {
+                        refs.push(UserThreadRef {
+                            label: label.clone(),
+                            environment_id,
+                            thread_id,
+                        });
+                    }
+                    line_tokens.push((i, token_end, label));
+                    i = token_end;
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        if line_tokens.is_empty() {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        // Check whether any non-whitespace prose exists outside thread ref tokens on this line.
+        let mut cursor = 0usize;
+        let mut has_prose = false;
+        for &(start, end, _) in &line_tokens {
+            if !line[cursor..start].trim().is_empty() {
+                has_prose = true;
+                break;
+            }
+            cursor = end;
+        }
+        if !has_prose && !line[cursor..].trim().is_empty() {
+            has_prose = true;
+        }
+        if has_prose {
+            let mut rebuilt = String::with_capacity(line.len());
+            let mut pos = 0usize;
+            for (start, end, label) in line_tokens {
+                rebuilt.push_str(&line[pos..start]);
+                rebuilt.push_str(&label);
+                pos = end;
+            }
+            rebuilt.push_str(&line[pos..]);
+            out_lines.push(rebuilt);
+        }
+        // Standalone chip-only line: drop it completely (and collapse a single following blank line
+        // when we join below).
+    }
+
+    // Drop leading blank lines left behind after removing prepended standalone thread chips.
+    while out_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.remove(0);
+    }
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.pop();
+    }
+    (refs, out_lines.join("\n"))
+}
+
+/// Extracts `[label](t3-context://v1/project/...)` tokens from a user message into structured
+/// [`UserProjectRef`] pills and returns the remaining message text.
+///
+/// Standalone tagged-project lines are stripped cleanly so the text bubble hugs only the user's
+/// message; if a token appears inline inside surrounding prose, its plain label is kept inline
+/// while still exposing the pill.
+pub fn extract_user_project_refs(raw: &str) -> (Vec<UserProjectRef>, String) {
+    if !raw.contains(PROJECT_CTX_PREFIX) {
+        return (Vec::new(), raw.to_owned());
+    }
+    let mut refs: Vec<UserProjectRef> = Vec::new();
+    let mut seen: std::collections::HashSet<(Option<String>, String)> =
+        std::collections::HashSet::new();
+    let mut out_lines: Vec<String> = Vec::new();
+
+    for line in raw.split('\n') {
+        if !line.contains(PROJECT_CTX_PREFIX) {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut line_tokens: Vec<(usize, usize, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'['
+                && (i == 0 || bytes[i - 1] != b'!')
+                && let Some(rel_close) = line[i + 1..].find("](")
+            {
+                let close_bracket = i + 1 + rel_close;
+                let url_start = close_bracket + 2;
+                if line[url_start..].starts_with(PROJECT_CTX_PREFIX)
+                    && let Some(rel_paren) = line[url_start..].find(')')
+                {
+                    let url_end = url_start + rel_paren;
+                    let token_end = url_end + 1;
+                    let raw_label = line[i + 1..close_bracket].trim();
+                    let label = if raw_label.is_empty() {
+                        "Project".to_owned()
+                    } else {
+                        raw_label.to_owned()
+                    };
+                    let rest = &line[url_start + PROJECT_CTX_PREFIX.len()..url_end];
+                    let (environment_id, project_id) = match rest.split_once('/') {
+                        Some((env_p, pid_p)) => (
+                            Some(decode_ctx_segment(env_p)).filter(|s| !s.is_empty()),
+                            decode_ctx_segment(pid_p),
+                        ),
+                        None => (None, decode_ctx_segment(rest)),
+                    };
+                    if !project_id.is_empty()
+                        && seen.insert((environment_id.clone(), project_id.clone()))
+                    {
+                        refs.push(UserProjectRef {
+                            label: label.clone(),
+                            environment_id,
+                            project_id,
+                        });
+                    }
+                    line_tokens.push((i, token_end, label));
+                    i = token_end;
+                    continue;
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        if line_tokens.is_empty() {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let mut cursor = 0usize;
+        let mut has_prose = false;
+        for &(start, end, _) in &line_tokens {
+            if !line[cursor..start].trim().is_empty() {
+                has_prose = true;
+                break;
+            }
+            cursor = end;
+        }
+        if !has_prose && !line[cursor..].trim().is_empty() {
+            has_prose = true;
+        }
+        if has_prose {
+            let mut rebuilt = String::with_capacity(line.len());
+            let mut pos = 0usize;
+            for (start, end, label) in line_tokens {
+                rebuilt.push_str(&line[pos..start]);
+                rebuilt.push_str(&label);
+                pos = end;
+            }
+            rebuilt.push_str(&line[pos..]);
+            out_lines.push(rebuilt);
+        }
+    }
+
+    while out_lines.first().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.remove(0);
+    }
+    while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        out_lines.pop();
+    }
+    (refs, out_lines.join("\n"))
+}
+
+/// Clean plain-text rendering of a user message for Copy, sticky prompt headers, and minimap
+/// previews: strips detached `t3-context://v1/thread/...` and `t3-context://v1/project/...` chips
+/// cleanly (falling back to their titles only when the message has no other text) and removes
+/// internal image/citation tokens.
+pub fn plain_user_message_text(raw: &str) -> String {
+    let (refs, without_threads) = extract_user_thread_refs(raw);
+    let (proj_refs, without_refs) = extract_user_project_refs(&without_threads);
+    let cleaned = super::assistant_citations_to_plain_text(&clean_user_message_text(&without_refs));
+    // Also drop standalone `[Thread: ...]` reference lines when actual user prompt prose follows.
+    let without_bracket_threads: Vec<&str> = cleaned
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("[Thread:") && t.ends_with(']'))
+        })
+        .collect();
+    let stripped = without_bracket_threads.join("\n");
+    if !stripped.trim().is_empty() {
+        return stripped;
+    }
+    if !cleaned.trim().is_empty() {
+        return cleaned;
+    }
+    refs.into_iter()
+        .map(|r| r.label)
+        .chain(proj_refs.into_iter().map(|p| p.label))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Strips inline `![alt](t3-context://v1/image/...)` tokens (rendered as image previews above the
 /// bubble), hides T3 Code's attachment-only bootstrap placeholder text, and converts non-image
 /// `[label](t3-context://v1/...)` context references into clean inline code labels so internal
@@ -1456,10 +1882,14 @@ pub fn extract_timeline_with_runs(
             .iter()
             .map(|msg| {
                 if msg.role == "user" {
+                    let lowered = resolve_thread_context_links(
+                        &lower_line_notes(strip_context(&msg.text), msg.context.as_ref()),
+                        msg.context.as_ref(),
+                    );
                     let (text, automation) = resolve_automation_prompt(
                         &msg.id,
                         &msg.id,
-                        strip_context(&msg.text).to_owned(),
+                        lowered,
                         (!msg.created_by.is_empty()).then_some(msg.created_by.as_str()),
                         msg.scheduled_task_id.clone(),
                     );

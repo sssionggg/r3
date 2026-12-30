@@ -2,8 +2,9 @@ rail-shell
  rail-row
   nav-rail
    rail-top-drag
-   rail-threads
+   rail-master
     rail-attention-badge
+   rail-threads
    rail-prs
    rail-automations
    rail-usage
@@ -18,6 +19,7 @@ rail-shell
        sidebar-titlebar
         sidebar-titlebar-clear
        pane-body
+        sidebar-master-home
         sidebar-shell
          sidebar-mode-lab
           sidebar
@@ -33,12 +35,16 @@ rail-shell
             new-thread-btn
              icon
             search-summary
+             search-filter-all
+             search-filter-active
+             search-filter-settled
            sidebar-body
             lab-sidebar-scroll-stage
              lab-sidebar-scroll-wrap
               lab-sidebar-body
                sidebar-unified-list
                 sidebar-search-vlist
+                 search-section-active
                  search-result/*
                   search-pr/*
                 sidebar-active-vlist
@@ -354,6 +360,8 @@ rail-shell
                   work-group/*
                  item/*
                   msg-steer/*
+                  user-msg-attachments/*
+                   msg-att/*
                   md/*
                    md/*
                     b0
@@ -413,7 +421,6 @@ rail-shell
                   msg-meta/*
                    msg-copy/*
                   user-bubble
-                   msg-att/*
                   todo-toggle/*
                  subagents-block/*
                   item/*

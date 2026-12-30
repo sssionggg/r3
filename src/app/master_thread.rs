@@ -19,9 +19,7 @@ use super::types::{
 };
 use super::{ActiveModal, AppState, WorkspaceTab};
 use crate::client::{ClientCommand, ComposerKind, MessageDraft, QueueChange};
-use crate::custom::fences::{
-    CONTEXT_CLOSE, CONTEXT_OPEN, MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN,
-};
+use crate::custom::fences::{MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN};
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectShell, QueuedRunItem, ServerProvider,
     ThreadShell, now_iso8601_utc, pick_initial_thread, single_line_title,
@@ -78,8 +76,10 @@ pub struct MasterThreadState {
     pub pending_model_selection: Option<ModelSelection>,
     pub pending_interaction_mode: String,
     pub pending_runtime_mode: Option<String>,
-    /// `(environment_id, thread_id, title)` threads attached via `@ Thread` or `+ Current`.
+    /// `(environment_id, thread_id, title)` threads attached via `@` or `+ Current`.
     pub attached_threads: Vec<(String, String, String)>,
+    /// `(environment_id, project_id, title)` projects explicitly tagged via `@` in the Hub composer.
+    pub attached_projects: Vec<(String, String, String)>,
     pub mention_open: bool,
     pub mention_selected: usize,
     pub menu_index: usize,
@@ -116,6 +116,7 @@ impl Default for MasterThreadState {
             pending_interaction_mode: "default".to_owned(),
             pending_runtime_mode: None,
             attached_threads: Vec::new(),
+            attached_projects: Vec::new(),
             mention_open: false,
             mention_selected: 0,
             menu_index: 0,
@@ -134,6 +135,47 @@ impl Default for MasterThreadState {
             max_fit_h: Cell::new(MASTER_CHATBOX_MAX_H),
             pending_launch: None,
         }
+    }
+}
+
+/// Unified item shown in Hub's `@` mention picker (projects and threads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MasterMentionCandidate {
+    Project {
+        env_id: String,
+        env_label: Option<String>,
+        project_id: String,
+        title: String,
+    },
+    Thread {
+        env_id: String,
+        env_label: Option<String>,
+        thread_id: String,
+        title: String,
+        project_title: String,
+        settled: bool,
+        snoozed: bool,
+        needs_attention: bool,
+        busy: bool,
+    },
+}
+
+fn prepend_project_context_links(
+    projects: &[(String, String, String)],
+    text: &str,
+) -> String {
+    if projects.is_empty() {
+        return text.to_owned();
+    }
+    let links: Vec<String> = projects
+        .iter()
+        .map(|(env, pid, title)| crate::protocol::format_project_context_link(env, pid, title))
+        .collect();
+    let header = links.join(" ");
+    if text.trim().is_empty() {
+        header
+    } else {
+        format!("{header}\n\n{text}")
     }
 }
 
@@ -163,18 +205,17 @@ fn master_at_query(edit: &TextEdit) -> Option<(usize, usize, &str)> {
     Some((at, caret, query))
 }
 
-/// Strips newlines and any internal context fence tags from metadata interpolated into
-/// `<r3_master_context>` so a thread title or branch name can never break `strip_context`.
+/// Strictly strips newlines, control characters, quotes, and angle brackets from any metadata
+/// interpolated into `<r3_master_context>` in one total pass so neither nested closing tags nor
+/// forged opening tags or attributes can ever break context framing or `strip_context`.
 fn sanitize_master_meta(raw: &str) -> String {
-    let mut out = raw.replace(['\r', '\n'], " ");
-    for tag in [
-        MASTER_CONTEXT_OPEN,
-        MASTER_CONTEXT_CLOSE,
-        CONTEXT_OPEN,
-        CONTEXT_CLOSE,
-    ] {
-        if out.contains(tag) {
-            out = out.replace(tag, "");
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            '<' | '>' | '"' => {}
+            c if c.is_control() => {}
+            c => out.push(c),
         }
     }
     out.trim().to_owned()
@@ -186,9 +227,129 @@ impl AppState {
         if env.is_empty() { "local".to_owned() } else { env.to_owned() }
     }
 
-    /// Designated Master Thread ID for the connected environment, if that thread exists and is not
-    /// a failed/unbound local draft. O(1) via `thread_by_id`.
+    /// Pinned Home Master environment ID across multi-server setups. Keeps the pinned identity
+    /// even while offline so Master never silently hijacks another focused server.
+    pub fn home_master_env_id(&self) -> String {
+        if let Some(pinned) = self
+            .persisted
+            .primary_master_env_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
+            return super::master_feed::norm_env_id(pinned);
+        }
+        self.master_env_key()
+    }
+
+    pub fn is_home_master_available(&self) -> bool {
+        let home = self.home_master_env_id();
+        home == self.master_env_key() || self.other_servers.get(&home).is_some()
+    }
+
+    pub fn is_focused_env_home_master(&self) -> bool {
+        self.home_master_env_id() == self.master_env_key()
+    }
+
+    pub(super) fn pin_home_master_env_if_unset(&mut self) {
+        if self.persisted.primary_master_env_id.is_none()
+            && !self.environment.environment_id.trim().is_empty()
+        {
+            self.persisted.primary_master_env_id = Some(self.master_env_key());
+            self.save_persisted();
+        }
+    }
+
+    pub fn set_home_master_env(&mut self, env_id: String) {
+        let norm = super::master_feed::norm_env_id(&env_id);
+        if self.persisted.primary_master_env_id.as_deref() == Some(norm.as_str()) {
+            return;
+        }
+        if let Some(pending) = self.master.pending_launch.take() {
+            self.restore_master_prompt_and_attachments(
+                pending.prompt,
+                pending.attachments,
+                pending.context_threads,
+            );
+        }
+        self.master.binding_gen = self.master.binding_gen.wrapping_add(1);
+        self.persisted.primary_master_env_id = Some(norm);
+        self.master_feed.last_full_snapshot_msg_count = None;
+        self.master_feed.last_compaction_count = 0;
+        self.master_feed.frozen_visible_refs = None;
+        self.save_persisted();
+        self.ensure_master_subscribed();
+        self.master_feed.bump();
+    }
+
+    /// Designated Master Thread ID on the pinned Home Master environment (works even when the user
+    /// casually focuses a thread on another connected server).
+    pub fn home_master_thread_id(&self) -> Option<&str> {
+        let home_env = self.home_master_env_id();
+        let id = self.persisted.master_threads.get(&home_env)?.as_str();
+        let thr = self.thread_in_env(&home_env, id)?;
+        if thr.deleted_at.is_some() {
+            return None;
+        }
+        if home_env == self.master_env_key()
+            && self.draft_threads.contains(&thr.id)
+            && !self.in_flight_launches.contains_key(&thr.id)
+        {
+            return None;
+        }
+        Some(thr.id.as_str())
+    }
+
+    /// Live timeline slice for the pinned Home Master conversation.
+    pub fn home_master_timeline_slice(&self) -> &[crate::protocol::TimelineItem] {
+        let home_env = self.home_master_env_id();
+        let Some(tid) = self.home_master_thread_id() else {
+            return &[];
+        };
+        self.timeline_slice_in_env(&home_env, tid)
+    }
+
+    /// Whether `source_env` is either `target_env` itself or explicitly linked to `target_env` via
+    /// a reachable, unexpired peer link (`PeerLinkHealth::Reachable`).
+    pub fn is_env_peer_linked_to(&self, target_env: &str, source_env: &str) -> bool {
+        let target = super::master_feed::norm_env_id(target_env);
+        let source = super::master_feed::norm_env_id(source_env);
+        if source == target {
+            return true;
+        }
+        let links = if target == self.master_env_key() {
+            self.peer_links.as_slice()
+        } else {
+            self.other_servers
+                .get(&target)
+                .map(|o| o.live.peer_links.as_slice())
+                .unwrap_or(&[])
+        };
+        let now_secs = self.adjusted_epoch_ms().div_euclid(1000);
+        links.iter().any(|l| {
+            super::master_feed::norm_env_id(&l.environment_id) == source
+                && matches!(
+                    l.health_at(now_secs),
+                    crate::protocol::PeerLinkHealth::Reachable { .. }
+                )
+        })
+    }
+
+    /// Whether `env_id` is either the Home Master server itself or explicitly peer-linked to it
+    /// (preventing implicit foreign thread context leakage to an unlinked Master agent).
+    pub fn is_env_peer_linked_to_home(&self, env_id: &str) -> bool {
+        let home = self.home_master_env_id();
+        self.is_env_peer_linked_to(&home, env_id)
+    }
+
+    /// Designated Master Thread ID for the pinned Home Master environment (or focused environment
+    /// when Home Master is focused).
     pub fn master_thread_id(&self) -> Option<&str> {
+        self.home_master_thread_id()
+    }
+
+    /// Designated Master Thread ID on the currently focused environment specifically (used for
+    /// focused sidebar hiding and focused waiting-badge subtraction so remote IDs never collide).
+    pub fn focused_master_thread_id(&self) -> Option<&str> {
         let key = self.master_env_key();
         let id = self.persisted.master_threads.get(&key)?.as_str();
         let thr = self.thread_by_id(id)?;
@@ -202,12 +363,13 @@ impl AppState {
     }
 
     pub fn master_thread(&self) -> Option<&ThreadShell> {
-        let id = self.master_thread_id()?;
-        self.thread_by_id(id)
+        let home_env = self.home_master_env_id();
+        let id = self.home_master_thread_id()?;
+        self.thread_in_env(&home_env, id)
     }
 
     pub fn is_master_thread(&self, thread_id: &str) -> bool {
-        self.master_thread_id() == Some(thread_id)
+        self.focused_master_thread_id() == Some(thread_id)
     }
 
     pub fn is_master_model_picker_target(&self, tid: &str) -> bool {
@@ -239,6 +401,44 @@ impl AppState {
             .or_else(|| self.draft_project(None))
     }
 
+    /// Applies lightweight coordination-focused reasoning defaults (`low` / `minimal` / off)
+    /// when launching a new HQ thread so HQ stays fast and responsive instead of inheriting
+    /// `xhigh` coding effort. Explicit user model/effort picks are always respected.
+    fn with_hq_coordination_effort(&self, mut sel: ModelSelection) -> ModelSelection {
+        for desc in self.model_option_descriptors_for_selection(&sel) {
+            let id_lc = desc.id.to_ascii_lowercase();
+            let lbl_lc = desc.label.to_ascii_lowercase();
+            if id_lc.contains("fast") || id_lc.contains("speed") || id_lc.contains("tier") {
+                continue;
+            }
+            let is_reasoning = desc.role.as_deref() == Some("reasoning")
+                || id_lc.contains("reason")
+                || id_lc.contains("effort")
+                || id_lc.contains("think")
+                || id_lc.contains("thought")
+                || lbl_lc.contains("effort")
+                || lbl_lc.contains("thinking");
+            if !is_reasoning {
+                continue;
+            }
+            if desc.kind == "boolean" {
+                sel.set_option_value(&desc.id, serde_json::Value::Bool(false));
+            } else if desc.kind == "select" && !desc.options.is_empty() {
+                let chosen = ["low", "minimal", "none", "off"]
+                    .iter()
+                    .find_map(|pref| {
+                        desc.options
+                            .iter()
+                            .find(|o| o.id.eq_ignore_ascii_case(pref))
+                            .map(|o| o.id.as_str())
+                    })
+                    .unwrap_or(desc.options[0].id.as_str());
+                sel.set_option_value(&desc.id, serde_json::Value::String(chosen.to_owned()));
+            }
+        }
+        sel
+    }
+
     pub fn master_model_selection(&self) -> ModelSelection {
         if let Some(thr) = self.master_thread() {
             return (*thr.model_selection).clone();
@@ -247,7 +447,7 @@ impl AppState {
             return sel.clone();
         }
         if let Some(proj) = self.master_default_project() {
-            return self.preferred_new_thread_model(proj);
+            return self.with_hq_coordination_effort(self.preferred_new_thread_model(proj));
         }
         let base = self
             .persisted
@@ -261,7 +461,7 @@ impl AppState {
             })
             .or_else(|| self.available_models().into_iter().next().map(|(_, sel)| sel))
             .unwrap_or_else(|| ModelSelection::new("claude-code", "claude-sonnet-4-6"));
-        self.resolve_sticky_model_selection(base, None)
+        self.with_hq_coordination_effort(self.resolve_sticky_model_selection(base, None))
     }
 
     pub fn master_interaction_mode(&self) -> &str {
@@ -283,7 +483,7 @@ impl AppState {
     pub fn master_synthetic_shell(&self) -> ThreadShell {
         ThreadShell {
             id: MASTER_MODEL_TARGET.to_owned(),
-            title: "Master".to_owned(),
+            title: "Hub".to_owned(),
             model_selection: Box::new(self.master_model_selection()),
             runtime_mode: self.master_runtime_mode().to_owned(),
             interaction_mode: self.master_interaction_mode().to_owned(),
@@ -356,15 +556,25 @@ impl AppState {
         self.master_popout_focused = false;
     }
 
+    /// Whether the full-page Master Control Center (`WorkspaceTab::Master`) is currently open.
+    pub fn is_master_page_active(&self) -> bool {
+        self.active_tab == WorkspaceTab::Master && !self.needs_connection()
+    }
+
     /// Whether the floating Master chatbox is currently open in the main window.
-    /// Enforces the single active Master surface invariant: never mounts alongside Master open in
-    /// the main workspace or in a detached floating HUD window.
+    /// Enforces the single active Master surface invariant: never mounts on `WorkspaceTab::Master`,
+    /// alongside Master open in the main workspace, or in a detached floating HUD window.
     pub fn is_master_chatbox_visible(&self) -> bool {
-        if self.needs_connection() || !self.master.open || self.is_master_popout_open() {
+        if self.needs_connection()
+            || !self.master.open
+            || self.is_master_popout_open()
+            || self.active_tab == WorkspaceTab::Master
+        {
             return false;
         }
         if let Some(mid) = self.master_thread_id()
             && self.selected_thread.as_deref() == Some(mid)
+            && self.on_threads_page()
         {
             return false;
         }
@@ -375,8 +585,16 @@ impl AppState {
         self.is_master_chatbox_visible() && self.master.expanded
     }
 
+    /// Whether any Master surface is active inside the main window (full Master page OR companion
+    /// bottom-left chatbox).
     pub fn is_master_surface_visible(&self) -> bool {
-        self.is_master_chatbox_visible()
+        self.is_master_page_active() || self.is_master_chatbox_visible()
+    }
+
+    /// Whether Master's conversation is shown on any surface (main page, companion chatbox, or
+    /// detached floating HUD window).
+    pub fn is_master_conversation_shown(&self) -> bool {
+        self.is_master_surface_visible() || self.is_master_popout_open()
     }
 
     pub fn master_chatbox_preferred_size(&self) -> (f32, f32) {
@@ -421,17 +639,25 @@ impl AppState {
     }
 
     pub fn has_unseen_master(&self) -> bool {
+        let home_env = self.home_master_env_id();
         let Some(thr) = self.master_thread() else {
             return false;
         };
         if self.is_master_surface_visible()
             || self.master_popout_focused
-            || self.selected_thread.as_deref() == Some(thr.id.as_str())
-            || self.focused_popout_windows.contains(&thr.id)
+            || (home_env == self.master_env_key()
+                && (self.selected_thread.as_deref() == Some(thr.id.as_str())
+                    || self.focused_popout_windows.contains(&thr.id)))
         {
             return false;
         }
-        self.is_thread_unread(thr)
+        if home_env == self.master_env_key() {
+            self.is_thread_unread(thr)
+        } else if let Some(other) = self.other_servers.get(&home_env) {
+            self.is_unseen_elsewhere(other, thr)
+        } else {
+            false
+        }
     }
 
     /// Closes any open popout window handle for `thread_id` and clears its focus tracking.
@@ -469,13 +695,25 @@ impl AppState {
         }
     }
 
-    /// Keeps the Master Thread's timeline hydrated & live-subscribed whenever its chatbox opens.
+    /// Keeps the Home Master Thread's timeline hydrated & live-subscribed whenever a Master
+    /// surface opens (even if another server is currently focused).
     pub(super) fn ensure_master_subscribed(&mut self) {
-        let Some(tid) = self.master_thread_id().map(str::to_owned) else {
+        let home_env = self.home_master_env_id();
+        let Some(tid) = self.home_master_thread_id().map(str::to_owned) else {
             return;
         };
-        self.subscribe_side_thread(&tid, false);
-        self.mark_thread_visited(&tid);
+        if home_env == self.master_env_key() {
+            self.subscribe_side_thread(&tid, false);
+            self.mark_thread_visited(&tid);
+        } else {
+            let _ = self.send_to_env(
+                &home_env,
+                ClientCommand::SubscribeSideThread {
+                    thread_id: tid,
+                    after_sequence: None,
+                },
+            );
+        }
     }
 
     pub fn toggle_master_chatbox(&mut self) {
@@ -484,9 +722,24 @@ impl AppState {
             self.open_modal(ActiveModal::Connect);
             return;
         }
+        // Pressing `⌘.` while on the full Master page steps back to the active work thread with the
+        // companion chatbox open in Master mode (never carrying an invisible Reply mode).
+        if self.active_tab == WorkspaceTab::Master {
+            self.reset_master_composer_mode();
+            self.switch_tab(WorkspaceTab::Chat);
+            self.master.open = true;
+            self.master.mention_open = false;
+            self.master.switch_menu_open = false;
+            self.ensure_master_subscribed();
+            self.master.input.focused = true;
+            self.pending_focus_key = Some(MASTER_INPUT_KEY.to_owned());
+            self.master.pending_scroll_bottom = true;
+            return;
+        }
         // If Master is currently floating in a detached HUD, bring it cleanly back to the chatbox
         // (preserving expanded state) so two Master surfaces are never active at the same time.
         if self.is_master_popout_open() {
+            self.reset_master_composer_mode();
             self.close_master_popout();
             self.master.open = true;
             self.master.mention_open = false;
@@ -502,9 +755,10 @@ impl AppState {
         self.master.mention_open = false;
         self.master.switch_menu_open = false;
         if opening {
+            self.reset_master_composer_mode();
             // If Master is open as the main canvas thread, step main selection to another thread
             // before opening the chatbox; if it's the only thread, focus the main composer instead.
-            if let Some(mid) = self.master_thread_id().map(str::to_owned)
+            if let Some(mid) = self.focused_master_thread_id().map(str::to_owned)
                 && self.selected_thread.as_deref() == Some(mid.as_str())
             {
                 let others: Vec<_> = self
@@ -540,6 +794,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn open_master_chatbox(&mut self) {
         if !self.is_master_chatbox_visible() {
             self.master.open = false;
@@ -582,7 +837,7 @@ impl AppState {
 
         let spec = rune::SharedWindowSpec::new(
             crate::ui::popout::MASTER_POPOUT_KEY,
-            "Master — r3",
+            "Hub — r3",
             (760.0, 680.0),
             crate::ui::popout::popout_thread_view,
         )
@@ -596,21 +851,25 @@ impl AppState {
 
         let handle = tx.open_shared_window(spec);
         self.master_popout = Some(handle);
-        if let Some(tid) = self.master_thread_id().map(str::to_owned) {
-            self.subscribe_side_thread(&tid, false);
+        if self.active_tab == WorkspaceTab::Master {
+            self.switch_tab(WorkspaceTab::Chat);
+        }
+        self.ensure_master_subscribed();
+        if let Some(tid) = self.master_thread_id().map(str::to_owned)
+            && self.is_focused_env_home_master()
+        {
             self.mark_thread_opened(&tid);
         }
         self.sync_dock_badge();
     }
 
-    /// Docks the floating Master HUD back into the main window's bottom-left chatbox (preserving
-    /// its expanded size) and closes the floating window cleanly without draining main-window
-    /// layout effects into the popout.
+    /// Docks the floating Master HUD cleanly back into the main window's full Master Control
+    /// Center (`WorkspaceTab::Master`) and closes the floating window.
     pub fn dock_master_from_popout(&mut self, tx: &mut Tx) {
         self.master_popout = None;
         self.master_popout_focused = false;
         self.master.open = false;
-        self.open_master_chatbox();
+        self.switch_tab(WorkspaceTab::Master);
         self.master.pending_scroll_bottom = true;
         tx.focus_window("main");
         if in_popout_window(tx) {
@@ -620,12 +879,9 @@ impl AppState {
         self.sync_dock_badge();
     }
 
-    /// Opens the bound Master Thread directly in the main workspace canvas.
+    /// Opens Master Control Center (`WorkspaceTab::Master`) in the main workspace canvas.
     /// NEVER closes the primary `"main"` window — only closes a secondary popout window.
     pub fn open_master_in_main(&mut self, tx: &mut Tx) {
-        let Some(tid) = self.master_thread_id().map(str::to_owned) else {
-            return;
-        };
         let from_popout = in_popout_window(tx);
         self.clear_active_tooltip();
         self.master.open = false;
@@ -634,9 +890,8 @@ impl AppState {
         self.master.mention_open = false;
         if !from_popout {
             self.close_master_popout();
-            self.close_popout_handle(&tid);
         }
-        self.select_thread(tid);
+        self.switch_tab(WorkspaceTab::Master);
         if from_popout {
             tx.focus_window("main");
             tx.close_window();
@@ -654,14 +909,33 @@ impl AppState {
         attachments: Vec<ChatAttachmentSummary>,
         context_threads: Vec<(String, String, String)>,
     ) {
+        let (restored_projects, clean_prompt) = crate::protocol::extract_user_project_refs(&prompt);
+        let fallback_env = self.home_master_env_id();
+        for pref in restored_projects {
+            let env = pref
+                .environment_id
+                .as_deref()
+                .map(super::master_feed::norm_env_id)
+                .unwrap_or_else(|| fallback_env.clone());
+            if !self
+                .master
+                .attached_projects
+                .iter()
+                .any(|(e, pid, _)| super::master_feed::norm_env_id(e) == env && pid == &pref.project_id)
+            {
+                self.master
+                    .attached_projects
+                    .push((env, pref.project_id, pref.label));
+            }
+        }
         let below = crate::composer_md::to_markdown(&self.master.input);
         let focused = self.master.input.focused;
-        let merged = if prompt.trim().is_empty() {
+        let merged = if clean_prompt.trim().is_empty() {
             below
         } else if below.trim().is_empty() {
-            prompt
+            clean_prompt
         } else {
-            format!("{prompt}\n\n{below}")
+            format!("{clean_prompt}\n\n{below}")
         };
         self.master.input = crate::composer_md::new_edit(&merged);
         self.master.input.focused = focused;
@@ -710,25 +984,33 @@ impl AppState {
     }
 
     fn unbind_master_thread_inner(&mut self) {
-        let key = self.master_env_key();
-        if let Some(old_id) = self.persisted.master_threads.remove(&key) {
-            self.close_popout_handle(&old_id);
-            let kept_in_main = self.selected_thread.as_deref() == Some(old_id.as_str());
-            let kept_in_rp = self.right_panel_by_thread.values().any(|st| {
-                st.surfaces.iter().any(|sf| {
-                    matches!(
-                        &sf.kind,
-                        super::RightPanelSurfaceKind::SideChat { thread_id, .. }
-                            | super::RightPanelSurfaceKind::Subagent { thread_id, .. }
-                            if thread_id == &old_id
-                    )
-                })
-            });
-            if !kept_in_main && !kept_in_rp {
-                self.send_live(ClientCommand::UnsubscribeSideThread(old_id));
+        let home_env = self.home_master_env_id();
+        let is_focused = home_env == self.master_env_key();
+        if let Some(old_id) = self.persisted.master_threads.remove(&home_env) {
+            if is_focused {
+                self.close_popout_handle(&old_id);
+                let kept_in_main = self.selected_thread.as_deref() == Some(old_id.as_str());
+                let kept_in_rp = self.right_panel_by_thread.values().any(|st| {
+                    st.surfaces.iter().any(|sf| {
+                        matches!(
+                            &sf.kind,
+                            super::RightPanelSurfaceKind::SideChat { thread_id, .. }
+                                | super::RightPanelSurfaceKind::Subagent { thread_id, .. }
+                                if thread_id == &old_id
+                        )
+                    })
+                });
+                if !kept_in_main && !kept_in_rp {
+                    self.send_live(ClientCommand::UnsubscribeSideThread(old_id));
+                }
+            } else {
+                let _ = self.send_to_env(&home_env, ClientCommand::UnsubscribeSideThread(old_id));
             }
         }
         self.master.binding_gen = self.master.binding_gen.wrapping_add(1);
+        self.master_feed.last_full_snapshot_msg_count = None;
+        self.master_feed.last_compaction_count = 0;
+        self.master_feed.frozen_visible_refs = None;
         self.save_persisted();
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
@@ -746,7 +1028,7 @@ impl AppState {
             );
         }
         self.unbind_master_thread_inner();
-        self.set_notice_banner("Next Master message will start a fresh Master Thread.");
+        self.set_notice_banner("Next Hub message will start a fresh Hub thread.");
     }
 
     /// `/clear` in Master: unbinds the current Master thread cleanly, cancels any pending launch
@@ -761,14 +1043,20 @@ impl AppState {
 
         let prev_attachments = std::mem::take(&mut self.master.attachments);
         for removed in prev_attachments {
+            let owner_env = self.master_feed.attachment_envs.remove(&removed.local_id);
             self.evict_attachment_cache_key(&removed.local_id);
             if let ComposerAttachmentStatus::Ready(server_id) = removed.status {
                 self.evict_attachment_cache_key(&server_id);
-                self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+                if let Some(env) = owner_env {
+                    let _ = self.send_to_env(&env, ClientCommand::DeletePendingAttachment(server_id));
+                } else {
+                    self.send_live(ClientCommand::DeletePendingAttachment(server_id));
+                }
             }
         }
         self.master.drop_hover = false;
         self.master.attached_threads.clear();
+        self.master.attached_projects.clear();
         self.master.input = crate::composer_md::new_edit("");
         self.master.input.focused = true;
         self.master.mention_open = false;
@@ -823,20 +1111,25 @@ impl AppState {
     }
 
     pub fn interrupt_master_thread(&mut self) {
-        if !self.can("orchestration:operate") {
-            return;
-        }
         if let Some(pending) = self.master.pending_launch.take() {
+            if !self.can("orchestration:operate") {
+                self.master.pending_launch = Some(pending);
+                return;
+            }
             self.restore_master_prompt_and_attachments(
                 pending.prompt,
                 pending.attachments,
                 pending.context_threads,
             );
-            self.set_notice_banner("Cancelled starting Master Thread.");
+            self.set_notice_banner("Cancelled starting Hub.");
             return;
         }
-        if let Some(tid) = self.master_thread_id().map(str::to_owned) {
-            self.stop_thread_by_id(&tid);
+        let home_env = self.home_master_env_id();
+        if !self.can_respond_in_env(&home_env) {
+            return;
+        }
+        if let Some(tid) = self.home_master_thread_id().map(str::to_owned) {
+            self.stop_thread_from_master(&home_env, &tid);
         }
     }
 
@@ -863,6 +1156,7 @@ impl AppState {
     /// Current workspace view summary injected into Master's hidden context snapshot.
     pub fn master_viewing_label(&self) -> String {
         match self.active_tab {
+            WorkspaceTab::Master => "Hub".to_owned(),
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
                 if let Some(thr) = self.active_thread() {
                     let title = single_line_title(&thr.title);
@@ -901,13 +1195,30 @@ impl AppState {
     }
 
     pub fn attach_thread_to_master(&mut self, thread_id: &str) {
-        if self.is_master_thread(thread_id) || self.draft_threads.contains(thread_id) {
+        if self.is_master_thread(thread_id)
+            || self.home_master_thread_id() == Some(thread_id)
+            || self.draft_threads.contains(thread_id)
+        {
+            return;
+        }
+        let focused = self.master_env_key();
+        if !self.is_env_peer_linked_to_home(&focused) {
+            let remote_lbl = self.env_label_for(&focused);
+            let home_lbl = self.env_label_for(&self.home_master_env_id());
+            self.set_error_banner(format!(
+                "{remote_lbl} is not peer-linked to your Home Hub ({home_lbl}). Link the servers in Settings → Environments before sharing foreign thread context."
+            ));
             return;
         }
         let Some(thr) = self.thread_by_id(thread_id).cloned() else {
             return;
         };
-        if !self.master.attached_threads.iter().any(|(_, id, _)| id == &thr.id) {
+        if !self
+            .master
+            .attached_threads
+            .iter()
+            .any(|(e, id, _)| super::master_feed::norm_env_id(e) == focused && id == &thr.id)
+        {
             self.master.attached_threads.push(self.thread_context_tuple(&thr));
         }
     }
@@ -917,7 +1228,7 @@ impl AppState {
             return;
         };
         if self.is_master_thread(&tid) {
-            self.set_notice_banner("The open thread is already Master.");
+            self.set_notice_banner("The open thread is already Hub.");
             return;
         }
         self.attach_thread_to_master(&tid);
@@ -927,8 +1238,42 @@ impl AppState {
         tx.focus(key, false);
     }
 
-    pub fn remove_master_attachment(&mut self, thread_id: &str) {
-        self.master.attached_threads.retain(|(_, id, _)| id != thread_id);
+    pub fn remove_master_attachment_in_env(&mut self, env_id: &str, thread_id: &str) {
+        let env = super::master_feed::norm_env_id(env_id);
+        self.master
+            .attached_threads
+            .retain(|(e, id, _)| !(super::master_feed::norm_env_id(e) == env && id == thread_id));
+    }
+
+    pub fn attach_project_to_master(&mut self, env_id: &str, project_id: &str, title: String) {
+        let env = super::master_feed::norm_env_id(env_id);
+        if !self.is_env_peer_linked_to_home(&env) {
+            let remote_lbl = self.env_label_for(&env);
+            let home_lbl = self.env_label_for(&self.home_master_env_id());
+            self.set_error_banner(format!(
+                "{remote_lbl} is not peer-linked to your Home Hub ({home_lbl}). Link the servers in Settings → Environments before tagging foreign projects."
+            ));
+            return;
+        }
+        let clean = single_line_title(&title);
+        let label = if clean.is_empty() { "Project".to_owned() } else { clean };
+        if !self
+            .master
+            .attached_projects
+            .iter()
+            .any(|(e, pid, _)| super::master_feed::norm_env_id(e) == env && pid == project_id)
+        {
+            self.master
+                .attached_projects
+                .push((env, project_id.to_owned(), label));
+        }
+    }
+
+    pub fn remove_master_project_attachment(&mut self, env_id: &str, project_id: &str) {
+        let env = super::master_feed::norm_env_id(env_id);
+        self.master
+            .attached_projects
+            .retain(|(e, pid, _)| !(super::master_feed::norm_env_id(e) == env && pid == project_id));
     }
 
     pub fn toggle_master_mention_picker(&mut self, tx: &mut Tx) {
@@ -942,8 +1287,34 @@ impl AppState {
         tx.focus(key, false);
     }
 
+    fn is_hq_mention_excluded(&self, thr: &ThreadShell) -> bool {
+        let focused_env = self.master_env_key();
+        if self.is_master_on(&focused_env, &thr.id)
+            || self.focused_master_thread_id() == Some(thr.id.as_str())
+            || self.home_master_thread_id() == Some(thr.id.as_str())
+        {
+            return true;
+        }
+        if let super::MasterComposerMode::ReplyThread(ref target) = self.master_feed.composer_mode
+            && super::master_feed::norm_env_id(&target.env_id) == focused_env
+            && target.thread_id == thr.id
+        {
+            return true;
+        }
+        // Hide prior unbound Hub/HQ/Master scratch threads (`title == "Hub" | "HQ" | "Master"`
+        // under "No project") so old `/clear`d Hub sessions never clutter `@` mentions.
+        let title = thr.title.trim();
+        let is_no_project = self
+            .project_for(&thr.project_id)
+            .is_none_or(|p| self.is_project_scratch(p) || p.title.eq_ignore_ascii_case("no project"));
+        (title.eq_ignore_ascii_case("hub")
+            || title.eq_ignore_ascii_case("hq")
+            || title.eq_ignore_ascii_case("master"))
+            && is_no_project
+    }
+
     pub fn master_mention_candidates(&self) -> Vec<&ThreadShell> {
-        let master_id = self.master_thread_id();
+        let focused_env = self.master_env_key();
         let query = master_at_query(&self.master.input)
             .map(|(_, _, q)| q.trim().to_ascii_lowercase())
             .unwrap_or_default();
@@ -955,8 +1326,10 @@ impl AppState {
                     && thr.is_listed()
                     && !thr.is_archived()
                     && !self.draft_threads.contains(&thr.id)
-                    && master_id != Some(thr.id.as_str())
-                    && !self.master.attached_threads.iter().any(|(_, id, _)| id == &thr.id)
+                    && !self.is_hq_mention_excluded(thr)
+                    && !self.master.attached_threads.iter().any(|(e, id, _)| {
+                        super::master_feed::norm_env_id(e) == focused_env && id == &thr.id
+                    })
             })
             .filter(|thr| {
                 if query.is_empty() {
@@ -975,10 +1348,12 @@ impl AppState {
                     0
                 } else if t.is_busy() {
                     1
-                } else if !t.is_settled() {
+                } else if !t.is_settled() && !t.is_snoozed() {
                     2
-                } else {
+                } else if t.is_snoozed() {
                     3
+                } else {
+                    4
                 }
             };
             rank(a)
@@ -987,6 +1362,143 @@ impl AppState {
         });
         out.truncate(8);
         out
+    }
+
+    /// Unified `@` mention candidates for Hub: matching projects across focused + live connected
+    /// servers followed by matching threads (active first, then settled/snoozed).
+    pub fn master_mention_items(&self) -> Vec<MasterMentionCandidate> {
+        let focused_env = self.master_env_key();
+        let query = master_at_query(&self.master.input)
+            .map(|(_, _, q)| q.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let live_remote_count = self
+            .other_servers
+            .list()
+            .iter()
+            .filter(|o| {
+                o.reach == super::Reach::Live
+                    && super::master_feed::norm_env_id(&o.id) != focused_env
+            })
+            .count();
+        let multi_server = live_remote_count > 0;
+
+        let mut projects: Vec<MasterMentionCandidate> = Vec::new();
+        let mut seen_projects: HashSet<(String, String)> = HashSet::new();
+        let focused_label = self.env_label_for(&focused_env);
+        let mut push_project = |env: &str, env_lbl: &str, p: &ProjectShell| {
+            if p.archived_at.is_some()
+                || self.is_project_scratch(p)
+                || p.title.trim().eq_ignore_ascii_case("no project")
+                || !self.is_env_peer_linked_to_home(env)
+            {
+                return;
+            }
+            let norm_env = super::master_feed::norm_env_id(env);
+            if self.master.attached_projects.iter().any(|(e, pid, _)| {
+                super::master_feed::norm_env_id(e) == norm_env && pid == &p.id
+            }) {
+                return;
+            }
+            if !seen_projects.insert((norm_env.clone(), p.id.clone())) {
+                return;
+            }
+            if !query.is_empty()
+                && !contains_ignore_ascii_case(&p.title, &query)
+                && !contains_ignore_ascii_case(&p.workspace_root, &query)
+                && !(multi_server && contains_ignore_ascii_case(env_lbl, &query))
+            {
+                return;
+            }
+            let title = single_line_title(&p.title);
+            if title.is_empty() {
+                return;
+            }
+            projects.push(MasterMentionCandidate::Project {
+                env_id: norm_env,
+                env_label: multi_server.then(|| env_lbl.to_owned()),
+                project_id: p.id.clone(),
+                title,
+            });
+        };
+        for p in self.projects.iter() {
+            push_project(&focused_env, &focused_label, p);
+        }
+        for other in self.other_servers.list() {
+            if other.reach != super::Reach::Live {
+                continue;
+            }
+            let env = super::master_feed::norm_env_id(&other.id);
+            if env == focused_env {
+                continue;
+            }
+            let lbl = single_line_title(&other.label);
+            let lbl = if lbl.is_empty() { env.clone() } else { lbl };
+            for p in &other.projects {
+                push_project(&env, &lbl, p);
+            }
+        }
+        projects.sort_by(|a, b| match (a, b) {
+            (
+                MasterMentionCandidate::Project { title: ta, env_id: ea, .. },
+                MasterMentionCandidate::Project { title: tb, env_id: eb, .. },
+            ) => (ea != &focused_env)
+                .cmp(&(eb != &focused_env))
+                .then_with(|| ta.to_ascii_lowercase().cmp(&tb.to_ascii_lowercase())),
+            _ => std::cmp::Ordering::Equal,
+        });
+        let max_projects = if query.is_empty() { 5 } else { 6 };
+        projects.truncate(max_projects);
+
+        let threads: Vec<MasterMentionCandidate> = self
+            .master_mention_candidates()
+            .into_iter()
+            .map(|thr| {
+                let project_title = self
+                    .project_for(&thr.project_id)
+                    .map(|p| single_line_title(&p.title))
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "No project".to_owned());
+                MasterMentionCandidate::Thread {
+                    env_id: focused_env.clone(),
+                    env_label: multi_server.then(|| focused_label.clone()),
+                    thread_id: thr.id.clone(),
+                    title: single_line_title(&thr.title),
+                    project_title,
+                    settled: thr.is_settled(),
+                    snoozed: thr.is_snoozed(),
+                    needs_attention: thr.needs_attention(),
+                    busy: thr.is_busy(),
+                }
+            })
+            .collect();
+
+        projects.extend(threads);
+        projects
+    }
+
+    pub fn pick_master_mention_item(&mut self, item: &MasterMentionCandidate, tx: &mut Tx) {
+        if let Some((at, caret, _)) = master_at_query(&self.master.input) {
+            self.master.input.set_selection(at, caret);
+            self.master.input.insert("");
+        }
+        match item {
+            MasterMentionCandidate::Project {
+                env_id,
+                project_id,
+                title,
+                ..
+            } => {
+                self.attach_project_to_master(env_id, project_id, title.clone());
+            }
+            MasterMentionCandidate::Thread { thread_id, .. } => {
+                self.attach_thread_to_master(thread_id);
+            }
+        }
+        self.master.mention_open = false;
+        self.master.mention_selected = 0;
+        self.master.input.focused = true;
+        let key = self.master_input_key_for(tx);
+        tx.focus(key, false);
     }
 
     pub fn pick_master_mention(&mut self, thread_id: &str, tx: &mut Tx) {
@@ -1003,6 +1515,7 @@ impl AppState {
     }
 
     pub fn master_input_changed(&mut self, tx: &mut Tx) {
+        self.maybe_freeze_master_refs_on_input();
         self.master.prompt_history_cursor = None;
         self.master.menu_index = 0;
         if master_at_query(&self.master.input).is_some() {
@@ -1090,8 +1603,8 @@ impl AppState {
                 // provider `/clear` command.
                 seen.insert("clear".to_owned());
                 let core_builtins: &[(&str, &str, bool)] = &[
-                    ("clear", "Clear Master and start fresh", false),
-                    ("model", "Switch response model for Master", false),
+                    ("clear", "Clear Hub and start fresh", false),
+                    ("model", "Switch response model for Hub", false),
                     ("ui", "Change how r3 itself looks and works", true),
                 ];
                 for &(name, desc, inserts_prefix) in core_builtins {
@@ -1156,9 +1669,9 @@ impl AppState {
                 }
 
                 let app_shortcuts: &[(&str, &str)] = &[
-                    ("plan", "Switch Master to Plan mode"),
-                    ("build", "Switch Master to Build mode"),
-                    ("stop", "Stop the active Master turn"),
+                    ("plan", "Switch Hub to Plan mode"),
+                    ("build", "Switch Hub to Build mode"),
+                    ("stop", "Stop the active Hub turn"),
                     ("usage", "Open Usage & Cost summary"),
                     ("prs", "Open pull requests and issues"),
                     ("diff", "Open workspace Diff in the right panel"),
@@ -1475,51 +1988,114 @@ impl AppState {
     }
 
     pub fn master_queued_runs(&self) -> &[QueuedRunItem] {
-        self.master_thread_id()
-            .and_then(|tid| self.queued_runs.get(tid))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        let home_env = self.home_master_env_id();
+        let Some(tid) = self.home_master_thread_id() else {
+            return &[];
+        };
+        if home_env == self.master_env_key() {
+            self.queued_runs.get(tid).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            self.other_servers
+                .get(&home_env)
+                .and_then(|o| o.live.queued_runs.get(tid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
     }
 
-    /// Sends or steers the first queued message on the Master thread (`⇧⌘↩` / `⌃↩`).
+    /// Sends or steers the first queued message on the pinned Home Master thread (`⇧⌘↩` / `⌃↩`).
     pub fn steer_first_master_queued_run(&mut self) -> bool {
-        if !self.can("orchestration:operate") {
+        let home_env = self.home_master_env_id();
+        if !self.can_operate_in_env(&home_env) {
             return false;
         }
-        let Some(master_id) = self.master_thread_id().map(str::to_owned) else {
+        let Some(master_id) = self.home_master_thread_id().map(str::to_owned) else {
             return false;
         };
-        let Some(run) = self
-            .queued_runs
-            .get_mut(&master_id)
-            .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
-        else {
-            return false;
+        let is_focused = home_env == self.master_env_key();
+        let (run, target_run_id) = if is_focused {
+            let Some(run) = self
+                .queued_runs
+                .get_mut(&master_id)
+                .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
+            else {
+                return false;
+            };
+            if self.queued_runs.get(&master_id).is_some_and(Vec::is_empty) {
+                self.queued_runs.remove(&master_id);
+            }
+            let target = self
+                .active_run_ids
+                .get(&master_id)
+                .cloned()
+                .or_else(|| {
+                    self.thread_by_id(&master_id)
+                        .and_then(|t| t.active_run_id.as_deref().map(str::to_owned))
+                });
+            (run, target)
+        } else {
+            let Some(other) = self.other_servers.get_mut_pub(&home_env) else {
+                return false;
+            };
+            let Some(run) = other
+                .live
+                .queued_runs
+                .get_mut(&master_id)
+                .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
+            else {
+                return false;
+            };
+            if other.live.queued_runs.get(&master_id).is_some_and(Vec::is_empty) {
+                other.live.queued_runs.remove(&master_id);
+            }
+            let target = other
+                .live
+                .active_run_ids
+                .get(&master_id)
+                .cloned()
+                .or_else(|| {
+                    other
+                        .thread(&master_id)
+                        .and_then(|t| t.active_run_id.as_deref().map(str::to_owned))
+                });
+            (run, target)
         };
-        if self.queued_runs.get(&master_id).is_some_and(Vec::is_empty) {
-            self.queued_runs.remove(&master_id);
-        }
-        let target_run_id = self
-            .active_run_ids
-            .get(&master_id)
-            .cloned()
-            .or_else(|| {
-                self.thread_by_id(&master_id)
-                    .and_then(|t| t.active_run_id.as_deref().map(str::to_owned))
-            });
         let change = match target_run_id {
             Some(target_run_id) => QueueChange::Steer { run, target_run_id },
             None => QueueChange::Start(run),
         };
-        self.send_live(ClientCommand::ChangeQueue {
-            thread_id: master_id,
-            change: Box::new(change),
-        });
+        self.send_to_env(
+            &home_env,
+            ClientCommand::ChangeQueue {
+                thread_id: master_id,
+                change: Box::new(change),
+            },
+        )
+    }
+
+    /// Checks that all staged Master composer attachments were uploaded to `dest_env`.
+    fn verify_master_attachments_for_env(&mut self, dest_env: &str) -> bool {
+        let dest = super::master_feed::norm_env_id(dest_env);
+        for att in &self.master.attachments {
+            if let Some(owner) = self.master_feed.attachment_envs.get(&att.local_id)
+                && *owner != dest
+            {
+                let old_lbl = self.env_label_for(owner);
+                let new_lbl = self.env_label_for(&dest);
+                self.set_error_banner(format!(
+                    "Attachments were uploaded to {old_lbl}; remove and re-attach them for {new_lbl}."
+                ));
+                return false;
+            }
+        }
         true
     }
 
     /// Explicitly queues the current Master draft behind the active Master turn (`⌘↩` when busy).
     pub fn queue_master_message(&mut self, tx: &mut Tx) -> bool {
+        if !matches!(self.master_feed.composer_mode, super::MasterComposerMode::Master) {
+            return self.submit_master_message(tx);
+        }
         let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
         if raw_text.eq_ignore_ascii_case("/clear") {
             self.clear_master_thread();
@@ -1527,7 +2103,11 @@ impl AppState {
             tx.focus(key, false);
             return false;
         }
-        if !self.can("orchestration:operate") || self.master.pending_launch.is_some() {
+        let home_env = self.home_master_env_id();
+        if !self.is_home_master_available()
+            || !self.can_operate_in_env(&home_env)
+            || self.master.pending_launch.is_some()
+        {
             return false;
         }
         if self.has_uploading_master_attachments() {
@@ -1540,7 +2120,10 @@ impl AppState {
             ));
             return false;
         }
-        let Some(master_id) = self.master_thread_id().map(str::to_owned) else {
+        if !self.verify_master_attachments_for_env(&home_env) {
+            return false;
+        }
+        let Some(master_id) = self.home_master_thread_id().map(str::to_owned) else {
             return self.submit_master_message(tx);
         };
         let ready_attachments: Vec<ChatAttachmentSummary> = self
@@ -1552,30 +2135,39 @@ impl AppState {
         if raw_text.is_empty() && ready_attachments.is_empty() {
             return false;
         }
-        if self.needs_server_to_send() {
+        let is_focused = home_env == self.master_env_key();
+        if is_focused && self.needs_server_to_send() {
+            return false;
+        }
+        if !is_focused && self.bridge_for_env(&home_env).is_none() {
+            self.set_error_banner(format!("{} is offline.", self.env_label_for(&home_env)));
             return false;
         }
         if self.dictating_master() {
             self.stop_dictation();
         }
-        self.record_master_prompt_history(&raw_text);
-        self.master.prompt_history_cursor = None;
-        self.master.prompt_history_saved_draft.clear();
-        self.master.picked_command = None;
-        self.master.menu_dismissed_text = None;
-        self.master.mention_open = false;
-        self.master.mention_selected = 0;
-        self.master.switch_menu_open = false;
-        self.master.attachments.clear();
-        let attached = std::mem::take(&mut self.master.attached_threads);
-        self.master.input = crate::composer_md::new_edit("");
-        self.master.input.focused = true;
-
+        let authorized_attached: Vec<(String, String, String)> = self
+            .master
+            .attached_threads
+            .iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+            .cloned()
+            .collect();
+        let authorized_projects: Vec<(String, String, String)> = self
+            .master
+            .attached_projects
+            .iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+            .cloned()
+            .collect();
         let model_selection = Some(Box::new(self.master_model_selection()));
         let message_id = Uuid::new_v4().to_string();
         let (shown, ui_enriched) =
-            self.message_for_agent(&master_id, &message_id, Words::User(raw_text), false);
-        let context_block = self.build_master_context_block(&attached);
+            self.message_for_agent(&master_id, &message_id, Words::User(raw_text.clone()), false);
+        let shown = prepend_project_context_links(&authorized_projects, &shown);
+        let ui_enriched = prepend_project_context_links(&authorized_projects, &ui_enriched);
+        let context_block =
+            self.build_master_context_block_with_projects(&authorized_attached, &authorized_projects);
         let sent = if ui_enriched.trim().is_empty() {
             context_block
         } else {
@@ -1585,30 +2177,56 @@ impl AppState {
             composer: ComposerKind::Master,
             text: sent,
             attachments: ready_attachments.clone(),
-            context_threads: attached,
+            context_threads: authorized_attached,
             fresh_context: false,
         };
-        if self.bridge.is_some() {
-            self.send_live(ClientCommand::SendMessage {
-                thread_id: master_id.clone(),
-                message_id: message_id.clone(),
-                draft: Box::new(draft),
-                model_selection,
-                title_seed: None,
-                dispatch_mode: Some("queue".to_owned()),
-                target_run_id: None,
-            });
+        let has_bridge = self.bridge_for_env(&home_env).is_some();
+        if has_bridge
+            && !self.send_to_env(
+                &home_env,
+                ClientCommand::SendMessage {
+                    thread_id: master_id.clone(),
+                    message_id: message_id.clone(),
+                    draft: Box::new(draft),
+                    model_selection,
+                    title_seed: None,
+                    dispatch_mode: Some("queue".to_owned()),
+                    target_run_id: None,
+                },
+            )
+        {
+            self.set_error_banner(format!("{} is offline.", self.env_label_for(&home_env)));
+            return false;
         }
-        self.queued_runs
-            .entry(master_id)
-            .or_default()
-            .push(QueuedRunItem {
-                run_id: format!("pending-{message_id}"),
-                message_id,
-                text: shown,
-                attachments: ready_attachments,
-                created_at: now_iso8601_utc(),
-            });
+        self.record_master_prompt_history(&raw_text);
+        self.master.prompt_history_cursor = None;
+        self.master.prompt_history_saved_draft.clear();
+        self.master.picked_command = None;
+        self.master.menu_dismissed_text = None;
+        self.master.mention_open = false;
+        self.master.mention_selected = 0;
+        self.master.switch_menu_open = false;
+        for att in self.master.attachments.drain(..) {
+            self.master_feed.attachment_envs.remove(&att.local_id);
+        }
+        self.master.attached_threads.clear();
+        self.master.attached_projects.clear();
+        self.master.input = crate::composer_md::new_edit("");
+        self.master.input.focused = true;
+        self.master_feed.frozen_visible_refs = None;
+        let queued = QueuedRunItem {
+            run_id: format!("pending-{message_id}"),
+            message_id,
+            text: shown,
+            attachments: ready_attachments,
+            created_at: now_iso8601_utc(),
+        };
+        if is_focused {
+            self.queued_runs.entry(master_id).or_default().push(queued);
+        } else if let Some(other) = self.other_servers.get_mut_pub(&home_env) {
+            other.live.queued_runs.entry(master_id).or_default().push(queued);
+        }
+        self.master_feed.bump();
         let scroll_target = if in_popout_window(tx) {
             MASTER_POPOUT_SCROLL_KEY
         } else {
@@ -1621,7 +2239,7 @@ impl AppState {
     pub fn master_input_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let in_popout = in_popout_window(tx);
         if self.master.mention_open {
-            let candidates = self.master_mention_candidates();
+            let candidates = self.master_mention_items();
             match ev.key {
                 Key::Escape => {
                     self.master.mention_open = false;
@@ -1635,8 +2253,8 @@ impl AppState {
                 }
                 Key::Enter | Key::Tab if !ev.mods.shift && !ev.mods.cmd && !candidates.is_empty() => {
                     let idx = self.master.mention_selected.min(candidates.len() - 1);
-                    let id = candidates[idx].id.clone();
-                    self.pick_master_mention(&id, tx);
+                    let chosen = candidates[idx].clone();
+                    self.pick_master_mention_item(&chosen, tx);
                     return true;
                 }
                 _ => {}
@@ -1667,15 +2285,30 @@ impl AppState {
                 _ => {}
             }
         }
-        if (ev.is_command('.') || ev.is_command('0'))
-            && !ev.mods.shift
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-            && !in_popout
-        {
+        if ev.is_command('.') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !in_popout {
             if !tx.key_repeat() {
                 self.toggle_master_chatbox();
                 self.apply_pending_layout_effects(tx);
+            }
+            return true;
+        }
+        if ev.is_command('0') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl && !in_popout {
+            if !tx.key_repeat() {
+                self.open_master_home(tx);
+            }
+            return true;
+        }
+        if ev.is_command('n')
+            && ev.mods.shift
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && (self.active_tab == WorkspaceTab::Master || in_popout)
+        {
+            if !tx.key_repeat() {
+                self.enter_master_new_work_mode();
+                if !in_popout {
+                    self.apply_pending_layout_effects(tx);
+                }
             }
             return true;
         }
@@ -1719,9 +2352,24 @@ impl AppState {
             }
             return true;
         }
-        // `⌘↩` queues behind the active Master run when busy, or sends immediately when idle.
+        // `⌘↩` branches on composer mode first: in `+ New work` launches & opens, in `↪ Reply`
+        // submits to the worker (never Master), and in `Master` queues when busy or sends.
         if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
-            let queue_instead = self.is_master_busy() && self.master_thread_id().is_some();
+            match self.master_feed.composer_mode.clone() {
+                super::MasterComposerMode::NewWork(draft) => {
+                    self.submit_master_new_work(draft, true, tx);
+                    return true;
+                }
+                super::MasterComposerMode::ReplyThread(_) => {
+                    self.submit_master_message(tx);
+                    if !in_popout {
+                        self.apply_pending_layout_effects(tx);
+                    }
+                    return true;
+                }
+                super::MasterComposerMode::Master => {}
+            }
+            let queue_instead = self.is_master_busy() && self.home_master_thread_id().is_some();
             if queue_instead {
                 self.queue_master_message(tx);
             } else {
@@ -1753,7 +2401,11 @@ impl AppState {
                 self.stop_dictation();
                 return true;
             }
-            if !in_popout && self.master.open {
+            if !matches!(self.master_feed.composer_mode, super::MasterComposerMode::Master) {
+                self.reset_master_composer_mode();
+                return true;
+            }
+            if !in_popout && self.master.open && self.active_tab != WorkspaceTab::Master {
                 self.close_master_chatbox();
                 self.apply_pending_layout_effects(tx);
                 return true;
@@ -1765,20 +2417,41 @@ impl AppState {
     // ---- Hidden Workspace Context Injection & Dispatch ----
 
     /// Builds the hidden `<r3_master_context>` snapshot appended to Master messages.
+    ///
+    /// - Sends the full thread & project snapshot on the first turn (or after compaction / reset)
+    ///   and a compact metadata-only delta thereafter to preserve prompt prefix caching.
+    /// - Uses first-keystroke frozen stream references (IDs + titles + status + PRs only; never raw
+    ///   worker prose) and lists arrivals after the first keystroke separately so implicit
+    ///   references like "reply to that one" never silently retarget.
+    #[cfg(test)]
     pub(crate) fn build_master_context_block(
         &self,
         attached: &[(String, String, String)],
     ) -> String {
+        self.build_master_context_block_with_projects(attached, &self.master.attached_projects)
+    }
+
+    pub(crate) fn build_master_context_block_with_projects(
+        &self,
+        attached: &[(String, String, String)],
+        attached_projects: &[(String, String, String)],
+    ) -> String {
         let mut out = String::with_capacity(1024);
         out.push_str(MASTER_CONTEXT_OPEN);
         out.push_str(
-            "\nYou are the user's Master Thread orchestrator inside r3 (a desktop client for T3 Code).\n\
+            "\nYou are the user's Hub coordinator inside r3 (a desktop client for T3 Code).\n\
              The user sees only their own message above; this block is injected automatically by r3.\n\
-             Use T3 Code's orchestration tools (t3_thread_list, t3_thread_read, t3_thread_launch, \
-             t3_thread_send, t3_thread_organize) when asked to open, find, rank, organize, or pass \
-             context between threads.\n",
+             Your ONLY role is fast, decisive coordination across work threads — NEVER do engineering, debugging, design analysis, or codebase investigation yourself in Hub.\n\
+             - NEVER read repository files, grep/search codebases, edit files, or run build/test/shell commands in Hub unless the user explicitly commands you to inspect code directly here.\n\
+             - ALWAYS route or dispatch work to the owning thread via T3 Code's orchestration tools (t3_thread_send, t3_thread_launch, t3_thread_list, t3_thread_read, t3_thread_organize):\n\
+               1. Existing or @-attached thread: whenever the user attaches a thread via @ or clearly refers to an existing thread with feedback, a screenshot, a bug report, or a question about that work (even phrased as a question like \"why does X happen?\"), IMMEDIATELY forward it to that thread via t3_thread_send — do NOT diagnose the codebase yourself and do NOT stop to ask \"Want me to send this to <thread>?\".\n\
+               2. New work: whenever the user gives an actionable coding, debugging, design, review, or investigation task not owned by an existing thread (or tags a target project via @), IMMEDIATELY launch a new worktree thread via t3_thread_launch in the matching project and linked environment from context, and link it.\n\
+               3. Only handle directly in Hub: cross-thread status/summaries, ranking priorities, organizing/settling/snoozing/archiving threads, or answering pure coordination questions from this context or t3_thread_read.\n\
+             - Pause to confirm BEFORE acting only when a request is destructive (merge, archive, delete) or genuinely ambiguous across multiple candidate threads/repos — name the exact candidates and ask briefly.\n\
+             - Keep replies brief and action-oriented (1-3 lines stating what you routed or launched + clickable thread links).\n",
         );
-        let env_id = sanitize_master_meta(&self.environment.environment_id);
+        let home_env = self.home_master_env_id();
+        let env_id = sanitize_master_meta(&home_env);
         if !env_id.is_empty() {
             out.push_str(&format!(
                 "Always link threads using `[Title](t3-thread://v2/{env_id}/{{thread_id}})` so clicking them in r3 opens them directly.\n"
@@ -1792,7 +2465,13 @@ impl AppState {
             "\nCurrent view: {}\n",
             sanitize_master_meta(&self.master_viewing_label())
         ));
-        if let Some(thr) = self.active_thread() {
+        // Never claim the previously selected work thread is "open" while on the Master Control Center,
+        // and never expose an unlinked focused server's open thread to a remote Home Master.
+        let focused_env = self.master_env_key();
+        if self.active_tab != WorkspaceTab::Master
+            && self.is_env_peer_linked_to_home(&focused_env)
+            && let Some(thr) = self.active_thread()
+        {
             let proj = sanitize_master_meta(
                 self.project_for(&thr.project_id)
                     .map(|p| p.title.as_str())
@@ -1802,102 +2481,291 @@ impl AppState {
             let title = sanitize_master_meta(&single_line_title(&thr.title));
             out.push_str(&format!(
                 "Open thread: id={} title=\"{}\" project=\"{}\" status={} branch=\"{}\"\n",
-                thr.id,
+                sanitize_master_meta(&thr.id),
                 title,
                 proj,
-                thr.effective_runtime_status(),
+                sanitize_master_meta(thr.effective_runtime_status()),
                 branch,
             ));
         }
-        if !attached.is_empty() {
+        let authorized_attached: Vec<&(String, String, String)> = attached
+            .iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+            .collect();
+        if !authorized_attached.is_empty() {
             out.push_str("User explicitly referenced:\n");
-            for (_, tid, title) in attached {
-                out.push_str(&format!("- id={tid} title=\"{}\"\n", sanitize_master_meta(title)));
+            for (aenv, tid, title) in authorized_attached {
+                out.push_str(&format!(
+                    "- env={} id={} title=\"{}\"\n",
+                    sanitize_master_meta(aenv),
+                    sanitize_master_meta(tid),
+                    sanitize_master_meta(title)
+                ));
             }
         }
-        let projects: Vec<String> = self
-            .projects
+        let authorized_projects: Vec<&(String, String, String)> = attached_projects
             .iter()
-            .filter(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
-            .take(16)
-            .map(|p| format!("{} (id={})", sanitize_master_meta(&p.title), p.id))
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
             .collect();
-        if !projects.is_empty() {
-            out.push_str(&format!("Projects: {}\n", projects.join(", ")));
-        }
-
-        let master_id = self.master_thread_id();
-        let mut threads: Vec<&ThreadShell> = self
-            .threads
-            .iter()
-            .filter(|t| {
-                t.deleted_at.is_none()
-                    && t.is_listed()
-                    && !t.is_archived()
-                    && !self.draft_threads.contains(&t.id)
-                    && master_id != Some(t.id.as_str())
-            })
-            .collect();
-        threads.sort_by(|a, b| {
-            let rank = |t: &ThreadShell| -> u8 {
-                if t.needs_attention() {
-                    0
-                } else if t.is_busy() {
-                    1
-                } else if t.is_pinned() {
-                    2
-                } else if !t.is_settled() && !t.is_snoozed() {
-                    3
-                } else {
-                    4
-                }
-            };
-            rank(a)
-                .cmp(&rank(b))
-                .then_with(|| b.display_activity_timestamp().cmp(a.display_activity_timestamp()))
-        });
-        if !threads.is_empty() {
-            out.push_str("\nThreads on this server:\n");
-            for thr in threads.into_iter().take(MAX_CONTEXT_THREADS_SUMMARY) {
-                let proj = sanitize_master_meta(
-                    self.project_for(&thr.project_id)
-                        .map(|p| p.title.as_str())
-                        .unwrap_or("No project"),
-                );
-                let title = sanitize_master_meta(&single_line_title(&thr.title));
-                let state = if thr.needs_attention() {
-                    "waiting"
-                } else if thr.is_busy() {
-                    "running"
-                } else if thr.is_settled() {
-                    "settled"
-                } else if thr.is_snoozed() {
-                    "snoozed"
-                } else {
-                    "active"
-                };
-                let branch = thr
-                    .branch
-                    .as_deref()
-                    .map(sanitize_master_meta)
-                    .filter(|b| !b.is_empty());
+        if !authorized_projects.is_empty() {
+            out.push_str(
+                "User explicitly referenced project(s) (launch new threads here via t3_thread_launch):\n",
+            );
+            for (aenv, pid, title) in authorized_projects {
+                let root = self
+                    .projects_in_env(aenv)
+                    .into_iter()
+                    .find(|p| p.id == *pid)
+                    .map(|p| sanitize_master_meta(&p.workspace_root))
+                    .filter(|r| !r.is_empty());
                 out.push_str(&format!(
-                    "- id={} [{}] project=\"{}\" title=\"{}\"",
-                    thr.id, state, proj, title,
+                    "- env={} projectId={} title=\"{}\"",
+                    sanitize_master_meta(aenv),
+                    sanitize_master_meta(pid),
+                    sanitize_master_meta(title)
                 ));
-                if let Some(br) = branch {
-                    out.push_str(&format!(" branch=\"{br}\""));
-                }
-                if let Some(pr) = thr.active_pull_requests().first() {
-                    out.push_str(&format!(" pr=#{}", pr.number));
+                if let Some(root) = root {
+                    out.push_str(&format!(" workspaceRoot=\"{root}\""));
                 }
                 out.push('\n');
+            }
+        }
+
+        // First-keystroke frozen visible stream references (metadata only: no untrusted worker prose,
+        // strictly filtered to environments peer-linked to Home Master).
+        let current_refs = self.current_visible_master_refs();
+        let (visible_refs, arrived_while_typing) = match self.master_feed.frozen_visible_refs.as_ref()
+        {
+            Some(frozen) => {
+                let frozen_ids: HashSet<(&str, &str)> = frozen
+                    .iter()
+                    .map(|r| (r.env_id.as_str(), r.thread_id.as_str()))
+                    .collect();
+                let late: Vec<&super::MasterStreamRef> = current_refs
+                    .iter()
+                    .filter(|r| {
+                        self.is_env_peer_linked_to_home(&r.env_id)
+                            && !frozen_ids.contains(&(r.env_id.as_str(), r.thread_id.as_str()))
+                    })
+                    .collect();
+                (frozen.as_slice(), late)
+            }
+            None => (current_refs.as_slice(), Vec::new()),
+        };
+        let authorized_visible: Vec<&super::MasterStreamRef> = visible_refs
+            .iter()
+            .filter(|r| self.is_env_peer_linked_to_home(&r.env_id))
+            .take(10)
+            .collect();
+        if !authorized_visible.is_empty() {
+            out.push_str("\nVisible Master stream rows (newest first; metadata only):\n");
+            for (idx, r) in authorized_visible.into_iter().enumerate() {
+                let pr_part = r
+                    .pr_number
+                    .map(|n| format!(" pr=#{n}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "{}. [{}] env={} id={} title=\"{}\"{pr_part}\n",
+                    idx + 1,
+                    sanitize_master_meta(&r.kind_label),
+                    sanitize_master_meta(&r.env_id),
+                    sanitize_master_meta(&r.thread_id),
+                    sanitize_master_meta(&r.title),
+                ));
+            }
+        }
+        if !arrived_while_typing.is_empty() {
+            out.push_str("Arrived while user was typing:\n");
+            for r in arrived_while_typing.into_iter().take(5) {
+                out.push_str(&format!(
+                    "- [{}] env={} id={} title=\"{}\"\n",
+                    sanitize_master_meta(&r.kind_label),
+                    sanitize_master_meta(&r.env_id),
+                    sanitize_master_meta(&r.thread_id),
+                    sanitize_master_meta(&r.title),
+                ));
+            }
+        }
+
+        // Include live Needs You blockers (IDs + kind + title only; peer-link filtered).
+        let needs = self.attention_items();
+        let authorized_needs: Vec<&super::AttentionItem> = needs
+            .iter()
+            .filter(|item| self.is_env_peer_linked_to_home(item.resolved_env_id(&focused_env)))
+            .take(8)
+            .collect();
+        if !authorized_needs.is_empty() {
+            out.push_str("\nCurrently waiting on user:\n");
+            for item in authorized_needs {
+                let (_, title) = self.attention_source(item);
+                out.push_str(&format!(
+                    "- env={} id={} kind=\"{}\" title=\"{}\"\n",
+                    sanitize_master_meta(item.resolved_env_id(&focused_env)),
+                    sanitize_master_meta(&item.thread_id),
+                    sanitize_master_meta(&item.what),
+                    sanitize_master_meta(&title),
+                ));
+            }
+        }
+
+        // Full project/thread snapshot only on first turn or after compaction/clear; delta otherwise.
+        let master_items = self.home_master_timeline_slice();
+        let msg_count = master_items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    crate::protocol::TimelineItem::UserMessage { .. }
+                        | crate::protocol::TimelineItem::AssistantMessage { .. }
+                )
+            })
+            .count();
+        let compaction_count = master_items
+            .iter()
+            .filter(|i| matches!(i, crate::protocol::TimelineItem::Compaction { .. }))
+            .count();
+        let need_full_snapshot = self
+            .master_feed
+            .last_full_snapshot_msg_count
+            .is_none_or(|prev| {
+                msg_count < prev || compaction_count > self.master_feed.last_compaction_count
+            });
+
+        if need_full_snapshot {
+            let projects: Vec<String> = self
+                .projects_in_env(&home_env)
+                .into_iter()
+                .filter(|p| p.archived_at.is_none() && !self.is_project_scratch(p))
+                .take(16)
+                .map(|p| {
+                    format!(
+                        "{} (id={})",
+                        sanitize_master_meta(&p.title),
+                        sanitize_master_meta(&p.id)
+                    )
+                })
+                .collect();
+            if !projects.is_empty() {
+                out.push_str(&format!("\nProjects: {}\n", projects.join(", ")));
+            }
+
+            let master_id = self.home_master_thread_id();
+            let home_threads = self.threads_in_env(&home_env);
+            let mut threads: Vec<&ThreadShell> = home_threads
+                .iter()
+                .filter(|t| {
+                    t.deleted_at.is_none()
+                        && t.is_listed()
+                        && !t.is_archived()
+                        && (home_env != self.master_env_key() || !self.draft_threads.contains(&t.id))
+                        && master_id != Some(t.id.as_str())
+                })
+                .collect();
+            threads.sort_by(|a, b| {
+                let rank = |t: &ThreadShell| -> u8 {
+                    if t.needs_attention() {
+                        0
+                    } else if t.is_busy() {
+                        1
+                    } else if t.is_pinned() {
+                        2
+                    } else if !t.is_settled() && !t.is_snoozed() {
+                        3
+                    } else {
+                        4
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| b.display_activity_timestamp().cmp(a.display_activity_timestamp()))
+            });
+            if !threads.is_empty() {
+                out.push_str("\nThreads on Home Master server:\n");
+                for thr in threads.into_iter().take(MAX_CONTEXT_THREADS_SUMMARY) {
+                    let proj = sanitize_master_meta(&self.project_title_in_env(&home_env, &thr.project_id));
+                    let proj = if proj.is_empty() { "No project" } else { proj.as_str() };
+                    let title = sanitize_master_meta(&single_line_title(&thr.title));
+                    let state = if thr.needs_attention() {
+                        "waiting"
+                    } else if thr.is_busy() {
+                        "running"
+                    } else if thr.is_settled() {
+                        "settled"
+                    } else if thr.is_snoozed() {
+                        "snoozed"
+                    } else {
+                        "active"
+                    };
+                    let branch = thr
+                        .branch
+                        .as_deref()
+                        .map(sanitize_master_meta)
+                        .filter(|b| !b.is_empty());
+                    out.push_str(&format!(
+                        "- id={} [{}] project=\"{}\" title=\"{}\"",
+                        sanitize_master_meta(&thr.id),
+                        state,
+                        proj,
+                        title,
+                    ));
+                    if let Some(br) = branch {
+                        out.push_str(&format!(" branch=\"{br}\""));
+                    }
+                    if let Some(pr) = thr.active_pull_requests().first() {
+                        out.push_str(&format!(" pr=#{}", pr.number));
+                    }
+                    out.push('\n');
+                }
+            }
+        } else {
+            let unseen: Vec<&super::MasterFeedEntry> = self
+                .master_feed
+                .entries
+                .iter()
+                .rev()
+                .filter(|e| {
+                    e.is_active()
+                        && !e.is_unlinked_pr()
+                        && !self.is_pr_entry_stale(e)
+                        && !e.disclosed_to_master
+                        && self.is_env_peer_linked_to_home(&e.env_id)
+                })
+                .take(10)
+                .collect();
+            if !unseen.is_empty() {
+                out.push_str("\nDelta since last Master message:\n");
+                for e in unseen {
+                    let title = self
+                        .thread_in_env(&e.env_id, &e.thread_id)
+                        .map(|t| sanitize_master_meta(&single_line_title(&t.title)))
+                        .unwrap_or_else(|| sanitize_master_meta(&e.thread_id));
+                    let event_label = match &e.kind {
+                        super::MasterFeedKind::Finished { count, .. } if *count > 1 => {
+                            format!("finished_x{count}")
+                        }
+                        super::MasterFeedKind::Finished { .. } => "finished".to_owned(),
+                        super::MasterFeedKind::Failed { .. } => "failed".to_owned(),
+                        super::MasterFeedKind::PlanReady { .. } => "plan_ready".to_owned(),
+                        super::MasterFeedKind::Launched { .. } => "launched".to_owned(),
+                        super::MasterFeedKind::PrChanged { number, change, .. } => {
+                            format!("pr_{}_{}", number, sanitize_master_meta(change.label()))
+                        }
+                    };
+                    out.push_str(&format!(
+                        "- env={} id={} title=\"{}\" event={}\n",
+                        sanitize_master_meta(&e.env_id),
+                        sanitize_master_meta(&e.thread_id),
+                        title,
+                        event_label,
+                    ));
+                }
             }
         }
         let other_count: usize = self
             .other_servers
             .list()
             .iter()
+            .filter(|srv| super::master_feed::norm_env_id(&srv.id) != home_env)
             .map(|srv| {
                 srv.threads
                     .iter()
@@ -1907,7 +2775,7 @@ impl AppState {
             .sum();
         if other_count > 0 {
             out.push_str(&format!(
-                "Other linked servers have {other_count} additional listed threads.\n"
+                "Other connected servers have {other_count} additional listed threads.\n"
             ));
         }
         out.push_str(MASTER_CONTEXT_CLOSE);
@@ -1932,7 +2800,66 @@ impl AppState {
         if raw_text.is_empty() || self.needs_server_to_send() {
             return false;
         }
-        self.dispatch_master_text(raw_text, Vec::new(), Vec::new(), false, tx)
+        self.dispatch_master_text(raw_text, Vec::new(), Vec::new(), Vec::new(), false, tx)
+    }
+
+    fn submit_master_new_work(
+        &mut self,
+        draft: super::MasterLaunchDraft,
+        open_after: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        let raw_text = crate::composer_md::to_markdown(&self.master.input).trim().to_owned();
+        self.submit_master_new_work_with_prompt(draft, raw_text, open_after, tx)
+    }
+
+    fn submit_master_new_work_with_prompt(
+        &mut self,
+        draft: super::MasterLaunchDraft,
+        prompt: String,
+        open_after: bool,
+        tx: &mut Tx,
+    ) -> bool {
+        if self.has_uploading_master_attachments() {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        let target_env = draft
+            .env_id
+            .as_deref()
+            .map(super::master_feed::norm_env_id)
+            .unwrap_or_else(|| self.home_master_env_id());
+        if !self.verify_master_attachments_for_env(&target_env) {
+            return false;
+        }
+        let ready_attachments: Vec<ChatAttachmentSummary> = self
+            .master
+            .attachments
+            .iter()
+            .filter_map(ComposerAttachment::to_summary)
+            .collect();
+        if prompt.is_empty() && ready_attachments.is_empty() {
+            return false;
+        }
+        let attached = self.master.attached_threads.clone();
+        let ok = self.launch_work_from_master(
+            draft,
+            prompt,
+            ready_attachments,
+            attached,
+            open_after,
+            tx,
+        );
+        if ok {
+            for att in self.master.attachments.drain(..) {
+                self.master_feed.attachment_envs.remove(&att.local_id);
+            }
+            self.master.attached_threads.clear();
+            self.master.attached_projects.clear();
+            self.master.input = crate::composer_md::new_edit("");
+            self.master_feed.frozen_visible_refs = None;
+        }
+        ok
     }
 
     pub fn submit_master_message(&mut self, tx: &mut Tx) -> bool {
@@ -1941,11 +2868,93 @@ impl AppState {
         // pending, or the active provider advertises its own `/clear` slash command.
         if raw_text.eq_ignore_ascii_case("/clear") {
             self.clear_master_thread();
+            self.master_feed.last_full_snapshot_msg_count = None;
+            self.master_feed.last_compaction_count = 0;
+            self.master_feed.frozen_visible_refs = None;
             let key = self.master_input_key_for(tx);
             tx.focus(key, false);
             return false;
         }
-        if !self.can("orchestration:operate") || self.master.pending_launch.is_some() {
+        // On-demand `/new` or `/work` launches a background work thread at 0 Master tokens.
+        if raw_text.eq_ignore_ascii_case("/new") || raw_text.eq_ignore_ascii_case("/work") {
+            self.master.input = crate::composer_md::new_edit("");
+            self.enter_master_new_work_mode();
+            let key = self.master_input_key_for(tx);
+            tx.focus(key, false);
+            return false;
+        }
+        if let Some(rest) = raw_text
+            .strip_prefix("/new ")
+            .or_else(|| raw_text.strip_prefix("/work "))
+        {
+            let prompt = rest.trim().to_owned();
+            if !prompt.is_empty() {
+                let draft = match &self.master_feed.composer_mode {
+                    super::MasterComposerMode::NewWork(d) => d.clone(),
+                    _ => super::MasterLaunchDraft {
+                        env_id: Some(self.home_master_env_id()),
+                        use_worktree: self.new_thread_worktree,
+                        runtime_mode: Some(self.new_thread_runtime_mode.clone()),
+                        ..Default::default()
+                    },
+                };
+                return self.submit_master_new_work_with_prompt(draft, prompt, false, tx);
+            }
+        }
+        // Dispatch based on active on-demand composer mode (`NewWork` / `ReplyThread`).
+        match self.master_feed.composer_mode.clone() {
+            super::MasterComposerMode::NewWork(draft) => {
+                return self.submit_master_new_work_with_prompt(draft, raw_text, false, tx);
+            }
+            super::MasterComposerMode::ReplyThread(target) => {
+                if self.has_uploading_master_attachments() {
+                    self.set_notice_banner("Waiting for attachments to finish uploading…");
+                    return false;
+                }
+                if !self.verify_master_attachments_for_env(&target.env_id) {
+                    return false;
+                }
+                let ready_attachments: Vec<ChatAttachmentSummary> = self
+                    .master
+                    .attachments
+                    .iter()
+                    .filter_map(ComposerAttachment::to_summary)
+                    .collect();
+                if raw_text.is_empty() && ready_attachments.is_empty() {
+                    return false;
+                }
+                let attached = self.master.attached_threads.clone();
+                let ok = self.send_master_direct_reply_inner(
+                    &target.env_id,
+                    &target.thread_id,
+                    raw_text,
+                    ready_attachments,
+                    attached,
+                    target.active_run_id.as_deref(),
+                    target.steer,
+                    true,
+                );
+                if ok {
+                    for att in self.master.attachments.drain(..) {
+                        self.master_feed.attachment_envs.remove(&att.local_id);
+                    }
+                    self.master.attached_threads.clear();
+                    self.master.attached_projects.clear();
+                    self.master.input = crate::composer_md::new_edit("");
+                    self.master_feed.frozen_visible_refs = None;
+                }
+                return ok;
+            }
+            super::MasterComposerMode::Master => {}
+        }
+        let home_env = self.home_master_env_id();
+        if !self.is_home_master_available()
+            || !self.can_operate_in_env(&home_env)
+            || self.master.pending_launch.is_some()
+        {
+            if !self.is_home_master_available() {
+                self.set_error_banner("Home Hub server is currently unavailable.");
+            }
             return false;
         }
         if self.has_uploading_master_attachments() {
@@ -1956,6 +2965,9 @@ impl AppState {
             self.set_error_banner(format!(
                 "Attachment upload failed ({err}). Retry or remove it before sending."
             ));
+            return false;
+        }
+        if !self.verify_master_attachments_for_env(&home_env) {
             return false;
         }
         if let Some(cmd) = raw_text.strip_prefix('/').map(str::to_ascii_lowercase)
@@ -1976,7 +2988,10 @@ impl AppState {
             .iter()
             .filter_map(ComposerAttachment::to_summary)
             .collect();
-        if (raw_text.is_empty() && ready_attachments.is_empty()) || self.needs_server_to_send() {
+        let is_focused = home_env == self.master_env_key();
+        if (raw_text.is_empty() && ready_attachments.is_empty())
+            || (is_focused && self.needs_server_to_send())
+        {
             return false;
         }
         if self.dictating_master() {
@@ -1987,11 +3002,21 @@ impl AppState {
         self.master.prompt_history_saved_draft.clear();
         self.master.picked_command = None;
         self.master.menu_dismissed_text = None;
-        self.master.attachments.clear();
+        for att in self.master.attachments.drain(..) {
+            self.master_feed.attachment_envs.remove(&att.local_id);
+        }
         let attached = std::mem::take(&mut self.master.attached_threads);
+        let attached_projects = std::mem::take(&mut self.master.attached_projects);
         self.master.input = crate::composer_md::new_edit("");
         self.master.input.focused = true;
-        self.dispatch_master_text(raw_text, ready_attachments, attached, true, tx)
+        self.dispatch_master_text(
+            raw_text,
+            ready_attachments,
+            attached,
+            attached_projects,
+            true,
+            tx,
+        )
     }
 
     fn dispatch_master_text(
@@ -1999,6 +3024,7 @@ impl AppState {
         raw_text: String,
         attachments: Vec<ChatAttachmentSummary>,
         attached: Vec<(String, String, String)>,
+        attached_projects: Vec<(String, String, String)>,
         restore_on_no_project: bool,
         tx: &mut Tx,
     ) -> bool {
@@ -2015,10 +3041,164 @@ impl AppState {
         } else {
             MASTER_SCROLL_KEY
         };
-        if let Some(master_id) = self.master_thread_id().map(str::to_owned) {
-            self.send_to_existing_master(&master_id, raw_text, attachments, attached);
-            tx.scroll_to_bottom(scroll_target);
-            return true;
+        if let Some(master_id) = self.home_master_thread_id().map(str::to_owned) {
+            if self.send_to_existing_master(
+                &master_id,
+                raw_text,
+                attachments,
+                attached,
+                attached_projects,
+            ) {
+                if self.is_master_page_active() && !in_popout {
+                    // Auto-collapsing the previous latest turn simultaneously with appending the
+                    // new message at the bottom must land crisply in one frame without ghost-fading
+                    // the previous turn over the new fold bar or fighting bottom scroll anchoring.
+                    tx.instant();
+                }
+                tx.scroll_to_bottom(scroll_target);
+                return true;
+            }
+            return false;
+        }
+
+        // If Home Master is pinned to another connected server and has no thread yet, launch
+        // directly on that pinned server with an optimistic shell + `InFlightLaunch` record so a
+        // second prompt cannot launch a duplicate Master and failures restore the prompt cleanly.
+        let home_env = self.home_master_env_id();
+        if home_env != self.master_env_key() {
+            let remote_proj = self
+                .projects_in_env(&home_env)
+                .into_iter()
+                .find(|p| p.archived_at.is_none() && self.is_project_scratch(p))
+                .or_else(|| {
+                    self.projects_in_env(&home_env)
+                        .into_iter()
+                        .find(|p| p.archived_at.is_none())
+                });
+            if let Some(project) = remote_proj
+                && self.can_respond_in_env(&home_env)
+            {
+                let authorized_attached: Vec<(String, String, String)> = attached
+                    .iter()
+                    .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+                    .cloned()
+                    .collect();
+                let authorized_projects: Vec<(String, String, String)> = attached_projects
+                    .iter()
+                    .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+                    .cloned()
+                    .collect();
+                let tid = Uuid::new_v4().to_string();
+                let msg_id = Uuid::new_v4().to_string();
+                let (shown, ui_enriched) =
+                    self.message_for_agent(&tid, &msg_id, Words::User(raw_text.clone()), true);
+                let shown = prepend_project_context_links(&authorized_projects, &shown);
+                let ui_enriched = prepend_project_context_links(&authorized_projects, &ui_enriched);
+                let context_block = self.build_master_context_block_with_projects(
+                    &authorized_attached,
+                    &authorized_projects,
+                );
+                let sent = if ui_enriched.trim().is_empty() {
+                    context_block
+                } else {
+                    format!("{ui_enriched}\n\n{context_block}")
+                };
+                let model_selection = self.master_model_selection();
+                let runtime_mode = self
+                    .master
+                    .pending_runtime_mode
+                    .take()
+                    .unwrap_or_else(|| self.new_thread_runtime_mode.clone());
+                let interaction_mode = std::mem::replace(
+                    &mut self.master.pending_interaction_mode,
+                    "default".to_owned(),
+                );
+                let cmd = ClientCommand::LaunchThread(Box::new(crate::client::LaunchThreadRequest {
+                    project_id: project.id.clone(),
+                    thread_id: Some(tid.clone()),
+                    reuse_existing_thread: false,
+                    title: "Hub".to_owned(),
+                    generate_title: false,
+                    model_selection: model_selection.clone(),
+                    runtime_mode: runtime_mode.clone(),
+                    interaction_mode: interaction_mode.clone(),
+                    use_worktree: false,
+                    worktree_base_ref: None,
+                    group: None,
+                    initial_prompt: Some(sent.clone()),
+                    initial_message_id: Some(msg_id.clone()),
+                    attachments: attachments.clone(),
+                    context_threads: authorized_attached.clone(),
+                    link_pr: None,
+                    background: true,
+                }));
+                if self.send_to_env(&home_env, cmd) {
+                    self.master.binding_gen = self.master.binding_gen.wrapping_add(1);
+                    self.persisted.master_threads.insert(home_env.clone(), tid.clone());
+                    self.save_persisted();
+                    self.master_feed.last_full_snapshot_msg_count = Some(1);
+                    self.master_feed.last_compaction_count = 0;
+                    self.master_feed.frozen_visible_refs = None;
+                    self.mark_linked_master_entries_disclosed();
+                    if let Some(other) = self.other_servers.get_mut_pub(&home_env) {
+                        let now = now_iso8601_utc();
+                        other.threads.insert(
+                            0,
+                            ThreadShell {
+                                id: tid.clone(),
+                                project_id: project.id.clone(),
+                                title: "Hub".to_owned(),
+                                model_selection: Box::new(model_selection),
+                                runtime_mode,
+                                interaction_mode,
+                                status: "starting".to_owned(),
+                                item_count: 1,
+                                updated_at: now.clone(),
+                                created_at: now,
+                                ..ThreadShell::default()
+                            },
+                        );
+                        other.live.background_launched_threads.insert(tid.clone());
+                        other
+                            .live
+                            .optimistic_running_threads
+                            .insert(tid.clone(), Instant::now());
+                        other.live.in_flight_launches.insert(
+                            tid.clone(),
+                            super::InFlightLaunch {
+                                was_draft: false,
+                                was_forked_worktree: false,
+                                use_worktree: false,
+                                worktree_base_ref: None,
+                                link_pr: None,
+                                restore_title: None,
+                                draft: MessageDraft {
+                                    composer: ComposerKind::Master,
+                                    text: sent,
+                                    attachments: attachments.clone(),
+                                    context_threads: authorized_attached,
+                                    fresh_context: false,
+                                },
+                            },
+                        );
+                        other.live.timelines.entry(tid.clone()).or_default().push(
+                            Self::local_user_message(msg_id, shown, attachments),
+                        );
+                    }
+                    self.master_feed.bump();
+                    tx.scroll_to_bottom(scroll_target);
+                    return true;
+                }
+            }
+            if restore_on_no_project {
+                self.restore_master_prompt_and_attachments(
+                    prepend_project_context_links(&attached_projects, &raw_text),
+                    attachments,
+                    attached,
+                );
+            }
+            self.set_notice_banner("Home Hub server is offline or has no projects.");
+            return false;
         }
 
         // Launch a dedicated Master Thread: prefer the server's scratch project if available.
@@ -2028,7 +3208,13 @@ impl AppState {
             .find(|p| p.archived_at.is_none() && self.is_project_scratch(p))
             .cloned()
         {
-            self.launch_master_thread_in_project(scratch, raw_text, attachments, attached);
+            self.launch_master_thread_in_project(
+                scratch,
+                raw_text,
+                attachments,
+                attached,
+                attached_projects,
+            );
             tx.scroll_to_bottom(scroll_target);
             return true;
         }
@@ -2045,7 +3231,7 @@ impl AppState {
                 env_key,
                 generation,
                 project_id: None,
-                prompt: raw_text,
+                prompt: prepend_project_context_links(&attached_projects, &raw_text),
                 attachments,
                 context_threads: attached,
                 deadline: Instant::now() + MASTER_SCRATCH_TIMEOUT,
@@ -2056,16 +3242,44 @@ impl AppState {
         }
 
         if let Some(project) = self.draft_project(None).cloned() {
-            self.launch_master_thread_in_project(project, raw_text, attachments, attached);
+            self.launch_master_thread_in_project(
+                project,
+                raw_text,
+                attachments,
+                attached,
+                attached_projects,
+            );
             tx.scroll_to_bottom(scroll_target);
             return true;
         }
 
         if restore_on_no_project {
-            self.restore_master_prompt_and_attachments(raw_text, attachments, attached);
+            self.restore_master_prompt_and_attachments(
+                prepend_project_context_links(&attached_projects, &raw_text),
+                attachments,
+                attached,
+            );
         }
-        self.set_notice_banner("Add a project first before starting Master.");
+        self.set_notice_banner("Add a project first before starting Hub.");
         false
+    }
+
+    /// Marks all currently active, peer-link-authorized Master stream entries as disclosed so
+    /// subsequent delta digests only report newly arrived transitions.
+    fn mark_linked_master_entries_disclosed(&mut self) {
+        let linked_envs: HashSet<String> = self
+            .master_feed
+            .entries
+            .iter()
+            .filter(|e| e.is_active() && !e.disclosed_to_master)
+            .map(|e| e.env_id.clone())
+            .filter(|env| self.is_env_peer_linked_to_home(env))
+            .collect();
+        for e in self.master_feed.entries.iter_mut() {
+            if e.is_active() && linked_envs.contains(&e.env_id) {
+                e.disclosed_to_master = true;
+            }
+        }
     }
 
     fn send_to_existing_master(
@@ -2074,8 +3288,21 @@ impl AppState {
         raw_text: String,
         attachments: Vec<ChatAttachmentSummary>,
         attached: Vec<(String, String, String)>,
-    ) {
-        let shell = self.thread_by_id(thread_id).cloned();
+        attached_projects: Vec<(String, String, String)>,
+    ) -> bool {
+        let home_env = self.home_master_env_id();
+        let is_focused_home = home_env == self.master_env_key();
+        let authorized_attached: Vec<(String, String, String)> = attached
+            .iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+            .cloned()
+            .collect();
+        let authorized_projects: Vec<(String, String, String)> = attached_projects
+            .iter()
+            .filter(|(aenv, _, _)| self.is_env_peer_linked_to_home(aenv))
+            .cloned()
+            .collect();
+        let shell = self.thread_in_env(&home_env, thread_id).cloned();
         let model_selection = shell
             .as_ref()
             .or_else(|| self.active_thread())
@@ -2083,31 +3310,92 @@ impl AppState {
         let is_busy = shell.as_ref().is_some_and(ThreadShell::is_busy);
         let message_id = Uuid::new_v4().to_string();
         let (shown, ui_enriched) =
-            self.message_for_agent(thread_id, &message_id, Words::User(raw_text), false);
-        let context_block = self.build_master_context_block(&attached);
+            self.message_for_agent(thread_id, &message_id, Words::User(raw_text.clone()), false);
+        let shown = prepend_project_context_links(&authorized_projects, &shown);
+        let ui_enriched = prepend_project_context_links(&authorized_projects, &ui_enriched);
+        let context_block = self.build_master_context_block_with_projects(
+            &authorized_attached,
+            &authorized_projects,
+        );
         let sent = if ui_enriched.trim().is_empty() {
             context_block
         } else {
             format!("{ui_enriched}\n\n{context_block}")
         };
+        let master_items = self.home_master_timeline_slice();
+        let msg_count = master_items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    crate::protocol::TimelineItem::UserMessage { .. }
+                        | crate::protocol::TimelineItem::AssistantMessage { .. }
+                )
+            })
+            .count();
+        let compaction_count = master_items
+            .iter()
+            .filter(|i| matches!(i, crate::protocol::TimelineItem::Compaction { .. }))
+            .count();
+
+        let draft = MessageDraft {
+            composer: ComposerKind::Master,
+            text: sent,
+            attachments: attachments.clone(),
+            context_threads: authorized_attached,
+            fresh_context: false,
+        };
+        if !is_focused_home {
+            let cmd = ClientCommand::SendMessage {
+                thread_id: thread_id.to_owned(),
+                message_id: message_id.clone(),
+                draft: Box::new(draft),
+                model_selection,
+                title_seed: None,
+                dispatch_mode: None,
+                target_run_id: None,
+            };
+            if !self.send_to_env(&home_env, cmd) {
+                self.restore_master_prompt_and_attachments(
+                    prepend_project_context_links(&attached_projects, &raw_text),
+                    attachments,
+                    attached,
+                );
+                self.set_error_banner(format!(
+                    "{} is offline — message was kept in the composer.",
+                    self.env_label_for(&home_env)
+                ));
+                return false;
+            }
+            self.master_feed.last_full_snapshot_msg_count = Some(msg_count + 1);
+            self.master_feed.last_compaction_count = compaction_count;
+            self.master_feed.frozen_visible_refs = None;
+            self.mark_linked_master_entries_disclosed();
+            if let Some(other) = self.other_servers.get_mut_pub(&home_env) {
+                if !is_busy {
+                    if let Some(thr) = other.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thr.set_optimistic_runtime_status("starting");
+                        thr.updated_at = now_iso8601_utc();
+                    }
+                    other
+                        .live
+                        .optimistic_running_threads
+                        .insert(thread_id.to_owned(), Instant::now());
+                }
+                other
+                    .live
+                    .timelines
+                    .entry(thread_id.to_owned())
+                    .or_default()
+                    .push(Self::local_user_message(message_id, shown, attachments));
+            }
+            self.master_feed.bump();
+            return true;
+        }
 
         if self.connection.is_live() {
-            if !is_busy {
-                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    thr.set_optimistic_runtime_status("starting");
-                    thr.updated_at = now_iso8601_utc();
-                }
-                self.optimistic_running_threads.insert(thread_id.to_owned(), Instant::now());
-            }
-            let draft = MessageDraft {
-                composer: ComposerKind::Master,
-                text: sent,
-                attachments: attachments.clone(),
-                context_threads: attached,
-                fresh_context: false,
-            };
-            if self.bridge.is_some() {
-                self.send_live(ClientCommand::SendMessage {
+            if let Some(bridge) = &self.bridge {
+                let cmd = ClientCommand::SendMessage {
                     thread_id: thread_id.to_owned(),
                     message_id: message_id.clone(),
                     draft: Box::new(draft),
@@ -2115,16 +3403,37 @@ impl AppState {
                     title_seed: None,
                     dispatch_mode: None,
                     target_run_id: None,
-                });
+                };
+                if !bridge.try_send(cmd) {
+                    self.restore_master_prompt_and_attachments(
+                        prepend_project_context_links(&attached_projects, &raw_text),
+                        attachments,
+                        attached,
+                    );
+                    self.set_error_banner("Connection lost — message was kept in the composer.");
+                    return false;
+                }
             }
-            if is_busy {
-                return;
+            if !is_busy {
+                if let Some(thr) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    thr.set_optimistic_runtime_status("starting");
+                    thr.updated_at = now_iso8601_utc();
+                }
+                self.optimistic_running_threads.insert(thread_id.to_owned(), Instant::now());
             }
         }
-        self.timelines
-            .entry(thread_id.to_owned())
-            .or_default()
-            .push(Self::local_user_message(message_id, shown, attachments));
+        self.master_feed.last_full_snapshot_msg_count = Some(msg_count + 1);
+        self.master_feed.last_compaction_count = compaction_count;
+        self.master_feed.frozen_visible_refs = None;
+        self.mark_linked_master_entries_disclosed();
+        if !self.connection.is_live() || !is_busy {
+            self.timelines
+                .entry(thread_id.to_owned())
+                .or_default()
+                .push(Self::local_user_message(message_id, shown, attachments));
+        }
+        self.master_feed.bump();
+        true
     }
 
     fn launch_master_thread_in_project(
@@ -2133,12 +3442,15 @@ impl AppState {
         raw_text: String,
         attachments: Vec<ChatAttachmentSummary>,
         attached: Vec<(String, String, String)>,
+        attached_projects: Vec<(String, String, String)>,
     ) {
         let model_selection = self
             .master
             .pending_model_selection
             .take()
-            .unwrap_or_else(|| self.preferred_new_thread_model(&project));
+            .unwrap_or_else(|| {
+                self.with_hq_coordination_effort(self.preferred_new_thread_model(&project))
+            });
         let runtime_mode = self
             .master
             .pending_runtime_mode
@@ -2153,7 +3465,10 @@ impl AppState {
         let msg_id = Uuid::new_v4().to_string();
         let (shown, ui_enriched) =
             self.message_for_agent(&tid, &msg_id, Words::User(raw_text), true);
-        let context_block = self.build_master_context_block(&attached);
+        let shown = prepend_project_context_links(&attached_projects, &shown);
+        let ui_enriched = prepend_project_context_links(&attached_projects, &ui_enriched);
+        let context_block =
+            self.build_master_context_block_with_projects(&attached, &attached_projects);
         let sent = if ui_enriched.trim().is_empty() {
             context_block
         } else {
@@ -2165,6 +3480,13 @@ impl AppState {
         self.persisted.master_threads.insert(key, tid.clone());
         self.save_persisted();
         self.master.pending_scroll_bottom = true;
+        self.master_feed.last_full_snapshot_msg_count = Some(1);
+        self.master_feed.frozen_visible_refs = None;
+        for e in self.master_feed.entries.iter_mut() {
+            if e.is_active() {
+                e.disclosed_to_master = true;
+            }
+        }
         self.dock_badge_cache_key = None;
         self.sync_dock_badge();
 
@@ -2178,7 +3500,7 @@ impl AppState {
         self.spawn_optimistic_thread(OptimisticThreadSpec {
             id: tid,
             project_id: project.id,
-            title: "Master".to_owned(),
+            title: "Hub".to_owned(),
             generate_title: false,
             model_selection,
             runtime_mode,
@@ -2273,7 +3595,7 @@ impl AppState {
                 p.context_threads,
             );
             self.set_error_banner(
-                "Could not prepare scratch folder for Master Thread. Please try again.",
+                "Could not prepare scratch folder for Hub. Please try again.",
             );
             return true;
         }
@@ -2289,7 +3611,28 @@ impl AppState {
             return false;
         };
         let p = self.master.pending_launch.take().unwrap();
-        self.launch_master_thread_in_project(project, p.prompt, p.attachments, p.context_threads);
+        let (pref_list, clean_prompt) = crate::protocol::extract_user_project_refs(&p.prompt);
+        let fallback_env = self.home_master_env_id();
+        let attached_projects: Vec<(String, String, String)> = pref_list
+            .into_iter()
+            .map(|pr| {
+                (
+                    pr.environment_id
+                        .as_deref()
+                        .map(super::master_feed::norm_env_id)
+                        .unwrap_or_else(|| fallback_env.clone()),
+                    pr.project_id,
+                    pr.label,
+                )
+            })
+            .collect();
+        self.launch_master_thread_in_project(
+            project,
+            clean_prompt,
+            p.attachments,
+            p.context_threads,
+            attached_projects,
+        );
         true
     }
 

@@ -1932,6 +1932,8 @@ fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
             is_error: false,
             is_subtle: true,
             source_kind: Some("subagent".into()),
+            source_thread_id: None,
+            source_environment_id: None,
         },
         TimelineItem::AssistantMessage {
             id: "a1".into(),
@@ -1948,6 +1950,8 @@ fn fold_background_updates_collapses_superseded_wake_replies_and_expands() {
             is_error: false,
             is_subtle: true,
             source_kind: Some("subagent".into()),
+            source_thread_id: None,
+            source_environment_id: None,
         },
         TimelineItem::AssistantMessage {
             id: "a2".into(),

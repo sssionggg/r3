@@ -13,22 +13,23 @@ use crate::ui::popout::{MASTER_POPOUT_KEY, popout_thread_view};
 fn option_c_dock_and_single_chatbox_work_across_tabs() {
     let mut rt = sized(AppState::new_with_fixtures(), 1280.0, 760.0);
 
-    // Threads page with sidebar open: Option C dock lives at bottom of sidebar; no rail/toolbar/pill clutter
-    assert!(rt.find("master-dock-sidebar").is_some());
+    // Threads page with sidebar open: pinned top-of-sidebar Master Home & rail tile are present;
+    // no floating pill clutter while sidebar is visible.
+    assert!(rt.find("sidebar-master-home").is_some());
+    assert!(rt.find("rail-master").is_some());
     assert!(rt.find("master-dock-pill").is_none());
-    assert!(rt.find("rail-master").is_none());
     assert!(rt.find("toolbar-master").is_none());
 
-    // Switch to Pull Requests (no sidebar): bottom-left fallback pill appears
+    // Switch to Pull Requests (no sidebar): bottom-left companion pill appears.
     rt.update(|s, tx| {
         s.switch_tab(WorkspaceTab::PullRequests);
         s.apply_pending_layout_effects(tx);
     });
     rt.frame(TICK);
-    assert!(rt.find("master-dock-sidebar").is_none());
+    assert!(rt.find("sidebar-master-home").is_none());
     assert!(rt.find("master-dock-pill").is_some());
 
-    // ⌘. opens the single website-style Master chatbox and hides the pill
+    // ⌘. opens the companion Master chatbox and hides the pill.
     command(&mut rt, '.', false);
     assert!(rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-chatbox").is_some());
@@ -41,7 +42,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-triage-pulse").is_none());
     assert!(rt.find("master-dock-pill").is_none());
 
-    // Chatbox persists across tab switches without shifting the sidebar
+    // Chatbox persists across tab switches without shifting the sidebar.
     rt.update(|s, tx| {
         s.switch_tab(WorkspaceTab::Chat);
         s.apply_pending_layout_effects(tx);
@@ -50,11 +51,21 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-chatbox").is_some());
     assert!(rt.find("sidebar-shell").is_some());
 
-    // ⌘0 or ⌘. minimizes it cleanly back to the dock
-    command(&mut rt, '0', false);
+    // ⌘. minimizes the companion chatbox cleanly.
+    command(&mut rt, '.', false);
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-chatbox").is_none());
-    assert!(rt.find("master-dock-sidebar").is_some());
+    assert!(rt.find("sidebar-master-home").is_some());
+
+    // ⌘0 opens the full-page Option D Master Control Center (leaving chatbox closed and sidebar visible).
+    command(&mut rt, '0', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_master_page_active());
+    assert!(!rt.state.is_master_chatbox_visible());
+    assert!(rt.find("master-home-workspace").is_some());
+    assert!(rt.find("master-home-stage-root").is_some());
+    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.duplicate_keys().is_empty());
 }
 
 #[test]
@@ -160,10 +171,12 @@ fn popout_master_hud_works_before_first_message_and_docks_back_to_main() {
     assert!(pop.find("popout-master-title").is_some());
     assert!(pop.find("popout-master-context").is_none());
     assert!(pop.find("master-triage-pulse").is_none());
-    assert!(pop.find("master-chatbox-starters").is_some());
+    assert!(pop.find("master-hud-workspace").is_some());
+    assert!(pop.find("master-home-starter/0").is_some());
     assert!(pop.find("master-popout-input").is_some());
     assert!(pop.find("master-mention-trigger").is_some());
     assert!(pop.find("popout-master-dock").is_some());
+    assert!(pop.duplicate_keys().is_empty());
 
     // First message launched right from the floating Master HUD injects hidden context.
     pop.update(|s, tx| {
@@ -183,11 +196,13 @@ fn popout_master_hud_works_before_first_message_and_docks_back_to_main() {
     assert_eq!(strip_context(sent_prompt), "Summarize waiting threads");
     assert!(pop.state.master_thread_id().is_some());
 
-    // Docking re-opens the main-window chatbox and preserves expanded preference.
+    // Docking re-opens the main-window Master Control Center and preserves expanded preference.
     pop.state.master.expanded = true;
     pop.update(|s, tx| s.dock_master_from_popout(tx));
-    assert!(pop.state.is_master_chatbox_visible());
-    assert!(pop.state.is_master_expanded());
+    assert_eq!(pop.state.active_tab, WorkspaceTab::Master);
+    assert!(pop.state.is_master_page_active());
+    assert!(pop.state.is_master_surface_visible());
+    assert!(pop.state.master.expanded);
 }
 
 #[test]
@@ -233,7 +248,7 @@ fn master_launches_background_thread_with_context_and_reuses_it() {
     }
     let req = launched_req.expect("LaunchThread command dispatched");
     assert_eq!(req.thread_id.as_deref(), Some(master_id.as_str()));
-    assert_eq!(req.title, "Master");
+    assert_eq!(req.title, "Hub");
     assert!(!req.generate_title);
     assert_eq!(req.context_threads.len(), 2);
     let sent_prompt = req.initial_prompt.as_deref().unwrap_or("");
@@ -326,6 +341,75 @@ fn master_at_mention_filters_and_attaches_thread() {
     assert_eq!(rt.state.master.attached_threads[0].1, "t-mention-target");
 }
 
+#[test]
+fn master_at_mention_excludes_hq_threads_and_differentiates_settled_rows() {
+    let mut state = AppState::new_with_fixtures();
+    state.scratch_workspace_root = Some("/tmp/scratch-mention".to_owned());
+    state.projects.push(ProjectShell {
+        id: "proj-scratch-mention".to_owned(),
+        title: "No project".to_owned(),
+        workspace_root: "/tmp/scratch-mention".to_owned(),
+        ..ProjectShell::default()
+    });
+    // Bound Hub thread + prior unbound Master/HQ/Hub scratch threads must never appear in `@` mentions.
+    state.threads.push(test_thread("t-hq-bound", "proj-scratch-mention", "Hub"));
+    state.threads.push(test_thread("t-old-master", "proj-scratch-mention", "Master"));
+    state.threads.push(test_thread("t-old-hq", "proj-scratch-mention", "HQ"));
+    state.threads.push(test_thread("t-old-hub", "proj-scratch-mention", "Hub"));
+    state.set_master_thread("t-hq-bound".to_owned());
+
+    // Legitimate active + settled repo threads with "Master" in their title MUST appear,
+    // with active sorted first and settled differentiated cleanly.
+    let mut t_active = test_thread("t-real-active", "proj-t3code", "Master thread as control center");
+    t_active.updated_at = "2026-12-29T05:00:00Z".to_owned();
+    let mut t_settled = test_thread("t-real-settled", "proj-t3code", "Master Thread orchestration");
+    t_settled.updated_at = "2026-12-29T06:00:00Z".to_owned();
+    t_settled.settled_at = Some("2026-12-29T06:00:00Z".into());
+    state.threads.push(t_active);
+    state.threads.push(t_settled);
+
+    let mut rt = sized(state, 1280.0, 800.0);
+    rt.update(|s, tx| {
+        s.open_master_chatbox();
+        s.master.input = crate::composer_md::new_edit("@Master");
+        s.master_input_changed(tx);
+    });
+    settle_frames(&mut rt, 2);
+
+    let ids: Vec<String> = rt
+        .state
+        .master_mention_candidates()
+        .into_iter()
+        .map(|t| t.id.clone())
+        .collect();
+    assert_eq!(ids, vec!["t-real-active".to_owned(), "t-real-settled".to_owned()]);
+    assert!(rt.find("master-mention/t-hq-bound").is_none());
+    assert!(rt.find("master-mention/t-old-master").is_none());
+    assert!(rt.find("master-mention/t-old-hq").is_none());
+    assert!(rt.find("master-mention/t-old-hub").is_none());
+    assert!(rt.find("master-mention-section-div/settled").is_some());
+    assert!(rt.find("master-mention-state/t-real-settled").is_some());
+    assert!(rt.find("master-mention-state/t-real-active").is_none());
+    assert!(rt.duplicate_keys().is_empty());
+
+    // Searching `@HQ` or `@Hub` must also exclude bound and prior unbound scratch threads.
+    for query in ["@HQ", "@Hub"] {
+        rt.update(|s, tx| {
+            s.master.input = crate::composer_md::new_edit(query);
+            s.master_input_changed(tx);
+        });
+        assert!(
+            rt.state
+                .master_mention_candidates()
+                .iter()
+                .all(|t| !matches!(
+                    t.id.as_str(),
+                    "t-hq-bound" | "t-old-hq" | "t-old-hub" | "t-old-master"
+                ))
+        );
+    }
+}
+
 fn real_main_runtime(state: AppState, w: f32, h: f32) -> Runtime<AppState> {
     let mut rt = sized(state, w, h);
     rt.set_window_key(Some("main"));
@@ -353,12 +437,18 @@ fn open_as_main_from_real_main_window_never_closes_app() {
     rt.pointer_up(ox, oy);
     settle_frames(&mut rt, 2);
 
+    let before_sel = rt.state.selected_thread.clone();
     assert_eq!(
         rt.take_shell_request(),
         None,
         "Open as main thread from the main window must NEVER close the app"
     );
-    assert_eq!(rt.state.selected_thread.as_deref(), Some("t-master"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_master_page_active());
+    assert_eq!(
+        rt.state.selected_thread, before_sel,
+        "Opening Master Control Center preserves selected_thread for exact Back navigation"
+    );
     assert!(!rt.state.master.open);
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.duplicate_keys().is_empty());
@@ -565,10 +655,11 @@ fn docking_popout_and_switching_threads_keep_master_subscribed() {
 
     pop.update(|s, tx| s.dock_master_from_popout(tx));
     assert_eq!(pop.take_shell_request(), Some(rune::Shell::Close));
-    assert_eq!(pop.state.pending_focus_key.as_deref(), Some(MASTER_INPUT_KEY));
+    assert_eq!(pop.state.active_tab, WorkspaceTab::Master);
+    assert!(pop.state.is_master_page_active());
     assert!(pop.state.master.pending_scroll_bottom);
 
-    // Simulating the popout's `on_close` hook must NOT unsubscribe Master while chatbox is open.
+    // Simulating the popout's `on_close` hook must NOT unsubscribe Master while Master page is open.
     pop.update(|s, tx| s.handle_popout_closed(tx));
     let mut subbed = false;
     let mut unsubbed = false;
@@ -584,8 +675,11 @@ fn docking_popout_and_switching_threads_keep_master_subscribed() {
     assert!(subbed, "Docking must subscribe Master");
     assert!(!unsubbed, "Popout close after docking must not unsubscribe Master");
 
-    // Switching foreground threads while chatbox is open keeps Master subscribed.
-    pop.update(|s, _| s.select_thread(other));
+    // Switching foreground threads while companion chatbox is open keeps Master subscribed.
+    pop.update(|s, _| {
+        s.open_master_chatbox();
+        s.select_thread(other);
+    });
     let mut resubbed = false;
     while let Ok(cmd) = rx.try_recv() {
         if matches!(cmd, ClientCommand::SubscribeSideThread { ref thread_id, .. } if thread_id == "t-m") {

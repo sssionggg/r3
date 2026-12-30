@@ -1225,18 +1225,43 @@ pub(super) fn render_message_markdown(
     stack
 }
 
+/// Computes an aspect-ratio-preserving preview tile size for a sent message image attachment so
+/// wide UI screenshots stay legible instead of being center-cropped to a fixed box.
+pub(crate) fn message_image_tile_size(natural: Option<[u32; 2]>) -> (f32, f32) {
+    const MAX_W: f32 = 280.0;
+    const MAX_H: f32 = 156.0;
+    const MIN_W: f32 = 76.0;
+    const MIN_H: f32 = 56.0;
+    const FALLBACK: (f32, f32) = (168.0, 108.0);
+
+    let Some([nw, nh]) = natural else {
+        return FALLBACK;
+    };
+    if nw == 0 || nh == 0 {
+        return FALLBACK;
+    }
+    let aspect = nw as f32 / nh as f32;
+    let (w, h) = if aspect >= MAX_W / MAX_H {
+        (MAX_W, (MAX_W / aspect).clamp(MIN_H, MAX_H))
+    } else {
+        ((MAX_H * aspect).clamp(MIN_W, MAX_W), MAX_H)
+    };
+    (w.round(), h.round())
+}
+
 pub(super) fn render_message_attachment_chip(s: &AppState, att: &ChatAttachmentSummary, k: &Kit) -> El {
     let c = &k.c;
     if att.is_image()
         && let Some(img) = s.attachment_previews.get(&att.id)
     {
+        let (tile_w, tile_h) = message_image_tile_size(img.size());
         return super::items::lightbox_image_tile(
             format!("msg-att/{}", att.id),
             att.id.clone(),
             att.name.clone(),
             img,
-            144.0,
-            96.0,
+            tile_w,
+            tile_h,
             k,
         );
     }
