@@ -342,7 +342,9 @@ fn assistant_message_meta(
     can_side_chat: bool,
     is_hovered: bool,
     copied: bool,
-    inline: bool,
+    full_footer: bool,
+    is_reply: bool,
+    show_labels: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -353,8 +355,10 @@ fn assistant_message_meta(
             .label(aria)
             .cursor(Cursor::Pointer)
             .hover_fill(c.layer_02);
-        if inline {
+        if full_footer && show_labels {
             base.h(20.0).px(pad_x).gap(gap).radius(5.0).center_y()
+        } else if full_footer {
+            base.size(20.0, 20.0).radius(5.0).center()
         } else {
             base.size(18.0, 18.0).radius(4.0).center()
         }
@@ -366,18 +370,13 @@ fn assistant_message_meta(
     let side_id = id.to_owned();
     let side_owner = owner;
 
-    let mut bar = row().key(format!("asst-meta/{id}")).h(22.0).center_y();
-    bar = if inline {
-        bar.gap(10.0)
-            .opacity(if is_hovered || copied { 1.0 } else { 0.0 })
-    } else {
-        bar.pin(None, Some(0.0), Some(4.0), None)
-            .px(7.0)
-            .gap(8.0)
-            .radius(6.0)
-            .fill(c.layer_01.alpha(0.95))
-            .border(1.0, c.border_weak)
-    };
+    let mut bar = row()
+        .key(format!("asst-meta/{id}"))
+        .min_w(0.0)
+        .h(if full_footer { 22.0 } else { 18.0 })
+        .gap(if show_labels { 10.0 } else { 8.0 })
+        .center_y()
+        .opacity(if is_hovered || copied { 1.0 } else { 0.0 });
     if !clock_time.is_empty() {
         bar = bar.child(text(clock_time).font(k.ty.small).color(c.text_faint));
     }
@@ -385,7 +384,7 @@ fn assistant_message_meta(
         .child(
             action_btn(
                 format!("asst-copy/{id}"),
-                if inline { "Copy reply" } else { "Copy commentary" },
+                if is_reply { "Copy reply" } else { "Copy commentary" },
                 4.0,
                 4.0,
             )
@@ -399,7 +398,7 @@ fn assistant_message_meta(
             .child(
                 icon(
                     if copied { &ICON_CHECK } else { &ICON_COPY },
-                    if inline { 11.5 } else { 11.0 },
+                    if full_footer { 11.5 } else { 11.0 },
                 )
                 .color(if copied { c.success.fg } else { c.text_faint }),
             ),
@@ -414,8 +413,10 @@ fn assistant_message_meta(
                         cite_assistant_reply(s, quote_owner.as_deref(), &effective_msg_id, &body, tx);
                     }
                 })
-                .child(icon(&ICON_QUOTE, if inline { 11.0 } else { 10.5 }).color(c.text_faint))
-                .children(inline.then(|| text("Cite").font(k.ty.small).color(c.text_faint))),
+                .child(
+                    icon(&ICON_QUOTE, if full_footer { 11.0 } else { 10.5 }).color(c.text_faint),
+                )
+                .children(show_labels.then(|| text("Cite").font(k.ty.small).color(c.text_faint))),
         )
         .children(can_side_chat.then(|| {
             action_btn(format!("asst-side/{id}"), "Ask in side chat", 5.0, 4.5)
@@ -427,8 +428,12 @@ fn assistant_message_meta(
                         s.ask_quote_in_side_chat(&body);
                     }
                 })
-                .child(icon(&ICON_COMPOSE, if inline { 11.0 } else { 10.5 }).color(c.text_faint))
-                .children(inline.then(|| text("Side chat").font(k.ty.small).color(c.text_faint)))
+                .child(
+                    icon(&ICON_COMPOSE, if full_footer { 11.0 } else { 10.5 }).color(c.text_faint),
+                )
+                .children(
+                    show_labels.then(|| text("Side chat").font(k.ty.small).color(c.text_faint)),
+                )
         }));
     bar
 }
@@ -1171,7 +1176,19 @@ pub(super) fn render_timeline_item_content(
 
             let bubble_max_w = if is_card { 540.0 } else { 580.0 };
             let bubble_px = if is_card { 12.0 } else { 15.0 };
-            let bubble_md_w = (feed.width.min(bubble_max_w) - 2.0 * bubble_px).max(160.0);
+            let meta_scale = (k.ty.small.size / 11.5).max(1.0);
+            let side_meta_w = if clock_time.is_empty() {
+                34.0
+            } else {
+                94.0 * meta_scale
+            };
+            let meta_beside = feed.width >= side_meta_w + 260.0;
+            let bubble_avail_w = if meta_beside {
+                (feed.width - side_meta_w - 4.0).max(0.0).min(bubble_max_w)
+            } else {
+                feed.width.min(bubble_max_w)
+            };
+            let bubble_md_w = (bubble_avail_w - 2.0 * bubble_px).max(140.0);
 
             let mut stack = col().shrink().min_w(0.0).items_end().gap(6.0);
             if is_steered {
@@ -1229,6 +1246,7 @@ pub(super) fn render_timeline_item_content(
                 .px(4.0)
                 .gap(8.0)
                 .center_y()
+                .shrink_by(0.0)
                 .opacity(if is_hovered || copied { 1.0 } else { 0.0 });
             if !clock_time.is_empty() {
                 meta_row = meta_row.child(text(clock_time).font(k.ty.small).color(c.text_faint));
@@ -1325,9 +1343,14 @@ pub(super) fn render_timeline_item_content(
                         }
                     }
                 }
-                // Beside the bubble, so the hidden footer leaves no empty line under it.
-                let beside = row().shrink().min_w(0.0).gap(4.0).items_end();
-                stack = stack.child(beside.child(meta_row).child(bubble));
+                if meta_beside {
+                    // Beside the bubble, so the hidden footer leaves no empty line under it.
+                    let beside = row().shrink().min_w(0.0).gap(4.0).items_end();
+                    stack = stack.child(beside.child(meta_row).child(bubble));
+                } else {
+                    // Narrow panes stack the hover footer cleanly below the bubble so the text keeps full width.
+                    stack = stack.child(bubble).child(meta_row);
+                }
             } else {
                 stack = stack.child(meta_row);
             }
@@ -1364,8 +1387,11 @@ pub(super) fn render_timeline_item_content(
                 (feed.width - 8.0).max(160.0),
                 k,
             );
-            // The footer is blank until hovered; compact chat floats it over the reply instead.
-            let show_inline_footer = show_inline_footer && !s.persisted.compact_chat;
+            // The footer always sits in its own non-overlapping row below the reply (full height
+            // for comfortable final replies, compact height for compact chat or intermediate
+            // commentary) so hovering never covers text and never shifts layout.
+            let full_footer = show_inline_footer && !s.persisted.compact_chat;
+            let has_meta = !*streaming && !body.trim().is_empty();
             let is_hovered = s.hovered_timeline_item.as_deref() == Some(id.as_str());
             let copied = s.copied_message_id.as_deref() == Some(id.as_str());
             let clock_time = format_message_clock_time(timestamp);
@@ -1379,14 +1405,24 @@ pub(super) fn render_timeline_item_content(
             let sel_item_id = id.clone();
             // A side chat branches off the main thread, so only that thread's replies start one.
             let can_side_chat = owner.is_some() && owner == s.selected_thread;
+            let label_scale = (k.ty.small.size / 11.5).max(1.0);
+            let labels_min_w = if can_side_chat { 250.0 } else { 160.0 } * label_scale;
+            let show_labels = full_footer && (feed.width - 8.0) >= labels_min_w;
             let quote_owner = owner.clone();
             let mut block = track_timeline_hover(
                 col()
                     .key(format!("item/{id}"))
                     .w_full()
                     .px(4.0)
-                    .gap(if show_inline_footer { 6.0 } else { 0.0 })
-                    .py(2.0)
+                    .gap(if !has_meta {
+                        0.0
+                    } else if full_footer {
+                        6.0
+                    } else {
+                        2.0
+                    })
+                    .pt(2.0)
+                    .pb(if has_meta && !full_footer { 0.0 } else { 2.0 })
                     .selection_group(true)
                     .on_selection_change(move |s: &mut AppState, change, _| {
                         let Some(thread_id) = quote_owner.as_deref() else {
@@ -1448,8 +1484,7 @@ pub(super) fn render_timeline_item_content(
             )
             .child(md);
 
-            if !*streaming && !body.trim().is_empty() && (show_inline_footer || is_hovered || copied)
-            {
+            if has_meta {
                 block = block.child(assistant_message_meta(
                     id,
                     effective_msg_id,
@@ -1458,7 +1493,9 @@ pub(super) fn render_timeline_item_content(
                     can_side_chat,
                     is_hovered,
                     copied,
+                    full_footer,
                     show_inline_footer,
+                    show_labels,
                     k,
                 ));
             }
@@ -3653,6 +3690,16 @@ pub(super) fn render_working_turn_header(
         .child(h_hairline(k))
 }
 
+/// Whether `slice[idx]` is the final assistant reply of its turn (allowing trailing
+/// turn-end `Checkpoint` metadata before the next user message or end of slice).
+pub(super) fn is_turn_final_assistant(slice: &[TimelineItem], idx: usize) -> bool {
+    matches!(slice.get(idx), Some(TimelineItem::AssistantMessage { .. }))
+        && slice[idx + 1..]
+            .iter()
+            .take_while(|it| !matches!(it, TimelineItem::UserMessage { .. }))
+            .all(|it| matches!(it, TimelineItem::Checkpoint { .. }))
+}
+
 pub(super) fn append_completed_timeline_slice(
     mut container: El,
     s: &AppState,
@@ -3678,8 +3725,7 @@ pub(super) fn append_completed_timeline_slice(
                 container.child(render_subagent_group(s, feed.thread, &slice[start..idx], k));
         } else {
             let show_footer = !matches!(slice[idx], TimelineItem::AssistantMessage { .. })
-                || idx + 1 >= slice.len()
-                || matches!(slice[idx + 1], TimelineItem::UserMessage { .. });
+                || is_turn_final_assistant(slice, idx);
             container = container.child(render_timeline_item_with_footer(
                 s,
                 feed,

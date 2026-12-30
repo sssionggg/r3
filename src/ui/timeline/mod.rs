@@ -1060,7 +1060,7 @@ fn append_completed_timeline_slice_inner(
                 container.child(render_subagent_group(s, feed.thread, &slice[start..idx], k));
         } else {
             let show_footer = !matches!(slice[idx], TimelineItem::AssistantMessage { .. })
-                || idx + 1 >= slice.len();
+                || is_turn_final_assistant(slice, idx);
             container = container.child(render_timeline_item_with_footer(
                 s,
                 feed,
@@ -1188,7 +1188,7 @@ fn append_active_timeline_slice(
         } else {
             flush_work(&mut container, &mut work_block);
             let show_footer = !matches!(active_slice[aidx], TimelineItem::AssistantMessage { .. })
-                || (aidx + 1 >= active_slice.len() && !needs_thinking_footer);
+                || (is_turn_final_assistant(active_slice, aidx) && !needs_thinking_footer);
             container = container.child(render_timeline_item_with_footer(
                 s,
                 feed,
