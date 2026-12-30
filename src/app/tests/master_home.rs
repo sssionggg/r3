@@ -5877,3 +5877,307 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    // Two-line Decide row (like a PR changes-requested card with hover dock + Open #4082 CTA).
+    let mut decide_thr = test_thread("t-decide", "proj-t3code", "Routing losses and hop limits");
+    decide_thr.branch = Some("fix/hop-limits".to_owned().into());
+    decide_thr.latest_run_completed_at = Some("2026-12-30T18:50:00Z".to_owned().into());
+    decide_thr
+        .pull_requests
+        .push(crate::protocol::ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/router-api".to_owned(),
+            number: 4082,
+            url: "https://github.com/acme/router-api/pull/4082".to_owned(),
+            ..Default::default()
+        });
+    state.threads.push(decide_thr);
+    state.timelines.insert(
+        "t-decide".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-dec-1".to_owned(),
+            message_id: "a-dec-1".to_owned(),
+            text: "Addressed the review feedback on acme/router-api#4082, pushed af01d1c13."
+                .to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T18:50:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/router-api".to_owned(),
+        number: 4082,
+        title: "Routing losses and hop limits".to_owned(),
+        url: "https://github.com/acme/router-api/pull/4082".to_owned(),
+        state: "open".to_owned(),
+        is_draft: false,
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        ..Default::default()
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-decide-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-decide".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/router-api".to_owned(),
+            number: 4082,
+            change: PrFlipKind::ChangesRequested,
+        },
+        happened_ms: now_ms - 4 * 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // Single-line Read + Running row (like a live row with Running badge + age on Line 1).
+    let mut read_thr = test_thread("t-read", "proj-t3code", "New thread feed visibility");
+    read_thr.status = "running".to_owned();
+    read_thr.active_run_id = Some("run-read".to_owned().into());
+    read_thr.latest_run_started_at = Some("2026-12-30T18:55:00Z".to_owned().into());
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:45:00Z".to_owned().into());
+    read_thr.last_visited_at = Some("2026-12-30T18:56:00Z".to_owned().into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-fin".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read-0".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 5 * 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+    assert!(
+        rt.find("master-row-l2/env-home/t-read").is_none(),
+        "read row should render as a 1-line row"
+    );
+
+    let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    };
+
+    // Hover the 2-line Decide row so the hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
+    let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
+    rt.pointer_move(hit[0] + hit[2] * 0.5, hit[1] + hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-row-dock/env-home/t-decide").is_some(),
+        "hovering row must reveal action dock"
+    );
+
+    let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
+    let l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
+    let l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
+    let peek_l1 = rect_of(&rt, "master-row-peek/env-home/t-decide");
+    let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
+    let takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
+    let dock = rect_of(&rt, "master-row-dock/env-home/t-decide");
+    let cta = rect_of(&rt, "master-row-cta/env-home/t-decide");
+    let gap_y = (l1[1] + l1[3] + l2[1]) * 0.5;
+    assert!(
+        l2[1] > l1[1] + l1[3],
+        "expected vertical gap between line 1 ({l1:?}) and line 2 ({l2:?})"
+    );
+
+    // Every non-button region inside `master-row-hit` must show Pointer cursor and peek the thread.
+    let probe_points: [(&str, f32, f32); 10] = [
+        ("top padding", hit[0] + 40.0, hit[1] + 2.0),
+        ("bottom padding", hit[0] + 40.0, hit[1] + hit[3] - 2.0),
+        ("left stripe", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
+        ("2px gap between line 1 and line 2", hit[0] + 120.0, gap_y),
+        (
+            "line 2 left indent under status dot",
+            l1[0] + 4.0,
+            l2[1] + l2[3] * 0.5,
+        ),
+        (
+            "line 1 gap between title and metadata",
+            (peek_l1[0] + peek_l1[2] + meta[0]) * 0.5,
+            l1[1] + l1[3] * 0.5,
+        ),
+        (
+            "line 1 age / right edge",
+            hit[0] + hit[2] - 4.0,
+            l1[1] + l1[3] * 0.5,
+        ),
+        (
+            "line 2 gap between takeaway and action dock",
+            (takeaway[0] + takeaway[2] + dock[0]) * 0.5,
+            l2[1] + l2[3] * 0.5,
+        ),
+        (
+            "line 2 gap between action dock and CTA",
+            (dock[0] + dock[2] + cta[0]) * 0.5,
+            l2[1] + l2[3] * 0.5,
+        ),
+        (
+            "line 2 right padding",
+            hit[0] + hit[2] - 2.0,
+            l2[1] + l2[3] * 0.5,
+        ),
+    ];
+
+    for (label, x, y) in probe_points {
+        rt.pointer_move(x, y);
+        settle_frames(&mut rt, 1);
+        assert_eq!(
+            rt.cursor(),
+            rune::Cursor::Pointer,
+            "cursor at {label} ({x}, {y}) must be Pointer"
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.master_top_sheet_thread(),
+            Some(("env-home", "t-decide")),
+            "clicking {label} ({x}, {y}) must peek the thread"
+        );
+        rt.state.close_all_master_sheets();
+        settle_frames(&mut rt, 2);
+    }
+
+    // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left stripe,
+    // Running badge, and age text on the right.
+    let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
+    let read_meta = rect_of(&rt, "master-row-meta/env-home/t-read");
+    for (label, x, y) in [
+        ("1-line top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
+        (
+            "1-line bottom padding",
+            read_hit[0] + 40.0,
+            read_hit[1] + read_hit[3] - 1.5,
+        ),
+        (
+            "1-line left stripe",
+            read_hit[0] + 1.5,
+            read_hit[1] + read_hit[3] * 0.5,
+        ),
+        (
+            "1-line Running pill / metadata",
+            read_meta[0] + 12.0,
+            read_meta[1] + read_meta[3] * 0.5,
+        ),
+        (
+            "1-line age / right padding",
+            read_hit[0] + read_hit[2] - 3.0,
+            read_hit[1] + read_hit[3] * 0.5,
+        ),
+    ] {
+        rt.pointer_move(x, y);
+        settle_frames(&mut rt, 1);
+        assert_eq!(
+            rt.cursor(),
+            rune::Cursor::Pointer,
+            "cursor at {label} ({x}, {y}) must be Pointer"
+        );
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle_frames(&mut rt, 2);
+        assert_eq!(
+            rt.state.master_top_sheet_thread(),
+            Some(("env-home", "t-read")),
+            "clicking {label} ({x}, {y}) must peek the 1-line thread"
+        );
+        rt.state.close_all_master_sheets();
+        settle_frames(&mut rt, 2);
+    }
+
+    // Interactive child controls on the row must still take priority and NOT also peek the thread.
+    rt.click("master-row-pr/env-home/t-decide/4082");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/router-api#4082")),
+        "clicking PR pill must open PR sheet instead of peeking the thread"
+    );
+    assert_eq!(rt.state.master_top_sheet_thread(), None);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 2);
+
+    rt.click("master-row-cta/env-home/t-decide");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/router-api#4082")),
+        "clicking Open #4082 CTA must open PR sheet instead of peeking the thread"
+    );
+    assert_eq!(rt.state.master_top_sheet_thread(), None);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 2);
+
+    // Re-hover `t-decide` so the hover dock is visible, then click Reply, Ask Hub, and Hide.
+    let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
+    rt.pointer_move(hit[0] + 40.0, hit[1] + 10.0);
+    settle_frames(&mut rt, 2);
+
+    rt.click("master-row-reply/env-home/t-decide");
+    settle_frames(&mut rt, 2);
+    assert!(
+        matches!(
+            rt.state.master_feed.composer_mode,
+            MasterComposerMode::ReplyThread(_)
+        ),
+        "clicking Reply must enter reply mode without peeking the thread"
+    );
+    assert_eq!(rt.state.master_top_sheet_thread(), None);
+    rt.state.reset_master_composer_mode();
+    settle_frames(&mut rt, 1);
+
+    rt.click("master-row-ask/env-home/t-decide");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        None,
+        "clicking Ask Hub must not peek the thread"
+    );
+
+    rt.click("master-row-hide/env-home/t-decide");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        None,
+        "clicking Hide (×) must dismiss the row without peeking the thread"
+    );
+    assert!(rt.find("master-row/env-home/t-decide").is_none());
+
+    // Hover the 1-line Read row and click Settle: must settle without peeking the thread.
+    let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
+    rt.pointer_move(read_hit[0] + 40.0, read_hit[1] + read_hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    rt.click("master-row-settle/env-home/t-read");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        None,
+        "clicking Settle on a 1-line row must not peek the thread"
+    );
+    assert!(rt.find("master-row/env-home/t-read").is_none());
+}

@@ -2030,24 +2030,15 @@ fn render_thread_row(
         Color::TRANSPARENT
     };
 
-    // Clickable Line 1 left: fixed-width gutter + title + muted repo + optional remote server pill.
-    let p_env_l1 = env_id.clone();
-    let p_tid_l1 = thread_id.clone();
+    // Line 1 left: fixed-width gutter + title + muted repo + optional remote server pill.
     let mut line1_left = row()
         .key(format!("master-row-peek/{env_id}/{thread_id}"))
-        .role("button")
-        .label(format!("Peek {title}"))
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .h(22.0)
         .gap(ROW_LEAD_GAP)
         .center_y()
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-            s.master_peek_thread(p_env_l1.clone(), p_tid_l1.clone());
-            s.focus_active_master_composer_in_window(tx);
-        })
         .child(lead_indicator)
         .child(
             text(title.clone())
@@ -2327,8 +2318,6 @@ fn render_thread_row(
             && s.master_feed
                 .prefetch_in_flight
                 .contains(&(env_id.clone(), thread_id.clone()));
-        let p_env_l2 = env_id.clone();
-        let p_tid_l2 = thread_id.clone();
         let cta: Option<El> = match row_data.decide_reason {
             Some(HqDecideReason::PlanReady) if thr.is_some_and(ThreadShell::has_actionable_plan) => {
                 let i_env = env_id.clone();
@@ -2404,11 +2393,6 @@ fn render_thread_row(
                         .min_w(0.0)
                         .h(22.0)
                         .center_y()
-                        .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.master_peek_thread(p_env_l2.clone(), p_tid_l2.clone());
-                            s.focus_active_master_composer_in_window(tx);
-                        })
                         .child(
                             text(display_takeaway)
                                 .grow(1.0)
@@ -2428,13 +2412,18 @@ fn render_thread_row(
         )
     };
 
+    let p_env_row = env_id.clone();
+    let p_tid_row = thread_id.clone();
     let h_env = env_id.clone();
     let h_tid = thread_id.clone();
     let inner = row()
         .key(format!("master-row-hit/{env_id}/{thread_id}"))
+        .role("button")
+        .label(format!("Peek {title}"))
         .w_full()
         .items_stretch()
         .radius(k.radius.sm)
+        .cursor(Cursor::Pointer)
         .fill(row_fill)
         .hover_fill(if peeked || focused {
             c.layer_02
@@ -2452,6 +2441,10 @@ fn render_thread_row(
             {
                 s.set_master_hovered_row(None);
             }
+        })
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.master_peek_thread(p_env_row.clone(), p_tid_row.clone());
+            s.focus_active_master_composer_in_window(tx);
         })
         .child(
             el().w(2.5)
