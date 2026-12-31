@@ -3437,25 +3437,38 @@ impl AppState {
     }
 
     /// Marks a thread on another server as visited so peeking it from HQ immediately demotes it
-    /// to read and syncs the visit timestamp to that server.
+    /// to read and syncs the visit timestamp to that server (covering any pending Hub alert).
     pub fn mark_thread_visited_elsewhere(&mut self, server_id: &str, thread_id: &str) {
+        let min_seen_ms = self.latest_hub_decide_event_ms(server_id, thread_id);
         let now_ms = self.adjusted_epoch_ms();
         let wall_now_ms = crate::protocol::epoch_ms_now();
         let Some(server) = self.other_servers.get_mut(server_id) else {
             return;
         };
         let tracks_visits = server.tracks_visits();
+        let remote_now_ms =
+            wall_now_ms.saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
         let Some(thread) = server.threads.iter_mut().find(|t| t.id == thread_id) else {
             return;
         };
         let finished_ms = thread
-            .latest_run_completed_at
-            .as_deref()
+            .latest_result_completed_at()
+            .or(thread.latest_run_completed_at.as_deref())
             .and_then(crate::protocol::parse_iso8601_utc_ms)
             .unwrap_or(0);
         let woke_ms = thread.snooze_woke_at_ms(wall_now_ms).unwrap_or(0);
-        let at =
-            crate::protocol::iso8601_utc_from_epoch_ms(now_ms.max(finished_ms).max(woke_ms));
+        let prev_ms = thread
+            .last_visited_at
+            .as_deref()
+            .and_then(crate::protocol::parse_iso8601_utc_ms)
+            .unwrap_or(0);
+        let at_ms = now_ms
+            .max(remote_now_ms)
+            .max(finished_ms)
+            .max(woke_ms)
+            .max(min_seen_ms.unwrap_or(0))
+            .max(prev_ms);
+        let at = crate::protocol::iso8601_utc_from_epoch_ms(at_ms);
         thread.last_visited_at = Some(Box::<str>::from(at.as_str()));
         if server.can_organize()
             && let Some(bridge) = &server.bridge

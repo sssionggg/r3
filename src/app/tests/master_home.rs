@@ -6287,8 +6287,14 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             Some(("env-home", "t-decide")),
             "clicking {label} ({x}, {y}) must peek the thread"
         );
-        // The stream glides back from beside the sheet.
+        // The stream glides back from beside the sheet; reset unread visit so the unread
+        // Decide row's CTA stays mounted at the probed coordinates for the remaining probes.
         rt.state.close_all_master_sheets();
+        if let Some(t) = rt.state.thread_by_id_mut("t-decide") {
+            t.last_visited_at = None;
+        }
+        rt.state.persisted.queued_thread_changes.clear();
+        rt.state.master_feed.bump();
         settle_frames(&mut rt, 30);
     }
 
@@ -6355,6 +6361,12 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     );
     assert_eq!(rt.state.master_top_sheet_thread(), None);
     rt.state.close_all_master_sheets();
+    // Opening the PR pill marked `t-decide` read; restore unread to also verify the Open CTA button.
+    if let Some(t) = rt.state.thread_by_id_mut("t-decide") {
+        t.last_visited_at = None;
+    }
+    rt.state.persisted.queued_thread_changes.clear();
+    rt.state.master_feed.bump();
     settle_frames(&mut rt, 2);
 
     rt.click("master-row-cta/env-home/t-decide");
@@ -6367,6 +6379,10 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     assert_eq!(rt.state.master_top_sheet_thread(), None);
     rt.state.close_all_master_sheets();
     settle_frames(&mut rt, 2);
+    assert!(
+        rt.find("master-row-cta/env-home/t-decide").is_none(),
+        "opening Open #4082 CTA must mark the Decide row read and hide the CTA"
+    );
 
     // Re-hover `t-decide` so the hover dock is visible, then click Reply, Ask Hub, and Hide.
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
@@ -9906,4 +9922,437 @@ fn hub_docked_and_narrow_rows_never_overflow_card_or_bleed_under_scrollbar() {
         &format!("master-custom-hit/{custom_id}"),
         "min-docked 320pt custom hover",
     );
+}
+
+#[test]
+fn hub_decide_rows_mark_read_on_view_keep_pills_and_clear_read_protection() {
+    use crate::client::ClientCommand;
+    use crate::hub_events::{CustomEventInput, CustomEventLevel};
+    use crate::protocol::{
+        PullRequestEntry, ThreadChange, ThreadPullRequestLink, TimelineItem, epoch_ms_now,
+        iso8601_utc_from_epoch_ms,
+    };
+
+    let has_unread_dot_pip = |rt: &Runtime<AppState>, gutter_key: &str| -> bool {
+        let gutter = info(rt, gutter_key).rect;
+        rt.elements().into_iter().any(|e| {
+            e.key.as_deref() != Some(gutter_key)
+                && e.rect[0] >= gutter[0] - 0.5
+                && e.rect[0] + e.rect[2] <= gutter[0] + gutter[2] + 0.5
+                && e.rect[1] >= gutter[1] - 0.5
+                && e.rect[1] + e.rect[3] <= gutter[1] + gutter[3] + 0.5
+                && (4.0..=8.0).contains(&e.rect[2])
+                && (4.0..=8.0).contains(&e.rect[3])
+        })
+    };
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.threads.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Thread with PR #4087 (changes requested) and PR #4082 (ready).
+    let mut t_pr = test_thread("t-pr", "proj-core", "Order router refactor");
+    t_pr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 3_600_000).into());
+    t_pr.pull_requests = vec![
+        ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 4087,
+            url: "https://github.com/acme/orders-core-rs/pull/4087".to_owned(),
+            ..Default::default()
+        },
+        ThreadPullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 4082,
+            url: "https://github.com/acme/orders-core-rs/pull/4082".to_owned(),
+            ..Default::default()
+        },
+    ];
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 4087,
+        title: "Fix hop rounding".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/4087".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 4082,
+        title: "Add route cache".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/4082".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("approved".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    state.timelines.insert(
+        "t-pr".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-pr".to_owned(),
+            message_id: "a-pr".to_owned(),
+            text: "Updated router math and pushed PR #4087.".to_owned(),
+            streaming: false,
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 3_600_000),
+            meta: None,
+        }],
+    );
+
+    // 2. Ordinary unread thread to test scoped `Clear read` leaves viewed Decide rows alone.
+    let mut t_plain = test_thread("t-plain", "proj-core", "Clean up logs");
+    t_plain.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_800_000).into());
+
+    // 3. Previously visited thread that later failed (needs_attention -> Failed Decide).
+    let mut t_fail = test_thread("t-fail", "proj-core", "Nightly indexer");
+    t_fail.status = "failed".to_owned();
+    t_fail.last_error = Some("OOM killed".into());
+    t_fail.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 7_200_000).into());
+    t_fail.updated_at = iso8601_utc_from_epoch_ms(now_ms - 900_000);
+
+    // 4. Thread with actionable plan ready.
+    let mut t_plan = test_thread("t-plan", "proj-core", "Shard snapshot storage");
+    t_plan.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 600_000).into());
+    t_plan.has_actionable_proposed_plan = Some(true);
+
+    state.threads.extend([t_pr, t_plain, t_fail, t_plan]);
+
+    // 5. Remote pooled server Decide thread.
+    let (remote_bridge, remote_rx) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-vps".to_owned(), "VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.auth.authenticated = true;
+    remote.auth.scopes = Some(vec!["orchestration:operate".to_owned()]);
+    remote.bridge = Some(remote_bridge);
+    let mut r_pr = test_thread("r-pr", "proj-rem", "Remote PR changes");
+    r_pr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 1_200_000).into());
+    r_pr.pull_requests = vec![ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/remote-svc".to_owned(),
+        number: 99,
+        url: "https://github.com/acme/remote-svc/pull/99".to_owned(),
+        ..Default::default()
+    }];
+    remote.live.pull_requests.push(PullRequestEntry {
+        repository: "acme/remote-svc".to_owned(),
+        number: 99,
+        title: "Remote fix".to_owned(),
+        url: "https://github.com/acme/remote-svc/pull/99".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        mergeability: "mergeable".to_owned(),
+        ..Default::default()
+    });
+    remote.threads.push(r_pr);
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-vps".to_owned(),
+        label: "VPS".to_owned(),
+        base_url: "http://env-vps.example.test".to_owned(),
+        bearer_token: "token-vps".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    state.master_feed.entries.extend([
+        MasterFeedEntry {
+            id: "ev-pr-4087".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/orders-core-rs".to_owned(),
+                number: 4087,
+                change: PrFlipKind::ChangesRequested,
+            },
+            happened_ms: now_ms - 3_500_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-plain".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-plain".to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some("run-plain".to_owned()),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - 1_800_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-fail".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-fail".to_owned(),
+            kind: MasterFeedKind::Failed {
+                run_id: Some("run-fail".to_owned()),
+            },
+            happened_ms: now_ms - 900_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-plan".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-plan".to_owned(),
+            kind: MasterFeedKind::PlanReady {
+                run_id: Some("run-plan".to_owned()),
+            },
+            happened_ms: now_ms - 600_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+        MasterFeedEntry {
+            id: "ev-rem-99".to_owned(),
+            env_id: "env-vps".to_owned(),
+            thread_id: "r-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/remote-svc".to_owned(),
+                number: 99,
+                change: PrFlipKind::ChangesRequested,
+            },
+            happened_ms: now_ms - 1_100_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+    ]);
+
+    // 6. Custom Decide event in `Needs you`.
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("gh:decide-501".to_owned()),
+            level: CustomEventLevel::Decide,
+            source: Some("github".to_owned()),
+            title: Some("PR #501: CI failed".to_owned()),
+            summary: Some("clippy failed on linux".to_owned()),
+            badge: Some("CI failed".to_owned()),
+            repo: Some("acme/orders-core-rs".to_owned()),
+            pr: Some(501),
+            happened_ms: Some(now_ms - 300_000),
+            ..Default::default()
+        }],
+        None,
+    );
+    let custom_decide_id = event_id(&state, "gh:decide-501");
+
+    state.switch_tab(WorkspaceTab::Master);
+    let mut rt = sized(state, 1440.0, 900.0);
+
+    // Before viewing: all Decide rows show unread dots and CTAs.
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-fail"));
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-plan"));
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-vps/r-pr"));
+    assert!(has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_some());
+    assert_eq!(rt.state.master_feed.unread_decide_custom_count(), 1);
+    let needs_before = rt.state.hub_needs_count();
+
+    // Peek `t-pr`: immediately marks it read while peeked AND after closing the sheet,
+    // clearing the dot and Open #4087 CTA while keeping the calmed preview subline, PR pills & Clear-read protection.
+    rt.click("master-row-hit/env-home/t-pr");
+    settle_frames(&mut rt, 30);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
+    assert!(!has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_none());
+    assert!(rt.find("master-row-takeaway/env-home/t-pr").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
+
+    // Even in the narrow docked stream beside the open sheet, an unread Decide row (`r-pr`)
+    // must keep Line 1 left clean of Line 1 metadata and Line 2 preview clear of its `Open #99` CTA.
+    let rem_peek = info(&rt, "master-row-peek/env-vps/r-pr").rect;
+    let rem_meta = info(&rt, "master-row-meta/env-vps/r-pr").rect;
+    let rem_takeaway = info(&rt, "master-row-takeaway/env-vps/r-pr").rect;
+    let rem_cta = info(&rt, "master-row-cta/env-vps/r-pr").rect;
+    assert!(
+        rem_peek[0] + rem_peek[2] <= rem_meta[0] + 0.5,
+        "left region {rem_peek:?} must not overlap metadata {rem_meta:?} in docked view"
+    );
+    assert!(
+        rem_takeaway[0] + rem_takeaway[2] <= rem_cta[0] + 0.5,
+        "line 2 takeaway {rem_takeaway:?} must not overlap CTA {rem_cta:?} in docked view"
+    );
+
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    let pr_row = rt
+        .state
+        .project_hq_stream()
+        .bands
+        .into_iter()
+        .flat_map(|b| b.rows)
+        .find(|r| r.thread_id == "t-pr")
+        .expect("t-pr row");
+    assert_eq!(pr_row.level, HqRowLevel::Read);
+    assert_eq!(pr_row.decide_reason, Some(HqDecideReason::ChangesRequested));
+    assert!(
+        rt.find("master-clear-read/tail").is_none(),
+        "viewed Decide row must stay protected from Clear read"
+    );
+
+    // Peek `t-plain`, `t-fail`, and `t-plan`: all mark read visually, while `Clear read` only clears `t-plain`.
+    for tid in ["t-plain", "t-fail", "t-plan"] {
+        rt.click(&format!("master-row-hit/env-home/{tid}"));
+        settle_frames(&mut rt, 2);
+        rt.state.close_all_master_sheets();
+        settle_frames(&mut rt, 30);
+        assert!(
+            !has_unread_dot_pip(&rt, &format!("master-row-dot/env-home/{tid}")),
+            "{tid} must clear unread dot once viewed"
+        );
+    }
+    assert!(rt.find("master-row-cta/env-home/t-fail").is_none());
+    assert!(rt.find("master-event-impl/env-home/t-plan").is_none());
+    assert!(rt.find("master-clear-read/tail").is_some());
+    rt.click("master-clear-read/tail");
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row/env-home/t-plain").is_none());
+    assert!(
+        rt.find("master-row/env-home/t-pr").is_some()
+            && rt.find("master-row/env-home/t-fail").is_some()
+            && rt.find("master-row/env-home/t-plan").is_some(),
+        "Clear read must preserve viewed Decide rows (PR alert, Failed, Plan ready)"
+    );
+
+    // A brand-new PR alert after the last visit pops `t-pr` back to unread Decide with dot & Open CTA,
+    // and clicking `Open #4087` marks it read again without needing to peek the thread separately.
+    let later_ms = epoch_ms_now() + 5_000;
+    rt.update(|s, _| {
+        s.pull_requests
+            .iter_mut()
+            .find(|p| p.number == 4087)
+            .expect("PR #4087")
+            .checks_state = Some("failing".to_owned());
+        s.master_feed.entries.push(MasterFeedEntry {
+            id: "ev-pr-4087-ci".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/orders-core-rs".to_owned(),
+                number: 4087,
+                change: PrFlipKind::ChecksFailed,
+            },
+            happened_ms: later_ms,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+        s.master_feed.bump();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"));
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_some());
+
+    rt.click("master-row-cta/env-home/t-pr");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_top_sheet_pr(),
+        Some(("env-home", "acme/orders-core-rs#4087"))
+    );
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert!(
+        !has_unread_dot_pip(&rt, "master-row-dot/env-home/t-pr"),
+        "opening PR via Open #4087 CTA must clear the Decide unread dot"
+    );
+    assert!(rt.find("master-row-cta/env-home/t-pr").is_none());
+
+    // Remote pooled server Decide thread: clicking its PR pill marks it read and syncs Visit remotely.
+    rt.click("master-row-pr/env-vps/r-pr/99");
+    settle_frames(&mut rt, 2);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert!(!has_unread_dot_pip(&rt, "master-row-dot/env-vps/r-pr"));
+    assert!(rt.find("master-row-cta/env-vps/r-pr").is_none());
+    let sent_remote: Vec<ClientCommand> = remote_rx.try_iter().collect();
+    assert!(
+        sent_remote.iter().any(|c| matches!(
+            c,
+            ClientCommand::ChangeThread {
+                thread_id,
+                change: ThreadChange::Visit { .. },
+                ..
+            } if thread_id == "r-pr"
+        )),
+        "opening remote Decide PR pill must sync Visit to remote server"
+    );
+
+    // Custom Decide event in `Needs you`: clicking it clears its unread dot & CTA while keeping it
+    // in `Needs you` (and preserving `hub_needs_count()` and its PR pill) until resolved.
+    rt.click(&format!("master-custom-hit/{custom_decide_id}"));
+    settle_frames(&mut rt, 2);
+    rt.state.close_all_master_sheets();
+    settle_frames(&mut rt, 30);
+    assert_eq!(rt.state.master_feed.unread_decide_custom_count(), 1);
+    assert_eq!(rt.state.hub_needs_count(), needs_before);
+    assert!(rt.find(&format!("master-custom-row/{custom_decide_id}")).is_some());
+    assert!(!has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_none());
+    assert!(rt.find(&format!("master-custom-pr/{custom_decide_id}")).is_some());
+
+    // Re-pushing a Decide update on the same key resurfaces its unread dot & CTA.
+    rt.update(|s, _| {
+        s.push_hub_custom_events(
+            vec![CustomEventInput {
+                key: Some("gh:decide-501".to_owned()),
+                level: CustomEventLevel::Decide,
+                source: Some("github".to_owned()),
+                title: Some("PR #501: CI failed again".to_owned()),
+                summary: Some("tests failed on macos".to_owned()),
+                badge: Some("CI failed".to_owned()),
+                repo: Some("acme/orders-core-rs".to_owned()),
+                pr: Some(501),
+                happened_ms: Some(later_ms + 1_000),
+                ..Default::default()
+            }],
+            None,
+        );
+    });
+    settle_frames(&mut rt, 2);
+    assert!(has_unread_dot_pip(
+        &rt,
+        &format!("master-custom-dot/{custom_decide_id}")
+    ));
+    assert!(rt.find(&format!("master-custom-cta/{custom_decide_id}")).is_some());
+    assert!(rt.duplicate_keys().is_empty());
 }
