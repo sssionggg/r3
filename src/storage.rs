@@ -446,6 +446,10 @@ pub struct PersistedState {
     /// Last model + options selected by the user, reused as the default for new threads.
     #[serde(default)]
     pub last_model_selection: Option<ModelSelection>,
+    /// Last non-scratch project selected for new threads per server environment
+    /// (`environment_id` -> `project_id`).
+    #[serde(default)]
+    pub last_project_by_env: HashMap<String, String>,
     /// Sticky per-model (keyed by `"{instance_id}::{slug}"`) option overrides (e.g. Thinking Level:
     /// Extra, Reasoning Effort: xhigh, Fast Mode) so re-picking a model remembers its settings.
     #[serde(default)]
@@ -578,6 +582,7 @@ impl Default for PersistedState {
             recent_searches: Vec::new(),
             thread_last_visited_at: crate::tracked::TrackedMap::new(),
             last_model_selection: None,
+            last_project_by_env: HashMap::new(),
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
             keep_running_in_tray: false,
@@ -1890,6 +1895,7 @@ mod tests {
             recent_searches: vec!["backpressure".to_owned()],
             thread_last_visited_at: crate::tracked::TrackedMap::new(),
             last_model_selection: None,
+            last_project_by_env: HashMap::from([("env-1".to_owned(), "proj-r3".to_owned())]),
             sticky_model_options: HashMap::new(),
             quit_confirmation_mode: QuitConfirmationMode::Hold,
             keep_running_in_tray: false,
@@ -1957,6 +1963,10 @@ mod tests {
         assert!(!loaded.show_wake_recaps);
         assert_eq!(loaded.recap_wake_days["env-1"], "2026-12-22");
         assert_eq!(loaded.last_scripts["p-1"], "dev");
+        assert_eq!(
+            loaded.last_project_by_env.get("env-1").map(String::as_str),
+            Some("proj-r3")
+        );
         assert_eq!(loaded.hidden_servers, ["env-2"]);
         assert_eq!(loaded.opened_connect_servers["env-3"], "Studio");
         assert_eq!(loaded.last_active_epoch_secs, Some(1_797_897_600));

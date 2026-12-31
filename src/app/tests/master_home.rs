@@ -5861,9 +5861,15 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
     assert_eq!(req.runtime_mode, "approval-required");
     assert_eq!(req.model_selection.model, "gpt-6.3-astra");
 
-    // 6. Re-open popup, switch to remote environment via Env popover, and submit with Cmd+Enter.
+    // 6. Re-open popup: remembers `proj-beta` from the previous pick/launch, then switch to
+    //    remote environment via Env popover and submit with Cmd+Enter.
     command(&mut rt, 'n', false);
     assert!(rt.find("master-launch-popup").is_some());
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-beta".to_owned()),
+        "re-opening + New work must remember the last picked project"
+    );
     rt.click("master-launch-env");
     settle_frames(&mut rt, 2);
     assert!(
@@ -5921,6 +5927,157 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
     assert_eq!(rreq.worktree_base_ref.as_deref(), Some("develop"));
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_new_work_remembers_last_project_per_env_and_skips_scratch() {
+    use super::harness::command;
+    use rune::{Key, KeyEvent};
+
+    let (mut state, rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.label = "Mac Studio".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.scratch_workspace_root = Some("/tmp/scratch".to_owned());
+    state.projects = crate::tracked::TrackedVec::from(vec![
+        ProjectShell {
+            id: "proj-alpha".to_owned(),
+            title: "alpha-service".to_owned(),
+            workspace_root: "/work/alpha-service".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-beta".to_owned(),
+            title: "beta-app".to_owned(),
+            workspace_root: "/work/beta-app".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-scratch".to_owned(),
+            title: "Scratch".to_owned(),
+            workspace_root: "/tmp/scratch".to_owned(),
+            ..ProjectShell::default()
+        },
+    ]);
+
+    let (remote_bridge, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Linux Box".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(remote_bridge);
+    remote.projects = vec![
+        ProjectShell {
+            id: "proj-rem-a".to_owned(),
+            title: "rem-alpha".to_owned(),
+            workspace_root: "/srv/rem-alpha".to_owned(),
+            ..ProjectShell::default()
+        },
+        ProjectShell {
+            id: "proj-rem-b".to_owned(),
+            title: "rem-beta".to_owned(),
+            workspace_root: "/srv/rem-beta".to_owned(),
+            ..ProjectShell::default()
+        },
+    ];
+    state.other_servers.list_mut().push(remote);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = mount_sized(state, 1280.0, 820.0);
+    rt.on_key = Some(crate::app::handle_key);
+    while rx_home.try_recv().is_ok() {}
+
+    // 1. Pick `beta-app` (`proj-beta`), close popup with Esc, reopen -> remembers `proj-beta`.
+    rt.click("master-header-new-work");
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-alpha".to_owned())
+    );
+    rt.update(|s, _| s.set_master_new_work_project(Some("proj-beta".to_owned())));
+    assert_eq!(
+        rt.state
+            .persisted
+            .last_project_by_env
+            .get("env-home")
+            .map(String::as_str),
+        Some("proj-beta")
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-launch-popup").is_none());
+
+    command(&mut rt, 'n', false);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-beta".to_owned())
+    );
+
+    // 2. Picking "Start without a project" (scratch) must NOT overwrite the remembered project.
+    rt.click("master-launch-no-project");
+    settle_frames(&mut rt, 2);
+    assert!(rt.state.master_new_work_is_no_project());
+    assert_eq!(
+        rt.state
+            .persisted
+            .last_project_by_env
+            .get("env-home")
+            .map(String::as_str),
+        Some("proj-beta")
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+
+    command(&mut rt, 'n', false);
+    settle_frames(&mut rt, 2);
+    assert!(!rt.state.master_new_work_is_no_project());
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-beta".to_owned())
+    );
+
+    // 3. Per-environment memory: remote env remembers `proj-rem-b` independently of `env-home`.
+    rt.update(|s, _| {
+        s.set_master_new_work_env("env-remote");
+        s.set_master_new_work_project(Some("proj-rem-b".to_owned()));
+        s.set_master_new_work_env("env-home");
+    });
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-beta".to_owned())
+    );
+    rt.update(|s, _| s.set_master_new_work_env("env-remote"));
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-rem-b".to_owned())
+    );
+    rt.key(KeyEvent::from(Key::Escape));
+    settle_frames(&mut rt, 2);
+
+    // 4. Direct `/new <prompt>` from Hub composer also launches in the remembered project.
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("/new run quick audit");
+        assert!(s.submit_master_message(tx));
+    });
+    let mut launched = None;
+    while let Ok(cmd) = rx_home.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            launched = Some(*req);
+        }
+    }
+    let req = launched.expect("/new <prompt> must launch a thread");
+    assert_eq!(req.project_id, "proj-beta");
+
+    // 5. Archiving the remembered project cleanly falls back to the first active non-scratch project.
+    rt.update(|s, _| {
+        if let Some(p) = s.projects.iter_mut().find(|p| p.id == "proj-beta") {
+            p.archived_at = Some("2026-12-31T00:00:00Z".to_owned());
+        }
+        s.enter_master_new_work_mode();
+    });
+    assert_eq!(
+        rt.state.master_new_work_project().map(|p| p.id),
+        Some("proj-alpha".to_owned())
+    );
 }
 
 #[test]
