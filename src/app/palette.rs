@@ -1960,14 +1960,14 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.apply_pending_layout_effects(tx);
             return true;
         }
+        if s.shows_hub_status_ribbon() && s.master_feed.working_popover_open {
+            s.master_feed.working_popover_open = false;
+            s.master_feed.bump();
+            return true;
+        }
         if s.is_master_page_active() {
             if s.master_feed.pr_picker.is_some() {
                 s.master_feed.close_pr_picker();
-                return true;
-            }
-            if s.master_feed.working_popover_open {
-                s.master_feed.working_popover_open = false;
-                s.master_feed.bump();
                 return true;
             }
             if s.active_modal == ActiveModal::None && !s.master_feed.sheet_stack.is_empty() {

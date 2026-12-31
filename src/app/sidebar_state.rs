@@ -807,10 +807,20 @@ impl AppState {
         )
     }
 
-    /// Whether the collapsible thread sidebar is available on the current page. Hub has none: its
-    /// own stream lists the threads, and ⌘B there goes to them.
+    /// Whether the consolidated Hub workspace (Hub Feed or an open Thread) is active.
+    pub fn on_hub_workspace(&self) -> bool {
+        self.active_tab == WorkspaceTab::Master || self.on_threads_page()
+    }
+
+    /// Whether the collapsible thread sidebar is available on the current page.
+    /// Consolidated Hub keeps the sidebar available alongside both Hub Feed and open Threads.
     pub fn shows_sidebar(&self) -> bool {
-        self.on_threads_page() && !self.needs_connection()
+        self.on_hub_workspace() && !self.needs_connection()
+    }
+
+    /// Whether the full-width top Hub status ribbon is shown above the sidebar and main pane.
+    pub fn shows_hub_status_ribbon(&self) -> bool {
+        self.on_hub_workspace() && !self.needs_connection()
     }
 
     pub fn needs_connection(&self) -> bool {
@@ -835,7 +845,7 @@ impl AppState {
     }
 
     pub(super) fn show_thread_list(&mut self) {
-        if !self.on_threads_page() {
+        if !self.shows_sidebar() {
             self.switch_tab(WorkspaceTab::Chat);
         }
         self.sidebar.set_open(true);

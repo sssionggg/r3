@@ -55,8 +55,21 @@ const ROW_LEAD_GAP: f32 = 7.0;
 const ROW_TEXT_INDENT: f32 = ROW_DOT_GUTTER_W + ROW_LEAD_GAP + ROW_LEAD_GUTTER_W + ROW_LEAD_GAP;
 /// Single-line Hub row height (`py(8.0) * 2 + h(22.0)`), identical across Decide, Unread, and Read.
 const ROW_SINGLE_H: f32 = 38.0;
-/// From this width on, a sheet sits beside the stream instead of over it.
+/// From this stage width on, a sheet sits beside the stream instead of over it when the left
+/// sidebar is hidden (or in the detached HUD popout).
 const DOCKED_FROM_W: f32 = 1040.0;
+/// When the left sidebar is open, require enough stage width to keep both the docked stream and a
+/// Thread Details-capable sheet side by side instead of squeezing three narrow columns.
+const DOCKED_WITH_SIDEBAR_FROM_W: f32 = 1240.0;
+
+fn is_master_sheet_docked(stage_w: f32, sidebar_open: bool) -> bool {
+    let threshold = if sidebar_open {
+        DOCKED_WITH_SIDEBAR_FROM_W
+    } else {
+        DOCKED_FROM_W
+    };
+    stage_w >= threshold
+}
 /// The one drawer for everything that is done, in `expanded_receipt_bands`.
 const QUIET: &str = "quiet";
 /// News about a pull request on the row of its thread.
@@ -315,9 +328,35 @@ pub(crate) fn source_mark(source: &str, is_small: bool, color: Color, k: &Kit) -
     }
 }
 
-/// Top Ambient Live Bar shared by `WorkspaceTab::Master` and the upgraded detached HUD.
-/// Always fixed at `h(44.0)` — including live working chips — so running threads starting or
-/// finishing never shift the scroll viewport below.
+/// Fixed height of the ambient Hub status ribbon (`master_header_bar`).
+pub const MASTER_HEADER_H: f32 = 44.0;
+/// Combined height of the full-width status ribbon plus its bottom 1px hairline.
+pub const MASTER_RIBBON_TOTAL_H: f32 = MASTER_HEADER_H + 1.0;
+
+/// Full-width top Hub status ribbon shared across Hub Feed and open Threads in the main window.
+pub fn workspace_status_ribbon(s: &AppState, ribbon_w: f32, k: &Kit) -> El {
+    let needs_count = s.hub_needs_count();
+    let live = s.master_live_items();
+    let show_live_chips = ribbon_w >= 960.0;
+    col()
+        .key("hub-status-ribbon")
+        .motion(Spring::NONE)
+        .w_full()
+        .shrink_by(0.0)
+        .child(master_header_bar(
+            s,
+            false,
+            show_live_chips,
+            needs_count,
+            &live,
+            k,
+        ))
+        .child(h_hairline(k).key("master-home-header-div"))
+}
+
+/// Top Ambient Live Bar shared by the consolidated Hub shell (`WorkspaceTab::Master` + Threads)
+/// and the upgraded detached HUD. Always fixed at `h(MASTER_HEADER_H)` — including live working
+/// chips — so running threads starting or finishing never shift the scroll viewport below.
 fn master_header_bar(
     s: &AppState,
     in_popout: bool,
@@ -333,24 +372,34 @@ fn master_header_bar(
     let working_count = live.len();
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
 
+    let mut spark = row()
+        .key("master-home-spark")
+        .size(22.0, 22.0)
+        .radius(11.0)
+        .center()
+        .shrink_by(0.0)
+        .fill(c.bg_accent.alpha(0.16))
+        .child(if is_busy {
+            loading_spinner(12.0, c.text_accent)
+        } else {
+            icon(&ICON_SPARK, 12.0).color(c.text_accent)
+        });
+    if !in_popout {
+        spark = spark
+            .role("button")
+            .tab_stop(k)
+            .label("Return to Hub feed")
+            .cursor(Cursor::Pointer)
+            .hover_fill(c.bg_accent.alpha(0.24))
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx));
+    }
+
     let title = row()
         .key("master-home-title")
         .gap(6.0)
         .center_y()
         .shrink_by(0.0)
-        .child(
-            row()
-                .size(22.0, 22.0)
-                .radius(11.0)
-                .center()
-                .shrink_by(0.0)
-                .fill(c.bg_accent.alpha(0.16))
-                .child(if is_busy {
-                    loading_spinner(12.0, c.text_accent)
-                } else {
-                    icon(&ICON_SPARK, 12.0).color(c.text_accent)
-                }),
-        )
+        .child(spark)
         .children(in_popout.then(|| {
             text("Hub")
                 .font(k.ty.ui_medium)
@@ -491,9 +540,13 @@ fn master_header_bar(
             .tab_stop(k)
             .label(format!("{needs_count} need you"))
             .cursor(Cursor::Pointer)
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.close_all_master_sheets();
-                s.focus_active_master_composer_in_window(tx);
+                if !in_popout && !s.is_master_page_active() {
+                    s.open_master_home(tx);
+                } else {
+                    s.focus_active_master_composer_in_window(tx);
+                }
             });
     }
 
@@ -513,7 +566,7 @@ fn master_header_bar(
     let mut bar = row()
         .key("master-home-header")
         .w_full()
-        .h(44.0)
+        .h(MASTER_HEADER_H)
         .px(14.0)
         .gap(8.0)
         .center_y()
@@ -522,6 +575,7 @@ fn master_header_bar(
         .child(title)
         .child(working_pill);
 
+    let focused_env = norm_env_id(&s.environment.environment_id);
     if show_live_chips && !live.is_empty() {
         for item in live.iter().take(2) {
             let Some(thr) = s.thread_in_env(&item.env_id, &item.thread_id) else {
@@ -541,7 +595,11 @@ fn master_header_bar(
                     }
                 })
                 .unwrap_or_else(|| "live".to_owned());
-            let peeked = is_peeked_thread(s, &item.env_id, &item.thread_id);
+            let active_chip = is_peeked_thread(s, &item.env_id, &item.thread_id)
+                || (!in_popout
+                    && s.on_threads_page()
+                    && focused_env == item.env_id
+                    && s.selected_thread.as_deref() == Some(item.thread_id.as_str()));
             let p_env = item.env_id.clone();
             let p_tid = item.thread_id.clone();
             let dot_col = if item.alert_pr.is_some() {
@@ -554,7 +612,7 @@ fn master_header_bar(
                     .key(format!("master-live-chip/{}/{}", item.env_id, item.thread_id))
                     .role("button")
                     .tab_stop(k)
-                    .label(format!("Peek running thread {chip_title}"))
+                    .label(format!("Open running thread {chip_title}"))
                     .h(22.0)
                     .px(7.0)
                     .gap(5.0)
@@ -562,14 +620,14 @@ fn master_header_bar(
                     .center_y()
                     .max_w(156.0)
                     .cursor(Cursor::Pointer)
-                    .fill(if peeked {
+                    .fill(if active_chip {
                         c.bg_accent.alpha(0.18)
                     } else {
                         c.layer_02
                     })
                     .border(
                         1.0,
-                        if peeked {
+                        if active_chip {
                             c.bg_accent.alpha(0.45)
                         } else {
                             c.border_weak
@@ -577,8 +635,12 @@ fn master_header_bar(
                     )
                     .hover_fill(c.layer_03)
                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.master_peek_thread(p_env.clone(), p_tid.clone());
-                        s.focus_active_master_composer_in_window(tx);
+                        if in_popout || s.is_master_page_active() {
+                            s.master_peek_thread(p_env.clone(), p_tid.clone());
+                            s.focus_active_master_composer_in_window(tx);
+                        } else {
+                            s.open_thread_from_master(&p_env, &p_tid, tx);
+                        }
                     })
                     .child(status_dot(dot_col))
                     .child(
@@ -628,12 +690,9 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
     let mut card = col()
         .key("master-working-popover")
         .w_full()
-        .px(12.0)
-        .py(8.0)
+        .px(6.0)
+        .py(4.0)
         .gap(6.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_muted)
-        .radius(8.0)
         .child(
             row()
                 .w_full()
@@ -741,6 +800,37 @@ fn working_popover(s: &AppState, k: &Kit) -> Option<El> {
         card = card.child(rows_col);
     }
     Some(card)
+}
+
+/// Anchored running-threads popover mounted in the root overlay layer so clicking `N working ⌄`
+/// works identically from Hub Feed, open Threads, and the detached Hub HUD popout.
+pub fn mount_working_popover(
+    s: &AppState,
+    in_popout: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    if !in_popout && !s.shows_hub_status_ribbon() {
+        return;
+    }
+    let Some(card) = working_popover(s, k) else {
+        return;
+    };
+    Popover::new("master-working-popover-shell")
+        .anchor_key("master-ambient-working")
+        .placement(Placement::BottomStart)
+        .gutter(6.0)
+        .padding(6.0)
+        .width(460.0)
+        .label("Running threads")
+        .close_on_escape(true)
+        .open(true)
+        .on_close(|s: &mut AppState| {
+            s.master_feed.working_popover_open = false;
+            s.master_feed.bump();
+        })
+        .child(card)
+        .build_overlay(k, layer);
 }
 
 /// Converts the unified `HqProjection` into virtualized hairline rows for `master_virtual_stream`.
@@ -4468,8 +4558,8 @@ const SHEET_PEEK_STEP_MAX: f32 = 24.0;
 ///   its real live content mounted whole beneath the dissolving veil.
 /// - Lateral in-place swaps (`‹`/`›`, `j`/`k`, `Settle & Next`, sibling PR switch, `Chat ↔ Diff`)
 ///   keep the anchored sheet shell still and cut cleanly with zero overlapping ghost cross-fades.
-pub(crate) fn master_sheet_width(stage_w: f32) -> f32 {
-    if stage_w >= DOCKED_FROM_W {
+pub(crate) fn master_sheet_width(stage_w: f32, sidebar_open: bool) -> f32 {
+    if is_master_sheet_docked(stage_w, sidebar_open) {
         stage_w - docked_hub_width(stage_w) - 1.0
     } else if stage_w >= 860.0 {
         (stage_w * 0.84).clamp(560.0, 1140.0).round()
@@ -4495,8 +4585,9 @@ fn render_master_sheet_overlay(
     let depth = stack.len();
     let dark = is_dark(k);
 
-    let sheet_w = master_sheet_width(stage_w);
-    let docked = stage_w >= DOCKED_FROM_W;
+    let sidebar_open = !in_popout && s.is_thread_list_visible();
+    let sheet_w = master_sheet_width(stage_w, sidebar_open);
+    let docked = is_master_sheet_docked(stage_w, sidebar_open);
     let margin = if docked {
         0.0
     } else if stage_w >= 760.0 {
@@ -6293,7 +6384,8 @@ pub fn master_home_workspace(
 ) -> El {
     let c = &k.c;
     let has_sheet = !s.master_feed.sheet_stack.is_empty();
-    let docked = has_sheet && stage_w >= DOCKED_FROM_W;
+    let sidebar_open = !in_popout && s.is_thread_list_visible();
+    let docked = has_sheet && is_master_sheet_docked(stage_w, sidebar_open);
     let hub_w = if docked { docked_hub_width(stage_w) } else { stage_w };
     let content_w = (hub_w - 32.0).clamp(240.0, STREAM_MAX_W);
     let scroll_key = if in_popout { MASTER_POPOUT_SCROLL_KEY } else { HUB_SCROLL_KEY };
@@ -6381,13 +6473,7 @@ pub fn master_home_workspace(
             in_popout,
             k,
         ))
-        .children(hub_quiet_strip(s, &quiet_receipts(&proj), hub_w, k))
-        .children(working_popover(s, k).map(|pop| {
-            col()
-                .pin(Some(16.0), Some(8.0), Some(16.0), None)
-                .items_center()
-                .child(elevate_overlay(col().w_full().max_w(STREAM_MAX_W).child(pop), k))
-        }));
+        .children(hub_quiet_strip(s, &quiet_receipts(&proj), hub_w, k));
 
     let mut base_col = col()
         .key("master-home-stream-col")
@@ -6420,7 +6506,7 @@ pub fn master_home_workspace(
         }))
         .children(render_master_sheet_overlay(s, &slots, stage_w, in_popout, k));
 
-    col()
+    let mut ws = col()
         .key(if in_popout {
             "master-hud-workspace"
         } else {
@@ -6429,17 +6515,20 @@ pub fn master_home_workspace(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(c.bg_base)
-        .child(master_header_bar(
-            s,
-            in_popout,
-            show_live_chips,
-            needs_count,
-            &proj.live,
-            k,
-        ))
-        .child(h_hairline(k).key("master-home-header-div"))
-        .child(stage)
+        .fill(c.bg_base);
+    if in_popout {
+        ws = ws
+            .child(master_header_bar(
+                s,
+                true,
+                show_live_chips,
+                needs_count,
+                &proj.live,
+                k,
+            ))
+            .child(h_hairline(k).key("master-home-header-div"));
+    }
+    ws.child(stage)
 }
 
 /// Anchored multi-PR picker popover mounted in the root overlay layer when the user clicks a
