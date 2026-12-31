@@ -1460,6 +1460,7 @@ impl MasterFeedState {
         self.sheet_pr_cache.insert(key, pr.clone());
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_launch(
         &mut self,
         env_id: &str,
@@ -1468,9 +1469,9 @@ impl MasterFeedState {
         group_id: Option<String>,
         group_name: Option<String>,
         after_master_msg_id: Option<String>,
+        happened_ms: i64,
     ) {
         let env = norm_env_id(env_id);
-        let now_ms = now_epoch_ms();
         let entry = MasterFeedEntry {
             id: format!("launch/{env}/{thread_id}/{}", Uuid::new_v4()),
             env_id: env,
@@ -1481,14 +1482,14 @@ impl MasterFeedState {
                 group_id,
                 group_name,
             },
-            happened_ms: now_ms,
+            happened_ms,
             after_master_msg_id,
             disclosed_to_master: false,
             superseded: false,
             dismissed: false,
         };
         self.entries.push(entry);
-        self.prune(now_ms);
+        self.prune(now_epoch_ms());
         self.mark_dirty();
     }
 }
@@ -3570,6 +3571,21 @@ impl AppState {
                         })
                 })
                 .unwrap_or(&[])
+        }
+    }
+
+    /// Server-clock-adjusted current epoch time (ms) for any environment (focused or pooled).
+    pub(crate) fn adjusted_epoch_ms_for_env(&self, env_id: &str) -> i64 {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.adjusted_epoch_ms()
+        } else {
+            let offset = self
+                .other_servers
+                .get(&env)
+                .and_then(|o| o.live.server_clock_offset_ms)
+                .unwrap_or(0);
+            now_epoch_ms().saturating_add(offset)
         }
     }
 

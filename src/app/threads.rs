@@ -720,7 +720,7 @@ impl AppState {
     /// tracks the in-flight launch and dispatches `LaunchThread`.
     pub(super) fn spawn_optimistic_thread(&mut self, spec: OptimisticThreadSpec) {
         let live = self.connection.is_live();
-        let now = now_iso8601_utc();
+        let now = crate::protocol::iso8601_utc_from_epoch_ms(self.adjusted_epoch_ms());
         let thr = ThreadShell {
             id: spec.id.clone(),
             project_id: spec.project_id.clone(),

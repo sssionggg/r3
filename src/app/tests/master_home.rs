@@ -8380,3 +8380,310 @@ fn hovering_needs_you_does_not_collapse_docked_sheet_approval_or_expand_late_hyd
         "already-expanded approval must stay open when an earlier card hydrates while hovered"
     );
 }
+
+#[test]
+fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or_skewed() {
+    use crate::protocol::iso8601_utc_from_epoch_ms;
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    // Client clock lags server clock by 90s; server-originated rows sit ahead of local time.
+    state.server_clock_offset_ms = Some(90_000);
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let server_now_ms = state.adjusted_epoch_ms();
+
+    let hub = test_thread("t-hub", "proj-t3code", "Hub");
+    state.threads.push(hub);
+    state.set_master_thread("t-hub".to_owned());
+    state.timelines.insert(
+        "t-hub".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "hub-u1".to_owned(),
+            message_id: "hub-u1".to_owned(),
+            text: "Track active work".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(server_now_ms - 120_000),
+            automation: None,
+        }],
+    );
+
+    // Seed enough existing rows so `hub-scroll` overflows and can scroll down.
+    for i in 0..16 {
+        let tid = format!("t-old-{i:02}");
+        let ts_ms = server_now_ms - 5_000 - (i as i64) * 10_000;
+        let mut thr = test_thread(&tid, "proj-t3code", &format!("Existing thread {i:02}"));
+        thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(ts_ms).into());
+        thr.last_visited_at = Some(iso8601_utc_from_epoch_ms(ts_ms + 1_000).into());
+        state.threads.push(thr);
+        state.master_feed.entries.push(MasterFeedEntry {
+            id: format!("ev-old-{i:02}"),
+            env_id: "env-home".to_owned(),
+            thread_id: tid,
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("run-old-{i:02}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: ts_ms,
+            after_master_msg_id: Some("hub-u1".to_owned()),
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+
+    let mut rt = sized(state, 1280.0, 560.0);
+
+    // 1. Freeze row order as if pointer is resting on the Hub stream.
+    rt.update(|s, _| s.set_master_stream_hovered(true));
+    assert!(rt.state.master_feed.stream_hover_frozen);
+
+    // 2. An externally arriving running thread must surface IMMEDIATELY at the top (index 0),
+    //    NOT buried at the bottom of the band below existing read rows, while existing frozen
+    //    rows keep their relative order even if an older row's timestamp jumps ahead.
+    rt.update(|s, _| {
+        if let Some(older) = s
+            .master_feed
+            .entries
+            .iter_mut()
+            .find(|e| e.thread_id == "t-old-02")
+        {
+            older.happened_ms = server_now_ms - 1_000;
+        }
+        let mut ext = test_thread("t-ext-live", "proj-t3code", "External new work");
+        ext.status = "running".to_owned();
+        ext.active_run_id = Some("run-ext-live".into());
+        ext.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(server_now_ms - 500).into());
+        s.apply_event(ClientEvent::ThreadUpdated(Box::new(ext)));
+    });
+    settle_frames(&mut rt, 4);
+    let targets = rt.state.master_triage_targets();
+    assert_eq!(
+        targets.first().map(|(_, t, _)| t.as_str()),
+        Some("t-ext-live"),
+        "newly arrived running work must appear immediately at the top even while stream is hovered; got {targets:?}"
+    );
+    let pos_old00 = targets
+        .iter()
+        .position(|(_, t, _)| t == "t-old-00")
+        .expect("t-old-00 present");
+    let pos_old02 = targets
+        .iter()
+        .position(|(_, t, _)| t == "t-old-02")
+        .expect("t-old-02 present");
+    assert!(
+        pos_old00 < pos_old02,
+        "frozen existing rows must keep their relative order while hovered ({pos_old00} vs {pos_old02})"
+    );
+
+    // 3. Even when scrolled down, hovered, and filtered to a custom source (`GitHub`),
+    //    launching `+ New work` in the background must immediately unfreeze, show at row 0
+    //    (using server-adjusted time so it beats `t-old-00` despite +90s clock skew), and scroll
+    //    `hub-scroll` back to the top.
+    rt.update(|s, tx| {
+        s.set_hub_from(HubFrom::Source("github".to_owned()));
+        tx.scroll_to_y(HUB_SCROLL_KEY, 260.0);
+    });
+    settle_frames(&mut rt, 24);
+    assert!(
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(0.0, |(_, y)| y) > 100.0,
+        "precondition: hub-scroll should be scrolled away from top"
+    );
+    rt.update(|s, _| s.set_master_stream_hovered(true));
+
+    let proj_id = rt.state.projects[0].id.clone();
+    let mut launched_tid = String::new();
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-home".to_owned()),
+            project_id: Some(proj_id.clone()),
+            no_project: false,
+            use_worktree: false,
+            base_ref: None,
+            model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            runtime_mode: Some("full-access".to_owned()),
+            interaction_mode: Some("default".to_owned()),
+            batch_models: Vec::new(),
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Fresh background work".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+        launched_tid = s
+            .threads
+            .iter()
+            .find(|t| t.title == "Fresh background work")
+            .expect("optimistic thread inserted")
+            .id
+            .clone();
+    });
+    settle_frames(&mut rt, 24);
+
+    assert!(
+        !rt.state.master_feed.stream_hover_frozen,
+        "background launch from Hub must unfreeze hover order"
+    );
+    assert_eq!(
+        rt.state.hub_from(),
+        HubFrom::Everything,
+        "background launch while filtered to a custom source must switch back so the new thread is visible"
+    );
+    let after_targets = rt.state.master_triage_targets();
+    assert_eq!(
+        after_targets.first().map(|(_, t, _)| t.as_str()),
+        Some(launched_tid.as_str()),
+        "newly launched work must sort at index 0 above recent server-clock rows; got {after_targets:?}"
+    );
+    assert!(
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(f64::INFINITY, |(_, y)| y) < 2.0,
+        "background launch from Hub must scroll hub-scroll back to the newest row at y=0, got {:?}",
+        rt.scroll_offset_f64(HUB_SCROLL_KEY)
+    );
+    assert!(
+        rt.find(&format!("master-row/env-home/{launched_tid}")).is_some(),
+        "newly launched row must be rendered on screen immediately"
+    );
+}
+
+#[test]
+fn hub_pooled_server_new_work_preserves_running_status_across_pre_turn_idle_updates() {
+    use crate::protocol::iso8601_utc_from_epoch_ms;
+
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.master_feed.entries.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let (bridge_remote, rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Studio".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.live.server_clock_offset_ms = Some(60_000);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/srv/r3".to_owned(),
+        ..Default::default()
+    }];
+    let remote_now_ms = crate::app::master_feed::now_epoch_ms() + 60_000;
+    let mut existing = test_thread("r-existing", "proj-remote", "Recent remote work");
+    existing.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(remote_now_ms - 5_000).into());
+    remote.threads.push(existing);
+    state.other_servers.list_mut().push(remote);
+    state.seed_master_stream_for_env("env-remote");
+
+    let mut rt = mount_sized(state, 1280.0, 800.0);
+    let mut launched_tid = String::new();
+    rt.update(|s, tx| {
+        let draft = MasterLaunchDraft {
+            env_id: Some("env-remote".to_owned()),
+            project_id: Some("proj-remote".to_owned()),
+            no_project: false,
+            use_worktree: true,
+            base_ref: Some("origin/main".to_owned()),
+            model_selection: Some(ModelSelection::new("codex", "gpt-5.4")),
+            runtime_mode: Some("full-access".to_owned()),
+            interaction_mode: Some("default".to_owned()),
+            batch_models: Vec::new(),
+        };
+        assert!(s.launch_work_from_master(
+            draft,
+            "Remote new work".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            tx,
+        ));
+    });
+    while let Ok(cmd) = rx_remote.try_recv() {
+        if let ClientCommand::LaunchThread(req) = cmd {
+            launched_tid = req.thread_id.expect("remote launch thread id");
+        }
+    }
+    assert!(!launched_tid.is_empty());
+
+    // Immediately visible at top of Hub (beating `r-existing` despite +60s remote clock offset).
+    let targets = rt.state.master_triage_targets();
+    assert_eq!(
+        targets.first().map(|(e, t, _)| (e.as_str(), t.as_str())),
+        Some(("env-remote", launched_tid.as_str())),
+        "remote background launch must surface immediately at top; got {targets:?}"
+    );
+
+    // 1. Intermediate `idle` ThreadUpdated while `launchThread` is still in flight (worktree setup)
+    //    must keep `"starting"` and must NOT stamp a bogus `latest_run_completed_at` / Finished row.
+    let mut idle_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    idle_shell.status = "idle".to_owned();
+    idle_shell.latest_run_completed_at = None;
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(idle_shell.clone())),
+    );
+    let after_idle = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_idle.status, "starting");
+    assert!(after_idle.latest_run_completed_at.is_none());
+    assert!(
+        rt.state
+            .is_thread_running_for_hq("env-remote", after_idle)
+    );
+
+    // 2. After `ThreadLaunched`, a second pre-turn `idle` update within the 3s grace window still
+    //    preserves `"starting"` so the Running badge does not flicker to idle/done.
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadLaunched(launched_tid.clone()),
+    );
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(idle_shell)),
+    );
+    let after_launched = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_launched.status, "starting");
+    assert!(after_launched.latest_run_completed_at.is_none());
+
+    // 3. Once the server reports `"running"` and later `"completed"`, the thread transitions
+    //    cleanly to done.
+    let mut running_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    running_shell.status = "running".to_owned();
+    running_shell.active_run_id = Some("run-remote-1".into());
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(running_shell)),
+    );
+    let mut done_shell = test_thread(&launched_tid, "proj-remote", "Remote new work");
+    done_shell.status = "completed".to_owned();
+    done_shell.latest_run_id = Some("run-remote-1".into());
+    done_shell.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(remote_now_ms + 5_000).into());
+    rt.state.hear_other_server(
+        "env-remote",
+        ClientEvent::ThreadUpdated(Box::new(done_shell)),
+    );
+    let after_done = rt
+        .state
+        .thread_in_env("env-remote", &launched_tid)
+        .expect("remote thread present");
+    assert_eq!(after_done.status, "completed");
+    assert!(!rt.state.is_thread_running_for_hq("env-remote", after_done));
+}
