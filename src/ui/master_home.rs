@@ -903,7 +903,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             .frozen_row_order
             .iter()
             .enumerate()
-            .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
+            .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i + 1))
             .collect()
     } else {
         HashMap::new()
@@ -994,12 +994,14 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             items.push(BandRowItem::Custom(ev));
         }
         items.sort_by(|a, b| {
-            // While the pointer is on the stream, new rows wait at the end of their band.
+            // While the pointer is on the stream, existing rows keep their relative order so they
+            // don't reshuffle under clicks, while newly arrived work still appears immediately at
+            // the top of the band (newest first) rather than being buried below read rows.
             let rank = |item: &BandRowItem<'_>| {
                 if frozen_rank.is_empty() {
                     0
                 } else {
-                    frozen_rank.get(&item.freeze_key()).copied().unwrap_or(usize::MAX)
+                    frozen_rank.get(&item.freeze_key()).copied().unwrap_or(0)
                 }
             };
             rank(a)
@@ -3491,6 +3493,7 @@ fn master_virtual_stream(
             spring: Spring::NONE,
             edge: rune::edge::NO_MASK,
         })
+        .scroll_anchor_off_top()
         .virtual_rows_version(key_ver)
         .virtual_row_estimates_version(est_ver)
         .virtual_row_estimates(move |_st: &AppState, i| {
@@ -3690,10 +3693,15 @@ fn master_virtual_stream(
             .items_center()
             .scroll(ScrollSpec { stick_bottom: false })
             .scroll_anchor()
+            .scroll_anchor_off_top()
             .child(
                 // The top of the stream, where the newest row is. Its size is what tells whether
                 // that is on screen.
-                el().key("hub-stream-top").w_full().h(1.0).on_intersection(
+                el().key("hub-stream-top")
+                    .no_scroll_anchor()
+                    .w_full()
+                    .h(1.0)
+                    .on_intersection(
                     rune::IntersectionSpec::new().root(scroll_key.clone()),
                     |s: &mut AppState, entry, tx: &mut Tx| {
                         let away = !entry.is_intersecting;
