@@ -8036,8 +8036,8 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
     );
     state.switch_tab(WorkspaceTab::Master);
 
-    // Narrow window so the Hub stage is ~480px wide — long option labels must wrap cleanly.
-    let mut rt = sized(state, 760.0, 900.0);
+    // Narrow window so the Hub stage is ~480px wide (no rail/sidebar on Hub) — long option labels must wrap cleanly.
+    let mut rt = sized(state, 480.0, 900.0);
     let stable = "env-home/t-qwrap/req-qwrap";
     let card_key = format!("master-ask-question/{stable}");
     let opt0_key = format!("master-ask-qopt/{stable}/0");
