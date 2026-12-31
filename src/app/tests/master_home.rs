@@ -2955,8 +2955,8 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
         "Merged PR #258 must never render an Open pill"
     );
 
-    // B. Hovering `t-multi` leaves its PR pills unshifted, uncovered, and clickable,
-    //    while placing Reply/Settle/Hide inline to the left of the right-anchored PR pills.
+    // B. Hovering `t-multi` leaves its Line 1 PR pills unshifted, uncovered, and clickable,
+    //    while placing Reply/Settle/Hide on Line 2 below the Line 1 PR pills.
     let pill_225_before = rt
         .find("master-row-pr/env-home/t-multi/225")
         .expect("#225 pill before hover");
@@ -2980,11 +2980,11 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
             && (pill_225_before.1 - pill_225_after.1).abs() < 0.5
             && (pill_ready_before.0 - pill_ready_after.0).abs() < 0.5
             && (pill_ready_before.1 - pill_ready_after.1).abs() < 0.5,
-        "Hovering a unified single-line row must not move or hide its PR pills"
+        "Hovering a unified two-line row must not move or hide its Line 1 PR pills"
     );
     assert!(
-        (settle_pos.1 - pill_225_after.1).abs() < 1.0 && settle_pos.0 < pill_225_after.0,
-        "Hover dock on a unified single-line row must sit inline to the left of PR pills (settle={settle_pos:?}, pr={pill_225_after:?})"
+        settle_pos.1 > pill_225_after.1 + 10.0,
+        "Hover dock on a unified two-line row must sit on Line 2 below Line 1 PR pills (settle={settle_pos:?}, pr={pill_225_after:?})"
     );
 
     // C. Clicking the multi-PR ready pill while hovered opens the PR picker popover for #263 & #266.
@@ -6488,17 +6488,14 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
     assert!(
-        rt.find("master-row-l2/env-home/t-decide").is_none()
-            && rt.find("master-row-l2/env-home/t-read").is_none(),
-        "both Decide and Read rows must render on a single unified line"
+        rt.find("master-row-l2/env-home/t-decide").is_some()
+            && rt.find("master-row-l2/env-home/t-read").is_some(),
+        "both Decide and Read rows must render a unified second preview subline"
     );
     assert!(
-        rt.find("master-row-takeaway/env-home/t-decide").is_some(),
-        "Decide row should display its inline preview at rest"
-    );
-    assert!(
-        rt.find("master-row-takeaway/env-home/t-read").is_none(),
-        "Read row should omit inline preview"
+        rt.find("master-row-takeaway/env-home/t-decide").is_some()
+            && rt.find("master-row-takeaway/env-home/t-read").is_some(),
+        "both Decide and Read rows should display their Line 2 preview subline"
     );
 
     let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -6509,20 +6506,26 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             .rect
     };
 
-    // At rest, Decide and Read rows have identical height and clicking the inline preview peeks.
+    // At rest, Decide and Read rows have identical two-line height and Line 2 sits below Line 1.
     let decide_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     let read_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
     assert!(
         (decide_rest_hit[3] - read_rest_hit[3]).abs() < 0.5,
         "Decide ({decide_rest_hit:?}) and Read ({read_rest_hit:?}) rows must have identical height"
     );
+    let rest_l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
+    let rest_l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
+    assert!(
+        rest_l2[1] > rest_l1[1] + rest_l1[3],
+        "Line 2 ({rest_l2:?}) must sit below Line 1 ({rest_l1:?})"
+    );
     let rest_takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
     assert!(
         rest_takeaway[2] > 20.0,
-        "inline preview must have visible width at rest: {rest_takeaway:?}"
+        "Line 2 preview must have visible width at rest: {rest_takeaway:?}"
     );
 
-    // Hover the unified single-line Decide row so the inline hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
+    // Hover the unified two-line Decide row so the Line 2 hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
     rt.pointer_move(
         decide_rest_hit[0] + decide_rest_hit[2] * 0.5,
         decide_rest_hit[1] + decide_rest_hit[3] * 0.5,
@@ -6530,40 +6533,49 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     settle_frames(&mut rt, 2);
     assert!(
         rt.find("master-row-dock/env-home/t-decide").is_some(),
-        "hovering row must reveal inline action dock"
+        "hovering row must reveal Line 2 action dock"
     );
     assert!(
-        rt.find("master-row-takeaway/env-home/t-decide").is_none(),
-        "inline preview should yield cleanly to the hover dock while hovered"
+        rt.find("master-row-takeaway/env-home/t-decide").is_some(),
+        "Line 2 preview should stay mounted beside the hover dock while hovered"
     );
 
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     let l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
+    let l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
     let peek_l1 = rect_of(&rt, "master-row-peek/env-home/t-decide");
+    let takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
     let dock = rect_of(&rt, "master-row-dock/env-home/t-decide");
     let cta = rect_of(&rt, "master-row-cta/env-home/t-decide");
     let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
+    let gap_y = (l1[1] + l1[3] + l2[1]) * 0.5;
 
     // Every non-button region inside `master-row-hit` must show Pointer cursor and peek the thread.
-    let probe_points: [(&str, f32, f32); 8] = [
+    let probe_points: [(&str, f32, f32); 10] = [
         ("top padding", hit[0] + 40.0, hit[1] + 2.0),
         ("bottom padding", hit[0] + 40.0, hit[1] + hit[3] - 2.0),
         ("left padding", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
         ("unread dot gutter", l1[0] + 3.0, l1[1] + l1[3] * 0.5),
+        ("2px gap between line 1 and line 2", hit[0] + 120.0, gap_y),
         (
-            "gap between title span and action dock",
-            (peek_l1[0] + peek_l1[2] + dock[0]) * 0.5,
+            "line 2 left indent under dot and glyph",
+            l1[0] + 10.0,
+            l2[1] + l2[3] * 0.5,
+        ),
+        (
+            "line 1 gap between title and metadata",
+            (peek_l1[0] + peek_l1[2] + meta[0]) * 0.5,
             l1[1] + l1[3] * 0.5,
         ),
         (
-            "gap between action dock and CTA",
+            "line 2 gap between takeaway and action dock",
+            (takeaway[0] + takeaway[2] + dock[0]) * 0.5,
+            l2[1] + l2[3] * 0.5,
+        ),
+        (
+            "line 2 gap between action dock and CTA",
             (dock[0] + dock[2] + cta[0]) * 0.5,
-            l1[1] + l1[3] * 0.5,
-        ),
-        (
-            "gap between CTA and metadata",
-            (cta[0] + cta[2] + meta[0]) * 0.5,
-            l1[1] + l1[3] * 0.5,
+            l2[1] + l2[3] * 0.5,
         ),
         (
             "age / right edge",
@@ -6593,29 +6605,35 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         settle_frames(&mut rt, 30);
     }
 
-    // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left edge,
-    // Running badge, and age text on the right.
+    // Also verify a unified 2-line Read + Running row is clickable across its top/bottom padding,
+    // left edge, Running badge, Line 2 preview subline, and age text on the right.
     let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
     let read_meta = rect_of(&rt, "master-row-meta/env-home/t-read");
+    let read_l2 = rect_of(&rt, "master-row-l2/env-home/t-read");
     for (label, x, y) in [
-        ("1-line top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
+        ("2-line read top padding", read_hit[0] + 40.0, read_hit[1] + 1.5),
         (
-            "1-line bottom padding",
+            "2-line read bottom padding",
             read_hit[0] + 40.0,
             read_hit[1] + read_hit[3] - 1.5,
         ),
         (
-            "1-line left edge",
+            "2-line read left edge",
             read_hit[0] + 1.5,
             read_hit[1] + read_hit[3] * 0.5,
         ),
         (
-            "1-line Running pill / metadata",
+            "2-line read Running pill / metadata",
             read_meta[0] + 12.0,
             read_meta[1] + read_meta[3] * 0.5,
         ),
         (
-            "1-line age / right padding",
+            "2-line read Line 2 preview subline",
+            read_l2[0] + 80.0,
+            read_l2[1] + read_l2[3] * 0.5,
+        ),
+        (
+            "2-line read age / right padding",
             read_hit[0] + read_hit[2] - 3.0,
             read_hit[1] + read_hit[3] * 0.5,
         ),
@@ -6633,7 +6651,7 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         assert_eq!(
             rt.state.master_top_sheet_thread(),
             Some(("env-home", "t-read")),
-            "clicking {label} ({x}, {y}) must peek the 1-line thread"
+            "clicking {label} ({x}, {y}) must peek the read thread"
         );
         // The stream glides back from beside the sheet.
         rt.state.close_all_master_sheets();
@@ -9038,24 +9056,42 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
             meta: None,
         }],
     );
+    state.timelines.insert(
+        "t-read-idle".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-read-idle-1".to_owned(),
+            message_id: "a-read-idle-1".to_owned(),
+            text: "Verified read rows still display their second preview subline.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T18:40:00Z".to_owned(),
+            meta: None,
+        }],
+    );
 
     let mut rt = sized(state, 1440.0, 900.0);
-    // Unified single-line view: no row has a second line, while Unread/Decide carry inline previews.
-    assert!(rt.find("master-row-l2/env-home/t-decide").is_none());
-    assert!(rt.find("master-row-l2/env-home/t-unread").is_none());
-    assert!(rt.find("master-row-l2/env-home/t-read-run").is_none());
-    assert!(rt.find("master-row-l2/env-home/t-read-idle").is_none());
-    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_none());
-    assert!(rt.find(&format!("master-custom-l2/{ev_read_id}")).is_none());
+    // Unified two-line view: Decide, Unread, Read, and Custom rows all render Line 2 preview sublines.
+    assert!(rt.find("master-row-l2/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-run").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-idle").is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_read_id}")).is_some());
 
     assert!(rt.find("master-row-takeaway/env-home/t-decide").is_some());
     assert!(rt.find("master-row-takeaway/env-home/t-unread").is_some());
-    assert!(rt.find("master-row-takeaway/env-home/t-read-run").is_none());
-    assert!(rt.find("master-row-takeaway/env-home/t-read-idle").is_none());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-run").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-idle").is_some());
     assert!(rt.find(&format!("master-custom-takeaway/{ev_unread_id}")).is_some());
-    assert!(rt.find(&format!("master-custom-takeaway/{ev_read_id}")).is_none());
+    assert!(rt.find(&format!("master-custom-takeaway/{ev_read_id}")).is_some());
+    assert!(shows_text(
+        &rt,
+        "Verified read rows still display their second preview subline."
+    ));
+    assert!(shows_text(&rt, "Webhook connected to Hub."));
+    assert!(shows_text(&rt, "Working…"));
 
-    // Uniform 22x22 glyphs, 6px dot gutters (no duplicate left stripe), 32px row heights, and identical 13px title height across all rows.
+    // Uniform 22x22 glyphs, 6px dot gutters (no duplicate left stripe), 56px two-line row heights,
+    // aligned preview sublines, and identical 13px title height across all rows.
     let glyph_keys = [
         "master-row-glyph/env-home/t-decide".to_owned(),
         "master-row-glyph/env-home/t-unread".to_owned(),
@@ -9088,6 +9124,14 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
         format!("master-custom-title/{ev_unread_id}"),
         format!("master-custom-title/{ev_read_id}"),
     ];
+    let takeaway_keys = [
+        "master-row-takeaway/env-home/t-decide".to_owned(),
+        "master-row-takeaway/env-home/t-unread".to_owned(),
+        "master-row-takeaway/env-home/t-read-run".to_owned(),
+        "master-row-takeaway/env-home/t-read-idle".to_owned(),
+        format!("master-custom-takeaway/{ev_unread_id}"),
+        format!("master-custom-takeaway/{ev_read_id}"),
+    ];
 
     let first_glyph = info(&rt, &glyph_keys[0]).rect;
     let first_dot = info(&rt, &dot_keys[0]).rect;
@@ -9117,8 +9161,8 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
             dot_keys[idx]
         );
         assert!(
-            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 32.0).abs() < 0.5,
-            "row {} should stay uniform 32px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
+            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 56.0).abs() < 0.5,
+            "row {} should stay uniform 56px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
             hit_keys[idx]
         );
         let title_rect = info(&rt, &title_keys[idx]).rect;
@@ -9127,9 +9171,16 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
             "title {} height must not shrink when read: {title_rect:?} vs {first_title:?}",
             title_keys[idx]
         );
+        let takeaway_rect = info(&rt, &takeaway_keys[idx]).rect;
+        assert!(
+            (takeaway_rect[0] - first_title[0]).abs() < 0.5 && takeaway_rect[1] > title_rect[1] + 14.0,
+            "preview subline {} should sit on Line 2 aligned under title axis ({}): got {takeaway_rect:?} vs title {title_rect:?}",
+            takeaway_keys[idx],
+            first_title[0]
+        );
     }
 
-    // Marking `t-unread` read must preserve its title height, row height, and the Y position of the row below it.
+    // Marking `t-unread` read must preserve its preview subline, title height, row height, and the Y position of the row below it.
     let unread_hit_before = info(&rt, "master-row-hit/env-home/t-unread").rect;
     let unread_title_before = info(&rt, "master-row-title/env-home/t-unread").rect;
     let below_y_before = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
@@ -9142,8 +9193,12 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     let unread_title_after = info(&rt, "master-row-title/env-home/t-unread").rect;
     let below_y_after = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
     assert!(
-        rt.find("master-row-takeaway/env-home/t-unread").is_none(),
-        "inline preview should disappear once read"
+        rt.find("master-row-takeaway/env-home/t-unread").is_some()
+            && shows_text(
+                &rt,
+                "Made all top-level Hub feed row icons a consistent 22x22px."
+            ),
+        "Line 2 preview subline should remain visible (softened) once read"
     );
     assert!(
         (unread_hit_before[3] - unread_hit_after[3]).abs() < 0.1,
@@ -9850,22 +9905,23 @@ fn hub_row_descriptions_survive_memory_warning_lru_eviction_and_reconnect() {
 
     assert_eq!(
         fetched.len(),
-        26,
-        "all 26 unread rows (including reconciled rows past the old 6-row cap) must prefetch"
+        27,
+        "all 26 unread rows plus the read row within the 32-row budget must prefetch"
     );
     assert!(
-        fetched.contains(&"t-unread-25".to_owned()),
-        "reconciled row not in master_feed.entries must still prefetch"
+        fetched[..26].contains(&"t-unread-25".to_owned()),
+        "reconciled row not in master_feed.entries must still prefetch in the unread pass"
     );
-    assert!(
-        !fetched.contains(&"t-read-skip".to_owned()),
-        "1-line Read rows must not consume preview prefetch slots"
+    assert_eq!(
+        fetched.last().map(String::as_str),
+        Some("t-read-skip"),
+        "Read rows must prefetch after all Unread/Decide rows so urgent rows keep priority"
     );
     assert!(
         !fetched.contains(&"t-running-skip".to_owned()),
         "running Launched rows must not prefetch or poison preview_prefetched before completion"
     );
-    // 26 pages stored -> LRU cap of 24 evicted the oldest 2 from `cached_thread_pages`.
+    // 27 pages stored -> LRU cap of 24 evicted the oldest 3 from `cached_thread_pages`.
     assert_eq!(state.cached_thread_pages.len(), 24);
     assert!(
         !state.cached_thread_pages.contains_key(&fetched[0]),
