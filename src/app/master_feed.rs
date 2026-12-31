@@ -2263,7 +2263,9 @@ impl AppState {
         for tid in scan_ids {
             self.scan_thread_preview_or_prefetch_hub_events(&env, &tid, false, true);
         }
-        self.prefetch_recent_master_previews();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
     }
 
     /// Detects high-signal PR/CI flips (`ChecksFailed`, `ReadyToMerge`, `ChangesRequested`,
@@ -2563,7 +2565,9 @@ impl AppState {
         if !verify_targets.is_empty() {
             self.verify_absent_linked_prs(&env, verify_targets);
         }
-        self.prefetch_recent_master_previews();
+        if self.is_master_page_active() {
+            self.prefetch_recent_master_previews();
+        }
     }
 
     /// Dispatches bounded `LoadPullRequestSummary` checks for linked PRs absent from a complete
