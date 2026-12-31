@@ -42,6 +42,10 @@ const MAX_CACHED_TAKEAWAYS: usize = 256;
 /// Sentinel stamp for takeaways captured while a thread is still running or from a stale timeline
 /// slice: keeps readable fallback text without blocking preview prefetch once the run completes.
 const INCOMPLETE_TAKEAWAY_STAMP: &str = "\0incomplete";
+/// Minimum width of the docked Hub stream column beside an open sheet.
+pub const HUB_DOCK_MIN_W: f32 = 320.0;
+/// Minimum width reserved for the docked sheet beside the Hub stream.
+pub const HUB_DOCK_MIN_SHEET_W: f32 = 460.0;
 
 /// Lightweight in-memory takeaway summary for a Hub thread row.
 ///
@@ -1037,6 +1041,10 @@ pub struct MasterFeedState {
     /// Whether the right-hand Thread Details card is shown on stacked HQ Slide-Over Sheets
     /// (defaults to `true`, independent of `WorkspaceTab::Chat`'s right-panel auto-hide).
     pub sheet_details_open: bool,
+    /// True while the user is actively dragging `hub-dock-div`.
+    pub hub_dock_resizing: bool,
+    /// Saved `persisted.hub_dock_width` captured at drag start so cancelling (`Esc`) restores it.
+    pub hub_dock_drag_prev: Option<f32>,
     /// Fallback edit buffer used only if a deferred text-edit callback fires after the sheet pops.
     fallback_sheet_edit: rune::TextEdit,
     pub composer_mode: MasterComposerMode,
@@ -1136,6 +1144,8 @@ impl Default for MasterFeedState {
             next_sheet_id: 1,
             sheet_pr_cache: HashMap::new(),
             sheet_details_open: true,
+            hub_dock_resizing: false,
+            hub_dock_drag_prev: None,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
             new_work: MasterNewWorkPopupState::default(),
@@ -6186,11 +6196,66 @@ impl AppState {
         self.settle_from_master(env_id, thread_id);
     }
 
+    /// Default width of the docked Hub stream beside an open sheet for a given `stage_w`.
+    pub fn default_docked_hub_width(stage_w: f32) -> f32 {
+        (stage_w * 0.34).clamp(420.0, 440.0).round()
+    }
+
+    /// Maximum width of the docked Hub stream that still keeps `HUB_DOCK_MIN_SHEET_W` for the sheet.
+    pub fn max_docked_hub_width(stage_w: f32) -> f32 {
+        (stage_w - HUB_DOCK_MIN_SHEET_W - 1.0)
+            .max(HUB_DOCK_MIN_W)
+            .round()
+    }
+
+    /// Clamps a candidate docked Hub stream width inside `[HUB_DOCK_MIN_W, max_docked_hub_width(stage_w)]`.
+    pub fn clamp_docked_hub_width(width: f32, stage_w: f32) -> f32 {
+        let max_w = Self::max_docked_hub_width(stage_w);
+        width.clamp(HUB_DOCK_MIN_W, max_w).round()
+    }
+
+    /// Effective drawn width of the docked Hub stream beside an open sheet, fitting any saved width
+    /// to `stage_w` without clobbering the user's preferred width when the window narrows.
+    pub fn docked_hub_width_for(&self, stage_w: f32) -> f32 {
+        match self.persisted.hub_dock_width {
+            Some(saved) if saved.is_finite() => Self::clamp_docked_hub_width(saved, stage_w),
+            _ => Self::default_docked_hub_width(stage_w),
+        }
+    }
+
+    /// Resizes the docked Hub stream to `width` clamped for `stage_w`. Returns `true` when the
+    /// visible width changed.
+    pub fn resize_hub_dock(&mut self, width: f32, stage_w: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let before = self.docked_hub_width_for(stage_w);
+        let next = Self::clamp_docked_hub_width(width, stage_w);
+        if (next - before).abs() < 0.5 {
+            return false;
+        }
+        self.persisted.hub_dock_width = Some(next);
+        true
+    }
+
+    /// Resets the docked Hub stream width back to its responsive default.
+    pub fn reset_hub_dock_width(&mut self) {
+        self.master_feed.hub_dock_resizing = false;
+        self.master_feed.hub_dock_drag_prev = None;
+        if self.persisted.hub_dock_width.take().is_some() {
+            self.save_persisted();
+        }
+    }
+
     /// Pops the topmost Slide-Over Sheet off the stack (returns `true` if a sheet was popped).
     pub fn pop_master_sheet(&mut self) -> bool {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         if self.master_feed.sheet_stack.pop().is_some() {
+            if self.master_feed.sheet_stack.is_empty() {
+                self.master_feed.hub_dock_resizing = false;
+                self.master_feed.hub_dock_drag_prev = None;
+            }
             self.sync_top_master_sheet_native_thread();
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
@@ -6206,6 +6271,10 @@ impl AppState {
             let prev_nav = self.current_nav_entry();
             let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.truncate(keep_len);
+            if self.master_feed.sheet_stack.is_empty() {
+                self.master_feed.hub_dock_resizing = false;
+                self.master_feed.hub_dock_drag_prev = None;
+            }
             self.sync_top_master_sheet_native_thread();
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
@@ -6219,6 +6288,8 @@ impl AppState {
             let prev_nav = self.current_nav_entry();
             let prev_kinds = self.current_master_sheet_kinds();
             self.master_feed.sheet_stack.clear();
+            self.master_feed.hub_dock_resizing = false;
+            self.master_feed.hub_dock_drag_prev = None;
             self.focus_active_master_composer();
             self.record_master_sheet_nav_transition(prev_nav, prev_kinds);
             self.master_feed.bump();
@@ -6230,6 +6301,8 @@ impl AppState {
     pub(crate) fn clear_master_sheets_without_focus(&mut self) {
         if !self.master_feed.sheet_stack.is_empty() {
             self.master_feed.sheet_stack.clear();
+            self.master_feed.hub_dock_resizing = false;
+            self.master_feed.hub_dock_drag_prev = None;
             self.composer.focused = false;
             self.master_feed.bump();
         }

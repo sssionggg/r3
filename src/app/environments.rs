@@ -1134,6 +1134,8 @@ impl AppState {
         live.guest_share_urls = std::mem::take(&mut self.guest_share_urls);
         live.thread_changes = std::mem::take(&mut self.thread_changes);
         self.master.resizing = false;
+        self.master_feed.hub_dock_resizing = false;
+        self.master_feed.hub_dock_drag_prev = None;
         self.master.mention_open = false;
         self.master.switch_menu_open = false;
         self.master.input.focused = false;
@@ -1383,6 +1385,8 @@ impl AppState {
         self.thread_changes = live.thread_changes;
         self.master = live.master;
         self.master.resizing = false;
+        self.master_feed.hub_dock_resizing = false;
+        self.master_feed.hub_dock_drag_prev = None;
         self.master.mention_open = false;
         self.master.switch_menu_open = false;
         self.master.input.focused = false;

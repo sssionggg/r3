@@ -18,8 +18,8 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{
-    Anim, Color, Cursor, Curve, Easing, El, GrowthSpec, Key, ScrollSpec, Spring, Transition, Tx,
-    col, el, icon, row, text,
+    Anim, Color, Cursor, Curve, Easing, El, GrowthSpec, Key, Orientation, Phase, ScrollSpec,
+    Spring, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{ButtonVariant, ControlSize, Kit, Placement, Popover, TextArea};
 
@@ -4640,9 +4640,82 @@ fn master_inline_needs_you_section(
     )
 }
 
-/// How wide the stream is beside a docked sheet.
-fn docked_hub_width(stage_w: f32) -> f32 {
-    (stage_w * 0.34).clamp(420.0, 440.0).round()
+/// The edge between the docked Hub stream and its sheet, which is dragged to resize them.
+/// Double-clicking resets back to the default width.
+fn hub_dock_resize_handle(s: &AppState, stage_w: f32, hub_w: f32, k: &Kit) -> El {
+    const HANDLE_W: f32 = 7.0;
+    let c = &k.c;
+    let resizing = s.master_feed.hub_dock_resizing;
+    let left = (hub_w - 3.0).max(0.0);
+
+    let hairline = v_hairline(k)
+        .pin(Some(3.0), Some(0.0), None, Some(0.0))
+        .transition(Transition::none())
+        .a11y_hidden();
+
+    let highlight = el()
+        .pin(Some(2.0), Some(0.0), None, Some(0.0))
+        .w(3.0)
+        .fill(if resizing {
+            c.border_focus
+        } else {
+            Color::TRANSPARENT
+        })
+        .group_fill(if resizing {
+            c.border_focus
+        } else {
+            c.border_focus.alpha(0.55)
+        })
+        .transition(Transition::none())
+        .a11y_hidden();
+
+    el()
+        .key("hub-dock-div")
+        .role("separator")
+        .orientation(Orientation::Vertical)
+        .label("Resize Hub split (double-click to reset)")
+        .w(HANDLE_W)
+        .pin(Some(left), Some(0.0), None, Some(0.0))
+        .fill(Color::TRANSPARENT)
+        .cursor(Cursor::ResizeColumn)
+        .hover_group()
+        .transition(Transition::none())
+        .on_drag(move |s: &mut AppState, drag, tx: &mut Tx| match drag.phase {
+            Phase::Down => {
+                if drag.clicks == 2 {
+                    s.reset_hub_dock_width();
+                    tx.instant();
+                } else {
+                    s.master_feed.hub_dock_resizing = true;
+                    s.master_feed.hub_dock_drag_prev = s.persisted.hub_dock_width;
+                    // Start from the visible edge, not a wider saved width clamped by the window.
+                    drag.data = s.docked_hub_width_for(stage_w);
+                }
+            }
+            Phase::Move => {
+                if s.master_feed.hub_dock_resizing {
+                    if s.resize_hub_dock(drag.data + drag.dx, stage_w) {
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+            }
+            Phase::Up => {
+                if s.master_feed.hub_dock_resizing {
+                    s.master_feed.hub_dock_resizing = false;
+                    let prev = s.master_feed.hub_dock_drag_prev.take();
+                    if drag.cancelled() {
+                        s.persisted.hub_dock_width = prev;
+                        tx.instant();
+                    } else if s.persisted.hub_dock_width != prev {
+                        s.save_persisted();
+                    }
+                }
+            }
+        })
+        .child(hairline)
+        .child(highlight)
 }
 
 /// Critically-damped slide-in spring for newly pushed Hub Slide-Over Sheets (zero bounce).
@@ -4671,9 +4744,9 @@ const SHEET_PEEK_STEP_MAX: f32 = 24.0;
 ///   its real live content mounted whole beneath the dissolving veil.
 /// - Lateral in-place swaps (`‹`/`›`, `j`/`k`, `Settle & Next`, sibling PR switch, `Chat ↔ Diff`)
 ///   keep the anchored sheet shell still and cut cleanly with zero overlapping ghost cross-fades.
-pub(crate) fn master_sheet_width(stage_w: f32, sidebar_open: bool) -> f32 {
+pub(crate) fn master_sheet_width(s: &AppState, stage_w: f32, sidebar_open: bool) -> f32 {
     if is_master_sheet_docked(stage_w, sidebar_open) {
-        stage_w - docked_hub_width(stage_w) - 1.0
+        stage_w - s.docked_hub_width_for(stage_w) - 1.0
     } else if stage_w >= 860.0 {
         (stage_w * 0.84).clamp(560.0, 1140.0).round()
     } else {
@@ -4698,7 +4771,7 @@ fn render_master_sheet_overlay(
     let dark = is_dark(k);
 
     let sidebar_open = s.is_thread_list_visible();
-    let sheet_w = master_sheet_width(stage_w, sidebar_open);
+    let sheet_w = master_sheet_width(s, stage_w, sidebar_open);
     let docked = is_master_sheet_docked(stage_w, sidebar_open);
     let margin = if docked {
         0.0
@@ -6481,7 +6554,11 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
     let has_sheet = !s.master_feed.sheet_stack.is_empty();
     let sidebar_open = s.is_thread_list_visible();
     let docked = has_sheet && is_master_sheet_docked(stage_w, sidebar_open);
-    let hub_w = if docked { docked_hub_width(stage_w) } else { stage_w };
+    let hub_w = if docked {
+        s.docked_hub_width_for(stage_w)
+    } else {
+        stage_w
+    };
     let content_w = (hub_w - 32.0).clamp(240.0, STREAM_MAX_W);
 
     let slots = s.master_needs_you_slots();
@@ -6582,12 +6659,8 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
         .items_start()
         .clip_soft(0.0)
         .child(base_col)
-        .children(docked.then(|| {
-            v_hairline(k)
-                .key("hub-dock-div")
-                .pin(Some(hub_w), Some(0.0), None, Some(0.0))
-        }))
-        .children(render_master_sheet_overlay(s, &slots, stage_w, k));
+        .children(render_master_sheet_overlay(s, &slots, stage_w, k))
+        .children(docked.then(|| hub_dock_resize_handle(s, stage_w, hub_w, k)));
 
     col()
         .key("master-home-workspace")

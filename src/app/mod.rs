@@ -91,7 +91,7 @@ pub use master_feed::{
     MasterSheetKind, MasterSheetLayer, MasterStreamRef, NeedsYouSlot,
 };
 #[cfg(test)]
-pub use master_feed::{HubEventOrigin, PrFlipKind};
+pub use master_feed::{HUB_DOCK_MIN_SHEET_W, HUB_DOCK_MIN_W, HubEventOrigin, PrFlipKind};
 pub use master_thread::{
     HUB_SCROLL_KEY, HubRecipient, MASTER_ATTACHMENT_TARGET, MASTER_CHATBOX_MAX_H,
     MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W, MASTER_COMMAND_LIST_KEY,

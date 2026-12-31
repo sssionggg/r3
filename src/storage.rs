@@ -543,6 +543,9 @@ pub struct PersistedState {
     /// User-resized width and height `(w, h)` for the floating Master chatbox.
     #[serde(default)]
     pub master_chatbox_size: Option<(f32, f32)>,
+    /// User-resized width for the docked Hub stream beside an open sheet.
+    #[serde(default)]
+    pub hub_dock_width: Option<f32>,
     /// GitHub → Hub was set up once, so it isn't offered again by itself.
     #[serde(default)]
     pub github_onboarding_done: bool,
@@ -636,6 +639,7 @@ impl Default for PersistedState {
             primary_master_env_id: None,
             master_home_mode: true,
             master_chatbox_size: None,
+            hub_dock_width: None,
             github_onboarding_done: false,
             github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
@@ -1965,6 +1969,7 @@ mod tests {
             primary_master_env_id: Some("env-1".to_owned()),
             master_home_mode: true,
             master_chatbox_size: Some((460.0, 580.0)),
+            hub_dock_width: Some(520.0),
         };
 
         save_state_to(&path, &state).expect("write private state");
@@ -1978,6 +1983,7 @@ mod tests {
             Some("thr-master-1")
         );
         assert_eq!(loaded.master_chatbox_size, Some((460.0, 580.0)));
+        assert_eq!(loaded.hub_dock_width, Some(520.0));
         assert_eq!(loaded.pr_thread_memory_version, 2);
         assert!(loaded.github_onboarding_done);
         assert_eq!(loaded.hub_source_routes, state.hub_source_routes);

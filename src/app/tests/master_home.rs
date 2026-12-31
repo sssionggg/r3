@@ -6707,8 +6707,11 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
     let mut rt = sized(state, 1360.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
-    let expected_sheet_w =
-        crate::ui::master_home::master_sheet_width(stage_rect[2], rt.state.is_thread_list_visible());
+    let expected_sheet_w = crate::ui::master_home::master_sheet_width(
+        &rt.state,
+        stage_rect[2],
+        rt.state.is_thread_list_visible(),
+    );
     let expected_rest_x = stage_right - 10.0 - expected_sheet_w;
 
     // 1. Open Layer 1: slides in smoothly from the right edge at full opacity while dim fades in.
@@ -10081,5 +10084,153 @@ fn hub_preview_prefetch_recovers_from_failure_running_snapshot_and_stale_offscre
             .cached_takeaway("env-home", "t-recover")
             .is_none(),
         "rollback must remove stale cached takeaway"
+    );
+}
+
+#[test]
+fn hub_dock_divider_drags_clamps_cancels_resets_and_preserves_width_across_resizes() {
+    let drag_div = |rt: &mut Runtime<AppState>, x_offset: f32, dx: f32| {
+        let r = info(rt, "hub-dock-div").rect;
+        let x = r[0] + x_offset;
+        let y = r[1] + r[3] * 0.5;
+        rt.pointer_down(x, y);
+        for step in 1..=4 {
+            let part = step as f32 / 4.0;
+            rt.pointer_move(x + dx * part, y);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x + dx, y);
+        settle_frames(rt, 10);
+    };
+
+    let (state, _sent) = hub_with_a_pr_thread();
+    let mut rt = sized(state, 1600.0, 860.0);
+    rt.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt, 60);
+    assert!(shows(&rt, "hub-dock-div"));
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+
+    let stage_w = info(&rt, "master-home-stage-root").rect[2];
+    let default_w = AppState::default_docked_hub_width(stage_w);
+    let layer_key = format!("master-sheet-layer/{}", rt.state.master_feed.sheet_stack[0].id);
+
+    let measure = |rt: &Runtime<AppState>| {
+        let stream = info(rt, "master-home-stream-col").rect;
+        let (sheet, _) = rt.presented(&layer_key).expect("docked sheet");
+        (stream, sheet)
+    };
+
+    // 1. Default split and resize cursor on hover (including right overhang over sheet edge).
+    let (stream0, sheet0) = measure(&rt);
+    assert!((stream0[2] - default_w).abs() < 1.0, "default stream width: {stream0:?}");
+    assert!(
+        ((stream0[0] + stream0[2] + 1.0) - sheet0[0]).abs() < 1.0,
+        "1px seam between stream ({stream0:?}) and sheet ({sheet0:?})"
+    );
+    let div0 = info(&rt, "hub-dock-div").rect;
+    assert!(div0[2] >= 7.0, "hit target must be easy to grab: {div0:?}");
+    rt.pointer_move(div0[0] + div0[2] - 1.0, div0[1] + div0[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeColumn);
+
+    // 2. Plain click on the divider without dragging does not freeze the responsive default.
+    let cx = div0[0] + div0[2] * 0.5;
+    let cy = div0[1] + div0[3] * 0.5;
+    rt.pointer_down(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(cx, cy);
+    // Advance past the double-click interval before starting the next drag at the same point.
+    settle_frames(&mut rt, 45);
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+
+    // 3. Drag right to widen Hub stream and narrow the docked sheet in lockstep.
+    drag_div(&mut rt, div0[2] * 0.5, 160.0);
+    let expected_wide = (default_w + 160.0).round();
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(expected_wide));
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+    let (stream1, sheet1) = measure(&rt);
+    assert!((stream1[2] - expected_wide).abs() < 1.0, "{stream1:?}");
+    assert!(
+        ((stream1[0] + stream1[2] + 1.0) - sheet1[0]).abs() < 1.0,
+        "seam stays flush after widen: {stream1:?} vs {sheet1:?}"
+    );
+    assert!(
+        (sheet1[2] - (stage_w - expected_wide - 1.0)).abs() < 1.0,
+        "sheet width tracks drag: {sheet1:?}"
+    );
+
+    // 4. Dragging from the right edge of the 7pt hit target works (not occluded by the sheet).
+    let div_w = info(&rt, "hub-dock-div").rect[2];
+    drag_div(&mut rt, div_w - 1.0, -60.0);
+    let expected_mid = expected_wide - 60.0;
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(expected_mid));
+    assert!((measure(&rt).0[2] - expected_mid).abs() < 1.0);
+
+    // 5. Drag far left and far right clamp to minimum Hub and minimum sheet widths.
+    drag_div(&mut rt, div_w * 0.5, -2000.0);
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(crate::app::HUB_DOCK_MIN_W));
+    assert!((measure(&rt).0[2] - crate::app::HUB_DOCK_MIN_W).abs() < 1.0);
+
+    drag_div(&mut rt, div_w * 0.5, 2000.0);
+    let max_hub_w = AppState::max_docked_hub_width(stage_w);
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(max_hub_w));
+    let (stream_max, sheet_min) = measure(&rt);
+    assert!((stream_max[2] - max_hub_w).abs() < 1.0);
+    assert!(
+        (sheet_min[2] - crate::app::HUB_DOCK_MIN_SHEET_W).abs() < 1.0,
+        "sheet must keep its minimum width: {sheet_min:?}"
+    );
+
+    // 6. Escape mid-drag cancels the resize, restores the previous width, and keeps the sheet open.
+    let r = info(&rt, "hub-dock-div").rect;
+    let sx = r[0] + r[2] * 0.5;
+    let sy = r[1] + r[3] * 0.5;
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx - 150.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.hub_dock_resizing);
+    assert!((measure(&rt).0[2] - (max_hub_w - 150.0)).abs() < 1.0);
+    press(&mut rt, Key::Escape);
+    settle_frames(&mut rt, 10);
+    assert!(!rt.state.master_feed.hub_dock_resizing);
+    assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "cancel drag must not close sheet");
+    assert_eq!(rt.state.persisted.hub_dock_width, Some(max_hub_w));
+    assert!((measure(&rt).0[2] - max_hub_w).abs() < 1.0);
+
+    // 7. Double-click resets back to the responsive default width.
+    let r = info(&rt, "hub-dock-div").rect;
+    let dx = r[0] + r[2] * 0.5;
+    let dy = r[1] + r[3] * 0.5;
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    settle_frames(&mut rt, 10);
+    assert_eq!(rt.state.persisted.hub_dock_width, None);
+    assert!((measure(&rt).0[2] - default_w).abs() < 1.0);
+
+    // 8. A narrower docked window clamps visibly without losing the saved width, and dragging
+    //    starts from the visible edge rather than jumping from the unseen saved width.
+    let (mut narrow_state, _sent2) = hub_with_a_pr_thread();
+    narrow_state.sidebar.set_open(false);
+    narrow_state.persisted.hub_dock_width = Some(760.0);
+    let mut rt_narrow = sized(narrow_state, 1100.0, 860.0);
+    rt_narrow.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt_narrow, 60);
+    let narrow_stage_w = info(&rt_narrow, "master-home-stage-root").rect[2];
+    let narrow_max_w = AppState::max_docked_hub_width(narrow_stage_w);
+    assert!(narrow_max_w < 760.0);
+    assert_eq!(rt_narrow.state.persisted.hub_dock_width, Some(760.0));
+    assert!(
+        (info(&rt_narrow, "master-home-stream-col").rect[2] - narrow_max_w).abs() < 1.0,
+        "clamped to narrow window while keeping saved width"
+    );
+    let ndiv_w = info(&rt_narrow, "hub-dock-div").rect[2];
+    drag_div(&mut rt_narrow, ndiv_w * 0.5, -40.0);
+    assert_eq!(rt_narrow.state.persisted.hub_dock_width, Some(narrow_max_w - 40.0));
+    assert!(
+        (info(&rt_narrow, "master-home-stream-col").rect[2] - (narrow_max_w - 40.0)).abs() < 1.0
     );
 }
