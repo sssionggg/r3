@@ -70,7 +70,9 @@ pub(super) fn request_card(
     if let TimelineItem::ApprovalRequest(req) = item {
         let request_kind = &req.request_kind;
         card = card.child(
-            el().w_full()
+            col()
+                .w_full()
+                .min_w(0.0)
                 .px(10.0)
                 .py(8.0)
                 .radius(k.radius.sm)
@@ -78,6 +80,8 @@ pub(super) fn request_card(
                 .border(1.0, c.border_weak)
                 .child(
                     text(sanitize_for_security_display(&req.prompt).0)
+                        .w_full()
+                        .min_w(0.0)
                         .font(if request_kind == "command" {
                             k.ty.small.mono()
                         } else {
@@ -91,14 +95,22 @@ pub(super) fn request_card(
         if let Some(r) = req.reason.as_ref().filter(|r| !r.is_empty()) {
             card = card.child(
                 text(sanitize_for_security_display(r).0)
+                    .w_full()
+                    .min_w(0.0)
                     .font(k.ty.small)
                     .color(c.text_muted)
                     .wrap_anywhere(),
             );
         }
         if approval_has_hidden_chars(req) {
-            card = card
-                .child(text(HIDDEN_CHARS_WARNING).font(k.ty.small).color(c.warning.fg).wrap());
+            card = card.child(
+                text(HIDDEN_CHARS_WARNING)
+                    .w_full()
+                    .min_w(0.0)
+                    .font(k.ty.small)
+                    .color(c.warning.fg)
+                    .wrap(),
+            );
         }
         if pending && enabled {
             card = card.child(
@@ -563,4 +575,123 @@ fn answer_choices(
         }
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    fn render_approval_card(
+        prompt: &str,
+        reason: Option<&str>,
+        viewport: (f32, f32),
+    ) -> Runtime<AppState> {
+        let mut s = AppState::new_with_fixtures();
+        let tid = "thr-ws-backpressure".to_owned();
+        s.select_thread(tid.clone());
+        let items = s.timelines.get_mut(&tid).unwrap();
+        let req = items
+            .iter_mut()
+            .find_map(|item| match item {
+                TimelineItem::ApprovalRequest(req) => Some(req),
+                _ => None,
+            })
+            .expect("fixture approval request");
+        req.id = "apr-overflow-test".into();
+        req.request_kind = "command".into();
+        req.status = "completed".into();
+        req.prompt = prompt.to_owned();
+        req.reason = reason.map(str::to_owned);
+
+        let mut rt = Runtime::new(s, crate::ui::view, viewport, Env::new(true, 1.0));
+        rt.update(|_, _| {});
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt
+    }
+
+    #[test]
+    fn approval_command_wraps_inside_card_without_overflow() {
+        let prompt = concat!(
+            "/bin/zsh -lc 'cat \"${XDG_CACHE_HOME:-$HOME/.cache}/r3-hub-github/",
+            "00000000-0000-4000-8000-000000000001/send.jsonl\" && mv ",
+            "\"${XDG_CACHE_HOME:-$HOME/.cache}/r3-hub-github/",
+            "00000000-0000-4000-8000-000000000001/send.jsonl\" ",
+            "\"${XDG_CACHE_HOME:-$HOME/.cache}/r3-hub-github/",
+            "00000000-0000-4000-8000-000000000001/send.jsonl.done\"'\n",
+            "cwd /workspace/example-repo"
+        );
+        let reason = "command_failed_with_an_extremely_long_unbroken_token_".repeat(4);
+        let rt = render_approval_card(prompt, Some(&reason), (1100.0, 820.0));
+        let elements = rt.elements();
+
+        let card = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("request/apr-overflow-test"))
+            .expect("approval card should render");
+        let prompt_el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(prompt))
+            .expect("approval prompt text should render");
+        let reason_el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(reason.as_str()))
+            .expect("approval reason text should render");
+
+        let card_right = card.rect[0] + card.rect[2];
+        let prompt_right = prompt_el.rect[0] + prompt_el.rect[2];
+        let reason_right = reason_el.rect[0] + reason_el.rect[2];
+
+        assert!(
+            prompt_right <= card_right - 14.0 - 10.0 + 0.5,
+            "prompt {:?} overflows card {:?} (prompt_right={prompt_right}, max_inner_right={})",
+            prompt_el.rect,
+            card.rect,
+            card_right - 24.0
+        );
+        assert!(
+            prompt_el.rect[3] > 40.0,
+            "long prompt should wrap across multiple lines, got height {}",
+            prompt_el.rect[3]
+        );
+        assert!(
+            reason_right <= card_right - 14.0 + 0.5,
+            "reason {:?} overflows card {:?}",
+            reason_el.rect,
+            card.rect
+        );
+    }
+
+    #[test]
+    fn approval_unbroken_command_wraps_inside_narrow_card() {
+        let prompt = format!("curl https://example.com/{}", "a".repeat(220));
+        let rt = render_approval_card(&prompt, None, (800.0, 820.0));
+        let elements = rt.elements();
+
+        let card = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("request/apr-overflow-test"))
+            .expect("approval card should render");
+        let prompt_el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(prompt.as_str()))
+            .expect("approval prompt text should render");
+
+        let card_right = card.rect[0] + card.rect[2];
+        let prompt_right = prompt_el.rect[0] + prompt_el.rect[2];
+
+        assert!(
+            prompt_right <= card_right - 14.0 - 10.0 + 0.5,
+            "unbroken prompt {:?} overflows card {:?}",
+            prompt_el.rect,
+            card.rect
+        );
+        assert!(
+            prompt_el.rect[3] > 40.0,
+            "unbroken prompt should wrap across multiple lines, got height {}",
+            prompt_el.rect[3]
+        );
+    }
 }

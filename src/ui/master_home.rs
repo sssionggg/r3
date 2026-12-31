@@ -3669,7 +3669,9 @@ fn render_needs_you_card(
                 }
                 if expanded {
                     card = card.child(
-                        el().w_full()
+                        col()
+                            .w_full()
+                            .min_w(0.0)
                             .px(8.0)
                             .py(6.0)
                             .radius(k.radius.sm)
@@ -3678,6 +3680,7 @@ fn render_needs_you_card(
                             .child(
                                 text(prompt)
                                     .w_full()
+                                    .min_w(0.0)
                                     .font(if req.request_kind == "command" {
                                         k.ty.small.mono()
                                     } else {
@@ -5321,7 +5324,9 @@ fn render_top_sheet_contents(
                 if let Some(patch) = diff_raw {
                     let preview: String = patch.lines().take(200).collect::<Vec<_>>().join("\n");
                     dcol = dcol.child(
-                        el().w_full()
+                        col()
+                            .w_full()
+                            .min_w(0.0)
                             .px(10.0)
                             .py(10.0)
                             .radius(k.radius.sm)
@@ -5333,6 +5338,8 @@ fn render_top_sheet_contents(
                                 } else {
                                     preview
                                 })
+                                .w_full()
+                                .min_w(0.0)
                                 .font(k.ty.small.mono())
                                 .color(c.text_base)
                                 .wrap_anywhere()
@@ -5992,6 +5999,84 @@ mod tests {
         decide_as_reviewed(&mut state, "env-home", key.clone(), "accept", prompt, seen);
         assert_eq!(state.error_banner, None);
         assert!(state.pending_request_in_env("env-home", &key).is_none(), "it was answered");
+    }
+
+    #[test]
+    fn hub_expanded_approval_and_diff_sheet_wrap_long_lines() {
+        let mut state = AppState::new_with_fixtures();
+        state.environment.environment_id = "env-home".to_owned();
+        state.switch_tab(WorkspaceTab::Master);
+        let stable = "env-home/thr-ws-backpressure/req-42";
+        state.master_feed.expanded_approvals.clear();
+        state.master_feed.collapsed_approvals.clear();
+        state.master_feed.toggle_approval_expanded(stable.to_owned(), false);
+
+        let long_cmd = format!(
+            "/bin/zsh -lc 'cat \"${{XDG_CACHE_HOME:-$HOME/.cache}}/{}/send.jsonl\"'",
+            "z".repeat(160)
+        );
+        let items = state.timelines.get_mut("thr-ws-backpressure").unwrap();
+        let req = items
+            .iter_mut()
+            .find_map(|item| match item {
+                TimelineItem::ApprovalRequest(req) => Some(req),
+                _ => None,
+            })
+            .expect("fixture approval");
+        req.prompt = long_cmd.clone();
+
+        let mut rt = Runtime::new(state, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let card = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("master-ask-approval/env-home/thr-ws-backpressure/req-42"))
+            .expect("hub approval card should render");
+        let cmd_el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(long_cmd.as_str()))
+            .expect("hub approval command should render");
+        assert!(
+            cmd_el.rect[0] + cmd_el.rect[2] <= card.rect[0] + card.rect[2] - 18.0 + 0.5,
+            "hub approval command {:?} overflows card {:?}",
+            cmd_el.rect,
+            card.rect
+        );
+        assert!(cmd_el.rect[3] > 24.0, "hub approval command should wrap, got {:?}", cmd_el.rect);
+
+        // Also verify the Hub sheet diff preview wraps long lines inside `master-sheet-diff-scroll`.
+        let long_diff = format!("+const VALUE: &str = \"{}\";", "d".repeat(220));
+        rt.update(|s, _| {
+            s.selected_thread = Some("thr-other".to_owned());
+            s.thread_diffs.insert("thr-ws-backpressure".to_owned(), long_diff.clone());
+            s.master_feed.sheet_stack.clear();
+            s.master_feed.sheet_stack.push(crate::app::MasterSheetLayer::thread(
+                1,
+                "env-home".to_owned(),
+                "thr-ws-backpressure".to_owned(),
+                true,
+            ));
+            s.master_feed.bump();
+        });
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        let elements = rt.elements();
+        let diff_scroll = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("master-sheet-diff-scroll"))
+            .expect("hub diff sheet should render");
+        let diff_el = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(long_diff.as_str()))
+            .expect("hub diff preview text should render");
+        assert!(
+            diff_el.rect[0] + diff_el.rect[2] <= diff_scroll.rect[0] + diff_scroll.rect[2] - 24.0 + 0.5,
+            "hub diff preview {:?} overflows sheet {:?}",
+            diff_el.rect,
+            diff_scroll.rect
+        );
+        assert!(diff_el.rect[3] > 24.0, "hub diff preview should wrap, got {:?}", diff_el.rect);
     }
 
     #[test]
