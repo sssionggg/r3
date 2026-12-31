@@ -460,21 +460,51 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     };
     let choices = s.server_choices();
     let home = s.home_master_env_id();
+    let focused_env = norm_env_id(&s.environment.environment_id);
+    let show_home_controls = !choices.is_empty() || focused_env != home;
     let detail = |id: &str, trouble: Option<&str>| {
-        let is_home = !choices.is_empty() && norm_env_id(id) == home;
+        let is_home = show_home_controls && norm_env_id(id) == home;
         let words: Vec<&str> = is_home.then_some("Hub home").into_iter().chain(trouble).collect();
         (!words.is_empty()).then(|| words.join(" · "))
     };
+    let set_home_btn = |env_id: String, label: &str| {
+        row()
+            .key(format!("nav-server-set-home/{env_id}"))
+            .role("button")
+            .tab_stop(k)
+            .label(format!("Set {label} as Hub home"))
+            .h(20.0)
+            .px(6.0)
+            .radius(4.5)
+            .center()
+            .shrink_by(0.0)
+            .cursor(Cursor::Pointer)
+            .fill(c.layer_02)
+            .hover_fill(c.layer_03)
+            .on_press(move |s: &mut AppState| {
+                s.set_home_master_env(env_id.clone());
+                s.nav_server_menu_open = false;
+            })
+            .child(
+                text("Set home")
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted)
+                    .nowrap(),
+            )
+    };
     let (status, color) = connection_status_look(&s.connection, k);
     let is_live = s.connection.is_live();
+    let focused_name = server_name(s);
+    let can_set_focused_home = show_home_controls && is_live && focused_env != home;
     let mut servers = col().key("nav-server-list").w_full().gap(1.0).child(
         item(
             format!("nav-server-item/{}", s.environment.environment_id),
             status_dot(color),
-            server_name(s),
+            focused_name.clone(),
             detail(&s.environment.environment_id, (!is_live).then_some(status)),
             None,
         )
+        .children(can_set_focused_home.then(|| set_home_btn(focused_env.clone(), &focused_name)))
         .child(icon(&ICON_CHECK, 11.0).color(c.text_accent))
         .on_press(|s: &mut AppState| {
             s.nav_server_menu_open = false;
@@ -487,6 +517,8 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         let is_live = server.reach == Some(Reach::Live);
         let trouble = server.reach.map_or(Some("not connected"), Reach::trouble);
         let id = server.id.clone();
+        let server_norm = norm_env_id(&server.id);
+        let can_set_home = show_home_controls && is_live && server_norm != home;
         servers = servers.child(
             item(
                 format!("nav-server-item/{}", server.id),
@@ -495,6 +527,7 @@ pub fn mount_server_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 detail(&server.id, trouble),
                 None,
             )
+            .children(can_set_home.then(|| set_home_btn(server_norm, &server.label)))
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.nav_server_menu_open = false;
                 if !s.focus_environment(&id, None) {
