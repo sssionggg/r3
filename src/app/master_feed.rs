@@ -37,6 +37,203 @@ const MAX_PROCESSED_HUB_MESSAGES: usize = 500;
 const MAX_SUPPRESSED_RUNS: usize = 250;
 const FEED_RETENTION_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 const MAX_CONCURRENT_PREFETCHES: usize = 4;
+const MAX_PREVIEW_PREFETCH_BATCH: usize = 32;
+const MAX_CACHED_TAKEAWAYS: usize = 256;
+/// Sentinel stamp for takeaways captured while a thread is still running or from a stale timeline
+/// slice: keeps readable fallback text without blocking preview prefetch once the run completes.
+const INCOMPLETE_TAKEAWAY_STAMP: &str = "\0incomplete";
+
+/// Lightweight in-memory takeaway summary for a Hub thread row.
+///
+/// Retained independently of heavy `timelines` and `cached_thread_pages` (LRU 24) so memory
+/// pressure sweeps, LRU eviction, and same-environment reconnects never wipe row descriptions.
+/// Kept strictly in memory (never persisted to disk).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CachedTakeaway {
+    pub stamp: String,
+    pub assistant: Option<String>,
+    pub plan: Option<String>,
+}
+
+fn strip_markdown_inline(stripped: &str) -> String {
+    let mut cleaned = String::with_capacity(stripped.len());
+    let chars: Vec<char> = stripped.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '['
+            && let Some(close_br) = chars[i + 1..].iter().position(|&ch| ch == ']')
+        {
+            let br_idx = i + 1 + close_br;
+            if br_idx + 1 < chars.len()
+                && chars[br_idx + 1] == '('
+                && let Some(close_p) = chars[br_idx + 2..].iter().position(|&ch| ch == ')')
+            {
+                for &c in &chars[i + 1..br_idx] {
+                    if c != '*' && c != '`' {
+                        cleaned.push(c);
+                    }
+                }
+                i = br_idx + 2 + close_p + 1;
+                continue;
+            }
+        }
+        let c = chars[i];
+        if c != '*' && c != '`' {
+            cleaned.push(c);
+        }
+        i += 1;
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_preamble_line(raw_trimmed: &str, cleaned: &str) -> bool {
+    if raw_trimmed.starts_with('#') {
+        return true;
+    }
+    if raw_trimmed.starts_with("**")
+        && raw_trimmed.ends_with("**")
+        && raw_trimmed.len() > 4
+        && !raw_trimmed[2..raw_trimmed.len() - 2].contains("**")
+    {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.ends_with(':') && cleaned.len() <= 48 {
+        return true;
+    }
+    lower.starts_with("executive summary")
+        || lower.starts_with("council verdict")
+        || lower == "summary"
+        || lower == "overview"
+        || lower == "tl;dr"
+        || lower == "what changed"
+        || lower == "result"
+        || lower == "verdict"
+}
+
+/// Deterministic 1-line takeaway extractor: skips markdown headings, rules, and boilerplate
+/// preambles (`Executive Summary`, `Council Verdict`, etc.) when substantive prose follows, and
+/// returns the first clean takeaway line without chaining multiple headings with ` · `.
+pub(crate) fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut fallback: Option<String> = None;
+    let mut best: Option<String> = None;
+    let mut in_fence = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|ch| matches!(ch, '-' | '_' | '*' | '=' | '─' | '—' | ' '))
+        {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '>', '•'])
+            .trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        let mut collapsed = strip_markdown_inline(stripped);
+        if collapsed.is_empty() {
+            continue;
+        }
+        // Strip leading `"Short answer:"` / `"TL;DR:"` label prefixes while keeping the answer.
+        for prefix in [
+            "Short answer:",
+            "Short answer —",
+            "TL;DR:",
+            "TL;DR —",
+            "Bottom line:",
+        ] {
+            if let Some(rest) = collapsed
+                .strip_prefix(prefix)
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                collapsed = rest.to_owned();
+                break;
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(collapsed.clone());
+        }
+        if is_preamble_line(trimmed, &collapsed) {
+            continue;
+        }
+        best = Some(collapsed);
+        break;
+    }
+
+    let chosen = best.or(fallback).unwrap_or_default();
+    let trimmed = chosen.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars().take(max_chars) {
+        out.push(ch);
+    }
+    if let Some(last_space) = out.rfind(' ')
+        && last_space > max_chars / 2
+    {
+        out.truncate(last_space);
+    }
+    format!("{}…", out.trim_end_matches([' ', '.', ',', ';', ':', '·']))
+}
+
+/// Extracts the latest clean assistant takeaway line from a timeline slice.
+pub(crate) fn extract_assistant_takeaway_from_items(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        if let TimelineItem::AssistantMessage { text: body, .. } = item
+            && !body.trim().is_empty()
+        {
+            let ex = clean_preview_excerpt(body, 140);
+            if !ex.is_empty() {
+                return Some(ex);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the latest clean proposed-plan (or fallback assistant) takeaway line from a slice.
+pub(crate) fn extract_plan_takeaway_from_items(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        match item {
+            TimelineItem::ProposedPlan { markdown, .. } if !markdown.trim().is_empty() => {
+                let ex = clean_preview_excerpt(markdown, 140);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            TimelineItem::AssistantMessage { text: body, .. } if !body.trim().is_empty() => {
+                let ex = clean_preview_excerpt(body, 140);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Stable per-run stamp identifying which run a thread's cached preview corresponds to.
+pub(crate) fn thread_preview_stamp(thr: &ThreadShell) -> String {
+    thr.latest_run_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&thr.updated_at)
+        .to_owned()
+}
 
 /// Sentinel `env_id` identifying a standalone custom Hub event row in hover/focus/triage state.
 pub const CUSTOM_EVENT_ROW_ENV: &str = "__custom__";
@@ -875,6 +1072,11 @@ pub struct MasterFeedState {
     pub last_cleared_read_ids: Vec<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
     preview_prefetched: HashSet<(String, String, String)>,
+    /// Lightweight in-memory takeaway cache (`(env_id, thread_id) -> CachedTakeaway`), LRU-capped
+    /// at `MAX_CACHED_TAKEAWAYS`, surviving timeline pruning, 24-page cache LRU eviction, memory
+    /// warnings, and same-environment reconnects.
+    takeaway_cache: HashMap<(String, String), CachedTakeaway>,
+    takeaway_cache_order: VecDeque<(String, String)>,
     /// Inline expanded approvals (explicitly toggled open by the user).
     pub expanded_approvals: HashSet<String>,
     /// Inline collapsed approvals (explicitly collapsed so auto-expand doesn't fight the user).
@@ -959,6 +1161,8 @@ impl Default for MasterFeedState {
             group_by_repo: false,
             last_cleared_read_ids: Vec::new(),
             preview_prefetched: HashSet::new(),
+            takeaway_cache: HashMap::new(),
+            takeaway_cache_order: VecDeque::new(),
             expanded_approvals: HashSet::new(),
             collapsed_approvals: HashSet::new(),
             needs_you_hover_frozen: false,
@@ -1257,6 +1461,8 @@ impl MasterFeedState {
         self.frozen_row_order.clear();
         self.last_cleared_read_ids.clear();
         self.preview_prefetched.clear();
+        self.takeaway_cache.clear();
+        self.takeaway_cache_order.clear();
         self.clear_needs_you_hover_freeze();
         self.frozen_visible_refs = None;
         self.last_full_snapshot_msg_count = None;
@@ -1307,6 +1513,8 @@ impl MasterFeedState {
             self.new_work.pending_scratch_req = None;
         }
         self.preview_prefetched.retain(|(e, _, _)| e != &env);
+        self.takeaway_cache.retain(|(e, _), _| e != &env);
+        self.takeaway_cache_order.retain(|(e, _)| e != &env);
         self.frozen_visible_refs = None;
         if self
             .snooze_menu_target
@@ -1522,6 +1730,78 @@ impl MasterFeedState {
         self.prune(now_epoch_ms());
         self.mark_dirty();
     }
+
+    pub(crate) fn cached_takeaway(&self, env_id: &str, thread_id: &str) -> Option<&CachedTakeaway> {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.takeaway_cache.get(&key)
+    }
+
+    pub(crate) fn store_takeaway(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        entry: CachedTakeaway,
+    ) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        let unchanged = self.takeaway_cache.get(&key).is_some_and(|cur| cur == &entry);
+        self.takeaway_cache_order.retain(|k| k != &key);
+        self.takeaway_cache_order.push_back(key.clone());
+        if unchanged {
+            return false;
+        }
+        self.takeaway_cache.insert(key, entry);
+        while self.takeaway_cache.len() > MAX_CACHED_TAKEAWAYS {
+            let Some(oldest) = self.takeaway_cache_order.pop_front() else {
+                break;
+            };
+            self.takeaway_cache.remove(&oldest);
+        }
+        true
+    }
+
+    pub(crate) fn remove_takeaway(&mut self, env_id: &str, thread_id: &str) -> bool {
+        let key = (norm_env_id(env_id), thread_id.to_owned());
+        self.takeaway_cache_order.retain(|k| k != &key);
+        self.takeaway_cache.remove(&key).is_some()
+    }
+
+    pub(crate) fn clear_preview_prefetched_for_env(&mut self, env_id: &str) {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched.retain(|(e, _, _)| e != &env);
+    }
+
+    pub(crate) fn clear_all_preview_prefetched(&mut self) {
+        self.preview_prefetched.clear();
+    }
+
+    pub(crate) fn unmark_preview_prefetched(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched
+            .retain(|(e, t, _)| !(e == &env && t == thread_id));
+    }
+
+    pub(crate) fn is_preview_prefetched(&self, env_id: &str, thread_id: &str) -> bool {
+        let env = norm_env_id(env_id);
+        self.preview_prefetched
+            .iter()
+            .any(|(e, t, _)| e == &env && t == thread_id)
+    }
+
+    pub(crate) fn forget_thread(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.takeaway_cache
+            .retain(|(e, t), _| !(e == &env && t == thread_id));
+        self.takeaway_cache_order
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.preview_prefetched
+            .retain(|(e, t, _)| !(e == &env && t == thread_id));
+        self.prefetch_queue
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.prefetch_in_flight
+            .retain(|(e, t)| !(e == &env && t == thread_id));
+        self.prefetch_retries
+            .retain(|(e, t), _| !(e == &env && t == thread_id));
+    }
 }
 
 pub(crate) fn forget_master_stream_env_on_disk(env_id: &str) {
@@ -1662,6 +1942,9 @@ impl AppState {
             existing.disclosed_to_master = false;
             self.master_feed.mark_dirty();
             self.scan_thread_preview_or_prefetch_hub_events(&key.env_id, &key.thread_id, true, true);
+            if self.is_master_page_active() {
+                self.prefetch_recent_master_previews();
+            }
             return;
         }
 
@@ -3513,54 +3796,234 @@ impl AppState {
         self.drain_master_waiting_prefetches();
     }
 
-    /// Lazily prefetches bounded snapshots for up to 6 recent unhandled Finished / PlanReady /
-    /// Failed stream cards that lack both a loaded timeline and a shell message preview so cards
-    /// display rich 2-line human takeaways automatically without manual clicks.
+    /// Lazily prefetches bounded snapshots for up to `MAX_PREVIEW_PREFETCH_BATCH` visible
+    /// non-running `Unread` / `Decide` Hub rows (newest-first, matching the rendered stream) that
+    /// lack a fresh takeaway, so rows display 2-line human takeaways automatically even when the
+    /// server omits `latestVisibleMessage`.
     pub(crate) fn prefetch_recent_master_previews(&mut self) {
+        let proj = self.project_hq_stream();
         let mut to_fetch: Vec<(String, String, String)> = Vec::new();
-        for entry in self.master_feed.entries.iter().rev() {
-            if to_fetch.len() >= 6 {
-                break;
+        'bands: for band in proj.bands.iter().rev() {
+            for row in band.rows.iter().rev() {
+                if to_fetch.len() >= MAX_PREVIEW_PREFETCH_BATCH {
+                    break 'bands;
+                }
+                if row.level == HqRowLevel::Read
+                    || row.is_running
+                    || row.decide_reason == Some(HqDecideReason::Failed)
+                {
+                    continue;
+                }
+                let Some(thr) = self.thread_in_env(&row.env_id, &row.thread_id) else {
+                    continue;
+                };
+                if thr.deleted_at.is_some()
+                    || thr.is_archived()
+                    || thr.is_settled()
+                    || thr.is_working_or_waiting()
+                {
+                    continue;
+                }
+                let plan_ready = row.decide_reason == Some(HqDecideReason::PlanReady);
+                if self.thread_has_fresh_takeaway(&row.env_id, thr, plan_ready) {
+                    continue;
+                }
+                let env = norm_env_id(&row.env_id);
+                let stamp = thread_preview_stamp(thr);
+                let dedup = (env.clone(), row.thread_id.clone(), stamp);
+                if self.master_feed.preview_prefetched.contains(&dedup)
+                    || to_fetch
+                        .iter()
+                        .any(|(e, t, _)| e == &env && t == &row.thread_id)
+                {
+                    continue;
+                }
+                to_fetch.push(dedup);
             }
-            if !entry.is_active() || matches!(entry.kind, MasterFeedKind::PrChanged { .. }) {
-                continue;
-            }
-            let Some(thr) = self.thread_in_env(&entry.env_id, &entry.thread_id) else {
-                continue;
-            };
-            if thr.deleted_at.is_some() || thr.is_archived() || thr.is_settled() {
-                continue;
-            }
-            if !self.timeline_slice_in_env(&entry.env_id, &entry.thread_id).is_empty() {
-                continue;
-            }
-            if thr
-                .latest_visible_message
-                .as_deref()
-                .is_some_and(|m| !m.text.trim().is_empty())
-            {
-                continue;
-            }
-            let env = norm_env_id(&entry.env_id);
-            let stamp = thr
-                .latest_run_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&thr.updated_at)
-                .to_owned();
-            let dedup = (env.clone(), entry.thread_id.clone(), stamp);
-            if self.master_feed.preview_prefetched.contains(&dedup)
-                || to_fetch.iter().any(|(e, t, _)| e == &env && t == &entry.thread_id)
-            {
-                continue;
-            }
-            to_fetch.push(dedup);
         }
         for (env, tid, stamp) in to_fetch {
             self.master_feed
                 .preview_prefetched
                 .insert((env.clone(), tid.clone(), stamp));
             self.enqueue_master_waiting_prefetch(&env, &tid);
+        }
+    }
+
+    /// Returns whether the currently loaded timeline / cached page for `thr` is known to belong to
+    /// an earlier run than `thr.latest_run_id` (or marked stale on a pooled server).
+    pub(crate) fn timeline_slice_is_stale_for_thread(&self, env_id: &str, thr: &ThreadShell) -> bool {
+        let env = norm_env_id(env_id);
+        let latest_rid = thr.latest_run_id.as_deref().filter(|s| !s.is_empty());
+        if norm_env_id(&self.environment.environment_id) == env {
+            if self.timelines.contains_key(&thr.id) {
+                if let Some(rid) = latest_rid
+                    && let Some(run_map) = self.timeline_run_ids.get(&thr.id)
+                    && !run_map.is_empty()
+                    && !run_map.values().any(|r| r == rid)
+                {
+                    return true;
+                }
+            } else if let Some(page) = self.cached_thread_pages.get(&thr.id)
+                && let Some(rid) = latest_rid
+                && !page.run_ids.is_empty()
+                && !page.run_ids.values().any(|r| r == rid)
+            {
+                return true;
+            }
+        } else if let Some(other) = self.other_servers.get(&env) {
+            if other.live.stale_timeline_threads.contains(&thr.id) {
+                return true;
+            }
+            if other.live.timelines.contains_key(&thr.id) {
+                if let Some(rid) = latest_rid
+                    && let Some(run_map) = other.live.timeline_run_ids.get(&thr.id)
+                    && !run_map.is_empty()
+                    && !run_map.values().any(|r| r == rid)
+                {
+                    return true;
+                }
+            } else if let Some(page) = other.live.cached_thread_pages.get(&thr.id)
+                && let Some(rid) = latest_rid
+                && !page.run_ids.is_empty()
+                && !page.run_ids.values().any(|r| r == rid)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true when `thr` already has a fresh takeaway for its current run (via shell preview,
+    /// compact `takeaway_cache`, or a non-stale in-memory timeline/cached page).
+    fn thread_has_fresh_takeaway(&self, env_id: &str, thr: &ThreadShell, plan_ready: bool) -> bool {
+        if thr
+            .latest_visible_message
+            .as_deref()
+            .is_some_and(|m| !m.text.trim().is_empty())
+        {
+            return true;
+        }
+        let stamp = thread_preview_stamp(thr);
+        if let Some(cached) = self.master_feed.cached_takeaway(env_id, &thr.id)
+            && cached.stamp == stamp
+            && (if plan_ready {
+                cached.plan.is_some()
+            } else {
+                cached.assistant.is_some()
+            })
+        {
+            return true;
+        }
+        if !self.timeline_slice_is_stale_for_thread(env_id, thr) {
+            let slice = self.timeline_slice_in_env(env_id, &thr.id);
+            let extracted = if plan_ready {
+                extract_plan_takeaway_from_items(slice)
+            } else {
+                extract_assistant_takeaway_from_items(slice)
+            };
+            if extracted.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extracts and caches the compact takeaway for `(env_id, thread_id)` from `items` when they
+    /// contain a substantive assistant reply or proposed plan. Never overwrites a prior takeaway
+    /// with empty text (e.g. a `[UserMessage]`-only slice captured mid-run).
+    pub(crate) fn record_thread_takeaway_from_items(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+        items: &[TimelineItem],
+        shell_hint: Option<&ThreadShell>,
+    ) {
+        let assistant = extract_assistant_takeaway_from_items(items);
+        let plan = extract_plan_takeaway_from_items(items);
+        if assistant.is_none() && plan.is_none() {
+            return;
+        }
+        let env = norm_env_id(env_id);
+        let live_thr = self.thread_in_env(&env, thread_id);
+        let thr = live_thr.or(shell_hint);
+        let stamp = match thr {
+            Some(t) if t.is_working_or_waiting() => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+            Some(t) => thread_preview_stamp(t),
+            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+        };
+        if self.master_feed.store_takeaway(
+            &env,
+            thread_id,
+            CachedTakeaway {
+                stamp,
+                assistant,
+                plan,
+            },
+        ) {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Snapshots `(env_id, thread_id)`'s current in-memory timeline or cached page into
+    /// `takeaway_cache`, marking the stamp incomplete if the slice is stale or still running.
+    pub(crate) fn record_thread_takeaway_from_env_slice(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let slice = self.timeline_slice_in_env(&env, thread_id);
+        let assistant = extract_assistant_takeaway_from_items(slice);
+        let plan = extract_plan_takeaway_from_items(slice);
+        if assistant.is_none() && plan.is_none() {
+            return;
+        }
+        let stamp = match self.thread_in_env(&env, thread_id) {
+            Some(t) if t.is_working_or_waiting() || self.timeline_slice_is_stale_for_thread(&env, t) => {
+                INCOMPLETE_TAKEAWAY_STAMP.to_owned()
+            }
+            Some(t) => thread_preview_stamp(t),
+            None => INCOMPLETE_TAKEAWAY_STAMP.to_owned(),
+        };
+        if self.master_feed.store_takeaway(
+            &env,
+            thread_id,
+            CachedTakeaway {
+                stamp,
+                assistant,
+                plan,
+            },
+        ) {
+            self.master_feed.bump();
+        }
+    }
+
+    /// Recomputes or clears `(env_id, thread_id)`'s cached takeaway after an item or run is
+    /// explicitly removed (e.g., rollback), so rolled-back replies never linger in Hub.
+    pub(crate) fn refresh_thread_takeaway_after_mutation(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        let slice = self.timeline_slice_in_env(&env, thread_id);
+        let assistant = extract_assistant_takeaway_from_items(slice);
+        let plan = extract_plan_takeaway_from_items(slice);
+        if assistant.is_none() && plan.is_none() {
+            if self.master_feed.remove_takeaway(&env, thread_id) {
+                self.master_feed.bump();
+            }
+        } else {
+            self.record_thread_takeaway_from_env_slice(&env, thread_id);
+        }
+    }
+
+    /// Preserves lightweight takeaways for all focused-environment timelines and cached pages
+    /// before an aggressive memory-pressure sweep clears heavy timeline structures.
+    pub(crate) fn snapshot_focus_takeaways_before_clear(&mut self) {
+        let env = norm_env_id(&self.environment.environment_id);
+        let mut ids: Vec<String> = self
+            .timelines
+            .keys()
+            .chain(self.cached_thread_pages.keys())
+            .cloned()
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for tid in ids {
+            self.record_thread_takeaway_from_env_slice(&env, &tid);
         }
     }
 
@@ -3621,12 +4084,20 @@ impl AppState {
         let key = (norm_env_id(env_id), thread_id.to_owned());
         let removed = self.master_feed.prefetch_in_flight.remove(&key);
         if failed {
-            let still_waiting = self
-                .thread_in_env(&key.0, &key.1)
-                .is_some_and(ThreadShell::is_waiting_on_user);
+            let thr = self.thread_in_env(&key.0, &key.1);
+            let still_waiting = thr.is_some_and(ThreadShell::is_waiting_on_user);
+            let still_needs_preview = !still_waiting
+                && thr.is_some_and(|t| {
+                    t.deleted_at.is_none()
+                        && !t.is_archived()
+                        && !t.is_settled()
+                        && !t.is_working_or_waiting()
+                        && self.master_feed.is_preview_prefetched(&key.0, &key.1)
+                        && !self.thread_has_fresh_takeaway(&key.0, t, t.has_actionable_plan())
+                });
             let queued = self.master_feed.prefetch_queue.contains(&key);
             let attempts = self.master_feed.prefetch_retries.entry(key.clone()).or_insert(0);
-            if *attempts < 2 && still_waiting && !queued {
+            if *attempts < 2 && (still_waiting || still_needs_preview) && !queued {
                 *attempts += 1;
                 self.master_feed.prefetch_queue.push_back(key);
             }
@@ -3640,13 +4111,15 @@ impl AppState {
     }
 
     /// Releases any in-flight or queued prefetch slots belonging to `env_id` (called on disconnect
-    /// or session reset so dropped RPCs never permanently exhaust the 4 concurrent slots).
+    /// or session reset so dropped RPCs never permanently exhaust the 4 concurrent slots or leave
+    /// interrupted preview prefetches permanently poisoned in `preview_prefetched`).
     pub(crate) fn clear_master_prefetches_for_env(&mut self, env_id: &str) {
         let env = norm_env_id(env_id);
         let before = self.master_feed.prefetch_in_flight.len() + self.master_feed.prefetch_queue.len();
         self.master_feed.prefetch_in_flight.retain(|(e, _)| e != &env);
         self.master_feed.prefetch_queue.retain(|(e, _)| e != &env);
         self.master_feed.prefetch_retries.retain(|(e, _), _| e != &env);
+        self.master_feed.clear_preview_prefetched_for_env(&env);
         if self.master_feed.prefetch_in_flight.len() + self.master_feed.prefetch_queue.len() != before
         {
             self.master_feed.bump();
@@ -3666,6 +4139,9 @@ impl AppState {
             );
             if sent {
                 self.master_feed.prefetch_in_flight.insert(key);
+            } else {
+                // Bridge not live yet — clear `preview_prefetched` so it can retry once connected.
+                self.master_feed.unmark_preview_prefetched(env_id, thread_id);
             }
         }
     }

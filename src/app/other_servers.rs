@@ -2039,6 +2039,7 @@ impl AppState {
                         )
                     })
                     .then(|| page.items.clone());
+                let takeaway_page = std::sync::Arc::clone(&page);
                 let seq = page.snapshot_sequence;
                 let prev_seq = server
                     .live
@@ -2074,6 +2075,12 @@ impl AppState {
                         }
                     }
                 }
+                self.record_thread_takeaway_from_items(
+                    id,
+                    &thread_id,
+                    &takeaway_page.items,
+                    takeaway_page.shell_hint.as_deref(),
+                );
                 self.finish_master_waiting_prefetch(id, &thread_id);
                 if let Some(scan_items) = hub_scan_items {
                     let _ = self.scan_thread_hub_events_in_slice(id, &thread_id, &scan_items, true);
@@ -2108,6 +2115,7 @@ impl AppState {
                         loaded_earlier_pages: 0,
                     },
                 );
+                self.record_thread_takeaway_from_env_slice(id, &thread_id);
                 let _ = self.scan_thread_hub_events_in_env(id, &thread_id, false);
                 return;
             }
@@ -2962,18 +2970,20 @@ impl AppState {
             self.master_feed.bump();
             return;
         }
-        if let Some((srv_id, tid)) = unbind_master
-            && self
+        if let Some((srv_id, tid)) = unbind_master {
+            self.master_feed.forget_thread(&srv_id, &tid);
+            if self
                 .persisted
                 .master_threads
                 .get(&srv_id)
                 .map(String::as_str)
                 == Some(tid.as_str())
-        {
-            self.persisted.master_threads.remove(&srv_id);
-            self.save_persisted();
-            self.dock_badge_cache_key = None;
-            self.sync_dock_badge();
+            {
+                self.persisted.master_threads.remove(&srv_id);
+                self.save_persisted();
+                self.dock_badge_cache_key = None;
+                self.sync_dock_badge();
+            }
         }
         if let Some(msg) = error_banner_msg {
             self.set_error_banner(msg);

@@ -29,7 +29,11 @@ use crate::app::{
     HqRowLevel, HqThreadRow, HqTurnSpan, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY,
     HUB_SCROLL_KEY, HubFrom, MASTER_POPOUT_SCROLL_KEY, MasterComposerMode,
     MasterSheetKind,
-    MasterSheetLayer, NeedsYouSlot, master_feed::norm_env_id,
+    MasterSheetLayer, NeedsYouSlot,
+    master_feed::{
+        clean_preview_excerpt, extract_assistant_takeaway_from_items,
+        extract_plan_takeaway_from_items, norm_env_id, thread_preview_stamp,
+    },
 };
 use crate::hub_events::{CustomEventLevel, HubRoute, source_label};
 use crate::protocol::{
@@ -161,140 +165,6 @@ fn time_section_label(happened_ms: i64, now_sec: i64) -> &'static str {
     }
 }
 
-fn strip_markdown_inline(stripped: &str) -> String {
-    let mut cleaned = String::with_capacity(stripped.len());
-    let chars: Vec<char> = stripped.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '['
-            && let Some(close_br) = chars[i + 1..].iter().position(|&ch| ch == ']')
-        {
-            let br_idx = i + 1 + close_br;
-            if br_idx + 1 < chars.len()
-                && chars[br_idx + 1] == '('
-                && let Some(close_p) = chars[br_idx + 2..].iter().position(|&ch| ch == ')')
-            {
-                for &c in &chars[i + 1..br_idx] {
-                    if c != '*' && c != '`' {
-                        cleaned.push(c);
-                    }
-                }
-                i = br_idx + 2 + close_p + 1;
-                continue;
-            }
-        }
-        let c = chars[i];
-        if c != '*' && c != '`' {
-            cleaned.push(c);
-        }
-        i += 1;
-    }
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_preamble_line(raw_trimmed: &str, cleaned: &str) -> bool {
-    if raw_trimmed.starts_with('#') {
-        return true;
-    }
-    if raw_trimmed.starts_with("**")
-        && raw_trimmed.ends_with("**")
-        && raw_trimmed.len() > 4
-        && !raw_trimmed[2..raw_trimmed.len() - 2].contains("**")
-    {
-        return true;
-    }
-    let lower = cleaned.to_ascii_lowercase();
-    if lower.ends_with(':') && cleaned.len() <= 48 {
-        return true;
-    }
-    lower.starts_with("executive summary")
-        || lower.starts_with("council verdict")
-        || lower == "summary"
-        || lower == "overview"
-        || lower == "tl;dr"
-        || lower == "what changed"
-        || lower == "result"
-        || lower == "verdict"
-}
-
-/// Deterministic 1-line takeaway extractor: skips markdown headings, rules, and boilerplate
-/// preambles (`Executive Summary`, `Council Verdict`, etc.) when substantive prose follows, and
-/// returns the first clean takeaway line without chaining multiple headings with ` · `.
-fn clean_preview_excerpt(raw: &str, max_chars: usize) -> String {
-    let mut fallback: Option<String> = None;
-    let mut best: Option<String> = None;
-    let mut in_fence = false;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || trimmed.is_empty() {
-            continue;
-        }
-        if trimmed
-            .chars()
-            .all(|ch| matches!(ch, '-' | '_' | '*' | '=' | '─' | '—' | ' '))
-        {
-            continue;
-        }
-        let stripped = trimmed
-            .trim_start_matches('#')
-            .trim_start_matches(['-', '*', '>', '•'])
-            .trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        let mut collapsed = strip_markdown_inline(stripped);
-        if collapsed.is_empty() {
-            continue;
-        }
-        // Strip leading `"Short answer:"` / `"TL;DR:"` label prefixes while keeping the answer.
-        for prefix in [
-            "Short answer:",
-            "Short answer —",
-            "TL;DR:",
-            "TL;DR —",
-            "Bottom line:",
-        ] {
-            if let Some(rest) = collapsed
-                .strip_prefix(prefix)
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-            {
-                collapsed = rest.to_owned();
-                break;
-            }
-        }
-        if fallback.is_none() {
-            fallback = Some(collapsed.clone());
-        }
-        if is_preamble_line(trimmed, &collapsed) {
-            continue;
-        }
-        best = Some(collapsed);
-        break;
-    }
-
-    let chosen = best.or(fallback).unwrap_or_default();
-    let trimmed = chosen.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_owned();
-    }
-    let mut out = String::new();
-    for ch in trimmed.chars().take(max_chars) {
-        out.push(ch);
-    }
-    if let Some(last_space) = out.rfind(' ')
-        && last_space > max_chars / 2
-    {
-        out.truncate(last_space);
-    }
-    format!("{}…", out.trim_end_matches([' ', '.', ',', ';', ':', '·']))
-}
-
 /// Extracts a clean single-line takeaway for a consolidated `HqThreadRow`.
 fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -> String {
     if row.decide_reason == Some(HqDecideReason::Failed) {
@@ -307,47 +177,53 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
         }
         return "The latest run failed.".to_owned();
     }
+    let slice = s.timeline_slice_in_env(&row.env_id, &row.thread_id);
+    let slice_stale = thr.is_some_and(|t| s.timeline_slice_is_stale_for_thread(&row.env_id, t));
+    let cur_stamp = thr.map(thread_preview_stamp);
+    let cached = s.master_feed.cached_takeaway(&row.env_id, &row.thread_id);
+    let cached_is_fresh = cached.is_some_and(|c| cur_stamp.as_deref() == Some(c.stamp.as_str()));
+
     if row.decide_reason == Some(HqDecideReason::PlanReady) {
-        let slice = s.timeline_slice_in_env(&row.env_id, &row.thread_id);
-        for item in slice.iter().rev() {
-            match item {
-                TimelineItem::ProposedPlan { markdown, .. } if !markdown.trim().is_empty() => {
-                    let ex = clean_preview_excerpt(markdown, 140);
-                    if !ex.is_empty() {
-                        return ex;
-                    }
-                }
-                TimelineItem::AssistantMessage { text: body, .. } if !body.trim().is_empty() => {
-                    let ex = clean_preview_excerpt(body, 140);
-                    if !ex.is_empty() {
-                        return ex;
-                    }
-                }
-                _ => {}
-            }
+        if !slice_stale && let Some(ex) = extract_plan_takeaway_from_items(slice) {
+            return ex;
         }
-        return thr
+        if cached_is_fresh
+            && let Some(ex) = cached.and_then(|c| c.plan.as_deref().or(c.assistant.as_deref()))
+        {
+            return ex.to_owned();
+        }
+        if let Some(ex) = thr
             .and_then(|t| t.latest_visible_message.as_deref())
             .map(|m| clean_preview_excerpt(&m.text, 140))
             .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "Proposed plan is ready for your review.".to_owned());
-    }
-    let slice = s.timeline_slice_in_env(&row.env_id, &row.thread_id);
-    for item in slice.iter().rev() {
-        if let TimelineItem::AssistantMessage { text: body, .. } = item
-            && !body.trim().is_empty()
         {
-            let ex = clean_preview_excerpt(body, 140);
-            if !ex.is_empty() {
-                return ex;
-            }
+            return ex;
         }
+        if let Some(ex) = cached.and_then(|c| c.plan.as_deref().or(c.assistant.as_deref())) {
+            return ex.to_owned();
+        }
+        if slice_stale && let Some(ex) = extract_plan_takeaway_from_items(slice) {
+            return ex;
+        }
+        return "Proposed plan is ready for your review.".to_owned();
+    }
+    if !slice_stale && let Some(ex) = extract_assistant_takeaway_from_items(slice) {
+        return ex;
+    }
+    if cached_is_fresh && let Some(ex) = cached.and_then(|c| c.assistant.as_deref()) {
+        return ex.to_owned();
     }
     if let Some(ex) = thr
         .and_then(|t| t.latest_visible_message.as_deref())
         .map(|m| clean_preview_excerpt(&m.text, 140))
         .filter(|p| !p.is_empty())
     {
+        return ex;
+    }
+    if let Some(ex) = cached.and_then(|c| c.assistant.as_deref()) {
+        return ex.to_owned();
+    }
+    if slice_stale && let Some(ex) = extract_assistant_takeaway_from_items(slice) {
         return ex;
     }
     if let Some(pr) = row.worst_alert_pr() {
@@ -2578,7 +2454,7 @@ fn render_thread_row(
         let loading_preview = takeaway.is_empty()
             && s.master_feed
                 .prefetch_in_flight
-                .contains(&(env_id.clone(), thread_id.clone()));
+                .contains(&(norm_env_id(env_id), thread_id.clone()));
         let cta: Option<El> = match row_data.decide_reason {
             Some(HqDecideReason::PlanReady) if thr.is_some_and(ThreadShell::has_actionable_plan) => {
                 let i_env = env_id.clone();
