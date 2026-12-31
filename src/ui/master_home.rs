@@ -371,11 +371,33 @@ fn master_header_bar(
     k: &Kit,
 ) -> El {
     let c = &k.c;
+    let focused_env = norm_env_id(&s.environment.environment_id);
     let home_env = s.home_master_env_id();
     let home_label = s.env_label_for(&home_env);
     let is_busy = s.is_master_busy();
     let working_count = live.len();
     let now_sec = s.adjusted_epoch_ms().div_euclid(1000);
+
+    let mut live_envs = Vec::new();
+    if s.connection.is_live() {
+        live_envs.push(focused_env.clone());
+    }
+    for o in s.other_servers.list() {
+        if o.reach == crate::app::Reach::Live {
+            let id = norm_env_id(&o.id);
+            if !live_envs.contains(&id) {
+                live_envs.push(id);
+            }
+        }
+    }
+    let has_other_live_env = live_envs.iter().any(|id| id != &focused_env);
+    let home_differs = home_env != focused_env;
+    // In the main window the top-right server button already shows the focused machine, so only
+    // surface the Hub home pill when Hub is pinned to a different machine. In the detached HUD
+    // popout (which has no top-right server button), show it whenever multiple live machines exist
+    // or Hub home differs.
+    let show_home_pill = home_differs || (in_popout && has_other_live_env);
+    let can_switch_home = live_envs.iter().any(|id| id != &home_env);
 
     let mut spark = row()
         .key("master-home-spark")
@@ -399,6 +421,55 @@ fn master_header_bar(
             .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx));
     }
 
+    let home_env_pill = show_home_pill.then(|| {
+        let mut pill = row()
+            .key("master-home-env-pill")
+            .label(format!("Hub server: {home_label}"))
+            .h(20.0)
+            .px(7.0)
+            .radius(5.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(c.layer_02)
+            .child(
+                text(format!("Home: {home_label}"))
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted)
+                    .nowrap(),
+            );
+        if can_switch_home {
+            pill = pill
+                .role("button")
+                .tab_stop(k)
+                .cursor(Cursor::Pointer)
+                .hover_fill(c.layer_03)
+                .on_press(|s: &mut AppState| {
+                    let mut envs = Vec::new();
+                    if s.connection.is_live() {
+                        envs.push(norm_env_id(&s.environment.environment_id));
+                    }
+                    for o in s.other_servers.list() {
+                        if o.reach == crate::app::Reach::Live {
+                            let id = norm_env_id(&o.id);
+                            if !envs.contains(&id) {
+                                envs.push(id);
+                            }
+                        }
+                    }
+                    let cur = s.home_master_env_id();
+                    let next = match envs.iter().position(|e| e == &cur) {
+                        Some(idx) if envs.len() > 1 => Some(envs[(idx + 1) % envs.len()].clone()),
+                        Some(_) => None,
+                        None => envs.first().cloned(),
+                    };
+                    if let Some(next) = next {
+                        s.set_home_master_env(next);
+                    }
+                });
+        }
+        pill
+    });
+
     let title = row()
         .key("master-home-title")
         .gap(6.0)
@@ -411,44 +482,7 @@ fn master_header_bar(
                 .color(c.text_strong)
                 .nowrap()
         }))
-        .child(
-            row()
-                .key("master-home-env-pill")
-                .role("button")
-                .tab_stop(k)
-                .label(format!("Hub server: {home_label}"))
-                .h(20.0)
-                .px(7.0)
-                .radius(5.0)
-                .center()
-                .shrink_by(0.0)
-                .cursor(Cursor::Pointer)
-                .fill(c.layer_02)
-                .hover_fill(c.layer_03)
-                .on_press(|s: &mut AppState| {
-                    let mut envs = vec![norm_env_id(&s.environment.environment_id)];
-                    for o in s.other_servers.list() {
-                        if o.reach == crate::app::Reach::Live {
-                            let id = norm_env_id(&o.id);
-                            if !envs.contains(&id) {
-                                envs.push(id);
-                            }
-                        }
-                    }
-                    if envs.len() > 1 {
-                        let cur = s.home_master_env_id();
-                        let idx = envs.iter().position(|e| e == &cur).unwrap_or(0);
-                        let next = envs[(idx + 1) % envs.len()].clone();
-                        s.set_home_master_env(next);
-                    }
-                })
-                .child(
-                    text(format!("Home: {home_label}"))
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted)
-                        .nowrap(),
-                ),
-        );
+        .children(home_env_pill);
 
     // Ambient Working pill (toggles live working threads popover)
     let working_pill = row()
