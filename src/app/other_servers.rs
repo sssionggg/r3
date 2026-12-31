@@ -3012,6 +3012,20 @@ impl AppState {
         }
     }
 
+    /// Cancels reconnect backoff on pooled servers that are offline or retrying without
+    /// unnecessarily probing healthy live connections.
+    pub(super) fn wake_offline_other_servers(&mut self) {
+        for server in self.other_servers.list_mut() {
+            if server.try_again_at.take().is_some() {
+                server.way = None;
+            } else if matches!(server.reach, Reach::Offline)
+                && let Some(bridge) = &server.bridge
+            {
+                bridge.send(ClientCommand::WakeProbe);
+            }
+        }
+    }
+
     /// Another server is about to take the place of the open one, whose threads stay in the list.
     pub(super) fn keep_threads_of_open_server(&mut self, next: &str) {
         let left = &self.environment;

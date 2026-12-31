@@ -31,7 +31,7 @@ use crate::storage::{app_file_path, load_json_from, write_private_atomic};
 use crate::tracked::TrackedVec;
 
 const MASTER_STREAM_FILE: &str = "master-stream.json";
-const MAX_FEED_ENTRIES: usize = 250;
+const MAX_FEED_ENTRIES: usize = 1000;
 const MAX_CUSTOM_EVENTS: usize = 250;
 const MAX_PROCESSED_HUB_MESSAGES: usize = 500;
 const MAX_SUPPRESSED_RUNS: usize = 250;
@@ -1275,13 +1275,43 @@ impl MasterFeedState {
         }
     }
 
-    fn prune(&mut self, now_ms: i64) {
+    pub(super) fn prune(&mut self, now_ms: i64) {
         let cutoff = now_ms.saturating_sub(FEED_RETENTION_MS);
-        self.entries
-            .retain(|e| e.happened_ms >= cutoff && !e.is_unlinked_pr());
+        // Drop expired entries, unlinked PR entries, and dead superseded non-dismissed entries so
+        // superseded history never evicts active inbox threads from the journal.
+        self.entries.retain(|e| {
+            e.happened_ms >= cutoff && !e.is_unlinked_pr() && !(e.superseded && !e.dismissed)
+        });
         if self.entries.len() > MAX_FEED_ENTRIES {
-            let drop_n = self.entries.len() - MAX_FEED_ENTRIES;
-            let mut next = self.entries.as_slice()[drop_n..].to_vec();
+            let mut drop_n = self.entries.len() - MAX_FEED_ENTRIES;
+            let mut keep = vec![true; self.entries.len()];
+            // Prefer trimming oldest dismissed tombstones before ever evicting active entries.
+            for (idx, e) in self.entries.iter().enumerate() {
+                if drop_n == 0 {
+                    break;
+                }
+                if !e.is_active() {
+                    keep[idx] = false;
+                    drop_n -= 1;
+                }
+            }
+            for flag in &mut keep {
+                if drop_n == 0 {
+                    break;
+                }
+                if *flag {
+                    *flag = false;
+                    drop_n -= 1;
+                }
+            }
+            let mut next: Vec<MasterFeedEntry> = self
+                .entries
+                .as_slice()
+                .iter()
+                .zip(keep)
+                .filter(|(_, keep_it)| *keep_it)
+                .map(|(e, _)| e.clone())
+                .collect();
             next.shrink_to_fit();
             self.entries = TrackedVec::from(next);
         }
@@ -1700,13 +1730,11 @@ impl AppState {
             {
                 continue;
             }
-            let unread = if is_focused {
-                self.is_thread_unread(thr)
-            } else if let Some(other) = self.other_servers.get(&env) {
-                self.is_unseen_elsewhere(other, thr)
-            } else {
-                false
-            };
+            let unread = self.is_thread_unread_in_env(&env, thr);
+            let is_cancelled_or_stopped = matches!(
+                thr.effective_runtime_status(),
+                "interrupted" | "cancelled"
+            ) || thr.latest_run_stop_requested == Some(true);
             let woke_ms = self.unseen_snooze_wake_ms_in_env(&env, thr);
             let run_id = thr.latest_run_id.as_deref().map(str::to_owned);
             let completed_at = thr
@@ -1726,7 +1754,7 @@ impl AppState {
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
                     .unwrap_or_else(now_epoch_ms);
                 Some((MasterFeedKind::Failed { run_id }, ts))
-            } else if unread && completed_at.is_some() {
+            } else if unread && !is_cancelled_or_stopped && completed_at.is_some() {
                 let ts = completed_at
                     .and_then(parse_iso8601_utc_ms)
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
@@ -1750,7 +1778,7 @@ impl AppState {
         // Sort newest-first, keep all unread/actionable threads (generous bound), then append
         // oldest-to-newest so chronological order and front-pruning stay consistent.
         eligible.sort_by_key(|a| std::cmp::Reverse(a.2));
-        eligible.truncate(64);
+        eligible.truncate(256);
         eligible.reverse();
 
         for (thr, kind, happened_ms) in eligible {
@@ -3046,6 +3074,68 @@ impl AppState {
         // run so live running reconciliation does not immediately resurrect it, while still
         // allowing its completion or a subsequent run to surface normally.
         let now_ms = self.adjusted_epoch_ms();
+        let completed_tombstones: Vec<(String, String, Option<String>, i64)> = dismissed_threads
+            .iter()
+            .filter_map(|(env, tid)| {
+                let thr = self.thread_in_env(env, tid)?;
+                if self.is_thread_running_for_hq(env, thr) {
+                    return None;
+                }
+                let completed_ms = thr
+                    .latest_result_completed_at()
+                    .or(thr.latest_run_completed_at.as_deref())
+                    .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| {
+                        thr.latest_visible_message
+                            .as_deref()
+                            .and_then(|m| parse_iso8601_utc_ms(&m.updated_at))
+                    })
+                    .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
+                    .unwrap_or(now_ms);
+                let run_id = thr.latest_run_id.as_deref();
+                let already = self.master_feed.entries.iter().any(|e| {
+                    if !e.dismissed || e.env_id != *env || e.thread_id != *tid {
+                        return false;
+                    }
+                    match &e.kind {
+                        MasterFeedKind::Finished { run_id: entry_run, .. }
+                        | MasterFeedKind::Failed { run_id: entry_run }
+                        | MasterFeedKind::PlanReady { run_id: entry_run } => {
+                            if let (Some(er), Some(tr)) = (entry_run.as_deref(), run_id) {
+                                er == tr
+                            } else {
+                                e.happened_ms >= completed_ms
+                            }
+                        }
+                        MasterFeedKind::PrChanged { .. } | MasterFeedKind::Woke { .. } => {
+                            e.happened_ms >= completed_ms
+                        }
+                        _ => false,
+                    }
+                });
+                (!already).then(|| (env.clone(), tid.clone(), run_id.map(str::to_owned), completed_ms))
+            })
+            .collect();
+        for (env, tid, run_id, completed_ms) in completed_tombstones {
+            self.master_feed.entries.push(MasterFeedEntry {
+                id: format!("live/{env}/{tid}/{completed_ms}"),
+                env_id: env,
+                thread_id: tid,
+                kind: MasterFeedKind::Finished {
+                    run_id,
+                    count: 1,
+                    group_id: None,
+                    group_name: None,
+                },
+                happened_ms: completed_ms,
+                after_master_msg_id: None,
+                disclosed_to_master: true,
+                superseded: false,
+                dismissed: true,
+            });
+            changed = true;
+        }
         let running_tombstones: Vec<(String, String, Option<String>, i64)> = dismissed_threads
             .into_iter()
             .filter_map(|(env, tid)| {
@@ -3107,14 +3197,53 @@ impl AppState {
             return;
         }
         let mut cleared = Vec::new();
+        let mut matched: HashSet<&str> = HashSet::new();
         let mut cleared_entries = false;
         let mut cleared_custom = false;
         for e in self.master_feed.entries.iter_mut() {
             if e.is_active() && entry_ids.iter().any(|id| id == &e.id) {
+                matched.insert(e.id.as_str());
                 e.dismissed = true;
                 cleared.push(e.id.clone());
                 cleared_entries = true;
             }
+        }
+        // Also tombstone live-reconciled read rows (`live/{env}/{tid}/{ms}`) that had no persisted
+        // journal entry yet so `Clear N read` persists cleanly and `Undo` restores them.
+        let synthetic_live: Vec<(String, String, String, i64)> = entry_ids
+            .iter()
+            .filter(|id| !matched.contains(id.as_str()))
+            .filter_map(|id| {
+                let rest = id.strip_prefix("live/")?;
+                let (env_and_tid, ms_str) = rest.rsplit_once('/')?;
+                let (env, tid) = env_and_tid.split_once('/')?;
+                let ms = ms_str.parse::<i64>().ok()?;
+                Some((id.clone(), norm_env_id(env), tid.to_owned(), ms))
+            })
+            .collect();
+        for (id, env, tid, ms) in synthetic_live {
+            let run_id = self
+                .thread_in_env(&env, &tid)
+                .and_then(|t| t.latest_run_id.as_deref())
+                .map(str::to_owned);
+            self.master_feed.entries.push(MasterFeedEntry {
+                id: id.clone(),
+                env_id: env,
+                thread_id: tid,
+                kind: MasterFeedKind::Finished {
+                    run_id,
+                    count: 1,
+                    group_id: None,
+                    group_name: None,
+                },
+                happened_ms: ms,
+                after_master_msg_id: None,
+                disclosed_to_master: true,
+                superseded: false,
+                dismissed: true,
+            });
+            cleared.push(id);
+            cleared_entries = true;
         }
         for ev in self.master_feed.custom_events.iter_mut() {
             if ev.is_active() && !ev.is_receipt() {
@@ -3153,12 +3282,22 @@ impl AppState {
         let mut restored = 0usize;
         let mut restored_entries = false;
         let mut restored_custom = false;
+        let mut drop_synthetic: HashSet<String> = HashSet::new();
         for e in self.master_feed.entries.iter_mut() {
             if e.dismissed && ids.iter().any(|id| id == &e.id) {
-                e.dismissed = false;
+                if e.id.starts_with("live/") {
+                    drop_synthetic.insert(e.id.clone());
+                } else {
+                    e.dismissed = false;
+                }
                 restored += 1;
                 restored_entries = true;
             }
+        }
+        if !drop_synthetic.is_empty() {
+            self.master_feed
+                .entries
+                .retain(|e| !drop_synthetic.contains(&e.id));
         }
         for ev in self.master_feed.custom_events.iter_mut() {
             if ev.dismissed {
@@ -4075,10 +4214,11 @@ impl AppState {
         }
 
         // Reconcile live inbox shells against the journal so HQ and the sidebar never drift:
-        // any active inbox thread currently showing `✓ Done` (unread completion), `Plan ready`,
-        // or `Failed` that lacks an active journal entry (e.g., created on another device,
-        // finished during sleep/reconnect, marked unread, or past startup limits) always
-        // surfaces in HQ unless the user explicitly hid this exact completion.
+        // every active unsettled inbox thread with completed work, visible messages, open PRs,
+        // actionable plans, or failures (including never-visited threads created externally or
+        // during disconnect, read unsettled threads whose journal entries were pruned or happened
+        // on another client, and cached threads on temporarily offline pooled servers) surfaces
+        // in HQ unless the user explicitly hid or cleared this run.
         let is_dismissed_for = |env: &str, thr: &ThreadShell, completed_ms: i64| -> bool {
             if super::read_state::is_marked_unread(thr) {
                 return false;
@@ -4097,6 +4237,9 @@ impl AppState {
                         } else {
                             e.happened_ms >= completed_ms
                         }
+                    }
+                    MasterFeedKind::PrChanged { .. } | MasterFeedKind::Woke { .. } => {
+                        e.happened_ms >= completed_ms
                     }
                     _ => false,
                 }
@@ -4222,15 +4365,32 @@ impl AppState {
                 }
                 let is_actionable =
                     thr.has_actionable_plan() || (thr.needs_attention() && !thr.is_busy());
+                let is_cancelled_or_stopped = matches!(
+                    thr.effective_runtime_status(),
+                    "interrupted" | "cancelled"
+                ) || thr.latest_run_stop_requested == Some(true);
                 let completed_at = thr
                     .latest_result_completed_at()
                     .or(thr.latest_run_completed_at.as_deref());
-                if !is_actionable && !(is_unread_live && completed_at.is_some()) {
+                let has_completed_work = !is_cancelled_or_stopped
+                    && (completed_at.is_some()
+                        || thr.latest_visible_message.is_some()
+                        || thr.item_count > 0);
+                let has_live_pr =
+                    !has_completed_work && !self.thread_pr_facts_in_env(env, thr, &[]).is_empty();
+                let _ = is_unread_live;
+                if !is_actionable && !has_completed_work && !has_live_pr {
                     return;
                 }
                 let completed_ms = completed_at
                     .and_then(parse_iso8601_utc_ms)
+                    .or_else(|| {
+                        thr.latest_visible_message
+                            .as_deref()
+                            .and_then(|m| parse_iso8601_utc_ms(&m.updated_at))
+                    })
                     .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                    .or_else(|| parse_iso8601_utc_ms(&thr.created_at))
                     .unwrap_or(now_ms);
                 if is_dismissed_for(env, thr, completed_ms) {
                     return;
@@ -4257,17 +4417,17 @@ impl AppState {
             };
 
         for thr in self.threads.iter() {
-            let unread = self.is_thread_unread(thr);
+            let unread = self.is_thread_unread_in_env(&focused_env_norm, thr);
             let is_draft = self.draft_threads.contains(&thr.id);
             reconcile_thread(&focused_env_norm, thr, unread, is_draft);
         }
         for other in self.other_servers.list() {
-            if other.reach != Reach::Live {
+            if matches!(other.reach, super::Reach::Refused(_)) {
                 continue;
             }
             let env = norm_env_id(&other.id);
             for thr in other.threads.iter() {
-                let unread = self.is_unseen_elsewhere(other, thr);
+                let unread = self.is_thread_unread_in_env(&env, thr);
                 let is_draft = other.live.draft_threads.contains(&thr.id);
                 reconcile_thread(&env, thr, unread, is_draft);
             }

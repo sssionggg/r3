@@ -3399,3 +3399,261 @@ fn attachment_upload_retries_dropped_and_5xx_connections_and_redacts_upload_toke
     assert!(!err.contains("secretUploadSig"), "signed upload signature leaked: {err}");
     let _ = server_400.join();
 }
+
+#[test]
+fn reconnect_pipelines_shell_resume_tracks_through_sequence_and_handles_snapshot_required_nonblocking() {
+    let env_json = mock_environment_json(
+        "env-fast-rec",
+        "Fast Reconnect Host",
+        "0.22.0",
+        Some(json!({
+            "shellOlderSettled": true,
+            "shellThreadFamilies": true
+        })),
+    );
+    let at = "2026-12-30T12:00:00Z";
+    let shell_http_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shell_sub_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let http_shell_phase = Arc::new(AtomicUsize::new(0));
+    let ws_conn_count = Arc::new(AtomicUsize::new(0));
+
+    let http_paths_srv = Arc::clone(&shell_http_paths);
+    let http_phase_srv = Arc::clone(&http_shell_phase);
+    let ws_payloads_srv = Arc::clone(&shell_sub_payloads);
+    let ws_count_srv = Arc::clone(&ws_conn_count);
+
+    let (port, _handle) = spawn_mock_server(
+        60,
+        move |_, req, stream| {
+            let conn_idx = ws_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = req.accept_ws(stream);
+            let mut sub_count_on_ws = 0usize;
+            while let Some(msg) = ws.next_json() {
+                let tag = msg.get("tag").and_then(Value::as_str).unwrap_or("");
+                let rid = msg.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                if tag == "orchestration.subscribeShell" {
+                    let payload = msg.get("payload").cloned().unwrap_or(Value::Null);
+                    ws_payloads_srv.lock().unwrap().push(payload);
+                    sub_count_on_ws += 1;
+                    match (conn_idx, sub_count_on_ws) {
+                        // WS #0: advance cursor via `throughSequence: 25`, then drop socket!
+                        (0, 1) => {
+                            ws.chunk(
+                                &rid,
+                                json!([{
+                                    "kind": "synchronized",
+                                    "throughSequence": 25,
+                                    "eventLogId": "log-A"
+                                }]),
+                            );
+                            thread::sleep(Duration::from_millis(40));
+                            break;
+                        }
+                        // WS #1: resumable reconnect replays delta seq 26, then drops socket!
+                        (1, 1) => {
+                            let thr2 = mock_thread_json("thr-2", "p-1", "Delta thread", at, at, json!({}));
+                            ws.chunk(
+                                &rid,
+                                json!([
+                                    { "kind": "thread.updated", "sequence": 26, "thread": thr2 },
+                                    { "kind": "synchronized", "throughSequence": 26, "eventLogId": "log-A" }
+                                ]),
+                            );
+                            thread::sleep(Duration::from_millis(40));
+                            break;
+                        }
+                        // WS #2, sub #1: after pipelined snapshot (seq 5, log-B), issue `snapshot-required`
+                        // while the next HTTP shell reload returns 500 to test WS full-snapshot fallback!
+                        (2, 1) => {
+                            ws.chunk(&rid, json!([{ "kind": "synchronized", "throughSequence": 5 }]));
+                            thread::sleep(Duration::from_millis(30));
+                            ws.chunk(&rid, json!([{ "kind": "snapshot-required" }]));
+                            ws.exit_ok(&rid, Value::Null);
+                        }
+                        // WS #2, sub #2: WS fallback after HTTP 500 failed -> deliver snapshot + then
+                        // trigger a second `snapshot-required` whose HTTP reload succeeds (seq 9, log-C)!
+                        (2, 2) => {
+                            let thr_fb = mock_thread_json("thr-ws-fb", "p-1", "WS fallback", at, at, json!({}));
+                            ws.chunk(
+                                &rid,
+                                json!([{
+                                    "kind": "snapshot",
+                                    "snapshot": {
+                                        "schemaVersion": 1,
+                                        "snapshotSequence": 7,
+                                        "eventLogId": "log-B",
+                                        "projects": [mock_project_json("p-1", "acme/app", "/w", at)],
+                                        "threads": [thr_fb]
+                                    }
+                                }]),
+                            );
+                            thread::sleep(Duration::from_millis(30));
+                            ws.chunk(&rid, json!([{ "kind": "snapshot-required" }]));
+                            ws.exit_ok(&rid, Value::Null);
+                        }
+                        // WS #2, sub #3: after async HTTP reload succeeded with seq 9, log-C.
+                        (2, 3) => {
+                            ws.chunk(&rid, json!([{ "kind": "synchronized", "throughSequence": 9 }]));
+                        }
+                        _ => {}
+                    }
+                } else if !tag.is_empty() {
+                    ws.try_exit_ok(&rid, json!({}));
+                }
+            }
+        },
+        move |_, req, stream| {
+            if req.path.starts_with("/api/orchestration/shell") {
+                http_paths_srv.lock().unwrap().push(req.path.clone());
+                let phase = http_phase_srv.fetch_add(1, Ordering::SeqCst);
+                match phase {
+                    // 0: initial cold bootstrap
+                    0 => {
+                        let thr1 = mock_thread_json("thr-1", "p-1", "Initial", at, at, json!({}));
+                        respond_ok(
+                            stream,
+                            &json!({
+                                "snapshotSequence": 10,
+                                "eventLogId": "log-A",
+                                "projectIdentities": "pid-1",
+                                "projects": [mock_project_json("p-1", "acme/app", "/w", at)],
+                                "threads": [thr1],
+                            }),
+                        );
+                    }
+                    // 1: reconnect #1 parallel resumeFrom check -> resumable!
+                    1 => respond_ok(stream, &json!({ "resumable": true })),
+                    // 2: reconnect #2 parallel resumeFrom check -> non-resumable, rewound seq 5, log-B!
+                    2 => {
+                        let thr3 = mock_thread_json("thr-3", "p-1", "Rewound snapshot", at, at, json!({}));
+                        respond_ok(
+                            stream,
+                            &json!({
+                                "snapshotSequence": 5,
+                                "eventLogId": "log-B",
+                                "projectIdentities": "pid-2",
+                                "projects": [mock_project_json("p-1", "acme/app", "/w", at)],
+                                "threads": [thr3],
+                            }),
+                        );
+                    }
+                    // 3..=5: async HTTP reload fails 3x (all call_idempotent_http attempts) with 500
+                    3..=5 => respond_json(stream, "500 Internal Server Error", &json!({ "error": "busy" })),
+                    // 6+: async HTTP reload succeeds with seq 9, log-C!
+                    _ => {
+                        let thr4 = mock_thread_json("thr-4", "p-1", "Async HTTP recovery", at, at, json!({}));
+                        respond_ok(
+                            stream,
+                            &json!({
+                                "snapshotSequence": 9,
+                                "eventLogId": "log-C",
+                                "projectIdentities": "pid-3",
+                                "projects": [mock_project_json("p-1", "acme/app", "/w", at)],
+                                "threads": [thr4],
+                            }),
+                        );
+                    }
+                }
+                return;
+            }
+            respond_standard_bootstrap(stream, &req.path, &env_json, "ws-fast-ticket", 10);
+        },
+    );
+
+    let bridge = connect_bridge(bearer_connect_config(
+        format!("http://127.0.0.1:{port}"),
+        "tok-fast",
+    ));
+
+    let mut shell_thread_ids: Vec<Vec<String>> = Vec::new();
+    let mut delta_thr2 = false;
+    let mut sync_count = 0usize;
+    poll_bridge_until(&bridge, Duration::from_secs(10), Duration::from_millis(15), |evs| {
+        for ev in evs {
+            match ev {
+                ClientEvent::ShellLoaded(snap) => {
+                    shell_thread_ids.push(snap.threads.iter().map(|t| t.id.clone()).collect());
+                }
+                ClientEvent::ThreadUpdated(thr) if thr.id == "thr-2" => delta_thr2 = true,
+                ClientEvent::ShellSynchronized => sync_count += 1,
+                _ => {}
+            }
+        }
+        shell_thread_ids.iter().any(|ids| ids.iter().any(|id| id == "thr-4")) && sync_count >= 4
+    });
+
+    bridge.send(ClientCommand::Disconnect);
+
+    let paths = shell_http_paths.lock().unwrap().clone();
+    assert!(
+        paths.len() >= 4,
+        "expected cold + 2 reconnect resumeFrom + async snapshot-required HTTP calls, got: {paths:?}"
+    );
+    assert!(
+        paths[0].contains("omitOlderSettled=1") && !paths[0].contains("resumeFrom="),
+        "cold bootstrap must request omitOlderSettled=1 without resumeFrom: {}",
+        paths[0]
+    );
+    assert!(
+        paths[1].contains("omitOlderSettled=1")
+            && paths[1].contains("resumeFrom=25")
+            && paths[1].contains("eventLogId=log-A"),
+        "reconnect #1 must pipeline resumeFrom=25 (from throughSequence) & eventLogId=log-A: {}",
+        paths[1]
+    );
+    assert!(
+        paths[2].contains("omitOlderSettled=1")
+            && paths[2].contains("resumeFrom=26")
+            && paths[2].contains("eventLogId=log-A"),
+        "reconnect #2 must pipeline resumeFrom=26 & eventLogId=log-A: {}",
+        paths[2]
+    );
+    assert!(delta_thr2, "resumable reconnect #1 must replay thr-2 delta over WS");
+    assert_eq!(
+        shell_thread_ids,
+        vec![
+            vec!["thr-1".to_owned()],
+            vec!["thr-3".to_owned()],
+            vec!["thr-ws-fb".to_owned()],
+            vec!["thr-4".to_owned()],
+        ],
+        "expected exact sequence of ShellLoaded snapshots (none redundant on resumable reconnect)"
+    );
+
+    let subs = shell_sub_payloads.lock().unwrap().clone();
+    assert!(subs.len() >= 5, "expected 5 subscribeShell calls, got: {subs:?}");
+    // Sub 0 (initial): afterSequence 10, eventLogId log-A, knownProjectIdentities pid-1, omitOlderSettled true
+    assert_eq!(subs[0]["afterSequence"], 10);
+    assert_eq!(subs[0]["eventLogId"], "log-A");
+    assert_eq!(subs[0]["knownProjectIdentities"], "pid-1");
+    assert_eq!(subs[0]["omitOlderSettled"], true);
+    assert_eq!(subs[0]["omitIdleSubagents"], true);
+    // Sub 1 (after resumable reconnect): afterSequence 25, eventLogId log-A
+    assert_eq!(subs[1]["afterSequence"], 25);
+    assert_eq!(subs[1]["eventLogId"], "log-A");
+    assert_eq!(subs[1]["httpSnapshotFallback"], true);
+    // Sub 2 (after pipelined rewound snapshot seq 5, log-B): afterSequence 5, NO httpSnapshotFallback!
+    assert_eq!(subs[2]["afterSequence"], 5);
+    assert_eq!(subs[2]["eventLogId"], "log-B");
+    assert_eq!(subs[2]["knownProjectIdentities"], "pid-2");
+    assert!(
+        subs[2].get("httpSnapshotFallback").is_none(),
+        "post-snapshot subscribeShell must omit httpSnapshotFallback: {}",
+        subs[2]
+    );
+    // Sub 3 (WS fallback after async HTTP 500): NO afterSequence, NO httpSnapshotFallback!
+    assert!(
+        subs[3].get("afterSequence").is_none() && subs[3].get("httpSnapshotFallback").is_none(),
+        "HTTP-failure fallback must request full WS snapshot: {}",
+        subs[3]
+    );
+    // Sub 4 (after async HTTP snapshot seq 9, log-C): afterSequence 9, log-C, pid-3, NO httpSnapshotFallback!
+    assert_eq!(subs[4]["afterSequence"], 9);
+    assert_eq!(subs[4]["eventLogId"], "log-C");
+    assert_eq!(subs[4]["knownProjectIdentities"], "pid-3");
+    assert!(
+        subs[4].get("httpSnapshotFallback").is_none(),
+        "post-async-HTTP subscribeShell must omit httpSnapshotFallback: {}",
+        subs[4]
+    );
+}
