@@ -4311,6 +4311,11 @@ impl AppState {
         }
         if tab != WorkspaceTab::Master {
             self.master.input.focused = false;
+            self.master_feed.to_menu_open = false;
+            self.master_feed.close_pr_picker();
+            if !self.on_hub_workspace() {
+                self.master_feed.working_popover_open = false;
+            }
             if matches!(
                 self.pending_focus_key.as_deref(),
                 Some(super::MASTER_INPUT_KEY | "master-sheet-reply-input")

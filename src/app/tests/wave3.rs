@@ -224,12 +224,12 @@ fn hand_made_buttons_are_reached_with_tab() {
     for button in ["palette-toggle", "toolbar-diff", "toolbar-files", "banner-notice-dismiss"] {
         assert!(focusable(&rt, button), "{button}");
     }
-    for page in ["nav-hub", "nav-threads", "nav-prs", "nav-automations", "nav-server"] {
+    for page in ["nav-hub", "nav-prs", "nav-automations", "nav-server"] {
         assert!(focusable(&rt, page), "{page}");
     }
     let mut rt = rt;
     apply_look(&mut rt, RAIL_ON_THE_LEFT);
-    for tile in ["rail-threads", "rail-prs", "rail-attention-badge"] {
+    for tile in ["rail-master", "rail-prs", "rail-attention-badge"] {
         assert!(focusable(&rt, tile), "{tile}");
     }
     let (rt, _sent) = issues_page(vec![issue("proj-t3code", "7", "open")]);
@@ -390,18 +390,28 @@ fn no_customization_touches_the_inbox() {
 }
 
 #[test]
-fn the_threads_tile_still_does_what_it_did() {
+fn the_sidebar_toggle_and_hub_nav_work_in_both_layouts() {
     let (state, _sent) = live();
     let mut rt = runtime(state);
-    for tile in ["nav-threads", "rail-threads"] {
+    for (hub_btn, apply_rail) in [("nav-hub", false), ("rail-master", true)] {
+        if apply_rail {
+            apply_look(&mut rt, RAIL_ON_THE_LEFT);
+        }
         let shown = rt.state.is_thread_list_visible();
-        let [x, y, _, h] = info(&rt, tile).rect;
+        click(&mut rt, "sidebar-toggle");
+        assert_ne!(rt.state.is_thread_list_visible(), shown, "{hub_btn}");
+        assert_eq!(rt.state.active_modal, ActiveModal::None);
+        click(&mut rt, "sidebar-toggle");
+        assert_eq!(rt.state.is_thread_list_visible(), shown, "{hub_btn}");
+
+        let [x, y, _, h] = info(&rt, hub_btn).rect;
         rt.pointer_down(x + 6.0, y + h - 6.0);
         rt.pointer_up(x + 6.0, y + h - 6.0);
         settle(&mut rt);
-        assert_ne!(rt.state.is_thread_list_visible(), shown, "{tile}");
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Master, "{hub_btn}");
         assert_eq!(rt.state.active_modal, ActiveModal::None);
-        apply_look(&mut rt, RAIL_ON_THE_LEFT);
+        rt.update(|s, _| s.switch_tab(WorkspaceTab::Chat));
+        settle(&mut rt);
     }
 }
 

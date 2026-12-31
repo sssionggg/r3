@@ -576,7 +576,7 @@ pub(super) fn lab_thread_card(
 ) -> El {
     let CardLayout { width, now_secs } = layout;
     let dark = is_dark(k);
-    let selected = s.selected_thread.as_deref() == Some(thread.id.as_str());
+    let selected = s.on_threads_page() && s.selected_thread.as_deref() == Some(thread.id.as_str());
     let hovered = s.sidebar_hovered_thread.as_deref() == Some(thread.id.as_str());
     let snooze_open = s.is_snooze_strip_open(thread);
     let menu_open = s.sidebar_thread_menu.as_deref() == Some(thread.id.as_str());
@@ -1078,7 +1078,7 @@ pub(super) fn lab_slim_row(
     now_secs: i64,
     k: &Kit,
 ) -> El {
-    let selected = s.selected_thread.as_deref() == Some(thread.id.as_str());
+    let selected = s.on_threads_page() && s.selected_thread.as_deref() == Some(thread.id.as_str());
     let hovered = s.sidebar_hovered_thread.as_deref() == Some(thread.id.as_str());
     let snooze_open = s.is_snooze_strip_open(thread);
     let renaming = s.is_renaming_thread(&thread.id);

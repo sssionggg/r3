@@ -11,8 +11,8 @@ use crate::custom::spec::RailSide;
 use crate::ui::custom;
 use crate::ui::theme::{
     CONTROL_H_TOOLBAR, ICON_CHART, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_GEAR, ICON_PLUS, ICON_PR,
-    ICON_SPARK, ICON_THREADS, ICON_ZAP, TabStop as _, h_hairline, icon_tooltip,
-    neutral_selection_fill, num, status_dot,
+    ICON_SPARK, ICON_ZAP, TabStop as _, h_hairline, icon_tooltip, neutral_selection_fill, num,
+    status_dot,
 };
 
 pub const RAIL_W: f32 = 52.0;
@@ -165,24 +165,22 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             )
         };
 
-        let (action, shortcut) = if !s.on_threads_page() || disconnected {
-            ("Threads", "⌘1")
-        } else if s.is_thread_list_visible() {
-            ("Hide thread list", "⌘B")
-        } else {
-            ("Show thread list", "⌘B")
-        };
         // Keep the glyph clear of its count without moving the tile or its hit target.
         let with_count = |tile: El, badge: Option<El>| match badge {
             Some(badge) => tile.pr(4.0).pt(4.0).child(badge),
             None => tile,
+        };
+        let hub_label = if s.on_threads_page() {
+            "Return to Hub feed"
+        } else {
+            "Hub"
         };
         let master = icon_tooltip(
             with_count(
                 tile(
                     &ICON_SPARK,
                     "Hub",
-                    !disconnected && s.active_tab == WorkspaceTab::Master,
+                    !disconnected && s.on_hub_workspace(),
                     k,
                 ),
                 attention_badge(s, beside, k),
@@ -191,28 +189,8 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
                 s.open_master_home(tx);
             }),
             "rail-master",
-            "Hub",
+            hub_label,
             Some("⌘0"),
-            beside,
-        );
-        let threads = icon_tooltip(
-            tile(
-                &ICON_THREADS,
-                action,
-                !disconnected && s.on_threads_page(),
-                k,
-            )
-            .on_press(|s: &mut AppState, tx: &mut Tx| {
-                if s.on_threads_page() {
-                    s.toggle_thread_list();
-                } else {
-                    s.switch_tab(WorkspaceTab::Chat);
-                    s.apply_pending_layout_effects(tx);
-                }
-            }),
-            "rail-threads",
-            action,
-            Some(shortcut),
             beside,
         );
         let prs = page(
@@ -242,7 +220,6 @@ pub fn rail(s: &AppState, top: f32, k: &Kit) -> El {
             .gap(4.0)
             .child(row().key("rail-top-drag").w_full().h(top).window_drag())
             .child(master)
-            .child(threads)
             .child(prs)
             .child(page(
                 "rail-automations",
@@ -286,14 +263,13 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
     let disconnected = s.needs_connection();
     let needs_you = s.hub_needs_count();
     let waiting_prs = s.prs_waiting_on_user();
+    let on_hub_ws = s.on_hub_workspace();
     let on_threads = s.on_threads_page();
-    let list_shown = s.is_thread_list_visible();
     let ver = (
         crate::ui::theme::is_dark(k),
         has_labels,
         disconnected,
         s.active_tab,
-        list_shown,
         needs_you,
         waiting_prs,
         s.custom.page.clone(),
@@ -339,42 +315,30 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
                 s.apply_pending_layout_effects(tx);
             }
         };
-        let hub = icon_tooltip(
-            button(
-                &ICON_SPARK,
-                "Hub",
-                s.active_tab == WorkspaceTab::Master,
-                nav_count("nav-hub-badge", needs_you, true, k),
-            )
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx)),
-            "nav-hub",
+        let hub_tip = if on_threads && !disconnected {
+            match needs_you {
+                0 => "Return to Hub feed".to_owned(),
+                1 => "Return to Hub feed (1 needs you)".to_owned(),
+                n => format!("Return to Hub feed ({n} need you)"),
+            }
+        } else {
             match needs_you {
                 0 => "Hub".to_owned(),
                 1 => "Hub: 1 needs you".to_owned(),
                 n => format!("Hub: {n} need you"),
-            },
-            Some("⌘0"),
-            Placement::Bottom,
-        );
-        let (action, shortcut) = match (on_threads && !disconnected, list_shown) {
-            (true, true) => ("Hide thread list", "⌘B"),
-            (true, false) => ("Show thread list", "⌘B"),
-            (false, _) => ("Threads", "⌘1"),
+            }
         };
-        let threads = icon_tooltip(
-            button(&ICON_THREADS, "Threads", on_threads, None).on_press(
-                |s: &mut AppState, tx: &mut Tx| {
-                    if s.on_threads_page() {
-                        s.toggle_thread_list();
-                    } else {
-                        s.switch_tab(WorkspaceTab::Chat);
-                        s.apply_pending_layout_effects(tx);
-                    }
-                },
-            ),
-            "nav-threads",
-            action,
-            Some(shortcut),
+        let hub = icon_tooltip(
+            button(
+                &ICON_SPARK,
+                "Hub",
+                on_hub_ws,
+                nav_count("nav-hub-badge", needs_you, true, k),
+            )
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.open_master_home(tx)),
+            "nav-hub",
+            hub_tip,
+            Some("⌘0"),
             Placement::Bottom,
         );
         let prs = icon_tooltip(
@@ -405,7 +369,6 @@ pub fn nav_bar(s: &AppState, has_labels: bool, k: &Kit) -> El {
             .center_y()
             .shrink_by(0.0)
             .child(hub)
-            .child(threads)
             .child(prs)
             .child(automations)
             // The user's own pages.

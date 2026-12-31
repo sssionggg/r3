@@ -6,7 +6,6 @@ rail-shell
      nav-bar
       nav-hub
        nav-hub-badge
-      nav-threads
       nav-prs
        nav-prs-badge
       nav-automations
@@ -40,6 +39,18 @@ rail-shell
       toolbar-history-div
       palette-toggle
      nav-server
+   hub-status-ribbon
+    master-home-header
+     master-home-title
+      master-home-spark
+     master-ambient-working
+     master-live-chip/*
+     master-ambient-needs
+     master-header-new-work
+      label
+     master-home-popout
+      label
+    master-home-header-div
    page-row
     rail-content
      shell
@@ -47,6 +58,10 @@ rail-shell
        sidebar-pane
         pane-content
          pane-body
+          sidebar-hub-home-wrap
+           sidebar-hub-home
+            sidebar-hub-home-badge
+           sidebar-hub-home-div
           sidebar-shell
            sidebar-mode-lab
             sidebar
@@ -444,18 +459,18 @@ rail-shell
                   worktree-setup-cancel
                    label
                   wt-stage/*
-              timeline-minimap
-               timeline-minimap-ticks
-                minimap-prev
-                timeline-minimap-rail
-                 minimap-tick/*
-                minimap-next
               timeline-sticky-prompt-wrap
                timeline-sticky-prompt-strip
                 timeline-sticky-prompt
                  timeline-sticky-prompt-expand
                  timeline-sticky-prompt-jump
                timeline-sticky-prompt-fade
+              timeline-minimap
+               timeline-minimap-ticks
+                minimap-prev
+                timeline-minimap-rail
+                 minimap-tick/*
+                minimap-next
               thread-workspace-card-popover
                thread-workspace-card
                 card-open-files
@@ -547,16 +562,6 @@ rail-shell
              terminal-canvas
              term-row/*
            master-home-workspace
-            master-home-header
-             master-home-title
-             master-ambient-working
-             master-live-chip/*
-             master-ambient-needs
-             master-header-new-work
-              label
-             master-home-popout
-              label
-            master-home-header-div
             master-home-stage-root
              master-home-stream-col
               master-home-stage

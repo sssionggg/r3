@@ -225,7 +225,9 @@ pub(super) fn render_search_result_row(
     k: &Kit,
 ) -> El {
     let selected = highlighted
-        || (!s.search.focused && s.selected_thread.as_deref() == Some(thread.id.as_str()));
+        || (!s.search.focused
+            && s.on_threads_page()
+            && s.selected_thread.as_deref() == Some(thread.id.as_str()));
     let hovered = s.sidebar_hovered_thread.as_deref() == Some(thread.id.as_str());
     let settled = thread.is_settled() || thread.is_archived();
     let project_title = project_title_hint

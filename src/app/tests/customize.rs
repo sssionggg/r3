@@ -484,7 +484,7 @@ fn rules_reach_every_part_of_the_window() {
         r##"{"rules":{
             "rows":{"match":"thread/*","set":{"fill":"#123456","radius":3}},
             "title":{"match":"toolbar-thread-title","set":{"size":19,"text":"My thread","color":"#ffcc00"}},
-            "swap":{"match":"nav-automations","move":{"before":"nav-threads"}},
+            "swap":{"match":"nav-automations","move":{"before":"nav-prs"}},
             "header":{"match":"pinned-section-header","set":{"hide":true}},
             "card":{"match":"composer-card","set":{"radius":2,"fill":"raised"}},
             "far":{"match":"toolbar-nav-div","move":{"last":"nav-bar"}}}}"##,
@@ -502,7 +502,7 @@ fn rules_reach_every_part_of_the_window() {
     assert_eq!(now.text.as_deref(), Some("My thread"));
     assert_eq!((size(&rt, "toolbar-thread-title"), was < 19.0), (19.0, true));
     assert_ne!(now.text_color, title.text_color);
-    assert!(info(&rt, "nav-automations").rect[0] < info(&rt, "nav-threads").rect[0]);
+    assert!(info(&rt, "nav-automations").rect[0] < info(&rt, "nav-prs").rect[0]);
     assert!(info(&rt, "nav-automations").rect[0] < auto[0], "it moved left in the top bar");
     assert!(info(&rt, "toolbar-nav-div").rect[1] < 48.0, "in the top bar");
     assert!(rt.state.custom.look.unmet().is_empty(), "{:?}", rt.state.custom.look.unmet());
@@ -510,7 +510,7 @@ fn rules_reach_every_part_of_the_window() {
     // A press still does what it did.
     click(&mut rt, "nav-automations");
     assert_eq!(rt.state.active_tab, WorkspaceTab::Automations);
-    click(&mut rt, "nav-threads");
+    click(&mut rt, "nav-hub");
     click(&mut rt, &format!("thread/{B}"));
     assert_eq!(rt.state.selected_thread.as_deref(), Some(B));
 }
@@ -957,7 +957,11 @@ fn typing_goes_to_the_composer_again_after_a_panels_field() {
     };
     // Whether another page takes its place, or the panel itself goes away.
     into_field(&mut rt);
-    click(&mut rt, "nav-threads");
+    rt.update(|s, tx| {
+        s.switch_tab(WorkspaceTab::Chat);
+        s.apply_pending_layout_effects(tx);
+    });
+    settle(&mut rt);
     assert!(!rt.state.custom.is_typing());
     rt.state.composer.focused = false;
     assert!(!rt.state.is_any_text_input_focused());
