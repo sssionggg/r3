@@ -1262,6 +1262,7 @@ impl AppState {
         if self.selected_thread.as_deref() == Some(thread_id.as_str()) {
             if switch_to_chat_tab {
                 if was_other_tab {
+                    self.mark_thread_opened(&thread_id);
                     self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id));
                     self.sync_right_panel_pane();
                 }

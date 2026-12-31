@@ -971,10 +971,6 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
         // Walk newest-first only so each parallel batch takes its newest member's timestamp;
         // `items.sort_by(...)` below places everything in chronological (oldest-to-newest) order.
         for row in band.rows.iter().rev().filter(|row| shows_thread(row)) {
-            if row.level == HqRowLevel::Read && !row.has_ready_pr() && !row.is_running {
-                read_count += 1;
-                read_entry_ids.extend(row.entry_ids.iter().cloned());
-            }
             if let Some(ref gid) = row.batch_group_id {
                 let members: Vec<String> = s
                     .threads_in_env(&row.env_id)
@@ -1017,6 +1013,14 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                     }
                     continue;
                 }
+            }
+            if row.level == HqRowLevel::Read
+                && row.decide_reason.is_none()
+                && !row.has_ready_pr()
+                && !row.is_running
+            {
+                read_count += 1;
+                read_entry_ids.extend(row.entry_ids.iter().cloned());
             }
             items.push(BandRowItem::Thread(row));
         }
@@ -2973,8 +2977,9 @@ fn render_custom_event_row(
         .is_some_and(|layer| layer.matches_custom_event(ev_id));
     let show_actions = hovered || focused;
     let replace_cta_on_hover = show_actions && narrow;
-    let is_read = row_data.level == HqRowLevel::Read;
+    let is_read = row_data.level == HqRowLevel::Read || row_data.read;
     let is_decide = row_data.level == HqRowLevel::Decide;
+    let is_unread_decide = is_decide && !is_read;
 
     let badge_danger = row_data.badge.as_deref().is_some_and(|b| {
         let low = b.to_ascii_lowercase();
@@ -2993,11 +2998,11 @@ fn render_custom_event_row(
         format!("master-custom-glyph/{ev_id}"),
         false,
         false,
-        is_decide.then_some(decide_color),
+        is_unread_decide.then_some(decide_color),
         source_mark(
             &row_data.source,
             false,
-            if is_decide { decide_color } else { c.text_muted },
+            if is_unread_decide { decide_color } else { c.text_muted },
             k,
         ),
         k,

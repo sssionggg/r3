@@ -1085,6 +1085,11 @@ impl AppState {
             self.focus_active_master_composer_in_window(tx);
             return;
         }
+        if let Some(tid) = thread_id
+            && self.thread_in_env(&env, tid).is_some()
+        {
+            self.mark_hub_thread_viewed(&env, tid);
+        }
         self.open_full_pr_from_master(&env, resolved, tx);
     }
 
