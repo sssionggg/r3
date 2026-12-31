@@ -3,10 +3,10 @@
 //! Stackable Calm Inbox Master Control Center UI (`WorkspaceTab::Master`) and shared HUD layout.
 //!
 //! Base canvas, from the top:
-//! - Ambient Live Bar, the composer (`master-home-composer-wrap`), room for panels
-//!   (`hub-band-anchor`), whose rows to show (`hub-from`), `Needs you` (`hub-needs`, only when
-//!   something does), the virtualized stream with the newest row first, and one quiet strip for
-//!   what is done (`hub-quiet`).
+//! - Ambient Live Bar, room for panels (`hub-band-anchor`), whose rows to show (`hub-from`),
+//!   `Needs you` (`hub-needs`, only when something does), the chronological virtualized stream
+//!   (oldest at top, newest at bottom), one quiet strip for what is done (`hub-quiet`), and the
+//!   composer (`master-home-composer-wrap`) anchored at the bottom.
 //!
 //! Stacked Slide-Over Sheet layer:
 //! - Clicking a row, live chip, or `t3-thread://` link opens its sheet. On a wide stage it is
@@ -769,7 +769,6 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
     let group_by_repo = s.master_feed.group_by_repo;
     let show_undo_clear = !s.master_feed.last_cleared_read_ids.is_empty();
     let has_any_repo_choice = proj.bands.iter().any(|b| b.distinct_repo_count >= 2);
-    let mut emitted_repo_toggle = false;
 
     let from = s.hub_from();
     let shows_thread = |row: &HqThreadRow| match &from {
@@ -798,7 +797,7 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             .frozen_row_order
             .iter()
             .enumerate()
-            .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i + 1))
+            .map(|(i, (e, t))| ((e.as_str(), t.as_str()), i))
             .collect()
     } else {
         HashMap::new()
@@ -825,12 +824,21 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
         }
     }
 
-    // The newest is at the top, right under the composer.
-    for band in proj.bands.iter().rev() {
+    // Chronological order: oldest at the top, newest at the bottom right above the composer.
+    for band in &proj.bands {
+        if let Some(ref span) = band.turn
+            && from == HubFrom::Everything
+        {
+            let folded = !span.is_last && !s.master_feed.expanded_turns.contains(&span.id);
+            rows.push(MasterVirtualRow::MasterTurn { span: span.clone(), folded });
+        }
+
         let mut items: Vec<BandRowItem<'_>> = Vec::new();
         let mut seen_batches: HashSet<(&str, &str)> = HashSet::new();
         let mut read_entry_ids: Vec<String> = Vec::new();
         let mut read_count = 0usize;
+        // Walk newest-first only so each parallel batch takes its newest member's timestamp;
+        // `items.sort_by(...)` below places everything in chronological (oldest-to-newest) order.
         for row in band.rows.iter().rev().filter(|row| shows_thread(row)) {
             if row.level == HqRowLevel::Read && !row.has_ready_pr() && !row.is_running {
                 read_count += 1;
@@ -891,18 +899,18 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
         items.sort_by(|a, b| {
             // While the pointer is on the stream, existing rows keep their relative order so they
             // don't reshuffle under clicks, while newly arrived work still appears immediately at
-            // the top of the band (newest first) rather than being buried below read rows.
+            // the bottom of the band (newest last) right above the composer.
             let rank = |item: &BandRowItem<'_>| {
                 if frozen_rank.is_empty() {
                     0
                 } else {
-                    frozen_rank.get(&item.freeze_key()).copied().unwrap_or(0)
+                    frozen_rank.get(&item.freeze_key()).copied().unwrap_or(usize::MAX)
                 }
             };
             rank(a)
                 .cmp(&rank(b))
-                .then_with(|| b.sort_ms().cmp(&a.sort_ms()))
-                .then_with(|| b.freeze_key().1.cmp(a.freeze_key().1))
+                .then_with(|| a.sort_ms().cmp(&b.sort_ms()))
+                .then_with(|| a.freeze_key().1.cmp(b.freeze_key().1))
         });
 
         if !items.is_empty() || (band.is_tail && show_undo_clear) {
@@ -912,14 +920,12 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
             } else {
                 latest_ms.map_or("JUST NOW", |ms| time_section_label(ms, now_sec))
             };
-            let show_repo_toggle = !emitted_repo_toggle && has_any_repo_choice;
-            emitted_repo_toggle |= show_repo_toggle;
             rows.push(MasterVirtualRow::BandHeader {
                 band_id: band.band_id.clone(),
                 label,
                 read_entry_ids,
                 read_count,
-                show_repo_toggle,
+                show_repo_toggle: false,
                 show_undo_clear: band.is_tail && show_undo_clear,
             });
         }
@@ -1022,14 +1028,15 @@ fn build_master_virtual_rows_from(s: &AppState, proj: &HqProjection) -> Vec<Mast
                 }
             }
         }
+    }
 
-        // The talk with Hub that these rows came after.
-        if let Some(ref span) = band.turn
-            && from == HubFrom::Everything
-        {
-            let folded = !span.is_last && !s.master_feed.expanded_turns.contains(&span.id);
-            rows.push(MasterVirtualRow::MasterTurn { span: span.clone(), folded });
-        }
+    if has_any_repo_choice
+        && let Some(MasterVirtualRow::BandHeader { show_repo_toggle, .. }) = rows
+            .iter_mut()
+            .rev()
+            .find(|r| matches!(r, MasterVirtualRow::BandHeader { .. }))
+    {
+        *show_repo_toggle = true;
     }
 
     if rows.is_empty() {
@@ -3411,7 +3418,6 @@ fn master_virtual_stream(
             spring: Spring::NONE,
             edge: rune::edge::NO_MASK,
         })
-        .scroll_anchor_off_top()
         .virtual_rows_version(key_ver)
         .virtual_row_estimates_version(est_ver)
         .virtual_row_estimates(move |_st: &AppState, i| {
@@ -3609,40 +3615,35 @@ fn master_virtual_stream(
             .px(16.0)
             .py(10.0)
             .items_center()
-            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll(ScrollSpec { stick_bottom: true })
             .scroll_anchor()
-            .scroll_anchor_off_top()
-            .child(
-                // The top of the stream, where the newest row is. Its size is what tells whether
-                // that is on screen.
-                el().key("hub-stream-top")
-                    .no_scroll_anchor()
-                    .w_full()
-                    .h(1.0)
-                    .on_intersection(
-                    rune::IntersectionSpec::new().root(scroll_key.clone()),
-                    |s: &mut AppState, entry, tx: &mut Tx| {
-                        let away = !entry.is_intersecting;
-                        if s.master.away_from_newest == away {
-                            tx.live_only();
-                        }
-                        s.master.away_from_newest = away;
-                    },
-                ),
-            )
+            .on_at_bottom_if(|s: &mut AppState, at_bottom: bool| {
+                let away = !at_bottom;
+                let changed = s.master.away_from_newest != away;
+                s.master.away_from_newest = away;
+                changed
+            })
             .child(list),
         k,
     );
 
     let jump = s.master.away_from_newest.then(|| {
-        col().pin(None, Some(10.0), Some(12.0), None).child(icon_tooltip(
-            icon_tile(28.0, 14.0, "Scroll to the newest", &ICON_CHEVRON_UP, 13.0, k.c.text_base, k)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_base)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.master.away_from_newest = false;
-                    tx.scroll_to(scroll_key_jump.clone(), 0.0, 0.0);
-                }),
+        col().pin(None, None, Some(12.0), Some(10.0)).child(icon_tooltip(
+            icon_tile(
+                28.0,
+                14.0,
+                "Scroll to the newest",
+                &ICON_CHEVRON_DOWN,
+                13.0,
+                k.c.text_base,
+                k,
+            )
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                s.master.away_from_newest = false;
+                tx.scroll_to_bottom(scroll_key_jump.clone());
+            }),
             "hub-scroll-newest",
             "Scroll to the newest",
             None,
@@ -5923,7 +5924,7 @@ fn hub_from_bar(s: &AppState, k: &Kit) -> El {
                     .nowrap(),
             )
     });
-    col().w_full().px(16.0).items_center().shrink_by(0.0).child(
+    col().w_full().px(16.0).pt(8.0).pb(4.0).items_center().shrink_by(0.0).child(
         row()
             .key("hub-from")
             .role("radiogroup")
@@ -5941,7 +5942,7 @@ fn hub_from_bar(s: &AppState, k: &Kit) -> El {
 fn github_setup_banner(s: &AppState, k: &Kit) -> Option<El> {
     let c = &k.c;
     s.shows_github_setup_banner().then(|| {
-        col().w_full().px(16.0).pb(6.0).items_center().shrink_by(0.0).child(
+        col().w_full().px(16.0).pt(8.0).items_center().shrink_by(0.0).child(
             row()
                 .key("hub-github-banner")
                 .w_full()
@@ -6461,8 +6462,8 @@ pub fn master_home_workspace(
         .key("master-home-composer-wrap")
         .w_full()
         .px(16.0)
-        .pt(10.0)
-        .pb(8.0)
+        .pt(8.0)
+        .pb(10.0)
         .items_center()
         .shrink_by(0.0)
         .fill(c.bg_base)
@@ -6475,7 +6476,7 @@ pub fn master_home_workspace(
                 .child(master_composer_area(s, input_key, content_w, true, k)),
         );
 
-    // Panels that belong to Hub (and the protected /ui preview bar) go right under the composer.
+    // Panels that belong to Hub (and the protected /ui preview bar) sit at the top of Hub.
     let ui_preview = (!in_popout)
         .then(|| custom::card::hub_ui_preview_bar(s, k))
         .flatten();
@@ -6493,14 +6494,14 @@ pub fn master_home_workspace(
                     .w_full()
                     .max_w(STREAM_MAX_W)
                     .px(16.0)
-                    .pb(6.0)
+                    .pt(8.0)
                     .gap(6.0)
                     .children(ui_preview)
                     .children(hub_band)
             }),
         );
 
-    let below = col()
+    let above = col()
         .key("master-home-stage")
         .w_full()
         .grow(1.0)
@@ -6537,8 +6538,9 @@ pub fn master_home_workspace(
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(composer_block)
-        .child(attach_master_stage_popovers(below, s, None, true, k));
+        .child(attach_master_stage_popovers(above, s, None, true, k))
+        .child(h_hairline(k).key("master-home-composer-div"))
+        .child(composer_block);
     base_col = if docked {
         // The stream goes on working beside the sheet, as the list of what else there is.
         base_col.w(hub_w)

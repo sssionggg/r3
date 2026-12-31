@@ -1099,20 +1099,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert!(rt.duplicate_keys().is_empty());
 
-    // `step_master_peek` walks exact visual order (`t-f2`, the newest, above `t-f1`) and clamps cleanly at edges.
-    assert_eq!(
-        rt.state.step_master_peek(-1),
-        None,
-        "Pressing prev at the top row must clamp instead of wrapping to the bottom"
-    );
-    assert_eq!(
-        rt.state.step_master_peek(1).as_deref(),
-        Some("master-row/env-home/t-f1")
-    );
-    assert_eq!(
-        rt.state.master_top_sheet_thread(),
-        Some(("env-home", "t-f1"))
-    );
+    // `step_master_peek` walks exact chronological order (`t-f1` above `t-f2`, the newest) and clamps cleanly at edges.
     assert_eq!(
         rt.state.step_master_peek(1),
         None,
@@ -1120,6 +1107,19 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
     );
     assert_eq!(
         rt.state.step_master_peek(-1).as_deref(),
+        Some("master-row/env-home/t-f1")
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-f1"))
+    );
+    assert_eq!(
+        rt.state.step_master_peek(-1),
+        None,
+        "Pressing prev at the top row must clamp instead of wrapping to the bottom"
+    );
+    assert_eq!(
+        rt.state.step_master_peek(1).as_deref(),
         Some("master-row/env-home/t-f2")
     );
 
@@ -1144,7 +1144,7 @@ fn master_calm_inbox_fixes_folder_batch_dedups_quiet_and_steps_peek() {
 }
 
 #[test]
-fn hub_turns_and_work_rows_interleave_with_the_newest_first() {
+fn hub_turns_and_work_rows_interleave_chronologically() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
     state.switch_tab(WorkspaceTab::Master);
@@ -1167,7 +1167,7 @@ fn hub_turns_and_work_rows_interleave_with_the_newest_first() {
     let new_ms = t2_ms + 5 * 60_000;
 
     // 1. Historical unanchored card (13h ago) + brand-new optimistic local HQ message ("now"):
-    // the newest is at the top, so the new Hub chat turn is above the 13h-old card.
+    // chronological order puts the 13h-old card above the new Hub chat turn (right above composer).
     state.master_feed.entries.push(MasterFeedEntry {
         id: "seed/env-home/t-old/1".to_owned(),
         env_id: "env-home".to_owned(),
@@ -1206,8 +1206,8 @@ fn hub_turns_and_work_rows_interleave_with_the_newest_first() {
         .find("master-turn/local-msg-1")
         .expect("brand-new local HQ turn should render");
     assert!(
-        local_turn_pos.1 < old_pos.1,
-        "13h-old finished row (y={}) must sit BELOW the brand-new Hub chat turn (y={})",
+        old_pos.1 < local_turn_pos.1,
+        "13h-old finished row (y={}) must sit ABOVE the brand-new Hub chat turn (y={})",
         old_pos.1,
         local_turn_pos.1
     );
@@ -1300,13 +1300,13 @@ fn hub_turns_and_work_rows_interleave_with_the_newest_first() {
     let y_new = rt.find("master-row/env-home/t-new").expect("new row").1;
 
     assert!(
-        y_band_2 < y_new
-            && y_new < y_t2
-            && y_t2 < y_band_1
+        y_old < y_t1
+            && y_t1 < y_band_1
             && y_band_1 < y_mid
-            && y_mid < y_t1
-            && y_t1 < y_old,
-        "Expected the newest first: b2({y_band_2}) < new({y_new}) < t2({y_t2}) < b1({y_band_1}) < mid({y_mid}) < t1({y_t1}) < old({y_old})"
+            && y_mid < y_t2
+            && y_t2 < y_band_2
+            && y_band_2 < y_new,
+        "Expected chronological order: old({y_old}) < t1({y_t1}) < b1({y_band_1}) < mid({y_mid}) < t2({y_t2}) < b2({y_band_2}) < new({y_new})"
     );
 
     // Clicking the folded turn bar expands `u-turn-1`; clicking `Collapse ▴` folds it back,
@@ -2694,7 +2694,7 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     settle_frames(&mut rt, 2);
     assert!(!rt.state.master.input.focused);
 
-    // 2. With no active cursor, pressing `j` starts at the TOP, which is the newest row (`t-k3`).
+    // 2. With no active cursor, pressing `j` starts at the BOTTOM, which is the newest row (`t-k3`).
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
@@ -2703,27 +2703,27 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
     );
     assert!(rt.find("master-row-settle/env-home/t-k3").is_some());
 
-    // Pressing `j` walks down to older rows (`t-k3` -> `t-k2` -> `t-k1`); `k` walks up.
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.focused_row_key,
-        Some(("env-home".to_owned(), "t-k2".to_owned()))
-    );
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_feed.focused_row_key,
-        Some(("env-home".to_owned(), "t-k1".to_owned()))
-    );
+    // Pressing `k` walks up to older rows (`t-k3` -> `t-k2` -> `t-k1`); `j` walks back down.
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k1".to_owned()))
+    );
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
+        Some(("env-home".to_owned(), "t-k2".to_owned()))
+    );
 
-    // Clearing the cursor and pressing `k` also starts at the top (newest) row (`t-k3`).
+    // Clearing the cursor and pressing `k` also starts at the bottom (newest) row (`t-k3`).
     rt.state.master_feed.focused_row_key = None;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
@@ -2732,17 +2732,28 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 3. In `By repo` mode `j` starts at the top too.
+    // 3. In `By repo` mode: at bottom (`!away_from_newest`), initial `j` starts at bottom; when
+    //    scrolled up away from bottom (`away_from_newest`), initial `j` starts at index 0.
     rt.state.master_feed.group_by_repo = true;
     rt.state.master_feed.focused_row_key = None;
+    rt.state.master.away_from_newest = false;
     let repo_targets = rt.state.master_triage_targets();
     assert_eq!(repo_targets.len(), 3);
     rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
+        Some((repo_targets[2].0.clone(), repo_targets[2].1.clone()))
+    );
+    rt.state.master_feed.focused_row_key = None;
+    rt.state.master.away_from_newest = true;
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.master_feed.focused_row_key,
         Some((repo_targets[0].0.clone(), repo_targets[0].1.clone()))
     );
+    rt.state.master.away_from_newest = false;
     rt.state.master_feed.group_by_repo = false;
     rt.state.master_feed.focused_row_key = Some(("env-home".to_owned(), "t-k3".to_owned()));
     settle_frames(&mut rt, 2);
@@ -2769,26 +2780,26 @@ fn hq_base_stream_keyboard_triage_and_esc_from_empty_composer() {
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // Continuing `j` immediately after Esc moves down to `t-k2` (never typing `"j"` into Hub input!).
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    // Continuing `k` immediately after Esc moves up to `t-k2` (never typing `"k"` into Hub input!).
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert!(
         rt.state.master.input.text.is_empty(),
-        "Pressing j right after dismissing a sheet in j/k mode must NOT type into Hub composer"
+        "Pressing k right after dismissing a sheet in j/k mode must NOT type into Hub composer"
     );
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k2".to_owned()))
     );
-    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
+    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
         Some(("env-home".to_owned(), "t-k3".to_owned()))
     );
 
-    // 5. `e` settles focused top row (`t-k3`) in place while staying on Hub and stepping focus
-    //    down cleanly to `t-k2`.
+    // 5. `e` settles focused bottom row (`t-k3`) in place while staying on Hub and stepping focus
+    //    up cleanly to `t-k2`.
     rt.key(rune::KeyEvent::from(rune::Key::Text("e".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
@@ -3190,8 +3201,8 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Popping Layer 2 back to Layer 1 must keep Layer 1's composer focused"
     );
 
-    // Stepping with ‹ button moves to t-af2 and focuses native composer.
-    rt.click("master-sheet-prev");
+    // Stepping with › button moves to t-af2 and focuses native composer.
+    rt.click("master-sheet-next");
     settle_frames(&mut rt, 3);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
@@ -3199,11 +3210,11 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
     );
     assert!(
         rt.state.composer.focused,
-        "Stepping with ‹ must auto-focus the next sheet's composer"
+        "Stepping with › must auto-focus the next sheet's composer"
     );
 
-    // Stepping with ‹ again moves to remote thread t-rem1 and auto-focuses remote sheet reply input.
-    rt.click("master-sheet-prev");
+    // Stepping with › again moves to remote thread t-rem1 and auto-focuses remote sheet reply input.
+    rt.click("master-sheet-next");
     settle_frames(&mut rt, 3);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
@@ -3214,20 +3225,20 @@ fn hq_auto_focuses_composer_across_sheet_open_stack_step_settle_pop_and_switch()
         "Opening/stepping into a remote-server Slide-Over Sheet must auto-focus reply_input"
     );
 
-    // Clicking disabled `‹` at the start of the list must NOT fall through to the scrim and dismiss.
-    rt.click("master-sheet-prev");
+    // Clicking disabled `›` at the end of the list must NOT fall through to the scrim and dismiss.
+    rt.click("master-sheet-next");
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_top_sheet_thread(),
         Some(("env-remote", "t-rem1")),
-        "Clicking disabled ‹ inside a sheet must never fall through to dismiss the sheet"
+        "Clicking disabled › inside a sheet must never fall through to dismiss the sheet"
     );
 
     // Re-focus remote reply input (clicking the disabled header button shouldn't leave the sheet broken),
     // or verify typing directly works right after opening remote sheet:
-    rt.click("master-sheet-next");
-    settle_frames(&mut rt, 2);
     rt.click("master-sheet-prev");
+    settle_frames(&mut rt, 2);
+    rt.click("master-sheet-next");
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.is_sheet_reply_focused());
 
@@ -3845,7 +3856,7 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
     };
 
     let fold_before = rect_of(&rt, "master-turn-fold/u-turn-1");
-    let below_before = rect_of(&rt, "master-turn/u-turn-0");
+    let below_before = rect_of(&rt, "master-turn/u-turn-2");
     let click_at = |rt: &mut rune::Runtime<AppState>, rect: [f32; 4]| {
         let cx = rect[0] + rect[2] * 0.5;
         let cy = rect[1] + rect[3] * 0.5;
@@ -3869,7 +3880,7 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} expanding: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        below_expand_ys.push(rect_of(&rt, "master-turn/u-turn-0")[1]);
+        below_expand_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
     }
     let expanded_below_y = *below_expand_ys.last().unwrap();
     assert!(
@@ -3902,7 +3913,7 @@ fn hub_turn_collapse_and_expand_glide_smoothly_without_header_morph_or_scroll_ju
                 && (fold_now[3] - fold_before[3]).abs() < 0.5,
             "frame {frame_idx} collapsing: fold bar drifted/morphed from {fold_before:?} to {fold_now:?}"
         );
-        below_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-0")[1]);
+        below_collapse_ys.push(rect_of(&rt, "master-turn/u-turn-2")[1]);
     }
     let collapsed_below_y = *below_collapse_ys.last().unwrap();
     assert!(
@@ -4060,12 +4071,12 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
     assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-pr")));
 
     // 5. Pressing Esc from Layer 1 returns to Hub while preserving j/k triage mode (Hub composer
-    //    unfocused, `t-pr` still highlighted, `j` steps cleanly to `t-older`).
+    //    unfocused, `t-pr` still highlighted, `k` steps cleanly up to `t-older`).
     rt.key(rune::KeyEvent::from(rune::Key::Escape));
     settle_frames(&mut rt, 3);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
     assert!(!rt.state.master.input.focused);
-    rt.key(rune::KeyEvent::from(rune::Key::Text("j".into())));
+    rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
     settle_frames(&mut rt, 2);
     assert_eq!(
         rt.state.master_feed.focused_row_key,
@@ -7006,7 +7017,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         "Chat <-> Diff toggle inside sheet must cut cleanly with zero ghost overlap"
     );
     rt.click("master-sheet-diff-toggle");
-    rt.click("master-sheet-next");
+    rt.click("master-sheet-prev");
     assert_eq!(rt.state.master_feed.sheet_stack[0].id, layer1_id);
     let (r1_stepped, _) = rt.presented(&layer1_key).expect("layer 1 anchored on step");
     assert!((r1_stepped[0] - expected_rest_x).abs() < 1.0);
@@ -7019,7 +7030,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         }),
         "stepping between threads must not cross-fade overlapping thread ghosts"
     );
-    rt.click("master-sheet-prev");
+    rt.click("master-sheet-next");
     for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
@@ -8675,7 +8686,11 @@ fn what_is_done_is_in_the_quiet_strip_at_the_bottom() {
     assert!(says(&rt, "1 quiet receipt"));
     assert!(!shows_text(&rt, "Nightly backup is done"), "only the count until it is asked for");
     let strip = info(&rt, "hub-quiet").rect;
-    assert!(strip[1] + strip[3] > 860.0, "at the bottom: {strip:?}");
+    let composer = info(&rt, "master-home-composer-wrap").rect;
+    assert!(
+        strip[1] + strip[3] <= composer[1] + 2.0 && strip[1] > 600.0,
+        "quiet strip sits above the bottom composer: strip={strip:?}, composer={composer:?}"
+    );
 
     let alert = event_id(&rt.state, "n:1");
     rt.update(|s, _| s.resolve_custom_hub_event(&alert));
@@ -8788,7 +8803,7 @@ fn a_skipped_setup_leaves_a_line_in_hub_until_it_is_closed() {
 }
 
 #[test]
-fn new_rows_show_at_the_top_but_do_not_move_who_reads_further_down() {
+fn new_rows_show_at_the_bottom_but_do_not_move_who_reads_earlier() {
     let (mut state, _sent) = hub_with_a_pr_thread();
     let now = crate::protocol::epoch_ms_now();
     let row = |n: i64| CustomEventInput {
@@ -8808,13 +8823,16 @@ fn new_rows_show_at_the_top_but_do_not_move_who_reads_further_down() {
     });
     settle_frames(&mut rt, 30);
     let newest = y(&rt, 40).expect("the new row");
-    assert!(newest >= view[1] && newest < view[1] + 200.0, "{newest} in {view:?}");
+    assert!(
+        newest >= view[1] && newest < view[1] + view[3],
+        "{newest} in {view:?}"
+    );
     assert!(!shows(&rt, "hub-scroll-newest"));
 
-    rt.update(|_, tx| tx.scroll_to_y("hub-scroll", 500.0));
+    rt.update(|_, tx| tx.scroll_to_y("hub-scroll", 0.0));
     settle_frames(&mut rt, 30);
     assert!(shows(&rt, "hub-scroll-newest"));
-    let read = (0..40).rev().find(|n| y(&rt, *n).is_some_and(|y| y > view[1] + 60.0)).unwrap();
+    let read = (0..40).find(|n| y(&rt, *n).is_some_and(|y| y > view[1] + 60.0)).unwrap();
     let before = y(&rt, read).unwrap();
     rt.update(|s, _| {
         s.push_hub_custom_events(vec![row(41)], None);
@@ -8823,9 +8841,12 @@ fn new_rows_show_at_the_top_but_do_not_move_who_reads_further_down() {
     let after = y(&rt, read).expect("the row that was read");
     assert!((after - before).abs() < 1.5, "row {read} went from {before} to {after}");
 
-    rt.click("hub-scroll-newest");
+    let (jx, jy) = rt.find("hub-scroll-newest").expect("scroll-to-newest button");
+    rt.pointer_move(jx, jy);
+    rt.pointer_down(jx, jy);
+    rt.pointer_up(jx, jy);
     settle_frames(&mut rt, 60);
-    assert!(y(&rt, 41).is_some_and(|y| y >= view[1]));
+    assert!(y(&rt, 41).is_some_and(|y| y >= view[1] && y < view[1] + view[3]));
     assert!(!shows(&rt, "hub-scroll-newest"));
 }
 
@@ -9441,9 +9462,9 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
     rt.update(|s, _| s.set_master_stream_hovered(true));
     assert!(rt.state.master_feed.stream_hover_frozen);
 
-    // 2. An externally arriving running thread must surface IMMEDIATELY at the top (index 0),
-    //    NOT buried at the bottom of the band below existing read rows, while existing frozen
-    //    rows keep their relative order even if an older row's timestamp jumps ahead.
+    // 2. An externally arriving running thread must surface IMMEDIATELY at the bottom (newest end,
+    //    right above the composer) even while stream is hovered, while existing frozen rows keep
+    //    their relative order even if an older row's timestamp jumps ahead.
     rt.update(|s, _| {
         if let Some(older) = s
             .master_feed
@@ -9462,9 +9483,9 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
     settle_frames(&mut rt, 4);
     let targets = rt.state.master_triage_targets();
     assert_eq!(
-        targets.first().map(|(_, t, _)| t.as_str()),
+        targets.last().map(|(_, t, _)| t.as_str()),
         Some("t-ext-live"),
-        "newly arrived running work must appear immediately at the top even while stream is hovered; got {targets:?}"
+        "newly arrived running work must appear immediately at the bottom even while stream is hovered; got {targets:?}"
     );
     let pos_old00 = targets
         .iter()
@@ -9475,22 +9496,22 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
         .position(|(_, t, _)| t == "t-old-02")
         .expect("t-old-02 present");
     assert!(
-        pos_old00 < pos_old02,
-        "frozen existing rows must keep their relative order while hovered ({pos_old00} vs {pos_old02})"
+        pos_old02 < pos_old00,
+        "frozen existing rows must keep their relative chronological order while hovered ({pos_old02} vs {pos_old00})"
     );
 
-    // 3. Even when scrolled down, hovered, and filtered to a custom source (`GitHub`),
-    //    launching `+ New work` in the background must immediately unfreeze, show at row 0
+    // 3. Even when scrolled up, hovered, and filtered to a custom source (`GitHub`),
+    //    launching `+ New work` in the background must immediately unfreeze, show at the bottom
     //    (using server-adjusted time so it beats `t-old-00` despite +90s clock skew), and scroll
-    //    `hub-scroll` back to the top.
+    //    `hub-scroll` back to the bottom.
     rt.update(|s, tx| {
         s.set_hub_from(HubFrom::Source("github".to_owned()));
-        tx.scroll_to_y(HUB_SCROLL_KEY, 260.0);
+        tx.scroll_to_y(HUB_SCROLL_KEY, 0.0);
     });
     settle_frames(&mut rt, 24);
     assert!(
-        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(0.0, |(_, y)| y) > 100.0,
-        "precondition: hub-scroll should be scrolled away from top"
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(f64::INFINITY, |(_, y)| y) < 2.0,
+        "precondition: hub-scroll should be scrolled up to top"
     );
     rt.update(|s, _| s.set_master_stream_hovered(true));
 
@@ -9537,13 +9558,14 @@ fn hub_new_work_surfaces_immediately_at_top_even_when_stream_hovered_filtered_or
     );
     let after_targets = rt.state.master_triage_targets();
     assert_eq!(
-        after_targets.first().map(|(_, t, _)| t.as_str()),
+        after_targets.last().map(|(_, t, _)| t.as_str()),
         Some(launched_tid.as_str()),
-        "newly launched work must sort at index 0 above recent server-clock rows; got {after_targets:?}"
+        "newly launched work must sort at the bottom after recent server-clock rows; got {after_targets:?}"
     );
     assert!(
-        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(f64::INFINITY, |(_, y)| y) < 2.0,
-        "background launch from Hub must scroll hub-scroll back to the newest row at y=0, got {:?}",
+        rt.scroll_offset_f64(HUB_SCROLL_KEY).map_or(0.0, |(_, y)| y) > 100.0
+            && !rt.state.master.away_from_newest,
+        "background launch from Hub must scroll hub-scroll back to the newest row at the bottom, got {:?}",
         rt.scroll_offset_f64(HUB_SCROLL_KEY)
     );
     assert!(
@@ -9611,12 +9633,12 @@ fn hub_pooled_server_new_work_preserves_running_status_across_pre_turn_idle_upda
     }
     assert!(!launched_tid.is_empty());
 
-    // Immediately visible at top of Hub (beating `r-existing` despite +60s remote clock offset).
+    // Immediately visible at bottom of Hub (beating `r-existing` despite +60s remote clock offset).
     let targets = rt.state.master_triage_targets();
     assert_eq!(
-        targets.first().map(|(e, t, _)| (e.as_str(), t.as_str())),
+        targets.last().map(|(e, t, _)| (e.as_str(), t.as_str())),
         Some(("env-remote", launched_tid.as_str())),
-        "remote background launch must surface immediately at top; got {targets:?}"
+        "remote background launch must surface immediately at bottom; got {targets:?}"
     );
 
     // 1. Intermediate `idle` ThreadUpdated while `launchThread` is still in flight (worktree setup)

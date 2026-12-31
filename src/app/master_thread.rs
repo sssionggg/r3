@@ -30,7 +30,7 @@ pub const MASTER_POPOUT_INPUT_KEY: &str = "master-popout-input";
 pub const MASTER_NEW_WORK_INPUT_KEY: &str = "master-launch-input";
 /// The chatbox, which has its newest message at the bottom.
 pub const MASTER_SCROLL_KEY: &str = "master-scroll";
-/// Hub's page, which has its newest row at the top.
+/// Hub's page, which has its newest row at the bottom, right above the composer.
 pub const HUB_SCROLL_KEY: &str = "hub-scroll";
 pub const MASTER_POPOUT_SCROLL_KEY: &str = "popout-scroll/master";
 pub const MASTER_ATTACHMENT_TARGET: &str = "__master__";
@@ -96,7 +96,7 @@ pub struct MasterThreadState {
     pub prompt_history_saved_draft: String,
     pub switch_menu_open: bool,
     pub away_from_bottom: bool,
-    /// Hub's page is scrolled away from its newest row, which is at the top.
+    /// Hub's page is scrolled away from its newest row, which is at the bottom.
     pub away_from_newest: bool,
     pub pending_scroll_bottom: bool,
     /// Monotonic binding generation bumped on bind/unbind/launch so stale async completions can
@@ -997,6 +997,7 @@ impl AppState {
         self.save_persisted();
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.master.pending_scroll_bottom = true;
         self.master.attached_threads.retain(|(_, tid, _)| tid != &thread_id);
         self.dock_badge_cache_key = None;
@@ -1037,6 +1038,7 @@ impl AppState {
         self.save_persisted();
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.close_master_model_picker_if_open();
         self.dock_badge_cache_key = None;
         self.sync_dock_badge();
@@ -3016,13 +3018,13 @@ impl AppState {
         ok
     }
 
-    /// Shows what was just sent: at the top of Hub's page, at the bottom of the chatbox.
+    /// Shows what was just sent: at the bottom of Hub's page and the chatbox.
     pub(super) fn scroll_to_newest_in_hub(&mut self, tx: &mut Tx) {
         self.master.away_from_newest = false;
         if in_popout_window(tx) {
-            tx.scroll_to_y(MASTER_POPOUT_SCROLL_KEY, 0.0);
+            tx.scroll_to_bottom(MASTER_POPOUT_SCROLL_KEY);
         } else if self.is_master_page_active() {
-            tx.scroll_to_y(HUB_SCROLL_KEY, 0.0);
+            tx.scroll_to_bottom(HUB_SCROLL_KEY);
         } else {
             tx.scroll_to_bottom(MASTER_SCROLL_KEY);
         }
@@ -3242,6 +3244,7 @@ impl AppState {
         self.master.mention_selected = 0;
         self.master.switch_menu_open = false;
         self.master.away_from_bottom = false;
+        self.master.away_from_newest = false;
         self.master.pending_scroll_bottom = true;
         self.close_master_model_picker_if_open();
 
@@ -3256,8 +3259,8 @@ impl AppState {
             ) {
                 if self.is_master_page_active() && !in_popout {
                     // Auto-collapsing the previous latest turn simultaneously with appending the
-                    // new message at the top must land crisply in one frame without ghost-fading
-                    // the previous turn over the new fold bar or fighting scroll anchoring.
+                    // new message at the bottom must land crisply in one frame without ghost-fading
+                    // the previous turn over the new fold bar or fighting bottom scroll anchoring.
                     tx.instant();
                 }
                 self.scroll_to_newest_in_hub(tx);

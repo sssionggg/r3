@@ -1463,6 +1463,7 @@ impl AppState {
             ComposerKind::Popout
         } else if self.is_master_conversation_shown() && self.is_master_thread(thread_id) {
             self.master.away_from_bottom = false;
+            self.master.away_from_newest = false;
             self.master.pending_scroll_bottom = true;
             ComposerKind::Master
         } else {
