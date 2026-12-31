@@ -7824,3 +7824,175 @@ fn hub_surfaces_never_visited_read_unsettled_pr_linked_offline_pooled_and_pruned
         "prune() must retain all 320 active entries above the old 250 cap"
     );
 }
+
+#[test]
+fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut q_thr = test_thread("t-qwrap", "proj-t3code", "Move navigation arrows right");
+    q_thr.status = "waiting".to_owned();
+    q_thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-qwrap".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(q_thr);
+    let long_label = "(Recommended) Merge the full branch (t3/hub-ui-mocks + back/forward navigation arrows) into main";
+    let second_desc = "Creates a clean branch from origin/main with only the navigation arrow move.";
+    state.timelines.insert(
+        "t-qwrap".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-qwrap".to_owned(),
+            request_id: "req-qwrap".to_owned(),
+            questions: vec![UserInputQuestion {
+                id: "scope".to_owned(),
+                header: "PR scope".to_owned(),
+                question: "Which base branch and scope should this PR merge?".to_owned(),
+                options: vec![
+                    UserInputOption {
+                        label: long_label.to_owned(),
+                        description: None,
+                        value: Some("full-branch".to_owned()),
+                        preview: None,
+                    },
+                    UserInputOption {
+                        label: "Cherry-pick only the navigation arrows commit".to_owned(),
+                        description: Some(second_desc.to_owned()),
+                        value: Some("cherry-pick".to_owned()),
+                        preview: None,
+                    },
+                    UserInputOption {
+                        label: "Hold off".to_owned(),
+                        description: None,
+                        value: Some("hold".to_owned()),
+                        preview: None,
+                    },
+                ],
+                multi_select: false,
+                ..UserInputQuestion::default()
+            }],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    // Narrow window so the Hub stage is ~480px wide — long option labels must wrap cleanly.
+    let mut rt = sized(state, 760.0, 900.0);
+    let stable = "env-home/t-qwrap/req-qwrap";
+    let card_key = format!("master-ask-question/{stable}");
+    let opt0_key = format!("master-ask-qopt/{stable}/0");
+    let opt1_key = format!("master-ask-qopt/{stable}/1");
+    let opt2_key = format!("master-ask-qopt/{stable}/2");
+
+    let elements = rt.elements();
+    let rect_of = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected element `{key}` to be rendered"))
+            .rect
+    };
+
+    let card = rect_of(&card_key);
+    let opt0 = rect_of(&opt0_key);
+    let opt1 = rect_of(&opt1_key);
+    let opt2 = rect_of(&opt2_key);
+
+    for (name, r) in [("opt0", opt0), ("opt1", opt1), ("opt2", opt2)] {
+        assert!(
+            r[0] >= card[0] - 0.5 && r[0] + r[2] <= card[0] + card[2] + 0.5,
+            "{name} ({r:?}) must fit horizontally inside card ({card:?}) without clipping"
+        );
+    }
+    assert!(
+        opt0[3] > 34.0,
+        "long option label must wrap onto multiple lines instead of clipping on one line (h={})",
+        opt0[3]
+    );
+    assert!(
+        opt1[1] >= opt0[1] + opt0[3] - 0.5 && opt2[1] >= opt1[1] + opt1[3] - 0.5,
+        "options must stack vertically without overlapping: opt0={opt0:?}, opt1={opt1:?}, opt2={opt2:?}"
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some(second_desc)),
+        "option description must render inside the inline option row"
+    );
+
+    // Clicking option 1 directly on the Needs you card dispatches the chosen answer.
+    while rx.try_recv().is_ok() {}
+    rt.click(&opt1_key);
+    settle_frames(&mut rt, 1);
+    let mut saw_answer = false;
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::RespondRuntime { key, response } = cmd
+            && key.request_id == "req-qwrap"
+            && matches!(
+                response,
+                RuntimeResponse::Answers { ref answers, .. }
+                    if answers.get("scope").and_then(|v| v.as_str()) == Some("cherry-pick")
+            )
+        {
+            saw_answer = true;
+        }
+    }
+    assert!(
+        saw_answer,
+        "Clicking a wrapped inline question option must submit RespondRuntime::Answers"
+    );
+
+    // When disconnected (!can_respond), option rows remain wrapped within bounds and ignore clicks.
+    let (mut dis_state, dis_rx) = live();
+    dis_state.connection = crate::app::ConnectionState::Disconnected;
+    dis_state.environment.environment_id = "env-home".to_owned();
+    dis_state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    dis_state.threads.clear();
+    let mut q_thr2 = test_thread("t-qwrap-off", "proj-t3code", "Move navigation arrows right");
+    q_thr2.status = "waiting".to_owned();
+    q_thr2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-qwrap-off".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    dis_state.threads.push(q_thr2);
+    dis_state.timelines.insert(
+        "t-qwrap-off".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-qwrap-off".to_owned(),
+            request_id: "req-qwrap-off".to_owned(),
+            questions: vec![UserInputQuestion {
+                id: "scope".to_owned(),
+                header: "PR scope".to_owned(),
+                question: "Which base branch and scope should this PR merge?".to_owned(),
+                options: vec![UserInputOption {
+                    label: long_label.to_owned(),
+                    description: None,
+                    value: Some("full-branch".to_owned()),
+                    preview: None,
+                }],
+                multi_select: false,
+                ..UserInputQuestion::default()
+            }],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    dis_state.switch_tab(WorkspaceTab::Master);
+    let mut dis_rt = sized(dis_state, 760.0, 900.0);
+    let off_opt0 = "master-ask-qopt/env-home/t-qwrap-off/req-qwrap-off/0";
+    assert!(dis_rt.find(off_opt0).is_some());
+    while dis_rx.try_recv().is_ok() {}
+    dis_rt.click(off_opt0);
+    settle_frames(&mut dis_rt, 1);
+    assert!(
+        dis_rx.try_recv().is_err(),
+        "Disabled inline question option must not dispatch while disconnected"
+    );
+}
