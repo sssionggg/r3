@@ -1026,3 +1026,71 @@ fn worktree_launch_does_not_leak_root_checkout_branch_and_tracks_rename_and_defa
         "cached project default branch must beat HEAD fallback before vcs_refs reloads"
     );
 }
+
+#[test]
+fn new_draft_remembers_last_project_across_threads_and_honors_scope() {
+    let (mut state, _sent) = live();
+    let env_key = state.environment.environment_id.clone();
+    let first = state.projects[0].id.clone();
+    let second = state.projects[1].id.clone();
+    state.scratch_workspace_root = Some("~/scratch".to_owned());
+
+    // Picking `second` on a draft persists it as the last project for this environment.
+    state.start_new_draft_thread();
+    state.set_draft_thread_project(Some(second.clone()));
+    assert_eq!(
+        state
+            .persisted
+            .last_project_by_env
+            .get(&env_key)
+            .map(String::as_str),
+        Some(second.as_str())
+    );
+
+    // Switching the draft to scratch does NOT erase the remembered project.
+    state.set_draft_thread_project(None);
+    let draft_id = state.selected_thread.clone().unwrap();
+    assert!(state.is_draft_thread_no_project(&draft_id));
+    assert_eq!(
+        state
+            .persisted
+            .last_project_by_env
+            .get(&env_key)
+            .map(String::as_str),
+        Some(second.as_str())
+    );
+
+    // Viewing an existing thread in `first` and pressing ⌘N still starts in `second`.
+    state.select_thread(A.to_owned());
+    assert_eq!(state.active_thread().unwrap().project_id, first);
+    state.start_new_draft_thread();
+    assert_eq!(state.active_thread().unwrap().project_id, second);
+
+    // Hub `+ New work` shares the same remembered project.
+    state.enter_master_new_work_mode();
+    assert_eq!(
+        state.master_new_work_project().map(|p| p.id),
+        Some(second.clone())
+    );
+
+    // Explicit sidebar project scope overrides remembered project while active.
+    state.select_thread(A.to_owned());
+    state.set_scoped_project(Some(first.clone()));
+    state.start_new_draft_thread();
+    assert_eq!(state.active_thread().unwrap().project_id, first);
+    state.select_thread(A.to_owned());
+    state.set_scoped_project(None);
+    state.start_new_draft_thread();
+    assert_eq!(state.active_thread().unwrap().project_id, second);
+
+    // Archiving the remembered project cleanly falls back to the active thread / first project.
+    state.select_thread(A.to_owned());
+    state
+        .projects
+        .iter_mut()
+        .find(|p| p.id == second)
+        .unwrap()
+        .archived_at = Some("2026-12-31T00:00:00Z".to_owned());
+    state.start_new_draft_thread();
+    assert_eq!(state.active_thread().unwrap().project_id, first);
+}

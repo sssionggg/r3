@@ -3735,6 +3735,50 @@ impl AppState {
         self.save_persisted();
     }
 
+    pub(crate) fn remember_last_project(&mut self, env_id: &str, project_id: &str) {
+        let pid = project_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        let env = master_feed::norm_env_id(env_id);
+        let Some(project) = self
+            .projects_in_env(&env)
+            .into_iter()
+            .find(|p| p.id == pid && p.archived_at.is_none())
+        else {
+            return;
+        };
+        if self.is_project_scratch_in_env(&env, &project) {
+            return;
+        }
+        if self.persisted.last_project_by_env.get(&env).map(String::as_str) == Some(pid) {
+            return;
+        }
+        self.persisted
+            .last_project_by_env
+            .insert(env, pid.to_owned());
+        self.save_persisted();
+    }
+
+    pub(crate) fn last_project_in_env(&self, env_id: &str) -> Option<ProjectShell> {
+        let env = master_feed::norm_env_id(env_id);
+        let pid = self.persisted.last_project_by_env.get(&env)?;
+        self.projects_in_env(&env).into_iter().find(|p| {
+            p.id == *pid
+                && p.archived_at.is_none()
+                && !self.is_project_scratch_in_env(&env, p)
+        })
+    }
+
+    pub(crate) fn default_project_in_env(&self, env_id: &str) -> Option<ProjectShell> {
+        let env = master_feed::norm_env_id(env_id);
+        self.last_project_in_env(&env).or_else(|| {
+            self.projects_in_env(&env)
+                .into_iter()
+                .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&env, p))
+        })
+    }
+
     /// Resolves options when picking a model: keeps current options when re-clicking the same
     /// model, otherwise restores any sticky per-model options saved earlier (e.g. `Extra` / `xhigh`).
     pub(super) fn resolve_sticky_model_selection(

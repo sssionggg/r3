@@ -5805,12 +5805,9 @@ impl AppState {
             .as_ref()
             .map(|(e, _, _)| norm_env_id(e))
             .unwrap_or_else(|| self.home_master_env_id());
-        let default_proj = tagged.map(|(_, pid, _)| pid).or_else(|| {
-            self.projects_in_env(&env_id)
-                .into_iter()
-                .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&env_id, p))
-                .map(|p| p.id)
-        });
+        let default_proj = tagged
+            .map(|(_, pid, _)| pid)
+            .or_else(|| self.default_project_in_env(&env_id).map(|p| p.id));
         let no_project =
             default_proj.is_none() && self.scratch_workspace_root_in_env(&env_id).is_some();
         let proj_obj = default_proj.as_deref().and_then(|pid| {
@@ -5908,12 +5905,8 @@ impl AppState {
             .project_id
             .as_deref()
             .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
-            .or_else(|| {
-                projects
-                    .iter()
-                    .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&env, p))
-            })
             .cloned()
+            .or_else(|| self.default_project_in_env(&env))
     }
 
     pub fn master_new_work_is_no_project(&self) -> bool {
@@ -6381,11 +6374,7 @@ impl AppState {
             ));
             return;
         }
-        let projects = self.projects_in_env(&target);
-        let next_proj = projects
-            .iter()
-            .find(|p| p.archived_at.is_none() && !self.is_project_scratch_in_env(&target, p))
-            .cloned();
+        let next_proj = self.default_project_in_env(&target);
         let no_project =
             next_proj.is_none() && self.scratch_workspace_root_in_env(&target).is_some();
         let current_model = self.master_new_work_model_selection();
@@ -6563,12 +6552,16 @@ impl AppState {
                 else {
                     return;
                 };
+                let proj_id = proj.id.clone();
                 let is_scratch = self.is_project_scratch_in_env(&env, proj);
                 if let MasterComposerMode::NewWork(ref mut d) = self.master_feed.composer_mode {
-                    d.project_id = Some(proj.id.clone());
+                    d.project_id = Some(proj_id.clone());
                     d.no_project = is_scratch;
                     d.use_worktree = !is_scratch && self.new_thread_worktree;
                     d.base_ref = None;
+                }
+                if !is_scratch {
+                    self.remember_last_project(&env, &proj_id);
                 }
                 self.master_feed.new_work.pending_scratch_req = None;
                 self.ensure_master_new_work_vcs_refs();

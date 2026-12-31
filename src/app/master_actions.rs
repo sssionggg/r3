@@ -466,12 +466,7 @@ impl AppState {
                 .find(|p| p.id == pid && p.archived_at.is_none())
                 .cloned()
         } else {
-            projects
-                .iter()
-                .find(|p| {
-                    p.archived_at.is_none() && !self.is_project_scratch_in_env(&target_env, p)
-                })
-                .cloned()
+            self.default_project_in_env(&target_env)
         };
         let Some(project) = project else {
             if draft.no_project {
@@ -672,6 +667,9 @@ impl AppState {
             );
         }
 
+        if !draft.no_project {
+            self.remember_last_project(&target_env, &project.id);
+        }
         self.master_feed.focused_row_key = None;
         self.master_feed.composer_mode = MasterComposerMode::Master;
         self.master_feed.bump();

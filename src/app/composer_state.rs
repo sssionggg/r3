@@ -887,10 +887,12 @@ impl AppState {
         let project = self
             .active_thread()
             .and_then(|t| self.project_for(&t.project_id).cloned())
-            .or_else(|| self.projects.first().cloned());
+            .or_else(|| self.draft_project(None).cloned());
         let Some(project) = project else {
             return false;
         };
+        let env = self.environment.environment_id.clone();
+        self.remember_last_project(&env, &project.id);
         let runtime_mode = self
             .active_thread()
             .map(|t| t.runtime_mode.clone())
@@ -3294,6 +3296,10 @@ impl AppState {
         model_selection: Option<ModelSelection>,
     ) {
         let WaitingLaunch { was_draft, use_worktree, base_ref, link_pr } = launch;
+        if was_draft {
+            let env = self.environment.environment_id.clone();
+            self.remember_last_project(&env, &thread.project_id);
+        }
         let has_explicit_title = was_draft && has_explicit_thread_title(&thread.title);
         let generate_title = !has_explicit_title;
         let title = if generate_title {
@@ -3773,6 +3779,12 @@ impl AppState {
             }
         } else {
             let was_draft = self.clear_draft_thread_meta(&thread_id);
+            if was_draft
+                && let Some(pid) = self.active_thread().map(|t| t.project_id.clone())
+            {
+                let env = self.environment.environment_id.clone();
+                self.remember_last_project(&env, &pid);
+            }
             let reply_id = format!("local-a-{}", Uuid::new_v4());
             if self.active_thread().is_some_and(ThreadShell::is_busy) {
                 self.steered_message_ids.insert(msg_id.clone());

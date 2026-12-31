@@ -59,9 +59,18 @@ impl AppState {
         if let Some(id) = requested {
             return by_id(id);
         }
+        let focused_env = super::master_feed::norm_env_id(&self.environment.environment_id);
         self.scoped_project_id
             .as_deref()
             .and_then(by_id)
+            .or_else(|| {
+                self.persisted
+                    .last_project_by_env
+                    .get(&focused_env)
+                    .map(String::as_str)
+                    .and_then(by_id)
+                    .filter(|p| !self.is_project_scratch(p))
+            })
             .or_else(|| {
                 self.active_thread()
                     .and_then(|t| by_id(&t.project_id))
@@ -333,12 +342,17 @@ impl AppState {
             return;
         }
 
+        let explicit_project = project_id.is_some();
         let Some(project) = self.draft_project(project_id.as_deref()).cloned() else {
             self.open_modal(ActiveModal::NewThread);
             return;
         };
 
         let is_scratch = self.is_project_scratch(&project);
+        if explicit_project && !is_scratch {
+            let env = self.environment.environment_id.clone();
+            self.remember_last_project(&env, &project.id);
+        }
         let model_selection = self.preferred_new_thread_model(&project);
         let runtime_mode = self.new_thread_runtime_mode.clone();
         let use_worktree = !is_scratch && self.new_thread_worktree;
@@ -373,6 +387,11 @@ impl AppState {
         let Some(project) = self.draft_project(Some(&pid)).cloned() else {
             return;
         };
+        let is_scratch = self.is_project_scratch(&project);
+        if !is_scratch {
+            let env = self.environment.environment_id.clone();
+            self.remember_last_project(&env, &project.id);
+        }
         let model = self.preferred_new_thread_model(&project);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
             t.project_id = project.id.clone();
@@ -380,7 +399,7 @@ impl AppState {
                 *t.model_selection = model;
             }
         }
-        let use_worktree = !self.is_project_scratch(&project) && self.new_thread_worktree;
+        let use_worktree = !is_scratch && self.new_thread_worktree;
         self.draft_thread_worktree.insert(tid.clone(), use_worktree);
         // The base picked was a branch of the other project.
         self.draft_thread_base_ref.remove(&tid);
@@ -656,6 +675,10 @@ impl AppState {
             self.open_modal(ActiveModal::NewThread);
             return;
         };
+        if !self.is_project_scratch(&project) {
+            let env = self.environment.environment_id.clone();
+            self.remember_last_project(&env, &project.id);
+        }
         self.submit_new_thread_in_project(project);
     }
 
