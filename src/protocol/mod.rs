@@ -109,6 +109,8 @@ pub struct EnvironmentCapabilities {
     #[serde(default)]
     pub base64_file_transfer: Option<bool>,
     #[serde(default)]
+    pub shell_thread_families: Option<bool>,
+    #[serde(default)]
     pub shell_older_settled: Option<bool>,
     #[serde(default)]
     pub thread_import: Option<bool>,
@@ -2862,6 +2864,10 @@ pub struct ThreadSearchInThreadResult {
 pub struct ShellSnapshot {
     #[serde(default)]
     pub snapshot_sequence: u64,
+    #[serde(default)]
+    pub event_log_id: Option<String>,
+    #[serde(default)]
+    pub project_identities: Option<String>,
     #[serde(default)]
     pub projects: Vec<ProjectShell>,
     #[serde(default)]

@@ -1926,6 +1926,7 @@ fn hot_swap_clears_handoff_unsubscribes_suggestions_and_routes_background_tier2_
                     count: 14,
                 }],
             }),
+            ..Default::default()
         }))
         .expect("studio wire alive");
     settle(&mut rt);

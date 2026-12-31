@@ -15,9 +15,8 @@ use crate::local_server::{
 };
 use crate::protocol::{
     AuthPairingCredentialResult, ChatAttachmentSummary, DiffScope, ORCHESTRATION_PROTOCOL_HEADER,
-    ORCHESTRATION_PROTOCOL_VERSION, PullRequestDiffResult, ReviewVerdict, ThreadActivity,
-    ThreadDetailSnapshot,
-    git_action_done, lift_line_notes, redact_sensitive_text,
+    ORCHESTRATION_PROTOCOL_VERSION, PullRequestDiffResult, ReviewVerdict, ShellSnapshot,
+    ThreadActivity, ThreadDetailSnapshot, git_action_done, lift_line_notes, redact_sensitive_text,
 };
 use crate::ssh::{SshTunnelManager, SshTunnelStartOutcome, SshTunnelTarget, discover_ssh_hosts};
 use crate::storage::{PersistedConnectHostSession, upsert_cached_thread_page};
@@ -36,11 +35,12 @@ use super::dispatch::handle_ws_message;
 use super::file_save;
 use super::http::{
     ConnectOutcome, DpopExchangeError, HttpCallError, RouteAttemptOutcome, RouteUpgradeOutcome,
-    SocketWakeReceiver, SocketWakeSender, apply_http_auth, build_http_agent, connect_session,
-    connect_t3_connect_session, fetch_descriptor, fetch_host_cloud_link_state, fetch_shell,
-    fetch_thread, fetch_thread_history_page, link_host_to_t3_connect,
-    mint_clerk_jwt_with_rotation, now_epoch_ms, obtain_relay_dpop_token, open_websocket,
-    post_auth_json, renew_t3_connect_session, set_nonblocking, try_direct_route,
+    ShellHttpAnswer, SocketWakeReceiver, SocketWakeSender, apply_http_auth, build_fresh_http_agent,
+    build_http_agent, connect_session, connect_t3_connect_session, fetch_descriptor,
+    fetch_descriptor_fresh, fetch_host_cloud_link_state, fetch_shell,
+    fetch_shell_unless_resumable, fetch_thread, fetch_thread_history_page,
+    link_host_to_t3_connect, mint_clerk_jwt_with_rotation, now_epoch_ms, obtain_relay_dpop_token,
+    open_websocket, post_auth_json, renew_t3_connect_session, set_nonblocking, try_direct_route,
     try_direct_upgrade, try_t3_connect_route, try_t3_connect_upgrade, wait_socket_or_wake,
 };
 use super::outbox::{send_or_hand_back, send_vcs_action};
@@ -64,6 +64,11 @@ enum WorkerInternal {
         env_id: String,
         thread_id: String,
         result: Result<Box<ThreadDetailSnapshot>, String>,
+    },
+    ShellHttpFinished {
+        session_gen: u64,
+        env_id: String,
+        result: Result<Box<ShellSnapshot>, HttpCallError>,
     },
     BetterRouteReady {
         session_gen: u64,
@@ -149,6 +154,35 @@ fn spawn_bounded_thread_http_fetch(
             session_gen,
             env_id,
             thread_id,
+            result,
+        });
+        wake.wake();
+    });
+}
+
+fn spawn_shell_http_refresh(
+    session_gen: u64,
+    session: &mut Session,
+    internal_tx: &mpsc::Sender<WorkerInternal>,
+    wake_tx: &SocketWakeSender,
+) {
+    if session.shell_http_in_flight {
+        return;
+    }
+    session.needs_shell_http_refresh = false;
+    session.shell_http_in_flight = true;
+    let base_url = session.base_url.clone();
+    let auth = session.auth.clone();
+    let env_id = session.environment_id.clone();
+    let omit_older_settled = session.shell_older_settled;
+    let itx = internal_tx.clone();
+    let wake = wake_tx.clone();
+    thread::spawn(move || {
+        let fresh = build_fresh_http_agent(5, 25);
+        let result = fetch_shell(&fresh, &base_url, &auth, omit_older_settled).map(Box::new);
+        let _ = itx.send(WorkerInternal::ShellHttpFinished {
+            session_gen,
+            env_id,
             result,
         });
         wake.wake();
@@ -809,6 +843,52 @@ pub(super) fn worker_loop(
                     }
                     continue;
                 }
+                WorkerInternal::ShellHttpFinished {
+                    session_gen: ev_gen,
+                    env_id,
+                    result,
+                } => {
+                    if ev_gen != session_gen {
+                        continue;
+                    }
+                    if let Some(s) = session.as_mut()
+                        && s.environment_id == env_id
+                    {
+                        s.shell_http_in_flight = false;
+                        match result {
+                            Ok(snap) => {
+                                let snap = *snap;
+                                s.shell_sequence = snap.snapshot_sequence;
+                                if snap.event_log_id.is_some() {
+                                    s.shell_event_log_id = snap.event_log_id.clone();
+                                }
+                                s.shell_project_identities = snap
+                                    .project_identities
+                                    .clone()
+                                    .map(|id| (snap.snapshot_sequence, id));
+                                sink.emit(ClientEvent::ShellLoaded(snap));
+                                if s.ws.is_some() && s.subscribe_shell_after_snapshot().is_err() {
+                                    s.handle_ws_drop(&sink);
+                                }
+                            }
+                            Err(HttpCallError::Unauthorized(_)) => {
+                                // Drop the WS so reconnect triggers DPoP renewal or session revocation.
+                                if s.ws.is_some() {
+                                    s.abandon_socket();
+                                    sink.emit(ClientEvent::WsStatus(false));
+                                }
+                            }
+                            Err(_) => {
+                                // HTTP shell reload failed while the WS is still open: fall back to
+                                // a full WS snapshot instead of leaving the shell stream dead.
+                                if s.ws.is_some() && s.subscribe_shell_full().is_err() {
+                                    s.handle_ws_drop(&sink);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 WorkerInternal::ThreadHttpFinished {
                     session_gen: ev_gen,
                     env_id,
@@ -893,21 +973,38 @@ pub(super) fn worker_loop(
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
-        } else if !in_flight_thread_http.is_empty() {
+        } else if !in_flight_thread_http.is_empty()
+            || session.as_ref().is_some_and(|s| s.shell_http_in_flight)
+        {
             match cmd_rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(c) => Some(c),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else if pending_connect_retry.is_some()
-            || session
-                .as_ref()
-                .is_some_and(|s| s.reconnect_at.is_some() || s.renewal_retry_at.is_some())
+        } else if let Some(next_due) = [
+            pending_connect_retry.as_ref().map(|r| r.next_at),
+            session.as_ref().and_then(|s| s.reconnect_at),
+            session.as_ref().and_then(|s| s.renewal_retry_at),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         {
-            match cmd_rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let wait = next_due
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(120));
+            if wait.is_zero() {
+                match cmd_rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            } else {
+                match cmd_rx.recv_timeout(wait) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         } else {
             match cmd_rx.recv() {
@@ -1498,12 +1595,19 @@ pub(super) fn worker_loop(
                 ClientCommand::RefreshShell => {
                     let res = session
                         .as_ref()
-                        .map(|s| fetch_shell(&s.agent, &s.base_url, &s.auth));
+                        .map(|s| fetch_shell(&s.agent, &s.base_url, &s.auth, s.shell_older_settled));
                     if let Some(res) = res
                         && let Some(snap) = handle_session_http_result(res, &mut session, &sink)
                     {
                         if let Some(s) = session.as_mut() {
-                            s.shell_sequence = s.shell_sequence.max(snap.snapshot_sequence);
+                            s.shell_sequence = snap.snapshot_sequence;
+                            if snap.event_log_id.is_some() {
+                                s.shell_event_log_id = snap.event_log_id.clone();
+                            }
+                            s.shell_project_identities = snap
+                                .project_identities
+                                .clone()
+                                .map(|id| (snap.snapshot_sequence, id));
                         }
                         sink.emit(ClientEvent::ShellLoaded(snap));
                     }
@@ -4831,7 +4935,9 @@ pub(super) fn worker_loop(
                 && Instant::now() >= due
             {
                 s.reconnect_at = None;
-                let mut identity_ok = fetch_descriptor(&s.agent, &s.base_url)
+                // Rebuild the pooled HTTP agent so stale pre-sleep sockets never hang reconnects.
+                s.agent = build_http_agent(5, 30);
+                let mut identity_ok = fetch_descriptor_fresh(&s.base_url)
                     .map(|d| d.environment_id == s.environment_id)
                     .unwrap_or(false);
                 // If an SSH tunnel died while Wi-Fi was away, transparently restart it on reconnect.
@@ -4843,7 +4949,7 @@ pub(super) fn worker_loop(
                 {
                     s.base_url = format!("http://127.0.0.1:{}", info.local_port);
                     sink.emit(ClientEvent::SshTunnelUpdated(Some(info)));
-                    identity_ok = fetch_descriptor(&s.agent, &s.base_url)
+                    identity_ok = fetch_descriptor_fresh(&s.base_url)
                         .map(|d| d.environment_id == s.environment_id)
                         .unwrap_or(false);
                     if identity_ok {
@@ -4852,7 +4958,13 @@ pub(super) fn worker_loop(
                 }
                 // If the host server restarted and its Cloudflare tunnel rotated (HTTP 530),
                 // re-resolve the managed endpoint via the T3 Connect relay before reconnecting WS.
-                if !identity_ok && matches!(s.auth, SessionAuth::Dpop { .. }) {
+                // Skip this when on an unreachable direct LAN T3 Connect route with fallback routes
+                // so we fail over straight to Relay without probing the dead LAN IP twice.
+                let prefer_route_failover = s.ws_base_url.is_none() && s.routes.len() > 1;
+                if !identity_ok
+                    && !prefer_route_failover
+                    && matches!(s.auth, SessionAuth::Dpop { .. })
+                {
                     match try_renew_t3_connect(
                         &relay_agent,
                         s,
@@ -4861,7 +4973,7 @@ pub(super) fn worker_loop(
                         &sink,
                     ) {
                         RenewOutcome::Renewed => {
-                            identity_ok = fetch_descriptor(&s.agent, &s.base_url)
+                            identity_ok = fetch_descriptor_fresh(&s.base_url)
                                 .map(|d| d.environment_id == s.environment_id)
                                 .unwrap_or(false);
                         }
@@ -4876,15 +4988,70 @@ pub(super) fn worker_loop(
                     }
                 }
                 if !drop_revoked_session && identity_ok {
-                    let ws_attempt = match open_websocket(
-                        &s.agent,
-                        &s.base_url,
-                        s.ws_base_url.as_deref(),
-                        s.connection_method,
-                        &s.auth,
-                    ) {
-                        Ok(sock) => Ok(sock),
-                        Err(HttpCallError::Unauthorized(_))
+                    // On modern servers that support `resumeFrom`, check/load the gzipped HTTP
+                    // shell snapshot concurrently with `open_websocket` so large disconnect gaps
+                    // catch up during the WS handshake instead of ping-ponging through
+                    // `snapshot-required`.
+                    let pipeline_shell_resume = |sess: &Session| {
+                        let can_resume_http = sess.shell_event_log_id.is_some()
+                            || sess.shell_older_settled
+                            || sess.shell_thread_families;
+                        if !can_resume_http {
+                            let ws_res = open_websocket(
+                                &sess.agent,
+                                &sess.base_url,
+                                sess.ws_base_url.as_deref(),
+                                sess.connection_method,
+                                &sess.auth,
+                            );
+                            return (ws_res, None);
+                        }
+                        let (ws_res, shell_res) = thread::scope(|scope| {
+                            let ws_h = scope.spawn(|| {
+                                open_websocket(
+                                    &sess.agent,
+                                    &sess.base_url,
+                                    sess.ws_base_url.as_deref(),
+                                    sess.connection_method,
+                                    &sess.auth,
+                                )
+                            });
+                            let shell_h = scope.spawn(|| {
+                                let fresh = build_fresh_http_agent(4, 20);
+                                fetch_shell_unless_resumable(
+                                    &fresh,
+                                    &sess.base_url,
+                                    &sess.auth,
+                                    sess.shell_older_settled,
+                                    Some((
+                                        sess.shell_sequence,
+                                        sess.shell_event_log_id.as_deref(),
+                                    )),
+                                )
+                            });
+                            (
+                                ws_h.join().unwrap_or_else(|_| {
+                                    Err(HttpCallError::Other(
+                                        "WebSocket connect thread panicked".to_owned(),
+                                    ))
+                                }),
+                                shell_h.join().unwrap_or_else(|_| {
+                                    Err(HttpCallError::Other(
+                                        "Shell resume check thread panicked".to_owned(),
+                                    ))
+                                }),
+                            )
+                        });
+                        let loaded_snap = match shell_res {
+                            Ok(ShellHttpAnswer::Snapshot(snap)) => Some(snap),
+                            Ok(ShellHttpAnswer::Resumable) | Err(_) => None,
+                        };
+                        (ws_res, loaded_snap)
+                    };
+
+                    let (ws_attempt, preloaded_shell) = match pipeline_shell_resume(s) {
+                        (Ok(sock), snap) => (Ok(sock), snap),
+                        (Err(HttpCallError::Unauthorized(_)), _)
                             if matches!(s.auth, SessionAuth::Dpop { .. }) =>
                         {
                             // T3 Connect host session expired: re-mint via relay once before declaring revoked.
@@ -4895,27 +5062,21 @@ pub(super) fn worker_loop(
                                 &mut relay_dpop_cache,
                                 &sink,
                             ) {
-                                RenewOutcome::Renewed => open_websocket(
-                                    &s.agent,
-                                    &s.base_url,
-                                    s.ws_base_url.as_deref(),
-                                    s.connection_method,
-                                    &s.auth,
-                                ),
+                                RenewOutcome::Renewed => pipeline_shell_resume(s),
                                 RenewOutcome::ApprovalPending => {
                                     drop_revoked_session = true;
-                                    Err(HttpCallError::Other("approval pending".to_owned()))
+                                    (Err(HttpCallError::Other("approval pending".to_owned())), None)
                                 }
                                 RenewOutcome::Revoked(err) => {
-                                    Err(HttpCallError::Unauthorized(err))
+                                    (Err(HttpCallError::Unauthorized(err)), None)
                                 }
                                 RenewOutcome::Transient(err) => {
                                     // Never treat an offline/network error during renewal as Unauthorized!
-                                    Err(HttpCallError::Other(err))
+                                    (Err(HttpCallError::Other(err)), None)
                                 }
                             }
                         }
-                        Err(err) => Err(err),
+                        (Err(err), _) => (Err(err), None),
                     };
 
                     if !drop_revoked_session {
@@ -4924,7 +5085,21 @@ pub(super) fn worker_loop(
                                 s.ws = Some(sock);
                                 s.reconnect_attempts = 0;
                                 s.reset_ws_transport_state();
-                                s.resubscribe_all_streams();
+                                let allow_http_fallback = if let Some(snap) = preloaded_shell {
+                                    s.shell_sequence = snap.snapshot_sequence;
+                                    if snap.event_log_id.is_some() {
+                                        s.shell_event_log_id = snap.event_log_id.clone();
+                                    }
+                                    s.shell_project_identities = snap
+                                        .project_identities
+                                        .clone()
+                                        .map(|id| (snap.snapshot_sequence, id));
+                                    sink.emit(ClientEvent::ShellLoaded(snap));
+                                    false
+                                } else {
+                                    true
+                                };
+                                s.resubscribe_all_streams_with_shell_fallback(allow_http_fallback);
                                 sink.emit(ClientEvent::WsStatus(true));
                             }
                             Err(HttpCallError::Unauthorized(err)) => {
@@ -5034,6 +5209,9 @@ pub(super) fn worker_loop(
                                 && let Some(full) = s.frame_assembler.push_frame(frame)
                             {
                                 handle_ws_message(s, &full, &sink);
+                                if s.needs_shell_http_refresh {
+                                    spawn_shell_http_refresh(session_gen, s, &internal_tx, &wake_tx);
+                                }
                             }
                             // Any command handler inside `handle_ws_message` may have switched the
                             // socket back to blocking for an outbound ack/RPC; restore nonblocking.
@@ -5112,6 +5290,9 @@ pub(super) fn worker_loop(
                                 && let Some(full) = s.frame_assembler.push_frame(frame)
                             {
                                 handle_ws_message(s, &full, &sink);
+                                if s.needs_shell_http_refresh {
+                                    spawn_shell_http_refresh(session_gen, s, &internal_tx, &wake_tx);
+                                }
                             }
                         }
                         Ok(Message::Ping(payload)) => {

@@ -967,6 +967,7 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub focused_popout_windows: HashSet<String>,
     pub last_applied_dock_badge: Option<u32>,
     pub last_network_online: Option<bool>,
+    pub last_network_kind: Option<rune::NetworkKind>,
     pub popout_threads: HashMap<String, rune::WindowHandle>,
     pub master_popout: Option<rune::WindowHandle>,
     pub master_popout_focused: bool,
@@ -3135,6 +3136,14 @@ impl AppState {
             self.see_threads_on_screen();
             // The user may have been in System Settings.
             self.alerts.ask_permission_state();
+            // Returning to r3 while a connection is backing off should reconnect immediately.
+            if !matches!(self.connection, ConnectionState::Disconnected)
+                && self.is_connection_offline_or_reconnecting()
+                && let Some(bridge) = self.bridge.as_ref()
+            {
+                bridge.send(ClientCommand::WakeProbe);
+            }
+            self.wake_offline_other_servers();
         } else {
             self.esc_stop = None;
             self.quit_hold.focus_lost();
@@ -3166,8 +3175,14 @@ impl AppState {
 
     pub fn handle_network_change(&mut self, status: rune::NetworkStatus) {
         let prev = self.last_network_online;
+        let prev_kind = self.last_network_kind;
         self.last_network_online = Some(status.online);
-        if status.online && prev != Some(true) {
+        self.last_network_kind = Some(status.kind);
+        let interface_switched = prev_kind.is_some_and(|k| {
+            k != status.kind
+                && !matches!(k, rune::NetworkKind::Unknown | rune::NetworkKind::Offline)
+        });
+        if status.online && (prev != Some(true) || interface_switched) {
             if !matches!(self.connection, ConnectionState::Disconnected)
                 && let Some(bridge) = self.bridge.as_ref()
             {

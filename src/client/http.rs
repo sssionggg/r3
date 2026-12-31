@@ -523,9 +523,46 @@ pub(super) fn post_auth_json(
     serde_json::from_slice(&bytes).map_err(|e| HttpCallError::Other(format!("Invalid response: {e}")))
 }
 
-pub(super) fn fetch_descriptor(agent: &ureq::Agent, base_url: &str) -> Result<EnvironmentDescriptor, String> {
+fn is_stale_keepalive_transport(t: &ureq::Transport) -> bool {
+    t.kind() == ureq::ErrorKind::Io
+        && std::error::Error::source(t)
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_none_or(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionAborted
+                )
+            })
+}
+
+pub(super) fn fetch_descriptor(
+    agent: &ureq::Agent,
+    base_url: &str,
+) -> Result<EnvironmentDescriptor, String> {
     let url = format!("{base_url}/.well-known/t3/environment");
-    let resp = agent.get(&url).call().map_err(read_http_error)?;
+    let resp = match agent.get(&url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Transport(ref t)) if is_stale_keepalive_transport(t) => {
+            // Recover transparently from a dead pooled keep-alive socket without penalizing
+            // genuinely unreachable LAN/host connect timeouts.
+            let fresh = build_fresh_http_agent(4, 8);
+            fresh.get(&url).call().map_err(read_http_error)?
+        }
+        Err(err) => return Err(read_http_error(err)),
+    };
+    read_json_bounded::<EnvironmentDescriptor>(resp, MAX_DESCRIPTOR_JSON_BYTES)
+        .map_err(|e| format!("Invalid environment descriptor: {e}"))
+}
+
+/// Probes `/.well-known/t3/environment` on a fresh non-pooling socket with tight timeouts so
+/// reconnect/failover checks never block on a stale pre-sleep keep-alive connection.
+pub(super) fn fetch_descriptor_fresh(base_url: &str) -> Result<EnvironmentDescriptor, String> {
+    let url = format!("{base_url}/.well-known/t3/environment");
+    let fresh = build_fresh_http_agent(4, 8);
+    let resp = fresh.get(&url).call().map_err(read_http_error)?;
     read_json_bounded::<EnvironmentDescriptor>(resp, MAX_DESCRIPTOR_JSON_BYTES)
         .map_err(|e| format!("Invalid environment descriptor: {e}"))
 }
@@ -778,17 +815,39 @@ pub(super) fn link_host_to_t3_connect(
     Ok(linked.environment_id)
 }
 
-pub(super) fn fetch_shell(
+pub(super) enum ShellHttpAnswer {
+    /// Server confirmed the cursor is still replayable over WS; keep local rows and subscribe from it.
+    Resumable,
+    /// Server returned a full (optionally trimmed/compacted) shell snapshot.
+    Snapshot(ShellSnapshot),
+}
+
+pub(super) fn fetch_shell_unless_resumable(
     agent: &ureq::Agent,
     base_url: &str,
     auth: &SessionAuth,
-) -> Result<ShellSnapshot, HttpCallError> {
-    // Request wire-compacted shell with interned IDs omitting idle subagents (combined with HTTP
-    // gzip, shrinks cold-start shell transfer by ~10-15x while keeping every active, settled,
-    // snoozed, and side-chat thread intact).
-    let url = format!(
+    omit_older_settled: bool,
+    resume_from: Option<(u64, Option<&str>)>,
+) -> Result<ShellHttpAnswer, HttpCallError> {
+    // Request wire-compacted shell with interned IDs omitting idle subagents (and older settled
+    // threads when the server supports `shellOlderSettled`). When `resume_from` is provided on a
+    // supporting server, the server answers `{ "resumable": true }` if WS deltas suffice or sends
+    // the full trimmed gzipped snapshot directly in parallel with the WS handshake.
+    let mut url = format!(
         "{base_url}/api/orchestration/shell?compactShell=1&compactIds=1&omitIdleSubagents=1"
     );
+    if omit_older_settled {
+        url.push_str("&omitOlderSettled=1");
+    }
+    if let Some((seq, event_log_id)) = resume_from {
+        url.push_str(&format!("&resumeFrom={seq}"));
+        if let Some(id) = event_log_id
+            && !id.is_empty()
+        {
+            let encoded = crate::protocol::percent_encode_path_segment(id);
+            url.push_str(&format!("&eventLogId={encoded}"));
+        }
+    }
     let mut raw = call_idempotent_http(
         agent,
         "GET",
@@ -799,11 +858,28 @@ pub(super) fn fetch_shell(
         |resp| read_json_response::<Value>(resp, MAX_SNAPSHOT_JSON_BYTES, "shell snapshot"),
     )
     .map_err(IdempotentHttpError::into_http_call_error)?;
+    if resume_from.is_some() && raw.get("resumable").and_then(Value::as_bool) == Some(true) {
+        return Ok(ShellHttpAnswer::Resumable);
+    }
     expand_shell_wire_ids_only(&mut raw);
     let mut snap = serde_json::from_value::<ShellSnapshot>(raw)
         .map_err(|e| HttpCallError::Other(format!("Invalid shell snapshot: {e}")))?;
     snap.normalize_compact();
-    Ok(snap)
+    Ok(ShellHttpAnswer::Snapshot(snap))
+}
+
+pub(super) fn fetch_shell(
+    agent: &ureq::Agent,
+    base_url: &str,
+    auth: &SessionAuth,
+    omit_older_settled: bool,
+) -> Result<ShellSnapshot, HttpCallError> {
+    match fetch_shell_unless_resumable(agent, base_url, auth, omit_older_settled, None)? {
+        ShellHttpAnswer::Snapshot(snap) => Ok(snap),
+        ShellHttpAnswer::Resumable => Err(HttpCallError::Other(
+            "Unexpected resumable response for full shell fetch".to_owned(),
+        )),
+    }
 }
 
 pub(super) fn fetch_thread_at(
@@ -1444,6 +1520,7 @@ pub(super) fn try_direct_route(
         "direct",
         &auth,
         sink.only_threads || sink.background,
+        descriptor.capabilities.shell_older_settled == Some(true),
     ) {
         Ok(ready) => {
             if ready.ws.is_none() {
@@ -1912,6 +1989,7 @@ pub(super) fn try_t3_connect_route(
                     "direct",
                     &auth,
                     sink.only_threads || sink.background,
+                    descriptor.capabilities.shell_older_settled == Some(true),
                 ) {
                     Ok(ready) if ready.ws.is_some() => {
                         return RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
@@ -1983,6 +2061,7 @@ pub(super) fn try_t3_connect_route(
                     "direct",
                     &auth,
                     sink.only_threads || sink.background,
+                    verified_desc.capabilities.shell_older_settled == Some(true),
                 ) {
                     Ok(ready) if ready.ws.is_some() => {
                         sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(
@@ -2076,6 +2155,7 @@ pub(super) fn try_t3_connect_route(
                     "relay",
                     &auth,
                     sink.only_threads || sink.background,
+                    descriptor.capabilities.shell_older_settled == Some(true),
                 ) && ready.ws.is_some()
                 {
                     return RouteAttemptOutcome::Connected(Box::new(commit_connected_session(
@@ -2137,6 +2217,7 @@ pub(super) fn try_t3_connect_route(
                 "relay",
                 &auth,
                 sink.only_threads || sink.background,
+                descriptor.capabilities.shell_older_settled == Some(true),
             ) {
                 Ok(ready) if ready.ws.is_some() => {
                     sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
@@ -2196,10 +2277,11 @@ pub(super) fn bootstrap_session_streams(
     connection_method: &str,
     auth: &SessionAuth,
     only_threads: bool,
+    omit_older_settled: bool,
 ) -> Result<ReadySessionBootstrap, SessionBootstrapError> {
     let (shell_and_thread_res, auth_res, ws_res) = thread::scope(|scope| {
         let shell_h = scope.spawn(|| {
-            let shell = fetch_shell(agent, base_url, auth)?;
+            let shell = fetch_shell(agent, base_url, auth, omit_older_settled)?;
             let initial_thread = pick_initial_thread(&shell.threads)
                 .filter(|_| !only_threads)
                 .map(|t| t.id.clone())
@@ -2309,16 +2391,22 @@ pub(super) fn commit_connected_session(
                 .map(|p| p.workspace_root.clone())
         });
     let shell_sequence = shell.snapshot_sequence;
+    let shell_event_log_id = shell.event_log_id.clone();
+    let shell_project_identities = shell
+        .project_identities
+        .clone()
+        .map(|identities| (shell_sequence, identities));
     let ws_live = ws.is_some();
 
     let cached_cfg = (!sink.only_threads)
         .then(|| load_cached_server_config(&descriptor.environment_id))
         .flatten();
-    let cached_shell_thread_families = cached_cfg
-        .as_ref()
-        .and_then(|c| c.get("shellThreadFamilies"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let cached_shell_thread_families = descriptor.capabilities.shell_thread_families == Some(true)
+        || cached_cfg
+            .as_ref()
+            .and_then(|c| c.get("shellThreadFamilies"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let shell_older_settled = descriptor.capabilities.shell_older_settled == Some(true)
         || cached_cfg
             .as_ref()
@@ -2389,6 +2477,12 @@ pub(super) fn commit_connected_session(
         interrupted_req_ids: HashSet::new(),
         queued_run_ids: HashSet::new(),
         shell_sequence,
+        shell_event_log_id,
+        shell_project_identities,
+        shell_received_initial: false,
+        shell_resub_attempted: false,
+        needs_shell_http_refresh: false,
+        shell_http_in_flight: false,
         last_inbound_at: Instant::now(),
         last_activity_at: Instant::now(),
         ws_read_timeout: if sink.only_threads {
@@ -2489,6 +2583,7 @@ pub(super) fn finalize_connected_session(
         if via_t3_connect { "relay" } else { "direct" },
         &auth,
         sink.only_threads || sink.background,
+        descriptor.capabilities.shell_older_settled == Some(true),
     ) {
         Ok(ready) => ConnectOutcome::Connected(Box::new(commit_connected_session(
             ready,
@@ -2842,6 +2937,7 @@ pub(super) fn connect_t3_connect_session(
                         "relay",
                         &auth,
                         sink.only_threads,
+                        descriptor.capabilities.shell_older_settled == Some(true),
                     ) {
                         Ok(ready) => {
                             return ConnectOutcome::Connected(Box::new(commit_connected_session(
@@ -2938,6 +3034,7 @@ pub(super) fn connect_t3_connect_session(
                     "relay",
                     &auth,
                     sink.only_threads,
+                    descriptor.capabilities.shell_older_settled == Some(true),
                 ) {
                     Ok(ready) => {
                         sink.emit(ClientEvent::ConnectHostSessionCached(Box::new(cached_to_store)));
@@ -3036,7 +3133,7 @@ pub(super) fn renew_t3_connect_session(
             &env_id,
             &label,
             relay_cache,
-            true,
+            false,
             direct_target.as_ref().map(|(a, u)| (a, u.as_str())),
             sink,
         )?;

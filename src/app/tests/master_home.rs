@@ -7608,3 +7608,219 @@ fn hub_custom_events_cli_spool_master_context_and_isolation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hub_surfaces_never_visited_read_unsettled_pr_linked_offline_pooled_and_pruned_threads() {
+    use crate::app::other_servers::{OtherServer, Reach, Refusal};
+    use crate::protocol::{
+        LatestVisibleMessage, ThreadPullRequestLink, ThreadPullRequestSnapshot, epoch_ms_now,
+        iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    // 1. Never-visited finished thread (`last_visited_at == None`) created externally or during
+    //    disconnect must surface as Unread in both `seed_master_stream_for_env` and live projection.
+    let mut never_visited = test_thread("t-never-visited", "proj-t3code", "Webhook PR review");
+    never_visited.last_visited_at = None;
+    never_visited.latest_run_id = Some("run-nv-1".into());
+    never_visited.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    state.threads.push(never_visited);
+
+    // 2. Already-read unsettled inbox thread with NO persisted journal entry (e.g. read on another
+    //    client or journal entry evicted) must still show up as Read, and Clear Read + Undo must
+    //    persist and restore tombstones cleanly.
+    let mut read_unsettled = test_thread("t-read-unsettled", "proj-t3code", "ClickHouse tuning");
+    read_unsettled.latest_run_id = Some("run-ru-1".into());
+    read_unsettled.latest_run_completed_at =
+        Some(iso8601_utc_from_epoch_ms(now_ms - 120_000).into());
+    read_unsettled.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+    read_unsettled.latest_visible_message = Some(Box::new(LatestVisibleMessage {
+        role: "assistant".to_owned(),
+        text: "Finished profiling ClickHouse memory.".to_owned(),
+        updated_at: iso8601_utc_from_epoch_ms(now_ms - 120_000),
+    }));
+    state.threads.push(read_unsettled);
+
+    // 3. Unsettled inbox thread with a live linked PR but no `latest_run_completed_at` / messages
+    //    must surface in Hub, and explicit Hide must suppress it cleanly.
+    let mut pr_only = test_thread("t-pr-only", "proj-t3code", "Open PR thread");
+    pr_only.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 10_000).into());
+    pr_only.latest_run_completed_at = None;
+    pr_only.item_count = 0;
+    pr_only.pull_requests.push(ThreadPullRequestLink {
+        host: "github.com".to_owned(),
+        repository: "acme/core-rs".to_owned(),
+        number: 777,
+        url: "https://github.com/acme/core-rs/pull/777".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("Fix reconnect stall".to_owned()),
+            checks_state: Some("passing".to_owned()),
+            review_decision: Some("approved".to_owned()),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    state.threads.push(pr_only);
+
+    // 4. Cached threads on a temporarily offline (`Reach::Offline`) pooled server stay visible
+    //    (including never-visited remote threads), while `Reach::Refused` servers stay hidden.
+    let mut offline_srv = OtherServer::new("env-offline".to_owned(), "Mac Studio".to_owned());
+    offline_srv.reach = Reach::Offline;
+    offline_srv.tracks_visits = true;
+    let mut remote_nv = test_thread("t-remote-nv", "proj-remote", "Remote automation run");
+    remote_nv.last_visited_at = None;
+    remote_nv.latest_run_id = Some("run-rem-1".into());
+    remote_nv.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 90_000).into());
+    offline_srv.threads.push(remote_nv);
+    state.other_servers.list_mut().push(offline_srv);
+
+    let mut refused_srv = OtherServer::new("env-refused".to_owned(), "Revoked Box".to_owned());
+    refused_srv.reach = Reach::Refused(Refusal::SignIn);
+    let mut refused_thr = test_thread("t-refused", "proj-refused", "Should not show");
+    refused_thr.last_visited_at = None;
+    refused_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 40_000).into());
+    refused_srv.threads.push(refused_thr);
+    state.other_servers.list_mut().push(refused_srv);
+
+    // Verify cold seeding picks up the never-visited thread even when `last_visited_at == None`.
+    state.seed_master_stream_for_env("env-home");
+    assert!(
+        state
+            .master_feed
+            .entries
+            .iter()
+            .any(|e| e.thread_id == "t-never-visited" && e.is_active()),
+        "seed_master_stream_for_env must seed never-visited finished threads"
+    );
+
+    // Verify live projection includes all 4 active threads and excludes the refused server.
+    let proj = state.project_hq_stream();
+    let rows: Vec<_> = proj.bands.iter().flat_map(|b| b.rows.iter()).collect();
+    let nv_row = rows
+        .iter()
+        .find(|r| r.thread_id == "t-never-visited")
+        .expect("never-visited focused thread visible");
+    assert_eq!(nv_row.level, HqRowLevel::Unread);
+
+    let ru_row = rows
+        .iter()
+        .find(|r| r.thread_id == "t-read-unsettled")
+        .expect("read unsettled thread without journal entry visible");
+    assert_eq!(ru_row.level, HqRowLevel::Read);
+    assert!(
+        ru_row.primary_entry_id.starts_with("live/"),
+        "expected live-reconciled row id, got {}",
+        ru_row.primary_entry_id
+    );
+    let ru_entry_ids = ru_row.entry_ids.clone();
+
+    let pr_row = rows
+        .iter()
+        .find(|r| r.thread_id == "t-pr-only")
+        .expect("PR-linked unsettled thread without completed run visible");
+    let pr_entry_ids = pr_row.entry_ids.clone();
+
+    let rem_row = rows
+        .iter()
+        .find(|r| r.env_id == "env-offline" && r.thread_id == "t-remote-nv")
+        .expect("cached never-visited thread on temporarily offline pooled server stays visible");
+    assert_eq!(rem_row.level, HqRowLevel::Unread);
+    assert!(
+        !rows.iter().any(|r| r.thread_id == "t-refused"),
+        "refused pooled server must remain excluded"
+    );
+
+    // Clear Read on live-reconciled read row -> hidden; Undo clear -> restored cleanly!
+    state.clear_read_master_entries(&ru_entry_ids);
+    assert!(
+        !state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-read-unsettled"),
+        "Clear read must hide live-reconciled read rows via tombstone"
+    );
+    state.undo_clear_read_master_entries();
+    assert!(
+        state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-read-unsettled"),
+        "Undo clear must restore cleared live-reconciled read rows"
+    );
+
+    // Explicit Hide on PR-only row must persist cleanly.
+    state.dismiss_master_entries(&pr_entry_ids);
+    assert!(
+        !state
+            .project_hq_stream()
+            .bands
+            .iter()
+            .flat_map(|b| b.rows.iter())
+            .any(|r| r.thread_id == "t-pr-only"),
+        "Hide must dismiss PR-only live-reconciled row"
+    );
+
+    // 5. Journal `prune()` must drop dead superseded entries first and preserve >250 active rows.
+    let mut feed = MasterFeedState::default();
+    for i in 0..350 {
+        feed.entries.push(MasterFeedEntry {
+            id: format!("sup-{i}"),
+            env_id: "env-home".to_owned(),
+            thread_id: format!("t-old-{i}"),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("r-sup-{i}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - 500_000 + i,
+            after_master_msg_id: None,
+            disclosed_to_master: true,
+            superseded: true,
+            dismissed: false,
+        });
+    }
+    for i in 0..320 {
+        feed.entries.push(MasterFeedEntry {
+            id: format!("act-{i}"),
+            env_id: "env-home".to_owned(),
+            thread_id: format!("t-act-{i}"),
+            kind: MasterFeedKind::Finished {
+                run_id: Some(format!("r-act-{i}")),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - 100_000 + i,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        });
+    }
+    feed.prune(now_ms);
+    assert!(
+        !feed.entries.iter().any(|e| e.superseded && !e.dismissed),
+        "prune() must drop dead non-dismissed superseded entries"
+    );
+    assert_eq!(
+        feed.entries.iter().filter(|e| e.is_active()).count(),
+        320,
+        "prune() must retain all 320 active entries above the old 250 cap"
+    );
+}

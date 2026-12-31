@@ -38,8 +38,8 @@ use crate::protocol::{
 use crate::storage::save_cached_server_config;
 
 use super::http::{
-    apply_http_auth, build_fresh_http_agent, build_fresh_upload_agent, fetch_shell, fetch_thread,
-    now_epoch_ms, read_http_error,
+    apply_http_auth, build_fresh_http_agent, build_fresh_upload_agent, fetch_thread, now_epoch_ms,
+    read_http_error,
 };
 use super::outbox::SendFailure;
 use super::worker::load_and_subscribe_thread;
@@ -243,6 +243,10 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                 if was_config_sub {
                     session.config_sub_id = None;
                 }
+                let was_shell_sub = session.shell_sub_id.as_deref() == Some(req_id.as_str());
+                if was_shell_sub {
+                    session.shell_sub_id = None;
+                }
                 let was_terminal_sub = session.terminal_sub_id.as_deref() == Some(req_id.as_str());
                 if was_terminal_sub {
                     session.terminal_sub_id = None;
@@ -289,6 +293,20 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                                 Some(PendingRpc::ServerGetConfig),
                             );
                         }
+                        if was_shell_sub
+                            && !was_interrupted
+                            && !session.needs_shell_http_refresh
+                            && !session.shell_http_in_flight
+                            && !session.shell_resub_attempted
+                        {
+                            // Unexpected clean exit of the live shell stream (without `snapshot-required`).
+                            session.shell_resub_attempted = true;
+                            if session.shell_received_initial {
+                                let _ = session.subscribe_shell();
+                            } else {
+                                let _ = session.subscribe_shell_full();
+                            }
+                        }
                         if let Some(p) = pending {
                             if coalesced.is_empty() {
                                 handle_rpc_success(session, p, val, sink);
@@ -301,6 +319,24 @@ pub(super) fn handle_ws_message(session: &mut Session, text: &str, sink: &EventS
                         }
                     }
                     Some("Failure") => {
+                        if was_shell_sub
+                            && !was_interrupted
+                            && !session.needs_shell_http_refresh
+                            && !session.shell_http_in_flight
+                        {
+                            if !session.shell_resub_attempted {
+                                session.shell_resub_attempted = true;
+                                if session.shell_received_initial {
+                                    let _ = session.subscribe_shell();
+                                } else {
+                                    let _ = session.subscribe_shell_full();
+                                }
+                            } else {
+                                session.abandon_socket();
+                                sink.emit(ClientEvent::WsStatus(false));
+                            }
+                            continue;
+                        }
                         handle_rpc_failure(
                             session,
                             &req_id,
@@ -2522,24 +2558,47 @@ pub(super) fn handle_shell_stream_item(session: &mut Session, mut val: Value, si
             {
                 snap.normalize_compact();
                 if is_enrichment {
+                    session.shell_project_identities = None;
                     if !snap.projects.is_empty() {
                         sink.emit(ClientEvent::ProjectsEnriched(snap.projects));
                     }
                 } else {
-                    session.shell_sequence = session.shell_sequence.max(snap.snapshot_sequence);
+                    session.shell_received_initial = true;
+                    session.shell_resub_attempted = false;
+                    session.shell_sequence = snap.snapshot_sequence;
+                    if snap.event_log_id.is_some() {
+                        session.shell_event_log_id = snap.event_log_id.clone();
+                    }
+                    session.shell_project_identities = snap
+                        .project_identities
+                        .clone()
+                        .map(|id| (snap.snapshot_sequence, id));
                     sink.emit(ClientEvent::ShellLoaded(snap));
                 }
             }
         }
         "snapshot-required" => {
-            if let Ok(snap) = fetch_shell(&session.agent, &session.base_url, &session.auth) {
-                session.shell_sequence = session.shell_sequence.max(snap.snapshot_sequence);
-                sink.emit(ClientEvent::ShellLoaded(snap));
-                let _ = session.subscribe_shell();
-            }
+            // Handled asynchronously by the worker loop so the socket stays live while the
+            // gzipped HTTP snapshot downloads and falls back cleanly to WS if HTTP fails.
+            session.needs_shell_http_refresh = true;
         }
-        "synchronized" => sink.emit(ClientEvent::ShellSynchronized),
+        "synchronized" => {
+            session.shell_received_initial = true;
+            session.shell_resub_attempted = false;
+            if let Some(through_seq) = val.get("throughSequence").and_then(Value::as_u64) {
+                session.shell_sequence = session.shell_sequence.max(through_seq);
+            }
+            if let Some(log_id) = val
+                .get("eventLogId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                session.shell_event_log_id = Some(log_id.to_owned());
+            }
+            sink.emit(ClientEvent::ShellSynchronized);
+        }
         "project.updated" => {
+            session.shell_project_identities = None;
             if let Some(proj_val) = val.as_object_mut().and_then(|o| o.remove("project"))
                 && let Ok(proj) = serde_json::from_value::<ProjectShell>(proj_val)
             {
@@ -2547,6 +2606,7 @@ pub(super) fn handle_shell_stream_item(session: &mut Session, mut val: Value, si
             }
         }
         "project.removed" => {
+            session.shell_project_identities = None;
             if let Some(id) = val.get("projectId").and_then(Value::as_str) {
                 sink.emit(ClientEvent::ProjectRemoved(id.to_owned()));
             }

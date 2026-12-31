@@ -554,6 +554,18 @@ pub(super) struct Session {
     pub(super) interrupted_req_ids: HashSet<String>,
     pub(super) queued_run_ids: HashSet<String>,
     pub(super) shell_sequence: u64,
+    /// Server run's event log id for `shell_sequence` (omitted by older servers).
+    pub(super) shell_event_log_id: Option<String>,
+    /// Repository identity digest of the HTTP shell snapshot at `(snapshot_sequence, digest)`.
+    pub(super) shell_project_identities: Option<(u64, String)>,
+    /// Whether the current `shell_sub_id` stream has yielded its initial `snapshot` or `synchronized`.
+    pub(super) shell_received_initial: bool,
+    /// Prevents a tight resubscribe loop if the server repeatedly ends `subscribeShell` unexpectedly.
+    pub(super) shell_resub_attempted: bool,
+    /// Set by `handle_shell_stream_item` on `snapshot-required` so the worker spawns an async HTTP fetch.
+    pub(super) needs_shell_http_refresh: bool,
+    /// True while a background `snapshot-required` HTTP shell reload is in flight.
+    pub(super) shell_http_in_flight: bool,
     pub(super) last_inbound_at: Instant,
     pub(super) last_activity_at: Instant,
     pub(super) ws_read_timeout: Duration,
@@ -668,6 +680,9 @@ impl Session {
         self.browser_tabs_sub_id = None;
         self.local_sites_sub_id = None;
         self.config_received_initial = false;
+        self.shell_received_initial = false;
+        self.shell_resub_attempted = false;
+        self.needs_shell_http_refresh = false;
         let now = Instant::now();
         self.last_inbound_at = now;
         self.last_activity_at = now;
@@ -1067,15 +1082,27 @@ impl Session {
     /// Asks for all that is followed of a server for as long as it is connected. Views ask for
     /// what they show themselves.
     pub(super) fn subscribe_server(&mut self) -> Result<(), String> {
+        self.subscribe_server_with_shell_fallback(true)
+    }
+
+    pub(super) fn subscribe_server_with_shell_fallback(
+        &mut self,
+        allow_http_fallback: bool,
+    ) -> Result<(), String> {
         if self.only_threads {
             // Nothing is typed or drawn from this socket, so it needn't be looked at so often.
             if let Some(ws) = &self.ws {
                 set_read_timeout(ws, Duration::from_millis(100));
             }
-            return self.subscribe_shell();
+            return self.subscribe_shell_with_options(
+                Some(self.shell_sequence),
+                allow_http_fallback,
+            );
         }
+        // Subscribe to the shell stream first so thread/project catch-up starts before secondary streams.
+        let shell =
+            self.subscribe_shell_with_options(Some(self.shell_sequence), allow_http_fallback);
         let _ = self.subscribe_server_config(true);
-        let shell = self.subscribe_shell();
         let _ = self.subscribe_pr_refreshes();
         let _ = self.subscribe_terminals();
         self.subscribe_browser();
@@ -1083,20 +1110,53 @@ impl Session {
     }
 
     pub(super) fn subscribe_shell(&mut self) -> Result<(), String> {
+        self.subscribe_shell_with_options(Some(self.shell_sequence), true)
+    }
+
+    /// Resubscribes from the freshly loaded HTTP shell snapshot cursor without `httpSnapshotFallback`
+    /// so a clock/sequence edge case can never loop back into `snapshot-required`.
+    pub(super) fn subscribe_shell_after_snapshot(&mut self) -> Result<(), String> {
+        self.subscribe_shell_with_options(Some(self.shell_sequence), false)
+    }
+
+    /// Requests a fresh full shell snapshot directly over WebSocket (used as fallback if HTTP fails).
+    pub(super) fn subscribe_shell_full(&mut self) -> Result<(), String> {
+        self.subscribe_shell_with_options(None, false)
+    }
+
+    pub(super) fn subscribe_shell_with_options(
+        &mut self,
+        after_sequence: Option<u64>,
+        allow_http_fallback: bool,
+    ) -> Result<(), String> {
         let mut payload = json!({
-            "afterSequence": self.shell_sequence,
             "acceptShellDeltas": true,
             "compactShell": true,
             "compactIds": true,
-            "httpSnapshotFallback": true,
             "requestCompletionMarker": true,
         });
+        if let Some(seq) = after_sequence {
+            payload["afterSequence"] = json!(seq);
+            if allow_http_fallback {
+                // Schema expects `Optional<Literal<true>>`, so omit when false.
+                payload["httpSnapshotFallback"] = Value::Bool(true);
+            }
+            if let Some(ref event_log_id) = self.shell_event_log_id {
+                payload["eventLogId"] = json!(event_log_id);
+            }
+            if let Some((snap_seq, ref identities)) = self.shell_project_identities
+                && snap_seq == seq
+            {
+                payload["knownProjectIdentities"] = json!(identities);
+            }
+        }
         if self.shell_thread_families {
             payload["omitIdleSubagents"] = Value::Bool(true);
         }
         if self.shell_older_settled {
             payload["omitOlderSettled"] = Value::Bool(true);
         }
+        self.shell_received_initial = false;
         self.replace_stream(SubSlot::Shell, "shell", "orchestration.subscribeShell", payload)
     }
 
@@ -1463,6 +1523,13 @@ impl Session {
     /// Restores every active stream subscription and resends queued outbox commands onto `self.ws`
     /// after a reconnect or in-place transport route upgrade/failover.
     pub(super) fn resubscribe_all_streams(&mut self) {
+        self.resubscribe_all_streams_with_shell_fallback(true);
+    }
+
+    pub(super) fn resubscribe_all_streams_with_shell_fallback(
+        &mut self,
+        allow_http_fallback: bool,
+    ) {
         let had_auth_access = self.auth_access_sub_id.take().is_some();
         let had_workflows = self.workflows_sub_id.take().is_some();
         let had_scheduled_tasks = self.scheduled_tasks_sub_id.take().is_some();
@@ -1475,7 +1542,7 @@ impl Session {
         self.worktree_setup_sub_id = None;
         self.prompt_suggestion_sub_id = None;
 
-        let _ = self.subscribe_server();
+        let _ = self.subscribe_server_with_shell_fallback(allow_http_fallback);
         if let Some(tid) = self.subscribed_thread_id.clone() {
             let after_seq = self.thread_sequences.get(&tid).copied();
             let _ = self.subscribe_thread(&tid, after_seq);
@@ -1564,10 +1631,14 @@ impl Session {
                     | PendingRpc::RegenerateThreadTitle { .. }
             )
         });
-        let shift = self.reconnect_attempts.min(4);
-        let delay_secs = (1u64 << shift).min(15);
+        let delay = if self.reconnect_attempts == 0 {
+            Duration::from_millis(200)
+        } else {
+            let shift = (self.reconnect_attempts - 1).min(4);
+            Duration::from_secs((1u64 << shift).min(15))
+        };
         self.reconnect_attempts = self.reconnect_attempts.saturating_add(1);
-        self.reconnect_at = Some(Instant::now() + Duration::from_secs(delay_secs));
+        self.reconnect_at = Some(Instant::now() + delay);
     }
 
     pub(super) fn schedule_renewal_retry(&mut self) {

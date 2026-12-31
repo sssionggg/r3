@@ -7137,6 +7137,84 @@ fn system_offline_docks_electron_banner_above_composer_keeps_drafting_and_handle
 }
 
 #[test]
+fn window_focus_and_network_interface_switch_wake_reconnecting_and_offline_servers() {
+    let (mut state, sent) = harness::live();
+    state.connected_via_t3_connect = true;
+    state.connection = ConnectionState::Connected {
+        base_url: "https://mac-studio.t3coderelay.com".to_owned(),
+        ws_live: false,
+    };
+
+    // Add one offline pooled server and one healthy live pooled server.
+    let (off_bridge, off_rx) = crate::client::ServerBridge::recording();
+    let mut offline_srv =
+        crate::app::other_servers::OtherServer::new("env-off".to_owned(), "Offline Box".to_owned());
+    offline_srv.reach = crate::app::other_servers::Reach::Offline;
+    offline_srv.bridge = Some(off_bridge);
+    state.other_servers.list_mut().push(offline_srv);
+
+    let (live_bridge, live_rx) = crate::client::ServerBridge::recording();
+    let mut live_srv =
+        crate::app::other_servers::OtherServer::new("env-live".to_owned(), "Live Box".to_owned());
+    live_srv.reach = crate::app::other_servers::Reach::Live;
+    live_srv.bridge = Some(live_bridge);
+    state.other_servers.list_mut().push(live_srv);
+
+    // 1. Focusing the window while reconnecting immediately wakes focused + offline pooled servers,
+    //    without probing healthy live pooled servers.
+    state.handle_window_focus(true);
+    assert!(
+        sent.try_iter()
+            .any(|cmd| matches!(cmd, crate::client::ClientCommand::WakeProbe)),
+        "focusing while reconnecting must send WakeProbe to focused bridge"
+    );
+    assert!(
+        off_rx
+            .try_iter()
+            .any(|cmd| matches!(cmd, crate::client::ClientCommand::WakeProbe)),
+        "focusing must wake offline pooled servers"
+    );
+    assert!(
+        live_rx.try_iter().next().is_none(),
+        "focusing must not needlessly probe healthy live pooled servers"
+    );
+
+    // 2. Switching network interface (Wifi -> Wired) while staying `online: true` must wake
+    //    both the focused connection and pooled servers so stale sockets recover immediately.
+    state.connection = ConnectionState::Connected {
+        base_url: "https://mac-studio.t3coderelay.com".to_owned(),
+        ws_live: true,
+    };
+    state.handle_network_change(rune::NetworkStatus::new(
+        true,
+        false,
+        false,
+        rune::NetworkKind::Wifi,
+    ));
+    // Initial transition from None -> online(Wifi) triggers WakeProbe; drain it.
+    let _ = sent.try_iter().count();
+    let _ = live_rx.try_iter().count();
+
+    state.handle_network_change(rune::NetworkStatus::new(
+        true,
+        false,
+        false,
+        rune::NetworkKind::Wired,
+    ));
+    assert!(
+        sent.try_iter()
+            .any(|cmd| matches!(cmd, crate::client::ClientCommand::WakeProbe)),
+        "switching Wifi -> Wired while online must trigger WakeProbe"
+    );
+    assert!(
+        live_rx
+            .try_iter()
+            .any(|cmd| matches!(cmd, crate::client::ClientCommand::WakeProbe)),
+        "switching Wifi -> Wired must wake pooled servers too"
+    );
+}
+
+#[test]
 fn t3_connect_empty_tab_allows_direct_connect_and_host_linking() {
     let mut state = AppState::new_with_fixtures();
     state.persisted.cloud_account = Some(crate::t3_connect::PersistedCloudAccount {
