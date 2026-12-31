@@ -591,12 +591,12 @@ rail-shell
                    master-row-hit/*
                     master-row-l1/*
                      master-row-peek/*
+                      master-row-dot/*
                       master-row-glyph/*
                       master-row-title/*
+                      master-row-takeaway/*
                      master-row-meta/*
                       master-row-pr-ready/*
-                    master-row-l2/*
-                     master-row-takeaway/*
          inspector-pane
           pane-content
            pane-body
