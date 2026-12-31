@@ -2030,6 +2030,302 @@ fn provide_secret_in_hq_expands_native_slide_over_sheet() {
 }
 
 #[test]
+fn open_to_answer_in_hq_slides_native_sheet_and_hides_duplicate_view_thread() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut q_thr = test_thread("t-multi-q", "proj-t3code", "Move navigation arrows right");
+    q_thr.status = "waiting".to_owned();
+    q_thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-multi-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(q_thr);
+    state.timelines.insert(
+        "t-multi-q".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-multi-1".to_owned(),
+            request_id: "req-multi-1".to_owned(),
+            questions: vec![
+                UserInputQuestion {
+                    id: "branch".to_owned(),
+                    header: "Target branch".to_owned(),
+                    question: "Which branch should this change target?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "t3/hub-ui-mocks".to_owned(),
+                            description: None,
+                            value: Some("t3/hub-ui-mocks".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "main".to_owned(),
+                            description: None,
+                            value: Some("main".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+                UserInputQuestion {
+                    id: "position".to_owned(),
+                    header: "Position".to_owned(),
+                    question: "Where on the right side should arrows sit?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "Leading edge".to_owned(),
+                            description: None,
+                            value: Some("leading".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "Trailing edge".to_owned(),
+                            description: None,
+                            value: Some("trailing".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+            ],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    // Pre-collapse to verify clicking "Open to answer" restores the expanded picker.
+    state.runtime_requests.collapsed_questions.insert(RuntimeKey {
+        thread_id: "t-multi-q".to_owned(),
+        request_id: "req-multi-1".to_owned(),
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-home/t-multi-q/req-multi-1";
+    let peek_key = "master-ask-peek/env-home/t-multi-q/req-multi-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Needs you multi-question card must render Open to answer button"
+    );
+    assert!(
+        rt.find(peek_key).is_none(),
+        "Focused-env multi-question card must not show a duplicate View thread button alongside Open to answer"
+    );
+
+    rt.click(open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Open to answer must stay on Hub and slide the thread sheet in from the right"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-multi-q"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(
+        rt.find("composer-ui-toggle").is_some() && rt.find("composer-qopt/branch/0").is_some(),
+        "Expanded Slide-Over Sheet must show the interactive question form directly"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn open_to_answer_fallback_question_card_slides_native_sheet_from_right() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let mut q_thr = test_thread("t-q-fallback", "proj-t3code", "Question without inline options");
+    q_thr.status = "waiting".to_owned();
+    q_thr.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-fallback-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    state.threads.push(q_thr);
+    state.timelines.insert(
+        "t-q-fallback".to_owned(),
+        vec![TimelineItem::UserInputRequest {
+            id: "item-fallback-1".to_owned(),
+            request_id: "req-fallback-1".to_owned(),
+            questions: Vec::new(),
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-home/t-q-fallback/req-fallback-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Fallback question card must render Open to answer button"
+    );
+
+    rt.click(open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(
+        rt.state.active_tab,
+        WorkspaceTab::Master,
+        "Clicking Open to answer on the fallback focused-env question card must stay on Hub and slide open the sheet"
+    );
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", "t-q-fallback"))
+    );
+    assert!(rt.find("master-sheet-stack").is_some());
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn remote_multi_question_keeps_view_thread_alongside_open_to_answer() {
+    let (mut state, _rx_home) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut remote_q = test_thread("r-multi-q", "proj-remote", "Remote rollout choices");
+    remote_q.status = "waiting".to_owned();
+    remote_q.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-rmq-1".to_owned(),
+        request_kind: Some("user-input".to_owned()),
+        created_at: None,
+    }));
+    remote.threads = vec![remote_q];
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+
+    let page = Arc::new(CachedThreadPage {
+        snapshot_sequence: 1,
+        items: vec![TimelineItem::UserInputRequest {
+            id: "r-item-mq-1".to_owned(),
+            request_id: "req-rmq-1".to_owned(),
+            questions: vec![
+                UserInputQuestion {
+                    id: "q1".to_owned(),
+                    header: "Region".to_owned(),
+                    question: "Which region first?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "us-east".to_owned(),
+                            description: None,
+                            value: Some("us-east".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "eu-west".to_owned(),
+                            description: None,
+                            value: Some("eu-west".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+                UserInputQuestion {
+                    id: "q2".to_owned(),
+                    header: "Canary".to_owned(),
+                    question: "Run canary bake?".to_owned(),
+                    options: vec![
+                        UserInputOption {
+                            label: "Yes".to_owned(),
+                            description: None,
+                            value: Some("yes".to_owned()),
+                            preview: None,
+                        },
+                        UserInputOption {
+                            label: "No".to_owned(),
+                            description: None,
+                            value: Some("no".to_owned()),
+                            preview: None,
+                        },
+                    ],
+                    multi_select: false,
+                    ..UserInputQuestion::default()
+                },
+            ],
+            status: "pending".to_owned(),
+            answered_map: std::collections::BTreeMap::new(),
+            response_mode: None,
+        }],
+        ..CachedThreadPage::default()
+    });
+    state.hear_other_server(
+        "env-remote",
+        ClientEvent::IdleThreadSnapshotCached {
+            environment_id: "env-remote".to_owned(),
+            thread_id: "r-multi-q".to_owned(),
+            page,
+        },
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let open_key = "master-ask-open/env-remote/r-multi-q/req-rmq-1";
+    let peek_key = "master-ask-peek/env-remote/r-multi-q/req-rmq-1";
+    assert!(
+        rt.find(open_key).is_some(),
+        "Remote multi-question card must render Open to answer"
+    );
+    assert!(
+        rt.find(peek_key).is_some(),
+        "Remote multi-question card must retain View thread to peek without switching servers"
+    );
+
+    rt.click(peek_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-remote", "r-multi-q"))
+    );
+    let sheet_open_key = "master-ask-sheet-open/env-remote/r-multi-q/req-rmq-1";
+    assert!(
+        rt.find(sheet_open_key).is_some(),
+        "Remote peek sheet must still offer Open to answer to switch to the owning server"
+    );
+    assert!(
+        rt.find("master-ask-sheet-peek/env-remote/r-multi-q/req-rmq-1")
+            .is_none()
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    rt.click(sheet_open_key);
+    settle_frames(&mut rt, 2);
+    assert_eq!(rt.state.environment.environment_id, "env-remote");
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("r-multi-q"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+}
+
+#[test]
 fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();

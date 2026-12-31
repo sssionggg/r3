@@ -4063,6 +4063,8 @@ fn render_needs_you_card(
             }
         }
         AttentionKind::Question => {
+            let slide_open_question =
+                !in_sheet && !in_popout && !is_remote && s.thread_by_id(&item.thread_id).is_some();
             if let Some(TimelineItem::UserInputRequest { questions, .. }) =
                 s.pending_request_in_env(&env_id, &runtime_key)
                 && let Some(q) = questions.first()
@@ -4154,6 +4156,9 @@ fn render_needs_you_card(
                     let jump = item.clone();
                     let p_env = env_id.clone();
                     let p_tid = item.thread_id.clone();
+                    let primary_env = p_env.clone();
+                    let primary_tid = p_tid.clone();
+                    let primary_key = runtime_key.clone();
                     let note = if questions.len() > 1 {
                         format!("{} questions — open thread to complete.", questions.len())
                     } else {
@@ -4173,11 +4178,27 @@ fn render_needs_you_card(
                                         ButtonVariant::Contrast,
                                     )
                                     .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                                        s.open_attention_item(&jump, tx);
+                                        if slide_open_question {
+                                            s.runtime_requests
+                                                .collapsed_questions
+                                                .remove(&primary_key);
+                                            s.master_peek_thread(
+                                                primary_env.clone(),
+                                                primary_tid.clone(),
+                                            );
+                                            s.focus_active_master_composer_in_window(tx);
+                                        } else {
+                                            if !is_remote {
+                                                s.runtime_requests
+                                                    .collapsed_questions
+                                                    .remove(&primary_key);
+                                            }
+                                            s.open_attention_item(&jump, tx);
+                                        }
                                     })
                                     .build(k),
                                 )
-                                .children((!in_sheet).then(|| {
+                                .children((!in_sheet && !slide_open_question).then(|| {
                                     small_button(
                                         format!("{pfx}-peek/{stable_key}"),
                                         "View thread",
@@ -4193,6 +4214,9 @@ fn render_needs_you_card(
                 }
             } else {
                 let jump = item.clone();
+                let primary_env = env_id.clone();
+                let primary_tid = item.thread_id.clone();
+                let primary_key = runtime_key.clone();
                 card = card
                     .child(
                         text(item.summary.clone())
@@ -4207,7 +4231,20 @@ fn render_needs_you_card(
                             ButtonVariant::Outline,
                         )
                         .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                            s.open_attention_item(&jump, tx);
+                            if slide_open_question {
+                                s.runtime_requests
+                                    .collapsed_questions
+                                    .remove(&primary_key);
+                                s.master_peek_thread(primary_env.clone(), primary_tid.clone());
+                                s.focus_active_master_composer_in_window(tx);
+                            } else {
+                                if !is_remote {
+                                    s.runtime_requests
+                                        .collapsed_questions
+                                        .remove(&primary_key);
+                                }
+                                s.open_attention_item(&jump, tx);
+                            }
                         })
                         .build(k),
                     );
