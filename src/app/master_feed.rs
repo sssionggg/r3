@@ -749,7 +749,8 @@ pub enum HqRowLevel {
     Decide,
     /// Unread finished or launched work (not visited since completion).
     Unread,
-    /// Visited (read) but still unsettled — renders as a calm 28pt single-line dim row.
+    /// Visited (read) but still unsettled — renders at the same single-line height and 13px title
+    /// size with softened regular weight, no unread dot, and no inline preview.
     Read,
 }
 
