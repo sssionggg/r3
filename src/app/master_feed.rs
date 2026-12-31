@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::attention::AttentionItem;
+use super::attention::{AttentionItem, AttentionKind};
 use super::work_news::{EnvThreadKey, Why};
 use super::{
     ActiveModal, AppState, ComposerAttachment, ComposerAttachmentStatus, Reach, WorkspaceTab,
@@ -883,6 +883,10 @@ pub struct MasterFeedState {
     /// the user's pointer.
     pub needs_you_hover_frozen: bool,
     pub frozen_needs_you_keys: Vec<String>,
+    /// Approval `stable_key` that was already auto-expanded when hover-freeze began, so hovering
+    /// neither collapses the open approval (causing a hover/layout bounce loop) nor auto-expands
+    /// a newly promoted or newly arriving approval under the cursor.
+    pub frozen_auto_expanded_approval: Option<String>,
     /// Visible stream references frozen at the user's first keystroke into Master composer.
     pub frozen_visible_refs: Option<Vec<MasterStreamRef>>,
     /// Number of Master messages when the last full workspace snapshot was injected (used to
@@ -959,6 +963,7 @@ impl Default for MasterFeedState {
             collapsed_approvals: HashSet::new(),
             needs_you_hover_frozen: false,
             frozen_needs_you_keys: Vec::new(),
+            frozen_auto_expanded_approval: None,
             frozen_visible_refs: None,
             last_full_snapshot_msg_count: None,
             last_compaction_count: 0,
@@ -1252,8 +1257,7 @@ impl MasterFeedState {
         self.frozen_row_order.clear();
         self.last_cleared_read_ids.clear();
         self.preview_prefetched.clear();
-        self.needs_you_hover_frozen = false;
-        self.frozen_needs_you_keys.clear();
+        self.clear_needs_you_hover_freeze();
         self.frozen_visible_refs = None;
         self.last_full_snapshot_msg_count = None;
         self.last_compaction_count = 0;
@@ -1412,6 +1416,12 @@ impl MasterFeedState {
             self.custom_events = TrackedVec::from(next);
         }
         self.suppressed_runs.retain(|_, (_, ms)| *ms >= cutoff);
+    }
+
+    pub fn clear_needs_you_hover_freeze(&mut self) {
+        self.needs_you_hover_frozen = false;
+        self.frozen_needs_you_keys.clear();
+        self.frozen_auto_expanded_approval = None;
     }
 
     pub fn is_approval_expanded(&self, stable_key: &str, is_first_pending: bool) -> bool {
@@ -3832,16 +3842,30 @@ impl AppState {
         if self.master_feed.needs_you_hover_frozen == hovered {
             return;
         }
-        self.master_feed.needs_you_hover_frozen = hovered;
         if hovered {
             let focused = norm_env_id(&self.environment.environment_id);
-            self.master_feed.frozen_needs_you_keys = self
-                .attention_items()
+            let items = self.attention_items();
+            self.master_feed.frozen_auto_expanded_approval = items
+                .iter()
+                .find(|item| item.kind == AttentionKind::Approval)
+                .and_then(|item| {
+                    let env_id = norm_env_id(item.resolved_env_id(&focused));
+                    let stable_key = item.stable_key(&focused);
+                    let runtime_key = item.runtime_key();
+                    let hydrated = matches!(
+                        self.pending_request_in_env(&env_id, &runtime_key),
+                        Some(TimelineItem::ApprovalRequest(_))
+                    );
+                    (hydrated && !self.master_feed.collapsed_approvals.contains(&stable_key))
+                        .then_some(stable_key)
+                });
+            self.master_feed.frozen_needs_you_keys = items
                 .iter()
                 .map(|item| item.stable_key(&focused))
                 .collect();
+            self.master_feed.needs_you_hover_frozen = true;
         } else {
-            self.master_feed.frozen_needs_you_keys.clear();
+            self.master_feed.clear_needs_you_hover_freeze();
         }
         self.master_feed.bump();
     }
@@ -5269,8 +5293,7 @@ impl AppState {
     /// Rebuilds `master_feed.sheet_stack` to match `kinds` (used by `Cmd+[` / `Cmd+]` navigation),
     /// reusing any already-open matching layer's unsent reply draft & metadata where possible.
     pub(super) fn restore_master_sheet_stack(&mut self, kinds: &[MasterSheetKind]) {
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
         self.master_feed.close_pr_picker();
@@ -5476,8 +5499,7 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
@@ -5517,8 +5539,7 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         if let Some(pos) = self
             .master_feed
@@ -5566,8 +5587,7 @@ impl AppState {
         let env = norm_env_id(&env_id);
         let pr_key = pr.key();
         self.master_feed.cache_sheet_pr(&env, &pr);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.snooze_menu_target = None;
         self.master_feed.close_pr_picker();
@@ -5621,8 +5641,7 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         let env = norm_env_id(&env_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         if let Some(top) = self.master_feed.sheet_stack.last_mut()
             && top.matches_thread(&env, &thread_id)
@@ -5657,8 +5676,7 @@ impl AppState {
     pub fn master_peek_recap(&mut self) {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         let id = self
             .master_feed
@@ -5685,8 +5703,7 @@ impl AppState {
         let prev_nav = self.current_nav_entry();
         let prev_kinds = self.current_master_sheet_kinds();
         self.mark_custom_hub_event_read(event_id);
-        self.master_feed.needs_you_hover_frozen = false;
-        self.master_feed.frozen_needs_you_keys.clear();
+        self.master_feed.clear_needs_you_hover_freeze();
         self.master_feed.working_popover_open = false;
         self.master_feed.pr_picker = None;
         let id = self

@@ -3929,8 +3929,14 @@ fn render_needs_you_card(
     match item.kind {
         AttentionKind::Approval => {
             let req_item = s.pending_request_in_env(&env_id, &runtime_key);
-            // Never auto-expand a newly promoted approval while the pointer hovers over the rail.
-            let allow_auto = is_first_approval && !s.master_feed.needs_you_hover_frozen;
+            // Keep an approval that was already auto-expanded before hover open so hovering does
+            // not collapse the card under the pointer and bounce the layout up and down, while
+            // still preventing newly promoted or newly arriving approvals from auto-expanding.
+            let allow_auto = if in_sheet || !s.master_feed.needs_you_hover_frozen {
+                is_first_approval
+            } else {
+                s.master_feed.frozen_auto_expanded_approval.as_deref() == Some(stable_key.as_str())
+            };
             let expanded = s.master_feed.is_approval_expanded(&stable_key, allow_auto);
             if let Some(full_item @ TimelineItem::ApprovalRequest(req)) = req_item {
                 // Shown with hidden characters written out. The decision is about the request itself.
