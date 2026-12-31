@@ -512,6 +512,7 @@ impl AppState {
         }
         if std::mem::take(&mut self.master.pending_scroll_bottom) {
             tx.scroll_to_bottom(super::MASTER_SCROLL_KEY);
+            tx.scroll_to_bottom(super::HUB_SCROLL_KEY);
             dirty = true;
         }
         if !self.pending_scroll_into_view.is_empty() {

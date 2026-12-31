@@ -559,6 +559,26 @@ rail-shell
             master-home-header-div
             master-home-stage-root
              master-home-stream-col
+              master-home-stage
+               hub-band-anchor
+               hub-from
+                hub-from-item/*
+               master-home-scroll-area/*
+                hub-scroll
+                 master-stream/*
+                  master-band/*
+                   master-band-div/*
+                  master-row/*
+                   master-row-hit/*
+                    master-row-l1/*
+                     master-row-peek/*
+                      master-row-dot/*
+                      master-row-glyph/*
+                      master-row-title/*
+                      master-row-takeaway/*
+                     master-row-meta/*
+                      master-row-pr-ready/*
+              master-home-composer-div
               master-home-composer-wrap
                master-composer-card
                 master-chatbox-input
@@ -577,26 +597,6 @@ rail-shell
                  side-chat-model-trigger/*
                  master-send-btn
                   icon
-              master-home-stage
-               hub-band-anchor
-               hub-from
-                hub-from-item/*
-               master-home-scroll-area/*
-                hub-scroll
-                 hub-stream-top
-                 master-stream/*
-                  master-band/*
-                   master-band-div/*
-                  master-row/*
-                   master-row-hit/*
-                    master-row-l1/*
-                     master-row-peek/*
-                      master-row-dot/*
-                      master-row-glyph/*
-                      master-row-title/*
-                      master-row-takeaway/*
-                     master-row-meta/*
-                      master-row-pr-ready/*
          inspector-pane
           pane-content
            pane-body

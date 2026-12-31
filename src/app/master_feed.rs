@@ -3596,9 +3596,9 @@ impl AppState {
         self.master_feed.stream_hover_frozen = hovered;
         if hovered {
             let proj = self.project_hq_stream();
-            // As on screen, newest first.
+            // As on screen, oldest first (chronological, newest at the bottom).
             let mut order = Vec::new();
-            for b in proj.bands.into_iter().rev() {
+            for b in proj.bands {
                 let mut band_items: Vec<(i64, String, String)> = Vec::new();
                 for r in b.rows {
                     band_items.push((r.sort_ms, r.env_id, r.thread_id));
@@ -3606,7 +3606,7 @@ impl AppState {
                 for ev in b.custom_events {
                     band_items.push((ev.sort_ms, CUSTOM_EVENT_ROW_ENV.to_owned(), ev.id));
                 }
-                band_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+                band_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
                 order.extend(band_items.into_iter().map(|(_, e, t)| (e, t)));
             }
             self.master_feed.frozen_row_order = order;
@@ -3659,9 +3659,9 @@ impl AppState {
     }
 
     /// Lazily prefetches bounded snapshots for up to `MAX_PREVIEW_PREFETCH_BATCH` visible
-    /// non-running `Unread` / `Decide` Hub rows (newest-first, matching the rendered stream) that
-    /// lack a fresh takeaway, so rows display 2-line human takeaways automatically even when the
-    /// server omits `latestVisibleMessage`.
+    /// non-running `Unread` / `Decide` Hub rows (newest-first, starting at the bottom of the
+    /// stream) that lack a fresh takeaway, so rows display 2-line human takeaways automatically
+    /// even when the server omits `latestVisibleMessage`.
     pub(crate) fn prefetch_recent_master_previews(&mut self) {
         let proj = self.project_hq_stream();
         let mut to_fetch: Vec<(String, String, String)> = Vec::new();
@@ -7492,8 +7492,13 @@ impl AppState {
                 }
                 candidate
             }
-            // The newest is at the top.
-            None => 0,
+            None => {
+                if self.master_feed.group_by_repo && self.master.away_from_newest && delta >= 0 {
+                    0
+                } else {
+                    targets.len() - 1
+                }
+            }
         };
         let (env, tid, row_key) = targets[next_idx].clone();
         if self.master_feed.focused_row_key.is_some() {
@@ -7621,8 +7626,19 @@ impl AppState {
                     let next = idx as isize + delta;
                     next.clamp(0, targets.len().saturating_sub(1) as isize) as usize
                 }
-                // The newest is at the top, right under the composer.
-                None => 0,
+                None => {
+                    // Hub's chronological Feed is bottom-anchored (newest items right above the
+                    // composer), so initial j/k/Down/Up selection starts at the bottom (newest)
+                    // row instead of yanking the viewport up to the oldest row at index 0.
+                    // In `By repo` mode when scrolled up away from the bottom, `j`/`Down` starts
+                    // at the top so top-down repo scanning stays natural.
+                    if this.master_feed.group_by_repo && this.master.away_from_newest && delta >= 0
+                    {
+                        0
+                    } else {
+                        targets.len().saturating_sub(1)
+                    }
+                }
             };
             let (env, tid, row_key) = targets[next_idx].clone();
             this.master_feed.focused_row_key = Some((env, tid));

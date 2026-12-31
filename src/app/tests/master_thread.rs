@@ -1220,7 +1220,7 @@ fn starts_a_run(sent: &std::sync::mpsc::Receiver<ClientCommand>) -> bool {
 }
 
 #[test]
-fn the_composer_is_above_the_stream_and_says_who_gets_the_message() {
+fn the_composer_is_below_the_stream_and_says_who_gets_the_message() {
     let (mut rt, _sent) = hub_page();
     rt.update(|s, _| {
         s.push_hub_custom_events(
@@ -1234,10 +1234,10 @@ fn the_composer_is_above_the_stream_and_says_who_gets_the_message() {
     });
     settle_frames(&mut rt, 4);
     let y = |rt: &Runtime<AppState>, key: &str| rect_of(rt, key).unwrap_or_else(|| panic!("{key}")).1;
-    assert!(y(&rt, "master-home-composer-wrap") < y(&rt, "hub-band-anchor"));
     assert!(y(&rt, "hub-band-anchor") <= y(&rt, "hub-from"));
     assert!(y(&rt, "hub-from") < y(&rt, "hub-scroll"));
     assert!(y(&rt, "hub-scroll") < y(&rt, "hub-quiet"));
+    assert!(y(&rt, "hub-quiet") < y(&rt, "master-home-composer-wrap"));
 
     let label = |rt: &Runtime<AppState>, words: &str| {
         let [x, y, w, h] = info(rt, "hub-to").rect;
@@ -1306,6 +1306,12 @@ fn a_message_can_go_to_a_new_thread_in_a_project() {
     write_to_hub(&mut rt, "Fix the flaky login test");
     click(&mut rt, "hub-to");
     assert!(shows(&rt, "hub-to-menu") && shows(&rt, "hub-to-item/hub"));
+    let menu = info(&rt, "hub-to-menu").rect;
+    let trigger = info(&rt, "hub-to").rect;
+    assert!(
+        menu[1] + menu[3] <= trigger[1] + 2.0,
+        "recipient menu must open above the bottom composer trigger: menu={menu:?}, trigger={trigger:?}"
+    );
 
     // Escape closes the menu only.
     press(&mut rt, Key::Escape);

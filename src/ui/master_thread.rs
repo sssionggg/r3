@@ -901,7 +901,7 @@ pub(crate) fn mount_hub_to_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         );
     Popover::new("hub-to-menu-popover")
         .anchor_key("hub-to")
-        .placement(Placement::BottomStart)
+        .placement(Placement::TopStart)
         .gutter(6.0)
         .padding(6.0)
         .width(300.0)
@@ -1582,19 +1582,14 @@ pub(crate) fn master_timeline_stage(
 pub(crate) fn attach_master_stage_popovers(
     mut stage: El,
     s: &AppState,
-    // What scrolls over a composer at the bottom. `None` on Hub's page, which has it at the top.
+    // Chatbox scroll key for its own scroll-to-bottom pill; `None` on Hub's page, whose stream
+    // mounts `hub-scroll-newest` inside the scroll container above `hub-quiet`.
     chat_scroll_key: Option<String>,
     include_model_picker: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
-    let by_composer = |inset: f32| {
-        if chat_scroll_key.is_none() {
-            col().pin(Some(inset), Some(6.0), Some(inset), None)
-        } else {
-            col().pin(Some(inset), None, Some(inset), Some(6.0))
-        }
-    };
+    let by_composer = |inset: f32| col().pin(Some(inset), None, Some(inset), Some(6.0));
     if let Some(switch_menu) = switch_thread_popover(s, k) {
         stage = stage.child(
             col()
