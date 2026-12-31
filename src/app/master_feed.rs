@@ -749,8 +749,8 @@ pub enum HqRowLevel {
     Decide,
     /// Unread finished or launched work (not visited since completion).
     Unread,
-    /// Visited (read) but still unsettled — renders at the same single-line height and 13px title
-    /// size with softened regular weight, no unread dot, and no inline preview.
+    /// Visited (read) but still unsettled — renders at the same two-line height and 13px title
+    /// size with softened regular weight, no unread dot, and a calmed preview subline.
     Read,
 }
 
@@ -3659,48 +3659,51 @@ impl AppState {
     }
 
     /// Lazily prefetches bounded snapshots for up to `MAX_PREVIEW_PREFETCH_BATCH` visible
-    /// non-running `Unread` / `Decide` Hub rows (newest-first, starting at the bottom of the
-    /// stream) that lack a fresh takeaway, so rows display 2-line human takeaways automatically
+    /// non-running Hub rows (newest-first, prioritizing `Decide` / `Unread` ahead of `Read`)
+    /// that lack a fresh takeaway, so every row displays a 2-line preview subline automatically
     /// even when the server omits `latestVisibleMessage`.
     pub(crate) fn prefetch_recent_master_previews(&mut self) {
         let proj = self.project_hq_stream();
         let mut to_fetch: Vec<(String, String, String)> = Vec::new();
-        'bands: for band in proj.bands.iter().rev() {
-            for row in band.rows.iter().rev() {
-                if to_fetch.len() >= MAX_PREVIEW_PREFETCH_BATCH {
-                    break 'bands;
+        for read_pass in [false, true] {
+            'bands: for band in proj.bands.iter().rev() {
+                for row in band.rows.iter().rev() {
+                    if to_fetch.len() >= MAX_PREVIEW_PREFETCH_BATCH {
+                        break 'bands;
+                    }
+                    let is_read = row.level == HqRowLevel::Read;
+                    if is_read != read_pass
+                        || row.is_running
+                        || row.decide_reason == Some(HqDecideReason::Failed)
+                    {
+                        continue;
+                    }
+                    let Some(thr) = self.thread_in_env(&row.env_id, &row.thread_id) else {
+                        continue;
+                    };
+                    if thr.deleted_at.is_some()
+                        || thr.is_archived()
+                        || thr.is_settled()
+                        || thr.is_working_or_waiting()
+                    {
+                        continue;
+                    }
+                    let plan_ready = row.decide_reason == Some(HqDecideReason::PlanReady);
+                    if self.thread_has_fresh_takeaway(&row.env_id, thr, plan_ready) {
+                        continue;
+                    }
+                    let env = norm_env_id(&row.env_id);
+                    let stamp = thread_preview_stamp(thr);
+                    let dedup = (env.clone(), row.thread_id.clone(), stamp);
+                    if self.master_feed.preview_prefetched.contains(&dedup)
+                        || to_fetch
+                            .iter()
+                            .any(|(e, t, _)| e == &env && t == &row.thread_id)
+                    {
+                        continue;
+                    }
+                    to_fetch.push(dedup);
                 }
-                if row.level == HqRowLevel::Read
-                    || row.is_running
-                    || row.decide_reason == Some(HqDecideReason::Failed)
-                {
-                    continue;
-                }
-                let Some(thr) = self.thread_in_env(&row.env_id, &row.thread_id) else {
-                    continue;
-                };
-                if thr.deleted_at.is_some()
-                    || thr.is_archived()
-                    || thr.is_settled()
-                    || thr.is_working_or_waiting()
-                {
-                    continue;
-                }
-                let plan_ready = row.decide_reason == Some(HqDecideReason::PlanReady);
-                if self.thread_has_fresh_takeaway(&row.env_id, thr, plan_ready) {
-                    continue;
-                }
-                let env = norm_env_id(&row.env_id);
-                let stamp = thread_preview_stamp(thr);
-                let dedup = (env.clone(), row.thread_id.clone(), stamp);
-                if self.master_feed.preview_prefetched.contains(&dedup)
-                    || to_fetch
-                        .iter()
-                        .any(|(e, t, _)| e == &env && t == &row.thread_id)
-                {
-                    continue;
-                }
-                to_fetch.push(dedup);
             }
         }
         for (env, tid, stamp) in to_fetch {
