@@ -135,11 +135,7 @@ fn project_choice(s: &AppState, width: f32, k: &Kit) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut AppState, tx: &mut Tx| {
                     s.set_master_new_work_project(None);
-                    if crate::app::in_popout_window(tx) {
-                        tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                    } else {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.apply_pending_layout_effects(tx);
                 })
                 .child(
                     text("Start without a project")
@@ -168,11 +164,7 @@ fn workspace_mode(worktree: bool, k: &Kit) -> El {
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if !selected {
                         s.set_master_new_work_worktree(want_worktree);
-                        if crate::app::in_popout_window(tx) {
-                            tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                        } else {
-                            s.apply_pending_layout_effects(tx);
-                        }
+                        s.apply_pending_layout_effects(tx);
                     }
                 }),
             key,
@@ -339,11 +331,7 @@ fn workspace_controls(s: &AppState, width: f32, k: &Kit) -> El {
             .hover_fill(c.layer_02)
             .on_press(|s: &mut AppState, tx: &mut Tx| {
                 s.toggle_master_new_work_runtime_mode();
-                if crate::app::in_popout_window(tx) {
-                    tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                } else {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             })
             .child(icon(&ICON_SHIELD, 14.0).color(if full_access {
                 c.icon_muted
@@ -471,15 +459,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
             if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
                 if !tx.key_repeat() {
                     s.toggle_master_new_work_model_picker();
-                    if crate::app::in_popout_window(tx) {
-                        if s.is_master_new_work_model_picker_open() {
-                            tx.focus("sc-model-picker-search", false);
-                        } else {
-                            tx.focus(MASTER_NEW_WORK_INPUT_KEY, false);
-                        }
-                    } else {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.apply_pending_layout_effects(tx);
                 }
                 return true;
             }
@@ -503,11 +483,7 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
             {
                 if !tx.key_repeat() {
                     s.toggle_master_new_work_worktree();
-                    if crate::app::in_popout_window(tx) {
-                        tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                    } else {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.apply_pending_layout_effects(tx);
                 }
                 return true;
             }
@@ -719,17 +695,15 @@ fn composer_card(s: &AppState, width: f32, k: &Kit) -> El {
     card.child(input).child(toolbar)
 }
 
-/// Centered Draft-Hero-style popup overlay mounted over Hub (main window or detached HUD) when
-/// `+ New work` / `⌘N` is active.
+/// Centered Draft-Hero-style popup overlay mounted over Hub when `+ New work` / `⌘N` is active.
 pub fn mount_master_new_work_popup(
     s: &AppState,
     win_size: (f32, f32),
     toolbar_h: f32,
-    in_popout: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    if !s.is_master_new_work_popup_visible(in_popout) {
+    if !s.is_master_new_work_popup_visible() {
         return;
     }
     let c = &k.c;
@@ -828,11 +802,10 @@ pub fn mount_master_new_work_popup(
 pub fn mount_master_new_work_model_popover(
     s: &AppState,
     win_size: (f32, f32),
-    in_popout: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    if !s.is_master_new_work_popup_visible(in_popout)
+    if !s.is_master_new_work_popup_visible()
         || !s.is_master_new_work_model_picker_open()
         || s.active_modal != crate::app::ActiveModal::None
     {
@@ -862,11 +835,10 @@ pub fn mount_master_new_work_model_popover(
 /// (matching `mount_draft_hero_base_popover` in `src/ui/timeline/draft_hero.rs`).
 pub fn mount_master_new_work_base_popover(
     s: &AppState,
-    in_popout: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    if !s.is_master_new_work_popup_visible(in_popout)
+    if !s.is_master_new_work_popup_visible()
         || !s.master_feed.new_work.base_menu_open
         || !s.master_new_work_uses_worktree()
         || s.active_modal != crate::app::ActiveModal::None
@@ -963,11 +935,7 @@ pub fn mount_master_new_work_base_popover(
                             .cloned()
                         {
                             s.set_master_new_work_base_ref(chosen);
-                            if crate::app::in_popout_window(tx) {
-                                tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                            } else {
-                                s.apply_pending_layout_effects(tx);
-                            }
+                            s.apply_pending_layout_effects(tx);
                             true
                         } else {
                             false
@@ -978,11 +946,7 @@ pub fn mount_master_new_work_base_popover(
                         s.master_feed.new_work.base_search = TextEdit::new("");
                         s.master_feed.new_work.base_cursor = 0;
                         s.request_focus_master_new_work_input();
-                        if crate::app::in_popout_window(tx) {
-                            tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                        } else {
-                            s.apply_pending_layout_effects(tx);
-                        }
+                        s.apply_pending_layout_effects(tx);
                         s.master_feed.bump();
                         true
                     }
@@ -1052,11 +1016,7 @@ pub fn mount_master_new_work_base_popover(
                 .hover_fill(c.layer_02)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     s.set_master_new_work_base_ref(pick.clone());
-                    if crate::app::in_popout_window(tx) {
-                        tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                    } else {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.apply_pending_layout_effects(tx);
                 })
                 .child(icon(look.icon, 13.0).color(look.color).shrink_by(0.0))
                 .child(
@@ -1130,11 +1090,7 @@ pub fn mount_master_new_work_base_popover(
             .hover_fill(c.layer_02)
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.set_master_new_work_base_ref(cand_pick.clone());
-                if crate::app::in_popout_window(tx) {
-                    tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                } else {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             })
             .child(icon(&ICON_BRANCH, 12.5).color(c.text_muted))
             .child(
@@ -1224,11 +1180,10 @@ pub fn mount_master_new_work_base_popover(
 /// `mount_draft_hero_env_popover` in `src/ui/timeline/draft_hero.rs`).
 pub fn mount_master_new_work_env_popover(
     s: &AppState,
-    in_popout: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    if !s.is_master_new_work_popup_visible(in_popout)
+    if !s.is_master_new_work_popup_visible()
         || !s.master_feed.new_work.env_menu_open
         || s.active_modal != crate::app::ActiveModal::None
     {
@@ -1270,11 +1225,7 @@ pub fn mount_master_new_work_env_popover(
             )
             .on_press(move |s: &mut AppState, tx: &mut Tx| {
                 s.set_master_new_work_env(&eid);
-                if crate::app::in_popout_window(tx) {
-                    tx.focus_when_shown(MASTER_NEW_WORK_INPUT_KEY, false);
-                } else {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             })
             .child(status_dot(c.success.fg))
             .child(

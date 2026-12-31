@@ -457,10 +457,6 @@ impl AppState {
             self.pop_out_thread(&tid, tx);
             dirty = true;
         }
-        if std::mem::take(&mut self.pending_popout_master) {
-            self.pop_out_master_thread(tx);
-            dirty = true;
-        }
         if let Some(copied) = self.pending_copy.take() {
             tx.copy(copied);
             dirty = true;
@@ -1091,18 +1087,8 @@ impl AppState {
     }
 
     /// Steps back in the active window's navigation history (`Cmd+[` / toolbar `←`) and syncs
-    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur and detached Hub popout).
+    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur).
     pub fn navigate_back_in_window(&mut self, tx: &mut rune::Tx) -> bool {
-        if tx
-            .window_key()
-            .is_some_and(crate::ui::popout::is_master_popout_key)
-        {
-            if self.navigate_master_popout_back() {
-                self.focus_active_master_composer_in_window(tx);
-                return true;
-            }
-            return false;
-        }
         if super::in_popout_window(tx) {
             return false;
         }
@@ -1118,18 +1104,8 @@ impl AppState {
     }
 
     /// Steps forward in the active window's navigation history (`Cmd+]` / toolbar `→`) and syncs
-    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur and detached Hub popout).
+    /// focus & layout effects (including Hub Slide-Over Sheet focus/blur).
     pub fn navigate_forward_in_window(&mut self, tx: &mut rune::Tx) -> bool {
-        if tx
-            .window_key()
-            .is_some_and(crate::ui::popout::is_master_popout_key)
-        {
-            if self.navigate_master_popout_forward() {
-                self.focus_active_master_composer_in_window(tx);
-                return true;
-            }
-            return false;
-        }
         if super::in_popout_window(tx) {
             return false;
         }
@@ -4338,11 +4314,10 @@ impl AppState {
         match tab {
             WorkspaceTab::Master => {
                 // Single active Master surface invariant: entering full Master closes the
-                // companion chatbox and docks any open HUD.
+                // companion chatbox.
                 self.master.open = false;
                 self.master.mention_open = false;
                 self.master.switch_menu_open = false;
-                self.close_master_popout();
                 self.ensure_master_subscribed();
                 self.refresh_open_pull_requests_if_stale();
                 self.prefetch_recent_master_previews();
