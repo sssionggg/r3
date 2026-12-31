@@ -2568,10 +2568,8 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
     );
 
     // Late-arriving prefetched takeaway text on `t-live` must NOT resize the row or shift `t-swap` below it,
-    // and hovering `t-swap` must overlay the action dock with ZERO horizontal title shift.
-    let swap_peek_before_hover = rt
-        .find("master-row-peek/env-home/t-swap")
-        .expect("t-swap peek");
+    // and hovering `t-swap` must reveal the inline action dock with ZERO title geometry shift.
+    let swap_title_before_hover = info(&rt, "master-row-title/env-home/t-swap").rect;
     rt.state.timelines.insert(
         "t-live".to_owned(),
         vec![TimelineItem::AssistantMessage {
@@ -2587,17 +2585,17 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
         .set_master_hovered_row(Some(("env-home".to_owned(), "t-swap".to_owned())));
     settle_frames(&mut rt, 2);
     let y_swap_after_prefetch = rt.find("master-row/env-home/t-swap").expect("t-swap row").1;
-    let swap_peek_after_hover = rt
-        .find("master-row-peek/env-home/t-swap")
-        .expect("t-swap peek");
+    let swap_title_after_hover = info(&rt, "master-row-title/env-home/t-swap").rect;
     assert!(
         (y_swap_after_finish - y_swap_after_prefetch).abs() < 0.5,
         "Prefetch arriving must not change row height (before={y_swap_after_finish}, after={y_swap_after_prefetch})"
     );
     assert!(
-        (swap_peek_before_hover.0 - swap_peek_after_hover.0).abs() < 0.5
-            && (swap_peek_before_hover.1 - swap_peek_after_hover.1).abs() < 0.5,
-        "Hovering a row must overlay the action dock without shifting title geometry"
+        (swap_title_before_hover[0] - swap_title_after_hover[0]).abs() < 0.5
+            && (swap_title_before_hover[1] - swap_title_after_hover[1]).abs() < 0.5
+            && (swap_title_before_hover[2] - swap_title_after_hover[2]).abs() < 0.5
+            && (swap_title_before_hover[3] - swap_title_after_hover[3]).abs() < 0.5,
+        "Hovering a row must reveal the action dock without shifting title geometry (before={swap_title_before_hover:?}, after={swap_title_after_hover:?})"
     );
     rt.state.set_master_hovered_row(None);
     settle_frames(&mut rt, 1);
@@ -2945,8 +2943,8 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
         "Merged PR #258 must never render an Open pill"
     );
 
-    // B. Hovering `t-multi` leaves its Line 1 PR pills unshifted, uncovered, and clickable,
-    //    while placing Reply/Settle/Hide on Line 2.
+    // B. Hovering `t-multi` leaves its PR pills unshifted, uncovered, and clickable,
+    //    while placing Reply/Settle/Hide inline to the left of the right-anchored PR pills.
     let pill_225_before = rt
         .find("master-row-pr/env-home/t-multi/225")
         .expect("#225 pill before hover");
@@ -2970,11 +2968,11 @@ fn hq_pr_pills_stay_clickable_on_hover_multi_pr_picker_and_merged_pr_never_shows
             && (pill_225_before.1 - pill_225_after.1).abs() < 0.5
             && (pill_ready_before.0 - pill_ready_after.0).abs() < 0.5
             && (pill_ready_before.1 - pill_ready_after.1).abs() < 0.5,
-        "Hovering a 2-line row must not move or hide its Line 1 PR pills"
+        "Hovering a unified single-line row must not move or hide its PR pills"
     );
     assert!(
-        settle_pos.1 > pill_225_after.1 + 10.0,
-        "Hover dock on a 2-line row must sit on Line 2 below the Line 1 PR pills"
+        (settle_pos.1 - pill_225_after.1).abs() < 1.0 && settle_pos.0 < pill_225_after.0,
+        "Hover dock on a unified single-line row must sit inline to the left of PR pills (settle={settle_pos:?}, pr={pill_225_after:?})"
     );
 
     // C. Clicking the multi-PR ready pill while hovered opens the PR picker popover for #263 & #266.
@@ -6476,8 +6474,17 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     let mut rt = sized(state, 1440.0, 900.0);
     assert!(rt.duplicate_keys().is_empty());
     assert!(
-        rt.find("master-row-l2/env-home/t-read").is_none(),
-        "read row should render as a 1-line row"
+        rt.find("master-row-l2/env-home/t-decide").is_none()
+            && rt.find("master-row-l2/env-home/t-read").is_none(),
+        "both Decide and Read rows must render on a single unified line"
+    );
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-decide").is_some(),
+        "Decide row should display its inline preview at rest"
+    );
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-read").is_none(),
+        "Read row should omit inline preview"
     );
 
     let rect_of = |rt: &Runtime<AppState>, key: &str| -> [f32; 4] {
@@ -6488,64 +6495,66 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             .rect
     };
 
-    // Hover the 2-line Decide row so the hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
-    let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
-    rt.pointer_move(hit[0] + hit[2] * 0.5, hit[1] + hit[3] * 0.5);
+    // At rest, Decide and Read rows have identical height and clicking the inline preview peeks.
+    let decide_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
+    let read_rest_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
+    assert!(
+        (decide_rest_hit[3] - read_rest_hit[3]).abs() < 0.5,
+        "Decide ({decide_rest_hit:?}) and Read ({read_rest_hit:?}) rows must have identical height"
+    );
+    let rest_takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
+    assert!(
+        rest_takeaway[2] > 20.0,
+        "inline preview must have visible width at rest: {rest_takeaway:?}"
+    );
+
+    // Hover the unified single-line Decide row so the inline hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
+    rt.pointer_move(
+        decide_rest_hit[0] + decide_rest_hit[2] * 0.5,
+        decide_rest_hit[1] + decide_rest_hit[3] * 0.5,
+    );
     settle_frames(&mut rt, 2);
     assert!(
         rt.find("master-row-dock/env-home/t-decide").is_some(),
-        "hovering row must reveal action dock"
+        "hovering row must reveal inline action dock"
+    );
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-decide").is_none(),
+        "inline preview should yield cleanly to the hover dock while hovered"
     );
 
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     let l1 = rect_of(&rt, "master-row-l1/env-home/t-decide");
-    let l2 = rect_of(&rt, "master-row-l2/env-home/t-decide");
     let peek_l1 = rect_of(&rt, "master-row-peek/env-home/t-decide");
-    let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
-    let takeaway = rect_of(&rt, "master-row-takeaway/env-home/t-decide");
     let dock = rect_of(&rt, "master-row-dock/env-home/t-decide");
     let cta = rect_of(&rt, "master-row-cta/env-home/t-decide");
-    let gap_y = (l1[1] + l1[3] + l2[1]) * 0.5;
-    assert!(
-        l2[1] > l1[1] + l1[3],
-        "expected vertical gap between line 1 ({l1:?}) and line 2 ({l2:?})"
-    );
+    let meta = rect_of(&rt, "master-row-meta/env-home/t-decide");
 
     // Every non-button region inside `master-row-hit` must show Pointer cursor and peek the thread.
-    let probe_points: [(&str, f32, f32); 10] = [
+    let probe_points: [(&str, f32, f32); 8] = [
         ("top padding", hit[0] + 40.0, hit[1] + 2.0),
         ("bottom padding", hit[0] + 40.0, hit[1] + hit[3] - 2.0),
         ("left stripe", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
-        ("2px gap between line 1 and line 2", hit[0] + 120.0, gap_y),
+        ("unread dot gutter", l1[0] + 4.0, l1[1] + l1[3] * 0.5),
         (
-            "line 2 left indent under status dot",
-            l1[0] + 4.0,
-            l2[1] + l2[3] * 0.5,
-        ),
-        (
-            "line 1 gap between title and metadata",
-            (peek_l1[0] + peek_l1[2] + meta[0]) * 0.5,
+            "gap between title span and action dock",
+            (peek_l1[0] + peek_l1[2] + dock[0]) * 0.5,
             l1[1] + l1[3] * 0.5,
         ),
         (
-            "line 1 age / right edge",
+            "gap between action dock and CTA",
+            (dock[0] + dock[2] + cta[0]) * 0.5,
+            l1[1] + l1[3] * 0.5,
+        ),
+        (
+            "gap between CTA and metadata",
+            (cta[0] + cta[2] + meta[0]) * 0.5,
+            l1[1] + l1[3] * 0.5,
+        ),
+        (
+            "age / right edge",
             hit[0] + hit[2] - 4.0,
             l1[1] + l1[3] * 0.5,
-        ),
-        (
-            "line 2 gap between takeaway and action dock",
-            (takeaway[0] + takeaway[2] + dock[0]) * 0.5,
-            l2[1] + l2[3] * 0.5,
-        ),
-        (
-            "line 2 gap between action dock and CTA",
-            (dock[0] + dock[2] + cta[0]) * 0.5,
-            l2[1] + l2[3] * 0.5,
-        ),
-        (
-            "line 2 right padding",
-            hit[0] + hit[2] - 2.0,
-            l2[1] + l2[3] * 0.5,
         ),
     ];
 
@@ -8968,10 +8977,12 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
         vec![
             CustomEventInput {
                 happened_ms: Some(now_ms - 90_000),
+                summary: Some("PR review comments synced.".to_owned()),
                 ..hub_event("gh:unread", "Unread GitHub event", CustomEventLevel::Unread)
             },
             CustomEventInput {
                 happened_ms: Some(now_ms - 210_000),
+                summary: Some("Webhook connected to Hub.".to_owned()),
                 ..hub_event("gh:read", "Read GitHub event", CustomEventLevel::Unread)
             },
         ],
@@ -8981,14 +8992,35 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     let ev_read_id = event_id(&state, "gh:read");
     state.mark_custom_hub_event_read(&ev_read_id);
 
-    let rt = sized(state, 1440.0, 900.0);
-    assert!(rt.find("master-row-l2/env-home/t-decide").is_some());
-    assert!(rt.find("master-row-l2/env-home/t-unread").is_some());
+    state.timelines.insert(
+        "t-unread".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-unread-1".to_owned(),
+            message_id: "a-unread-1".to_owned(),
+            text: "Made all top-level Hub feed row icons a consistent 22x22px.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T18:49:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    // Unified single-line view: no row has a second line, while Unread/Decide carry inline previews.
+    assert!(rt.find("master-row-l2/env-home/t-decide").is_none());
+    assert!(rt.find("master-row-l2/env-home/t-unread").is_none());
     assert!(rt.find("master-row-l2/env-home/t-read-run").is_none());
     assert!(rt.find("master-row-l2/env-home/t-read-idle").is_none());
-    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_none());
     assert!(rt.find(&format!("master-custom-l2/{ev_read_id}")).is_none());
 
+    assert!(rt.find("master-row-takeaway/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-run").is_none());
+    assert!(rt.find("master-row-takeaway/env-home/t-read-idle").is_none());
+    assert!(rt.find(&format!("master-custom-takeaway/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-takeaway/{ev_read_id}")).is_none());
+
+    // Uniform 22x22 glyphs, 10px dot gutters, 38px row heights, and identical 13px title height across all rows.
     let glyph_keys = [
         "master-row-glyph/env-home/t-decide".to_owned(),
         "master-row-glyph/env-home/t-unread".to_owned(),
@@ -8997,21 +9029,98 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
         format!("master-custom-glyph/{ev_unread_id}"),
         format!("master-custom-glyph/{ev_read_id}"),
     ];
-    let first = info(&rt, &glyph_keys[0]).rect;
-    for key in &glyph_keys {
+    let dot_keys = [
+        "master-row-dot/env-home/t-decide".to_owned(),
+        "master-row-dot/env-home/t-unread".to_owned(),
+        "master-row-dot/env-home/t-read-run".to_owned(),
+        "master-row-dot/env-home/t-read-idle".to_owned(),
+        format!("master-custom-dot/{ev_unread_id}"),
+        format!("master-custom-dot/{ev_read_id}"),
+    ];
+    let hit_keys = [
+        "master-row-hit/env-home/t-decide".to_owned(),
+        "master-row-hit/env-home/t-unread".to_owned(),
+        "master-row-hit/env-home/t-read-run".to_owned(),
+        "master-row-hit/env-home/t-read-idle".to_owned(),
+        format!("master-custom-hit/{ev_unread_id}"),
+        format!("master-custom-hit/{ev_read_id}"),
+    ];
+    let title_keys = [
+        "master-row-title/env-home/t-decide".to_owned(),
+        "master-row-title/env-home/t-unread".to_owned(),
+        "master-row-title/env-home/t-read-run".to_owned(),
+        "master-row-title/env-home/t-read-idle".to_owned(),
+        format!("master-custom-title/{ev_unread_id}"),
+        format!("master-custom-title/{ev_read_id}"),
+    ];
+
+    let first_glyph = info(&rt, &glyph_keys[0]).rect;
+    let first_dot = info(&rt, &dot_keys[0]).rect;
+    let first_hit = info(&rt, &hit_keys[0]).rect;
+    let first_title = info(&rt, &title_keys[0]).rect;
+
+    for (idx, key) in glyph_keys.iter().enumerate() {
         let rect = info(&rt, key).rect;
         assert!(
             (rect[2] - 22.0).abs() < 0.1 && (rect[3] - 22.0).abs() < 0.1,
             "glyph {key} should be 22x22, got {rect:?}"
         );
         assert!(
-            (rect[0] - first[0]).abs() < 0.1,
+            (rect[0] - first_glyph[0]).abs() < 0.1,
             "glyph {key} should align with {}: got {} vs {}",
             glyph_keys[0],
             rect[0],
-            first[0]
+            first_glyph[0]
+        );
+        let dot_rect = info(&rt, &dot_keys[idx]).rect;
+        assert!(
+            (dot_rect[0] - first_dot[0]).abs() < 0.1 && (dot_rect[2] - 10.0).abs() < 0.1,
+            "dot gutter {} should be 10px wide and aligned: {dot_rect:?}",
+            dot_keys[idx]
+        );
+        let hit_rect = info(&rt, &hit_keys[idx]).rect;
+        assert!(
+            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 38.0).abs() < 0.5,
+            "row {} should stay uniform 38px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
+            hit_keys[idx]
+        );
+        let title_rect = info(&rt, &title_keys[idx]).rect;
+        assert!(
+            (title_rect[3] - first_title[3]).abs() < 0.5,
+            "title {} height must not shrink when read: {title_rect:?} vs {first_title:?}",
+            title_keys[idx]
         );
     }
+
+    // Marking `t-unread` read must preserve its title height, row height, and the Y position of the row below it.
+    let unread_hit_before = info(&rt, "master-row-hit/env-home/t-unread").rect;
+    let unread_title_before = info(&rt, "master-row-title/env-home/t-unread").rect;
+    let below_y_before = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
+    rt.click("master-row-peek/env-home/t-unread");
+    settle_frames(&mut rt, 2);
+    rt.click("master-sheet-close");
+    settle_frames(&mut rt, 30);
+
+    let unread_hit_after = info(&rt, "master-row-hit/env-home/t-unread").rect;
+    let unread_title_after = info(&rt, "master-row-title/env-home/t-unread").rect;
+    let below_y_after = info(&rt, "master-row-hit/env-home/t-read-run").rect[1];
+    assert!(
+        rt.find("master-row-takeaway/env-home/t-unread").is_none(),
+        "inline preview should disappear once read"
+    );
+    assert!(
+        (unread_hit_before[3] - unread_hit_after[3]).abs() < 0.1,
+        "row height must not jump when marked read ({unread_hit_before:?} vs {unread_hit_after:?})"
+    );
+    assert!(
+        (unread_title_before[0] - unread_title_after[0]).abs() < 0.1
+            && (unread_title_before[3] - unread_title_after[3]).abs() < 0.5,
+        "title position & height must not shrink when marked read ({unread_title_before:?} vs {unread_title_after:?})"
+    );
+    assert!(
+        (below_y_before - below_y_after).abs() < 0.5,
+        "rows below must not shift vertically when an unread row is read ({below_y_before} vs {below_y_after})"
+    );
 }
 
 #[test]
