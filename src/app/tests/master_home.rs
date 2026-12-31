@@ -7959,3 +7959,164 @@ fn hubs_composer_and_the_one_in_the_sheet_beside_it_take_turns() {
     ];
     assert!(written.iter().any(|w| w == "for the thread"), "{written:?}");
 }
+
+#[test]
+fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    let mut decide_thr = test_thread("t-decide", "proj-t3code", "Decide thread");
+    decide_thr.latest_run_completed_at = Some("2026-12-30T18:50:00Z".to_owned().into());
+    decide_thr.pull_requests.push(test_pr_link("acme/api", 101));
+    state.threads.push(decide_thr);
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/api".to_owned(),
+        number: 101,
+        title: "Decide thread".to_owned(),
+        url: "https://github.com/acme/api/pull/101".to_owned(),
+        state: "open".to_owned(),
+        is_draft: false,
+        checks_state: Some("passing".to_owned()),
+        review_decision: Some("changes-requested".to_owned()),
+        ..Default::default()
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-decide".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-decide".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/api".to_owned(),
+            number: 101,
+            change: PrFlipKind::ChangesRequested,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut unread_thr = test_thread("t-unread", "proj-t3code", "Unread thread");
+    unread_thr.latest_run_completed_at = Some("2026-12-30T18:49:00Z".to_owned().into());
+    state.threads.push(unread_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-unread".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-unread".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-unread".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut read_running_thr = test_thread("t-read-run", "proj-t3code", "Read running thread");
+    read_running_thr.status = "running".to_owned();
+    read_running_thr.active_run_id = Some("run-live".to_owned().into());
+    read_running_thr.latest_run_started_at = Some("2026-12-30T18:55:00Z".to_owned().into());
+    read_running_thr.latest_run_completed_at = Some("2026-12-30T18:45:00Z".to_owned().into());
+    read_running_thr.last_visited_at = Some("2026-12-30T18:56:00Z".to_owned().into());
+    state.threads.push(read_running_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 180_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut read_idle_thr = test_thread("t-read-idle", "proj-t3code", "Read idle thread");
+    read_idle_thr.latest_run_completed_at = Some("2026-12-30T18:40:00Z".to_owned().into());
+    read_idle_thr.last_visited_at = Some("2026-12-30T18:56:00Z".to_owned().into());
+    state.threads.push(read_idle_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-idle".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-idle".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-idle".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 240_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    state.push_hub_custom_events(
+        vec![
+            CustomEventInput {
+                happened_ms: Some(now_ms - 90_000),
+                ..hub_event("gh:unread", "Unread GitHub event", CustomEventLevel::Unread)
+            },
+            CustomEventInput {
+                happened_ms: Some(now_ms - 210_000),
+                ..hub_event("gh:read", "Read GitHub event", CustomEventLevel::Unread)
+            },
+        ],
+        None,
+    );
+    let ev_unread_id = event_id(&state, "gh:unread");
+    let ev_read_id = event_id(&state, "gh:read");
+    state.mark_custom_hub_event_read(&ev_read_id);
+
+    let rt = sized(state, 1440.0, 900.0);
+    assert!(rt.find("master-row-l2/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-unread").is_some());
+    assert!(rt.find("master-row-l2/env-home/t-read-run").is_none());
+    assert!(rt.find("master-row-l2/env-home/t-read-idle").is_none());
+    assert!(rt.find(&format!("master-custom-l2/{ev_unread_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-l2/{ev_read_id}")).is_none());
+
+    let glyph_keys = [
+        "master-row-glyph/env-home/t-decide".to_owned(),
+        "master-row-glyph/env-home/t-unread".to_owned(),
+        "master-row-glyph/env-home/t-read-run".to_owned(),
+        "master-row-glyph/env-home/t-read-idle".to_owned(),
+        format!("master-custom-glyph/{ev_unread_id}"),
+        format!("master-custom-glyph/{ev_read_id}"),
+    ];
+    let first = info(&rt, &glyph_keys[0]).rect;
+    for key in &glyph_keys {
+        let rect = info(&rt, key).rect;
+        assert!(
+            (rect[2] - 22.0).abs() < 0.1 && (rect[3] - 22.0).abs() < 0.1,
+            "glyph {key} should be 22x22, got {rect:?}"
+        );
+        assert!(
+            (rect[0] - first[0]).abs() < 0.1,
+            "glyph {key} should align with {}: got {} vs {}",
+            glyph_keys[0],
+            rect[0],
+            first[0]
+        );
+    }
+}
