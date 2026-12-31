@@ -3,14 +3,14 @@ rail-shell
   rail-page
    toolbar
     leading
+     sidebar-toggle
+      icon
      nav-bar
       nav-hub
        nav-hub-badge
       nav-prs
        nav-prs-badge
       nav-automations
-     sidebar-toggle
-      icon
      toolbar-leading
       toolbar-nav-div
       toolbar-hub-title
