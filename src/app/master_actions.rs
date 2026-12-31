@@ -16,7 +16,7 @@ use rune::Tx;
 use uuid::Uuid;
 
 use super::composer_state::derive_title_seed;
-use super::master_feed::{MasterComposerMode, MasterLaunchDraft, norm_env_id};
+use super::master_feed::{HubFrom, MasterComposerMode, MasterLaunchDraft, norm_env_id};
 use super::requests::QuestionDraft;
 use super::threads::OptimisticThreadSpec;
 use super::{AppState, InFlightLaunch, WorkspaceTab};
@@ -25,7 +25,7 @@ use crate::client::{
 };
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ThreadGroup, ThreadShell, TimelineItem,
-    is_runtime_request_pending, now_iso8601_utc, single_line_title,
+    is_runtime_request_pending, iso8601_utc_from_epoch_ms, single_line_title,
 };
 
 impl AppState {
@@ -542,6 +542,9 @@ impl AppState {
                 .unwrap_or_else(|| "Parallel batch".to_owned()),
         });
         let anchor = self.latest_master_turn_anchor();
+        let target_now_ms = self.adjusted_epoch_ms_for_env(&target_env);
+        let home_env = self.home_master_env_id();
+        let launch_ms = target_now_ms.max(self.adjusted_epoch_ms_for_env(&home_env));
         let mut first_id: Option<String> = None;
 
         for (idx, ms) in models.into_iter().enumerate() {
@@ -579,7 +582,7 @@ impl AppState {
                     background: bg,
                 });
             } else {
-                let now = now_iso8601_utc();
+                let now = iso8601_utc_from_epoch_ms(target_now_ms);
                 let thr = ThreadShell {
                     id: tid.clone(),
                     project_id: project.id.clone(),
@@ -664,6 +667,7 @@ impl AppState {
                 group.as_ref().map(|g| g.id.clone()),
                 group.as_ref().map(|g| g.name.clone()),
                 anchor.clone(),
+                launch_ms,
             );
         }
 
@@ -671,7 +675,12 @@ impl AppState {
             self.remember_last_project(&target_env, &project.id);
         }
         self.master_feed.focused_row_key = None;
+        self.master_feed.stream_hover_frozen = false;
+        self.master_feed.frozen_row_order.clear();
         self.master_feed.composer_mode = MasterComposerMode::Master;
+        if !open_after && matches!(self.master_feed.from, HubFrom::Source(_)) {
+            self.master_feed.from = HubFrom::Everything;
+        }
         self.master_feed.bump();
         if open_after && let Some(fid) = first_id {
             if is_focused {
@@ -683,6 +692,7 @@ impl AppState {
             }
             self.apply_pending_layout_effects(tx);
         } else {
+            self.scroll_to_newest_in_hub(tx);
             let env_label = self.env_label_for(&target_env);
             let msg = if is_batch {
                 format!("Started parallel batch on {env_label}")

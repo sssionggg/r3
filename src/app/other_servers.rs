@@ -43,6 +43,25 @@ pub(super) enum TokenRotationSource<'a> {
     Pooled(&'a str),
 }
 
+/// Preserves optimistic `"starting"` runtime status across intermediate `idle` shell/thread updates
+/// while a pooled server's `launchThread` RPC or post-launch grace window is still active.
+fn reconcile_pooled_optimistic_status(
+    live: &mut EnvironmentSessionData,
+    thread: &mut ThreadShell,
+) {
+    if thread.is_working_or_waiting() || thread.is_archived() || thread.deleted_at.is_some() {
+        live.optimistic_running_threads.remove(&thread.id);
+    } else if live.in_flight_launches.contains_key(&thread.id) {
+        thread.set_optimistic_runtime_status("starting");
+    } else if let Some(sent_at) = live.optimistic_running_threads.get(&thread.id).copied() {
+        if sent_at.elapsed() < Duration::from_millis(3000) {
+            thread.set_optimistic_runtime_status("starting");
+        } else {
+            live.optimistic_running_threads.remove(&thread.id);
+        }
+    }
+}
+
 /// Shared `ShellLoaded` merge that preserves local draft threads and in-flight launches across both
 /// focused and pooled environments.
 pub(super) fn merge_shell_threads(
@@ -2347,6 +2366,12 @@ impl AppState {
                 server.live.draft_thread_pr_links.remove(&tid);
                 server.live.forked_worktree_pending.remove(&tid);
                 server.live.in_flight_launches.remove(&tid);
+                if server.live.optimistic_running_threads.contains_key(&tid) {
+                    server
+                        .live
+                        .optimistic_running_threads
+                        .insert(tid.clone(), Instant::now());
+                }
                 server.live.background_launched_threads.remove(&tid);
                 return;
             }
@@ -2697,6 +2722,9 @@ impl AppState {
                     &mut server.live.draft_threads,
                     &server.live.in_flight_launches,
                 );
+                for thr in &mut server.threads {
+                    reconcile_pooled_optimistic_status(&mut server.live, thr);
+                }
                 server.live.older_settled = list.older_settled;
                 server.live.older_settled_loading = false;
                 server.live.older_settled_exhausted = false;
@@ -2714,6 +2742,7 @@ impl AppState {
             }
             ClientEvent::ThreadUpdated(mut thread) => {
                 let thread_id = thread.id.clone();
+                server.live.draft_threads.remove(&thread_id);
                 let mut was_active = false;
                 let mut prev_completed_at: Option<Box<str>> = None;
                 if let Some(prev) = server.threads.iter().find(|t| t.id == thread_id) {
@@ -2724,6 +2753,7 @@ impl AppState {
                         &mut thread.pull_requests,
                     );
                 }
+                reconcile_pooled_optimistic_status(&mut server.live, &mut thread);
                 if was_active
                     && !thread.is_working_or_waiting()
                     && !thread.needs_attention()
@@ -2739,8 +2769,10 @@ impl AppState {
                         .as_deref()
                         .and_then(crate::protocol::parse_iso8601_utc_ms)
                         .unwrap_or(0);
+                    let adj_ms = super::master_feed::now_epoch_ms()
+                        .saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
                     let ts = crate::protocol::iso8601_utc_from_epoch_ms(
-                        super::master_feed::now_epoch_ms().max(prev_ms.saturating_add(1)),
+                        adj_ms.max(prev_ms.saturating_add(1)),
                     );
                     thread.latest_run_completed_at = Some(ts.into_boxed_str());
                 }
@@ -2794,6 +2826,7 @@ impl AppState {
                             &mut thread.pull_requests,
                         );
                     }
+                    reconcile_pooled_optimistic_status(&mut server.live, thread);
                     let patch_omitted_completed = patch
                         .get("latestRunCompletedAt")
                         .and_then(|v| v.as_str())
@@ -2809,9 +2842,10 @@ impl AppState {
                                 .as_deref()
                                 .is_none_or(str::is_empty))
                     {
+                        let adj_ms = super::master_feed::now_epoch_ms()
+                            .saturating_add(server.live.server_clock_offset_ms.unwrap_or(0));
                         let ts = crate::protocol::iso8601_utc_from_epoch_ms(
-                            super::master_feed::now_epoch_ms()
-                                .max(prev_completed_ms.saturating_add(1)),
+                            adj_ms.max(prev_completed_ms.saturating_add(1)),
                         );
                         thread.latest_run_completed_at = Some(ts.into_boxed_str());
                     }

@@ -3017,7 +3017,7 @@ impl AppState {
     }
 
     /// Shows what was just sent: at the top of Hub's page, at the bottom of the chatbox.
-    fn scroll_to_newest_in_hub(&mut self, tx: &mut Tx) {
+    pub(super) fn scroll_to_newest_in_hub(&mut self, tx: &mut Tx) {
         self.master.away_from_newest = false;
         if in_popout_window(tx) {
             tx.scroll_to_y(MASTER_POPOUT_SCROLL_KEY, 0.0);
@@ -3049,6 +3049,8 @@ impl AppState {
         self.master.input.focused = true;
         self.master.menu_dismissed_text = None;
         self.master_feed.frozen_visible_refs = None;
+        self.master_feed.stream_hover_frozen = false;
+        self.master_feed.frozen_row_order.clear();
         if self.push_hub_custom_events(vec![event], None) == 0 {
             // The user's own rule for these events is "Off".
             self.set_notice_banner("Not added: events from you are off in Automations.");
