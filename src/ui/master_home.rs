@@ -3580,6 +3580,123 @@ fn decide_as_reviewed(
     s.decide_inline_approval(env_id, key, decision, reviewed, revision);
 }
 
+/// Renders one full-width wrapping option button for a single-select inline question inside a
+/// `Needs you` card so long option labels never clip or hide sibling choices behind horizontal scroll.
+#[allow(clippy::too_many_arguments)]
+fn render_inline_question_option(
+    key: String,
+    env_id: String,
+    runtime_key: crate::client::RuntimeKey,
+    question_id: String,
+    opt: &crate::protocol::UserInputOption,
+    can_respond: bool,
+    k: &Kit,
+) -> El {
+    let c = &k.c;
+    let dark = is_dark(k);
+    let rest_fill = if can_respond {
+        if dark {
+            c.layer_02.alpha(0.72)
+        } else {
+            c.layer_02.alpha(0.45)
+        }
+    } else if dark {
+        c.layer_02.alpha(0.35)
+    } else {
+        c.layer_02.alpha(0.25)
+    };
+    let hover_fill = if dark { c.layer_03 } else { c.layer_02 };
+    let border_col = if can_respond {
+        c.border_base
+    } else {
+        c.border_weak
+    };
+
+    let mut label_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(opt.label.clone())
+                .w_full()
+                .min_w(0.0)
+                .font(k.ty.small_medium)
+                .color(if can_respond {
+                    c.text_strong
+                } else {
+                    c.text_faint
+                })
+                .wrap_anywhere(),
+        );
+    if let Some(desc) = opt
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case(opt.label.trim()))
+    {
+        label_col = label_col.child(
+            text(desc.to_owned())
+                .w_full()
+                .min_w(0.0)
+                .font(k.ty.small)
+                .color(if can_respond {
+                    c.text_muted
+                } else {
+                    c.text_faint
+                })
+                .wrap_anywhere(),
+        );
+    }
+
+    let mut opt_row = row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.5)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.sm)
+        .fill(rest_fill)
+        .border(1.0, border_col)
+        .role("button")
+        .label(opt.label.clone())
+        .child(label_col)
+        .child(
+            icon(&ICON_CHEVRON_RIGHT, 10.5)
+                .shrink_by(0.0)
+                .color(if can_respond {
+                    c.text_faint
+                } else {
+                    c.text_faint.alpha(0.5)
+                })
+                .a11y_hidden(),
+        );
+
+    if can_respond {
+        let val = opt.value.clone().unwrap_or_else(|| opt.label.clone());
+        opt_row = opt_row
+            .tab_stop(k)
+            .tab_always(true)
+            .cursor(Cursor::Pointer)
+            .hover_fill(hover_fill)
+            .press_fill(c.layer_03)
+            .on_press(move |s: &mut AppState| {
+                s.answer_single_inline_question(
+                    &env_id,
+                    runtime_key.clone(),
+                    question_id.clone(),
+                    val.clone(),
+                );
+            });
+    } else {
+        opt_row = opt_row.aria_disabled(true);
+    }
+
+    opt_row
+}
+
 /// Renders one live inline-actionable card (`Needs you` inline section OR inside a stacked sheet).
 fn render_needs_you_card(
     s: &AppState,
@@ -3641,6 +3758,7 @@ fn render_needs_you_card(
             _ => format!("{pfx}-item/{stable_key}"),
         })
         .w_full()
+        .min_w(0.0)
         .px(10.0)
         .py(10.0)
         .gap(6.0)
@@ -3767,7 +3885,8 @@ fn render_needs_you_card(
                                 .key(format!(
                                     "{pfx}-decide/{stable_key}/{decision}/{review_rev:x}"
                                 ));
-                            let mut choice_row = row().w_full().gap(6.0).center_y().child(btn);
+                            let mut choice_row =
+                                row().w_full().gap(6.0).center_y().flex_wrap().child(btn);
                             if let Some(warning) = option.and_then(|o| o.warning.as_deref()) {
                                 choice_row = choice_row.child(
                                     text(sanitize_for_security_display(warning).0)
@@ -3783,7 +3902,7 @@ fn render_needs_you_card(
                         }
                         card = card.child(choices_col);
                     } else {
-                        let mut btns = row().w_full().gap(5.0).center_y();
+                        let mut btns = row().w_full().gap(5.0).center_y().flex_wrap();
                         for (label, decision) in [
                             ("Allow once", "accept"),
                             ("Session", "acceptForSession"),
@@ -3933,6 +4052,7 @@ fn render_needs_you_card(
                 card = card.child(
                     text(q.question.clone())
                         .w_full()
+                        .min_w(0.0)
                         .font(k.ty.small)
                         .color(c.text_base)
                         .wrap_anywhere(),
@@ -3946,32 +4066,17 @@ fn render_needs_you_card(
                             .child(text("Sending answer…").font(k.ty.small).color(c.text_faint)),
                     );
                 } else if inline_supported {
-                    let mut opts = row().w_full().gap(5.0).scroll_x().scroll_x_wheel(true);
+                    let mut opts = col().w_full().min_w(0.0).gap(5.0);
                     for (idx, opt) in q.options.iter().enumerate() {
-                        let val = opt.value.clone().unwrap_or_else(|| opt.label.clone());
-                        let qid = q.id.clone();
-                        let o_env = env_id.clone();
-                        let o_key = runtime_key.clone();
-                        opts = opts.child(
-                            Button::new(opt.label.clone())
-                                .control_size(ControlSize::Small)
-                                .variant(if idx == 0 {
-                                    ButtonVariant::Contrast
-                                } else {
-                                    ButtonVariant::Outline
-                                })
-                                .disabled(!can_respond)
-                                .on_press(move |s: &mut AppState| {
-                                    s.answer_single_inline_question(
-                                        &o_env,
-                                        o_key.clone(),
-                                        qid.clone(),
-                                        val.clone(),
-                                    );
-                                })
-                                .build(k)
-                                .key(format!("{pfx}-qopt/{stable_key}/{idx}")),
-                        );
+                        opts = opts.child(render_inline_question_option(
+                            format!("{pfx}-qopt/{stable_key}/{idx}"),
+                            env_id.clone(),
+                            runtime_key.clone(),
+                            q.id.clone(),
+                            opt,
+                            can_respond,
+                            k,
+                        ));
                     }
                     card = card.child(opts);
 
@@ -3983,6 +4088,7 @@ fn render_needs_you_card(
                             .w_full()
                             .gap(6.0)
                             .center_y()
+                            .flex_wrap()
                             .children((!in_sheet).then(|| {
                                 small_button(
                                     format!("{pfx}-peek/{stable_key}"),
@@ -4234,6 +4340,7 @@ fn master_inline_needs_you_section(
     let mut inner = col()
         .key("master-needs-you-section")
         .w_full()
+        .min_w(0.0)
         .max_w(STREAM_MAX_W)
         .px(12.0)
         .py(10.0)
@@ -4269,7 +4376,7 @@ fn master_inline_needs_you_section(
                 })),
         );
 
-    let mut cards_col = col().w_full().gap(8.0);
+    let mut cards_col = col().w_full().min_w(0.0).gap(8.0);
     let mut seen_first_approval = false;
     for slot in slots {
         match slot {
