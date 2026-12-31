@@ -2262,22 +2262,20 @@ fn render_thread_row(
     };
 
     let mark = if row_data.is_running {
-        loading_spinner(if is_read { 10.0 } else { 12.0 }, c.text_accent)
+        loading_spinner(12.0, c.text_accent)
     } else {
         let provider = thr
             .and_then(|t| t.model_selection.instance_id.as_deref())
             .filter(|id| !id.is_empty());
         match provider {
-            Some(provider) => {
-                provider_badge_mark(provider, if is_read { 10.0 } else { 14.0 }, is_dark(k), k)
-            }
-            None => icon(&ICON_SPARK, if is_read { 9.0 } else { 12.0 }).color(c.text_muted),
+            Some(provider) => provider_badge_mark(provider, 14.0, is_dark(k), k),
+            None => icon(&ICON_SPARK, 12.0).color(c.text_muted),
         }
     };
     let lead_indicator = row_glyph(
         format!("master-row-glyph/{env_id}/{thread_id}"),
         true,
-        is_read,
+        false,
         is_decide.then_some(decide_color),
         mark,
         k,
@@ -2899,11 +2897,11 @@ fn render_custom_event_row(
     let lead_indicator = row_glyph(
         format!("master-custom-glyph/{ev_id}"),
         false,
-        is_read,
+        false,
         is_decide.then_some(decide_color),
         source_mark(
             &row_data.source,
-            is_read,
+            false,
             if is_decide { decide_color } else { c.text_muted },
             k,
         ),
