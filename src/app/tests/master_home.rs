@@ -9645,3 +9645,265 @@ fn hub_dock_divider_drags_clamps_cancels_resets_and_preserves_width_across_resiz
         (info(&rt_narrow, "master-home-stream-col").rect[2] - (narrow_max_w - 40.0)).abs() < 1.0
     );
 }
+
+#[test]
+fn hub_docked_and_narrow_rows_never_overflow_card_or_bleed_under_scrollbar() {
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.sidebar.set_open(false);
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-core".to_owned(),
+        title: "orders-core-rs".to_owned(),
+        workspace_root: "/tmp/orders-core-rs".to_owned(),
+        ..Default::default()
+    });
+    state.projects.push(ProjectShell {
+        id: "proj-mkt".to_owned(),
+        title: "orders-market-service".to_owned(),
+        workspace_root: "/tmp/orders-market-service".to_owned(),
+        ..Default::default()
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = state.adjusted_epoch_ms();
+
+    // 1. Crowded Decide row with long title, long repo, and two alert PRs.
+    let mut decide_thr = test_thread(
+        "t-decide",
+        "proj-core",
+        "Verify quote slippage guardrails across multi-hop routes",
+    );
+    decide_thr.latest_run_completed_at = Some("2026-12-30T18:55:00Z".to_owned().into());
+    for (num, repo) in [(3094, "acme/orders-core-rs"), (3095, "acme/orders-core-rs")] {
+        decide_thr
+            .pull_requests
+            .push(crate::protocol::ThreadPullRequestLink {
+                host: "github.com".to_owned(),
+                repository: repo.to_owned(),
+                number: num,
+                url: format!("https://github.com/{repo}/pull/{num}"),
+                ..Default::default()
+            });
+    }
+    state.threads.push(decide_thr);
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 3094,
+        title: "Slippage guardrails".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/3094".to_owned(),
+        state: "open".to_owned(),
+        checks_state: Some("failing".to_owned()),
+        ..Default::default()
+    });
+    state.pull_requests.push(PullRequestEntry {
+        repository: "acme/orders-core-rs".to_owned(),
+        number: 3095,
+        title: "Multi-hop fallback".to_owned(),
+        url: "https://github.com/acme/orders-core-rs/pull/3095".to_owned(),
+        state: "open".to_owned(),
+        review_decision: Some("changes-requested".to_owned()),
+        ..Default::default()
+    });
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-decide-pr".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-decide".to_owned(),
+        kind: MasterFeedKind::PrChanged {
+            repository: "acme/orders-core-rs".to_owned(),
+            number: 3094,
+            change: PrFlipKind::ChecksFailed,
+        },
+        happened_ms: now_ms - 120_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 2. Uncrowded Read row with a long repo name (must still show repo inside card bounds).
+    let mut read_thr = test_thread(
+        "t-read",
+        "proj-mkt",
+        "Audit market crawler memory baseline before release",
+    );
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    read_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 3. Running thread peeked into the docked sheet on the right (`hub_w = 420pt` at 1080px).
+    let mut run_thr = test_thread("t-run", "proj-core", "Benchmark quote latency");
+    run_thr.status = "running".to_owned();
+    run_thr.active_run_id = Some("run-live".to_owned().into());
+    run_thr.latest_run_started_at = Some("2026-12-30T18:57:00Z".to_owned().into());
+    run_thr.last_visited_at = Some("2026-12-30T18:58:00Z".to_owned().into());
+    state.threads.push(run_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-run".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-run".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-prev".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 180_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 4. Custom event row with live thread, URL, long source, repo, badge, and PR target.
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            source: Some("github-actions".to_owned()),
+            repo: Some("orders-perps-service".to_owned()),
+            pr: Some(4012),
+            badge: Some("Deploy failed".to_owned()),
+            thread_id: Some("t-read".to_owned()),
+            env_id: Some("env-home".to_owned()),
+            url: Some("https://github.com/acme/orders-perps-service/pull/4012".to_owned()),
+            happened_ms: Some(now_ms - 90_000),
+            summary: Some("Canary rollback triggered after p99 spike.".to_owned()),
+            ..hub_event(
+                "ci:4012",
+                "Canary health check failed on release candidate",
+                CustomEventLevel::Unread,
+            )
+        }],
+        None,
+    );
+    let custom_id = event_id(&state, "ci:4012");
+
+    // Open `t-run` so the Hub stream docks at default 420pt (`feed_w = 388pt`).
+    state.master_peek_thread("env-home".to_owned(), "t-run".to_owned());
+    let mut rt = sized(state, 1080.0, 860.0);
+    settle_frames(&mut rt, 10);
+    assert!(shows(&rt, "hub-dock-div"), "1080px collapsed-sidebar Hub must dock the sheet");
+
+    let assert_row_children_within_bounds = |rt: &Runtime<AppState>, hit_key: &str, label: &str| {
+        let hit = info(rt, hit_key).rect;
+        let dock_div = info(rt, "hub-dock-div").rect;
+        assert!(
+            hit[0] + hit[2] <= dock_div[0] - 12.0,
+            "{label}: row card {hit:?} must sit inside the scroll gutter left of hub-dock-div {dock_div:?}"
+        );
+        for el in rt.elements() {
+            let cy = el.rect[1] + el.rect[3] * 0.5;
+            if el.rect[2] > 0.0
+                && el.rect[3] > 0.0
+                && el.rect[3] <= hit[3] + 1.0
+                && el.rect[1] >= hit[1] - 0.5
+                && el.rect[1] + el.rect[3] <= hit[1] + hit[3] + 0.5
+                && cy >= hit[1] + 1.0
+                && cy <= hit[1] + hit[3] - 1.0
+                && el.rect[0] >= hit[0] - 0.5
+                && el.rect[0] < dock_div[0]
+            {
+                assert!(
+                    el.rect[0] + el.rect[2] <= hit[0] + hit[2] + 0.5,
+                    "{label}: child {:?} ({:?}, text={:?}) overflows row card {:?}",
+                    el.key,
+                    el.rect,
+                    el.text,
+                    hit
+                );
+            }
+        }
+    };
+
+    // At rest in default docked mode (420pt):
+    // - Crowded Decide row collapses to 1 PR pill, sheds repo, keeps title legible, and keeps
+    //   both Line 1 and Line 2 strictly inside `master-row-hit`.
+    assert!(rt.find("master-row-pr/env-home/t-decide/3094").is_some());
+    assert!(rt.find("master-row-pr/env-home/t-decide/3095").is_none());
+    assert!(rt.find("master-row-cta/env-home/t-decide").is_some());
+    assert!(info(&rt, "master-row-title/env-home/t-decide").rect[2] > 40.0);
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-decide", "docked decide rest");
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-read", "docked read rest");
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-run", "docked running rest");
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "docked custom rest",
+    );
+    assert!(
+        shows_text(&rt, "orders-market-service"),
+        "uncrowded Read row must still display its repo name"
+    );
+
+    // Hover the Decide thread row in docked mode: Line 2 hover dock replaces the CTA so nothing
+    // overflows past the card or under the scrollbar, while Line 1 metadata stays intact.
+    let decide_hit = info(&rt, "master-row-hit/env-home/t-decide").rect;
+    rt.pointer_move(decide_hit[0] + 40.0, decide_hit[1] + decide_hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row-dock/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-cta/env-home/t-decide").is_none());
+    assert!(rt.find("master-row-meta/env-home/t-decide").is_some());
+    assert_row_children_within_bounds(&rt, "master-row-hit/env-home/t-decide", "docked decide hover");
+
+    // Hover the custom event row in docked mode: compact hover dock fits cleanly on Line 2.
+    let custom_hit = info(&rt, &format!("master-custom-hit/{custom_id}")).rect;
+    rt.pointer_move(custom_hit[0] + 40.0, custom_hit[1] + custom_hit[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find(&format!("master-custom-dock/{custom_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-meta/{custom_id}")).is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "docked custom hover",
+    );
+
+    // Dragged to minimum docked width (`HUB_DOCK_MIN_W = 320pt`, `feed_w = 288pt`):
+    // icon-only compact hover controls and Line 1 pills still fit strictly inside the card.
+    rt.state.persisted.hub_dock_width = Some(crate::app::HUB_DOCK_MIN_W);
+    settle_frames(&mut rt, 60);
+    let min_stream = info(&rt, "master-stream/hub-scroll").rect;
+    assert!(
+        min_stream[2] <= crate::app::HUB_DOCK_MIN_W - 32.0 + 0.5,
+        "min-docked stream container must settle to 288pt without expanding: {min_stream:?}"
+    );
+
+    let min_decide = info(&rt, "master-row-hit/env-home/t-decide").rect;
+    rt.pointer_move(min_decide[0] + 40.0, min_decide[1] + min_decide[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find("master-row-dock/env-home/t-decide").is_some());
+    assert!(rt.find("master-row-settle/env-home/t-decide").is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        "master-row-hit/env-home/t-decide",
+        "min-docked 320pt decide hover",
+    );
+
+    let min_custom = info(&rt, &format!("master-custom-hit/{custom_id}")).rect;
+    rt.pointer_move(min_custom[0] + 40.0, min_custom[1] + min_custom[3] * 0.5);
+    settle_frames(&mut rt, 2);
+    assert!(rt.find(&format!("master-custom-dock/{custom_id}")).is_some());
+    assert!(rt.find(&format!("master-custom-resolve/{custom_id}")).is_some());
+    assert_row_children_within_bounds(
+        &rt,
+        &format!("master-custom-hit/{custom_id}"),
+        "min-docked 320pt custom hover",
+    );
+}
