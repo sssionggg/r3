@@ -186,6 +186,46 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     )
     .expanded(is_list_open)
     .shrink_by(0.0);
+    let can_back = s.can_navigate_back();
+    let can_forward = s.can_navigate_forward();
+    let history_nav =
+        custom::memo("toolbar-history", (dark, has_nav, can_back, can_forward), || {
+            row()
+                .gap(2.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(toolbar_icon_btn(
+                    "nav-back",
+                    &ICON_ARROW_LEFT,
+                    "Navigate back",
+                    "⌘[",
+                    false,
+                    !can_back,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_back_in_window(tx);
+                    },
+                    k,
+                ))
+                .child(toolbar_icon_btn(
+                    "nav-forward",
+                    &ICON_ARROW_RIGHT,
+                    "Navigate forward",
+                    "⌘]",
+                    false,
+                    !can_forward,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_forward_in_window(tx);
+                    },
+                    k,
+                ))
+                .children(has_nav.then(|| {
+                    theme::v_hairline(k)
+                        .key("toolbar-history-div")
+                        .h(14.0)
+                        .mx(4.0)
+                        .shrink_by(0.0)
+                }))
+        });
     let nav = has_nav.then(|| rail::nav_bar(s, nav_labels, k));
     let server = rail::server_button(s, nav_labels, k);
     let lights = (inset > 0.0)
@@ -193,7 +233,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     let bar = Toolbar::new().label("Workspace toolbar");
     let bar = lights
         .into_iter()
-        .chain([list_toggle])
+        .chain([list_toggle, history_nav])
         .chain(nav)
         .fold(bar, Toolbar::leading);
 
@@ -266,8 +306,6 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
                 .map(|t| (t.id.as_str(), crate::protocol::single_line_title(&t.title)))
         });
 
-    let can_back = s.can_navigate_back();
-    let can_forward = s.can_navigate_forward();
     // The bar's own buttons already name these pages, unless they are on a rail.
     let hub_title = match s.active_tab {
         WorkspaceTab::Master | WorkspaceTab::PullRequests | WorkspaceTab::Automations
@@ -290,12 +328,12 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     };
     // About what everything but the breadcrumb takes.
     let taken_w = inset
+        + 80.0
         + match (has_nav, nav_labels) {
             (true, true) => 275.0,
             (true, false) => 112.0,
             (false, _) => 0.0,
         }
-        + if can_back || can_forward { 116.0 } else { 40.0 }
         + if show_labels { 350.0 } else { 220.0 }
         + script_w
         + if nav_labels { 140.0 } else { 44.0 };
@@ -522,8 +560,6 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     let trailing_ver = {
         let mut th = theme::FastHasher::new();
         dark.hash(&mut th);
-        can_back.hash(&mut th);
-        can_forward.hash(&mut th);
         on_threads_page.hash(&mut th);
         show_labels.hash(&mut th);
         (width >= TOOLBAR_SCRIPT_W).hash(&mut th);
@@ -551,46 +587,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     };
 
     let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
-        // History navigation (`←` `→`) at the leading edge of the right-side controls so
-        // right-anchored actions never shift when navigation history appears or clears,
-        // followed by workspace/panel actions and Command Palette (`⌘K`).
-        let nav_group = (can_back || can_forward).then(|| {
-            row()
-                .gap(2.0)
-                .center_y()
-                .shrink_by(0.0)
-                .child(toolbar_icon_btn(
-                    "nav-back",
-                    &ICON_ARROW_LEFT,
-                    "Navigate back",
-                    "⌘[",
-                    false,
-                    !can_back,
-                    |s: &mut AppState, tx: &mut Tx| {
-                        s.navigate_back_in_window(tx);
-                    },
-                    k,
-                ))
-                .child(toolbar_icon_btn(
-                    "nav-forward",
-                    &ICON_ARROW_RIGHT,
-                    "Navigate forward",
-                    "⌘]",
-                    false,
-                    !can_forward,
-                    |s: &mut AppState, tx: &mut Tx| {
-                        s.navigate_forward_in_window(tx);
-                    },
-                    k,
-                ))
-                .child(
-                    theme::v_hairline(k)
-                        .key("toolbar-history-div")
-                        .h(16.0)
-                        .mx(6.0)
-                        .shrink_by(0.0),
-                )
-        });
+        // Right-side controls: workspace/panel actions and Command Palette (`⌘K`).
         let card_toggle = has_card.then(|| {
             toolbar_icon_btn(
                 "thread-card-toggle",
@@ -692,11 +689,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
             Some("⌘K"),
             Placement::Bottom,
         );
-        let trailing_group = row()
-            .shrink_by(0.0)
-            .gap(4.0)
-            .center_y()
-            .children(nav_group);
+        let trailing_group = row().shrink_by(0.0).gap(4.0).center_y();
         if on_threads_page {
             trailing_group
                 .children(workspace_actions)
@@ -1994,33 +1987,42 @@ mod tests {
     }
 
     #[test]
-    fn back_and_forward_sit_on_the_right_without_shifting_actions() {
+    fn back_and_forward_stay_visible_left_of_hub_without_shifting_actions() {
         let has_key = |rt: &Runtime<AppState>, key: &str| {
             rt.elements()
                 .into_iter()
                 .any(|e| !e.exiting && e.key.as_deref() == Some(key))
         };
 
-        // 1. Hub page: [sidebar] [nav-bar] ... [← → |] [Commands ⌘K] [server ▾].
+        // 1. Hub page: [sidebar] [← → |] [Hub PRs Automations] ... [Commands ⌘K] [server ▾].
         let mut state = AppState::new_with_fixtures();
         state.nav_history.clear();
         state.nav_index = 0;
         state.active_tab = WorkspaceTab::Master;
         let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        // Sidebar toggle and history arrows stay always visible to the left of Hub.
         assert!(has_key(&rt, "sidebar-toggle"));
-        assert!(!has_key(&rt, "nav-back"));
-        assert!(!has_key(&rt, "nav-forward"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(has_key(&rt, "nav-forward"));
+        assert!(!rt.state.can_navigate_back());
+        assert!(!rt.state.can_navigate_forward());
         let sb_hub = rect(&rt, "sidebar-toggle");
-        let hub_btn = rect(&rt, "nav-hub");
-        assert!(
-            sb_hub[0] + sb_hub[2] <= hub_btn[0] + 0.5,
-            "sidebar toggle sits left of Hub: sb={sb_hub:?} hub={hub_btn:?}"
-        );
+        let back_empty = rect(&rt, "nav-back");
+        let fwd_empty = rect(&rt, "nav-forward");
+        let div_empty = rect(&rt, "toolbar-history-div");
+        let hub_empty = rect(&rt, "nav-hub");
         let hub_palette_x = rect(&rt, "palette-toggle")[0];
         let hub_server_x = rect(&rt, "nav-server")[0];
+        assert!(
+            sb_hub[0] + sb_hub[2] <= back_empty[0] + 0.5,
+            "sidebar toggle sits left of back arrow: sb={sb_hub:?} back={back_empty:?}"
+        );
+        assert!(back_empty[0] + back_empty[2] <= fwd_empty[0] + 0.5);
+        assert!(fwd_empty[0] + fwd_empty[2] <= div_empty[0] + 0.5);
+        assert!(div_empty[0] + div_empty[2] <= hub_empty[0] + 0.5);
 
-        // Switching to Pull requests keeps sidebar-toggle on the left so nav buttons never shift.
+        // Switching to Pull requests keeps sidebar-toggle and arrows anchored so nav buttons never shift.
         rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
         rt.frame(0.5 / 60.0);
         rt.settle_all();
@@ -2033,8 +2035,8 @@ mod tests {
             "sidebar toggle stays anchored on Pull requests: was={sb_hub:?} now={sb_prs:?}"
         );
         assert!(
-            (hub_prs[0] - hub_btn[0]).abs() <= 0.5,
-            "Hub button does not shift on Pull requests: was={hub_btn:?} now={hub_prs:?}"
+            (hub_prs[0] - hub_empty[0]).abs() <= 0.5,
+            "Hub button does not shift on Pull requests: was={hub_empty:?} now={hub_prs:?}"
         );
 
         rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
@@ -2043,22 +2045,21 @@ mod tests {
         rt.frame(2.0 / 60.0);
         assert!(rt.state.can_navigate_back());
         let sb = rect(&rt, "sidebar-toggle");
-        let hub = rect(&rt, "nav-hub");
-        let auto = rect(&rt, "nav-automations");
         let back = rect(&rt, "nav-back");
         let fwd = rect(&rt, "nav-forward");
         let div = rect(&rt, "toolbar-history-div");
+        let hub = rect(&rt, "nav-hub");
         let pal = rect(&rt, "palette-toggle");
         let srv = rect(&rt, "nav-server");
-        assert!(sb[0] + sb[2] <= hub[0] + 0.5, "sb={sb:?} hub={hub:?}");
-        assert!(
-            back[0] > auto[0] + auto[2] + 100.0,
-            "arrows sit on the right side across the spacer from Automations: auto={auto:?} back={back:?}"
-        );
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
         assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
         assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
-        assert!(div[0] + div[2] <= pal[0] + 0.5, "div={div:?} pal={pal:?}");
-        assert!(pal[0] + pal[2] <= srv[0] + 0.5, "pal={pal:?} srv={srv:?}");
+        assert!(div[0] + div[2] <= hub[0] + 0.5, "div={div:?} hub={hub:?}");
+        assert!(
+            (hub[0] - hub_empty[0]).abs() <= 0.5,
+            "Hub button does not shift when history changes: was={} now={hub:?}",
+            hub_empty[0]
+        );
         assert!(
             (pal[0] - hub_palette_x).abs() <= 0.5,
             "Commands button does not shift: was={hub_palette_x} now={pal:?}"
@@ -2068,7 +2069,7 @@ mod tests {
             "server button does not shift: was={hub_server_x} now={srv:?}"
         );
 
-        // 2. Threads page: [sidebar] [nav-bar] [| title] ... [← → |] [Diff] [Files] ... [Commands ⌘K] [server ▾].
+        // 2. Threads page: [sidebar] [← → |] [nav-bar] [| title] ... [Diff] [Files] ... [Commands ⌘K] [server ▾].
         rt.update(|s, _| {
             s.nav_history.clear();
             s.nav_index = 0;
@@ -2079,7 +2080,9 @@ mod tests {
         rt.settle_all();
         rt.frame(4.0 / 60.0);
         assert!(has_key(&rt, "sidebar-toggle"));
-        assert!(!has_key(&rt, "nav-back"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(has_key(&rt, "nav-forward"));
+        let hub_x = rect(&rt, "nav-hub")[0];
         let diff_x = rect(&rt, "toolbar-diff")[0];
         let thread_pal_x = rect(&rt, "palette-toggle")[0];
         let thread_srv_x = rect(&rt, "nav-server")[0];
@@ -2092,19 +2095,21 @@ mod tests {
         rt.settle_all();
         rt.frame(6.0 / 60.0);
         let sb = rect(&rt, "sidebar-toggle");
-        let hub = rect(&rt, "nav-hub");
-        let title = rect(&rt, "toolbar-thread-title");
         let back = rect(&rt, "nav-back");
         let fwd = rect(&rt, "nav-forward");
         let div = rect(&rt, "toolbar-history-div");
+        let hub = rect(&rt, "nav-hub");
         let diff = rect(&rt, "toolbar-diff");
         let pal = rect(&rt, "palette-toggle");
         let srv = rect(&rt, "nav-server");
-        assert!(sb[0] + sb[2] <= hub[0] + 0.5, "sb={sb:?} hub={hub:?}");
-        assert!(title[0] + title[2] <= back[0] + 0.5, "title={title:?} back={back:?}");
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
         assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
         assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
-        assert!(div[0] + div[2] <= diff[0] + 0.5, "div={div:?} diff={diff:?}");
+        assert!(div[0] + div[2] <= hub[0] + 0.5, "div={div:?} hub={hub:?}");
+        assert!(
+            (hub[0] - hub_x).abs() <= 0.5,
+            "Hub button does not shift: was={hub_x} now={hub:?}"
+        );
         assert!(
             (diff[0] - diff_x).abs() <= 0.5,
             "Diff button does not shift: was={diff_x} now={diff:?}"
@@ -2118,8 +2123,9 @@ mod tests {
             "server button does not shift: was={thread_srv_x} now={srv:?}"
         );
 
-        // 3. Side rail on Hub and Pull requests: sidebar-toggle stays anchored before the divider
-        //    and page title, and clicking it from Pull requests opens the thread list.
+        // 3. Side rail on Hub and Pull requests: sidebar-toggle and arrows precede the single
+        //    leading divider and page title, and clicking sidebar-toggle from Pull requests opens
+        //    the thread list.
         rt.update(|s, _| {
             let mut spec = s.custom.doc.spec.clone();
             spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
@@ -2130,9 +2136,10 @@ mod tests {
         rt.settle_all();
         rt.frame(8.0 / 60.0);
         assert!(has_key(&rt, "sidebar-toggle"));
-        assert!(has_key(&rt, "toolbar-hub-title"));
-        assert!(has_key(&rt, "toolbar-nav-div"));
         assert!(has_key(&rt, "nav-back"));
+        assert!(!has_key(&rt, "toolbar-history-div"));
+        assert!(has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "toolbar-hub-title"));
         let title_rail = rect(&rt, "toolbar-hub-title");
 
         rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
@@ -2140,11 +2147,15 @@ mod tests {
         rt.settle_all();
         rt.frame(10.0 / 60.0);
         assert!(has_key(&rt, "sidebar-toggle"));
-        assert!(has_key(&rt, "toolbar-hub-title"));
+        assert!(has_key(&rt, "nav-back"));
+        assert!(!has_key(&rt, "toolbar-history-div"));
         assert!(has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "toolbar-hub-title"));
         let sb = rect(&rt, "sidebar-toggle");
+        let back = rect(&rt, "nav-back");
         let title = rect(&rt, "toolbar-hub-title");
-        assert!(sb[0] + sb[2] <= title[0] + 0.5, "sb={sb:?} title={title:?}");
+        assert!(sb[0] + sb[2] <= back[0] + 0.5, "sb={sb:?} back={back:?}");
+        assert!(back[0] + back[2] <= title[0] + 0.5, "back={back:?} title={title:?}");
         assert!(
             (title[0] - title_rail[0]).abs() <= 0.5,
             "side-rail title does not shift across tabs: was={title_rail:?} now={title:?}"

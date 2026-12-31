@@ -5,6 +5,12 @@ rail-shell
     leading
      sidebar-toggle
       icon
+     toolbar-history
+      nav-back
+       icon
+      nav-forward
+       icon
+      toolbar-history-div
      nav-bar
       nav-hub
        nav-hub-badge
@@ -32,11 +38,6 @@ rail-shell
        icon
       inspector-toggle
        icon
-      nav-back
-       icon
-      nav-forward
-       icon
-      toolbar-history-div
       palette-toggle
      nav-server
    hub-status-ribbon
@@ -571,6 +572,8 @@ rail-shell
                  master-stream/*
                   master-band/*
                    master-band-div/*
+                   master-band-mode-feed
+                   master-band-mode-repo
                   master-row/*
                    master-row-hit/*
                     master-row-l1/*
@@ -582,6 +585,7 @@ rail-shell
                       master-row-pr-ready/*
                     master-row-l2/*
                      master-row-takeaway/*
+                   master-row-div/*
               master-home-composer-div
               master-home-composer-wrap
                master-composer-card
