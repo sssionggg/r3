@@ -84,7 +84,6 @@ impl AppState {
     /// Whether the user has this thread in front of them right now.
     fn is_looking_at(&self, thread_id: &str) -> bool {
         self.focused_popout_windows.contains(thread_id)
-            || (self.master_popout_focused && self.is_master_thread(thread_id))
             || (self.window_focused
                 && ((self.on_threads_page()
                     && self.selected_thread.as_deref() == Some(thread_id))

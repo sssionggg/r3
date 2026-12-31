@@ -1637,12 +1637,12 @@ fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.state.master_feed.sheet_stack.is_empty());
 
-    // 2. Popped-out HQ HUD peeking a home-server side chat:
-    // clicking Open thread navigates directly to main chat (no right-panel loop) and clears sheets.
-    let (mut pop_state, _rx_pop) = live();
-    pop_state.environment.environment_id = "env-home".to_owned();
-    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    let parent_id = pop_state.selected_thread.clone().expect("parent");
+    // 2. Opening a home-server side chat owning a secret via `open_secret_owning_thread`
+    // navigates directly to main chat (no right-panel loop) and clears sheets.
+    let (mut home_state, _rx_home) = live();
+    home_state.environment.environment_id = "env-home".to_owned();
+    home_state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    let parent_id = home_state.selected_thread.clone().expect("parent");
     let mut home_side = test_thread("t-home-side-sec", "proj-t3code", "Home side chat");
     home_side.lineage = Some(Box::new(crate::protocol::ThreadLineage {
         parent_thread_id: Some(parent_id),
@@ -1650,34 +1650,21 @@ fn restricted_peek_secret_open_thread_navigates_on_home_and_remote_servers() {
         ..Default::default()
     }));
     home_side.status = "waiting".to_owned();
-    pop_state.threads.push(home_side);
-    pop_state.timelines.insert(
+    home_state.threads.push(home_side);
+    home_state.timelines.insert(
         "t-home-side-sec".to_owned(),
         vec![pending_secret_item("sec-home-1", "HOME_KEY")],
     );
-    pop_state.switch_tab(WorkspaceTab::Master);
-    pop_state.master_peek_thread("env-home".to_owned(), "t-home-side-sec".to_owned());
+    home_state.switch_tab(WorkspaceTab::Master);
+    home_state.master_peek_thread("env-home".to_owned(), "t-home-side-sec".to_owned());
 
-    let mut pop = rune::Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    settle_frames(&mut pop, 2);
-    assert!(
-        pop.find("secret-open-thread/sec-home-1").is_some(),
-        "Detached HQ HUD peek sheet must show restricted Open thread button"
-    );
-    assert!(pop.find("secret-input/sec-home-1").is_none());
-
-    pop.click("secret-open-thread/sec-home-1");
-    settle_frames(&mut pop, 2);
-    assert_eq!(pop.state.environment.environment_id, "env-home");
-    assert_eq!(pop.state.selected_thread.as_deref(), Some("t-home-side-sec"));
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-    assert!(pop.state.master_feed.sheet_stack.is_empty());
+    let mut home_rt = mount_sized(home_state, 1280.0, 860.0);
+    home_rt.update(|s, tx| s.open_secret_owning_thread("env-home", "t-home-side-sec", tx));
+    settle_frames(&mut home_rt, 2);
+    assert_eq!(home_rt.state.environment.environment_id, "env-home");
+    assert_eq!(home_rt.state.selected_thread.as_deref(), Some("t-home-side-sec"));
+    assert_eq!(home_rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(home_rt.state.master_feed.sheet_stack.is_empty());
 }
 
 #[test]
@@ -4253,8 +4240,8 @@ fn hub_expanded_quiet_bundle_left_rows_peek_threads_without_right_button_collisi
 
 #[test]
 fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
-    use super::harness::{command, key_ev};
-    use rune::{Key, KeyEvent, Mods, Runtime};
+    use super::harness::command;
+    use rune::{Key, KeyEvent, Mods};
 
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
@@ -4407,32 +4394,6 @@ fn hub_cmd_n_triggers_new_work_and_preserves_outside_hub_behavior() {
         rt.state.master_feed.composer_mode,
         MasterComposerMode::Master
     ));
-
-    // 5. Detached Hub HUD popout window (`popout:master`): Cmd+N opens the New Work popup inside
-    //    the popout and focuses its input without touching main-window `pending_focus_key`.
-    let (pop_state, _pop_rx) = live();
-    let mut pop = Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    pop.on_key = Some(crate::ui::popout::handle_popout_key);
-    pop.frame(0.0);
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-    pop.key(key_ev(Key::Command('n'), true, false, false));
-    settle_frames(&mut pop, 3);
-    assert!(matches!(
-        pop.state.master_feed.composer_mode,
-        MasterComposerMode::NewWork(_)
-    ));
-    assert!(pop.find("master-launch-popup").is_some());
-    assert!(pop.state.pending_focus_key.is_none());
-    pop.key(KeyEvent::from(Key::Text("p".into())));
-    settle_frames(&mut pop, 2);
-    assert_eq!(pop.state.master_feed.new_work.input.text, "p");
-    assert!(pop.duplicate_keys().is_empty());
 }
 
 #[test]
@@ -5451,10 +5412,9 @@ fn snooze_expiration_hand_raising_and_sidebar_wake_repartition() {
 }
 
 #[test]
-fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
-    use super::harness::{command, key_ev};
+fn hub_cmd_brackets_and_toolbar_track_sheets_and_cross_tab() {
+    use super::harness::command;
     use crate::protocol::ResolvedThreadPr;
-    use rune::{Key, Runtime};
 
     let (mut state, _rx) = live();
     state.environment.environment_id = "env-home".to_owned();
@@ -5799,78 +5759,6 @@ fn hub_cmd_brackets_and_toolbar_track_sheets_cross_tab_and_popout() {
         "Back must skip deleted Hub sheet threads and land on the previous valid sheet"
     );
     assert!(rt.duplicate_keys().is_empty());
-
-    // 5. Detached Hub popout (`popout:master`) tracks its own Cmd+[ / Cmd+] sheet history
-    //    without polluting main window `nav_history`.
-    let (mut pop_state, _pop_rx) = live();
-    pop_state.environment.environment_id = "env-home".to_owned();
-    pop_state.persisted.primary_master_env_id = Some("env-home".to_owned());
-    pop_state
-        .threads
-        .push(test_thread("t-pop-1", "proj-t3code", "Popout sheet 1"));
-    pop_state
-        .threads
-        .push(test_thread("t-pop-2", "proj-t3code", "Popout sheet 2"));
-    pop_state.nav_history.clear();
-    pop_state.nav_index = 0;
-
-    let mut pop = Runtime::new(
-        pop_state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    pop.on_key = Some(crate::ui::popout::handle_popout_key);
-    pop.frame(0.0);
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Chat);
-
-    pop.state
-        .master_peek_thread("env-home".to_owned(), "t-pop-1".to_owned());
-    pop.state
-        .master_peek_thread("env-home".to_owned(), "t-pop-2".to_owned());
-    settle_frames(&mut pop, 2);
-    assert!(
-        pop.state.nav_history.is_empty(),
-        "detached Hub popout sheets must never pollute main window nav_history"
-    );
-    assert!(pop.state.can_navigate_master_popout_back());
-    assert!(!pop.state.can_navigate_master_popout_forward());
-
-    pop.key(key_ev(Key::Command('['), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-1".to_owned(),
-            show_diff: false,
-        }]
-    );
-    pop.key(key_ev(Key::Command('['), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert!(pop.state.master_feed.sheet_stack.is_empty());
-    pop.key(key_ev(Key::Command(']'), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-1".to_owned(),
-            show_diff: false,
-        }]
-    );
-    pop.key(key_ev(Key::Command(']'), true, false, false));
-    settle_frames(&mut pop, 2);
-    assert_eq!(
-        pop.state.current_master_sheet_kinds(),
-        vec![MasterSheetKind::Thread {
-            env_id: "env-home".to_owned(),
-            thread_id: "t-pop-2".to_owned(),
-            show_diff: false,
-        }]
-    );
-    assert!(pop.state.nav_history.is_empty());
 }
 
 #[test]

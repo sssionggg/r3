@@ -917,7 +917,6 @@ impl AppState {
             }
         }
         self.focused_popout_windows.clear();
-        self.close_master_popout();
 
         let label = if self.environment.label.trim().is_empty() {
             env_id.clone()

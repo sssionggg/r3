@@ -1681,7 +1681,6 @@ pub enum PaletteAction {
     StashDraft,
     ToggleVoiceDictation,
     ToggleMasterChatbox,
-    PopOutMasterThread,
     StartFreshMasterThread,
     ToggleSidebar,
     ToggleBoringSidebar,

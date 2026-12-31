@@ -277,12 +277,10 @@ impl AppState {
                 SpeechDestination::CitationEditor
             } else if self.is_master_new_work_active()
                 && (self.master_feed.new_work.input.focused
-                    || self.is_master_new_work_popup_visible(self.master_popout_focused))
+                    || self.is_master_new_work_popup_visible())
             {
                 SpeechDestination::MasterNewWork
-            } else if self.master_popout_focused
-                || (self.is_master_surface_visible() && self.master.input.focused)
-            {
+            } else if self.is_master_surface_visible() && self.master.input.focused {
                 SpeechDestination::MasterComposer
             } else {
                 SpeechDestination::MainComposer
@@ -3891,17 +3889,9 @@ impl AppState {
         if let Some(tid) = self.side_chat_model_picker_thread.take() {
             if tid == super::MASTER_NEW_WORK_MODEL_TARGET {
                 self.master_feed.new_work.input.focused = true;
-                if super::master_thread::in_popout_window(tx) {
-                    tx.focus(super::MASTER_NEW_WORK_INPUT_KEY, false);
-                    return;
-                }
                 self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
             } else if self.is_master_model_picker_target(&tid) {
                 self.master.input.focused = true;
-                if super::master_thread::in_popout_window(tx) {
-                    tx.focus(super::MASTER_POPOUT_INPUT_KEY, false);
-                    return;
-                }
                 if self.is_master_surface_visible() {
                     self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                 }

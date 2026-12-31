@@ -1129,7 +1129,6 @@ pub(super) fn quit_hint(s: &AppState, k: &Kit) -> El {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToastHost {
     Main,
-    MasterPopout,
     ThreadPopout,
 }
 
@@ -1345,7 +1344,6 @@ pub(crate) fn mount_floating_toasts(
     let pr_bar = s.active_pr_view.is_some()
         && match host {
             ToastHost::ThreadPopout => false,
-            ToastHost::MasterPopout => s.master_top_sheet_pr().is_some(),
             ToastHost::Main => match s.active_tab {
                 WorkspaceTab::PullRequests => {
                     s.pr_issues_subtab == 0
@@ -1539,7 +1537,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             main_body.child(right_panel::right_panel_pane(s, selection_anchor.is_some(), &k));
     } else {
         let tab_view = match s.active_tab {
-            WorkspaceTab::Master => master_home::master_home_workspace(s, stage_w, false, &k),
+            WorkspaceTab::Master => master_home::master_home_workspace(s, stage_w, &k),
             WorkspaceTab::Chat | WorkspaceTab::Diff | WorkspaceTab::Files => {
                 timeline::chat_workspace(s, stage_w, selection_anchor.is_some(), &k)
             }
@@ -1739,14 +1737,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     timeline::mount_minimap_hover_card(s, &k, &mut layer);
     timeline::mount_draft_hero_base_popover(s, &k, &mut layer);
     timeline::mount_draft_hero_env_popover(s, &k, &mut layer);
-    master_home::mount_master_pr_picker_popover(s, false, &k, &mut layer);
+    master_home::mount_master_pr_picker_popover(s, &k, &mut layer);
     rail::mount_server_menu(s, &k, &mut layer);
     let solid = custom::kit::solid(&k);
-    master_home::mount_working_popover(s, false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_base_popover(s, false, &solid, &mut layer);
-    master_new_work::mount_master_new_work_env_popover(s, false, &solid, &mut layer);
+    master_home::mount_working_popover(s, &solid, &mut layer);
+    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, &solid, &mut layer);
+    master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), &solid, &mut layer);
+    master_new_work::mount_master_new_work_base_popover(s, &solid, &mut layer);
+    master_new_work::mount_master_new_work_env_popover(s, &solid, &mut layer);
     mount_icon_tooltip(s, &k, &mut layer);
     if let Some(req) = &s.fallback_popup_menu {
         let _ = rune_kit::Menu::from_popup_menu(
@@ -1809,7 +1807,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s.paste_into_page(content.text());
             return;
         }
-        if s.is_master_new_work_popup_visible(false) {
+        if s.is_master_new_work_popup_visible() {
             let env = s.master_new_work_env_id();
             if !s.can_operate_in_env(&env) {
                 return;

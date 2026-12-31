@@ -1059,7 +1059,7 @@ pub(crate) fn plan_button(side: Option<&str>, plan_mode: bool, k: &Kit) -> El {
                         tx.focus(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
                     } else if s.is_master_model_picker_target(id) {
                         s.master.input.focused = true;
-                        tx.focus(s.master_input_key_for(tx), false);
+                        tx.focus(crate::app::MASTER_INPUT_KEY, false);
                     } else {
                         tx.focus(format!("side-chat-input/{id}"), false);
                     }
