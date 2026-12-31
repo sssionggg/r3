@@ -1909,9 +1909,15 @@ impl AppState {
         {
             crate::protocol::reconcile_subagent_items(tl, &subs);
         }
-        self.timelines
+        let has_items = self
+            .timelines
             .get(thread_id)
-            .is_some_and(|tl| !tl.is_empty())
+            .is_some_and(|tl| !tl.is_empty());
+        if has_items {
+            let env_id = self.environment.environment_id.clone();
+            self.record_thread_takeaway_from_env_slice(&env_id, thread_id);
+        }
+        has_items
     }
 
     /// Moves pre-extracted timeline items, run IDs, history pagination, queued runs, active run,
@@ -2047,6 +2053,8 @@ impl AppState {
                 continue;
             }
             if let Some(evict) = self.timeline_lru.remove(idx) {
+                let env_id = self.environment.environment_id.clone();
+                self.record_thread_takeaway_from_env_slice(&env_id, &evict);
                 self.timelines.remove(&evict);
                 self.timeline_run_ids.remove(&evict);
                 self.thread_history.remove(&evict);
@@ -2117,6 +2125,15 @@ impl AppState {
         thread_id: String,
         page: Arc<CachedThreadPage>,
     ) {
+        let env_id = self.environment.environment_id.clone();
+        if !env_id.is_empty() {
+            self.record_thread_takeaway_from_items(
+                &env_id,
+                &thread_id,
+                &page.items,
+                page.shell_hint.as_deref(),
+            );
+        }
         self.cached_thread_page_order.retain(|id| id != &thread_id);
         self.cached_thread_page_order.push_back(thread_id.clone());
         self.cached_thread_pages.insert(thread_id, page);
@@ -2124,6 +2141,16 @@ impl AppState {
             let Some(oldest) = self.cached_thread_page_order.pop_front() else {
                 break;
             };
+            if !env_id.is_empty()
+                && let Some(evicted) = self.cached_thread_pages.get(&oldest).cloned()
+            {
+                self.record_thread_takeaway_from_items(
+                    &env_id,
+                    &oldest,
+                    &evicted.items,
+                    evicted.shell_hint.as_deref(),
+                );
+            }
             self.cached_thread_pages.remove(&oldest);
             if !self.timelines.contains_key(&oldest) {
                 self.thread_sequences.remove(&oldest);
@@ -2254,6 +2281,8 @@ impl AppState {
         self.cached_thread_page_order.clear();
         self.thread_sequences.clear();
         self.in_flight_idle_prefetches.clear();
+        let reset_env = self.environment.environment_id.clone();
+        self.clear_master_prefetches_for_env(&reset_env);
         self.thread_hover_prefetch_pending = None;
         self.thread_hover_prefetch_at = None;
         self.initial_inbox_prewarmed_env = None;
@@ -2662,6 +2691,11 @@ impl AppState {
         self.scoped_diff_order
             .retain(|scope| self.scoped_diffs.contains_key(scope));
 
+        // Preserve lightweight Hub takeaways before sweeping heavy timelines and cached pages,
+        // and clear `preview_prefetched` so rows lacking a cached takeaway can re-prefetch cleanly.
+        self.snapshot_focus_takeaways_before_clear();
+        self.master_feed.clear_all_preview_prefetched();
+
         // Drop all unpinned hydrated timelines, closed item details, and in-memory cached thread pages (still on disk).
         self.prune_timelines_to_cap(0);
         self.item_details.prune_closed(0, 0);
@@ -3060,6 +3094,12 @@ impl AppState {
                 .get(&tid)
                 .is_none_or(|cur| page.snapshot_sequence > cur.snapshot_sequence);
             if should_insert {
+                self.record_thread_takeaway_from_items(
+                    expected_env_id,
+                    &tid,
+                    &page.items,
+                    page.shell_hint.as_deref(),
+                );
                 self.store_cached_thread_page(tid, page);
             }
         }

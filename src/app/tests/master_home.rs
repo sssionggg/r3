@@ -8687,3 +8687,423 @@ fn hub_pooled_server_new_work_preserves_running_status_across_pre_turn_idle_upda
     assert_eq!(after_done.status, "completed");
     assert!(!rt.state.is_thread_running_for_hq("env-remote", after_done));
 }
+
+#[test]
+fn hub_row_descriptions_survive_memory_warning_lru_eviction_and_reconnect() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.environment.capabilities.thread_visited_tracking = Some(true);
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_520_000_000i64;
+    // 1. Seed 26 unread finished threads (exceeding BOTH the old 6-row cap and the 24-page LRU),
+    //    plus 1 Read row, 1 still-running Launched row, and 1 reconciled row not in `entries`.
+    for i in 0..26usize {
+        let tid = format!("t-unread-{i:02}");
+        let mut thr = test_thread(&tid, "proj-t3code", &format!("Task {i:02}"));
+        thr.latest_run_id = Some(format!("run-{i:02}").into());
+        thr.latest_run_completed_at = Some("2026-12-30T19:00:00Z".into());
+        thr.updated_at = "2026-12-30T19:00:00Z".to_owned();
+        if i == 25 {
+            // Visited before the latest completion so `reconcile_thread` surfaces it even with no
+            // journal entry in `master_feed.entries`.
+            thr.last_visited_at = Some("2026-12-30T18:50:00Z".into());
+        }
+        state.threads.push(thr);
+        if i < 25 {
+            state.master_feed.entries.push(MasterFeedEntry {
+                id: format!("ev-u-{i:02}"),
+                env_id: "env-home".to_owned(),
+                thread_id: tid,
+                kind: MasterFeedKind::Finished {
+                    run_id: Some(format!("run-{i:02}")),
+                    count: 1,
+                    group_id: None,
+                    group_name: None,
+                },
+                happened_ms: now_ms - (26 - i as i64) * 10_000,
+                after_master_msg_id: None,
+                disclosed_to_master: false,
+                superseded: false,
+                dismissed: false,
+            });
+        }
+        // `t-unread-25` has NO journal entry and surfaces solely via `reconcile_thread`.
+    }
+
+    let mut read_thr = test_thread("t-read-skip", "proj-t3code", "Already read");
+    read_thr.latest_run_id = Some("run-read".into());
+    read_thr.latest_run_completed_at = Some("2026-12-30T18:50:00Z".into());
+    read_thr.last_visited_at = Some("2026-12-30T18:55:00Z".into());
+    state.threads.push(read_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-read-skip".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-read-skip".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-read".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 5_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    let mut running_thr = test_thread("t-running-skip", "proj-t3code", "Still working");
+    running_thr.status = "running".to_owned();
+    running_thr.active_run_id = Some("run-active".into());
+    running_thr.latest_run_id = Some("run-active".into());
+    running_thr.latest_run_started_at = Some("2026-12-30T19:01:00Z".into());
+    state.threads.push(running_thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-running-skip".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-running-skip".to_owned(),
+        kind: MasterFeedKind::Launched {
+            run_id: Some("run-active".to_owned()),
+            batch_id: None,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 1_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    while rx.try_recv().is_ok() {}
+    state.prefetch_recent_master_previews();
+
+    // Collect every queued + in-flight preview by delivering each `PrefetchThreadSnapshot` as it drains.
+    let mut fetched: Vec<String> = Vec::new();
+    let mut seq = 10u64;
+    loop {
+        let mut batch = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+                batch.push(tid);
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for tid in batch {
+            fetched.push(tid.clone());
+            seq += 1;
+            let page = Arc::new(CachedThreadPage {
+                snapshot_sequence: seq,
+                items: vec![TimelineItem::AssistantMessage {
+                    id: format!("m-{tid}"),
+                    message_id: format!("m-{tid}"),
+                    text: format!("Completed summary for {tid} cleanly."),
+                    streaming: false,
+                    timestamp: "2026-12-30T19:00:00Z".to_owned(),
+                    meta: None,
+                }],
+                ..CachedThreadPage::default()
+            });
+            state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+                environment_id: "env-home".to_owned(),
+                thread_id: tid,
+                page,
+            });
+        }
+    }
+
+    assert_eq!(
+        fetched.len(),
+        26,
+        "all 26 unread rows (including reconciled rows past the old 6-row cap) must prefetch"
+    );
+    assert!(
+        fetched.contains(&"t-unread-25".to_owned()),
+        "reconciled row not in master_feed.entries must still prefetch"
+    );
+    assert!(
+        !fetched.contains(&"t-read-skip".to_owned()),
+        "1-line Read rows must not consume preview prefetch slots"
+    );
+    assert!(
+        !fetched.contains(&"t-running-skip".to_owned()),
+        "running Launched rows must not prefetch or poison preview_prefetched before completion"
+    );
+    // 26 pages stored -> LRU cap of 24 evicted the oldest 2 from `cached_thread_pages`.
+    assert_eq!(state.cached_thread_pages.len(), 24);
+    assert!(
+        !state.cached_thread_pages.contains_key(&fetched[0]),
+        "oldest cached page must be LRU-evicted past 24"
+    );
+    // Yet its takeaway MUST still be preserved in `takeaway_cache`!
+    assert_eq!(
+        state
+            .master_feed
+            .cached_takeaway("env-home", &fetched[0])
+            .and_then(|c| c.assistant.as_deref()),
+        Some(format!("Completed summary for {} cleanly.", fetched[0]).as_str()),
+        "LRU-evicted thread must retain its lightweight Hub description"
+    );
+
+    // 2. Render Hub, then fire a macOS low-memory warning (`handle_memory_warning`).
+    let mut rt = sized(state, 1200.0, 900.0);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "newest row description must render before memory warning"
+    );
+    let mut tx = rune::Tx::default();
+    let _ = rt.state.handle_memory_warning(&mut tx);
+    assert!(rt.state.cached_thread_pages.is_empty());
+    assert!(!rt.state.timelines.contains_key("t-unread-25"));
+    settle_frames(&mut rt, 1);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "Hub row descriptions must NOT disappear after handle_memory_warning"
+    );
+
+    // 3. Simulate disconnect + same-env reconnect: cached takeaways stay visible with zero redundant
+    //    prefetches for unchanged runs, while a thread that had no takeaway yet can prefetch now.
+    let mut missing_thr = test_thread("t-after-reconnect", "proj-t3code", "Needs fetch after drop");
+    missing_thr.latest_run_id = Some("run-drop".into());
+    missing_thr.latest_run_completed_at = Some("2026-12-30T19:02:00Z".into());
+    rt.state.threads.push(missing_thr);
+    rt.state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-after-reconnect".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-after-reconnect".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-drop".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 500,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+    while rx.try_recv().is_ok() {}
+    // Queue preview, then drop socket before it finishes.
+    rt.state.prefetch_recent_master_previews();
+    let mut dropped_cmds = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+            dropped_cmds.push(tid);
+        }
+    }
+    assert_eq!(dropped_cmds, vec!["t-after-reconnect".to_owned()]);
+    rt.state.apply_event(ClientEvent::WsStatus(false));
+    rt.state.apply_event(ClientEvent::WsStatus(true));
+    let mut retried_after_reconnect = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        if let ClientCommand::PrefetchThreadSnapshot(tid) = cmd {
+            retried_after_reconnect.push(tid);
+        }
+    }
+    assert_eq!(
+        retried_after_reconnect,
+        vec!["t-after-reconnect".to_owned()],
+        "WsStatus reconnect must re-prefetch interrupted previews without re-fetching cached ones"
+    );
+    settle_frames(&mut rt, 1);
+    assert!(
+        shows_text(&rt, "Completed summary for t-unread-25 cleanly."),
+        "cached descriptions must survive disconnect/reconnect intact"
+    );
+}
+
+#[test]
+fn hub_preview_prefetch_recovers_from_failure_running_snapshot_and_stale_offscreen_timeline() {
+    let (mut state, rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.threads.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let now_ms = 1_798_520_000_000i64;
+    let mut thr = test_thread("t-recover", "proj-t3code", "Recovering task");
+    thr.latest_run_id = Some("run-1".into());
+    thr.latest_run_completed_at = Some("2026-12-30T19:00:00Z".into());
+    state.threads.push(thr);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "ev-rec-1".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 60_000,
+        after_master_msg_id: None,
+        disclosed_to_master: false,
+        superseded: false,
+        dismissed: false,
+    });
+
+    // 1. Thread was previously peeked while running, leaving a `[UserMessage]`-only off-screen
+    //    `timelines` entry at sequence 10 with no assistant reply yet.
+    state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-1".to_owned(),
+            message_id: "u-1".to_owned(),
+            text: "Please check build".to_owned(),
+            attachments: Vec::new(),
+            timestamp: "2026-12-30T18:59:00Z".to_owned(),
+            automation: None,
+        }],
+    );
+    state.thread_sequences.insert("t-recover".to_owned(), 10);
+
+    // Must STILL prefetch because `[UserMessage]` alone has no assistant takeaway!
+    while rx.try_recv().is_ok() {}
+    state.prefetch_recent_master_previews();
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "non-empty UserMessage-only timeline must not block preview prefetch"
+    );
+
+    // 2. First prefetch fails transiently -> must retry instead of poisoning `preview_prefetched`.
+    state.apply_event(ClientEvent::ThreadPrefetchFailed("t-recover".to_owned()));
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "failed non-waiting Hub preview prefetch must retry"
+    );
+
+    // 3. Retry succeeds with sequence 15 (> 10) -> must replace stale off-screen `timelines` entry
+    //    and populate the Hub row takeaway immediately.
+    let mut run_ids_1 = HashMap::new();
+    run_ids_1.insert("a-1".to_owned(), "run-1".to_owned());
+    state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 15,
+            items: vec![
+                TimelineItem::UserMessage {
+                    id: "u-1".to_owned(),
+                    message_id: "u-1".to_owned(),
+                    text: "Please check build".to_owned(),
+                    attachments: Vec::new(),
+                    timestamp: "2026-12-30T18:59:00Z".to_owned(),
+                    automation: None,
+                },
+                TimelineItem::AssistantMessage {
+                    id: "a-1".to_owned(),
+                    message_id: "a-1".to_owned(),
+                    text: "Run 1 build is green.".to_owned(),
+                    streaming: false,
+                    timestamp: "2026-12-30T19:00:00Z".to_owned(),
+                    meta: None,
+                },
+            ],
+            run_ids: run_ids_1,
+            ..CachedThreadPage::default()
+        }),
+    });
+    assert_eq!(
+        state.thread_sequences.get("t-recover"),
+        Some(&10),
+        "hydrated off-screen timeline cursor must stay at 10 for gap-free incremental resume"
+    );
+    let mut rt = sized(state, 1200.0, 800.0);
+    assert!(shows_text(&rt, "Run 1 build is green."));
+
+    // 4. Hydrate run-1 into `timelines`, then finish a coalesced 2nd run (`run-2`) off-screen:
+    //    must prefetch `run-2` and display the new run's takeaway instead of stale `run-1`.
+    rt.state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-1".to_owned(),
+            message_id: "a-1".to_owned(),
+            text: "Run 1 build is green.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T19:00:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    rt.state.timeline_run_ids.insert(
+        "t-recover".to_owned(),
+        HashMap::from([("a-1".to_owned(), "run-1".to_owned())]),
+    );
+    if let Some(t) = rt.state.threads.iter_mut().find(|t| t.id == "t-recover") {
+        t.latest_run_id = Some("run-2".into());
+        t.latest_run_completed_at = Some("2026-12-30T19:05:00Z".into());
+    }
+    while rx.try_recv().is_ok() {}
+    rt.state.record_master_work_news(
+        &crate::app::work_news::EnvThreadKey::new("env-home", "t-recover"),
+        crate::app::work_news::Why::Finished,
+    );
+    assert!(
+        matches!(
+            rx.try_recv().ok(),
+            Some(ClientCommand::PrefetchThreadSnapshot(ref id)) if id == "t-recover"
+        ),
+        "coalesced repeat finish must prefetch the new run's takeaway"
+    );
+
+    let mut run_ids_2 = HashMap::new();
+    run_ids_2.insert("a-2".to_owned(), "run-2".to_owned());
+    rt.state.apply_event(ClientEvent::IdleThreadSnapshotCached {
+        environment_id: "env-home".to_owned(),
+        thread_id: "t-recover".to_owned(),
+        page: Arc::new(CachedThreadPage {
+            snapshot_sequence: 22,
+            items: vec![TimelineItem::AssistantMessage {
+                id: "a-2".to_owned(),
+                message_id: "a-2".to_owned(),
+                text: "Run 2 deployed cleanly.".to_owned(),
+                streaming: false,
+                timestamp: "2026-12-30T19:05:00Z".to_owned(),
+                meta: None,
+            }],
+            run_ids: run_ids_2,
+            ..CachedThreadPage::default()
+        }),
+    });
+    settle_frames(&mut rt, 1);
+    assert!(shows_text(&rt, "Run 2 deployed cleanly."));
+    assert!(!shows_text(&rt, "Run 1 build is green."));
+
+    // 5. Rolling back the run clears the stale cached takeaway so deleted replies never linger.
+    rt.state.timelines.insert(
+        "t-recover".to_owned(),
+        vec![TimelineItem::AssistantMessage {
+            id: "a-2".to_owned(),
+            message_id: "a-2".to_owned(),
+            text: "Run 2 deployed cleanly.".to_owned(),
+            streaming: false,
+            timestamp: "2026-12-30T19:05:00Z".to_owned(),
+            meta: None,
+        }],
+    );
+    rt.state.timeline_run_ids.insert(
+        "t-recover".to_owned(),
+        HashMap::from([("a-2".to_owned(), "run-2".to_owned())]),
+    );
+    rt.state.apply_event(ClientEvent::ThreadRunRemoved {
+        thread_id: "t-recover".to_owned(),
+        run_id: "run-2".to_owned(),
+        user_message_id: None,
+    });
+    assert!(
+        rt.state
+            .master_feed
+            .cached_takeaway("env-home", "t-recover")
+            .is_none(),
+        "rollback must remove stale cached takeaway"
+    );
+}

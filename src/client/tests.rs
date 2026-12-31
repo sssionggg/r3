@@ -3268,3 +3268,175 @@ fn attachment_upload_retries_dropped_and_5xx_connections_and_redacts_upload_toke
     assert!(!err.contains("secretUploadSig"), "signed upload signature leaked: {err}");
     let _ = server_400.join();
 }
+
+#[test]
+fn direct_preview_prefetch_is_not_starved_by_idle_batch_prewarm() {
+    let env_id = "env-prefetch-iso";
+    let env_json = Arc::new(mock_environment_json(env_id, "Prefetch Host", "0.3.0", None));
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(gate_rx));
+    let batch_started = Arc::new(AtomicBool::new(false));
+
+    // Concurrent HTTP/WS listener so `idle-0` can stay blocked while `hub-1..4` are served in
+    // parallel, verifying `PrefetchThreadSnapshot` is not starved by `PrefetchIdleThreadSnapshots`.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind concurrent prefetch test server");
+    let port = listener.local_addr().unwrap().port();
+    let _server = {
+        let env_json = Arc::clone(&env_json);
+        let gate_rx = Arc::clone(&gate_rx);
+        let batch_started = Arc::clone(&batch_started);
+        thread::spawn(move || {
+            for _ in 0..32 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let env_json = Arc::clone(&env_json);
+                let gate_rx = Arc::clone(&gate_rx);
+                let batch_started = Arc::clone(&batch_started);
+                thread::spawn(move || {
+                    let Some(req) = MockHttpRequest::read(&mut stream) else {
+                        return;
+                    };
+                    if req.is_ws_upgrade() {
+                        let mut ws = req.accept_ws(stream);
+                        while let Some(msg) = ws.next_json() {
+                            let rid = msg["id"].as_str().unwrap_or("").to_owned();
+                            match msg["tag"].as_str().unwrap_or("") {
+                                "server.getConfig" => ws.try_exit_ok(&rid, json!({ "providers": [] })),
+                                "orchestration.subscribeShell"
+                                | "orchestration.subscribeThread" => {
+                                    ws.chunk(&rid, json!([]));
+                                }
+                                _ => ws.try_exit_ok(&rid, json!({})),
+                            }
+                        }
+                        return;
+                    }
+                    match req.path.as_str() {
+                        path if path.starts_with("/api/orchestration/shell") => respond_ok(
+                            &mut stream,
+                            &json!({
+                                "snapshotSequence": 1,
+                                "projects": [mock_project_json("p-1", "r3", "/repo/r3", "2026-12-31T00:00:00Z")],
+                                "threads": [],
+                                "archivedThreads": []
+                            }),
+                        ),
+                        path if path.starts_with("/api/orchestration/threads/")
+                            && path.contains("/bounded") =>
+                        {
+                            let tid = path
+                                .strip_prefix("/api/orchestration/threads/")
+                                .and_then(|rest| rest.split('/').next())
+                                .unwrap_or("unknown")
+                                .to_owned();
+                            if tid == "idle-0" {
+                                batch_started.store(true, Ordering::SeqCst);
+                                let _ = gate_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(5));
+                            }
+                            respond_ok(
+                                &mut stream,
+                                &json!({
+                                    "snapshotSequence": 5,
+                                    "historyCursor": null,
+                                    "hasMoreHistory": false,
+                                    "projection": {
+                                        "messages": [],
+                                        "visibleTurnItems": [{
+                                            "sourceItemId": format!("asst-{tid}"),
+                                            "item": {
+                                                "id": format!("asst-{tid}"),
+                                                "type": "assistant_message",
+                                                "status": "completed",
+                                                "messageId": format!("msg-{tid}"),
+                                                "text": format!("Takeaway for {tid}"),
+                                                "updatedAt": "2026-12-31T01:00:00Z"
+                                            }
+                                        }]
+                                    }
+                                }),
+                            );
+                        }
+                        path => respond_standard_bootstrap(&mut stream, path, &env_json, "ticket-iso", 1),
+                    }
+                });
+            }
+        })
+    };
+
+    let bridge = ServerBridge::spawn();
+    bridge.send(ClientCommand::Connect(ConnectConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        credential: "tok-iso".to_owned(),
+        auth_mode: AuthMode::BearerToken,
+        expected_environment_id: Some(env_id.to_owned()),
+        require_https: false,
+    }));
+
+    let mut connected = false;
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            if matches!(ev, ClientEvent::ShellLoaded(_)) {
+                connected = true;
+            }
+        }
+        connected
+    });
+    assert!(connected, "mock server must connect and deliver shell");
+
+    // 1. Start a 5-thread idle prewarm batch (holds 5 entries in `in_flight_thread_http.all` while
+    //    `idle-0` blocks on `gate_rx`), exceeding the old shared 4-slot cap.
+    bridge.send(ClientCommand::PrefetchIdleThreadSnapshots(vec![
+        "idle-0".to_owned(),
+        "idle-1".to_owned(),
+        "idle-2".to_owned(),
+        "idle-3".to_owned(),
+        "idle-4".to_owned(),
+    ]));
+    let wait_start = Instant::now();
+    while !batch_started.load(Ordering::SeqCst) && wait_start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(batch_started.load(Ordering::SeqCst), "idle batch must be actively in flight");
+
+    // 2. Simultaneously dispatch 4 direct Hub preview prefetches — NONE may be rejected with
+    //    `ThreadPrefetchFailed`, and all 4 must complete even while `idle-0` is still blocked!
+    let direct_ids = ["hub-1", "hub-2", "hub-3", "hub-4"];
+    for tid in direct_ids {
+        bridge.send(ClientCommand::PrefetchThreadSnapshot(tid.to_owned()));
+    }
+
+    let mut cached_direct: HashSet<String> = HashSet::new();
+    let mut failed_direct: Vec<String> = Vec::new();
+    poll_bridge_until(&bridge, Duration::from_secs(5), Duration::from_millis(10), |evs| {
+        for ev in evs {
+            match ev {
+                ClientEvent::IdleThreadSnapshotCached { thread_id, .. }
+                    if direct_ids.contains(&thread_id.as_str()) =>
+                {
+                    cached_direct.insert(thread_id);
+                }
+                ClientEvent::ThreadPrefetchFailed(tid) if direct_ids.contains(&tid.as_str()) => {
+                    failed_direct.push(tid);
+                }
+                _ => {}
+            }
+        }
+        cached_direct.len() == direct_ids.len() || !failed_direct.is_empty()
+    });
+    let _ = gate_tx.send(());
+
+    assert!(
+        failed_direct.is_empty(),
+        "direct Hub preview prefetches must not be rejected while idle batch prewarm is active: {failed_direct:?}"
+    );
+    assert_eq!(
+        cached_direct.len(),
+        direct_ids.len(),
+        "all 4 direct Hub preview prefetches must complete while idle batch is blocked"
+    );
+    drop(bridge);
+}

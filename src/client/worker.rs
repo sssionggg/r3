@@ -124,15 +124,67 @@ impl PendingConnectRetryState {
     }
 }
 
+/// Tracks active HTTP `/bounded` thread fetches so we deduplicate concurrent requests for the
+/// same thread while keeping direct single-thread prefetches (`PrefetchThreadSnapshot`) isolated
+/// from serial idle-batch prewarming (`PrefetchIdleThreadSnapshots`).
+#[derive(Default)]
+struct InFlightThreadHttp {
+    all: HashSet<String>,
+    direct: HashSet<String>,
+}
+
+impl InFlightThreadHttp {
+    fn contains(&self, thread_id: &str) -> bool {
+        self.all.contains(thread_id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    fn direct_len(&self) -> usize {
+        self.direct.len()
+    }
+
+    fn insert_batch(&mut self, thread_id: String) -> bool {
+        self.all.insert(thread_id)
+    }
+
+    fn insert_direct(&mut self, thread_id: String) -> bool {
+        if self.all.insert(thread_id.clone()) {
+            self.direct.insert(thread_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, thread_id: &str) {
+        self.all.remove(thread_id);
+        self.direct.remove(thread_id);
+    }
+
+    fn clear(&mut self) {
+        self.all.clear();
+        self.direct.clear();
+    }
+}
+
 fn spawn_bounded_thread_http_fetch(
     session_gen: u64,
     session: &Session,
     thread_id: String,
-    in_flight: &mut HashSet<String>,
+    in_flight: &mut InFlightThreadHttp,
+    is_direct_prefetch: bool,
     internal_tx: &mpsc::Sender<WorkerInternal>,
     wake_tx: &SocketWakeSender,
 ) {
-    if !in_flight.insert(thread_id.clone()) {
+    let inserted = if is_direct_prefetch {
+        in_flight.insert_direct(thread_id.clone())
+    } else {
+        in_flight.insert_batch(thread_id.clone())
+    };
+    if !inserted {
         return;
     }
     let agent = session.agent.clone();
@@ -166,7 +218,7 @@ fn close_session(session: &mut Option<Session>) {
 
 fn reset_active_connection(
     session_gen: &mut u64,
-    in_flight_thread_http: &mut HashSet<String>,
+    in_flight_thread_http: &mut InFlightThreadHttp,
     pending_connect_retry: &mut Option<PendingConnectRetryState>,
     active_ssh_target: &mut Option<SshTunnelTarget>,
     ssh_manager: &mut SshTunnelManager,
@@ -719,7 +771,7 @@ pub(super) fn worker_loop(
     let mut session: Option<Session> = None;
     let mut session_gen: u64 = 0;
     let mut probe_gen: u64 = 0;
-    let mut in_flight_thread_http: HashSet<String> = HashSet::new();
+    let mut in_flight_thread_http = InFlightThreadHttp::default();
     let (internal_tx, internal_rx) = mpsc::channel::<WorkerInternal>();
     let mut local_server: Option<ManagedLocalServer> = None;
     let mut ssh_manager = SshTunnelManager::new();
@@ -1416,7 +1468,7 @@ pub(super) fn worker_loop(
                     {
                         let mut to_fetch = Vec::new();
                         for tid in thread_ids {
-                            if to_fetch.len() < 8 && in_flight_thread_http.insert(tid.clone()) {
+                            if to_fetch.len() < 8 && in_flight_thread_http.insert_batch(tid.clone()) {
                                 to_fetch.push(tid);
                             } else if !in_flight_thread_http.contains(&tid) {
                                 sink.emit(ClientEvent::ThreadPrefetchFailed(tid));
@@ -1455,17 +1507,18 @@ pub(super) fn worker_loop(
                     }
                 }
                 ClientCommand::PrefetchThreadSnapshot(thread_id) => {
-                    const MAX_IN_FLIGHT_HOVER_PREFETCHES: usize = 4;
+                    const MAX_IN_FLIGHT_HOVER_PREFETCHES: usize = 6;
                     if in_flight_thread_http.contains(&thread_id) {
                         // Already fetching this thread; let that completion notify the UI.
                     } else if let Some(s) = session.as_ref()
-                        && in_flight_thread_http.len() < MAX_IN_FLIGHT_HOVER_PREFETCHES
+                        && in_flight_thread_http.direct_len() < MAX_IN_FLIGHT_HOVER_PREFETCHES
                     {
                         spawn_bounded_thread_http_fetch(
                             session_gen,
                             s,
                             thread_id,
                             &mut in_flight_thread_http,
+                            true,
                             &internal_tx,
                             &wake_tx,
                         );
@@ -1486,6 +1539,7 @@ pub(super) fn worker_loop(
                             s,
                             thread_id,
                             &mut in_flight_thread_http,
+                            false,
                             &internal_tx,
                             &wake_tx,
                         );
@@ -1689,6 +1743,7 @@ pub(super) fn worker_loop(
                                 s,
                                 thread_id,
                                 &mut in_flight_thread_http,
+                                false,
                                 &internal_tx,
                                 &wake_tx,
                             );

@@ -1353,6 +1353,9 @@ impl AppState {
                         }
                     }
                     self.subscribe_missing_visible_timelines(false);
+                    if self.is_master_page_active() {
+                        self.prefetch_recent_master_previews();
+                    }
                     self.prefetch_open_threads_media();
                     self.ensure_active_workspace_snapshot(false);
                 }
@@ -1688,11 +1691,11 @@ impl AppState {
                 } else {
                     environment_id.clone()
                 };
-                self.finish_master_waiting_prefetch(&finished_env, &thread_id);
                 if !self.connection.is_live()
                     || (!environment_id.is_empty()
                         && self.environment.environment_id != environment_id)
                 {
+                    self.finish_master_waiting_prefetch(&finished_env, &thread_id);
                     return;
                 }
                 let hub_scan_items = page
@@ -1745,6 +1748,12 @@ impl AppState {
                                 page.shell_hint.as_deref().cloned(),
                                 page.subagents.clone(),
                             );
+                            self.record_thread_takeaway_from_items(
+                                &finished_env,
+                                &thread_id,
+                                &page.items,
+                                page.shell_hint.as_deref(),
+                            );
                         }
                     } else {
                         self.upsert_projection_meta(
@@ -1783,9 +1792,27 @@ impl AppState {
                                 .entry(thread_id.clone())
                                 .and_modify(|cur| *cur = (*cur).max(seq))
                                 .or_insert(seq);
+                        } else {
+                            // Keep hydrated off-screen `timelines` and its `thread_sequences`
+                            // cursor intact for gap-free incremental resume, while still caching
+                            // the newer run's lightweight Hub takeaway.
+                            self.record_thread_takeaway_from_items(
+                                &finished_env,
+                                &thread_id,
+                                &page.items,
+                                page.shell_hint.as_deref(),
+                            );
                         }
                     }
+                } else {
+                    self.record_thread_takeaway_from_items(
+                        &finished_env,
+                        &thread_id,
+                        &page.items,
+                        page.shell_hint.as_deref(),
+                    );
                 }
+                self.finish_master_waiting_prefetch(&finished_env, &thread_id);
                 if let Some(scan_items) = hub_scan_items {
                     let _ = self.scan_thread_hub_events_in_slice(
                         &finished_env,
@@ -2125,6 +2152,8 @@ impl AppState {
                 self.terminals.forget_thread(&thread_id);
                 self.custom.forget_thread(&thread_id);
                 self.prune_answer_drafts(&thread_id);
+                let env_id = self.environment.environment_id.clone();
+                self.master_feed.forget_thread(&env_id, &thread_id);
                 self.runtime_requests
                     .sending
                     .retain(|key, _| key.thread_id != thread_id);
@@ -2919,6 +2948,11 @@ impl AppState {
                         ..
                     } if crate::hub_events::mentions_hub_event(text)
                 );
+                let updates_takeaway = matches!(
+                    &item,
+                    TimelineItem::AssistantMessage { streaming: false, .. }
+                        | TimelineItem::ProposedPlan { streaming: false, .. }
+                );
                 let item_id_for_media = may_have_media.then(|| item.id().to_owned());
                 upsert_by(items, item, |a, b| a.id() == b.id());
                 if question || user_msg {
@@ -2953,6 +2987,10 @@ impl AppState {
                 {
                     self.prefetch_media_in_range(&thread_id, idx..idx + 1);
                 }
+                if updates_takeaway {
+                    let env_id = self.environment.environment_id.clone();
+                    self.record_thread_takeaway_from_env_slice(&env_id, &thread_id);
+                }
                 if may_have_hub_event {
                     let env_id = self.environment.environment_id.clone();
                     let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, true);
@@ -2984,6 +3022,8 @@ impl AppState {
                 if let Some(map) = self.timeline_run_ids.get_mut(&thread_id) {
                     map.remove(&item_id);
                 }
+                let env_id = self.environment.environment_id.clone();
+                self.refresh_thread_takeaway_after_mutation(&env_id, &thread_id);
                 self.prune_answer_drafts(&thread_id);
             }
             ClientEvent::ThreadRunRemoved {
@@ -3018,6 +3058,8 @@ impl AppState {
                         map.remove(&id);
                     }
                 }
+                let env_id = self.environment.environment_id.clone();
+                self.refresh_thread_takeaway_after_mutation(&env_id, &thread_id);
             }
             ClientEvent::ThreadMessageTextUpdated {
                 thread_id,
@@ -3140,9 +3182,12 @@ impl AppState {
                 {
                     self.prefetch_media_in_range(&thread_id, idx..idx + 1);
                 }
-                if done && target == "message" {
+                if done && (target == "message" || target == "plan") {
                     let env_id = self.environment.environment_id.clone();
-                    let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, true);
+                    self.record_thread_takeaway_from_env_slice(&env_id, &thread_id);
+                    if target == "message" {
+                        let _ = self.scan_thread_hub_events_in_env(&env_id, &thread_id, true);
+                    }
                 }
             }
             ClientEvent::CommandOutputArrived { item_id, frame } => {
