@@ -6548,8 +6548,8 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     let probe_points: [(&str, f32, f32); 8] = [
         ("top padding", hit[0] + 40.0, hit[1] + 2.0),
         ("bottom padding", hit[0] + 40.0, hit[1] + hit[3] - 2.0),
-        ("left stripe", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
-        ("unread dot gutter", l1[0] + 4.0, l1[1] + l1[3] * 0.5),
+        ("left padding", hit[0] + 1.5, hit[1] + hit[3] * 0.5),
+        ("unread dot gutter", l1[0] + 3.0, l1[1] + l1[3] * 0.5),
         (
             "gap between title span and action dock",
             (peek_l1[0] + peek_l1[2] + dock[0]) * 0.5,
@@ -6593,7 +6593,7 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         settle_frames(&mut rt, 30);
     }
 
-    // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left stripe,
+    // Also verify a 1-line Read + Running row is clickable in its top/bottom padding, left edge,
     // Running badge, and age text on the right.
     let read_hit = rect_of(&rt, "master-row-hit/env-home/t-read");
     let read_meta = rect_of(&rt, "master-row-meta/env-home/t-read");
@@ -6605,7 +6605,7 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
             read_hit[1] + read_hit[3] - 1.5,
         ),
         (
-            "1-line left stripe",
+            "1-line left edge",
             read_hit[0] + 1.5,
             read_hit[1] + read_hit[3] * 0.5,
         ),
@@ -9055,7 +9055,7 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
     assert!(rt.find(&format!("master-custom-takeaway/{ev_unread_id}")).is_some());
     assert!(rt.find(&format!("master-custom-takeaway/{ev_read_id}")).is_none());
 
-    // Uniform 22x22 glyphs, 10px dot gutters, 38px row heights, and identical 13px title height across all rows.
+    // Uniform 22x22 glyphs, 6px dot gutters (no duplicate left stripe), 32px row heights, and identical 13px title height across all rows.
     let glyph_keys = [
         "master-row-glyph/env-home/t-decide".to_owned(),
         "master-row-glyph/env-home/t-unread".to_owned(),
@@ -9108,15 +9108,17 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
             first_glyph[0]
         );
         let dot_rect = info(&rt, &dot_keys[idx]).rect;
-        assert!(
-            (dot_rect[0] - first_dot[0]).abs() < 0.1 && (dot_rect[2] - 10.0).abs() < 0.1,
-            "dot gutter {} should be 10px wide and aligned: {dot_rect:?}",
-            dot_keys[idx]
-        );
         let hit_rect = info(&rt, &hit_keys[idx]).rect;
         assert!(
-            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 38.0).abs() < 0.5,
-            "row {} should stay uniform 38px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
+            (dot_rect[0] - first_dot[0]).abs() < 0.1
+                && (dot_rect[2] - 6.0).abs() < 0.1
+                && ((dot_rect[0] - hit_rect[0]) - 6.0).abs() < 0.1,
+            "dot gutter {} should be 6px wide, 6px from left edge, and aligned: dot={dot_rect:?} hit={hit_rect:?}",
+            dot_keys[idx]
+        );
+        assert!(
+            (hit_rect[3] - first_hit[3]).abs() < 0.1 && (hit_rect[3] - 32.0).abs() < 0.5,
+            "row {} should stay uniform 32px across Read/Unread/Decide: {hit_rect:?} vs {first_hit:?}",
             hit_keys[idx]
         );
         let title_rect = info(&rt, &title_keys[idx]).rect;

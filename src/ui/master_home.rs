@@ -48,17 +48,18 @@ use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT,
     ICON_ALERT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_PR, ICON_SHIELD, ICON_SPARK,
     SCROLL_FADE, TabStop as _, centered_status, elevate_overlay, h_hairline, icon_tooltip, icon_tile, is_dark,
-    loading_spinner, pressable, provider_badge_mark, scroll_pane, small_button, status_dot, v_hairline,
+    loading_spinner, pressable, provider_badge_mark, scroll_pane, selection_fill, small_button,
+    status_dot, v_hairline,
 };
 use crate::ui::timeline;
 
 const STREAM_MAX_W: f32 = 840.0;
-const ROW_DOT_GUTTER_W: f32 = 10.0;
+const ROW_DOT_GUTTER_W: f32 = 6.0;
 const ROW_LEAD_GUTTER_W: f32 = 22.0;
-const ROW_LEAD_GAP: f32 = 7.0;
+const ROW_LEAD_GAP: f32 = 6.0;
 const ROW_TEXT_INDENT: f32 = ROW_DOT_GUTTER_W + ROW_LEAD_GAP + ROW_LEAD_GUTTER_W + ROW_LEAD_GAP;
-/// Single-line Hub row height (`py(8.0) * 2 + h(22.0)`), identical across Decide, Unread, and Read.
-const ROW_SINGLE_H: f32 = 38.0;
+/// Single-line Hub row height (`py(5.0) * 2 + h(22.0)`), identical across Decide, Unread, and Read.
+const ROW_SINGLE_H: f32 = 32.0;
 /// From this stage width on, a sheet sits beside the stream instead of over it when the left
 /// sidebar is hidden (or in the detached HUD popout).
 const DOCKED_FROM_W: f32 = 1040.0;
@@ -296,7 +297,7 @@ fn row_unread_dot(key: String, color: Option<Color>) -> El {
         .size(ROW_DOT_GUTTER_W, ROW_LEAD_GUTTER_W)
         .center()
         .shrink_by(0.0)
-        .children(color.map(|col| el().size(6.5, 6.5).radius(3.25).fill(col)))
+        .children(color.map(|col| el().size(6.0, 6.0).radius(3.0).fill(col)))
 }
 
 /// The mark in front of a row. A round one is one of the user's agents, a square one is a custom
@@ -2177,7 +2178,7 @@ fn render_row_pr_facts(
     pills
 }
 
-/// Renders one unified single-line hairline thread row (`38px` across `Decide`, `Unread`, and
+/// Renders one unified single-line hairline thread row (`32px` across `Decide`, `Unread`, and
 /// `Read`) with identical 13px title typography and 22×22 leading glyphs so marking a thread read
 /// never shrinks text or shifts row height.
 ///
@@ -2240,16 +2241,6 @@ fn render_thread_row(
         None => c.text_muted,
     };
 
-    let stripe_color = if peeked {
-        c.bg_accent
-    } else if is_decide {
-        decide_color
-    } else if focused {
-        c.bg_accent.alpha(0.75)
-    } else {
-        Color::TRANSPARENT
-    };
-
     let dot_color = if is_read {
         None
     } else if is_decide {
@@ -2285,7 +2276,9 @@ fn render_thread_row(
         lead_glyph
     };
 
-    let row_fill = if peeked || focused || snooze_open {
+    let row_fill = if peeked {
+        selection_fill(k)
+    } else if focused || snooze_open {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -2680,16 +2673,21 @@ fn render_thread_row(
     let p_tid_row = thread_id.clone();
     let h_env = env_id.clone();
     let h_tid = thread_id.clone();
-    let inner = row()
+    let inner = col()
         .key(format!("master-row-hit/{env_id}/{thread_id}"))
         .role("button")
         .label(format!("Peek {title}"))
         .w_full()
-        .items_stretch()
+        .pl(6.0)
+        .pr(8.0)
+        .py(5.0)
+        .gap(2.0)
         .radius(k.radius.sm)
         .cursor(Cursor::Pointer)
         .fill(row_fill)
-        .hover_fill(if peeked || focused {
+        .hover_fill(if peeked {
+            selection_fill(k)
+        } else if focused || snooze_open {
             c.layer_02
         } else {
             c.layer_01
@@ -2710,25 +2708,8 @@ fn render_thread_row(
             s.master_peek_thread(p_env_row.clone(), p_tid_row.clone());
             s.focus_active_master_composer_in_window(tx);
         })
-        .child(
-            el().w(2.5)
-                .my(5.0)
-                .radius(1.5)
-                .shrink_by(0.0)
-                .fill(stripe_color),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .pl(7.0)
-                .pr(8.0)
-                .py(8.0)
-                .gap(2.0)
-                .child(line1)
-                .children(folds),
-        );
+        .child(line1)
+        .children(folds);
 
     col()
         .w_full()
@@ -2850,7 +2831,7 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
     Some(lines)
 }
 
-/// Renders one unified single-line hairline custom Hub event row (`38px` across `Decide`, `Unread`,
+/// Renders one unified single-line hairline custom Hub event row (`32px` across `Decide`, `Unread`,
 /// and `Read`), visually aligned with `render_thread_row` and supporting hover/focus actions.
 fn render_custom_event_row(
     s: &AppState,
@@ -2887,16 +2868,6 @@ fn render_custom_event_row(
         low.contains("fail") || low.contains("error") || low.contains("conflict") || low.contains("alert")
     });
     let decide_color = if badge_danger { c.danger.fg } else { c.warning.fg };
-    let stripe_color = if peeked {
-        c.bg_accent
-    } else if is_decide {
-        decide_color
-    } else if focused {
-        c.bg_accent.alpha(0.75)
-    } else {
-        Color::TRANSPARENT
-    };
-
     let dot_color = if is_read {
         None
     } else if is_decide {
@@ -2926,7 +2897,9 @@ fn render_custom_event_row(
         lead_glyph
     };
 
-    let row_fill = if focused || peeked {
+    let row_fill = if peeked {
+        selection_fill(k)
+    } else if focused {
         c.layer_02
     } else if hovered {
         c.layer_01
@@ -3293,16 +3266,20 @@ fn render_custom_event_row(
 
     let act_row = ev_id.clone();
     let h_id = ev_id.clone();
-    let inner = row()
+    let inner = col()
         .key(format!("master-custom-hit/{ev_id}"))
         .role("button")
         .label(format!("Open {}", row_data.title))
         .w_full()
-        .items_stretch()
+        .pl(6.0)
+        .pr(8.0)
+        .py(5.0)
         .radius(k.radius.sm)
         .cursor(Cursor::Pointer)
         .fill(row_fill)
-        .hover_fill(if focused || peeked {
+        .hover_fill(if peeked {
+            selection_fill(k)
+        } else if focused {
             c.layer_02
         } else {
             c.layer_01
@@ -3322,23 +3299,7 @@ fn render_custom_event_row(
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.activate_custom_hub_event(&act_row, tx);
         })
-        .child(
-            el().w(2.5)
-                .my(5.0)
-                .radius(1.5)
-                .shrink_by(0.0)
-                .fill(stripe_color),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .pl(7.0)
-                .pr(8.0)
-                .py(8.0)
-                .child(line1),
-        );
+        .child(line1);
 
     col()
         .w_full()
