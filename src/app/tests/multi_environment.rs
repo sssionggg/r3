@@ -2345,9 +2345,9 @@ fn multi_env_deduplicates_shared_repos_and_scopes_pr_change_events() {
 }
 
 #[test]
-fn hub_home_pill_only_shows_on_mismatch_or_multi_env_popout_and_menu_sets_home() {
-    // 1. Single live server: neither main window nor detached HUD popout shows `Home: ...`,
-    //    and the top-right server menu omits `Set home` and `Hub home`.
+fn hub_home_pill_only_shows_on_mismatch_and_menu_sets_home() {
+    // 1. Single live server: main window omits `Home: ...`, and the top-right server menu omits
+    //    `Set home` and `Hub home`.
     let (mut single, _sent) = live();
     single.environment = env_descriptor(LOCAL_ID, "Dev MacBook Pro", "darwin");
     single.persisted.primary_master_env_id = Some(LOCAL_ID.to_owned());
@@ -2361,19 +2361,6 @@ fn hub_home_pill_only_shows_on_mismatch_or_multi_env_popout_and_menu_sets_home()
     assert!(shows(&single_rt, "nav-server-menu"));
     assert!(!shows(&single_rt, &format!("nav-server-set-home/{LOCAL_ID}")));
     assert!(!shows_text(&single_rt, "Hub home"));
-
-    let mut single_pop = Runtime::new(
-        single_rt.state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    single_pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    settle(&mut single_pop);
-    assert!(
-        !shows(&single_pop, "master-home-env-pill"),
-        "single-machine detached HUD popout must not show a no-op Home pill"
-    );
 
     // 2. Two live servers with matching home & focus: hidden in main window, switchable via the
     //    top-right server menu without changing focused server.
@@ -2449,26 +2436,4 @@ fn hub_home_pill_only_shows_on_mismatch_or_multi_env_popout_and_menu_sets_home()
     click(&mut rt, "master-home-env-pill");
     assert_eq!(rt.state.home_master_env_id(), STUDIO_ID);
     assert!(!shows(&rt, "master-home-env-pill"));
-
-    // 5. Detached HUD popout (`MASTER_POPOUT_KEY`) with multiple live servers still shows the
-    //    Home pill even when home == focused (since the popout has no top-right server bar), and
-    //    clicking it cycles between live servers.
-    let mut pop = Runtime::new(
-        rt.state,
-        crate::ui::popout::popout_thread_view,
-        (760.0, 680.0),
-        rune::Env::new(true, 1.0),
-    );
-    pop.set_window_key(Some(crate::ui::popout::MASTER_POPOUT_KEY));
-    settle(&mut pop);
-    assert_eq!(pop.state.environment.environment_id, STUDIO_ID);
-    assert_eq!(pop.state.home_master_env_id(), STUDIO_ID);
-    assert!(
-        shows(&pop, "master-home-env-pill"),
-        "multi-machine detached HUD popout shows Home pill because it has no top-right server bar"
-    );
-    assert!(shows_text(&pop, "Home: Build Mac Studio"));
-    click(&mut pop, "master-home-env-pill");
-    assert_eq!(pop.state.home_master_env_id(), LOCAL_ID);
-    assert!(shows_text(&pop, "Home: Dev MacBook Pro"));
 }

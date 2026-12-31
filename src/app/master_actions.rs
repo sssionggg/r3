@@ -1079,7 +1079,7 @@ impl AppState {
         self.master_feed.close_pr_picker();
         let env = norm_env_id(env_id);
         let resolved = self.resolve_master_pr_link(&env, repository, number, thread_id);
-        if self.is_master_page_active() && !super::in_popout_window(tx) {
+        if self.is_master_page_active() {
             self.push_master_sheet_pr(env, thread_id.map(str::to_owned), resolved);
             self.focus_active_master_composer_in_window(tx);
             return;
@@ -1106,11 +1106,7 @@ impl AppState {
         };
         self.switch_tab(WorkspaceTab::PullRequests);
         self.open_thread_pr_in_env(None, target_env, pr);
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Opens a work thread on either the focused server or a pooled server in `WorkspaceTab::Chat`.
@@ -1126,17 +1122,13 @@ impl AppState {
         } else {
             self.open_thread_elsewhere(&env, thread_id);
         }
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Opens the thread that owns a restricted `SecretRequest` directly in the main chat view
     /// (bypassing right-panel routing for side chats/subagents so it never loops back into a
-    /// restricted pane), targeting the thread's actual `env_id`, clearing any active HQ sheet or
-    /// chatbox, and focusing `"main"` when invoked from a detached HQ HUD pop-out window.
+    /// restricted pane), targeting the thread's actual `env_id`, and clearing any active HQ sheet or
+    /// chatbox.
     pub fn open_secret_owning_thread(&mut self, env_id: &str, thread_id: &str, tx: &mut Tx) {
         self.master_feed.close_pr_picker();
         self.seed_nav_history_for_master_exit();
@@ -1154,11 +1146,7 @@ impl AppState {
         } else {
             self.open_thread_elsewhere(&env, thread_id);
         }
-        if super::in_popout_window(tx) {
-            tx.focus_window("main");
-        } else {
-            self.apply_pending_layout_effects(tx);
-        }
+        self.apply_pending_layout_effects(tx);
     }
 
     /// Attaches a stream card's thread to the Master composer after validating peer-link trust

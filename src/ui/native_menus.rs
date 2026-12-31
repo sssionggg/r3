@@ -1182,11 +1182,7 @@ pub fn open_master_new_work_project_menu(s: &mut AppState, anchor_key: &'static 
         match id {
             "no-project" => {
                 s.set_master_new_work_project(None);
-                if crate::app::in_popout_window(tx) {
-                    tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
-                } else {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             }
             "add-project" => {
                 s.open_add_project_modal(Some(
@@ -1196,11 +1192,7 @@ pub fn open_master_new_work_project_menu(s: &mut AppState, anchor_key: &'static 
             other => {
                 if let Some(pid) = other.strip_prefix("project:") {
                     s.set_master_new_work_project(Some(pid.to_owned()));
-                    if crate::app::in_popout_window(tx) {
-                        tx.focus_when_shown(crate::app::MASTER_NEW_WORK_INPUT_KEY, false);
-                    } else {
-                        s.apply_pending_layout_effects(tx);
-                    }
+                    s.apply_pending_layout_effects(tx);
                 }
             }
         }

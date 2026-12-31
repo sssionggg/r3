@@ -4,8 +4,7 @@
 //! - Minimized dock pinned at the bottom of the thread sidebar (`sidebar_master_dock`),
 //!   falling back to a compact bottom-left pill (`master-dock-pill`) on pages without a sidebar
 //! - Non-modal, corner-resizable floating chatbox (`mount_master_chatbox`, toggled with `⌘.` / `⌘0`)
-//! - Shared composer, `@` mention picker, and header components reused by the detached
-//!   Floating Master HUD window (`src/ui/popout.rs`)
+//! - Shared composer, `@` mention picker, and header components reused by Hub (`src/ui/master_home.rs`)
 
 use rune::{
     Color, Cursor, El, FileDialogOptions, Phase, PointerButton, PointerEvent, ScrollSpec, Tx, col,
@@ -19,8 +18,8 @@ use crate::app::{
     AppState, ComposerMenuItem, ComposerTrigger, ComposerTriggerKind, HubRecipient,
     MASTER_ATTACHMENT_TARGET,
     MASTER_CHATBOX_MAX_H, MASTER_CHATBOX_MAX_W, MASTER_CHATBOX_MIN_H, MASTER_CHATBOX_MIN_W,
-    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_POPOUT_INPUT_KEY, MASTER_SCROLL_KEY,
-    MasterComposerMode, MasterMentionCandidate,
+    MASTER_COMMAND_LIST_KEY, MASTER_INPUT_KEY, MASTER_SCROLL_KEY, MasterComposerMode,
+    MasterMentionCandidate,
 };
 use crate::protocol::single_line_title;
 use crate::ui::composer::{
@@ -28,13 +27,12 @@ use crate::ui::composer::{
     render_run_stop, round_action_icon_btn, side_chat_model_picker_popover, typing_card,
 };
 use crate::ui::theme::{
-    Button, CONTROL_H_TOOLBAR, ICON_ARROW_UP_RIGHT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
+    Button, CONTROL_H_TOOLBAR, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP,
     ICON_COMPOSE, ICON_FILE, ICON_FOLDER_GIT, ICON_MAXIMIZE, ICON_MIC, ICON_MINIMIZE,
     ICON_PAPERCLIP, ICON_PLUS, ICON_PR, ICON_SEND, ICON_SLASH, ICON_SPARK, ICON_STOP, SCROLL_FADE,
     TabStop as _, centered_status, close_icon_btn, elevate_floating, elevate_overlay, h_hairline,
-    h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, meta_medium_font,
-    neutral_selection_fill, pressable, scroll_pane, selection_fill, status_dot,
-    voice_listening_pill,
+    h_rule, icon_tile, icon_tooltip, is_dark, loading_spinner, neutral_selection_fill, pressable,
+    scroll_pane, selection_fill, status_dot, voice_listening_pill,
 };
 use crate::ui::timeline;
 
@@ -351,7 +349,6 @@ fn master_command_menu_popover(
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered(MASTER_INPUT_KEY)
-                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
             {
                 s.dismiss_master_menu();
             }
@@ -619,7 +616,6 @@ fn mention_popover(s: &AppState, k: &Kit) -> Option<El> {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered("master-mention-trigger")
                 && !tx.is_hovered(MASTER_INPUT_KEY)
-                && !tx.is_hovered(MASTER_POPOUT_INPUT_KEY)
             {
                 s.master.mention_open = false;
             }
@@ -693,7 +689,6 @@ fn switch_thread_popover(s: &AppState, k: &Kit) -> Option<El> {
         |s: &mut AppState, _btn: PointerButton, p: PointerEvent, tx: &mut Tx| {
             if (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
                 && !tx.is_hovered("master-chatbox-switch")
-                && !tx.is_hovered("popout-master-switch")
             {
                 s.master.switch_menu_open = false;
             }
@@ -998,9 +993,7 @@ pub(crate) fn master_composer_area(
                 return;
             }
             s.submit_master_message(tx);
-            if !crate::app::in_popout_window(tx) {
-                s.apply_pending_layout_effects(tx);
-            }
+            s.apply_pending_layout_effects(tx);
         })
         .build(&input_k);
     let input = crate::composer_md::apply_composer_textarea_decorations(input, input_strikes)
@@ -1042,9 +1035,7 @@ pub(crate) fn master_composer_area(
                 s.interrupt_master_thread();
             } else {
                 s.submit_master_message(tx);
-                if !crate::app::in_popout_window(tx) {
-                    s.apply_pending_layout_effects(tx);
-                }
+                s.apply_pending_layout_effects(tx);
             }
         },
         k,
@@ -1770,7 +1761,6 @@ pub fn mount_master_chatbox(
 
     let master_id = s.master_thread_id().map(str::to_owned);
     let is_busy = s.is_master_busy();
-    let show_float_label = width >= 380.0;
 
     let title_badge = row()
         .size(20.0, 20.0)
@@ -1840,52 +1830,6 @@ pub fn mount_master_chatbox(
         Placement::Bottom,
     );
 
-    let float_btn = if show_float_label {
-        let pill = row()
-            .role("button")
-            .tab_stop(k)
-            .label("Float in window")
-            .h(24.0)
-            .px(7.0)
-            .gap(4.0)
-            .radius(k.radius.sm)
-            .center_y()
-            .shrink_by(0.0)
-            .cursor(Cursor::Pointer)
-            .fill(c.layer_01)
-            .border(1.0, c.border_weak)
-            .hover_fill(c.layer_02)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
-            .child(icon(&ICON_ARROW_UP_RIGHT, 11.5).color(c.icon_muted))
-            .child(
-                text("Float")
-                    .font(meta_medium_font(k))
-                    .color(c.text_muted)
-                    .nowrap(),
-            );
-        icon_tooltip(
-            pill,
-            "master-chatbox-popout",
-            "Float in window",
-            None,
-            Placement::Bottom,
-        )
-    } else {
-        let btn = IconButton::new(&ICON_ARROW_UP_RIGHT)
-            .label("Float in window")
-            .control_size(ControlSize::Small)
-            .variant(IconButtonVariant::GhostMuted)
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.pop_out_master_thread(tx))
-            .build(k);
-        icon_tooltip(
-            btn,
-            "master-chatbox-popout",
-            "Float in window",
-            None,
-            Placement::Bottom,
-        )
-    };
-
     let minimize_btn = icon_tooltip(
         IconButton::new(&ICON_CHEVRON_DOWN)
             .label("Minimize Hub")
@@ -1915,7 +1859,6 @@ pub fn mount_master_chatbox(
         .child(title_trigger)
         .child(el().grow(1.0))
         .child(expand_btn)
-        .child(float_btn)
         .child(minimize_btn);
 
     let feed_w = (width - 28.0).max(200.0).floor();

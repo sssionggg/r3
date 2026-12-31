@@ -10,7 +10,6 @@ use super::*;
 use crate::client::{ClientCommand, ClientEvent, ComposerKind, MessageDraft};
 use crate::custom::fences::{MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN, strip_context};
 use crate::protocol::PendingRuntimeRequestSummary;
-use crate::ui::popout::{MASTER_POPOUT_KEY, popout_thread_view};
 
 #[test]
 fn option_c_dock_and_single_chatbox_work_across_tabs() {
@@ -39,7 +38,7 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-chatbox-input").is_some());
     assert!(rt.find("master-chatbox-resize-corner").is_some());
     assert!(rt.find("master-chatbox-expand").is_some());
-    assert!(rt.find("master-chatbox-popout").is_some());
+    assert!(rt.find("master-chatbox-popout").is_none());
     assert!(rt.find("master-chatbox-minimize").is_some());
     assert!(rt.find("master-chatbox-context").is_none());
     assert!(rt.find("master-triage-pulse").is_none());
@@ -66,9 +65,17 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-home-workspace").is_some());
+    assert!(rt.find("master-home-popout").is_none());
     assert!(rt.find("master-home-stage-root").is_some());
     assert!(rt.find("sidebar-shell").is_some());
     assert!(rt.find("sidebar-hub-home").is_some());
+    assert!(
+        rt.state
+            .palette_items()
+            .iter()
+            .all(|it| it.id != "cmd-master-popout"),
+        "Hub popout command must be removed from Command Palette"
+    );
     assert!(rt.duplicate_keys().is_empty());
 
     // ⌘B on Hub toggles the sidebar in place without leaving Hub.
@@ -169,54 +176,6 @@ fn master_thread_is_hidden_from_sidebar_and_counts_but_searchable_in_palette() {
     // Unbinding restores historical visibility
     state.start_fresh_master_thread();
     assert!(state.thread_visible_in_sidebar("t-master"));
-}
-
-#[test]
-fn popout_master_hud_works_before_first_message_and_docks_back_to_main() {
-    let (mut state, rx) = live();
-    state.threads.clear();
-    assert_eq!(state.master_thread_id(), None);
-
-    // Floating works BEFORE sending any first message!
-    let mut pop = Runtime::new(state, popout_thread_view, (760.0, 680.0), rune::Env::new(true, 1.0));
-    pop.set_window_key(Some(MASTER_POPOUT_KEY));
-    pop.frame(0.0);
-
-    assert!(pop.find("popout-master-title").is_some());
-    assert!(pop.find("popout-master-context").is_none());
-    assert!(pop.find("master-triage-pulse").is_none());
-    assert!(pop.find("master-hud-workspace").is_some());
-    assert!(pop.find("master-home-starter/0").is_some());
-    assert!(pop.find("master-popout-input").is_some());
-    assert!(pop.find("master-mention-trigger").is_some());
-    assert!(pop.find("popout-master-dock").is_some());
-    assert!(pop.duplicate_keys().is_empty());
-
-    // First message launched right from the floating Master HUD injects hidden context.
-    pop.update(|s, tx| {
-        s.master.input = crate::composer_md::new_edit("Summarize waiting threads");
-        assert!(s.submit_master_message(tx));
-    });
-    let mut launched = None;
-    while let Ok(cmd) = rx.try_recv() {
-        if let ClientCommand::LaunchThread(req) = cmd {
-            launched = Some(req);
-        }
-    }
-    let req = launched.expect("LaunchThread from popped-out Master HUD");
-    assert!(req.background);
-    let sent_prompt = req.initial_prompt.as_deref().unwrap_or("");
-    assert!(sent_prompt.contains(MASTER_CONTEXT_OPEN));
-    assert_eq!(strip_context(sent_prompt), "Summarize waiting threads");
-    assert!(pop.state.master_thread_id().is_some());
-
-    // Docking re-opens the main-window Master Control Center and preserves expanded preference.
-    pop.state.master.expanded = true;
-    pop.update(|s, tx| s.dock_master_from_popout(tx));
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Master);
-    assert!(pop.state.is_master_page_active());
-    assert!(pop.state.is_master_surface_visible());
-    assert!(pop.state.master.expanded);
 }
 
 #[test]
@@ -575,12 +534,11 @@ fn single_active_master_surface_clears_stale_focus_and_prevents_duplicates() {
     command(&mut rt, '.', false);
     assert!(rt.state.master.input.focused);
 
-    // Popping out clears main-window Master focus so typing shortcuts remain active.
-    rt.update(|s, tx| s.pop_out_master_thread(tx));
+    // Opening full Hub closes the companion chatbox cleanly so two Master surfaces never coexist.
+    command(&mut rt, '0', false);
     settle_frames(&mut rt, 2);
-    assert!(!rt.state.master.input.focused);
+    assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
-    assert!(!rt.state.is_any_text_input_focused());
 
     // Selecting Master directly in main while chatbox is open closes the chatbox cleanly.
     command(&mut rt, '.', false);
@@ -646,7 +604,7 @@ fn failed_first_master_launch_unbinds_ghost_and_retry_relaunches() {
 }
 
 #[test]
-fn docking_popout_and_switching_threads_keep_master_subscribed() {
+fn switching_threads_keeps_master_subscribed() {
     let (mut state, rx) = live();
     state.threads.push(test_thread("t-m", "proj-t3code", "Master"));
     state.set_master_thread("t-m".to_owned());
@@ -662,35 +620,25 @@ fn docking_popout_and_switching_threads_keep_master_subscribed() {
         .id
         .clone();
 
-    let mut pop = Runtime::new(state, popout_thread_view, (760.0, 680.0), rune::Env::new(true, 1.0));
-    pop.set_window_key(Some(MASTER_POPOUT_KEY));
-    pop.frame(0.0);
+    let mut rt = mount(state);
     while rx.try_recv().is_ok() {}
 
-    pop.update(|s, tx| s.dock_master_from_popout(tx));
-    assert_eq!(pop.take_shell_request(), Some(rune::Shell::Close));
-    assert_eq!(pop.state.active_tab, WorkspaceTab::Master);
-    assert!(pop.state.is_master_page_active());
-    assert!(pop.state.master.pending_scroll_bottom);
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::Master));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_master_page_active());
+    assert!(rt.state.master.pending_scroll_bottom);
 
-    // Simulating the popout's `on_close` hook must NOT unsubscribe Master while Master page is open.
-    pop.update(|s, tx| s.handle_popout_closed(tx));
     let mut subbed = false;
-    let mut unsubbed = false;
     while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            ClientCommand::SubscribeSideThread { ref thread_id, .. } if thread_id == "t-m" => {
-                subbed = true;
-            }
-            ClientCommand::UnsubscribeSideThread(ref tid) if tid == "t-m" => unsubbed = true,
-            _ => {}
+        if matches!(cmd, ClientCommand::SubscribeSideThread { ref thread_id, .. } if thread_id == "t-m") {
+            subbed = true;
         }
     }
-    assert!(subbed, "Docking must subscribe Master");
-    assert!(!unsubbed, "Popout close after docking must not unsubscribe Master");
+    assert!(subbed, "Opening Hub must subscribe Master");
 
     // Switching foreground threads while companion chatbox is open keeps Master subscribed.
-    pop.update(|s, _| {
+    rt.update(|s, _| {
+        s.switch_tab(WorkspaceTab::Chat);
         s.open_master_chatbox();
         s.select_thread(other);
     });

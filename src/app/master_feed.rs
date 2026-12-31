@@ -540,7 +540,6 @@ pub struct MasterNewWorkPopupState {
     pub input: rune::TextEdit,
     pub attachments: Vec<ComposerAttachment>,
     pub drop_hover: bool,
-    pub in_popout: bool,
     pub project_menu_open: bool,
     pub base_menu_open: bool,
     pub base_search: rune::TextEdit,
@@ -556,7 +555,6 @@ impl Default for MasterNewWorkPopupState {
             input: crate::composer_md::new_edit(""),
             attachments: Vec::new(),
             drop_hover: false,
-            in_popout: false,
             project_menu_open: false,
             base_menu_open: false,
             base_search: rune::TextEdit::new(""),
@@ -998,7 +996,6 @@ pub struct HqPrPickerState {
     pub thread_id: String,
     pub title: String,
     pub prs: Vec<HqPrFact>,
-    pub in_popout: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1037,11 +1034,6 @@ pub struct MasterFeedState {
     /// Cached resolved PR metadata keyed by `(norm_env_id, pr_key_lower)` so `Cmd+[` / `Cmd+]`
     /// restores PR Slide-Over Sheets faithfully even when a PR is no longer in the live open list.
     pub(super) sheet_pr_cache: HashMap<(String, String), crate::protocol::ResolvedThreadPr>,
-    /// Isolated Back/Forward sheet history for the detached Hub popout window (`popout:master`)
-    /// so navigating sheets in popout never pollutes the main window's `nav_history`.
-    pub popout_nav_history: Vec<Vec<MasterSheetKind>>,
-    pub popout_nav_index: usize,
-    pub(super) popout_nav_suppress_record: bool,
     /// Whether the right-hand Thread Details card is shown on stacked HQ Slide-Over Sheets
     /// (defaults to `true`, independent of `WorkspaceTab::Chat`'s right-panel auto-hide).
     pub sheet_details_open: bool,
@@ -1143,9 +1135,6 @@ impl Default for MasterFeedState {
             sheet_stack: Vec::new(),
             next_sheet_id: 1,
             sheet_pr_cache: HashMap::new(),
-            popout_nav_history: Vec::new(),
-            popout_nav_index: 0,
-            popout_nav_suppress_record: false,
             sheet_details_open: true,
             fallback_sheet_edit: crate::composer_md::new_edit(""),
             composer_mode: MasterComposerMode::Master,
@@ -1340,7 +1329,7 @@ impl MasterFeedState {
         if self
             .pr_picker
             .as_ref()
-            .is_some_and(|cur| cur.anchor_key == picker.anchor_key && cur.in_popout == picker.in_popout)
+            .is_some_and(|cur| cur.anchor_key == picker.anchor_key)
         {
             self.pr_picker = None;
         } else {
@@ -1471,9 +1460,6 @@ impl MasterFeedState {
         self.sheet_stack.clear();
         self.snooze_menu_target = None;
         self.sheet_pr_cache.clear();
-        self.popout_nav_history.clear();
-        self.popout_nav_index = 0;
-        self.popout_nav_suppress_record = false;
         self.composer_mode = MasterComposerMode::Master;
         self.new_work = MasterNewWorkPopupState::default();
         self.dirty = false;
@@ -1533,27 +1519,6 @@ impl MasterFeedState {
             )
         });
         self.sheet_pr_cache.retain(|(e, _), _| e != &env);
-        let mut removed_before = 0usize;
-        let mut pos = 0usize;
-        self.popout_nav_history.retain(|stack| {
-            let keep = !stack.iter().any(|kind| {
-                matches!(
-                    kind,
-                    MasterSheetKind::Thread { env_id: e, .. }
-                        | MasterSheetKind::PullRequest { env_id: e, .. }
-                        if norm_env_id(e) == env
-                )
-            });
-            if !keep && pos < self.popout_nav_index {
-                removed_before += 1;
-            }
-            pos += 1;
-            keep
-        });
-        self.popout_nav_index = self.popout_nav_index.saturating_sub(removed_before);
-        if self.popout_nav_index >= self.popout_nav_history.len() {
-            self.popout_nav_index = self.popout_nav_history.len().saturating_sub(1);
-        }
         match &self.composer_mode {
             MasterComposerMode::ReplyThread(t) if t.env_id == env => {
                 self.composer_mode = MasterComposerMode::Master;
@@ -1653,12 +1618,6 @@ impl MasterFeedState {
             .last_mut()
             .map(|layer| &mut layer.reply_input)
             .unwrap_or(&mut self.fallback_sheet_edit)
-    }
-
-    pub fn clear_popout_nav_history(&mut self) {
-        self.popout_nav_history.clear();
-        self.popout_nav_index = 0;
-        self.popout_nav_suppress_record = false;
     }
 
     pub(super) fn cache_sheet_pr(&mut self, env_id: &str, pr: &crate::protocol::ResolvedThreadPr) {
@@ -5374,11 +5333,11 @@ impl AppState {
 
     /// Focuses the active composer chatbox for the current HQ surface:
     /// - Focused-server thread Slide-Over Sheet (Chat view): native `"composer-input"`.
-    /// - Remote-server (or HUD popout) thread Slide-Over Sheet (Chat view): `"master-sheet-reply-input"`.
+    /// - Remote-server thread Slide-Over Sheet (Chat view): `"master-sheet-reply-input"`.
     /// - Base HQ canvas (no Slide-Over Sheet open): `MASTER_INPUT_KEY` (`"master-chatbox-input"`).
     /// - Diff / Recap sheets (no composer mounted): blurs composers cleanly.
     pub fn focus_active_master_composer(&mut self) {
-        if !self.is_master_page_active() && !self.is_master_popout_open() {
+        if !self.is_master_page_active() {
             return;
         }
         let focused_env = norm_env_id(&self.environment.environment_id);
@@ -5389,9 +5348,7 @@ impl AppState {
                     thread_id,
                     show_diff: false,
                 } => {
-                    let is_native_chat = !self.is_master_popout_open()
-                        && self.is_master_page_active()
-                        && norm_env_id(env_id) == focused_env
+                    let is_native_chat = norm_env_id(env_id) == focused_env
                         && self.selected_thread.as_deref() == Some(thread_id.as_str());
                     self.master.input.focused = false;
                     if is_native_chat {
@@ -5407,9 +5364,7 @@ impl AppState {
                         if let Some(top) = self.master_feed.sheet_stack.last_mut() {
                             top.reply_input.focused = true;
                         }
-                        if self.is_master_page_active() {
-                            self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
-                        }
+                        self.pending_focus_key = Some("master-sheet-reply-input".to_owned());
                     }
                 }
                 MasterSheetKind::Thread {
@@ -5440,13 +5395,8 @@ impl AppState {
                 if matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_)) {
                     self.master.input.focused = false;
                     self.master_feed.new_work.input.focused = true;
-                    if !self.master_feed.new_work.in_popout
-                        && (self.is_master_page_active() || self.is_master_chatbox_visible())
-                    {
-                        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
-                    }
-                } else if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open()
-                {
+                    self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+                } else if self.master_feed.focused_row_key.is_some() {
                     // Preserve `j`/`k` keyboard triage mode across sheet dismissal: keep the Hub
                     // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
                     // driving triage instead of typing into the input box.
@@ -5456,56 +5406,32 @@ impl AppState {
                     }
                 } else {
                     self.master.input.focused = true;
-                    if self.is_master_page_active() {
-                        self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
-                    }
+                    self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
                 }
             }
         }
     }
 
-    /// Focuses the active Hub / Slide-Over Sheet composer immediately on `tx` (supporting both the
-    /// main window and the detached Hub HUD pop-out window), while respecting active `j`/`k`
-    /// triage mode when returning to the base Hub stream.
+    /// Focuses the active Hub / Slide-Over Sheet composer immediately on `tx`, while respecting
+    /// active `j`/`k` triage mode when returning to the base Hub stream.
     pub fn focus_active_master_composer_in_window(&mut self, tx: &mut rune::Tx) {
         self.focus_active_master_composer();
-        if super::in_popout_window(tx) {
-            let key = if self.is_master_new_work_popup_visible(true) {
-                Some(super::MASTER_NEW_WORK_INPUT_KEY)
-            } else {
-                match self.master_feed.sheet_stack.last() {
-                    Some(layer) => match &layer.kind {
-                        MasterSheetKind::Thread {
-                            show_diff: false, ..
-                        } => Some("master-sheet-reply-input"),
-                        _ => None,
-                    },
-                    None => Some(super::MASTER_POPOUT_INPUT_KEY),
-                }
-            };
-            if let Some(k) = key {
-                tx.focus_when_shown(k, false);
-            } else {
-                tx.blur();
-            }
-        } else {
-            let keep_unfocused = !self.is_master_new_work_active()
-                && ((self.master_feed.sheet_stack.is_empty()
-                    && self.master_feed.focused_row_key.is_some())
-                    || matches!(
-                        self.master_feed.sheet_stack.last().map(|l| &l.kind),
-                        Some(
-                            MasterSheetKind::PullRequest { .. }
-                                | MasterSheetKind::Recap
-                                | MasterSheetKind::CustomEvent { .. }
-                                | MasterSheetKind::Thread { show_diff: true, .. }
-                        )
-                    ));
-            if keep_unfocused {
-                tx.blur();
-            }
-            self.apply_pending_layout_effects(tx);
+        let keep_unfocused = !self.is_master_new_work_active()
+            && ((self.master_feed.sheet_stack.is_empty()
+                && self.master_feed.focused_row_key.is_some())
+                || matches!(
+                    self.master_feed.sheet_stack.last().map(|l| &l.kind),
+                    Some(
+                        MasterSheetKind::PullRequest { .. }
+                            | MasterSheetKind::Recap
+                            | MasterSheetKind::CustomEvent { .. }
+                            | MasterSheetKind::Thread { show_diff: true, .. }
+                    )
+                ));
+        if keep_unfocused {
+            tx.blur();
         }
+        self.apply_pending_layout_effects(tx);
     }
 
     fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
@@ -5750,89 +5676,7 @@ impl AppState {
         }
         if self.is_master_page_active() {
             self.record_nav_transition(prev_nav, super::NavEntry::Master(next_kinds));
-            return;
         }
-        if self.master_feed.popout_nav_suppress_record {
-            return;
-        }
-        if self.master_feed.popout_nav_history.is_empty() {
-            self.master_feed.popout_nav_history.push(prev_kinds);
-            self.master_feed.popout_nav_index = 0;
-        }
-        if self
-            .master_feed
-            .popout_nav_history
-            .get(self.master_feed.popout_nav_index)
-            == Some(&next_kinds)
-        {
-            return;
-        }
-        if self.master_feed.popout_nav_index + 1 < self.master_feed.popout_nav_history.len() {
-            self.master_feed
-                .popout_nav_history
-                .truncate(self.master_feed.popout_nav_index + 1);
-        }
-        self.master_feed.popout_nav_history.push(next_kinds);
-        if self.master_feed.popout_nav_history.len() > 50 {
-            let drop_n = self.master_feed.popout_nav_history.len() - 50;
-            self.master_feed.popout_nav_history.drain(0..drop_n);
-        }
-        self.master_feed.popout_nav_index = self
-            .master_feed
-            .popout_nav_history
-            .len()
-            .saturating_sub(1);
-    }
-
-    fn find_master_popout_nav_target(&self, step: isize) -> Option<(usize, Vec<MasterSheetKind>)> {
-        if self.master_feed.popout_nav_history.is_empty() || step == 0 {
-            return None;
-        }
-        let current = self.current_master_sheet_kinds();
-        let mut idx = self.master_feed.popout_nav_index;
-        while let Some(next_idx) = idx.checked_add_signed(step) {
-            let Some(candidate) = self.master_feed.popout_nav_history.get(next_idx) else {
-                break;
-            };
-            idx = next_idx;
-            if &current != candidate
-                && candidate.iter().all(|k| self.is_master_sheet_kind_valid(k))
-            {
-                return Some((idx, candidate.clone()));
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    pub fn can_navigate_master_popout_back(&self) -> bool {
-        self.find_master_popout_nav_target(-1).is_some()
-    }
-
-    #[cfg(test)]
-    pub fn can_navigate_master_popout_forward(&self) -> bool {
-        self.find_master_popout_nav_target(1).is_some()
-    }
-
-    fn navigate_master_popout_step(&mut self, step: isize) -> bool {
-        let Some((idx, candidate)) = self.find_master_popout_nav_target(step) else {
-            return false;
-        };
-        self.master_feed.popout_nav_index = idx;
-        self.master_feed.popout_nav_suppress_record = true;
-        self.restore_master_sheet_stack(&candidate);
-        self.sync_top_master_sheet_native_thread();
-        self.master_feed.bump();
-        self.master_feed.popout_nav_suppress_record = false;
-        true
-    }
-
-    pub fn navigate_master_popout_back(&mut self) -> bool {
-        self.navigate_master_popout_step(-1)
-    }
-
-    pub fn navigate_master_popout_forward(&mut self) -> bool {
-        self.navigate_master_popout_step(1)
     }
 
     /// Opens a thread as the primary Slide-Over Sheet on top of Master (Layer 1).
@@ -6369,12 +6213,6 @@ impl AppState {
 
     /// Enters Hub's draft-hero-style `+ New work` popup mode (0 Master tokens).
     pub fn enter_master_new_work_mode(&mut self) {
-        self.enter_master_new_work_mode_in(false);
-    }
-
-    /// Enters Hub's draft-hero-style `+ New work` popup mode targeting either the main window or
-    /// the detached Hub HUD popout window (`in_popout = true`).
-    pub fn enter_master_new_work_mode_in(&mut self, in_popout: bool) {
         self.clear_active_tooltip();
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
@@ -6395,7 +6233,6 @@ impl AppState {
         self.composer.focused = false;
         self.master.input.focused = false;
         self.master_feed.new_work.close_submenus();
-        self.master_feed.new_work.in_popout = in_popout;
 
         let tagged = self.master.attached_projects.first().cloned();
         let env_id = tagged
@@ -6433,9 +6270,7 @@ impl AppState {
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master_feed.new_work.input.focused = true;
-        if !in_popout
-            && (self.shows_hub_status_ribbon() || self.is_master_chatbox_visible())
-        {
+        if self.shows_hub_status_ribbon() || self.is_master_chatbox_visible() {
             self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         }
         self.ensure_master_new_work_vcs_refs();
@@ -6462,7 +6297,7 @@ impl AppState {
             return;
         };
         let words = words.to_owned();
-        self.enter_master_new_work_mode_in(super::in_popout_window(tx));
+        self.enter_master_new_work_mode();
         let home = self.home_master_env_id();
         if let MasterComposerMode::NewWork(draft) = &mut self.master_feed.composer_mode {
             draft.env_id = Some(home);
@@ -6484,10 +6319,9 @@ impl AppState {
         matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_))
     }
 
-    pub fn is_master_new_work_popup_visible(&self, in_popout: bool) -> bool {
+    pub fn is_master_new_work_popup_visible(&self) -> bool {
         self.is_master_new_work_active()
-            && self.master_feed.new_work.in_popout == in_popout
-            && (in_popout || self.shows_hub_status_ribbon() || self.is_master_chatbox_visible())
+            && (self.shows_hub_status_ribbon() || self.is_master_chatbox_visible())
     }
 
     pub fn is_master_new_work_model_picker_open(&self) -> bool {
@@ -6981,9 +6815,7 @@ impl AppState {
 
     pub fn request_focus_master_new_work_input(&mut self) {
         self.master_feed.new_work.input.focused = true;
-        if !self.master_feed.new_work.in_popout {
-            self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
-        }
+        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
     }
 
     pub fn close_master_new_work_submenus(&mut self) {
@@ -7293,20 +7125,12 @@ impl AppState {
         if next {
             self.ensure_master_new_work_vcs_refs();
             self.master_feed.new_work.base_search.focused = true;
-            if super::in_popout_window(tx) {
-                tx.focus_when_shown("master-launch-base-search", false);
-            } else {
-                self.pending_focus_key = Some("master-launch-base-search".to_owned());
-                self.apply_pending_layout_effects(tx);
-            }
+            self.pending_focus_key = Some("master-launch-base-search".to_owned());
+            self.apply_pending_layout_effects(tx);
         } else {
             self.master_feed.new_work.base_search.focused = false;
             self.request_focus_master_new_work_input();
-            if super::in_popout_window(tx) {
-                tx.focus_when_shown(super::MASTER_NEW_WORK_INPUT_KEY, false);
-            } else {
-                self.apply_pending_layout_effects(tx);
-            }
+            self.apply_pending_layout_effects(tx);
         }
         self.master_feed.bump();
     }
@@ -8677,8 +8501,7 @@ impl AppState {
             return;
         };
         self.mark_custom_hub_event_read(event_id);
-        let in_popout = super::in_popout_window(tx);
-        self.enter_master_new_work_mode_in(in_popout);
+        self.enter_master_new_work_mode();
         let target_env = ev
             .env_id
             .as_deref()

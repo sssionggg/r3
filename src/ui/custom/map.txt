@@ -48,8 +48,6 @@ rail-shell
      master-ambient-needs
      master-header-new-work
       label
-     master-home-popout
-      label
     master-home-header-div
    page-row
     rail-content

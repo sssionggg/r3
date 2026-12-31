@@ -106,7 +106,7 @@ impl<'a> PaletteCmdBuilder<'a> {
             ToggleSidebar | ToggleBoringSidebar | ToggleRightPanel | ToggleRightPanelMaximized => {
                 !self.app.needs_connection()
             }
-            ToggleMasterChatbox | PopOutMasterThread => !self.app.needs_connection(),
+            ToggleMasterChatbox => !self.app.needs_connection(),
             StartFreshMasterThread => {
                 !self.app.needs_connection() && self.app.master_thread_id().is_some()
             }
@@ -580,8 +580,6 @@ impl AppState {
         b.push_group("Hub", &[
             cmd("cmd-master-toggle", "Ask Hub / Toggle Hub chatbox",
                 "Open or minimize the floating Hub chatbox", Some("⌘."), ToggleMasterChatbox),
-            cmd("cmd-master-popout", "Float Hub in separate window",
-                "Pop out Hub into a live-synced floating HUD window", None, PopOutMasterThread),
             cmd("cmd-master-fresh", "Start fresh Hub thread",
                 "Start a fresh Hub thread on your next message", None, StartFreshMasterThread),
             cmd("cmd-github-hub", "Set up GitHub → Hub",
@@ -1365,13 +1363,6 @@ impl AppState {
             }
             PaletteAction::ToggleVoiceDictation => self.toggle_speech_dictation(),
             PaletteAction::ToggleMasterChatbox => self.toggle_master_chatbox(),
-            PaletteAction::PopOutMasterThread => {
-                self.master.open = false;
-                self.master.input.focused = false;
-                self.master.mention_open = false;
-                self.master.switch_menu_open = false;
-                self.pending_popout_master = true;
-            }
             PaletteAction::StartFreshMasterThread => self.start_fresh_master_thread(),
             PaletteAction::ToggleSidebar => self.toggle_thread_list(),
             PaletteAction::ToggleBoringSidebar => self.toggle_boring_sidebar(),
@@ -1841,7 +1832,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.key == Key::Escape {
-        if s.is_master_new_work_popup_visible(false) {
+        if s.is_master_new_work_popup_visible() {
             if s.is_master_new_work_model_picker_open() {
                 s.close_model_picker(tx);
                 return true;
@@ -2084,7 +2075,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('d') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
         if cfg!(target_os = "macos") && !tx.key_repeat() {
-            if s.is_master_new_work_popup_visible(false) {
+            if s.is_master_new_work_popup_visible() {
                 let env = s.master_new_work_env_id();
                 if s.can_operate_in_env(&env) {
                     s.toggle_master_new_work_speech_dictation();
@@ -2343,7 +2334,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if ev.mods.shift && !tx.key_repeat() {
-            if s.is_master_new_work_popup_visible(false) {
+            if s.is_master_new_work_popup_visible() {
                 if s.master_new_work_uses_worktree() {
                     s.toggle_master_new_work_base_menu(tx);
                     return true;
@@ -2365,7 +2356,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if ev.is_command('m') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible(false) {
+        if s.is_master_new_work_popup_visible() {
             if !tx.key_repeat() {
                 s.toggle_master_new_work_model_picker();
                 s.apply_pending_layout_effects(tx);
@@ -2376,7 +2367,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('e') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible(false) && !tx.key_repeat() {
+        if s.is_master_new_work_popup_visible() && !tx.key_repeat() {
             s.toggle_master_new_work_model_picker();
             s.apply_pending_layout_effects(tx);
         } else if s.is_chat_composer_on_screen() && !tx.key_repeat() {
@@ -2391,7 +2382,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('x') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible(false) && !tx.key_repeat() {
+        if s.is_master_new_work_popup_visible() && !tx.key_repeat() {
             s.toggle_master_new_work_worktree();
             s.apply_pending_layout_effects(tx);
         } else if s.is_active_thread_draft_hero() && !tx.key_repeat() {
@@ -2407,7 +2398,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('a') && ev.mods.shift && !ev.mods.alt && !s.is_terminal_focused() {
-        if s.is_master_new_work_popup_visible(false) {
+        if s.is_master_new_work_popup_visible() {
             if !tx.key_repeat() {
                 s.toggle_master_new_work_interaction_mode();
             }
