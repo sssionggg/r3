@@ -14,17 +14,13 @@ rail-shell
       icon
      toolbar-leading
       toolbar-nav-div
+      toolbar-hub-title
       toolbar-proj-btn
        toolbar-proj-icon
        toolbar-proj-name
       toolbar-proj-sep
       toolbar-thread-title
       toolbar-thread-status
-      nav-back
-       icon
-      nav-forward
-       icon
-      toolbar-hub-title
     spacer
     trailing
      toolbar-trailing
@@ -37,6 +33,11 @@ rail-shell
        icon
       inspector-toggle
        icon
+      nav-back
+       icon
+      nav-forward
+       icon
+      toolbar-history-div
       palette-toggle
      nav-server
    page-row
