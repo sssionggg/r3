@@ -1692,6 +1692,122 @@ fn normalize_base_url_defaults_remote_hosts_to_https_and_keeps_loopback_http() {
 }
 
 #[test]
+fn t3_connect_rejects_plain_direct_routes_before_probing_or_minting() {
+    use super::http::{
+        RouteAttemptOutcome, RouteUpgradeOutcome, mint_t3_connect_host_session_ex,
+        t3_connect_direct_url, try_t3_connect_route, try_t3_connect_upgrade,
+    };
+
+    let mut h = T3ConnectHarness::new(
+        "http://127.0.0.1:1".to_owned(),
+        1,
+        PersistedCloudAccount::default(),
+        Arc::new(DpopKeyPair::generate().unwrap()),
+    );
+    assert_eq!(
+        t3_connect_direct_url("https://STUDIO.ts.net/").unwrap(),
+        "https://studio.ts.net"
+    );
+    for url in [
+        "http://192.168.1.50:3773",
+        "http://studio.tailnet.ts.net",
+        "http://127.0.0.1:3773",
+        "studio.tailnet.ts.net",
+    ] {
+        assert!(t3_connect_direct_url(url).is_err());
+        let upgrade = try_t3_connect_upgrade(
+            &h.relay_agent,
+            h.cfg.clone(),
+            h.account.clone(),
+            &mut h.latest_client_token,
+            h.dpop_key.clone(),
+            "env".to_owned(),
+            "Studio".to_owned(),
+            None,
+            Some(url.to_owned()),
+            &mut h.relay_cache,
+            &h.sink,
+        );
+        assert!(matches!(upgrade, RouteUpgradeOutcome::Refused), "{url}");
+        let attempt = try_t3_connect_route(
+            &h.relay_agent,
+            h.cfg.clone(),
+            h.account.clone(),
+            &mut h.latest_client_token,
+            h.dpop_key.clone(),
+            "env".to_owned(),
+            "Studio".to_owned(),
+            None,
+            Some(url.to_owned()),
+            &mut h.relay_cache,
+            &h.sink,
+        );
+        assert!(matches!(attempt, RouteAttemptOutcome::Refused(e) if e.contains("HTTPS")));
+        let mint = mint_t3_connect_host_session_ex(
+            &h.relay_agent,
+            &h.cfg,
+            &mut h.account,
+            &mut h.latest_client_token,
+            &h.dpop_key,
+            "env",
+            "Studio",
+            &mut h.relay_cache,
+            false,
+            Some((&h.relay_agent, url)),
+            &h.sink,
+        );
+        assert!(matches!(mint, Err(DpopExchangeError::Revoked(e)) if e.contains("HTTPS")));
+    }
+}
+
+#[test]
+fn bounded_json_counts_decoded_bytes_and_accepts_an_exact_fit() {
+    use crate::t3_connect::read_json_bounded;
+
+    let response = |body| ureq::Response::new(200, "OK", body).unwrap();
+    assert_eq!(read_json_bounded::<Value>(response("true"), 4).unwrap(), true);
+    let err = read_json_bounded::<Value>(response("true "), 4).unwrap_err();
+    assert!(err.contains("exceeded 4 bytes"), "{err}");
+
+    // gzip of a JSON string containing 1024 Xs. The 30-byte wire body is below the limit.
+    let (port, server) = spawn_mock_server(
+        1,
+        |_, _, _| unreachable!(),
+        |_, _, stream| {
+            let gzip = [
+                31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 83, 138, 24, 5, 163,
+                96, 20, 140, 88, 160, 4, 0, 246, 227, 9, 212, 2, 4, 0, 0,
+            ];
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", gzip.len()).unwrap();
+            stream.write_all(&gzip).unwrap();
+        },
+    );
+    let resp = super::http::build_http_agent(1, 2)
+        .get(&format!("http://127.0.0.1:{port}"))
+        .call()
+        .unwrap();
+    let err = read_json_bounded::<String>(resp, 64).unwrap_err();
+    assert!(err.contains("exceeded 64 bytes"), "{err}");
+    server.join().unwrap();
+}
+
+#[test]
+fn auth_session_oversize_is_a_non_retryable_payload_error() {
+    let (port, server) = spawn_mock_server(
+        1,
+        |_, _, _| unreachable!(),
+        |_, _, stream| respond_ok(stream, &json!({ "padding": "x".repeat(1024 * 1024) })),
+    );
+    let err = super::http::fetch_auth_session(
+        &super::http::build_http_agent(1, 2),
+        &format!("http://127.0.0.1:{port}"),
+        &SessionAuth::None,
+    ).unwrap_err();
+    assert!(err.contains("exceeded 1048576 bytes"), "{err}");
+    server.join().unwrap();
+}
+
+#[test]
 fn normalize_ws_base_url_enforces_wss_and_matching_origin() {
     assert_eq!(
         normalize_ws_base_url("wss://host.t3.codes/sub/", "https://host.t3.codes", false).unwrap(),
@@ -2655,19 +2771,33 @@ fn probe_better_route_emits_route_upgraded_and_preserves_open_files_drafts_and_s
         },
     );
 
-    // Probe faster route -> must upgrade transport in place via `RouteUpgraded`!
+    // A stale HTTP T3 Connect candidate must be skipped even before the descriptor probe.
+    // Reaching the next route establishes that the probe loop has passed this listener.
+    let blocked = TcpListener::bind("127.0.0.1:0").unwrap();
+    blocked.set_nonblocking(true).unwrap();
     bridge.send(ClientCommand::ProbeBetterRoute {
-        routes: vec![ConnectRouteTarget::Direct {
-            route_id: "route-fast".to_owned(),
-            cfg: ConnectConfig {
-                base_url: fast_url.clone(),
-                credential: "tok-u".to_owned(),
-                auth_mode: AuthMode::BearerToken,
-                expected_environment_id: Some("env-upgrade".to_owned()),
-                require_https: false,
+        routes: vec![
+            ConnectRouteTarget::T3Connect {
+                route_id: "insecure".to_owned(),
+                environment_id: "env-upgrade".to_owned(),
+                label: "Upgrade Host".to_owned(),
+                account: Box::default(),
+                dpop_key: Arc::new(DpopKeyPair::generate().unwrap()),
+                cached_session: None,
+                direct_base_url: Some(format!("http://{}", blocked.local_addr().unwrap())),
             },
-            is_nearby: true,
-        }],
+            ConnectRouteTarget::Direct {
+                route_id: "route-fast".to_owned(),
+                cfg: ConnectConfig {
+                    base_url: fast_url.clone(),
+                    credential: "tok-u".to_owned(),
+                    auth_mode: AuthMode::BearerToken,
+                    expected_environment_id: Some("env-upgrade".to_owned()),
+                    require_https: false,
+                },
+                is_nearby: true,
+            },
+        ],
     });
 
     let mut saw_route_upgraded = false;
@@ -2691,6 +2821,7 @@ fn probe_better_route_emits_route_upgraded_and_preserves_open_files_drafts_and_s
     });
 
     assert!(saw_route_upgraded, "ProbeBetterRoute must emit RouteUpgraded");
+    assert_eq!(blocked.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(
         connected_events, 1,
         "RouteUpgraded must NOT trigger a second cold Connected reset"

@@ -27,8 +27,9 @@ use crate::custom::fences::{
 };
 use crate::custom::net::{Answer, Asker, Request};
 use crate::custom::permission::{Action, PrAction, SNOOZES, ThreadAction, fingerprint};
-use crate::custom::spec::{Panel, Place, Slot, UiDoc};
+use crate::custom::spec::{Panel, Place, Slot, UiDoc, is_valid_id};
 use crate::custom::store::{MAX_PANEL_DATA, Store};
+use crate::protocol::is_unsafe_display_char;
 use crate::ui::theme::{ICON_ALERT, small_button};
 
 const TIME_LIMIT: Duration = Duration::from_millis(120);
@@ -295,8 +296,18 @@ impl Given {
 /// What a panel has to say to an agent. The user reads all of it before they let it through, so
 /// it can't have in it what r3 doesn't show.
 fn message(text: Option<&str>, usage: &str) -> Result<String, String> {
-    let text = text.map(str::trim).filter(|text| !text.is_empty());
-    let text = text.ok_or_else(|| format!("{usage} needs a text"))?;
+    // Every way to end a line is one that is drawn as such.
+    let text = text.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(format!("{usage} needs a text"));
+    }
+    if let Some(hidden) = text.chars().find(|&c| is_unsafe_display_char(c)) {
+        return Err(format!(
+            "a message can't have hidden or text-reordering characters in it, such as U+{:04X}",
+            u32::from(hidden)
+        ));
+    }
     match [CONTEXT_OPEN, CONTEXT_CLOSE, MASTER_CONTEXT_OPEN, MASTER_CONTEXT_CLOSE]
         .iter()
         .find(|mark| text.contains(*mark))
@@ -938,6 +949,11 @@ impl Panels {
         let k = crate::ui::theme::t3_kit(true);
         let mut next = BTreeMap::new();
         for id in doc.spec.panels.keys() {
+            // What it keeps is in a file named after it. Documents are checked for this when they
+            // are read; here it is what stands between a name and a path.
+            if !is_valid_id(id) {
+                continue;
+            }
             let Some(source) = doc.sources.get(id) else { continue };
             let live = match self.live.remove(id) {
                 Some(live) if live.source == *source => live,
@@ -960,6 +976,10 @@ impl Panels {
         let k = crate::ui::theme::t3_kit(true);
         let mut errors = Vec::new();
         for (id, source) in &doc.sources {
+            if !is_valid_id(id) {
+                errors.push(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+                continue;
+            }
             if self.live.get(id).is_some_and(|live| live.source == *source) {
                 continue;
             }
@@ -1184,6 +1204,41 @@ fn trouble_mark(id: &str, why: &str, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_has_nothing_in_it_that_isnt_shown() {
+        let said = |text: &str| message(Some(text), "sendMessage(threadId, text)");
+        assert_eq!(said("  Ship it\n\tnow, é 日本 \n").as_deref(), Ok("Ship it\n\tnow, é 日本"));
+        assert_eq!(said("one\r\ntwo\rthree").as_deref(), Ok("one\ntwo\nthree"));
+        assert!(said(" \r\n ").unwrap_err().contains("needs a text"));
+        assert!(message(None, "x").unwrap_err().contains("needs a text"));
+        for (hidden, code) in [
+            ("\u{202E}", "U+202E"),
+            ("\u{200B}", "U+200B"),
+            ("\u{0}", "U+0000"),
+            ("\u{1b}", "U+001B"),
+            ("\u{AD}", "U+00AD"),
+            ("\u{E0041}", "U+E0041"),
+        ] {
+            let why = said(&format!("Ship{hidden} it")).unwrap_err();
+            assert!(why.contains(code), "{why}");
+        }
+        assert!(said(&format!("Hi {CONTEXT_OPEN}")).is_err());
+    }
+
+    #[test]
+    fn a_panel_whose_name_is_a_path_never_runs() {
+        let mut doc = UiDoc::default();
+        for id in ["clock", "../clock", "a/b", ""] {
+            let panel: Panel = serde_json::from_value(json!({ "place": "statusbar" })).unwrap();
+            doc.spec.panels.insert(id.to_owned(), panel);
+            let source = "module.exports = { render() { return null; } };";
+            doc.sources.insert(id.to_owned(), source.to_owned());
+        }
+        let mut panels = Panels::default();
+        panels.follow(&doc, None);
+        assert_eq!(panels.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["clock"]);
+    }
 
     #[test]
     fn syntax_error_preserves_offending_line_and_caret() {

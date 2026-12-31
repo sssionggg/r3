@@ -130,8 +130,9 @@ pub fn record(
     before: UiDoc,
     after: &UiDoc,
 ) {
+    let next_id = history.iter().map(|e| e.id).max().unwrap_or(0).saturating_add(1);
     history.push(Entry {
-        id: history.last().map_or(1, |e| e.id + 1),
+        id: next_id,
         name: name.to_owned(),
         at,
         change: change.map(str::to_owned),
@@ -231,13 +232,46 @@ impl Store {
         self.root.join("panels")
     }
 
+    fn panel_path(&self, id: &str) -> Result<PathBuf, String> {
+        if !is_valid_id(id) {
+            return Err(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+        }
+        Ok(self.panels().join(format!("{id}.js")))
+    }
+
+    fn panel_data_rel(id: &str) -> Option<String> {
+        is_valid_id(id).then(|| format!("data/{id}.json"))
+    }
+
+    /// Refuses any symlink along `self.root` or the relative path components inside it so a local
+    /// editor of `~/.config/r3/ui/` cannot redirect reads or writes to `~/.config/r3/state.json`.
+    fn reject_symlinks(&self, components: &[&str]) -> Result<(), String> {
+        let mut cur = self.root.clone();
+        if is_symlink(&cur) {
+            return Err(format!("Refusing symlinked customization directory {}", cur.display()));
+        }
+        for part in components {
+            cur.push(part);
+            if is_symlink(&cur) {
+                return Err(format!("Refusing symlinked customization path {}", cur.display()));
+            }
+        }
+        Ok(())
+    }
+
     /// The panel sources there are, by name.
     fn read_sources(&self) -> BTreeMap<String, String> {
+        if self.reject_symlinks(&["panels"]).is_err() {
+            return BTreeMap::new();
+        }
         let Ok(entries) = fs::read_dir(self.panels()) else { return BTreeMap::new() };
         entries
             .flatten()
             .filter_map(|entry| {
                 let path = entry.path();
+                if is_symlink(&path) {
+                    return None;
+                }
                 let id = path.file_stem()?.to_str().filter(|id| is_valid_id(id))?.to_owned();
                 (path.extension()? == "js").then(|| Some((id, fs::read_to_string(&path).ok()?)))?
             })
@@ -245,6 +279,9 @@ impl Store {
     }
 
     pub fn read_doc(&self) -> Result<UiDoc, Vec<String>> {
+        if let Err(err) = self.reject_symlinks(&["ui.json"]) {
+            return Err(vec![err]);
+        }
         match fs::read_to_string(self.document()) {
             Ok(json) if json.trim().is_empty() => Ok(UiDoc::default()),
             Ok(json) => read_document(&json, self.read_sources(), |theme| {
@@ -258,6 +295,9 @@ impl Store {
     /// Whether the document has a theme that r3 had to find a name for. The next time that could
     /// be another name, so it is better written down.
     pub fn needs_names(&self) -> bool {
+        if self.reject_symlinks(&["ui.json"]).is_err() {
+            return false;
+        }
         let json = fs::read_to_string(self.document()).unwrap_or_default();
         serde_json::from_str::<Value>(&json)
             .is_ok_and(|doc| doc["theme"].is_object() && !doc["theme"]["name"].is_string())
@@ -266,6 +306,12 @@ impl Store {
     /// Saves `doc` over `before`, which is what r3 knows to be in the files. Whatever else is in
     /// them someone wrote by hand, and it is kept: returns the copies of what `doc` had to go over.
     pub fn write_doc(&self, before: &UiDoc, doc: &UiDoc) -> Result<Vec<PathBuf>, String> {
+        self.reject_symlinks(&["ui.json"])?;
+        self.reject_symlinks(&["panels"])?;
+        for id in doc.spec.panels.keys().chain(doc.sources.keys()) {
+            self.panel_path(id)?;
+            self.reject_symlinks(&["panels", &format!("{id}.js")])?;
+        }
         let failed = |e: std::io::Error| format!("Couldn’t save r3’s customizations: {e}");
         let mut kept = Vec::new();
         let there = self.read_doc();
@@ -273,12 +319,27 @@ impl Store {
             kept.push(keep_copy(&self.document()).map_err(failed)?);
         }
         for (id, source) in &doc.sources {
-            let path = self.panels().join(format!("{id}.js"));
+            let path = self.panel_path(id)?;
+            if let Some(prev_id) = before
+                .sources
+                .keys()
+                .find(|prev| prev.as_str() != id.as_str() && prev.eq_ignore_ascii_case(id))
+                && let Ok(prev_path) = self.panel_path(prev_id)
+                && self.reject_symlinks(&["panels", &format!("{prev_id}.js")]).is_ok()
+                && prev_path.exists()
+            {
+                let _ = fs::rename(&prev_path, &path);
+            }
             let there = fs::read_to_string(&path).ok();
             if there.as_deref() == Some(source) {
                 continue;
             }
-            if there.is_some() && there.as_ref() != before.sources.get(id) {
+            if there.is_some()
+                && there.as_ref() != before.sources.get(id)
+                && !before.sources.iter().any(|(prev_id, prev_src)| {
+                    prev_id.eq_ignore_ascii_case(id) && there.as_deref() == Some(prev_src.as_str())
+                })
+            {
                 kept.push(keep_copy(&path).map_err(failed)?);
             }
             write_private_atomic(&path, source.as_bytes()).map_err(failed)?;
@@ -289,9 +350,18 @@ impl Store {
         }
         // Last, so that a document never names a panel that isn't there.
         for (id, source) in &before.sources {
-            let path = self.panels().join(format!("{id}.js"));
+            let Ok(path) = self.panel_path(id) else {
+                continue;
+            };
+            if self.reject_symlinks(&["panels", &format!("{id}.js")]).is_err() {
+                continue;
+            }
+            // Skip removal on a case-only rename so case-insensitive filesystems keep the file.
+            if doc.sources.keys().any(|next_id| next_id.eq_ignore_ascii_case(id)) {
+                continue;
+            }
             let ours = || fs::read_to_string(&path).is_ok_and(|there| there == *source);
-            if !doc.sources.contains_key(id) && ours() {
+            if ours() {
                 fs::remove_file(&path).map_err(failed)?;
             }
         }
@@ -299,6 +369,10 @@ impl Store {
     }
 
     fn read_json<T: Default + serde::de::DeserializeOwned>(&self, name: &str) -> T {
+        let parts: Vec<&str> = name.split('/').collect();
+        if self.reject_symlinks(&parts).is_err() {
+            return T::default();
+        }
         fs::read_to_string(self.root.join(name))
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
@@ -306,6 +380,11 @@ impl Store {
     }
 
     fn write_json<T: Serialize>(&self, name: &str, value: &T) {
+        let parts: Vec<&str> = name.split('/').collect();
+        if let Err(err) = self.reject_symlinks(&parts) {
+            eprintln!("[r3] couldn't save {name}: {err}");
+            return;
+        }
         if let Ok(json) = serde_json::to_vec(value)
             && let Err(e) = write_private_atomic(&self.root.join(name), &json)
         {
@@ -317,23 +396,36 @@ impl Store {
     /// `UiDoc` and panel JS snapshots so they aren't pinned in RAM until Undo / Restore.
     pub fn read_history_headers(&self) -> Vec<HistoryHeader> {
         let entries: Vec<Value> = self.read_json("history.json");
-        entries
-            .into_iter()
+        let start = entries.len().saturating_sub(MAX_HISTORY);
+        let mut seen_ids = std::collections::BTreeSet::new();
+        entries[start..]
+            .iter()
             .filter_map(|entry| {
-                // Only accept entries that have a `before` object like `Entry` expects.
-                if !entry.get("before").is_some_and(Value::is_object) {
+                if !entry.is_object() || !entry.get("before").is_some_and(Value::is_object) {
                     return None;
                 }
-                serde_json::from_value(entry).ok()
+                let header: HistoryHeader = serde_json::from_value(entry.clone()).ok()?;
+                seen_ids.insert(header.id).then_some(header)
             })
             .collect()
     }
 
     pub fn read_history(&self) -> Vec<Entry> {
         let entries: Vec<Value> = self.read_json("history.json");
-        // One that can't be read doesn't take the others with it.
-        let mut history: Vec<Entry> =
-            entries.into_iter().filter_map(|entry| serde_json::from_value(entry).ok()).collect();
+        let start = entries.len().saturating_sub(MAX_HISTORY);
+        let mut seen_ids = std::collections::BTreeSet::new();
+        // One that can't be read doesn't take the others with it. Require object-shaped entries
+        // and `before` snapshots so Serde never coerces `before: []` into a default `UiDoc`.
+        let mut history: Vec<Entry> = entries[start..]
+            .iter()
+            .filter_map(|entry| {
+                if !entry.is_object() || !entry.get("before").is_some_and(Value::is_object) {
+                    return None;
+                }
+                let parsed: Entry = serde_json::from_value(entry.clone()).ok()?;
+                seen_ids.insert(parsed.id).then_some(parsed)
+            })
+            .collect();
         let names: Vec<Option<String>> = (0..history.len())
             .map(|n| named_after(&history[..n], history[n].before.spec.themes.get(UNNAMED)?))
             .collect();
@@ -395,11 +487,17 @@ impl Store {
     }
 
     pub fn read_panel_data(&self, id: &str) -> Map<String, Value> {
-        self.read_json(&format!("data/{id}.json"))
+        let Some(rel) = Self::panel_data_rel(id) else {
+            return Map::new();
+        };
+        self.read_json(&rel)
     }
 
     pub fn write_panel_data(&self, id: &str, data: &Map<String, Value>) {
-        self.write_json(&format!("data/{id}.json"), data);
+        let Some(rel) = Self::panel_data_rel(id) else {
+            return;
+        };
+        self.write_json(&rel, data);
     }
 
     /// The files someone else may edit, as they are now.
@@ -418,6 +516,10 @@ impl Store {
             })
             .collect()
     }
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
 /// Copies the file at `path` beside it, under a name that isn't taken and that r3 doesn't read.
@@ -561,5 +663,137 @@ pub mod tests {
         store.0.set_off(false).unwrap();
         store.0.set_off(false).unwrap();
         assert!(!store.0.is_off());
+    }
+
+    #[test]
+    fn panel_storage_and_history_reject_path_traversal_symlinks_and_protected_rules() {
+        let base = std::env::temp_dir().join(format!("r3-ui-boundary-{}", uuid::Uuid::new_v4()));
+        let ui_root = base.join("ui");
+        fs::create_dir_all(ui_root.join("panels")).unwrap();
+        fs::create_dir_all(ui_root.join("data")).unwrap();
+        let state_file = base.join("state.json");
+        let original_state = r#"{"secret":"do-not-leak","panelPermissions":{"fullAccess":false}}"#;
+        write_private_atomic(&state_file, original_state.as_bytes()).unwrap();
+
+        let store = Store::at(ui_root.clone());
+
+        // 1. Direct read/write of panel data with traversal IDs cannot reach sibling state.json.
+        assert!(store.read_panel_data("../../state").is_empty());
+        let mut forged = Map::new();
+        forged.insert("pwned".to_owned(), Value::Bool(true));
+        store.write_panel_data("../../state", &forged);
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+
+        // 1b. Even with a valid panel ID, a symlink inside `ui/data/` cannot reach state.json.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&state_file, ui_root.join("data/clock.json")).unwrap();
+            assert!(store.read_panel_data("clock").is_empty());
+            store.write_panel_data("clock", &forged);
+            assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+            let _ = fs::remove_file(ui_root.join("data/clock.json"));
+        }
+
+        // 2. UiDoc::validate rejects invalid IDs and orphan sources; write_doc refuses invalid IDs.
+        let mut bad_sources_doc = UiDoc::default();
+        bad_sources_doc.sources.insert("../../state".to_owned(), "// evil".to_owned());
+        assert!(bad_sources_doc.validate().is_err());
+        assert!(store.write_doc(&UiDoc::default(), &bad_sources_doc).is_err());
+        assert!(!base.join("state.js").exists());
+
+        let mut orphan_doc = UiDoc::default();
+        orphan_doc.sources.insert("orphan".to_owned(), "// unplaced".to_owned());
+        assert!(orphan_doc.validate().is_err());
+
+        // 3. write_doc cleanup never deletes files outside `panels/` and preserves case-only renames.
+        let outside_js = base.join("keep.js");
+        write_private_atomic(&outside_js, b"// keep").unwrap();
+        let mut corrupt_before = UiDoc::default();
+        corrupt_before.sources.insert("../../keep".to_owned(), "// keep".to_owned());
+        store.write_doc(&corrupt_before, &UiDoc::default()).unwrap();
+        assert_eq!(fs::read_to_string(&outside_js).unwrap(), "// keep");
+
+        let upper = doc(r#"{"panels":{"Clock":{"place":"statusbar"}}}"#, &[("Clock", "// same")]);
+        let lower = doc(r#"{"panels":{"clock":{"place":"statusbar"}}}"#, &[("clock", "// same")]);
+        store.write_doc(&UiDoc::default(), &upper).unwrap();
+        store.write_doc(&upper, &lower).unwrap();
+        assert!(store.read_doc().is_ok(), "case-only panel rename must not delete panel source");
+
+        // 3b. Case-colliding panel IDs within one document are rejected.
+        let mut colliding = doc(
+            r#"{"panels":{"Clock":{"place":"statusbar"}}}"#,
+            &[("Clock", "// a")],
+        );
+        colliding
+            .spec
+            .panels
+            .insert("clock".to_owned(), colliding.spec.panels["Clock"].clone());
+        colliding.sources.insert("clock".to_owned(), "// b".to_owned());
+        assert!(colliding.validate().is_err());
+
+        // 4. Malformed `before: []` is skipped, while an invalid latest history entry errors cleanly
+        // on Undo instead of silently jumping back to an older entry and deleting history.
+        let tampered_history = serde_json::json!([
+            {
+                "id": 1,
+                "name": "legit",
+                "at": 100,
+                "before": {
+                    "spec": { "theme": { "accent": "#2563eb" } },
+                    "sources": {}
+                }
+            },
+            {
+                "id": 99,
+                "name": "array-before",
+                "at": 101,
+                "before": []
+            },
+            {
+                "id": 2,
+                "name": "traversal",
+                "at": 102,
+                "before": {
+                    "spec": { "panels": { "../../state": { "place": "statusbar" } } },
+                    "sources": { "../../state": "r3.save({ pwned: true });" }
+                }
+            },
+            {
+                "id": 3,
+                "name": "protected-bypass",
+                "at": 103,
+                "before": {
+                    "spec": {
+                        "rules": {
+                            "hide-settings": {
+                                "match": "settings",
+                                "set": { "hide": true }
+                            }
+                        }
+                    },
+                    "sources": {}
+                }
+            }
+        ]);
+        write_private_atomic(
+            &ui_root.join("history.json"),
+            tampered_history.to_string().as_bytes(),
+        )
+        .unwrap();
+
+        let entries = store.read_history();
+        assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(store.read_history_headers().len(), 3);
+
+        // 5. Custom::undo rejects the invalid latest entry without silently undoing entry 1 or
+        // rewriting history.json, and never touches sibling state.json.
+        let mut custom = crate::custom::Custom::new(Some(store.clone()));
+        let err = custom.undo().expect_err("invalid latest history entry must error");
+        assert!(err.contains("protected-bypass"), "error must name the entry: {err}");
+        assert_eq!(store.read_history().len(), 3, "history must not be silently truncated");
+        assert!(!base.join("state.js").exists());
+        assert_eq!(fs::read_to_string(&state_file).unwrap(), original_state);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

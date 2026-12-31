@@ -74,7 +74,6 @@ pub struct EnvironmentSessionData {
     pub updating_providers: HashSet<String>,
     pub provider_auth_states: HashMap<String, crate::protocol::ProviderAuthState>,
     pub provider_auth_busy: HashSet<String>,
-    pub opened_provider_auth_flows: HashSet<String>,
     pub latest_server_release: Option<crate::protocol::ServerNpmRelease>,
     pub server_release_checking: bool,
     pub server_updating: bool,
@@ -269,7 +268,6 @@ impl Default for EnvironmentSessionData {
             updating_providers: HashSet::new(),
             provider_auth_states: HashMap::new(),
             provider_auth_busy: HashSet::new(),
-            opened_provider_auth_flows: HashSet::new(),
             latest_server_release: None,
             server_release_checking: false,
             server_updating: false,
@@ -974,7 +972,8 @@ impl AppState {
         live.updating_providers = std::mem::take(&mut self.updating_providers);
         live.provider_auth_states = std::mem::take(&mut self.provider_auth_states);
         live.provider_auth_busy = std::mem::take(&mut self.provider_auth_busy);
-        live.opened_provider_auth_flows = std::mem::take(&mut self.opened_provider_auth_flows);
+        // A sign-in link that arrives after switching servers requires a manual click.
+        self.opened_provider_auth_flows.clear();
         live.latest_server_release = self.latest_server_release.take();
         live.server_release_checking = std::mem::take(&mut self.server_release_checking);
         live.server_updating = std::mem::take(&mut self.server_updating);
@@ -1216,7 +1215,7 @@ impl AppState {
         self.updating_providers = live.updating_providers;
         self.provider_auth_states = live.provider_auth_states;
         self.provider_auth_busy = live.provider_auth_busy;
-        self.opened_provider_auth_flows = live.opened_provider_auth_flows;
+        self.opened_provider_auth_flows.clear();
         self.latest_server_release = live.latest_server_release;
         self.server_release_checking = live.server_release_checking;
         self.server_updating = live.server_updating;
@@ -2487,10 +2486,10 @@ impl AppState {
     }
 
     /// Collects candidate HTTP/HTTPS base URLs by which another machine can reach `target_env_id`.
-    /// Excludes loopback (`127.0.0.1`/`localhost`) addresses and prioritizes HTTPS/Tailscale URLs
-    /// ahead of plain HTTP LAN addresses.
+    /// Excludes loopback and tries every HTTPS endpoint first, then plain-HTTP tailnet, then LAN.
     pub(crate) fn peer_link_urls_for_target(&self, target_env_id: &str) -> Vec<String> {
         let mut preferred: Vec<String> = Vec::new();
+        let mut plain_tailnet: Vec<String> = Vec::new();
         let mut plain_lan: Vec<String> = Vec::new();
         let mut push_unique = |raw: &str, is_tailnet: bool| {
             let Some(norm) = normalize_origin(raw) else {
@@ -2499,15 +2498,20 @@ impl AppState {
             if super::connect::is_loopback_origin(&norm) {
                 return;
             }
-            if norm.starts_with("https://") || is_tailnet {
+            if norm.starts_with("https://") {
                 if !preferred.contains(&norm) {
                     preferred.push(norm);
                 }
-            } else if !plain_lan.contains(&norm) && !preferred.contains(&norm) {
+            } else if is_tailnet {
+                if !plain_tailnet.contains(&norm) {
+                    plain_lan.retain(|u| u != &norm);
+                    plain_tailnet.push(norm);
+                }
+            } else if !plain_tailnet.contains(&norm) && !plain_lan.contains(&norm) {
                 plain_lan.push(norm);
             }
         };
-        // 1. Reported direct endpoints (Tailnet/HTTPS first, then LAN)
+        // 1. Reported direct endpoints and the current connection
         if self.environment.environment_id == target_env_id {
             for ep in &self.direct_endpoints {
                 push_unique(&ep.http_base_url, ep.kind.eq_ignore_ascii_case("tailnet"));
@@ -2532,7 +2536,7 @@ impl AppState {
         {
             for r in &cat.routes {
                 if let Some(u) = r.base_url.as_deref() {
-                    push_unique(u, r.tailscale_network);
+                    push_unique(u, r.tailscale_network || r.kind == RouteKind::Tailnet);
                 }
             }
         }
@@ -2547,6 +2551,7 @@ impl AppState {
         {
             push_unique(&cloud.endpoint.http_base_url, false);
         }
+        preferred.extend(plain_tailnet);
         preferred.extend(plain_lan);
         preferred
     }

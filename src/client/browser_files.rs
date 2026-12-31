@@ -150,21 +150,38 @@ fn form(paths: &[PathBuf], boundary: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Marks a downloaded file with macOS `com.apple.quarantine` so Gatekeeper checks it on first open
-/// even when `r3` is run outside an app bundle.
+/// even when `r3` is run outside an app bundle. Filesystems that report extended attributes as
+/// unsupported log a warning; unexpected failures abort before the file is published at its final path.
 #[cfg(target_os = "macos")]
-fn mark_quarantined(path: &Path) {
+fn mark_quarantined(path: &Path) -> io::Result<()> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let value = format!("0081;{secs:08x};r3;");
-    let _ = std::process::Command::new("/usr/bin/xattr")
-        .args(["-w", "com.apple.quarantine", &value])
+    let done = std::process::Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", &value, "--"])
         .arg(path)
-        .output();
+        .output()?;
+    if done.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("operation not supported") || lower.contains("not supported") {
+        eprintln!("[r3] filesystem does not support quarantine xattr: {stderr}");
+        return Ok(());
+    }
+    Err(io::Error::other(if stderr.is_empty() {
+        format!("could not apply macOS quarantine attribute ({})", done.status)
+    } else {
+        format!("could not apply macOS quarantine attribute: {stderr}")
+    }))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn mark_quarantined(_path: &Path) {}
+fn mark_quarantined(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 /// Gives a page the files it asked for. With none, its question is taken back.
 pub(super) fn give(
@@ -232,9 +249,10 @@ pub(super) fn save(
         }
         file.flush()?;
         drop(file);
+        // Before it gets its name: under that name, nobody can open it without the mark.
+        mark_quarantined(&part)?;
         fs::rename(&part, to)?;
         created_part = false;
-        mark_quarantined(to);
         Ok(())
     })();
     written.map_err(|e| {
@@ -265,6 +283,28 @@ mod tests {
         assert!(form(&[dir.join("gone")], "edge").unwrap_err().starts_with("Could not read gone"));
         // Non-regular files (such as directories) must be refused.
         assert!(form(std::slice::from_ref(&dir), "edge").unwrap_err().contains("not a regular file"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The mark has to be on the file before it is renamed, and to come along.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quarantine_survives_the_rename() {
+        let dir = std::env::temp_dir().join(format!("r3-quarantine-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (part, to) = (dir.join("-w.part"), dir.join("-d.txt"));
+        fs::write(&part, "hello").unwrap();
+        mark_quarantined(&part).unwrap();
+        fs::rename(&part, &to).unwrap();
+        let read = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine", "--"])
+            .arg(&to)
+            .output()
+            .unwrap();
+        let value = String::from_utf8_lossy(&read.stdout).into_owned();
+        assert!(value.starts_with("0081;") && value.trim_end().ends_with(";r3;"), "{value:?}");
+        // Unexpected quarantine failures must surface as errors instead of publishing unmarked files.
+        assert!(mark_quarantined(&dir.join("gone")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

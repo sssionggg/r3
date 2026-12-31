@@ -6,7 +6,7 @@
 //! (`server.runStorageCleanup`, `server.reclaimDatabaseSpace`), and per-thread MCP/tool toggles
 //! (`tools.list`, `thread.tool-overrides.set`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::json;
 
@@ -158,6 +158,12 @@ impl AppState {
         });
     }
 
+    /// Track sign-in clicks by provider instance. Server-supplied flow IDs and URLs
+    /// cannot create new opportunities to open the browser.
+    fn provider_auth_auto_open_pending(&mut self) -> &mut HashSet<String> {
+        &mut self.opened_provider_auth_flows
+    }
+
     pub fn start_provider_auth(&mut self, instance_id: &str) {
         if !self.connection.is_live() || self.provider_auth_busy.contains(instance_id) {
             return;
@@ -167,12 +173,14 @@ impl AppState {
             return;
         }
         self.provider_auth_busy.insert(instance_id.to_owned());
+        self.provider_auth_auto_open_pending().insert(instance_id.to_owned());
         self.send_bridge(ClientCommand::ProviderAuthStart {
             instance_id: instance_id.to_owned(),
         });
     }
 
     pub fn cancel_provider_auth(&mut self, instance_id: &str) {
+        self.provider_auth_auto_open_pending().remove(instance_id);
         if !self.connection.is_live() || !self.can("providers:manage") {
             return;
         }
@@ -484,6 +492,27 @@ impl AppState {
         }
     }
 
+    fn handle_provider_auth_link(&mut self, instance_id: &str, state: &mut ProviderAuthState) {
+        let Some(url) = state.effective_url().and_then(crate::protocol::safe_external_url) else {
+            return;
+        };
+        if !url.starts_with("https://") {
+            // Settings shows the message beside the manual Open sign-in button.
+            let message = state.message.get_or_insert_default();
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str(&format!("Review {url} before opening it over insecure HTTP."));
+            return;
+        }
+        if (state.instance_id.is_empty() || state.instance_id == instance_id)
+            && self.provider_auth_auto_open_pending().remove(instance_id)
+        {
+            open_external_url(&url);
+            self.set_notice_banner("Opened provider sign-in in your browser");
+        }
+    }
+
     pub(super) fn finish_provider_auth_state(
         &mut self,
         instance_id: &str,
@@ -491,32 +520,18 @@ impl AppState {
     ) {
         match result {
             Ok(state) => {
-                let state = *state;
-                let active = state.is_active();
-                if active {
+                let mut state = *state;
+                if state.is_active() {
                     self.provider_auth_busy.insert(instance_id.to_owned());
+                    self.handle_provider_auth_link(instance_id, &mut state);
                 } else {
                     self.provider_auth_busy.remove(instance_id);
-                    if let Some(fid) = state.flow_id.as_deref() {
-                        self.opened_provider_auth_flows
-                            .remove(&format!("{instance_id}:{fid}"));
-                    }
+                    self.provider_auth_auto_open_pending().remove(instance_id);
                     self.send_bridge(ClientCommand::ProviderAuthUnsubscribe {
                         instance_id: instance_id.to_owned(),
                     });
                 }
-                if let Some(url) = state.effective_url() {
-                    let open_key = state
-                        .flow_id
-                        .as_deref()
-                        .filter(|f| !f.trim().is_empty())
-                        .map(|f| format!("{instance_id}:{f}"))
-                        .unwrap_or_else(|| format!("{instance_id}:{url}"));
-                    if self.opened_provider_auth_flows.insert(open_key) {
-                        open_external_url(url);
-                        self.set_notice_banner("Opened provider sign-in in your browser");
-                    }
-                } else if state.phase == "succeeded" || state.phase == "idle" {
+                if state.phase == "succeeded" || state.phase == "idle" {
                     if let Some(msg) = state.message.as_deref().filter(|m| !m.trim().is_empty()) {
                         self.set_notice_banner(msg);
                     }
@@ -528,14 +543,12 @@ impl AppState {
                         .unwrap_or_else(|| "Provider authentication failed.".to_owned());
                     self.set_error_banner(msg);
                 }
-                if state.phase == "succeeded" {
-                    self.refresh_providers();
-                }
                 self.provider_auth_states
                     .insert(instance_id.to_owned(), state);
             }
             Err(err) => {
                 self.provider_auth_busy.remove(instance_id);
+                self.provider_auth_auto_open_pending().remove(instance_id);
                 let msg = self.humanize_server_error(&err);
                 self.set_error_banner(msg);
             }

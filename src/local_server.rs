@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::protocol::{EnvironmentDescriptor, is_loopback_host};
+use crate::t3_connect::read_json_bounded;
+
+const MAX_DESCRIPTOR_JSON_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredLocalServer {
@@ -294,7 +297,7 @@ pub fn discover_local_servers_in(base_dirs: &[PathBuf]) -> Vec<DiscoveredLocalSe
         let Ok(resp) = agent.get(&probe_url).call() else {
             continue;
         };
-        let Ok(desc) = resp.into_json::<EnvironmentDescriptor>() else {
+        let Ok(desc) = read_json_bounded::<EnvironmentDescriptor>(resp, MAX_DESCRIPTOR_JSON_BYTES) else {
             continue;
         };
         if desc.environment_id.is_empty() || !seen_env_ids.insert(desc.environment_id.clone()) {

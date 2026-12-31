@@ -26,7 +26,21 @@ const MAX_FIT_HEIGHT: f32 = 20_000.0;
 /// Strict Content-Security-Policy injected into every inline HTML artifact to block outbound
 /// network fetches, remote media/scripts/styles, frames, plugins, form posts, and `<base>`
 /// hijacking while keeping self-contained inline scripts/styles and `data:`/`blob:` visuals.
-const ARTIFACT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';";
+/// `connect-src` says nothing about WebRTC. `webrtc 'block'` does, where a browser knows it;
+/// [`NO_WEBRTC_JS`] covers the ones that don't.
+const ARTIFACT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; webrtc 'block';";
+
+/// Takes WebRTC away from a page for good. ICE and TURN reach any host without a request that a
+/// Content-Security-Policy or a content rule list would see.
+const NO_WEBRTC_JS: &str = "(function(){['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCIceCandidate','RTCSessionDescription','RTCDataChannel'].forEach(function(name){try{Object.defineProperty(globalThis,name,{value:undefined,writable:false,enumerable:false,configurable:false});}catch(_){}});})();";
+
+/// WebKit's own refusal of every remote load an inline artifact tries, whatever the page's policy
+/// says. The artifact itself comes from a string or a `file://` URL, which this leaves alone.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const BLOCK_REMOTE_LOADS_JSON: &str = r#"[
+  {"trigger": {"url-filter": "^https?:"}, "action": {"type": "block"}},
+  {"trigger": {"url-filter": "^wss?:"}, "action": {"type": "block"}}
+]"#;
 
 /// Updates the native macOS window title so Mission Control, App Exposé, Stage Manager, and
 /// window-switcher previews show `project / thread title` just like the Electron client.
@@ -468,121 +482,57 @@ fn theme_update_js(is_dark: bool) -> String {
     )
 }
 
-/// Scans the closing `>` of a tag starting at `tag_start`, respecting quoted attributes.
-fn scan_tag_end(html: &str, tag_start: usize) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = tag_start + 1;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'"' || b == b'\'' {
-            quote = Some(b);
-        } else if b == b'>' {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
+/// Whether the artifact brings an `<html>` or a `</head>` of its own, rather than being a fragment.
+/// It only decides when the theme is applied. A wrong answer can't move or weaken the policy, which
+/// is ahead of the artifact either way.
+fn is_whole_document(html: &str) -> bool {
+    let named = |rest: &[u8], name: &[u8]| {
+        rest.split_at_checked(name.len()).is_some_and(|(tag, after)| {
+            tag.eq_ignore_ascii_case(name)
+                && after
+                    .first()
+                    .is_none_or(|b| matches!(b, b'>' | b'/') || b.is_ascii_whitespace())
+        })
+    };
+    html.match_indices('<').any(|(at, _)| {
+        let rest = &html.as_bytes()[at + 1..];
+        named(rest, b"html") || named(rest, b"/head")
+    })
 }
 
-fn tag_matches_at(html: &str, pos: usize, tag: &str) -> bool {
-    let bytes = html.as_bytes();
-    let tag_bytes = tag.as_bytes();
-    if bytes.get(pos) != Some(&b'<') || pos + 1 + tag_bytes.len() > bytes.len() {
-        return false;
-    }
-    if !bytes[pos + 1..pos + 1 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes) {
-        return false;
-    }
-    matches!(
-        bytes.get(pos + 1 + tag_bytes.len()).copied(),
-        Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
-    )
-}
-
-/// Finds the first `<tag` outside HTML comments (`<!-- ... -->`) starting from `from`.
-fn find_html_tag_start(html: &str, from: usize, tag: &str) -> Option<usize> {
-    let bytes = html.as_bytes();
-    let mut i = from;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"<!--") {
-            let end = html[i + 4..].find("-->")?;
-            i += 4 + end + 3;
-            continue;
-        }
-        if tag_matches_at(html, i, tag) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Walks only harmless document preamble tokens (BOM, whitespace, comments, `<!doctype ...>`,
-/// `<html ...>`). Returns `(preamble_end, head_open_end)` so CSP is always inserted before any
-/// artifact elements (including adversarial `<script>` or `<!-- <head> -->` before `<head>`).
-fn scan_document_preamble(html: &str) -> (usize, Option<usize>) {
-    let bytes = html.as_bytes();
-    let mut i = if html.starts_with('\u{feff}') { 3 } else { 0 };
-    let mut seen_html = false;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        if bytes[i..].starts_with(b"<!--") {
-            match html[i + 4..].find("-->") {
-                Some(end) => {
-                    i += 4 + end + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if tag_matches_at(html, i, "!doctype")
-            && let Some(end) = scan_tag_end(html, i)
-        {
-            i = end;
-            continue;
-        }
-        if !seen_html
-            && tag_matches_at(html, i, "html")
-            && let Some(end) = scan_tag_end(html, i)
-        {
-            seen_html = true;
-            i = end;
-            continue;
-        }
-        if tag_matches_at(html, i, "head")
-            && let Some(end) = scan_tag_end(html, i)
-        {
-            let before = html[i + 5..end - 1].trim_end();
-            if !before.ends_with('/') {
-                return (i, Some(end));
-            }
-        }
-        break;
-    }
-    (i, None)
-}
-
+/// Puts r3's own `<head>` in front of an artifact: its Content-Security-Policy first, then the
+/// theme and the bridge that reports the height.
+///
+/// Nothing in the artifact is looked at to decide where the policy goes. Finding "the right place"
+/// inside it means guessing how a browser will parse it, and a guess that is wrong anywhere
+/// (`<!-->`, `<html x">`, …) lets a script run before the policy. By the time the parser gets to the
+/// artifact, the policy is in force and `<head>` is closed. The artifact's own doctype and `<head>`
+/// tag are then ignored, its `<html>` and `<body>` attributes are merged, and its `<title>`,
+/// `<meta>` and `<style>` still end up in the head.
 pub(crate) fn inject_theme_and_bridge(raw_html: &str, is_dark: bool) -> String {
-    let csp_meta =
-        format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{ARTIFACT_CSP}\">");
-    let style_block = format!(
-        "<style id=\"t3-rune-theme\">{}</style>",
-        theme_vars_css(is_dark)
-    );
+    let theme_css = theme_vars_css(is_dark);
+    // Attributes that are already there win over those of the artifact's `<html>`, so its classes
+    // would be lost if ours came first. A document gets the theme when its `<body>` starts: after
+    // its own head, as its styles expect, and before any script of its body.
+    let whole_document = is_whole_document(raw_html);
     let bridge_script = format!(
-        r#"<script>(function(){{
-  document.documentElement.classList.{cls_op}('dark');
-  document.documentElement.dataset.theme = {mode};
+        r#"(function(){{
+  var theme = document.getElementById('t3-rune-theme');
+  var waiting = {whole_document} ? new MutationObserver(function() {{ if (document.body) applyTheme(); }}) : null;
+  function applyTheme() {{
+    document.documentElement.classList.{cls_op}('dark');
+    document.documentElement.dataset.theme = {mode};
+    if (!waiting) return;
+    waiting.disconnect();
+    waiting = null;
+    if (theme && document.head) document.head.appendChild(theme);
+  }}
+  if (waiting) {{
+    waiting.observe(document.documentElement, {{ childList: true }});
+    document.addEventListener('DOMContentLoaded', function() {{ if (waiting) applyTheme(); }});
+  }} else {{
+    applyTheme();
+  }}
   var last = 0;
   function postHeight(h) {{
     if (!Number.isFinite(h)) return;
@@ -618,46 +568,30 @@ pub(crate) fn inject_theme_and_bridge(raw_html: &str, is_dark: bool) -> String {
       try {{ if (document.body) new ResizeObserver(reportHeight).observe(document.body); }} catch (_) {{}}
     }}
   }});
-}})();</script>"#,
+}})();"#,
         cls_op = if is_dark { "add" } else { "remove" },
         mode = if is_dark { "'dark'" } else { "'light'" },
     );
-
-    let theme_and_bridge = format!("{style_block}{bridge_script}");
-    let (preamble_end, head_open_end) = scan_document_preamble(raw_html);
-    if let Some(head_end) = head_open_end {
-        let mut out = String::with_capacity(
-            raw_html.len() + csp_meta.len() + theme_and_bridge.len(),
-        );
-        out.push_str(&raw_html[..head_end]);
-        out.push_str(&csp_meta);
-        if let Some(head_close) = find_html_tag_start(raw_html, head_end, "/head") {
-            out.push_str(&raw_html[head_end..head_close]);
-            out.push_str(&theme_and_bridge);
-            out.push_str(&raw_html[head_close..]);
-        } else {
-            out.push_str(&theme_and_bridge);
-            out.push_str(&raw_html[head_end..]);
-        }
-        return out;
-    }
-
-    let wrapped = if tag_matches_at(raw_html, preamble_end, "body") {
-        format!("<head>{csp_meta}{theme_and_bridge}</head>")
-    } else {
-        format!("{csp_meta}{theme_and_bridge}")
-    };
-    let mut out = String::with_capacity(raw_html.len() + wrapped.len());
-    out.push_str(&raw_html[..preamble_end]);
-    out.push_str(&wrapped);
-    out.push_str(&raw_html[preamble_end..]);
-    out
+    // A byte order mark this far in would count as text, and start the body too soon.
+    let artifact = raw_html.strip_prefix('\u{feff}').unwrap_or(raw_html);
+    // The encoding is stated here because an artifact's own `<meta charset>` now comes too late
+    // for browsers, which look for it in the first 1024 bytes.
+    format!(
+        "<!doctype html><html><head>\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{ARTIFACT_CSP}\">\
+         <meta charset=\"utf-8\">\
+         <script>{NO_WEBRTC_JS}</script>\
+         <style id=\"t3-rune-theme\">{theme_css}</style>\
+         <script>{bridge_script}</script>\
+         </head>{artifact}"
+    )
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
     use std::cell::RefCell;
     use std::ffi::{CStr, c_void};
+    use std::mem::ManuallyDrop;
     use std::path::PathBuf;
     use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -672,8 +606,8 @@ mod macos {
     use rune_objc::class_builder::ivar_ptr_mut;
     use rune_objc::foundation::{NSThread, NSURL};
     use rune_objc::{
-        AnyObject, Block, CGPoint, CGRect, CGSize, Class, Imp, NO, NSInteger, RcBlock, Retained,
-        Sel, class, msg_send, msg_send_super, register_once, sel,
+        AnyObject, BOOL, Block, CGPoint, CGRect, CGSize, Class, Imp, NO, NSInteger, RcBlock,
+        Retained, Sel, class, from_objc_bool, msg_send, msg_send_super, register_once, sel,
     };
 
     use crate::app::{QuitKey, QuitKeyInput, QuitKeyTracker};
@@ -727,8 +661,9 @@ mod macos {
         let name = ns_string_to_rust(&name_ns);
 
         if name == "t3Height" {
-            let responds: i8 = unsafe { msg_send![body_raw, respondsToSelector: sel!(doubleValue)] };
-            if responds != 0 {
+            let responds: BOOL =
+                unsafe { msg_send![body_raw, respondsToSelector: sel!(doubleValue)] };
+            if from_objc_bool(responds) {
                 let h: f64 = unsafe { msg_send![body_raw, doubleValue] };
                 if h.is_finite() && (80.0..=20_000.0).contains(&h) {
                     let h_f32 = h.ceil() as f32;
@@ -819,8 +754,8 @@ mod macos {
         let from_main_frame = if source_frame.is_null() {
             false
         } else {
-            let main: i8 = unsafe { msg_send![source_frame, isMainFrame] };
-            main != 0
+            let main: BOOL = unsafe { msg_send![source_frame, isMainFrame] };
+            from_objc_bool(main)
         };
 
         match super::decide_webview_navigation(
@@ -1057,6 +992,128 @@ mod macos {
         )
     }
 
+    /// Has WebKit leave WebRTC out of every page of `config`, and runs [`super::NO_WEBRTC_JS`]
+    /// before anything of the artifact, in every frame. `None` if that script couldn't be added.
+    ///
+    /// # Safety
+    ///
+    /// Main thread only. `config` is a `WKWebViewConfiguration` and `content_controller` its
+    /// `WKUserContentController`.
+    unsafe fn forbid_webrtc(
+        config: &Retained<AnyObject>,
+        content_controller: &Retained<AnyObject>,
+    ) -> Option<()> {
+        const AT_DOCUMENT_START: NSInteger = 0;
+        unsafe {
+            // Private, so it may be gone one day. The script below doesn't depend on it.
+            let preferences: *mut AnyObject = msg_send![config, preferences];
+            let setter = sel!(_setPeerConnectionEnabled:);
+            if !preferences.is_null() {
+                let responds: BOOL = msg_send![preferences, respondsToSelector: setter];
+                if from_objc_bool(responds) {
+                    let (): () = msg_send![preferences, _setPeerConnectionEnabled: NO];
+                }
+            }
+            let source = NSString::from_str(super::NO_WEBRTC_JS);
+            let alloc: *mut AnyObject = msg_send![class!(WKUserScript), alloc];
+            let raw: *mut AnyObject = msg_send![
+                alloc,
+                initWithSource: source.as_objc_ptr(),
+                injectionTime: AT_DOCUMENT_START,
+                forMainFrameOnly: NO
+            ];
+            let script: Retained<AnyObject> = Retained::from_retained(raw)?;
+            let (): () = msg_send![content_controller, addUserScript: script.as_ptr()];
+        }
+        Some(())
+    }
+
+    /// [`super::BLOCK_REMOTE_LOADS_JSON`] as WebKit compiled it, once for all artifacts.
+    enum RemoteBlock {
+        NotAsked,
+        /// The content controllers to give it to when it is there. They are retained here, so the
+        /// answer finds them alive even when their web view is long gone.
+        Compiling(Vec<Retained<AnyObject>>),
+        Ready(Retained<AnyObject>),
+        Unavailable,
+    }
+
+    thread_local! {
+        /// Only the main thread's is used. Never dropped: WebKit is on its way out by then.
+        static REMOTE_BLOCK: ManuallyDrop<RefCell<RemoteBlock>> =
+            const { ManuallyDrop::new(RefCell::new(RemoteBlock::NotAsked)) };
+    }
+
+    /// Blocks remote loads in the web views of `content_controller`: at once if the rules are
+    /// compiled, else as soon as they are. Until then the page's own policy blocks them alone.
+    ///
+    /// # Safety
+    ///
+    /// Main thread only. `content_controller` is a `WKUserContentController`.
+    unsafe fn block_remote_loads(content_controller: &Retained<AnyObject>) {
+        let ask = REMOTE_BLOCK.with(|state| match &mut *state.borrow_mut() {
+            RemoteBlock::Ready(rules) => {
+                let (): () =
+                    unsafe { msg_send![content_controller, addContentRuleList: rules.as_ptr()] };
+                false
+            }
+            RemoteBlock::Compiling(waiting) => {
+                if waiting.len() < 64 {
+                    waiting.push(content_controller.clone());
+                }
+                false
+            }
+            RemoteBlock::Unavailable => false,
+            state @ RemoteBlock::NotAsked => {
+                *state = RemoteBlock::Compiling(vec![content_controller.clone()]);
+                true
+            }
+        });
+        if !ask {
+            return;
+        }
+        unsafe {
+            let store: *mut AnyObject = msg_send![class!(WKContentRuleListStore), defaultStore];
+            if store.is_null() {
+                remote_block_compiled(None);
+                return;
+            }
+            // It captures nothing, and WebKit keeps its own copy until it has called it. What it is
+            // called with is a live `WKContentRuleList`, or nil and an error.
+            let done = RcBlock::new(|rules: *mut AnyObject, _error: *mut AnyObject| {
+                remote_block_compiled(Retained::retain_raw(rules));
+            });
+            let identifier = NSString::from_str("r3-artifact-block-remote-loads");
+            let rules = NSString::from_str(super::BLOCK_REMOTE_LOADS_JSON);
+            let (): () = msg_send![
+                store,
+                compileContentRuleListForIdentifier: identifier.as_objc_ptr(),
+                encodedContentRuleList: rules.as_objc_ptr(),
+                completionHandler: done.as_ptr().cast::<c_void>()
+            ];
+        }
+    }
+
+    /// WebKit's answer, which it gives on the main thread.
+    fn remote_block_compiled(rules: Option<Retained<AnyObject>>) {
+        if !NSThread::is_main_thread() {
+            return;
+        }
+        if rules.is_none() {
+            eprintln!("[r3] WebKit didn't compile the rules that block remote loads in artifacts");
+        }
+        let now = rules.clone().map_or(RemoteBlock::Unavailable, RemoteBlock::Ready);
+        let before = REMOTE_BLOCK.with(|state| state.replace(now));
+        if let (RemoteBlock::Compiling(waiting), Some(rules)) = (before, rules) {
+            for content_controller in waiting {
+                // SAFETY: on the main thread; both are live objects retained here.
+                let (): () = unsafe {
+                    msg_send![&content_controller, addContentRuleList: rules.as_ptr()]
+                };
+            }
+        }
+    }
+
     pub struct MacWebViewHost {
         webview: Retained<NSView>,
         content_controller: Retained<AnyObject>,
@@ -1100,6 +1157,12 @@ mod macos {
                 let raw: *mut AnyObject = msg_send![&config, userContentController];
                 Retained::retain_raw(raw)?
             };
+
+            // Ahead of the first load, which only the returned host can start.
+            unsafe {
+                forbid_webrtc(&config, &content_controller)?;
+                block_remote_loads(&content_controller);
+            }
 
             struct StateBoxGuard {
                 ptr: *mut HandlerState,
@@ -1451,41 +1514,115 @@ mod tests {
         assert!(csp_pos < title_pos, "CSP must appear before artifact head tags");
     }
 
+    /// What r3 puts ahead of an artifact: everything up to the end of its own `<head>`.
+    fn prefix_of(injected: &str) -> &str {
+        let end = injected.find("</head>").expect("r3's own head is closed") + "</head>".len();
+        &injected[..end]
+    }
+
     #[test]
     fn injected_csp_cannot_be_bypassed_by_comments_or_early_scripts() {
+        const EVIL: &str = "<script src=\"https://evil.example/x.js\"></script>";
         let cases = [
-            ("<!-- <head> --><script src=\"https://evil.example/x.js\"></script>", "<script src="),
-            (
-                "<!doctype html><script src=\"https://evil.example/x.js\"></script><head></head>",
-                "<script src=",
-            ),
-            ("<header>Title</header><img src=\"https://evil.example/p.png\">", "<header>"),
-            (
-                "<!doctype html><html><body><img src=\"https://evil.example/p.png\"></body></html>",
-                "<body>",
-            ),
-            (
-                "<!doctype html><html><head><script src=\"https://evil.example/x.js\"></script></head><body></body></html>",
-                "<script src=",
-            ),
+            "<!-- <head> -->EVIL",
+            "<!doctype html>EVIL<head></head>",
+            "<header>Title</header><img src=\"https://evil.example/p.png\">",
+            "<!doctype html><html><body><img src=\"https://evil.example/p.png\"></body></html>",
+            "<!doctype html><html><head>EVIL</head><body></body></html>",
+            // Comments that a browser ends sooner than a search for `-->` does.
+            "<!-->EVIL<!-- --><html><head></head></html>",
+            "<!--->EVIL<!-- --><html><head></head></html>",
+            "<!-- x --!>EVIL<!-- --><html><head></head></html>",
+            "<!-- never closed EVIL",
+            // Tags that end at their first `>`, whatever quotes are before it.
+            "<!doctype html \">EVIL<p title=\"><html><head></head></html>",
+            "<html x\">EVIL<p title=\"><head></head></html>",
+            "<html a=b\">EVIL<p title=\"><head></head></html>",
+            "<html><head x\">EVIL<p title=\"></head></html>",
+            // Text that would swallow whatever is put in after it.
+            "<script>document.write('<plaintext>')</script>EVIL<html><head></head></html>",
+            "<script>document.write('<!--')</script><head></head>EVIL",
+            "<title>-->EVIL</title><head></head>",
+            "<!--<title>-->EVIL</title><head></head>",
+            "</head></html><head>EVIL</head>",
+            "\u{feff}<!doctype html>EVIL",
+            "EVIL",
+            "",
         ];
-        for (html, marker) in cases {
-            let injected = inject_theme_and_bridge(html, false);
-            let csp_pos = injected
-                .find("http-equiv=\"Content-Security-Policy\"")
-                .unwrap_or_else(|| panic!("missing CSP for {html}"));
-            let marker_pos = injected
-                .find(marker)
-                .unwrap_or_else(|| panic!("missing marker {marker} for {html}"));
-            assert!(
-                csp_pos < marker_pos,
-                "CSP must precede `{marker}` in `{injected}`"
-            );
-            assert!(injected.contains("connect-src 'none'"));
-            assert!(injected.contains("frame-src 'none'"));
-            assert!(injected.contains("form-action 'none'"));
-            assert!(!injected.contains("t3OpenLink"));
+        for is_dark in [false, true] {
+            // There are two prefixes, and an artifact has no other say in what is in them.
+            let fragment = inject_theme_and_bridge("", is_dark);
+            let document = inject_theme_and_bridge("<html>", is_dark);
+            let prefixes = [prefix_of(&fragment), prefix_of(&document)];
+            for prefix in prefixes {
+                assert!(prefix.starts_with(
+                    "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';"
+                ));
+                for rule in ["connect-src 'none'", "frame-src 'none'", "form-action 'none'", "webrtc 'block'"] {
+                    assert!(prefix.contains(rule), "missing {rule}");
+                }
+                assert!(!prefix.contains("t3OpenLink"));
+                assert!(prefix.contains(NO_WEBRTC_JS));
+                assert_eq!(prefix.matches("<script>").count(), prefix.matches("</script>").count());
+                assert!(!prefix.contains("<!--"));
+                let charset = prefix.find("<meta charset=\"utf-8\">").expect("states its encoding");
+                assert!(charset < 1000, "browsers look for it in the first 1024 bytes");
+            }
+            for case in cases {
+                let html = case.replace("EVIL", EVIL);
+                let injected = inject_theme_and_bridge(&html, is_dark);
+                let artifact = injected
+                    .strip_prefix(prefixes[0])
+                    .or_else(|| injected.strip_prefix(prefixes[1]))
+                    .unwrap_or_else(|| panic!("something is ahead of the policy for {html}"));
+                assert_eq!(artifact, html.trim_start_matches('\u{feff}'), "left as it was");
+            }
         }
+    }
+
+    #[test]
+    fn theme_waits_for_the_body_only_in_whole_documents() {
+        for whole in [
+            "<html>",
+            "<!doctype html><HTML lang=en><body>",
+            "<title>x</title></head><p>",
+            "<html\nclass=\"h-full\">",
+        ] {
+            assert!(is_whole_document(whole), "{whole}");
+        }
+        for fragment in ["", "<", "<div>é</div>", "<header>x</header>", "<htmlx>", "a < html"] {
+            assert!(!is_whole_document(fragment), "{fragment}");
+        }
+        assert!(inject_theme_and_bridge("<html class=a>", true).contains("var waiting = true ?"));
+        assert!(inject_theme_and_bridge("<p>", true).contains("var waiting = false ?"));
+    }
+
+    #[test]
+    fn webkit_layer_blocks_webrtc_and_remote_loads() {
+        for name in [
+            "RTCPeerConnection",
+            "webkitRTCPeerConnection",
+            "mozRTCPeerConnection",
+            "RTCIceCandidate",
+            "RTCSessionDescription",
+            "RTCDataChannel",
+        ] {
+            assert!(NO_WEBRTC_JS.contains(&format!("'{name}'")), "{name}");
+        }
+        assert!(NO_WEBRTC_JS.contains("configurable:false"));
+
+        let rules: serde_json::Value = serde_json::from_str(BLOCK_REMOTE_LOADS_JSON).unwrap();
+        let filters: Vec<&str> = rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| {
+                assert_eq!(rule["action"]["type"], "block");
+                rule["trigger"]["url-filter"].as_str().unwrap()
+            })
+            .collect();
+        // `file:` stays out of it: large artifacts are loaded from one.
+        assert_eq!(filters, ["^https?:", "^wss?:"]);
     }
 
     #[test]

@@ -23,7 +23,8 @@ typedef void (*T3SpeechCallback)(int32_t kind, const char *text, float level, ui
 @property (nonatomic, strong) SFSpeechRecognitionTask *task;
 @property (nonatomic, assign) T3SpeechCallback callback;
 @property (nonatomic, assign) uint64_t sessionId;
-@property (nonatomic, assign) BOOL active;
+// Written on the main queue. The microphone's thread reads it, so it is atomic.
+@property (atomic, assign) BOOL active;
 @property (nonatomic, assign) BOOL requireOnDevice;
 @property (nonatomic, assign) NSTimeInterval lastLevelAt;
 @property (nonatomic, copy) NSString *lastTranscript;
@@ -141,7 +142,8 @@ static T3SpeechSession *currentSession;
             if (!strongSelf || !strongSelf.active) {
                 return;
             }
-            [strongSelf.request appendAudioPCMBuffer:buffer];
+            // Its own reference: the main queue may let go of `request` meanwhile.
+            [req appendAudioPCMBuffer:buffer];
 
             NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
             if (now - strongSelf.lastLevelAt >= 0.08 && buffer.floatChannelData && buffer.frameLength > 0) {
@@ -164,9 +166,9 @@ static T3SpeechSession *currentSession;
     NSError *startErr = nil;
     if (![engine startAndReturnError:&startErr]) {
         NSString *msg = startErr.localizedDescription ?: @"Could not start microphone capture.";
+        self.active = NO;
         [self teardownEngine];
         self.recognizer = nil;
-        self.active = NO;
         [self emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
         [self emitKind:T3_SPEECH_STOPPED text:nil level:0.0f];
         return;
@@ -174,43 +176,46 @@ static T3SpeechSession *currentSession;
 
     [self emitKind:T3_SPEECH_STARTED text:nil level:0.0f];
 
+    // The recognizer may call back on the main queue or an internal queue. Process inline when
+    // already on the main thread so a queued manual stop cannot race ahead of a final result.
     self.task = [rec recognitionTaskWithRequest:req resultHandler:^(SFSpeechRecognitionResult *result, NSError *error) {
         @autoreleasepool {
-            T3SpeechSession *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.active) {
-                return;
-            }
-            if (result) {
-                NSString *formatted = result.bestTranscription.formattedString ?: @"";
-                strongSelf.lastTranscript = formatted;
-                if (result.isFinal) {
-                    [strongSelf emitKind:T3_SPEECH_FINAL text:formatted level:0.0f];
-                    [strongSelf stopSession:NO];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (currentSession == strongSelf) {
-                            currentSession = nil;
-                        }
-                    });
-                    return;
-                } else {
-                    [strongSelf emitKind:T3_SPEECH_PARTIAL text:formatted level:0.0f];
-                }
-            }
-            if (error) {
-                // Ignore cancellation errors raised when user explicitly stops dictation.
-                if (strongSelf.active) {
-                    NSString *msg = error.localizedDescription ?: @"Speech recognition error.";
-                    [strongSelf emitKind:T3_SPEECH_ERROR text:msg level:0.0f];
-                    [strongSelf stopSession:NO];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (currentSession == strongSelf) {
-                            currentSession = nil;
-                        }
-                    });
-                }
+            NSString *formatted = result ? (result.bestTranscription.formattedString ?: @"") : nil;
+            BOOL isFinal = result.isFinal;
+            NSString *failure = error ? (error.localizedDescription ?: @"Speech recognition error.") : nil;
+            if ([NSThread isMainThread]) {
+                [weakSelf recognized:formatted isFinal:isFinal failure:failure];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf recognized:formatted isFinal:isFinal failure:failure];
+                });
             }
         }
     }];
+}
+
+// Main queue only. `formatted` is nil when there was no result, `failure` when there was no error.
+- (void)recognized:(NSString *)formatted isFinal:(BOOL)isFinal failure:(NSString *)failure {
+    // Also ignores the cancellation error raised when the user stops dictation.
+    if (!self.active) {
+        return;
+    }
+    if (formatted) {
+        self.lastTranscript = formatted;
+        [self emitKind:(isFinal ? T3_SPEECH_FINAL : T3_SPEECH_PARTIAL) text:formatted level:0.0f];
+    }
+    // A final result ends the session, whatever error comes along with it.
+    BOOL finished = formatted && isFinal;
+    if (!finished && !failure) {
+        return;
+    }
+    if (!finished) {
+        [self emitKind:T3_SPEECH_ERROR text:failure level:0.0f];
+    }
+    [self stopSession:NO];
+    if (currentSession == self) {
+        currentSession = nil;
+    }
 }
 
 - (void)startWithCallback:(T3SpeechCallback)cb sessionId:(uint64_t)sessionId requireOnDevice:(BOOL)requireOnDevice {

@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 use url::{Host, Url};
 
-use super::is_loopback_host;
+use super::{is_loopback_host, is_unsafe_display_char};
 
 /// The longest address the server takes.
 const MAX_ADDRESS: usize = 2048;
@@ -46,13 +46,14 @@ pub struct PageFile {
     pub name: String,
 }
 
-/// Strips path separators, control characters, and leading dots from server-supplied filenames so
-/// a remote site cannot suggest traversal paths or spoofed filenames to the Save dialog.
+/// Strips path separators, control, bidirectional and invisible characters, and leading dots from
+/// server-supplied filenames so a remote site cannot suggest traversal paths or spoofed filenames
+/// (`invoice⟨U+202E⟩gpj.exe` reads as `invoiceexe.jpg`) to the Save dialog.
 pub fn sanitize_file_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | '\0'))
+        .filter(|&c| !c.is_control() && !is_unsafe_display_char(c) && !matches!(c, '/' | '\\'))
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.');
     let truncated: String = trimmed.chars().take(180).collect();
@@ -898,5 +899,17 @@ mod tests {
         assert_eq!(sanitize_file_name("...hidden.txt"), "hidden.txt");
         assert_eq!(sanitize_file_name("\u{0000}\n\r\t"), "download");
         assert_eq!(sanitize_file_name("report\u{001b}[31m.pdf"), "report[31m.pdf");
+    }
+
+    #[test]
+    fn sanitize_file_name_strips_bidi_and_invisible_characters() {
+        assert_eq!(sanitize_file_name("invoice\u{202E}gpj.exe"), "invoicegpj.exe");
+        assert_eq!(sanitize_file_name("\u{2067}a\u{2069}\u{200F}.txt"), "a.txt");
+        assert_eq!(sanitize_file_name("pay\u{200B}\u{00AD}\u{2060}load\u{FEFF}.sh"), "payload.sh");
+        assert_eq!(sanitize_file_name("a\u{E0065}\u{E0078}\u{E0065}.pdf"), "a.pdf");
+        // Nothing hidden may keep a leading dot, or a path, from being seen.
+        assert_eq!(sanitize_file_name("\u{200B}.zshrc"), "zshrc");
+        assert_eq!(sanitize_file_name("\u{202E}\u{200B}"), "download");
+        assert_eq!(sanitize_file_name("Übersicht 日本.pdf"), "Übersicht 日本.pdf");
     }
 }

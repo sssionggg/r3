@@ -24,7 +24,7 @@ use crate::custom::fences::{find_changes, mentions_change};
 use crate::ui::custom::{card::change_card, memo};
 use crate::app::{AppState, thread_find_word_key};
 use crate::protocol::{
-    ChatAttachmentSummary, format_byte_size, local_utc_offset_secs,
+    ChatAttachmentSummary, format_byte_size, is_unsafe_display_char, local_utc_offset_secs,
     parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
@@ -240,14 +240,17 @@ pub(crate) fn is_shell_language(lang: &str) -> bool {
     )
 }
 
+/// Whether `code` has something in it that the user doesn't see and a terminal would get. A carriage
+/// return is one, since a terminal takes it for Return, unless it only ends a line along with `\n`.
 pub(super) fn has_unsafe_terminal_control_chars(code: &str) -> bool {
-    code.chars().any(|ch| {
-        (ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t')
-            || matches!(
-                ch,
-                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
-            )
-    })
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ends_line = c == '\r' && chars.peek().is_none_or(|next| *next == '\n');
+        if !ends_line && is_unsafe_display_char(c) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Splits Markdown into alternating prose segments (rendered by `rune_kit::Markdown`) and
@@ -1701,6 +1704,20 @@ mod tests {
         assert_eq!(code(src), ["if true; then\n    ls\nfi\n\n"]);
         assert_eq!(code("```\n  two\n```"), ["  two\n"], "its own indent stays");
         assert_eq!(code("   ~~~\n   a\n"), ["a\n"], "while it is still being written");
+    }
+
+    #[test]
+    fn commands_with_something_hidden_in_them_cant_be_run() {
+        for fine in ["", "ls -la", "a\n\tb\n", "a\r\nb\r", "echo é 日本 שלום"] {
+            assert!(!has_unsafe_terminal_control_chars(fine), "{fine:?}");
+        }
+        for hidden in [
+            "a\rb", "a\r\r\n", "\u{1b}[2J", "\u{7f}", "\u{9b}2J", "\u{ad}", "\u{61c}", "\u{200b}",
+            "\u{200f}", "\u{202e}", "\u{2060}", "\u{2064}", "\u{2069}", "\u{feff}", "\u{e0041}",
+        ] {
+            let code = format!("ls {hidden}x");
+            assert!(has_unsafe_terminal_control_chars(&code), "{code:?}");
+        }
     }
 
     #[test]

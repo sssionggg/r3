@@ -93,6 +93,13 @@ impl UiDoc {
     pub fn check(&self, errors: &mut Vec<String>) {
         self.spec.check(errors);
         for (id, source) in &self.sources {
+            if !is_valid_id(id) && !self.spec.panels.contains_key(id) {
+                errors.push(format!("panel \"{id}\": a panel's name is letters, digits, - and _"));
+            } else if !self.spec.panels.contains_key(id) {
+                errors.push(format!(
+                    "there is source for panel \"{id}\", but panels.{id} doesn't say where it goes"
+                ));
+            }
             if source.len() > MAX_PANEL_BYTES {
                 errors.push(format!(
                     "panel \"{id}\" is {} KB; the most is {} KB",
@@ -106,6 +113,13 @@ impl UiDoc {
                 "panel \"{id}\" has no source; add a fenced block that starts ```r3-panel {id}"
             ));
         }
+    }
+
+    /// Returns `Ok(())` when the document satisfies every validation and protection check.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        self.check(&mut errors);
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
     }
 
     /// Lets go of what is of no use without something that is gone: the source of a panel that
@@ -693,10 +707,16 @@ impl UiSpec {
         if self.panels.len() > MAX_PANELS {
             errors.push(format!("there are {} panels; the most is {MAX_PANELS}", self.panels.len()));
         }
+        let mut seen_panel_lower: std::collections::BTreeMap<String, &str> =
+            std::collections::BTreeMap::new();
         for (id, panel) in &self.panels {
             let at = format!("panels.{id}");
             if !is_valid_id(id) {
                 errors.push(format!("{at}: a panel's name is letters, digits, - and _"));
+            } else if let Some(prev) = seen_panel_lower.insert(id.to_ascii_lowercase(), id) {
+                errors.push(format!(
+                    "{at}: \"{id}\" collides with panel \"{prev}\" on case-insensitive file systems"
+                ));
             }
             check_range(&format!("{at}.width"), panel.width, 24.0, 1600.0, errors);
             check_range(&format!("{at}.height"), panel.height, 12.0, 2000.0, errors);

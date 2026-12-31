@@ -195,6 +195,9 @@ impl Custom {
 
     /// Writes `doc` to the files and has it take the place of what is in use, which is returned.
     fn put(&mut self, doc: UiDoc) -> Result<UiDoc, String> {
+        if let Err(errors) = doc.validate() {
+            return Err(format!("That can’t be done: {}.", errors.join("; ")));
+        }
         if let Some(store) = &self.store {
             self.kept.extend(store.write_doc(&self.doc, &doc)?);
             self.stamp = store.stamp();
@@ -252,6 +255,9 @@ impl Custom {
                 return Ok(None);
             };
             let target = if known { entry.undone(&self.doc) } else { entry.before.clone() };
+            if let Err(errors) = target.validate() {
+                return Err(format!("Couldn’t undo “{}”: {}.", entry.name, errors.join("; ")));
+            }
             self.put(target)?;
             store.write_history(&mut full);
             self.history_stamp = store.history_stamp();

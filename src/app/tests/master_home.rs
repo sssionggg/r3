@@ -157,8 +157,22 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
         request_id: "req-a1".to_owned(),
     };
 
+    let rev_in_env = |s: &AppState, env_id: &str, key: &RuntimeKey| match s
+        .pending_request_in_env(env_id, key)
+    {
+        Some(TimelineItem::ApprovalRequest(req)) => crate::protocol::approval_revision_hash(req),
+        _ => panic!("expected pending approval for {key:?}"),
+    };
+
     // 1. Stale prompt MUST be rejected without sending RespondRuntime.
-    rt.state.decide_inline_approval("env-home", key1.clone(), "accept", "echo innocent");
+    let key1_rev = rev_in_env(&rt.state, "env-home", &key1);
+    rt.state.decide_inline_approval(
+        "env-home",
+        key1.clone(),
+        "accept",
+        "echo innocent",
+        key1_rev,
+    );
     assert!(
         rx.try_recv().is_err(),
         "Mismatched reviewed_prompt must NEVER dispatch approval"
@@ -169,6 +183,27 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
             .as_deref()
             .is_some_and(|e| e.contains("changed")),
         "Expected stale-prompt error banner"
+    );
+
+    // 1b. Unchanged prompt with mismatched revision (e.g. mutated reason/options) MUST be rejected.
+    rt.state.error_banner = None;
+    rt.state.decide_inline_approval(
+        "env-home",
+        key1.clone(),
+        "accept",
+        "cargo test --locked",
+        key1_rev ^ 1,
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "Mismatched reviewed_revision must NEVER dispatch approval"
+    );
+    assert!(
+        rt.state
+            .error_banner
+            .as_deref()
+            .is_some_and(|e| e.contains("changed")),
+        "Expected stale-revision error banner"
     );
 
     // 2. Command approval missing command text MUST reject accept.
@@ -192,26 +227,25 @@ fn master_inline_approval_safety_hover_freeze_and_stale_prompt_rejection() {
             options: None,
         }))],
     );
-    rt.state.decide_inline_approval(
-        "env-home",
-        RuntimeKey {
-            thread_id: "t-appr-empty".to_owned(),
-            request_id: "req-empty".to_owned(),
-        },
-        "accept",
-        "",
-    );
+    let empty_key = RuntimeKey {
+        thread_id: "t-appr-empty".to_owned(),
+        request_id: "req-empty".to_owned(),
+    };
+    let empty_rev = rev_in_env(&rt.state, "env-home", &empty_key);
+    rt.state
+        .decide_inline_approval("env-home", empty_key, "accept", "", empty_rev);
     assert!(
         rx.try_recv().is_err(),
         "Approval missing command text must refuse accept"
     );
 
-    // 3. Exact matching reviewed_prompt dispatches RespondRuntime cleanly.
+    // 3. Exact matching reviewed_prompt + reviewed_revision dispatches RespondRuntime cleanly.
     rt.state.decide_inline_approval(
         "env-home",
         key1.clone(),
         "accept",
         "cargo test --locked",
+        key1_rev,
     );
     let mut saw_accept = false;
     while let Ok(cmd) = rx.try_recv() {
@@ -406,7 +440,17 @@ fn master_phase2_cross_server_inline_approval_launch_reply_and_peer_link_guard()
         thread_id: "r-wait".to_owned(),
         request_id: "req-r1".to_owned(),
     };
-    state.decide_inline_approval("env-remote", rkey.clone(), "accept", "systemctl reload worker");
+    let rrev = match state.pending_request_in_env("env-remote", &rkey) {
+        Some(TimelineItem::ApprovalRequest(req)) => crate::protocol::approval_revision_hash(req),
+        _ => panic!("expected remote pending approval"),
+    };
+    state.decide_inline_approval(
+        "env-remote",
+        rkey.clone(),
+        "accept",
+        "systemctl reload worker",
+        rrev,
+    );
     assert_eq!(
         state.environment.environment_id, "env-home",
         "Remote inline approval must NEVER switch the focused environment"

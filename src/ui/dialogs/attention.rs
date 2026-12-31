@@ -7,6 +7,7 @@ use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Dialog, Kit};
 
 use crate::app::{ActiveModal, AppState, AttentionItem, AttentionKind};
+use crate::protocol::sanitize_for_security_display;
 use crate::ui::theme::{Button, ICON_CHECK_CIRCLE, small_prose, status_dot};
 
 fn color(kind: AttentionKind, k: &Kit) -> Color {
@@ -21,8 +22,10 @@ fn color(kind: AttentionKind, k: &Kit) -> Color {
 fn item_row(s: &AppState, item: &AttentionItem, k: &Kit) -> El {
     let c = &k.c;
     let key = item.key();
-    let (source, title) = s.attention_source(item);
-    let mut what = item.what.clone();
+    let (raw_source, raw_title) = s.attention_source(item);
+    let source = sanitize_for_security_display(&raw_source).0;
+    let title = sanitize_for_security_display(&raw_title).0;
+    let mut what = sanitize_for_security_display(&item.what).0;
     if !source.is_empty() {
         what = format!("{what} · {source}");
     }
@@ -35,13 +38,14 @@ fn item_row(s: &AppState, item: &AttentionItem, k: &Kit) -> El {
         .child(text(what).w_full().font(k.ty.small_medium).color(color(item.kind, k)).truncate());
     if !item.summary.is_empty() {
         let is_command = item.kind == AttentionKind::Approval;
+        let summary = sanitize_for_security_display(&item.summary).0;
         words = words.child(
-            text(item.summary.clone())
+            text(summary.clone())
                 .w_full()
                 .font(if is_command { k.ty.small.mono() } else { small_prose(k) })
                 .color(c.text_muted)
                 .truncate()
-                .help_when_truncated(item.summary.clone()),
+                .help_when_truncated(summary),
         );
     }
 

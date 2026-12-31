@@ -105,7 +105,8 @@ impl AppState {
     /// Preserves all r3 approval safety invariants:
     /// - Revalidates live reachability & operate permissions
     /// - Revalidates that the thread is still waiting and the request is still pending
-    /// - Strictly compares `req.prompt == reviewed_prompt` so a changed prompt is never approved
+    /// - Strictly compares `req.prompt == reviewed_prompt` and `approval_revision_hash(req) == reviewed_revision`
+    ///   so a changed prompt, kind, reason, or option list is never approved
     /// - Rejects `accept*` when `item.missing_command()` is true
     pub fn decide_inline_approval(
         &mut self,
@@ -113,6 +114,7 @@ impl AppState {
         key: RuntimeKey,
         decision: &str,
         reviewed_prompt: &str,
+        reviewed_revision: u64,
     ) {
         let env = norm_env_id(env_id);
         if !self.can_respond_in_env(&env) {
@@ -146,6 +148,7 @@ impl AppState {
             return;
         };
         if req.prompt != reviewed_prompt
+            || crate::protocol::approval_revision_hash(req) != reviewed_revision
             || !self.can_offer_approval_in_env(&env, item, decision)
             || (item.missing_command() && decision.starts_with("accept"))
         {

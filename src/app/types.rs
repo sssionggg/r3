@@ -2001,20 +2001,42 @@ pub fn extract_github_repo_from_url(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    // Record actual launch requests without opening a browser during headless tests.
+    pub(super) static OPENED_EXTERNAL_URLS: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
 /// Safely opens an `http://` or `https://` URL in the OS browser.
 pub fn open_external_url(url: &str) {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let Some(url) = crate::protocol::safe_external_url(url) else {
         return;
-    }
-    #[cfg(target_os = "macos")]
+    };
+    #[cfg(test)]
+    OPENED_EXTERNAL_URLS.with_borrow_mut(|urls| urls.push(url));
+    #[cfg(all(not(test), target_os = "macos"))]
     {
-        let _ = std::process::Command::new("open").arg(trimmed).spawn();
+        let _ = std::process::Command::new("open").arg(url).spawn();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(not(test), target_os = "linux"))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+#[test]
+fn external_browser_only_receives_canonical_http_urls_with_hosts() {
+    for invalid in ["https://", "http://:9000", "https://[bad", "file:///tmp/x", "javascript:alert(1)"] {
+        open_external_url(invalid);
+    }
+    open_external_url(" HTTPS://EXAMPLE.COM:443/a b ");
+    open_external_url("http://LOCALHOST:3773");
+    assert_eq!(
+        OPENED_EXTERNAL_URLS.take(),
+        ["https://example.com/a%20b", "http://localhost:3773/"]
+    );
 }
 
 /// Parsed file target from a Markdown link (e.g. `/abs/path/file.rs#L10-L20`,

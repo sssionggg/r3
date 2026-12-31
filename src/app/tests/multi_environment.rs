@@ -12,7 +12,8 @@ use super::harness::{
 };
 use super::*;
 use crate::app::env_catalog::{
-    RELAY_ROUTE_ID, higher_priority_probe_targets, make_direct_route, make_relay_route,
+    RELAY_ROUTE_ID, build_connect_route_targets, higher_priority_probe_targets, make_direct_route,
+    make_relay_route,
     merge_learned_routes, migrate_legacy_to_catalog, rebind_loopback_route_port,
     sends_token_in_clear, usable_routes,
 };
@@ -23,7 +24,7 @@ use crate::composer_md::to_markdown;
 use crate::local_server::DiscoveredLocalServer;
 use crate::protocol::{
     AuthSessionState, EnvironmentDescriptor, PeerLinkAccess, PeerLinkHealth, PeerLinkSummary,
-    PendingRuntimeRequestSummary, ProjectShell, ServerConfigSnapshot, ServerDirectEndpoint,
+    PendingRuntimeRequestSummary, ProjectShell, ProviderAuthState, ServerConfigSnapshot, ServerDirectEndpoint,
     ShellSnapshot, ThreadShell, epoch_secs_now,
 };
 use crate::storage::{
@@ -93,9 +94,9 @@ fn two_live_environments() -> (Runtime<AppState>, Receiver<ClientCommand>) {
     state.active_route_id = Some(local_route.id.clone());
 
     let lan_route = CatalogRoute {
-        id: "learned:env-studio:http://192.168.1.50:3773".to_owned(),
+        id: "learned:env-studio:https://192.168.1.50:3773".to_owned(),
         kind: RouteKind::Lan,
-        base_url: Some("http://192.168.1.50:3773".to_owned()),
+        base_url: Some("https://192.168.1.50:3773".to_owned()),
         ssh_target: None,
         auth: RouteAuth::T3Connect,
         learned: true,
@@ -145,7 +146,7 @@ fn two_live_environments() -> (Runtime<AppState>, Receiver<ClientCommand>) {
     send_studio(
         &mut rt,
         ClientEvent::Connected {
-            base_url: "http://192.168.1.50:3773".to_owned(),
+            base_url: "https://192.168.1.50:3773".to_owned(),
             bearer_token: String::new(),
             descriptor: Box::new(env_descriptor(
                 STUDIO_ID,
@@ -153,7 +154,7 @@ fn two_live_environments() -> (Runtime<AppState>, Receiver<ClientCommand>) {
                 "darwin",
             )),
             ws_live: true,
-            paired_over_https: false,
+            paired_over_https: true,
             via_t3_connect: true,
         },
     );
@@ -287,6 +288,14 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
             },
             ServerDirectEndpoint {
                 kind: "tailnet".to_owned(),
+                http_base_url: "http://studio.tailnet.ts.net".to_owned(),
+            },
+            ServerDirectEndpoint {
+                kind: "lan".to_owned(),
+                http_base_url: "https://192.168.1.50:3773".to_owned(),
+            },
+            ServerDirectEndpoint {
+                kind: "tailnet".to_owned(),
                 http_base_url: "https://studio.tailnet.ts.net".to_owned(),
             },
         ]),
@@ -313,7 +322,13 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
     assert!(matches!(
         &probe_routes[0],
         ConnectRouteTarget::T3Connect { direct_base_url: Some(url), .. }
-            if url == "http://192.168.1.50:3773"
+            if url == "https://192.168.1.50:3773"
+    ));
+
+    assert!(matches!(
+        &probe_routes[1],
+        ConnectRouteTarget::T3Connect { direct_base_url: Some(url), .. }
+            if url == "https://studio.tailnet.ts.net"
     ));
 
     // Also verify higher_priority_probe_targets returns empty when already on top LAN route.
@@ -349,6 +364,10 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
             },
             ServerDirectEndpoint {
                 kind: "tailnet".to_owned(),
+                http_base_url: "http://secure.tailnet.ts.net".to_owned(),
+            },
+            ServerDirectEndpoint {
+                kind: "tailnet".to_owned(),
                 http_base_url: "https://secure.tailnet.ts.net".to_owned(),
             },
         ],
@@ -368,6 +387,13 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
             .any(|r| r.base_url.as_deref() == Some("https://secure.tailnet.ts.net")),
         "HTTPS tailnet route is safe to learn"
     );
+
+    assert_eq!(https_env.routes.len(), 2, "HTTP tailnet must also be rejected");
+    let targets = build_connect_route_targets(&https_env, None, None, &Default::default());
+    assert_eq!(targets.len(), 2);
+    assert!(targets.iter().all(|target| matches!(
+        target, ConnectRouteTarget::Direct { cfg, .. } if cfg.require_https
+    )));
 
     let bad_route = CatalogRoute {
         id: "direct:http://192.168.1.99:3773".to_owned(),
@@ -446,6 +472,182 @@ fn multi_route_catalog_learns_direct_endpoints_blocks_https_downgrade_and_rebind
         .map(|r| r.kind)
         .collect();
     assert_eq!(migrated_kinds, vec![RouteKind::Lan, RouteKind::Ssh, RouteKind::Relay]);
+}
+
+#[test]
+fn stale_plain_t3_connect_routes_never_reach_probes_and_are_pruned_on_refresh() {
+    let (mut state, _) = live();
+    let key = state.ensure_dpop_keypair().unwrap();
+    let mut env = CatalogEnvironment {
+        environment_id: STUDIO_ID.to_owned(),
+        routes: vec![make_relay_route()],
+        ..Default::default()
+    };
+    let mut reported = Vec::new();
+    for (url, kind, label) in [
+        ("http://192.168.1.50:3773", RouteKind::Lan, "lan"),
+        ("http://studio.tailnet.ts.net", RouteKind::Tailnet, "tailnet"),
+    ] {
+        let route = CatalogRoute {
+            id: format!("learned:{url}"),
+            kind,
+            base_url: Some(url.to_owned()),
+            auth: RouteAuth::T3Connect,
+            learned: true,
+            tailscale_network: kind == RouteKind::Tailnet,
+            ..Default::default()
+        };
+        assert!(sends_token_in_clear(&env.routes, &route));
+        env.routes.insert(0, route);
+        reported.push(ServerDirectEndpoint {
+            http_base_url: url.to_owned(),
+            kind: label.to_owned(),
+        });
+    }
+    assert_eq!(usable_routes(&env), vec![&make_relay_route()]);
+    assert!(higher_priority_probe_targets(
+        &env,
+        Some(RELAY_ROUTE_ID),
+        Some(&account()),
+        Some(&key),
+        &Default::default(),
+    ).is_empty());
+    assert!(merge_learned_routes(&mut env, Some(RELAY_ROUTE_ID), &reported));
+    assert_eq!(env.routes, vec![make_relay_route()]);
+    assert!(!merge_learned_routes(&mut env, Some(RELAY_ROUTE_ID), &reported));
+}
+
+#[test]
+fn server_tailnet_labels_cannot_reclassify_manual_routes_or_downgrade_bearer_tokens() {
+    let manual = make_direct_route("https://studio.example", "secret".to_owned(), true, false);
+    let mut env = CatalogEnvironment {
+        routes: vec![manual.clone()],
+        ..Default::default()
+    };
+    let reported = ServerDirectEndpoint {
+        kind: "tailnet".to_owned(),
+        http_base_url: "https://studio.example".to_owned(),
+    };
+    assert!(!merge_learned_routes(&mut env, Some(&manual.id), &[reported]));
+    assert_eq!(env.routes, vec![manual]);
+
+    let mut tailnet = make_direct_route("http://other.ts.net", "secret".to_owned(), true, false);
+    tailnet.tailscale_network = true;
+    assert!(sends_token_in_clear(&[], &tailnet));
+    for (source_url, unsafe_to_share) in [
+        ("https://studio.example", true),
+        ("http://127.0.0.1:3773", true),
+        ("http://studio.ts.net", true),
+        ("http://192.168.1.50:3773", false),
+    ] {
+        let source = make_direct_route(source_url, "secret".to_owned(), false, false);
+        tailnet.auth = RouteAuth::Bearer {
+            token: String::new(),
+            paired_over_https: false,
+            shared_from_route_id: Some(source.id.clone()),
+        };
+        assert_eq!(sends_token_in_clear(&[source], &tailnet), unsafe_to_share, "{source_url}");
+    }
+}
+
+#[test]
+fn peer_links_prefer_https_relay_over_reported_and_catalog_http_tailnet_urls() {
+    let (mut state, _) = live();
+    state.environment = env_descriptor(STUDIO_ID, "Studio", "darwin");
+    state.direct_endpoints = vec![ServerDirectEndpoint {
+        kind: "tailnet".to_owned(),
+        http_base_url: "http://reported.ts.net".to_owned(),
+    }];
+    let mut route = make_direct_route("http://catalog.ts.net", String::new(), false, false);
+    route.tailscale_network = true;
+    state.persisted.environment_catalog = vec![CatalogEnvironment {
+        environment_id: STUDIO_ID.to_owned(),
+        routes: vec![route],
+        ..Default::default()
+    }];
+    state.persisted.cached_connect_sessions.insert(
+        STUDIO_ID.to_owned(),
+        crate::storage::PersistedConnectHostSession {
+            environment_id: STUDIO_ID.to_owned(),
+            account_id: "acct".to_owned(),
+            label: "Studio".to_owned(),
+            http_base_url: "https://relay.example".to_owned(),
+            ws_base_url: "wss://relay.example".to_owned(),
+            access_token: String::new(),
+            expires_at_epoch_ms: 0,
+            dpop_thumbprint: String::new(),
+        },
+    );
+    assert_eq!(
+        state.peer_link_urls_for_target(STUDIO_ID),
+        ["https://relay.example", "http://reported.ts.net", "http://catalog.ts.net"]
+    );
+}
+
+fn provider_auth_reply(id: &str, phase: &str, flow: &str, url: &str) -> Box<ProviderAuthState> {
+    Box::new(ProviderAuthState {
+        instance_id: id.to_owned(),
+        phase: phase.to_owned(),
+        flow_id: Some(flow.to_owned()),
+        authorization_url: Some(url.to_owned()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn provider_sign_in_opens_one_valid_https_url_per_instance_and_click() {
+    use crate::app::types::OPENED_EXTERNAL_URLS;
+
+    let (mut state, _) = live();
+    let reply = |id, flow, url| Ok(provider_auth_reply(id, "waiting", flow, url));
+    state.start_provider_auth("codex");
+    state.finish_provider_auth_state("other", reply("other", "a", "https://unsolicited.test"));
+    state.finish_provider_auth_state("codex", reply("other", "b", "https://mismatch.test"));
+    state.finish_provider_auth_state("codex", reply("codex", "c", "https://[bad"));
+    state.finish_provider_auth_state("codex", reply("codex", "d", "http://signin.test"));
+    let manual = &state.provider_auth_states["codex"];
+    assert_eq!(manual.effective_url(), Some("http://signin.test"));
+    assert!(manual.message.as_deref().unwrap().contains("http://signin.test"));
+    assert!(OPENED_EXTERNAL_URLS.take().is_empty());
+
+    state.start_provider_auth("second");
+    state.finish_provider_auth_state("codex", reply("codex", "e", "HTTPS://SIGNIN.test:443/login"));
+    state.finish_provider_auth_state("codex", reply("codex", "f", "https://again.test"));
+    state.finish_provider_auth_state("second", reply("second", "e", "https://second.test"));
+    assert_eq!(OPENED_EXTERNAL_URLS.take(), ["https://signin.test/login", "https://second.test/"]);
+
+    state.cancel_provider_auth("codex");
+    state.start_provider_auth("codex");
+    state.finish_provider_auth_state("codex", reply("codex", "e", "https://signin.test"));
+    assert_eq!(OPENED_EXTERNAL_URLS.take(), ["https://signin.test/"]);
+}
+
+#[test]
+fn provider_auth_cancel_error_completion_and_focus_change_revoke_pending_launches() {
+    use crate::app::types::OPENED_EXTERNAL_URLS;
+
+    let (mut state, _) = live();
+    for id in ["cancel", "error", "failed", "succeeded", "idle"] {
+        state.start_provider_auth(id);
+        match id {
+            "cancel" => state.cancel_provider_auth(id),
+            "error" => state.finish_provider_auth_state(id, Err("failed".to_owned())),
+            phase => state.finish_provider_auth_state(
+                id, Ok(provider_auth_reply(id, phase, "x", "https://terminal.test")),
+            ),
+        }
+        state.finish_provider_auth_state(
+            id, Ok(provider_auth_reply(id, "waiting", "y", "https://late.test")),
+        );
+    }
+    let (mut rt, _) = two_live_environments();
+    rt.state.start_provider_auth("codex");
+    assert!(rt.state.focus_environment(STUDIO_ID, None));
+    assert!(rt.state.focus_environment(LOCAL_ID, None));
+    rt.state.finish_provider_auth_state(
+        "codex", Ok(provider_auth_reply("codex", "waiting", "z", "https://late.test")),
+    );
+    assert!(OPENED_EXTERNAL_URLS.take().is_empty());
 }
 
 #[test]
@@ -613,7 +815,7 @@ fn peer_links_health_codeless_two_way_link_mesh_and_unlink() {
                 access,
                 expected_environment_id,
                 ..
-            } if url == "http://192.168.1.50:3773"
+            } if url == "https://192.168.1.50:3773"
                 && pairing_code == "MINTED-STUDIO-1"
                 && access == "full-access"
                 && expected_environment_id.as_deref() == Some(STUDIO_ID) =>
@@ -764,7 +966,7 @@ fn environments_map_list_and_peer_link_dialogs_render_and_interact_headlessly() 
     assert!(shows(&rt, "env-map-hub"));
     assert!(shows(&rt, &format!("env-map-node/{LOCAL_ID}")));
     assert!(shows(&rt, &format!("env-map-node/{STUDIO_ID}")));
-    assert!(shows(&rt, &format!("env-map-route/{STUDIO_ID}/learned:env-studio:http://192.168.1.50:3773")));
+    assert!(shows(&rt, &format!("env-map-route/{STUDIO_ID}/learned:env-studio:https://192.168.1.50:3773")));
     assert!(shows(&rt, &format!("env-map-route/{STUDIO_ID}/{RELAY_ROUTE_ID}")));
     assert!(shows(&rt, &format!("env-map-link/{LOCAL_ID}/{STUDIO_ID}")));
     assert!(shows(&rt, &format!("env-map-link-plus/{LOCAL_ID}")));
@@ -1054,7 +1256,7 @@ fn disk_backed_draft_keeper_hot_swap_and_quit_restart_never_cross_overwrite_or_l
     let mut fresh_studio = AppState::new(false);
     fresh_studio.environment = env_descriptor(STUDIO_ID, "Build Mac Studio", "darwin");
     fresh_studio.connection = ConnectionState::Connected {
-        base_url: "http://192.168.1.50:3773".to_owned(),
+        base_url: "https://192.168.1.50:3773".to_owned(),
         ws_live: true,
     };
     fresh_studio.connected_via_t3_connect = true;
