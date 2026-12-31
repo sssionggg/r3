@@ -91,14 +91,42 @@ impl AppState {
                     || (self.is_master_surface_visible() && self.is_master_thread(thread_id))))
     }
 
+    /// Epoch ms up to which the user has visited `thread` on either the focused server or a pooled
+    /// `OtherServer` (including any queued or in-flight local visit).
+    pub(crate) fn thread_seen_until_ms_in_env(&self, env_id: &str, thread: &ThreadShell) -> Option<i64> {
+        let env = super::master_feed::norm_env_id(env_id);
+        if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
+            self.seen_until(thread)
+        } else if let Some(other) = self.other_servers.get(&env) {
+            if other.tracks_visits() {
+                time_of(&thread.last_visited_at)
+            } else {
+                self.persisted
+                    .thread_last_visited_at
+                    .get(&thread.id)
+                    .and_then(|s| parse_iso8601_utc_ms(s))
+            }
+        } else {
+            time_of(&thread.last_visited_at)
+        }
+    }
+
     /// The user opened the thread.
     pub(super) fn mark_thread_opened(&mut self, thread_id: &str) {
-        self.see_thread(thread_id, true);
+        let env_id = self.environment.environment_id.clone();
+        let min_seen_ms = self.latest_hub_decide_event_ms(&env_id, thread_id);
+        self.see_thread_at(thread_id, true, min_seen_ms);
     }
 
     /// The user has seen all there is in the thread.
     pub fn mark_thread_visited(&mut self, thread_id: &str) {
-        self.see_thread(thread_id, false);
+        self.see_thread_at(thread_id, false, None);
+    }
+
+    /// The user has seen all there is in the thread, covering any Hub alert timestamp up to
+    /// `min_seen_ms` (e.g. a PR change-request or CI failure flip after the last run).
+    pub(crate) fn mark_thread_visited_through(&mut self, thread_id: &str, min_seen_ms: Option<i64>) {
+        self.see_thread_at(thread_id, false, min_seen_ms);
     }
 
     /// Epoch ms when a previously-snoozed thread woke up if the user has not yet visited it since
@@ -122,21 +150,7 @@ impl AppState {
             return None;
         }
         let woke_ms = thread.snooze_woke_at_ms(now_ms)?;
-        let env = super::master_feed::norm_env_id(env_id);
-        let seen = if super::master_feed::norm_env_id(&self.environment.environment_id) == env {
-            self.seen_until(thread)
-        } else if let Some(other) = self.other_servers.get(&env) {
-            if other.tracks_visits() {
-                time_of(&thread.last_visited_at)
-            } else {
-                self.persisted
-                    .thread_last_visited_at
-                    .get(&thread.id)
-                    .and_then(|s| parse_iso8601_utc_ms(s))
-            }
-        } else {
-            time_of(&thread.last_visited_at)
-        };
+        let seen = self.thread_seen_until_ms_in_env(env_id, thread);
         if seen.is_some_and(|s| s >= woke_ms) {
             None
         } else {
@@ -150,31 +164,49 @@ impl AppState {
             .is_some()
     }
 
-    fn see_thread(&mut self, thread_id: &str, opened: bool) {
-        self.thread_completed_unseen.remove(thread_id);
+    fn see_thread_at(&mut self, thread_id: &str, opened: bool, min_seen_ms: Option<i64>) {
+        let removed_unseen = self.thread_completed_unseen.remove(thread_id);
         let now_wall = crate::protocol::epoch_ms_now();
         let row = self.thread_by_id(thread_id);
-        let finished = row.and_then(|t| time_of(&t.latest_run_completed_at));
+        let finished = row.and_then(|t| {
+            time_of(&t.latest_run_completed_at).max(result_completed_ms(t))
+        });
         let woke = row.and_then(|t| t.snooze_woke_at_ms(now_wall));
-        // A clock that is behind the server's must not leave what just finished or woke unseen.
-        let at = iso8601_utc_from_epoch_ms(
-            self.adjusted_epoch_ms()
-                .max(finished.unwrap_or(0))
-                .max(woke.unwrap_or(0)),
-        );
+        // A clock that is behind the server's must not leave what just finished, woke, or
+        // alerted unseen.
+        let floor_ms = self
+            .adjusted_epoch_ms()
+            .max(finished.unwrap_or(0))
+            .max(woke.unwrap_or(0))
+            .max(min_seen_ms.unwrap_or(0));
         if !self.server_tracks_visits() {
+            let prev_local = self
+                .persisted
+                .thread_last_visited_at
+                .get(thread_id)
+                .and_then(|s| parse_iso8601_utc_ms(s))
+                .unwrap_or(0);
+            let at = iso8601_utc_from_epoch_ms(floor_ms.max(prev_local));
             self.persisted.thread_last_visited_at.insert(thread_id.to_owned(), at);
             self.save_persisted();
+            self.master_feed.bump();
             return;
         }
         let news = row.is_some_and(|t| {
             let seen = self.seen_until(t);
-            seen.is_none() || finished > seen || woke > seen
+            seen.is_none()
+                || finished > seen
+                || woke > seen
+                || min_seen_ms.is_some_and(|m| seen.is_none_or(|s| m > s))
         });
         if row.is_some() && (opened || news) && !self.draft_threads.contains(thread_id) {
+            let at = iso8601_utc_from_epoch_ms(floor_ms);
             let change = ThreadChange::Visit { at, opened };
             self.show_reading(thread_id, &change);
             self.change_thread(thread_id, change);
+            self.master_feed.bump();
+        } else if removed_unseen {
+            self.master_feed.bump();
         }
     }
 
@@ -226,7 +258,9 @@ impl AppState {
         if self.server_tracks_visits() && !self.can_organize_threads() {
             return;
         }
-        self.mark_thread_visited(thread_id);
+        let env_id = self.environment.environment_id.clone();
+        let min_seen_ms = self.latest_hub_decide_event_ms(&env_id, thread_id);
+        self.mark_thread_visited_through(thread_id, min_seen_ms);
         self.sync_dock_badge();
         self.set_notice_banner(if is_side_chat {
             "Marked side chat read"
@@ -252,6 +286,7 @@ impl AppState {
             self.persisted.thread_last_visited_at.remove(thread_id);
             self.save_persisted();
         }
+        self.master_feed.bump();
         self.sync_dock_badge();
         self.set_notice_banner(if is_side_chat {
             "Marked side chat unread"

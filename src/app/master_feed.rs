@@ -855,7 +855,11 @@ impl HqThreadRow {
     fn fold(&mut self, event: HqCustomEventRow) {
         if event.level == HqRowLevel::Unread {
             if self.level == HqRowLevel::Read {
-                self.level = HqRowLevel::Unread;
+                self.level = if self.decide_reason.is_some() {
+                    HqRowLevel::Decide
+                } else {
+                    HqRowLevel::Unread
+                };
             }
             if event.sort_ms > self.sort_ms {
                 self.sort_ms = event.sort_ms;
@@ -909,6 +913,9 @@ pub struct HqCustomEventRow {
     pub url: Option<String>,
     pub prompt: Option<String>,
     pub level: HqRowLevel,
+    /// Whether the user has already viewed/activated this event (tracked separately so `Decide`
+    /// events keep their `Needs you` placement while clearing their unread dot and CTA once read).
+    pub read: bool,
     pub env_id: Option<String>,
     pub thread_id: Option<String>,
     pub sort_ms: i64,
@@ -4531,6 +4538,7 @@ impl AppState {
             env_id: String,
             thread_id: String,
             pr_flips: Vec<(String, u64, PrFlipKind)>,
+            decide_event_ms: Option<i64>,
             finish_count: u32,
             sort_ms: i64,
             woke_at_ms: Option<i64>,
@@ -4621,6 +4629,7 @@ impl AppState {
                 env_id: env.clone(),
                 thread_id: e.thread_id.clone(),
                 pr_flips: Vec::new(),
+                decide_event_ms: None,
                 finish_count: 0,
                 sort_ms: e.happened_ms,
                 woke_at_ms: None,
@@ -4655,7 +4664,12 @@ impl AppState {
                 MasterFeedKind::Finished { count, .. } => {
                     acc.finish_count = acc.finish_count.max(*count);
                 }
-                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {}
+                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => {
+                    acc.decide_event_ms = Some(
+                        acc.decide_event_ms
+                            .map_or(e.happened_ms, |prev| prev.max(e.happened_ms)),
+                    );
+                }
                 MasterFeedKind::Launched {
                     batch_id: Some(_),
                     group_id: Some(gid),
@@ -4673,6 +4687,17 @@ impl AppState {
                     number,
                     change,
                 } => {
+                    if matches!(
+                        change,
+                        PrFlipKind::ChecksFailed
+                            | PrFlipKind::Conflicting
+                            | PrFlipKind::ChangesRequested
+                    ) {
+                        acc.decide_event_ms = Some(
+                            acc.decide_event_ms
+                                .map_or(e.happened_ms, |prev| prev.max(e.happened_ms)),
+                        );
+                    }
                     acc.pr_flips.push((repository.clone(), *number, *change));
                 }
                 MasterFeedKind::Woke { .. } => {}
@@ -4781,6 +4806,7 @@ impl AppState {
                                 env_id: env.to_owned(),
                                 thread_id: thr.id.clone(),
                                 pr_flips: Vec::new(),
+                                decide_event_ms: None,
                                 finish_count: 0,
                                 sort_ms: wms,
                                 woke_at_ms: Some(wms),
@@ -4811,6 +4837,7 @@ impl AppState {
                             env_id: env.to_owned(),
                             thread_id: thr.id.clone(),
                             pr_flips: Vec::new(),
+                            decide_event_ms: None,
                             finish_count: 0,
                             sort_ms: started_ms,
                             woke_at_ms: None,
@@ -4847,6 +4874,7 @@ impl AppState {
                         env_id: env.to_owned(),
                         thread_id: thr.id.clone(),
                         pr_flips: Vec::new(),
+                        decide_event_ms: None,
                         finish_count: 1,
                         sort_ms: completed_ms,
                         woke_at_ms: None,
@@ -4898,12 +4926,26 @@ impl AppState {
             } else {
                 None
             };
-            let level = if decide_reason.is_some() {
-                HqRowLevel::Decide
-            } else if acc.woke_at_ms.is_some()
+            let seen_ms = self.thread_seen_until_ms_in_env(&acc.env_id, thr);
+            let has_unseen_decide_event = decide_reason.is_some()
+                && (acc
+                    .decide_event_ms
+                    .is_some_and(|ms| seen_ms.is_none_or(|s| ms > s))
+                    || (matches!(
+                        decide_reason,
+                        Some(HqDecideReason::Failed | HqDecideReason::PlanReady)
+                    ) && thr
+                        .latest_result_completed_at()
+                        .or(thr.latest_run_completed_at.as_deref())
+                        .and_then(parse_iso8601_utc_ms)
+                        .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+                        .is_some_and(|ms| seen_ms.is_none_or(|s| ms > s))));
+            let is_unread = acc.woke_at_ms.is_some()
                 || self.is_thread_unread_in_env(&acc.env_id, thr)
-                || acc.batch_group_id.is_some()
-            {
+                || has_unseen_decide_event;
+            let level = if decide_reason.is_some() && is_unread {
+                HqRowLevel::Decide
+            } else if is_unread {
                 HqRowLevel::Unread
             } else {
                 HqRowLevel::Read
@@ -5007,6 +5049,7 @@ impl AppState {
                 url: ev.url.clone(),
                 prompt: ev.prompt.clone(),
                 level,
+                read: ev.read,
                 env_id: ev.env_id.clone(),
                 thread_id: ev.thread_id.clone(),
                 sort_ms: ev.happened_ms,
@@ -5447,18 +5490,65 @@ impl AppState {
         self.apply_pending_layout_effects(tx);
     }
 
+    /// Latest Hub `Decide` alert timestamp (PR alert flip, failed run, or ready plan) for
+    /// `(env_id, thread_id)`, so viewing the thread or its PR advances `last_visited_at` past the
+    /// alert even when the thread's own run finished earlier.
+    pub(crate) fn latest_hub_decide_event_ms(&self, env_id: &str, thread_id: &str) -> Option<i64> {
+        let env = norm_env_id(env_id);
+        let mut latest = self
+            .master_feed
+            .entries
+            .iter()
+            .filter(|e| e.is_active() && norm_env_id(&e.env_id) == env && e.thread_id == thread_id)
+            .filter(|e| match &e.kind {
+                MasterFeedKind::PrChanged { change, .. } => {
+                    matches!(
+                        change,
+                        PrFlipKind::ChecksFailed
+                            | PrFlipKind::Conflicting
+                            | PrFlipKind::ChangesRequested
+                    ) && !self.is_pr_entry_stale(e)
+                }
+                MasterFeedKind::Failed { .. } | MasterFeedKind::PlanReady { .. } => true,
+                _ => false,
+            })
+            .map(|e| e.happened_ms)
+            .max();
+        if let Some(thr) = self.thread_in_env(&env, thread_id)
+            && ((thr.needs_attention() && !thr.is_waiting_on_user()) || thr.has_actionable_plan())
+            && let Some(ms) = thr
+                .latest_result_completed_at()
+                .or(thr.latest_run_completed_at.as_deref())
+                .and_then(parse_iso8601_utc_ms)
+                .or_else(|| parse_iso8601_utc_ms(&thr.updated_at))
+        {
+            latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+        }
+        latest
+    }
+
+    /// Marks `(env_id, thread_id)` and any folded PR events on its Hub row as viewed/read,
+    /// advancing the thread's visit timestamp past any pending Hub Decide alert.
+    pub(crate) fn mark_hub_thread_viewed(&mut self, env_id: &str, thread_id: &str) {
+        let env = norm_env_id(env_id);
+        self.mark_folded_hub_events_read(&env, thread_id);
+        let is_focused = norm_env_id(&self.environment.environment_id) == env;
+        if is_focused && self.thread_by_id(thread_id).is_some() {
+            let min_seen_ms = self.latest_hub_decide_event_ms(&env, thread_id);
+            self.mark_thread_visited_through(thread_id, min_seen_ms);
+        } else if !is_focused {
+            self.mark_thread_visited_elsewhere(&env, thread_id);
+        }
+    }
+
     fn hydrate_master_sheet_target(&mut self, env: &str, thread_id: &str, show_diff: bool) {
-        self.mark_folded_hub_events_read(env, thread_id);
         let is_focused = norm_env_id(&self.environment.environment_id) == env;
         if is_focused && self.thread_by_id(thread_id).is_some() {
             // Load the real native r3 thread (`selected_thread`, `timelines`, `composer`, diffs)
-            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`, and mark
-            // it visited so HQ immediately demotes it from Unread -> Read.
+            // directly into the Slide-Over Sheet while staying on `WorkspaceTab::Master`.
             self.load_thread_for_master_sheet(thread_id.to_owned());
-            self.mark_thread_visited(thread_id);
-        } else if !is_focused {
-            self.mark_thread_visited_elsewhere(env, thread_id);
         }
+        self.mark_hub_thread_viewed(env, thread_id);
         if show_diff
             && is_focused
             && !self.thread_diffs.contains_key(thread_id)
@@ -5494,6 +5584,11 @@ impl AppState {
         pr: &crate::protocol::ResolvedThreadPr,
     ) {
         let env = norm_env_id(env);
+        if let Some(ref tid) = thread_id
+            && self.thread_in_env(&env, tid).is_some()
+        {
+            self.mark_hub_thread_viewed(&env, tid);
+        }
         let target_env = (norm_env_id(&self.environment.environment_id) != env).then_some(env);
         self.ensure_pr_view_loaded_in_env(thread_id, target_env, pr.clone());
         self.focus_active_master_composer();
