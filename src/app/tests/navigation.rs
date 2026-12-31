@@ -732,25 +732,34 @@ fn the_pages_are_in_the_top_bar_and_a_rail_is_there_only_when_asked_for() {
     for side in [None, Some(RailSide::Hidden)] {
         let mut rt = sized(with_rail(connected(), side), 1360.0, 860.0);
         assert!(!shows(&rt, "nav-rail"), "{side:?}");
+        assert!(!shows(&rt, "nav-threads"), "Threads is consolidated into Hub: {side:?}");
         assert_eq!(rect_of(&rt, "toolbar").unwrap().0, 0.0);
         for (key, page) in [
             ("nav-prs", WorkspaceTab::PullRequests),
             ("nav-automations", WorkspaceTab::Automations),
             ("nav-hub", WorkspaceTab::Master),
-            ("nav-threads", WorkspaceTab::Chat),
         ] {
             click(&mut rt, key);
             assert_eq!(rt.state.active_tab, page, "{key}");
             assert!(shows(&rt, "nav-bar") && shows(&rt, "nav-server"), "{key}");
             // What belongs to a thread is there with the thread only.
-            assert_eq!(shows(&rt, "toolbar-diff"), page == WorkspaceTab::Chat, "{key}");
+            assert!(!shows(&rt, "toolbar-diff"), "{key}");
             assert!(rt.duplicate_keys().is_empty(), "{key}: {:?}", rt.duplicate_keys());
         }
+        // Selecting a thread from the consolidated Hub sidebar opens Chat while Hub stays active;
+        // clicking Hub returns straight to Hub Feed.
+        let tid = rt.state.threads[0].id.clone();
+        click(&mut rt, &format!("thread/{tid}"));
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+        assert!(shows(&rt, "toolbar-diff"));
+        click(&mut rt, "nav-hub");
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+        assert!(!shows(&rt, "toolbar-diff"));
     }
     for side in [RailSide::Left, RailSide::Right] {
         let rt = sized(with_rail(connected(), Some(side)), 1360.0, 860.0);
-        assert!(shows(&rt, "nav-rail") && shows(&rt, "rail-threads"), "{side:?}");
-        assert!(!shows(&rt, "nav-hub") && shows(&rt, "nav-server"), "{side:?}");
+        assert!(shows(&rt, "nav-rail") && shows(&rt, "rail-master"), "{side:?}");
+        assert!(!shows(&rt, "rail-threads") && !shows(&rt, "nav-hub") && shows(&rt, "nav-server"), "{side:?}");
         let (x, _, w, _) = rect_of(&rt, "nav-rail").unwrap();
         assert_eq!(x > 600.0, side == RailSide::Right, "{side:?}: {x}");
         assert!(w > 40.0);
@@ -766,7 +775,7 @@ fn the_top_bar_fits_in_windows_of_every_width() {
             state.switch_tab(page);
             let rt = sized(state, w, 700.0);
             let mut last = 0.0;
-            for key in ["nav-hub", "nav-threads", "nav-prs", "nav-automations", "nav-server"] {
+            for key in ["nav-hub", "nav-prs", "nav-automations", "nav-server"] {
                 let (x, _, kw, _) = rect_of(&rt, key).unwrap_or_else(|| panic!("{key} at {w}"));
                 assert!(x >= last && x + kw <= w, "{page:?} at {w}: {key} is at {x}..{}", x + kw);
                 last = x + kw;
@@ -855,17 +864,66 @@ fn the_server_menu_leads_to_what_the_rail_had() {
 }
 
 #[test]
-fn the_list_of_threads_is_one_key_away_from_hub() {
+fn consolidated_hub_unifies_full_width_status_ribbon_sidebar_and_feed() {
     let mut state = connected();
     state.switch_tab(WorkspaceTab::Master);
     let mut rt = sized(state, 1360.0, 860.0);
-    assert!(!shows(&rt, "sidebar-shell") && !shows(&rt, "sidebar-toggle"));
-    command(&mut rt, 'b', false);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+
+    // 1. On Hub Feed: full-width status ribbon sits above both sidebar and Hub Feed canvas.
     assert!(shows(&rt, "sidebar-shell") && shows(&rt, "sidebar-toggle"));
+    assert!(shows(&rt, "sidebar-hub-home"));
+    assert!(shows(&rt, "master-home-header"));
+    assert!(!shows(&rt, "nav-threads"));
+    let (hdr_x, hdr_y, hdr_w, hdr_h) = rect_of(&rt, "master-home-header").unwrap();
+    let (sb_x, sb_y, _, _) = rect_of(&rt, "sidebar-pane").unwrap();
+    let (_, feed_y, _, _) = rect_of(&rt, "master-home-workspace").unwrap();
+    assert!((hdr_x - 0.0).abs() <= 0.5 && (hdr_w - 1360.0).abs() <= 1.0, "ribbon is full width: {hdr_x} {hdr_w}");
+    assert!(sb_y >= hdr_y + hdr_h - 0.5 && feed_y >= hdr_y + hdr_h - 0.5, "ribbon sits above sidebar ({sb_y}) and feed ({feed_y})");
+    assert!(sb_x <= 1.0);
+
+    // 2. ⌘B toggles the sidebar right in place on Hub Feed without leaving Hub Feed.
     command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(!rt.state.is_thread_list_visible());
-    // Threads opens the list again, as its tile in the rail did.
-    click(&mut rt, "nav-threads");
+    assert!(shows(&rt, "master-home-header"));
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.is_thread_list_visible());
+
+    // 3. Preserve To Hub draft text while opening a thread from the sidebar.
+    rt.update(|s, _| {
+        s.master.input = crate::composer_md::new_edit("keep this hub draft");
+    });
+    let tid = rt.state.threads[0].id.clone();
+    click(&mut rt, &format!("thread/{tid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(shows(&rt, "sidebar-shell") && shows(&rt, "sidebar-hub-home"));
+    assert!(shows(&rt, "master-home-header"), "full-width status ribbon stays visible on Threads");
+    let (th_hdr_x, th_hdr_y, th_hdr_w, th_hdr_h) = rect_of(&rt, "master-home-header").unwrap();
+    let (_, th_sb_y, _, _) = rect_of(&rt, "sidebar-pane").unwrap();
+    assert!((th_hdr_x - 0.0).abs() <= 0.5 && (th_hdr_w - 1360.0).abs() <= 1.0);
+    assert!(th_sb_y >= th_hdr_y + th_hdr_h - 0.5);
+
+    // 4. Working popover and + New work popup work directly from the ribbon while inside a Thread.
+    click(&mut rt, "master-ambient-working");
+    assert!(shows(&rt, "master-working-popover"));
+    press(&mut rt, Key::Escape);
+    assert!(!shows(&rt, "master-working-popover"));
+
+    click(&mut rt, "master-header-new-work");
+    assert!(shows(&rt, "master-launch-popup"));
+    click(&mut rt, "master-launch-cancel");
+    assert!(!shows(&rt, "master-launch-popup"));
+
+    // 5. Clicking Hub in the top bar returns directly to Hub Feed with draft preserved.
+    click(&mut rt, "nav-hub");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert_eq!(&*rt.state.master.input.text, "keep this hub draft");
+
+    // 6. Clicking sidebar-hub-home from a Thread also returns directly to Hub Feed.
+    click(&mut rt, &format!("thread/{tid}"));
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    click(&mut rt, "sidebar-hub-home");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.duplicate_keys().is_empty());
 }

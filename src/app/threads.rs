@@ -1241,6 +1241,21 @@ impl AppState {
         let was_other_tab = self.active_tab != WorkspaceTab::Chat;
         if switch_to_chat_tab {
             self.active_tab = WorkspaceTab::Chat;
+            if was_other_tab {
+                self.master.input.focused = false;
+                self.master_feed.working_popover_open = false;
+                self.master_feed.to_menu_open = false;
+                self.master_feed.close_pr_picker();
+                if matches!(
+                    self.pending_focus_key.as_deref(),
+                    Some(super::MASTER_INPUT_KEY | "master-sheet-reply-input")
+                ) {
+                    self.pending_focus_key = None;
+                }
+                for layer in &mut self.master_feed.sheet_stack {
+                    layer.reply_input.focused = false;
+                }
+            }
         } else {
             self.master.input.focused = false;
         }
@@ -1248,6 +1263,7 @@ impl AppState {
             if switch_to_chat_tab {
                 if was_other_tab {
                     self.record_nav_transition(prev_nav, NavEntry::Thread(thread_id));
+                    self.sync_right_panel_pane();
                 }
                 self.request_focus_composer();
             } else {

@@ -287,8 +287,8 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     // About what everything but the breadcrumb takes.
     let taken_w = inset
         + match (has_nav, nav_labels) {
-            (true, true) => 350.0,
-            (true, false) => 140.0,
+            (true, true) => 275.0,
+            (true, false) => 112.0,
             (false, _) => 0.0,
         }
         + if can_back || can_forward { 116.0 } else { 40.0 }
@@ -1317,7 +1317,12 @@ pub(crate) fn mount_floating_toasts(
 
     // Keep toasts clear of modal close buttons, PR/panel top-right actions, Thread Find, and
     // bottom-right chat/side-chat composers.
-    let toolbar = rune_kit::shell::toolbar_height(k);
+    let toolbar = rune_kit::shell::toolbar_height(k)
+        + if host == ToastHost::Main && s.shows_hub_status_ribbon() {
+            master_home::MASTER_RIBBON_TOTAL_H
+        } else {
+            0.0
+        };
     let mut stack = col()
         .key("floating-toast-stack")
         .motion(rune::Spring::NONE)
@@ -1441,6 +1446,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     const MIN_STAGE_W: f32 = 460.0;
     let [rail_left, rail_right] = rail::sides(s);
     let show_sidebar = s.shows_sidebar();
+    let show_ribbon = s.shows_hub_status_ribbon();
+    let ribbon_h = if show_ribbon {
+        master_home::MASTER_RIBBON_TOTAL_H
+    } else {
+        0.0
+    };
     let show_rail_div = rail_left > 0.0 && show_sidebar && s.is_thread_list_visible();
     let rail_div_w = if show_rail_div { 1.0 } else { 0.0 };
     // Fit a copy so the saved width returns when the window grows. Above 1000pt,
@@ -1461,7 +1472,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     );
     let shell_left = rail_left + rail_div_w + taken.left;
     let right_w = rail_right + taken.right;
-    let page_h = win_h - taken.bottom;
+    let page_h = (win_h - taken.bottom - ribbon_h).max(0.0);
     let left_w = shell_left + list_w;
     // Where the chosen width leaves too little page, the docked panel narrows (down to its
     // minimum) before it gives up and floats over the page. Record the room available on screen
@@ -1488,7 +1499,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         (inspector_w - 16.0).max(0.0)
     });
     s.thread_card_fits.set(if s.is_master_focused_thread_chat_sheet_open() {
-        let sheet_w = master_home::master_sheet_width(stage_w);
+        let sheet_w = master_home::master_sheet_width(stage_w, list_w > 0.0);
         timeline::sheet_thread_card_lane(sheet_w).is_some()
     } else {
         !right_panel_visible && timeline::thread_card_lane(stage_w).is_some()
@@ -1604,6 +1615,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let shell = split.build(&k);
     let toolbar_h = rune_kit::shell::toolbar_height(&k);
+    let top_chrome_h = toolbar_h + ribbon_h;
     let app_rail = || rail::rail(s, toolbar_h, &k);
     // Subtle 1px hairline between the left icon rail and the thread list, below the top bar.
     let rail_div = || {
@@ -1616,6 +1628,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let inset = (cx.titlebar_inset() - rail_left).max(0.0);
     let page_row = row()
         .key("page-row")
+        .motion(rune::Spring::NONE)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -1629,6 +1642,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .child(shell),
         )
         .children(custom::place::dock(s, custom::place::DOCK_RIGHT, &taken, 0.0, &k));
+    let bar_w = win_w - rail_left - rail_right;
     let shell_row = row()
         .key("rail-row")
         .w_full()
@@ -1641,7 +1655,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
-                .child(build_toolbar(s, win_w - rail_left - rail_right, inset, &k))
+                .child(build_toolbar(s, bar_w, inset, &k))
+                .children(show_ribbon.then(|| master_home::workspace_status_ribbon(s, bar_w, &k)))
                 .child(page_row),
         )
         .children((rail_right > 0.0).then(app_rail));
@@ -1659,7 +1674,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         layer.push(
             row()
                 .key("right-panel-overlay-scrim")
-                .pin(Some(left_w), Some(toolbar_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
+                .pin(Some(left_w), Some(top_chrome_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
                 .radius(k.radius.lg)
                 .clip_rounded(k.radius.lg)
                 .children((!covers_stage).then(|| {
@@ -1711,7 +1726,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         (win_w, win_h),
         rail_left,
         rail_right,
-        toolbar_h,
+        top_chrome_h,
         master_bottom,
         list_w > 0.0,
         &k,
@@ -1727,7 +1742,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     master_home::mount_master_pr_picker_popover(s, false, &k, &mut layer);
     rail::mount_server_menu(s, &k, &mut layer);
     let solid = custom::kit::solid(&k);
-    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), toolbar_h, false, &solid, &mut layer);
+    master_home::mount_working_popover(s, false, &solid, &mut layer);
+    master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, false, &solid, &mut layer);
     master_new_work::mount_master_new_work_model_popover(s, (win_w, win_h), false, &solid, &mut layer);
     master_new_work::mount_master_new_work_base_popover(s, false, &solid, &mut layer);
     master_new_work::mount_master_new_work_env_popover(s, false, &solid, &mut layer);
@@ -2075,7 +2091,8 @@ mod tests {
             "server button does not shift: was={thread_srv_x} now={srv:?}"
         );
 
-        // 3. Side rail on Hub: no dangling leading divider before the Hub title.
+        // 3. Side rail on Hub: sidebar-toggle precedes the Hub title with a divider; Pull requests
+        //    has no sidebar-toggle so there is no dangling leading divider.
         rt.update(|s, _| {
             let mut spec = s.custom.doc.spec.clone();
             spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
@@ -2085,8 +2102,17 @@ mod tests {
         rt.frame(7.0 / 60.0);
         rt.settle_all();
         rt.frame(8.0 / 60.0);
+        assert!(has_key(&rt, "sidebar-toggle"));
+        assert!(has_key(&rt, "toolbar-hub-title"));
+        assert!(has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "nav-back"));
+
+        rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+        rt.frame(9.0 / 60.0);
+        rt.settle_all();
+        rt.frame(10.0 / 60.0);
+        assert!(!has_key(&rt, "sidebar-toggle"));
         assert!(has_key(&rt, "toolbar-hub-title"));
         assert!(!has_key(&rt, "toolbar-nav-div"));
-        assert!(has_key(&rt, "nav-back"));
     }
 }

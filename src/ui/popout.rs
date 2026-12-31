@@ -154,6 +154,7 @@ fn master_popout_view(s: &AppState, cx: &mut Cx<AppState>, k: &rune_kit::Kit) ->
         dialogs::mount_confirm_rollback(s, Some(tid.as_str()), &solid, &mut layer);
     }
     master_home::mount_master_pr_picker_popover(s, true, k, &mut layer);
+    master_home::mount_working_popover(s, true, &solid, &mut layer);
     crate::ui::master_new_work::mount_master_new_work_popup(
         s,
         (win_w, win_h),

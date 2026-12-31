@@ -260,9 +260,8 @@ fn switches_new_hub_tabs_prs_automations_and_usage() {
         ("nav-prs", WorkspaceTab::PullRequests),
         ("nav-automations", WorkspaceTab::Automations),
         ("nav-hub", WorkspaceTab::Master),
-        ("nav-threads", WorkspaceTab::Chat),
         // Usage is in the menu under the server's name.
-        ("nav-server", WorkspaceTab::Chat),
+        ("nav-server", WorkspaceTab::Master),
         ("nav-usage", WorkspaceTab::Usage),
     ] {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} should exist"));
@@ -1267,7 +1266,7 @@ fn floating_thread_workspace_card_actions_and_toggle() {
     rt.click("nav-prs");
     rt.frame(8.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::PullRequests);
-    rt.click("nav-threads");
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::Chat));
     rt.frame(9.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(rt.find("thread-workspace-card").is_none());
@@ -3625,13 +3624,13 @@ fn instant_draft_thread_pr_scroll_restore_composer_refocus_and_electron_settings
         "switching back to PRs must queue exact saved scroll restoration"
     );
 
-    // Simulate coming back from PRs -> Threads via sidebar nav button: composer must regain focus!
+    // Simulate coming back from PRs -> Chat: composer must regain focus!
     rt.update(|s, _| s.composer.focused = false);
-    rt.click("nav-threads");
-    rt.frame(4.0 / 60.0);
     rt.update(|s, tx| {
+        s.switch_tab(WorkspaceTab::Chat);
         s.apply_pending_layout_effects(tx);
     });
+    rt.frame(4.0 / 60.0);
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
     assert!(

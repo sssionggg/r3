@@ -4572,19 +4572,12 @@ impl AppState {
         facts
     }
 
-    /// Computes the unified 1-row-per-thread HQ projection shared by stream rendering, keyboard
-    /// triage, and `<r3_master_context>` visible references.
-    pub fn project_hq_stream(&self) -> HqProjection {
-        const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
-
-        let now_ms = self.adjusted_epoch_ms();
-
+    /// Live running thread chips for the top Hub status ribbon across all live environments.
+    pub fn master_live_items(&self) -> Vec<HqLiveItem> {
         let working = self.master_working_threads();
-        let mut running_set: HashSet<(String, String)> = HashSet::with_capacity(working.len());
         let mut live: Vec<HqLiveItem> = Vec::with_capacity(working.len());
         for (env_id, env_label, thr) in working {
             let env = norm_env_id(&env_id);
-            running_set.insert((env.clone(), thr.id.clone()));
             let prs = self.thread_pr_facts_in_env(&env, &thr, &[]);
             let alert_pr = prs
                 .iter()
@@ -4604,6 +4597,21 @@ impl AppState {
                 alert_pr,
             });
         }
+        live
+    }
+
+    /// Computes the unified 1-row-per-thread HQ projection shared by stream rendering, keyboard
+    /// triage, and `<r3_master_context>` visible references.
+    pub fn project_hq_stream(&self) -> HqProjection {
+        const ANCHOR_CLOCK_SKEW_MS: i64 = 120_000;
+
+        let now_ms = self.adjusted_epoch_ms();
+
+        let live = self.master_live_items();
+        let running_set: HashSet<(String, String)> = live
+            .iter()
+            .map(|item| (item.env_id.clone(), item.thread_id.clone()))
+            .collect();
 
         let home_env = self.home_master_env_id();
         let home_tid = self.home_master_thread_id().map(str::to_owned);
@@ -6582,7 +6590,9 @@ impl AppState {
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master_feed.new_work.input.focused = true;
-        if !in_popout && (self.is_master_page_active() || self.is_master_chatbox_visible()) {
+        if !in_popout
+            && (self.shows_hub_status_ribbon() || self.is_master_chatbox_visible())
+        {
             self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         }
         self.ensure_master_new_work_vcs_refs();
@@ -6634,7 +6644,7 @@ impl AppState {
     pub fn is_master_new_work_popup_visible(&self, in_popout: bool) -> bool {
         self.is_master_new_work_active()
             && self.master_feed.new_work.in_popout == in_popout
-            && (in_popout || self.is_master_page_active() || self.is_master_chatbox_visible())
+            && (in_popout || self.shows_hub_status_ribbon() || self.is_master_chatbox_visible())
     }
 
     pub fn is_master_new_work_model_picker_open(&self) -> bool {
@@ -7995,7 +8005,8 @@ impl AppState {
     }
 
     /// Opens Master Control Center (`WorkspaceTab::Master`) in the main window, docking any
-    /// detached HUD and hiding the companion chatbox.
+    /// detached HUD and hiding the companion chatbox. Returning to Hub closes any open sheets so
+    /// clicking `Hub` from a thread or sheet always lands cleanly on the Hub feed.
     pub fn open_master_home(&mut self, tx: &mut rune::Tx) {
         if self.needs_connection() {
             self.open_modal(ActiveModal::Connect);
@@ -8003,9 +8014,15 @@ impl AppState {
         }
         self.clear_active_tooltip();
         if self.active_tab == WorkspaceTab::Master {
+            if !self.master_feed.sheet_stack.is_empty() {
+                self.close_all_master_sheets();
+            }
             self.master_feed.focused_row_key = None;
             self.focus_active_master_composer_in_window(tx);
             return;
+        }
+        if !self.master_feed.sheet_stack.is_empty() {
+            self.close_all_master_sheets();
         }
         self.switch_tab(WorkspaceTab::Master);
         self.apply_pending_layout_effects(tx);

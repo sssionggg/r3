@@ -60,19 +60,23 @@ fn option_c_dock_and_single_chatbox_work_across_tabs() {
     assert!(rt.find("master-chatbox").is_none());
     assert!(rt.find("sidebar-shell").is_some());
 
-    // ⌘0 opens Hub (leaving the chatbox closed), which has no thread list beside it.
+    // ⌘0 opens Hub (leaving the chatbox closed), keeping the consolidated thread sidebar beside it.
     command(&mut rt, '0', false);
     assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.is_master_page_active());
     assert!(!rt.state.is_master_chatbox_visible());
     assert!(rt.find("master-home-workspace").is_some());
     assert!(rt.find("master-home-stage-root").is_some());
-    assert!(rt.find("sidebar-shell").is_none());
+    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.find("sidebar-hub-home").is_some());
     assert!(rt.duplicate_keys().is_empty());
 
-    // ⌘B there goes to the threads and their list.
+    // ⌘B on Hub toggles the sidebar in place without leaving Hub.
     command(&mut rt, 'b', false);
-    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(!rt.state.is_thread_list_visible());
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
     assert!(rt.state.is_thread_list_visible());
 }
 

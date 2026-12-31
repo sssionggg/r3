@@ -22,11 +22,12 @@ fn master_home_option_d_split_rail_and_compact_layout_render_cleanly() {
     let mut state = AppState::new_with_fixtures();
     state.switch_tab(WorkspaceTab::Master);
 
-    // Wide desktop: full-width Calm Inbox Master canvas (no permanent right panel).
+    // Wide desktop: consolidated Hub renders full-width status ribbon above sidebar + Calm Inbox.
     let mut wide = sized(state, 1280.0, 800.0);
     assert_eq!(wide.state.active_tab, WorkspaceTab::Master);
     assert!(wide.find("nav-hub").is_some() && wide.find("nav-rail").is_none());
-    assert!(wide.find("sidebar-pane").is_none(), "Hub’s stream is the list of threads");
+    assert!(wide.find("sidebar-pane").is_some(), "Consolidated Hub shows collapsible sidebar");
+    assert!(wide.find("sidebar-hub-home").is_some());
     assert!(wide.find("master-home-workspace").is_some());
     assert!(wide.find("master-home-header").is_some());
     assert!(wide.find("master-filter-group").is_none());
@@ -4015,7 +4016,9 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
         });
     }
 
-    let mut rt = sized(state, 1055.0, 900.0);
+    // Standard desktop width (1360x900) with consolidated sidebar open keeps the Slide-Over Sheet
+    // undocked so Layer 1 fits Thread Details + peeking strip cleanly.
+    let mut rt = sized(state, 1360.0, 900.0);
     // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
     rt.state.master.input.focused = false;
     rt.key(rune::KeyEvent::from(rune::Key::Text("k".into())));
@@ -6795,10 +6798,11 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         });
     }
 
-    let mut rt = sized(state, 1055.0, 900.0);
+    let mut rt = sized(state, 1360.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
-    let expected_sheet_w = crate::ui::master_home::master_sheet_width(stage_rect[2]);
+    let expected_sheet_w =
+        crate::ui::master_home::master_sheet_width(stage_rect[2], rt.state.is_thread_list_visible());
     let expected_rest_x = stage_right - 10.0 - expected_sheet_w;
 
     // 1. Open Layer 1: slides in smoothly from the right edge at full opacity while dim fades in.
@@ -8526,24 +8530,34 @@ fn event_id(state: &AppState, key: &str) -> String {
 
 #[test]
 fn a_wide_window_keeps_the_stream_beside_the_sheet() {
-    // The stage is 16 narrower than the window.
-    for (w, is_docked) in [(1056.0, true), (1055.0, false), (1600.0, true)] {
-        let (state, _sent) = hub_with_a_pr_thread();
+    // With the sidebar collapsed, the stage is 16 narrower than the window (docked from 1056).
+    // With the sidebar open, docking kicks in on wide monitors (1600) while 1360 stays undocked
+    // so Thread Details still fits inside the sheet.
+    for (w, sidebar_open, is_docked) in [
+        (1056.0, false, true),
+        (1055.0, false, false),
+        (1360.0, true, false),
+        (1600.0, true, true),
+    ] {
+        let (mut state, _sent) = hub_with_a_pr_thread();
+        state.sidebar.set_open(sidebar_open);
         let mut rt = sized(state, w, 860.0);
         rt.click("master-row-peek/env-home/t-pr");
         settle_frames(&mut rt, 60);
-        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "at {w}");
-        assert_eq!(shows(&rt, "hub-dock-div"), is_docked, "at {w}");
-        assert_eq!(shows(&rt, "master-sheet-dim"), !is_docked, "at {w}");
-        assert!(rt.duplicate_keys().is_empty(), "at {w}");
+        assert_eq!(rt.state.master_feed.sheet_stack.len(), 1, "at {w} sb={sidebar_open}");
+        assert_eq!(shows(&rt, "hub-dock-div"), is_docked, "at {w} sb={sidebar_open}");
+        assert_eq!(shows(&rt, "master-sheet-dim"), !is_docked, "at {w} sb={sidebar_open}");
+        assert!(rt.duplicate_keys().is_empty(), "at {w} sb={sidebar_open}");
         if !is_docked {
             continue;
         }
         let layer = format!("master-sheet-layer/{}", rt.state.master_feed.sheet_stack[0].id);
         let (sheet, _) = rt.presented(&layer).expect("the sheet");
+        let stage = rt.presented("master-home-stage-root").expect("the stage").0;
         let composer = info(&rt, "master-home-composer-wrap").rect;
-        assert!((400.0..460.0).contains(&sheet[0]), "at {w}: {sheet:?}");
-        assert!(composer[0] + composer[2] <= sheet[0] + 0.5, "at {w}: {composer:?} and {sheet:?}");
+        let sheet_rel_x = sheet[0] - stage[0];
+        assert!((400.0..460.0).contains(&sheet_rel_x), "at {w} sb={sidebar_open}: {sheet:?} stage={stage:?}");
+        assert!(composer[0] + composer[2] <= sheet[0] + 0.5, "at {w} sb={sidebar_open}: {composer:?} and {sheet:?}");
 
         // The stream still works: another row takes the place of the sheet.
         rt.update(|s, _| {
@@ -8853,7 +8867,7 @@ fn new_rows_show_at_the_bottom_but_do_not_move_who_reads_earlier() {
 #[test]
 fn hubs_composer_and_the_one_in_the_sheet_beside_it_take_turns() {
     let (state, sent) = hub_with_a_pr_thread();
-    let mut rt = sized(state, 1440.0, 860.0);
+    let mut rt = sized(state, 1600.0, 860.0);
     rt.click("master-row-peek/env-home/t-pr");
     settle_frames(&mut rt, 60);
     assert!(shows(&rt, "hub-dock-div") && !rt.state.master.input.focused);
@@ -9350,7 +9364,7 @@ fn hovering_needs_you_does_not_collapse_docked_sheet_approval_or_expand_late_hyd
 
     let key1 = "env-home/t-unhydrated/req-u1";
     let key2 = "env-remote/t-sheet-appr/req-s2";
-    let mut rt = sized(state, 1440.0, 900.0);
+    let mut rt = sized(state, 1600.0, 900.0);
     rt.update(|s, _| s.master_peek_thread("env-remote".to_owned(), "t-sheet-appr".to_owned()));
     super::harness::settle(&mut rt);
     assert!(
