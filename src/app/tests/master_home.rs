@@ -4464,6 +4464,14 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     remote_thr.project_id = "proj-helm-remote".to_owned();
     remote.threads = vec![remote_thr];
     remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
     state.other_servers.list_mut().push(remote);
 
     let now_ms = 1_798_607_500_000i64;
@@ -8119,4 +8127,256 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
             first[0]
         );
     }
+}
+
+#[test]
+fn hovering_needs_you_keeps_auto_expanded_approval_open_without_bouncing() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut t1 = test_thread("t-appr-1", "proj-t3code", "First approval");
+    t1.status = "waiting".to_owned();
+    t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-a1".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:00:00Z".into()),
+    }));
+    let mut t2 = test_thread("t-appr-2", "proj-t3code", "Second approval");
+    t2.status = "waiting".to_owned();
+    t2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-a2".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:01:00Z".into()),
+    }));
+    state.threads.push(t1);
+    state.threads.push(t2);
+    state.timelines.insert(
+        "t-appr-1".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-a1".to_owned(),
+            request_id: "req-a1".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "/bin/zsh -lc 'cargo test --locked'".to_owned(),
+            reason: Some("Verify Hub tests".to_owned()),
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+    state.timelines.insert(
+        "t-appr-2".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-a2".to_owned(),
+            request_id: "req-a2".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "git status".to_owned(),
+            reason: None,
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+
+    let key1 = "env-home/t-appr-1/req-a1";
+    let key2 = "env-home/t-appr-2/req-a2";
+    let collapse1 = format!("master-ask-collapse/{key1}");
+    let expand1 = format!("master-ask-expand/{key1}");
+    let collapse2 = format!("master-ask-collapse/{key2}");
+    let expand2 = format!("master-ask-expand/{key2}");
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    assert!(rt.find(&collapse1).is_some(), "first approval starts auto-expanded");
+    assert!(rt.find(&expand1).is_none());
+    assert!(rt.find(&expand2).is_some(), "second approval starts collapsed");
+    assert!(rt.find(&collapse2).is_none());
+
+    let needs_before = info(&rt, "master-needs-you-section").rect;
+    let collapse_btn = info(&rt, &collapse1).rect;
+    let lower_x = collapse_btn[0] + collapse_btn[2] * 0.5;
+    let lower_y = collapse_btn[1] + collapse_btn[3] * 0.5;
+
+    // 1. Moving the pointer into the lower half of the expanded first approval (where Hide /
+    //    approval buttons sit) must freeze Needs You WITHOUT collapsing the card or shifting height.
+    rt.pointer_move(lower_x, lower_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(
+        rt.find(&collapse1).is_some() && rt.find(&expand1).is_none(),
+        "hovering Needs You must not collapse the already-expanded first approval"
+    );
+    let needs_after = info(&rt, "master-needs-you-section").rect;
+    assert!(
+        (needs_after[3] - needs_before[3]).abs() < 0.5,
+        "hovering Needs You must not change its height (before={needs_before:?}, after={needs_after:?})"
+    );
+    // Moving slightly within that same lower region must stay stably hovered (no collapse/expand bounce).
+    rt.pointer_move(lower_x + 1.0, lower_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse1).is_some());
+
+    // 2. Resolving the first approval while still hovered keeps the second approval collapsed so it
+    //    never auto-expands under the user's pointer. Move pointer to the top header of Needs You
+    //    so shrinking the resolved card to its 44px "Handled" placeholder keeps the pointer inside.
+    let needs_top_x = needs_after[0] + 24.0;
+    let needs_top_y = needs_after[1] + 14.0;
+    rt.pointer_move(needs_top_x, needs_top_y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    rt.update(|s, _| {
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == "t-appr-1") {
+            t.status = "idle".to_owned();
+            t.pending_runtime_request = None;
+        }
+        if let Some(items) = s.timelines.get_mut("t-appr-1") {
+            items.clear();
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("master-ask-resolved/{key1}")).is_some());
+    assert!(
+        rt.find(&expand2).is_some() && rt.find(&collapse2).is_none(),
+        "newly promoted approval must stay collapsed while Needs You is hover-frozen"
+    );
+
+    // 3. Leaving Needs You clears hover-freeze and lets the newly promoted approval auto-expand.
+    rt.pointer_move(4.0, 4.0);
+    super::harness::settle(&mut rt);
+    assert!(!rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse2).is_some() && rt.find(&expand2).is_none());
+
+    // 4. Re-hovering keeps the second approval expanded, and clicking Hide still collapses it.
+    let collapse2_rect = info(&rt, &collapse2).rect;
+    rt.pointer_move(
+        collapse2_rect[0] + collapse2_rect[2] * 0.5,
+        collapse2_rect[1] + collapse2_rect[3] * 0.5,
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(rt.find(&collapse2).is_some());
+    rt.click(&collapse2);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(&expand2).is_some() && rt.find(&collapse2).is_none(),
+        "explicit Hide click must still collapse an approval while hovered"
+    );
+}
+
+#[test]
+fn hovering_needs_you_does_not_collapse_docked_sheet_approval_or_expand_late_hydration() {
+    let (mut state, _sent) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.workflows.questions.clear();
+
+    // Thread 1 has a pending approval whose timeline item has not hydrated yet.
+    let mut t1 = test_thread("t-unhydrated", "proj-t3code", "Unhydrated approval");
+    t1.status = "waiting".to_owned();
+    t1.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-u1".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:00:00Z".into()),
+    }));
+    state.threads.push(t1);
+
+    // Thread 2 is a remote hydrated approval opened in the docked right-hand sheet, which renders
+    // `render_needs_you_card(..., in_sheet = true)`.
+    let (bridge_remote, _rx_remote) = crate::client::ServerBridge::recording();
+    let mut remote =
+        crate::app::other_servers::OtherServer::new("env-remote".to_owned(), "Prod VPS".to_owned());
+    remote.reach = Reach::Live;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-remote".to_owned(),
+        title: "Backend API".to_owned(),
+        workspace_root: "/srv/api".to_owned(),
+        ..Default::default()
+    }];
+    let mut t2 = test_thread("t-sheet-appr", "proj-remote", "Sheet approval");
+    t2.status = "waiting".to_owned();
+    t2.pending_runtime_request = Some(Box::new(PendingRuntimeRequestSummary {
+        request_id: "req-s2".to_owned(),
+        request_kind: Some("approval".to_owned()),
+        created_at: Some("2026-12-31T15:01:00Z".into()),
+    }));
+    remote.threads = vec![t2];
+    remote.live.timelines.insert(
+        "t-sheet-appr".to_owned(),
+        vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+            id: "item-s2".to_owned(),
+            request_id: "req-s2".to_owned(),
+            request_kind: "command".to_owned(),
+            prompt: "cargo clippy --locked".to_owned(),
+            reason: None,
+            status: "pending".to_owned(),
+            options: None,
+        }))],
+    );
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Prod VPS".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let key1 = "env-home/t-unhydrated/req-u1";
+    let key2 = "env-remote/t-sheet-appr/req-s2";
+    let mut rt = sized(state, 1440.0, 900.0);
+    rt.update(|s, _| s.master_peek_thread("env-remote".to_owned(), "t-sheet-appr".to_owned()));
+    super::harness::settle(&mut rt);
+    assert!(
+        rt.find(&format!("master-ask-sheet-collapse/{key2}")).is_some(),
+        "docked sheet approval starts expanded"
+    );
+
+    // Hover Needs You on the left while t-unhydrated is not yet hydrated.
+    let needs_rect = info(&rt, "master-needs-you-section").rect;
+    rt.pointer_move(needs_rect[0] + 24.0, needs_rect[1] + 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.master_feed.needs_you_hover_frozen);
+    assert!(
+        rt.find(&format!("master-ask-sheet-collapse/{key2}")).is_some(),
+        "hovering Needs You on the left must not collapse the approval card inside the docked sheet"
+    );
+
+    // If t-unhydrated finishes hydrating while hovered, it must stay collapsed instead of expanding
+    // under the cursor, and the already-expanded remote approval stays open.
+    rt.update(|s, _| {
+        s.timelines.insert(
+            "t-unhydrated".to_owned(),
+            vec![TimelineItem::ApprovalRequest(Box::new(ApprovalRequestItem {
+                id: "item-u1".to_owned(),
+                request_id: "req-u1".to_owned(),
+                request_kind: "command".to_owned(),
+                prompt: "echo hydrated".to_owned(),
+                reason: None,
+                status: "pending".to_owned(),
+                options: None,
+            }))],
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(&format!("master-ask-expand/{key1}")).is_some()
+            && rt.find(&format!("master-ask-collapse/{key1}")).is_none(),
+        "late-hydrating approval must stay collapsed while Needs You is hovered"
+    );
+    assert!(
+        rt.find(&format!("master-ask-collapse/{key2}")).is_some(),
+        "already-expanded approval must stay open when an earlier card hydrates while hovered"
+    );
 }
