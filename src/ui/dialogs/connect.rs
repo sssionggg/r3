@@ -290,7 +290,8 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                 .gap(8.0)
                 .center_y()
                 .child(
-                    el().grow(1.0)
+                    col()
+                        .grow(1.0)
                         .shrink()
                         .min_w(0.0)
                         .px(10.0)
@@ -301,9 +302,11 @@ pub(super) fn build_t3_connect_tab(s: &AppState, k: &Kit, is_connecting: bool) -
                         .child(
                             text(approve_cmd.clone())
                                 .key("cloud-approval-cmd")
+                                .w_full()
+                                .min_w(0.0)
                                 .font(mono_small(k))
                                 .color(c.text_base)
-                                .wrap()
+                                .wrap_anywhere()
                                 .selectable(true),
                         ),
                 )

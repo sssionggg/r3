@@ -973,6 +973,7 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
             .child(
                 col()
                     .w_full()
+                    .min_w(0.0)
                     .px(12.0)
                     .py(10.0)
                     .radius(k.radius.md)
@@ -981,6 +982,8 @@ pub fn mount_approval(s: &AppState, popout: Option<&str>, k: &Kit, layer: &mut V
                     .child(
                         text(shown(prompt))
                             .key("review-command")
+                            .w_full()
+                            .min_w(0.0)
                             .selectable(true)
                             .font(TextStyle {
                                 size: k.ty.ui.size,
@@ -1182,5 +1185,30 @@ mod tests {
             let pending = matches!(request(&mut rt.state).status.as_str(), "pending" | "waiting");
             assert_eq!(pending, changes);
         }
+    }
+
+    #[test]
+    fn review_dialog_wraps_long_command_inside_dialog_bounds() {
+        let prompt = format!(
+            "/bin/zsh -lc 'cat \"${{XDG_CACHE_HOME:-$HOME/.cache}}/{}/send.jsonl\"'",
+            "x".repeat(160)
+        );
+        let rt = reviewing(|req| req.prompt = prompt.clone());
+        let elements = rt.elements();
+        let cmd = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("review-command"))
+            .expect("review-command should render");
+        // Dialog width is 570pt with body + box padding; command text must wrap well inside it.
+        assert!(
+            cmd.rect[2] <= 570.0 - 24.0,
+            "review-command {:?} overflows 570pt dialog",
+            cmd.rect
+        );
+        assert!(
+            cmd.rect[3] > 24.0,
+            "long review-command should wrap across multiple lines, got height {}",
+            cmd.rect[3]
+        );
     }
 }
