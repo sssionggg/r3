@@ -54,8 +54,9 @@ const ROW_DOT_GUTTER_W: f32 = 6.0;
 const ROW_LEAD_GUTTER_W: f32 = 22.0;
 const ROW_LEAD_GAP: f32 = 6.0;
 const ROW_TEXT_INDENT: f32 = ROW_DOT_GUTTER_W + ROW_LEAD_GAP + ROW_LEAD_GUTTER_W + ROW_LEAD_GAP;
-/// Single-line Hub row height (`py(5.0) * 2 + h(22.0)`), identical across Decide, Unread, and Read.
-const ROW_SINGLE_H: f32 = 32.0;
+/// Unified two-line Hub row height (`py(5.0) * 2 + line1(22.0) + gap(2.0) + line2(22.0)`),
+/// identical across Decide, Unread, and Read so reading never shifts layout vertically.
+const ROW_TWO_LINE_H: f32 = 56.0;
 /// From this stage width on, a sheet sits beside the stream instead of over it when the left
 /// sidebar is hidden (or in the detached HUD popout).
 const DOCKED_FROM_W: f32 = 1040.0;
@@ -252,6 +253,26 @@ fn hq_row_takeaway(s: &AppState, row: &HqThreadRow, thr: Option<&ThreadShell>) -
             }
             _ => String::new(),
         };
+    }
+    if row.is_running {
+        if let Some(desc) = thr
+            .into_iter()
+            .flat_map(|t| t.pending_background_tasks.iter())
+            .filter_map(|task| task.description.as_deref())
+            .map(|d| clean_preview_excerpt(d, 140))
+            .find(|d| !d.is_empty())
+        {
+            return desc;
+        }
+        for item in slice.iter().rev() {
+            if let TimelineItem::UserMessage { text: body, .. } = item {
+                let ex = clean_preview_excerpt(&plain_user_message_text(body), 140);
+                if !ex.is_empty() {
+                    return ex;
+                }
+            }
+        }
+        return "Working…".to_owned();
     }
     String::new()
 }
@@ -2208,13 +2229,14 @@ fn render_row_pr_facts(
     pills
 }
 
-/// Renders one unified single-line hairline thread row (`32px` across `Decide`, `Unread`, and
-/// `Read`) with identical 13px title typography and 22×22 leading glyphs so marking a thread read
-/// never shrinks text or shifts row height.
+/// Renders one unified two-line hairline thread row (`56px` across `Decide`, `Unread`, and
+/// `Read`) with identical 13px title typography, 22×22 leading glyphs, and a dedicated second
+/// preview subline aligned under the title so marking a thread read never shrinks text or shifts
+/// row height.
 ///
-/// Unread/Decide rows show a leading unread dot, bold title, and an inline `— takeaway` excerpt
-/// that swaps cleanly for the hover/focus action dock (`Reply · Ask Hub · Snooze · ✓ Settle · ×`)
-/// without moving right-aligned repo, CTA, or PR pills.
+/// Hover or `j`/`k` focus reveals the action dock (`Reply · Ask Hub · Snooze · ✓ Settle · ×`) on
+/// Line 2 beside the preview and any Decide CTA so Line 1 title, repo, and PR pills NEVER vanish,
+/// shift, or become unclickable on hover.
 fn render_thread_row(
     s: &AppState,
     row_data: &HqThreadRow,
@@ -2316,16 +2338,21 @@ fn render_thread_row(
         Color::TRANSPARENT
     };
 
-    // Unread & Decide inline preview excerpt + Decide CTA.
-    let (loading_preview, display_takeaway, cta) = if is_read {
-        (false, String::new(), None)
+    // Second-line preview takeaway (shown on Decide, Unread, and Read rows) + Decide CTA.
+    let takeaway = hq_row_takeaway(s, row_data, thr);
+    let loading_preview = takeaway.is_empty()
+        && s.master_feed
+            .prefetch_in_flight
+            .contains(&(norm_env_id(env_id), thread_id.clone()));
+    let display_takeaway = if loading_preview {
+        "Loading summary…".to_owned()
     } else {
-        let takeaway = hq_row_takeaway(s, row_data, thr);
-        let loading = takeaway.is_empty()
-            && s.master_feed
-                .prefetch_in_flight
-                .contains(&(norm_env_id(env_id), thread_id.clone()));
-        let cta: Option<El> = match row_data.decide_reason {
+        takeaway
+    };
+    let cta: Option<El> = if is_read {
+        None
+    } else {
+        match row_data.decide_reason {
             Some(HqDecideReason::PlanReady) if thr.is_some_and(ThreadShell::has_actionable_plan) => {
                 let i_env = env_id.clone();
                 let i_tid = thread_id.clone();
@@ -2377,18 +2404,11 @@ fn render_thread_row(
                 )
             }
             _ => None,
-        };
-        let shown = if loading {
-            "Loading summary…".to_owned()
-        } else {
-            takeaway
-        };
-        (loading, shown, cta)
+        }
     };
-    let show_inline_preview = !is_read && !show_actions && !display_takeaway.is_empty();
 
-    // Line 1 left: unread dot gutter + 22×22 glyph + 13px title + optional inline `— takeaway`.
-    let mut line1_left = row()
+    // Line 1 left: unread dot gutter + 22×22 glyph + 13px title (unobstructed by preview or dock).
+    let line1_left = row()
         .key(format!("master-row-peek/{env_id}/{thread_id}"))
         .grow(1.0)
         .shrink()
@@ -2413,42 +2433,8 @@ fn render_thread_row(
                     c.text_strong
                 })
                 .truncate(),
-        );
-    if show_inline_preview {
-        line1_left = line1_left.child(
-            row()
-                .key(format!("master-row-takeaway/{env_id}/{thread_id}"))
-                .grow(1.0)
-                .flex_basis(0.0)
-                .min_w(0.0)
-                .h(22.0)
-                .gap(6.0)
-                .center_y()
-                .clip_rounded(0.0)
-                .child(
-                    text("—")
-                        .font(k.ty.text_xsmall)
-                        .color(c.text_faint.alpha(0.55))
-                        .shrink_by(0.0)
-                        .nowrap(),
-                )
-                .child(
-                    text(display_takeaway)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.text_xsmall)
-                        .color(if loading_preview {
-                            c.text_faint
-                        } else {
-                            c.text_muted.alpha(0.88)
-                        })
-                        .truncate(),
-                ),
-        );
-    } else {
-        line1_left = line1_left.child(el().grow(1.0));
-    }
+        )
+        .child(el().grow(1.0));
 
     // Line 1 right metadata (right-anchored on every row so Read <-> Unread and hover never shift
     // repo, remote badge, status pills, PR pills, or age).
@@ -2542,8 +2528,8 @@ fn render_thread_row(
             .nowrap(),
     );
 
-    // Inline hover/focus action dock: sits strictly left of any CTA and right-anchored metadata so
-    // PR pills and badges NEVER vanish, shift, or become unclickable on hover.
+    // Line 2 hover/focus action dock: sits beside the preview subline (left of any Decide CTA)
+    // so Line 1 title, repo, badges, and PR pills NEVER vanish, shift, or become unclickable.
     let hover_dock = show_actions.then(|| {
         let dock_pill = |key: String, lbl: &'static str, accent: bool| {
             row()
@@ -2694,9 +2680,45 @@ fn render_thread_row(
         .gap(8.0)
         .center_y()
         .child(line1_left)
-        .children(hover_dock)
-        .children(cta)
         .child(line1_right);
+    let preview_color = if loading_preview {
+        c.text_faint
+    } else if is_read {
+        if peeked {
+            c.text_muted.alpha(0.78)
+        } else {
+            c.text_faint
+        }
+    } else {
+        c.text_muted
+    };
+    let line2 = row()
+        .key(format!("master-row-l2/{env_id}/{thread_id}"))
+        .w_full()
+        .h(22.0)
+        .pl(ROW_TEXT_INDENT)
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .key(format!("master-row-takeaway/{env_id}/{thread_id}"))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(22.0)
+                .center_y()
+                .child(
+                    text(display_takeaway)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.text_xsmall)
+                        .color(preview_color)
+                        .truncate(),
+                ),
+        )
+        .children(hover_dock)
+        .children(cta);
     let folds = render_folded_events(s, row_data, k);
 
     let p_env_row = env_id.clone();
@@ -2739,6 +2761,7 @@ fn render_thread_row(
             s.focus_active_master_composer_in_window(tx);
         })
         .child(line1)
+        .child(line2)
         .children(folds);
 
     col()
@@ -2861,8 +2884,9 @@ fn render_folded_events(s: &AppState, row_data: &HqThreadRow, k: &Kit) -> Option
     Some(lines)
 }
 
-/// Renders one unified single-line hairline custom Hub event row (`32px` across `Decide`, `Unread`,
-/// and `Read`), visually aligned with `render_thread_row` and supporting hover/focus actions.
+/// Renders one unified two-line hairline custom Hub event row (`56px` across `Decide`, `Unread`,
+/// and `Read`), visually aligned with `render_thread_row` and showing a dedicated preview subline
+/// plus Line 2 hover/focus actions.
 fn render_custom_event_row(
     s: &AppState,
     row_data: &HqCustomEventRow,
@@ -2964,91 +2988,85 @@ fn render_custom_event_row(
         .flatten()
         .map(str::to_owned);
 
-    let (detail, cta) = if is_read {
-        (String::new(), None)
-    } else {
-        let detail = match (
-            row_data.summary.as_deref().filter(|s| !s.is_empty()),
-            live_source_thread.as_ref().map(|(_, _, t)| t.as_str()),
-        ) {
-            (Some(sum), Some(thr_t)) => format!("{sum} · via {thr_t}"),
-            (Some(sum), None) => sum.to_owned(),
-            (None, Some(thr_t)) => format!("via {thr_t}"),
-            (None, None) => row_data.url.clone().unwrap_or_default(),
-        };
-        let cta: Option<El> = if is_decide {
-            if row_data.has_pr_target()
-                && let (Some(repo), Some(num)) = (row_data.repo.clone(), row_data.pr)
-            {
-                let o_env = row_data
-                    .env_id
-                    .as_deref()
-                    .map(norm_env_id)
-                    .unwrap_or_else(|| s.home_master_env_id());
-                let o_tid = row_data.thread_id.clone();
-                let read_id = ev_id.clone();
-                Some(
-                    small_button(
-                        format!("master-custom-cta/{ev_id}"),
-                        format!("Open #{num}"),
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.mark_custom_hub_event_read(&read_id);
-                        s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
-                    })
-                    .build(k),
+    let detail = match (
+        row_data.summary.as_deref().filter(|s| !s.is_empty()),
+        live_source_thread.as_ref().map(|(_, _, t)| t.as_str()),
+    ) {
+        (Some(sum), Some(thr_t)) => format!("{sum} · via {thr_t}"),
+        (Some(sum), None) => sum.to_owned(),
+        (None, Some(thr_t)) => format!("via {thr_t}"),
+        (None, None) => row_data.url.clone().unwrap_or_default(),
+    };
+    let cta: Option<El> = if !is_read && is_decide {
+        if row_data.has_pr_target()
+            && let (Some(repo), Some(num)) = (row_data.repo.clone(), row_data.pr)
+        {
+            let o_env = row_data
+                .env_id
+                .as_deref()
+                .map(norm_env_id)
+                .unwrap_or_else(|| s.home_master_env_id());
+            let o_tid = row_data.thread_id.clone();
+            let read_id = ev_id.clone();
+            Some(
+                small_button(
+                    format!("master-custom-cta/{ev_id}"),
+                    format!("Open #{num}"),
+                    ButtonVariant::Outline,
                 )
-            } else if row_data.prompt.is_some() {
-                let w_id = ev_id.clone();
-                Some(
-                    small_button(
-                        format!("master-custom-cta/{ev_id}"),
-                        "Launch work",
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.launch_work_from_custom_hub_event(&w_id, tx);
-                    })
-                    .build(k),
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.mark_custom_hub_event_read(&read_id);
+                    s.open_pr_from_master(&o_env, &repo, num, o_tid.as_deref(), tx);
+                })
+                .build(k),
+            )
+        } else if row_data.prompt.is_some() {
+            let w_id = ev_id.clone();
+            Some(
+                small_button(
+                    format!("master-custom-cta/{ev_id}"),
+                    "Launch work",
+                    ButtonVariant::Outline,
                 )
-            } else if row_data.url.is_some() {
-                let u_id = ev_id.clone();
-                Some(
-                    small_button(
-                        format!("master-custom-cta/{ev_id}"),
-                        "Open",
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_custom_hub_event_url(&u_id, tx);
-                    })
-                    .build(k),
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.launch_work_from_custom_hub_event(&w_id, tx);
+                })
+                .build(k),
+            )
+        } else if row_data.url.is_some() {
+            let u_id = ev_id.clone();
+            Some(
+                small_button(
+                    format!("master-custom-cta/{ev_id}"),
+                    "Open",
+                    ButtonVariant::Outline,
                 )
-            } else if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
-                let read_id = ev_id.clone();
-                Some(
-                    small_button(
-                        format!("master-custom-cta/{ev_id}"),
-                        "Peek",
-                        ButtonVariant::Outline,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.mark_custom_hub_event_read(&read_id);
-                        s.master_peek_thread(t_env.clone(), t_tid.clone());
-                        s.focus_active_master_composer_in_window(tx);
-                    })
-                    .build(k),
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_custom_hub_event_url(&u_id, tx);
+                })
+                .build(k),
+            )
+        } else if let Some((t_env, t_tid, _)) = live_source_thread.clone() {
+            let read_id = ev_id.clone();
+            Some(
+                small_button(
+                    format!("master-custom-cta/{ev_id}"),
+                    "Peek",
+                    ButtonVariant::Outline,
                 )
-            } else {
-                None
-            }
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.mark_custom_hub_event_read(&read_id);
+                    s.master_peek_thread(t_env.clone(), t_tid.clone());
+                    s.focus_active_master_composer_in_window(tx);
+                })
+                .build(k),
+            )
         } else {
             None
-        };
-        (detail, cta)
+        }
+    } else {
+        None
     };
-    let show_inline_preview = !is_read && !show_actions && !detail.is_empty();
 
     let mut line1_left = row()
         .key(format!("master-custom-peek/{ev_id}"))
@@ -3069,50 +3087,21 @@ fn render_custom_event_row(
                 .nowrap(),
         );
     }
-    line1_left = line1_left.child(
-        text(row_data.title.clone())
-            .key(format!("master-custom-title/{ev_id}"))
-            .shrink()
-            .min_w(0.0)
-            .font(if is_read { k.ty.ui } else { k.ty.ui_medium })
-            .color(if is_read {
-                if peeked { c.text_base } else { c.text_muted }
-            } else {
-                c.text_strong
-            })
-            .truncate(),
-    );
-    if show_inline_preview {
-        line1_left = line1_left.child(
-            row()
-                .key(format!("master-custom-takeaway/{ev_id}"))
-                .grow(1.0)
-                .flex_basis(0.0)
+    line1_left = line1_left
+        .child(
+            text(row_data.title.clone())
+                .key(format!("master-custom-title/{ev_id}"))
+                .shrink()
                 .min_w(0.0)
-                .h(22.0)
-                .gap(6.0)
-                .center_y()
-                .clip_rounded(0.0)
-                .child(
-                    text("—")
-                        .font(k.ty.text_xsmall)
-                        .color(c.text_faint.alpha(0.55))
-                        .shrink_by(0.0)
-                        .nowrap(),
-                )
-                .child(
-                    text(detail)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.text_xsmall)
-                        .color(c.text_muted.alpha(0.88))
-                        .truncate(),
-                ),
-        );
-    } else {
-        line1_left = line1_left.child(el().grow(1.0));
-    }
+                .font(if is_read { k.ty.ui } else { k.ty.ui_medium })
+                .color(if is_read {
+                    if peeked { c.text_base } else { c.text_muted }
+                } else {
+                    c.text_strong
+                })
+                .truncate(),
+        )
+        .child(el().grow(1.0));
 
     let mut line1_right = row()
         .key(format!("master-custom-meta/{ev_id}"))
@@ -3290,9 +3279,43 @@ fn render_custom_event_row(
         .gap(8.0)
         .center_y()
         .child(line1_left)
-        .children(hover_dock)
-        .children(cta)
         .child(line1_right);
+    let detail_color = if is_read {
+        if peeked {
+            c.text_muted.alpha(0.78)
+        } else {
+            c.text_faint
+        }
+    } else {
+        c.text_muted
+    };
+    let line2 = row()
+        .key(format!("master-custom-l2/{ev_id}"))
+        .w_full()
+        .h(22.0)
+        .pl(ROW_TEXT_INDENT)
+        .gap(8.0)
+        .center_y()
+        .child(
+            row()
+                .key(format!("master-custom-takeaway/{ev_id}"))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .h(22.0)
+                .center_y()
+                .child(
+                    text(detail)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .font(k.ty.text_xsmall)
+                        .color(detail_color)
+                        .truncate(),
+                ),
+        )
+        .children(hover_dock)
+        .children(cta);
 
     let act_row = ev_id.clone();
     let h_id = ev_id.clone();
@@ -3304,6 +3327,7 @@ fn render_custom_event_row(
         .pl(6.0)
         .pr(8.0)
         .py(5.0)
+        .gap(2.0)
         .radius(k.radius.sm)
         .cursor(Cursor::Pointer)
         .fill(row_fill)
@@ -3329,7 +3353,8 @@ fn render_custom_event_row(
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             s.activate_custom_hub_event(&act_row, tx);
         })
-        .child(line1);
+        .child(line1)
+        .child(line2);
 
     col()
         .w_full()
@@ -3443,7 +3468,7 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
             is_open,
             ..
         } => {
-            let base = ROW_SINGLE_H
+            let base = ROW_TWO_LINE_H
                 + fold_line_count(row.folded.len(), *is_open) as f32 * FOLD_LINE_H
                 + if row.folded.is_empty() { 0.0 } else { 2.0 };
             if *is_last_in_group { base } else { base + 1.0 }
@@ -3451,7 +3476,7 @@ fn estimate_master_virtual_row_height(row: &MasterVirtualRow) -> f32 {
         MasterVirtualRow::CustomEventRow {
             is_last_in_group, ..
         } => {
-            let base = ROW_SINGLE_H;
+            let base = ROW_TWO_LINE_H;
             if *is_last_in_group { base } else { base + 1.0 }
         }
     }
@@ -3505,11 +3530,11 @@ fn master_virtual_stream(
             rows_est
                 .get(i)
                 .map(estimate_master_virtual_row_height)
-                .unwrap_or(ROW_SINGLE_H + 1.0)
+                .unwrap_or(ROW_TWO_LINE_H + 1.0)
         })
         .virtual_rows(
             row_count,
-            ROW_SINGLE_H + 1.0,
+            ROW_TWO_LINE_H + 1.0,
             move |_st: &AppState, i| {
                 rows_key
                     .get(i)

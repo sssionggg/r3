@@ -580,9 +580,10 @@ rail-shell
                       master-row-dot/*
                       master-row-glyph/*
                       master-row-title/*
-                      master-row-takeaway/*
                      master-row-meta/*
                       master-row-pr-ready/*
+                    master-row-l2/*
+                     master-row-takeaway/*
               master-home-composer-div
               master-home-composer-wrap
                master-composer-card
