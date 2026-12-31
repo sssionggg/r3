@@ -212,7 +212,8 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
         return bar.trailing(trailing_group).trailing(server).build(k);
     }
 
-    let list_toggle = s.shows_sidebar().then(|| {
+    let show_list_toggle = s.shows_sidebar();
+    let list_toggle = show_list_toggle.then(|| {
         let is_open = s.is_thread_list_visible();
         toolbar_icon_btn(
             "sidebar-toggle",
@@ -290,7 +291,7 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
             (true, false) => 140.0,
             (false, _) => 0.0,
         }
-        + if can_back || can_forward { 100.0 } else { 40.0 }
+        + if can_back || can_forward { 116.0 } else { 40.0 }
         + if show_labels { 350.0 } else { 220.0 }
         + script_w
         + if nav_labels { 140.0 } else { 44.0 };
@@ -304,13 +305,13 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     });
     let regenerating_title =
         active.is_some_and(crate::protocol::ThreadShell::is_regenerating_title);
+    let has_title = hub_title.as_ref().is_none_or(|(title, _)| !title.is_empty());
+    let show_leading_div = has_title && (has_nav || show_list_toggle);
 
     let leading_ver = {
         let mut lh = theme::FastHasher::new();
         dark.hash(&mut lh);
-        has_nav.hash(&mut lh);
-        can_back.hash(&mut lh);
-        can_forward.hash(&mut lh);
+        show_leading_div.hash(&mut lh);
         if let Some((ref hub, trunc)) = hub_title {
             (1u8, hub.as_str(), trunc).hash(&mut lh);
         } else {
@@ -346,44 +347,13 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     };
 
     let leading_group = custom::memo("toolbar-leading", leading_ver, || {
-        // Electron top-level history navigation (`←` `→`) + `ChatHeader` breadcrumb (`[JR] project / title`).
-        let nav_group = (can_back || can_forward).then(|| row()
-            .gap(2.0)
-            .center_y()
-            .shrink_by(0.0)
-            .child(toolbar_icon_btn(
-                "nav-back",
-                &ICON_ARROW_LEFT,
-                "Navigate back",
-                "⌘[",
-                false,
-                !can_back,
-                |s: &mut AppState, tx: &mut Tx| {
-                    s.navigate_back_in_window(tx);
-                },
-                k,
-            ))
-            .child(toolbar_icon_btn(
-                "nav-forward",
-                &ICON_ARROW_RIGHT,
-                "Navigate forward",
-                "⌘]",
-                false,
-                !can_forward,
-                |s: &mut AppState, tx: &mut Tx| {
-                    s.navigate_forward_in_window(tx);
-                },
-                k,
-            )));
-
-        let has_title = hub_title.as_ref().is_none_or(|(title, _)| !title.is_empty());
+        // Page title or `ChatHeader` breadcrumb (`[JR] project / title`).
         let mut leading_group = row()
             .gap(6.0)
             .center_y()
             .min_w(0.0)
             .shrink()
-            .children(nav_group)
-            .children(has_title.then(|| {
+            .children(show_leading_div.then(|| {
                 theme::v_rule(k).key("toolbar-nav-div").h(14.0).shrink_by(0.0)
             }));
 
@@ -548,6 +518,8 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     let trailing_ver = {
         let mut th = theme::FastHasher::new();
         dark.hash(&mut th);
+        can_back.hash(&mut th);
+        can_forward.hash(&mut th);
         on_threads_page.hash(&mut th);
         show_labels.hash(&mut th);
         (width >= TOOLBAR_SCRIPT_W).hash(&mut th);
@@ -575,8 +547,46 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
     };
 
     let trailing_group = custom::memo("toolbar-trailing", trailing_ver, || {
-        // Electron Nightly `PanelLayoutControls`: minimal top-right controls matching Electron:
-        // Command Palette (⌘K) + Thread Details card (⇧⌘B) + Terminal drawer (⌘J) + Tabbed Right Panel (⌥⌘B).
+        // History navigation (`←` `→`) at the leading edge of the right-side controls so
+        // right-anchored actions never shift when navigation history appears or clears,
+        // followed by workspace/panel actions and Command Palette (`⌘K`).
+        let nav_group = (can_back || can_forward).then(|| {
+            row()
+                .gap(2.0)
+                .center_y()
+                .shrink_by(0.0)
+                .child(toolbar_icon_btn(
+                    "nav-back",
+                    &ICON_ARROW_LEFT,
+                    "Navigate back",
+                    "⌘[",
+                    false,
+                    !can_back,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_back_in_window(tx);
+                    },
+                    k,
+                ))
+                .child(toolbar_icon_btn(
+                    "nav-forward",
+                    &ICON_ARROW_RIGHT,
+                    "Navigate forward",
+                    "⌘]",
+                    false,
+                    !can_forward,
+                    |s: &mut AppState, tx: &mut Tx| {
+                        s.navigate_forward_in_window(tx);
+                    },
+                    k,
+                ))
+                .child(
+                    theme::v_hairline(k)
+                        .key("toolbar-history-div")
+                        .h(16.0)
+                        .mx(6.0)
+                        .shrink_by(0.0),
+                )
+        });
         let card_toggle = has_card.then(|| {
             toolbar_icon_btn(
                 "thread-card-toggle",
@@ -678,7 +688,11 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
             Some("⌘K"),
             Placement::Bottom,
         );
-        let trailing_group = row().shrink_by(0.0).gap(4.0).center_y();
+        let trailing_group = row()
+            .shrink_by(0.0)
+            .gap(4.0)
+            .center_y()
+            .children(nav_group);
         if on_threads_page {
             trailing_group
                 .children(workspace_actions)
@@ -1962,5 +1976,117 @@ mod tests {
         }
         assert!(shown);
         assert_eq!(breadcrumb_project_w(100.0, false), None, "the title needs a narrow toolbar");
+    }
+
+    #[test]
+    fn back_and_forward_sit_on_the_right_without_shifting_actions() {
+        let has_key = |rt: &Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+        };
+
+        // 1. Hub page: [nav-bar] ... [← → |] [Commands ⌘K] [server ▾].
+        let mut state = AppState::new_with_fixtures();
+        state.nav_history.clear();
+        state.nav_index = 0;
+        state.active_tab = WorkspaceTab::Master;
+        let mut rt = Runtime::new(state, view, (1360.0, 860.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(!has_key(&rt, "nav-back"));
+        assert!(!has_key(&rt, "nav-forward"));
+        let hub_palette_x = rect(&rt, "palette-toggle")[0];
+        let hub_server_x = rect(&rt, "nav-server")[0];
+
+        rt.update(|s, _| {
+            s.switch_tab(WorkspaceTab::PullRequests);
+            s.switch_tab(WorkspaceTab::Master);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.settle_all();
+        rt.frame(2.0 / 60.0);
+        assert!(rt.state.can_navigate_back());
+        let auto = rect(&rt, "nav-automations");
+        let back = rect(&rt, "nav-back");
+        let fwd = rect(&rt, "nav-forward");
+        let div = rect(&rt, "toolbar-history-div");
+        let pal = rect(&rt, "palette-toggle");
+        let srv = rect(&rt, "nav-server");
+        assert!(
+            back[0] > auto[0] + auto[2] + 100.0,
+            "arrows sit on the right side across the spacer from Automations: auto={auto:?} back={back:?}"
+        );
+        assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
+        assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
+        assert!(div[0] + div[2] <= pal[0] + 0.5, "div={div:?} pal={pal:?}");
+        assert!(pal[0] + pal[2] <= srv[0] + 0.5, "pal={pal:?} srv={srv:?}");
+        assert!(
+            (pal[0] - hub_palette_x).abs() <= 0.5,
+            "Commands button does not shift: was={hub_palette_x} now={pal:?}"
+        );
+        assert!(
+            (srv[0] - hub_server_x).abs() <= 0.5,
+            "server button does not shift: was={hub_server_x} now={srv:?}"
+        );
+
+        // 2. Threads page: [nav-bar] [sidebar] [| title] ... [← → |] [Diff] [Files] ... [Commands ⌘K] [server ▾].
+        rt.update(|s, _| {
+            s.nav_history.clear();
+            s.nav_index = 0;
+            s.active_tab = WorkspaceTab::Chat;
+            s.selected_thread = Some("thr-relay-reconnect".to_owned());
+        });
+        rt.frame(3.0 / 60.0);
+        rt.settle_all();
+        rt.frame(4.0 / 60.0);
+        assert!(!has_key(&rt, "nav-back"));
+        let diff_x = rect(&rt, "toolbar-diff")[0];
+        let thread_pal_x = rect(&rt, "palette-toggle")[0];
+        let thread_srv_x = rect(&rt, "nav-server")[0];
+
+        rt.update(|s, _| {
+            s.select_thread("thr-rune-port".to_owned());
+            s.select_thread("thr-relay-reconnect".to_owned());
+        });
+        rt.frame(5.0 / 60.0);
+        rt.settle_all();
+        rt.frame(6.0 / 60.0);
+        let title = rect(&rt, "toolbar-thread-title");
+        let back = rect(&rt, "nav-back");
+        let fwd = rect(&rt, "nav-forward");
+        let div = rect(&rt, "toolbar-history-div");
+        let diff = rect(&rt, "toolbar-diff");
+        let pal = rect(&rt, "palette-toggle");
+        let srv = rect(&rt, "nav-server");
+        assert!(title[0] + title[2] <= back[0] + 0.5, "title={title:?} back={back:?}");
+        assert!(back[0] + back[2] <= fwd[0] + 0.5, "back={back:?} fwd={fwd:?}");
+        assert!(fwd[0] + fwd[2] <= div[0] + 0.5, "fwd={fwd:?} div={div:?}");
+        assert!(div[0] + div[2] <= diff[0] + 0.5, "div={div:?} diff={diff:?}");
+        assert!(
+            (diff[0] - diff_x).abs() <= 0.5,
+            "Diff button does not shift: was={diff_x} now={diff:?}"
+        );
+        assert!(
+            (pal[0] - thread_pal_x).abs() <= 0.5,
+            "Commands button does not shift: was={thread_pal_x} now={pal:?}"
+        );
+        assert!(
+            (srv[0] - thread_srv_x).abs() <= 0.5,
+            "server button does not shift: was={thread_srv_x} now={srv:?}"
+        );
+
+        // 3. Side rail on Hub: no dangling leading divider before the Hub title.
+        rt.update(|s, _| {
+            let mut spec = s.custom.doc.spec.clone();
+            spec.layout.rail = Some(crate::custom::spec::RailSide::Left);
+            s.custom.look = std::rc::Rc::new(crate::ui::custom::Look::new(spec));
+            s.switch_tab(WorkspaceTab::Master);
+        });
+        rt.frame(7.0 / 60.0);
+        rt.settle_all();
+        rt.frame(8.0 / 60.0);
+        assert!(has_key(&rt, "toolbar-hub-title"));
+        assert!(!has_key(&rt, "toolbar-nav-div"));
+        assert!(has_key(&rt, "nav-back"));
     }
 }
