@@ -1497,7 +1497,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         (inspector_w - 16.0).max(0.0)
     });
     s.thread_card_fits.set(if s.is_master_focused_thread_chat_sheet_open() {
-        let sheet_w = master_home::master_sheet_width(stage_w, list_w > 0.0);
+        let sheet_w = master_home::master_sheet_width(s, stage_w, list_w > 0.0);
         timeline::sheet_thread_card_lane(sheet_w).is_some()
     } else {
         !right_panel_visible && timeline::thread_card_lane(stage_w).is_some()
