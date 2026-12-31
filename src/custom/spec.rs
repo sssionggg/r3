@@ -373,7 +373,7 @@ impl Slot {
         ("page", Slot::Page, "a page of its own, with a tile in the rail"),
         ("toolbar", Slot::Toolbar, "the top bar, before the Commands button (one line, 28 high)"),
         ("statusbar", Slot::StatusBar, "a strip along the bottom of the window (one line, 26 high)"),
-        ("hub-band", Slot::HubBand, "a full-width band in Hub, below the composer and above the stream"),
+        ("hub-band", Slot::HubBand, "a full-width band at the top of Hub, above the stream"),
         ("sidebar-top", Slot::SidebarTop, "above the thread list"),
         ("sidebar-bottom", Slot::SidebarBottom, "below the thread list"),
         ("dock-left", Slot::DockLeft, "a full-height column left of the page"),

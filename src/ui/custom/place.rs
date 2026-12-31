@@ -42,9 +42,9 @@ pub fn status_bar(s: &AppState, k: &Kit) -> Option<El> {
     )
 }
 
-/// Full-width band in Hub (below the composer and above the stream), when a panel is in `hub-band`.
+/// Full-width band at the top of Hub (above the stream), when a panel is in `hub-band`.
 /// Capped in height with scrolling so panels can never push protected `Needs you` controls or the
-/// composer out of the viewport.
+/// bottom composer out of the viewport.
 pub fn hub_band(s: &AppState, k: &Kit) -> Option<El> {
     let mut panels = in_slot(s, Slot::HubBand).peekable();
     panels.peek()?;
