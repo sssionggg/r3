@@ -158,7 +158,8 @@ fn alt_command() -> Mods {
 
 #[test]
 fn a_thread_moves_up_and_down_without_dragging() {
-    let (state, sent) = live();
+    let (mut state, sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     click(&mut rt, &format!("thread/{QUIET}"));
     let before = active(&rt);
@@ -197,7 +198,8 @@ fn a_thread_moves_up_and_down_without_dragging() {
 
 #[test]
 fn the_palette_moves_the_open_thread() {
-    let (state, _sent) = live();
+    let (mut state, _sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     click(&mut rt, &format!("thread/{QUIET}"));
     let before = active(&rt);
@@ -811,7 +813,8 @@ fn stage(rt: &Runtime<AppState>) -> f32 {
 #[test]
 fn docked_panels_leave_the_page_wide_enough_to_read() {
     for scale in ["1", "1.6"] {
-        let (state, _sent) = live();
+        let (mut state, _sent) = live();
+        state.sidebar.set_open(true);
         let mut rt = sized(state, (940.0, 620.0));
         assert!(rt.state.is_thread_list_visible());
         dock_both(&mut rt, &format!(r#"{{"textScale":{scale}}}"#));
@@ -838,7 +841,8 @@ fn docked_panels_leave_the_page_wide_enough_to_read() {
 
 #[test]
 fn docked_panels_give_way_to_a_zoomed_page() {
-    let (state, _sent) = live();
+    let (mut state, _sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = sized(state, (940.0, 620.0));
     dock_both(&mut rt, r#"{"zoom":1.75}"#);
     // The window is 537 points wide now, and the list and the page need all of it.

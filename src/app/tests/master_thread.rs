@@ -15,12 +15,17 @@ use crate::protocol::PendingRuntimeRequestSummary;
 fn option_c_dock_and_single_chatbox_work_across_tabs() {
     let mut rt = sized(AppState::new_with_fixtures(), 1280.0, 760.0);
 
-    // Threads page with sidebar open: Hub is in the top bar, and there is no floating pill clutter
-    // while the sidebar has its dock.
+    // Fresh start keeps the sidebar collapsed on Threads, so the compact Hub orb is available.
+    assert!(!rt.state.is_thread_list_visible());
     assert!(rt.find("nav-hub").is_some());
     assert!(rt.find("sidebar-master-home").is_none() && rt.find("nav-rail").is_none());
-    assert!(rt.find("master-dock-pill").is_none());
+    assert!(rt.find("master-dock-pill").is_some());
     assert!(rt.find("toolbar-master").is_none());
+
+    // Opening the sidebar via ⌘B hides the floating orb while the sidebar provides its dock.
+    command(&mut rt, 'b', false);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.find("master-dock-pill").is_none());
 
     // Switch to Pull Requests (no sidebar): bottom-left companion pill appears.
     rt.update(|s, tx| {

@@ -113,6 +113,7 @@ fn at_home() -> (AppState, Receiver<ClientCommand>) {
     state.persisted.thread_last_visited_at.clear();
     state.thread_completed_unseen.clear();
     state.select_thread("near-1".to_owned());
+    state.sidebar.set_open(true);
     (state, sent)
 }
 

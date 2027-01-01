@@ -414,6 +414,7 @@ fn side_chat_toolbar_wraps_to_the_width_on_screen() {
         .find(|(name, _)| *name == "side-chat")
         .unwrap();
     scene(&mut state);
+    state.sidebar.set_open(true);
     let side = state.active_right_panel_side_chat_id().unwrap().to_owned();
     state.inspector.set_width(680.0);
     let mut spec = state.custom.doc.spec.clone();

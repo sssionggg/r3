@@ -474,7 +474,8 @@ fn what_asks_for_a_decision_cant_be_hidden_or_changed() {
 
 #[test]
 fn rules_reach_every_part_of_the_window() {
-    let (state, _sent) = live();
+    let (mut state, _sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     let (auto, title) = (info(&rt, "nav-automations").rect, info(&rt, "toolbar-thread-title"));
     let size = |rt: &Runtime<AppState>, key: &str| info(rt, key).text_style.unwrap().size;
@@ -541,6 +542,11 @@ fn a_panel_shows_in_every_place_and_the_page_makes_room() {
                 rt.state.open_panel_page("probe");
             } else if slot == crate::custom::spec::Slot::HubBand {
                 rt.state.switch_tab(WorkspaceTab::Master);
+            } else if matches!(
+                slot,
+                crate::custom::spec::Slot::SidebarTop | crate::custom::spec::Slot::SidebarBottom
+            ) {
+                rt.state.sidebar.set_open(true);
             }
             settle(&mut rt);
             let place = format!("{name} with the rail {rail}");
@@ -699,7 +705,8 @@ fn zoom_sizes_everything_and_it_still_fits() {
 
 #[test]
 fn the_panes_take_the_width_asked_for_and_can_be_dragged_from_there() {
-    let (state, _sent) = live();
+    let (mut state, _sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     apply(&mut rt, r#"{"layout":{"sidebarWidth":220}}"#);
     settle(&mut rt);
@@ -1122,6 +1129,7 @@ fn the_map_is_right() {
     for name in MAPPED {
         screen::forget_rows();
         let mut state = AppState::new_with_fixtures();
+        state.sidebar.set_open(true);
         apply_scene(&mut state, name);
         let mut rt = mount(state);
         for _ in 0..4 {
