@@ -41,7 +41,9 @@ use crate::protocol::{
 };
 use crate::ui::composer::flush_textarea_kit;
 use crate::ui::custom;
-use crate::ui::master_thread::{attach_master_stage_popovers, master_composer_area};
+use crate::ui::master_thread::{
+    MasterPopoverLane, attach_master_stage_popovers, master_composer_area,
+};
 use crate::ui::theme::{
     Button, ICON_ALARM_CLOCK, ICON_ALARM_OFF, ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN,
     ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE, ICON_DOCK_CARD, ICON_MAIL, ICON_MAIL_OPEN,
@@ -7133,12 +7135,25 @@ pub fn master_home_workspace(s: &AppState, stage_w: f32, k: &Kit) -> El {
             k,
         ));
 
+    let popover_lane = MasterPopoverLane {
+        inset_x: 16.0,
+        max_w: Some(STREAM_MAX_W),
+        composer_w: content_w,
+        mention_max_h: 280.0,
+    };
     let mut base_col = col()
         .key("master-home-stream-col")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(attach_master_stage_popovers(above, s, None, true, k))
+        .child(attach_master_stage_popovers(
+            above,
+            s,
+            None,
+            true,
+            popover_lane,
+            k,
+        ))
         .child(h_hairline(k).key("master-home-composer-div"))
         .child(composer_block);
     base_col = if docked {
