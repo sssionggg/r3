@@ -844,3 +844,197 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
         "opening base picker with no cached PRs must fetch open PRs for the project"
     );
 }
+
+#[test]
+fn workspace_card_suppresses_merged_and_unrelated_local_branch_prs() {
+    // 1. Merged or closed vcs.status.pr is never surfaced as an open Branch PR.
+    let mut state = AppState::new_with_fixtures();
+    let proj_id = state.projects[0].id.clone();
+    let mut review_thr = test_thread("thr-pr-4089-review", &proj_id, "PR #4089 Review");
+    review_thr.pull_requests.push(ThreadPullRequestLink {
+        source: "agent".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("refactor(router): hide local items".to_owned()),
+            ..Default::default()
+        })),
+        ..test_pr_link("acme/orders-core-rs", 4089)
+    });
+    review_thr.pull_requests.push(ThreadPullRequestLink {
+        source: "stack".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("fix(router): keep local items out".to_owned()),
+            mergeability: Some("conflicting".to_owned()),
+            ..Default::default()
+        })),
+        ..test_pr_link("acme/orders-core-rs", 4090)
+    });
+    state.threads.push(review_thr);
+    state.select_thread("thr-pr-4089-review".to_owned());
+    state.thread_workspace_card_open = true;
+    state.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("fix/stream-dynamic-snapshot".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 3892,
+            title: "fix(stream): ack dynamic subscription".to_owned(),
+            url: "https://github.com/acme/orders-core-rs/pull/3892".to_owned(),
+            state: "merged".to_owned(),
+        }),
+        ..Default::default()
+    });
+    assert!(
+        state.vcs_pull_request().is_none(),
+        "merged branch PR on local checkout must be suppressed"
+    );
+
+    // 2. Even if vcs.status.pr is still open (and unowned elsewhere), a local-checkout thread that
+    //    already links other PRs must not inherit the unrelated project-root branch PR.
+    state.vcs_status.as_mut().unwrap().pr.as_mut().unwrap().state = "open".to_owned();
+    assert!(
+        state.vcs_pull_request().is_none(),
+        "local thread linking #4089/#4090 must not show unrelated project-root branch PR #3892"
+    );
+    let rt = mount_sized(state, 1440.0, 900.0);
+    assert!(rt.find("card-branch-pr").is_none());
+    assert!(!says(&rt, "Branch PR #3892"));
+    assert!(says(&rt, "Commit, push & PR"));
+    assert!(says(&rt, "Pull requests") && !says(&rt, "Linked pull requests"));
+    assert!(says(&rt, "#4090") && says(&rt, "#4089"));
+
+    // 3. When the local thread links the same open PR that the project root is on, it IS shown.
+    let mut same_local = AppState::new_with_fixtures();
+    let proj_id = same_local.projects[0].id.clone();
+    let mut local_owner = test_thread("thr-local-4090", &proj_id, "PR #4090");
+    local_owner.pull_requests.push(ThreadPullRequestLink {
+        source: "agent".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("open".to_owned()),
+            title: Some("fix(router): keep local items out".to_owned()),
+            ..Default::default()
+        })),
+        ..test_pr_link("acme/orders-core-rs", 4090)
+    });
+    same_local.threads.push(local_owner);
+    same_local.select_thread("thr-local-4090".to_owned());
+    same_local.thread_workspace_card_open = true;
+    same_local.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("fix/multi-output-local-items".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 4090,
+            title: "fix(router): keep local items out".to_owned(),
+            url: "https://github.com/acme/orders-core-rs/pull/4090".to_owned(),
+            state: "open".to_owned(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(same_local.vcs_pull_request().map(|p| p.number), Some(4090));
+    let rt_same = mount_sized(same_local, 1440.0, 900.0);
+    assert!(rt_same.find("card-branch-pr").is_some());
+    assert!(says(&rt_same, "PR #4090") && says(&rt_same, "Commit & push"));
+
+    // 4. Stale open vcs.status.pr whose live PR summary is merged/closed is suppressed even in a
+    //    worktree, while a genuinely open worktree branch PR beside linked PRs is still shown, and
+    //    a stack-dismissed branch PR is suppressed.
+    let mut wt_state = AppState::new_with_fixtures();
+    let proj_id = wt_state.projects[0].id.clone();
+    let mut wt_thr = test_thread("thr-wt-stack", &proj_id, "Stacked worktree");
+    wt_thr.worktree_path = Some("/tmp/wt/stacked".into());
+    wt_thr.pull_requests.push(ThreadPullRequestLink {
+        source: "created".to_owned(),
+        snapshot: Some(Box::new(ThreadPullRequestSnapshot {
+            state: Some("merged".to_owned()),
+            title: Some("Base PR".to_owned()),
+            ..Default::default()
+        })),
+        ..test_pr_link("acme/orders-core-rs", 4089)
+    });
+    wt_state.threads.push(wt_thr);
+    wt_state.select_thread("thr-wt-stack".to_owned());
+    wt_state.thread_workspace_card_open = true;
+    wt_state.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("fix/multi-output-local-items".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 4090,
+            title: "Stacked PR".to_owned(),
+            url: "https://github.com/acme/orders-core-rs/pull/4090".to_owned(),
+            state: "open".to_owned(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(wt_state.vcs_pull_request().map(|p| p.number), Some(4090));
+    let mut rt_wt = mount_sized(wt_state, 1440.0, 900.0);
+    assert!(says(&rt_wt, "Branch PR #4090") && says(&rt_wt, "Linked pull request"));
+
+    // Live PR feed reports #4090 as merged -> suppressed even while vcs.status.pr still says open.
+    rt_wt.update(|s, _| {
+        s.pull_requests.push(PullRequestEntry {
+            state: "merged".to_owned(),
+            ..test_pr(&proj_id, "acme/orders-core-rs", 4090, "Stacked PR")
+        });
+    });
+    settle(&mut rt_wt);
+    assert!(rt_wt.state.vcs_pull_request().is_none());
+    assert!(rt_wt.find("card-branch-pr").is_none());
+    assert!(says(&rt_wt, "Commit, push & PR"));
+
+    // Dismissing a branch PR suppresses it even when open in a worktree.
+    rt_wt.update(|s, _| {
+        s.pull_requests.clear();
+        let thr = s.threads.iter_mut().find(|t| t.id == "thr-wt-stack").unwrap();
+        thr.pull_requests.push(ThreadPullRequestLink {
+            source: "stack-dismissed".to_owned(),
+            ..test_pr_link("acme/orders-core-rs", 4090)
+        });
+    });
+    settle(&mut rt_wt);
+    assert!(rt_wt.state.vcs_pull_request().is_none());
+
+    // 5. Another thread's derived `stack` link must not steal an unlinked local thread's branch PR.
+    let mut stack_state = AppState::new_with_fixtures();
+    let proj_id = stack_state.projects[0].id.clone();
+    let mut bystander = test_thread("thr-bystander", &proj_id, "Bystander");
+    bystander.pull_requests.push(ThreadPullRequestLink {
+        source: "stack".to_owned(),
+        ..test_pr_link("acme/orders-core-rs", 4090)
+    });
+    stack_state.threads.push(bystander);
+    stack_state
+        .threads
+        .push(test_thread("thr-fresh-4090", &proj_id, "Fresh local"));
+    stack_state.select_thread("thr-fresh-4090".to_owned());
+    stack_state.vcs_status = Some(VcsStatus {
+        is_repo: true,
+        ref_name: Some("fix/multi-output-local-items".to_owned()),
+        pr: Some(VcsPrSummary {
+            number: 4090,
+            title: "Stacked PR".to_owned(),
+            url: "https://github.com/acme/orders-core-rs/pull/4090".to_owned(),
+            state: "open".to_owned(),
+        }),
+        ..Default::default()
+    });
+    assert_eq!(stack_state.vcs_pull_request().map(|p| p.number), Some(4090));
+}
+
+#[test]
+fn workspace_card_editor_row_uses_matching_icon_for_finder_and_editors() {
+    assert_eq!(crate::ui::theme::editor_icon("file-manager").name, "t3-folder");
+    assert_eq!(crate::ui::theme::editor_icon("zed").name, "t3-editor-zed");
+    assert_eq!(crate::ui::theme::editor_icon("antigravity").name, "t3-antigravity");
+    assert_eq!(crate::ui::theme::editor_icon("cursor").name, "t3-code-editor");
+    assert_eq!(crate::ui::theme::editor_icon("vscode").name, "t3-code-editor");
+
+    let mut state = AppState::new_with_fixtures();
+    state.thread_workspace_card_open = true;
+    state.preferred_editor = Some("file-manager".to_owned());
+    let mut rt = mount_sized(state, 1440.0, 900.0);
+    assert!(says(&rt, "Open in Finder"));
+
+    rt.update(|s, _| s.preferred_editor = Some("zed".to_owned()));
+    settle(&mut rt);
+    assert!(says(&rt, "Open in Zed"));
+}
