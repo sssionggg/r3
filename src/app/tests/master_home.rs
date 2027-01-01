@@ -12919,3 +12919,129 @@ fn hub_sheet_esc_dismisses_trigger_menus_popovers_and_dictation_before_blurring(
     );
     assert!(rt.duplicate_keys().is_empty());
 }
+
+#[test]
+fn hub_composer_popovers_match_composer_lane_on_wide_docked_and_chatbox() {
+    // 1. Wide Hub window (matching ~1780pt display with sidebar collapsed):
+    //    `@` reference picker, `/` command menu, and model picker must stay aligned with the
+    //    centered 840pt composer card instead of stretching across the full viewport.
+    let (mut state, _sent) = hub_with_a_pr_thread();
+    state.sidebar.set_open(false);
+    let mut rt = sized(state, 1780.0, 860.0);
+    settle_frames(&mut rt, 2);
+
+    let card = info(&rt, "master-composer-card").rect;
+    assert!(
+        (card[2] - 840.0).abs() < 1.0,
+        "wide Hub composer card should clamp to STREAM_MAX_W (840pt): {card:?}"
+    );
+    assert!(
+        card[0] > 400.0,
+        "wide Hub composer card should be centered: {card:?}"
+    );
+
+    // `@` reference picker matches composer card left edge and width exactly.
+    rt.click("master-mention-trigger");
+    settle_frames(&mut rt, 2);
+    let mention = info(&rt, "master-mention-popover").rect;
+    assert!(
+        (mention[0] - card[0]).abs() < 1.0 && (mention[2] - card[2]).abs() < 1.0,
+        "@ reference picker must match Hub composer card horizontally: mention={mention:?} card={card:?}"
+    );
+    assert!(
+        mention[1] + mention[3] <= card[1],
+        "@ reference picker must sit above composer card: mention={mention:?} card={card:?}"
+    );
+
+    // Clicking in the empty left margin beside the centered popover dismisses it.
+    let margin_x = (mention[0] * 0.5).max(8.0);
+    let margin_y = mention[1] + mention[3] * 0.5;
+    rt.pointer_move(margin_x, margin_y);
+    rt.pointer_down(margin_x, margin_y);
+    rt.pointer_up(margin_x, margin_y);
+    settle_frames(&mut rt, 2);
+    assert!(
+        !rt.state.master.mention_open && rt.find("master-mention-popover").is_none(),
+        "clicking outside the centered @ picker in the side margin must dismiss it"
+    );
+
+    // `/` command menu matches composer card left edge and width.
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("/");
+        s.master_input_changed(tx);
+    });
+    settle_frames(&mut rt, 2);
+    let cmd = info(&rt, "master-command-menu").rect;
+    assert!(
+        (cmd[0] - card[0]).abs() < 1.0 && (cmd[2] - card[2]).abs() < 1.0,
+        "/ command menu must match Hub composer card horizontally: cmd={cmd:?} card={card:?}"
+    );
+
+    // Hub model picker aligns its right edge with the centered composer card (above the model button).
+    rt.update(|s, tx| {
+        s.master.input = crate::composer_md::new_edit("");
+        s.master_input_changed(tx);
+    });
+    settle_frames(&mut rt, 2);
+    rt.click(&format!("side-chat-model-trigger/{}", crate::app::MASTER_MODEL_TARGET));
+    settle_frames(&mut rt, 2);
+    let picker = info(&rt, "sc-model-picker-drawer").rect;
+    let card_right = card[0] + card[2];
+    let picker_right = picker[0] + picker[2];
+    assert!(
+        (picker_right - card_right).abs() < 1.5,
+        "Hub model picker right edge must align with centered composer right edge: picker={picker:?} card={card:?}"
+    );
+    assert!(
+        picker[0] >= card[0] - 1.0,
+        "Hub model picker must stay within the composer lane: picker={picker:?} card={card:?}"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+
+    // 2. Docked Hub pane beside a Slide-Over Sheet (~430pt wide):
+    //    `@` reference picker respects the 16pt composer inset and never overhangs the composer.
+    let (mut docked_state, _sent2) = hub_with_a_pr_thread();
+    docked_state.sidebar.set_open(false);
+    let mut rt_docked = sized(docked_state, 1200.0, 860.0);
+    rt_docked.click("master-row-peek/env-home/t-pr");
+    settle_frames(&mut rt_docked, 60);
+    assert!(shows(&rt_docked, "hub-dock-div"), "expected docked Hub sheet");
+    rt_docked.click("master-mention-trigger");
+    settle_frames(&mut rt_docked, 2);
+    let docked_card = info(&rt_docked, "master-composer-card").rect;
+    let docked_mention = info(&rt_docked, "master-mention-popover").rect;
+    assert!(
+        (docked_mention[0] - docked_card[0]).abs() < 1.0
+            && (docked_mention[2] - docked_card[2]).abs() < 1.0,
+        "docked Hub @ picker must match narrow composer card exactly: mention={docked_mention:?} card={docked_card:?}"
+    );
+    assert!(rt_docked.duplicate_keys().is_empty());
+
+    // 3. Floating Master chatbox on the Chat tab:
+    //    `@` reference picker aligns with the chatbox composer (`px(10.0)`) and stays inside the card.
+    let (mut chat_state, _sent3) = hub_with_a_pr_thread();
+    chat_state.switch_tab(WorkspaceTab::Chat);
+    let mut rt_chat = sized(chat_state, 1360.0, 860.0);
+    rt_chat.update(|s, tx| {
+        s.toggle_master_chatbox();
+        s.apply_pending_layout_effects(tx);
+    });
+    settle_frames(&mut rt_chat, 2);
+    rt_chat.click("master-mention-trigger");
+    settle_frames(&mut rt_chat, 2);
+    let box_rect = info(&rt_chat, "master-chatbox").rect;
+    let box_card = info(&rt_chat, "master-composer-card").rect;
+    let box_mention = info(&rt_chat, "master-mention-popover").rect;
+    assert!(
+        (box_mention[0] - box_card[0]).abs() < 1.0
+            && (box_mention[2] - box_card[2]).abs() < 1.0,
+        "floating chatbox @ picker must align with chatbox composer: mention={box_mention:?} card={box_card:?}"
+    );
+    assert!(
+        box_mention[0] >= box_rect[0]
+            && box_mention[0] + box_mention[2] <= box_rect[0] + box_rect[2] + 0.5
+            && box_mention[1] >= box_rect[1],
+        "floating chatbox @ picker must stay inside chatbox bounds: mention={box_mention:?} box={box_rect:?}"
+    );
+    assert!(rt_chat.duplicate_keys().is_empty());
+}

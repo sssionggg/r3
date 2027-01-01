@@ -35,6 +35,7 @@ pub const MASTER_NEW_WORK_ATTACHMENT_TARGET: &str = "__master_new_work__";
 pub const MASTER_MODEL_TARGET: &str = "__master__";
 pub const MASTER_NEW_WORK_MODEL_TARGET: &str = "__master_new_work__";
 pub const MASTER_COMMAND_LIST_KEY: &str = "master-command-list";
+pub const MASTER_MENTION_LIST_KEY: &str = "master-mention-list";
 pub const MASTER_CHATBOX_DEFAULT_W: f32 = 400.0;
 pub const MASTER_CHATBOX_DEFAULT_H: f32 = 520.0;
 pub const MASTER_CHATBOX_MIN_W: f32 = 320.0;
@@ -172,6 +173,17 @@ pub enum MasterMentionCandidate {
         needs_attention: bool,
         busy: bool,
     },
+}
+
+impl MasterMentionCandidate {
+    pub fn row_key(&self) -> String {
+        match self {
+            Self::Project {
+                env_id, project_id, ..
+            } => format!("master-mention-project/{env_id}/{project_id}"),
+            Self::Thread { thread_id, .. } => format!("master-mention/{thread_id}"),
+        }
+    }
 }
 
 fn prepend_project_context_links(
@@ -1185,6 +1197,7 @@ impl AppState {
         self.master.mention_selected = 0;
         if self.master.mention_open {
             self.master.switch_menu_open = false;
+            tx.scroll_to_y(MASTER_MENTION_LIST_KEY, 0.0);
         }
         self.master.input.focused = true;
         tx.focus(MASTER_INPUT_KEY, false);
@@ -1422,6 +1435,7 @@ impl AppState {
         if master_at_query(&self.master.input).is_some() {
             self.master.mention_open = true;
             self.master.mention_selected = 0;
+            tx.scroll_to_y(MASTER_MENTION_LIST_KEY, 0.0);
         } else if self.master.mention_open {
             self.master.mention_open = false;
         }
@@ -2138,6 +2152,7 @@ impl AppState {
                     let delta = if ev.key == Key::Down { 1 } else { -1 };
                     self.master.mention_selected =
                         step_selection(self.master.mention_selected, candidates.len(), delta);
+                    tx.scroll_into_view(candidates[self.master.mention_selected].row_key());
                     return true;
                 }
                 Key::Enter | Key::Tab if !ev.mods.shift && !ev.mods.cmd && !candidates.is_empty() => {
