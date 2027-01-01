@@ -1985,12 +1985,18 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let master_popover_was_open = s.master.mention_open
                 || s.master.switch_menu_open
                 || s.is_master_model_picker_open();
+            let was_composer_popover = s.model_picker_open || s.composer_stash_menu_open;
+            let keep_unfocused_sheet_triage = s.is_master_page_active()
+                && !s.master_feed.sheet_stack.is_empty()
+                && !s.composer.focused
+                && !was_composer_popover;
             s.side_chat_model_picker_thread = None;
             s.close_modals();
             if master_popover_was_open && s.is_master_surface_visible() {
                 s.master.input.focused = true;
                 s.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
-            } else if tx.focused().is_none()
+            } else if !keep_unfocused_sheet_triage
+                && tx.focused().is_none()
                 && s.pending_focus_key.is_none()
                 && s.is_chat_composer_on_screen()
             {
@@ -2010,6 +2016,32 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 return true;
             }
             if s.active_modal == ActiveModal::None && !s.master_feed.sheet_stack.is_empty() {
+                if s.master.input.focused {
+                    if s.detect_master_trigger().is_some() {
+                        s.dismiss_master_menu();
+                        return true;
+                    }
+                    if s.speech_listening && s.dictating_master() {
+                        s.stop_dictation();
+                        return true;
+                    }
+                    s.master.input.focused = false;
+                    if s.pending_focus_key.as_deref() == Some(super::MASTER_INPUT_KEY) {
+                        s.pending_focus_key = None;
+                    }
+                    tx.blur();
+                    return true;
+                }
+                // Never blur or pop while IME composition is active in the sheet's composer.
+                if (s.is_master_focused_thread_chat_sheet_open()
+                    && s.composer.preedit().is_some())
+                    || s.master_feed
+                        .sheet_stack
+                        .last()
+                        .is_some_and(|l| l.reply_input.preedit().is_some())
+                {
+                    return true;
+                }
                 if s.is_master_focused_thread_chat_sheet_open()
                     && s.detect_composer_trigger().is_some()
                 {
@@ -2024,8 +2056,64 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     s.stop_dictation();
                     return true;
                 }
-                if s.pop_master_sheet() {
-                    s.focus_active_master_composer_in_window(tx);
+                if s.is_secret_input_focused() {
+                    s.blur_secret_inputs();
+                    tx.blur();
+                    return true;
+                }
+                // Stage 1: when the sheet's composer input is focused, blur it while staying inside
+                // the Slide-Over Sheet and keeping the Hub row highlighted so `j`/`k`/`e`/`s`/`r`
+                // keyboard triage works immediately.
+                if s.is_master_sheet_input_focused() {
+                    if let Some((env, tid)) = s.master_top_sheet_thread() {
+                        s.master_feed.focused_row_key = Some((
+                            super::master_feed::norm_env_id(env),
+                            tid.to_owned(),
+                        ));
+                        s.master_feed.bump();
+                    }
+                    s.blur_master_composers_in_window(tx);
+                    return true;
+                }
+                // Stage 2: sheet input is not focused (or the sheet has no text input) — pop the
+                // top Slide-Over Sheet. Keep the Hub row highlighted and composers unfocused so
+                // keyboard navigation (`j`/`k`/`Esc`) continues smoothly without losing focus.
+                let popped_kind = s.master_feed.sheet_stack.last().map(|l| l.kind.clone());
+                if s.pop_master_sheet_unfocused() {
+                    if s.master_feed.sheet_stack.is_empty() {
+                        if let Some(super::MasterSheetKind::Thread {
+                            env_id, thread_id, ..
+                        }) = popped_kind
+                        {
+                            s.master_feed.focused_row_key = Some((
+                                super::master_feed::norm_env_id(&env_id),
+                                thread_id,
+                            ));
+                            s.master_feed.bump();
+                        }
+                        if s.master_feed.focused_row_key.is_some() {
+                            s.blur_master_composers_in_window(tx);
+                        } else {
+                            s.focus_active_master_composer_in_window(tx);
+                        }
+                    } else {
+                        if let Some((env, tid)) = s.master_top_sheet_thread() {
+                            s.master_feed.focused_row_key = Some((
+                                super::master_feed::norm_env_id(env),
+                                tid.to_owned(),
+                            ));
+                            s.master_feed.bump();
+                        } else if let Some(super::MasterSheetKind::CustomEvent { event_id }) =
+                            s.master_feed.sheet_stack.last().map(|l| &l.kind)
+                        {
+                            s.master_feed.focused_row_key = Some((
+                                super::CUSTOM_EVENT_ROW_ENV.to_owned(),
+                                event_id.clone(),
+                            ));
+                            s.master_feed.bump();
+                        }
+                        s.blur_master_composers_in_window(tx);
+                    }
                     return true;
                 }
             }
