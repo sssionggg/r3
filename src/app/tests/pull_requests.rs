@@ -1115,3 +1115,187 @@ fn unresolved_threads_block_merge_disables_immediate_merge_but_allows_auto_merge
     assert!(gate.merge_ready());
     assert!(!disabled(&rt, "pr-view-merge"));
 }
+
+#[test]
+fn drawer_new_thread_toggle_launches_fresh_worktree_thread_while_keeping_open_thread() {
+    let (mut rt, sent) = drawer(may_all());
+    rt.on_key = Some(handle_key);
+    rt.update(|s, _| {
+        s.composer = crate::composer_md::new_edit("Keep this draft");
+    });
+    settle(&mut rt);
+
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-open").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Typing then switching destination preserves the draft text and focuses the PR input.
+    click(&mut rt, "pr-thread-input");
+    type_in(&mut rt, "Audit the slippage math.");
+    settle(&mut rt);
+
+    click(&mut rt, "pr-thread-new");
+    assert!(active(&rt).message_new_thread);
+    assert!(active(&rt).message_input.focused);
+    assert_eq!(active(&rt).message_input.text, "Audit the slippage math.");
+    assert!(reads(&rt, "New thread"));
+    assert!(reads(&rt, "on change"));
+    assert!(rt.find("pr-thread-new").is_none());
+    assert!(rt.find("pr-thread-existing").is_some());
+    assert!(rt.find("pr-thread-open").is_some());
+
+    // Switching back to the existing thread also preserves the draft text.
+    click(&mut rt, "pr-thread-existing");
+    assert!(!active(&rt).message_new_thread);
+    assert!(active(&rt).message_input.focused);
+    assert_eq!(active(&rt).message_input.text, "Audit the slippage math.");
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Toggling back to New thread and clicking Send launches a fresh worktree thread on the PR head
+    // without messaging the existing linked thread or touching the chat composer draft.
+    click(&mut rt, "pr-thread-new");
+    click(&mut rt, "pr-thread-send");
+    let dispatched = commands(&sent);
+    assert!(
+        !dispatched
+            .iter()
+            .any(|c| matches!(c, ClientCommand::SendMessage { .. })),
+        "sending in New thread mode must not message the existing thread"
+    );
+    let launched: Vec<_> = dispatched
+        .into_iter()
+        .filter_map(|c| match c {
+            ClientCommand::LaunchThread(req) => Some(*req),
+            _ => None,
+        })
+        .collect();
+    let [request] = launched.as_slice() else {
+        panic!("expected exactly one LaunchThread, got {}", launched.len());
+    };
+    assert!(!request.reuse_existing_thread);
+    assert!(request.use_worktree);
+    assert_eq!(request.worktree_base_ref.as_deref(), Some("change"));
+    assert_eq!(request.initial_prompt.as_deref(), Some("Audit the slippage math."));
+    assert_eq!(request.link_pr.as_ref().unwrap().key(), PR);
+    assert_ne!(request.thread_id.as_deref(), Some("thr-rune-port"));
+    assert_eq!(rt.state.composer.text, "Keep this draft");
+    assert!(active(&rt).message_input.text.is_empty());
+    assert!(!active(&rt).message_new_thread);
+    assert!(rt.find("pr-thread-new").is_some());
+    assert!(rt.find("pr-thread-existing").is_none());
+
+    // Open thread now jumps to the newly started thread.
+    click(&mut rt, "pr-thread-open");
+    assert_eq!(rt.state.selected_thread.as_deref(), request.thread_id.as_deref());
+}
+
+#[test]
+fn pr_page_new_thread_toggle_keeps_open_thread_and_guards_missing_head_branch_and_read_only() {
+    let (mut rt, sent) = page(every_method(), 1360.0);
+    let entry = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("listed");
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only(
+            "thr-rune-port",
+            crate::ui::prs_issues_view::make_resolved_pr_link(&entry),
+        );
+    });
+    settle(&mut rt);
+
+    // Clear head_branch on both the listed PR and loaded detail to test the missing-branch guard.
+    rt.update(|s, _| {
+        if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == 415) {
+            p.head_branch.clear();
+        }
+        if let Some(d) = s.active_pr_view.as_mut().and_then(|v| v.detail.as_mut()) {
+            d.head_branch.clear();
+        }
+        s.active_pr_view.as_mut().unwrap().message_input =
+            crate::composer_md::new_edit("Check this");
+    });
+    settle(&mut rt);
+    assert!(!disabled(&rt, "pr-thread-send"));
+
+    click(&mut rt, "pr-thread-new");
+    assert!(reads(&rt, "Waiting for the head branch."));
+    assert!(disabled(&rt, "pr-thread-send"));
+    assert!(rt.find("pr-thread-open").is_some());
+
+    // Open thread still jumps to the existing linked thread even while toggled to New thread.
+    click(&mut rt, "pr-thread-open");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
+    assert!(launches(&sent).is_empty());
+
+    // Switching back to PullRequests and returning to existing mode re-enables Send.
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    click(&mut rt, "pr-thread-existing");
+    assert!(!disabled(&rt, "pr-thread-send"));
+
+    // Read-only sessions disable the New thread toggle as well as Send.
+    rt.update(|s, _| {
+        s.auth_session.authenticated = true;
+        s.auth_session.scopes = Some(vec!["orchestration:read".to_owned()]);
+        s.auth_session.permissions = None;
+    });
+    settle(&mut rt);
+    assert!(disabled(&rt, "pr-thread-new"));
+    assert!(disabled(&rt, "pr-thread-send"));
+}
+
+#[test]
+fn cached_pr_view_resets_empty_new_thread_toggle_but_preserves_unsent_draft_target() {
+    let (mut rt, _) = page(every_method(), 1360.0);
+    let pr_a = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 415)
+        .cloned()
+        .expect("PR 415");
+    let pr_b = rt
+        .state
+        .pull_requests
+        .iter()
+        .find(|p| p.number == 3795)
+        .cloned()
+        .expect("PR 3795");
+    let link_a = crate::ui::prs_issues_view::make_resolved_pr_link(&pr_a);
+    rt.update(move |s, _| {
+        s.apply_pr_link_local_only("thr-rune-port", link_a);
+    });
+    settle(&mut rt);
+
+    // Toggle New thread with empty input -> switch away and back -> resets to existing thread.
+    click(&mut rt, "pr-thread-new");
+    assert!(active(&rt).message_new_thread);
+    rt.update({
+        let pr_b = pr_b.clone();
+        move |s, _| s.open_pull_request_entry(&pr_b)
+    });
+    settle(&mut rt);
+    rt.update({
+        let pr_a = pr_a.clone();
+        move |s, _| s.open_pull_request_entry(&pr_a)
+    });
+    settle(&mut rt);
+    assert!(!active(&rt).message_new_thread);
+
+    // Toggle New thread and type a draft -> switch away and back -> preserves both draft and target.
+    click(&mut rt, "pr-thread-new");
+    type_in(&mut rt, "Draft for fresh thread");
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_pull_request_entry(&pr_b));
+    settle(&mut rt);
+    rt.update(move |s, _| s.open_pull_request_entry(&pr_a));
+    settle(&mut rt);
+    assert!(active(&rt).message_new_thread);
+    assert_eq!(active(&rt).message_input.text, "Draft for fresh thread");
+}

@@ -410,6 +410,9 @@ pub struct PrDiffMeta {
 #[derive(Debug)]
 pub struct OpenPullRequestView {
     pub message_input: rune::TextEdit,
+    /// When `true` and a linked thread exists, Send starts a new worktree thread on the PR head
+    /// branch instead of messaging the existing linked thread.
+    pub message_new_thread: bool,
     pub key: String,
     /// Owning environment ID (`None` = currently focused environment).
     pub environment_id: Option<String>,
@@ -479,6 +482,7 @@ impl OpenPullRequestView {
     ) -> Self {
         Self {
             message_input: crate::composer_md::new_edit(""),
+            message_new_thread: false,
             key: crate::protocol::pr_identity_key(host.as_deref(), &repository, number),
             environment_id: None,
             thread_id: None,
