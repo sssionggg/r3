@@ -1628,16 +1628,6 @@ impl AppState {
         self.scheduled_tasks = demo.scheduled_tasks;
         self.scheduled_tasks_feed = FeedState::Ready;
         self.usage_summary = std::sync::Arc::new(demo.usage_summary);
-        self.persisted.usage_quota_cleared_days = [
-            "2026-12-13",
-            "2026-12-14",
-            "2026-12-15",
-            "2026-12-16",
-            "2026-12-17",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
         self.seed_demo_limit_history();
         self.vcs_status = Some(demo.vcs_status);
         self.vcs_refs = demo.vcs_refs;
