@@ -716,7 +716,7 @@ impl AppState {
 
     fn open_chat_right_panel_surface(&mut self, id: &str, kind: RightPanelSurfaceKind) {
         if self.active_tab != WorkspaceTab::Chat {
-            self.active_tab = WorkspaceTab::Chat;
+            self.switch_tab(WorkspaceTab::Chat);
         }
         self.right_panel_open_surface(RightPanelSurface {
             id: id.to_owned(),
@@ -948,6 +948,23 @@ impl AppState {
         }
     }
 
+    pub(super) fn clear_nav_history(&mut self) {
+        self.nav_history.clear();
+        self.nav_index = 0;
+    }
+
+    fn find_other_server_nav_thread(
+        &self,
+        tid: &str,
+    ) -> Option<(&super::other_servers::OtherServer, &ThreadShell)> {
+        self.other_servers.list().iter().find_map(|o| {
+            let thread = o
+                .thread(tid)
+                .or_else(|| o.live.archived_threads.iter().find(|t| t.id == tid))?;
+            Some((o, thread))
+        })
+    }
+
     pub(super) fn current_nav_entry(&self) -> Option<NavEntry> {
         match self.active_tab {
             WorkspaceTab::Master => Some(NavEntry::Master(self.current_master_sheet_kinds())),
@@ -967,7 +984,11 @@ impl AppState {
             NavEntry::Thread(tid) => {
                 self.all_threads_iter()
                     .any(|t| t.id == *tid && t.deleted_at.is_none())
-                    || self.other_servers.find_thread(tid).is_some()
+                    || self.find_other_server_nav_thread(tid).is_some_and(|(o, t)| {
+                        t.deleted_at.is_none()
+                            && o.reach == super::Reach::Live
+                            && o.bridge.is_some()
+                    })
             }
             NavEntry::PullRequests | NavEntry::Automations | NavEntry::Usage => true,
             NavEntry::Panel(id) => self.custom.look.spec.panels.contains_key(id),
@@ -980,11 +1001,13 @@ impl AppState {
         if self.nav_suppress_record || !self.is_master_page_active() {
             return;
         }
-        if self.nav_history.is_empty()
-            && let Some(cur) = self.current_nav_entry()
-        {
-            self.nav_history.push(cur);
-            self.nav_index = 0;
+        if let Some(cur) = self.current_nav_entry() {
+            if self.nav_history.is_empty() {
+                self.nav_history.push(cur);
+                self.nav_index = 0;
+            } else if self.nav_history.get(self.nav_index) != Some(&cur) {
+                self.record_nav_transition(None, cur);
+            }
         }
     }
 
@@ -992,12 +1015,22 @@ impl AppState {
         if self.nav_suppress_record {
             return;
         }
-        if self.nav_history.is_empty()
-            && let Some(prev_entry) = prev
+        if self.nav_history.is_empty() {
+            if let Some(prev_entry) = prev
+                && prev_entry != next
+            {
+                self.nav_history.push(prev_entry);
+                self.nav_index = 0;
+            }
+        } else if let Some(prev_entry) = prev
             && prev_entry != next
+            && self.nav_history.get(self.nav_index) != Some(&prev_entry)
         {
+            if self.nav_index + 1 < self.nav_history.len() {
+                self.nav_history.truncate(self.nav_index + 1);
+            }
             self.nav_history.push(prev_entry);
-            self.nav_index = 0;
+            self.nav_index = self.nav_history.len().saturating_sub(1);
         }
         if self.nav_history.get(self.nav_index) == Some(&next) {
             return;
@@ -1018,6 +1051,13 @@ impl AppState {
             return None;
         }
         let current = self.current_nav_entry();
+        if step < 0
+            && let Some(at_cursor) = self.nav_history.get(self.nav_index)
+            && current.as_ref() != Some(at_cursor)
+            && self.is_nav_entry_valid(at_cursor)
+        {
+            return Some((self.nav_index, at_cursor.clone()));
+        }
         let mut idx = self.nav_index;
         while let Some(next_idx) = idx.checked_add_signed(step) {
             let Some(candidate) = self.nav_history.get(next_idx) else {
@@ -1039,9 +1079,9 @@ impl AppState {
         self.find_nav_target(1).is_some()
     }
 
-    pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) {
-        self.nav_suppress_record = true;
-        match entry {
+    pub(super) fn apply_nav_entry(&mut self, entry: NavEntry) -> bool {
+        let prev_suppress = std::mem::replace(&mut self.nav_suppress_record, true);
+        let applied = match entry {
             NavEntry::Master(stack) => {
                 self.restore_master_sheet_stack(&stack);
                 if self.active_tab != WorkspaceTab::Master {
@@ -1050,33 +1090,54 @@ impl AppState {
                     self.sync_top_master_sheet_native_thread();
                     self.master_feed.bump();
                 }
+                true
             }
             NavEntry::Thread(tid) => {
-                if self.thread_by_id(&tid).is_none()
-                    && let Some(env_id) =
-                        self.other_servers.find_thread(&tid).map(|(s, _)| s.id.clone())
-                {
-                    if !self.focus_environment(&env_id, Some(tid.clone())) {
-                        self.open_thread_elsewhere(&env_id, &tid);
+                if self.thread_by_id(&tid).is_none() {
+                    if let Some(env_id) = self
+                        .find_other_server_nav_thread(&tid)
+                        .map(|(s, _)| s.id.clone())
+                    {
+                        self.focus_environment(&env_id, Some(tid))
+                    } else {
+                        false
                     }
                 } else {
                     self.select_thread(tid);
+                    true
                 }
             }
-            NavEntry::PullRequests => self.switch_tab(WorkspaceTab::PullRequests),
-            NavEntry::Automations => self.switch_tab(WorkspaceTab::Automations),
-            NavEntry::Usage => self.switch_tab(WorkspaceTab::Usage),
-            NavEntry::Panel(id) => self.open_panel_page(&id),
-        }
-        self.nav_suppress_record = false;
+            NavEntry::PullRequests => {
+                self.switch_tab(WorkspaceTab::PullRequests);
+                true
+            }
+            NavEntry::Automations => {
+                self.switch_tab(WorkspaceTab::Automations);
+                true
+            }
+            NavEntry::Usage => {
+                self.switch_tab(WorkspaceTab::Usage);
+                true
+            }
+            NavEntry::Panel(id) => {
+                self.open_panel_page(&id);
+                true
+            }
+        };
+        self.nav_suppress_record = prev_suppress;
+        applied
     }
 
     fn navigate_thread_step(&mut self, step: isize) -> bool {
         let Some((idx, candidate)) = self.find_nav_target(step) else {
             return false;
         };
+        let prev_index = self.nav_index;
         self.nav_index = idx;
-        self.apply_nav_entry(candidate);
+        if !self.apply_nav_entry(candidate) {
+            self.nav_index = prev_index;
+            return false;
+        }
         true
     }
 
@@ -1241,7 +1302,7 @@ impl AppState {
         focus_input: bool,
     ) {
         if self.active_tab != WorkspaceTab::Chat {
-            self.active_tab = WorkspaceTab::Chat;
+            self.switch_tab(WorkspaceTab::Chat);
         }
         let is_current_scope = self.selected_thread.as_deref() == Some(source_thread_id);
         self.right_panel_open_surface_in_scope(
@@ -1298,7 +1359,7 @@ impl AppState {
         driver: Option<String>,
     ) {
         if self.active_tab != WorkspaceTab::Chat {
-            self.active_tab = WorkspaceTab::Chat;
+            self.switch_tab(WorkspaceTab::Chat);
         }
         let is_current_scope = self.selected_thread.as_deref() == Some(parent_thread_id);
         self.right_panel_open_surface_in_scope(
@@ -3221,9 +3282,6 @@ impl AppState {
         }
         if let Some(tid) = thread_id.clone() {
             self.select_thread(tid);
-            if self.active_tab != WorkspaceTab::Chat {
-                self.active_tab = WorkspaceTab::Chat;
-            }
         }
         let key = pr.key();
         self.ensure_pr_view_loaded_in_env(thread_id, env_id, pr.clone());

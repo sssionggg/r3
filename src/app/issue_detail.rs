@@ -619,8 +619,10 @@ impl AppState {
             self.apply_pending_layout_effects(tx);
             return;
         }
-        self.switch_tab(WorkspaceTab::Chat);
         self.open_resolved_thread_in_current_env(thread_id, false);
+        if !self.on_threads_page() {
+            self.switch_tab(WorkspaceTab::Chat);
+        }
         self.apply_pending_layout_effects(tx);
     }
 

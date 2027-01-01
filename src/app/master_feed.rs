@@ -6807,7 +6807,9 @@ impl AppState {
             self.master_feed.sheet_stack.clear();
             self.master_feed.hub_dock_resizing = false;
             self.master_feed.hub_dock_drag_prev = None;
-            self.composer.focused = false;
+            if !self.on_threads_page() {
+                self.composer.focused = false;
+            }
             self.master_feed.bump();
         }
     }

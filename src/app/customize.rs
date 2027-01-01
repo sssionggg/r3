@@ -726,8 +726,14 @@ impl AppState {
     }
 
     pub fn open_panel_page(&mut self, id: &str) {
+        let prev_nav = self.current_nav_entry();
         self.custom.page = Some(id.to_owned());
+        let prev_suppress = std::mem::replace(&mut self.nav_suppress_record, true);
         self.switch_tab(WorkspaceTab::Panel);
+        self.nav_suppress_record = prev_suppress;
+        if let Some(next_nav) = self.current_nav_entry() {
+            self.record_nav_transition(prev_nav, next_nav);
+        }
     }
 
     /// Sends the request typed in Settings to an agent, in a thread of its own.
@@ -935,7 +941,6 @@ impl AppState {
             Command::Thread(id) => {
                 if self.thread_by_id(&id).is_some() {
                     self.select_thread(id);
-                    self.active_tab = WorkspaceTab::Chat;
                 }
             }
             Command::Insert(text) => {

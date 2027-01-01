@@ -518,7 +518,7 @@ impl AppState {
 
     pub fn open_right_panel_browser(&mut self) {
         if self.active_tab != WorkspaceTab::Chat {
-            self.active_tab = WorkspaceTab::Chat;
+            self.switch_tab(WorkspaceTab::Chat);
         }
         self.right_panel_open_surface(RightPanelSurface {
             id: SURFACE.to_owned(),

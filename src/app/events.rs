@@ -848,6 +848,12 @@ impl AppState {
                     .iter()
                     .position(|o| o.id == descriptor.environment_id)
                     .map(|idx| self.other_servers.list_mut().remove(idx));
+                if !same_environment
+                    && prev_server_key.is_some()
+                    && self.other_servers.list().is_empty()
+                {
+                    self.clear_nav_history();
+                }
                 self.reset_server_session_state(same_environment);
                 if let Some(mut parked) = parked
                     && !same_environment
@@ -1224,6 +1230,7 @@ impl AppState {
                 self.projects.clear();
                 self.threads.clear();
                 self.selected_thread = None;
+                self.clear_nav_history();
                 self.reset_server_session_state(false);
                 self.connect_request = None;
                 self.active_modal = ActiveModal::Connect;
@@ -2190,12 +2197,14 @@ impl AppState {
                 }
                 let already_selected = self.selected_thread.as_deref() == Some(tid.as_str());
                 if !already_selected {
+                    let prev_nav = self.current_nav_entry();
                     // Save outgoing thread's draft before moving to the newly created thread.
                     self.stow_composer();
                     self.selected_thread = Some(tid.clone());
                     self.open_composer(&tid);
                     self.active_tab = WorkspaceTab::Chat;
                     self.thread_filter = ThreadFilter::Active;
+                    self.record_nav_transition(prev_nav, super::NavEntry::Thread(tid.clone()));
                     self.sync_right_panel_pane();
                 }
                 if let Some(pr) = self.pending_thread_pr_link.take() {
@@ -2369,7 +2378,6 @@ impl AppState {
                     self.apply_pr_link_local_only(&target_thread_id, pr);
                 }
                 if select_after {
-                    self.active_tab = WorkspaceTab::Chat;
                     self.thread_filter = ThreadFilter::Active;
                     self.select_thread(target_thread_id);
                     if let Some(prompt) = prefill {
