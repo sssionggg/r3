@@ -1574,7 +1574,7 @@ pub(crate) fn attach_master_stage_popovers(
     mut stage: El,
     s: &AppState,
     // Chatbox scroll key for its own scroll-to-bottom pill; `None` on Hub's page, whose stream
-    // mounts `hub-scroll-newest` inside the scroll container above `hub-quiet`.
+    // mounts `hub-scroll-newest` inside its own scroll container.
     chat_scroll_key: Option<String>,
     include_model_picker: bool,
     k: &Kit,
