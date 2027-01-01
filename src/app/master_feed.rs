@@ -234,6 +234,93 @@ pub(crate) fn extract_plan_takeaway_from_items(items: &[TimelineItem]) -> Option
     None
 }
 
+/// Extracts the latest live activity step from a running thread's timeline slice (stopping at the
+/// most recent user prompt so stale previous-turn tool calls are never shown).
+pub(crate) fn extract_running_step_from_items(items: &[TimelineItem]) -> Option<String> {
+    for item in items.iter().rev() {
+        match item {
+            TimelineItem::UserMessage { .. } => break,
+            TimelineItem::AssistantMessage {
+                text: body,
+                streaming: true,
+                ..
+            } if !body.trim().is_empty() => {
+                let ex = clean_preview_excerpt(body, 120);
+                if !ex.is_empty() {
+                    return Some(ex);
+                }
+            }
+            TimelineItem::CommandExecution(cmd) => {
+                let raw = cmd
+                    .description
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(cmd.title.as_deref().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or(&cmd.command);
+                let ex = clean_preview_excerpt(raw, 120);
+                if !ex.is_empty() {
+                    return Some(if cmd.running {
+                        format!("Running {ex}")
+                    } else {
+                        ex
+                    });
+                }
+            }
+            TimelineItem::FileChange(fc) => {
+                let file = fc.file_name.trim();
+                if !file.is_empty() {
+                    return Some(format!("Editing {file}"));
+                }
+            }
+            TimelineItem::ToolCall { title, detail, .. } => {
+                let t = clean_preview_excerpt(title, 80);
+                let d = detail
+                    .as_deref()
+                    .map(|s| clean_preview_excerpt(s, 70))
+                    .filter(|s| !s.is_empty());
+                let combined = match (t.is_empty(), d) {
+                    (false, Some(d)) if !d.eq_ignore_ascii_case(&t) => format!("{t} · {d}"),
+                    (false, _) => t,
+                    (true, Some(d)) => d,
+                    (true, None) => String::new(),
+                };
+                if !combined.is_empty() {
+                    return Some(combined);
+                }
+            }
+            TimelineItem::Subagent(sub) => {
+                let prog = sub
+                    .progress
+                    .as_deref()
+                    .map(|p| clean_preview_excerpt(p, 100))
+                    .filter(|p| !p.is_empty());
+                if let Some(p) = prog {
+                    return Some(p);
+                }
+                let title = clean_preview_excerpt(&sub.title, 100);
+                if !title.is_empty() {
+                    return Some(format!("Subagent: {title}"));
+                }
+            }
+            TimelineItem::TodoList { steps, .. } => {
+                if let Some(active) = steps.iter().find(|st| {
+                    matches!(
+                        st.status.to_ascii_lowercase().as_str(),
+                        "in_progress" | "in-progress" | "running" | "active"
+                    )
+                }) {
+                    let ex = clean_preview_excerpt(&active.step, 120);
+                    if !ex.is_empty() {
+                        return Some(ex);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Stable per-run stamp identifying which run a thread's cached preview corresponds to.
 pub(crate) fn thread_preview_stamp(thr: &ThreadShell) -> String {
     thr.latest_run_id
@@ -1055,6 +1142,13 @@ pub struct HqPrPickerState {
     pub prs: Vec<HqPrFact>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HubRibbonSummary {
+    pub decision_count: usize,
+    pub decision_has_danger: bool,
+    pub ready_count: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HqProjection {
     pub live: Vec<HqLiveItem>,
@@ -1124,6 +1218,12 @@ pub struct MasterFeedState {
     pub frozen_row_order: Vec<(String, String)>,
     /// Optional `By repo` grouping toggle for high-load multi-repo sessions.
     pub group_by_repo: bool,
+    /// Ephemeral toggle hiding clearable plain read rows from the Hub stream without dismissing them.
+    pub hide_read_rows: bool,
+    /// Whether the non-blocking portion of the pinned Hub Action Deck is folded.
+    pub pinned_deck_collapsed: bool,
+    /// Whether the pinned 1-line Active Agents live ticker is expanded to show live step rows.
+    pub live_ticker_expanded: bool,
     /// Entry IDs cleared by the latest `Clear N read` action so Undo restores them cleanly.
     pub last_cleared_read_ids: Vec<String>,
     /// Threads already preview-prefetched for a given `(env_id, thread_id, run_or_updated_key)`.
@@ -1215,6 +1315,9 @@ impl Default for MasterFeedState {
             stream_hover_frozen: false,
             frozen_row_order: Vec::new(),
             group_by_repo: false,
+            hide_read_rows: false,
+            pinned_deck_collapsed: false,
+            live_ticker_expanded: true,
             last_cleared_read_ids: Vec::new(),
             preview_prefetched: HashSet::new(),
             takeaway_cache: HashMap::new(),
@@ -1709,6 +1812,28 @@ impl MasterFeedState {
             self.group_by_repo = enabled;
             self.bump();
         }
+    }
+
+    pub fn toggle_hide_read_rows(&mut self) {
+        self.hide_read_rows = !self.hide_read_rows;
+        self.bump();
+    }
+
+    pub fn toggle_pinned_deck_collapsed(&mut self) {
+        self.pinned_deck_collapsed = !self.pinned_deck_collapsed;
+        self.bump();
+    }
+
+    pub fn expand_pinned_deck(&mut self) {
+        if self.pinned_deck_collapsed {
+            self.pinned_deck_collapsed = false;
+            self.bump();
+        }
+    }
+
+    pub fn toggle_live_ticker(&mut self) {
+        self.live_ticker_expanded = !self.live_ticker_expanded;
+        self.bump();
     }
 
     pub fn is_sheet_reply_focused(&self) -> bool {
@@ -4339,6 +4464,71 @@ impl AppState {
     /// How much is under `Needs you` in Hub: what the threads ask, and what came from outside.
     pub fn hub_needs_count(&self) -> usize {
         self.attention_items().len() + self.master_feed.unread_decide_custom_count()
+    }
+
+    /// Honest ambient ribbon summary covering blocking runtime asks, custom Decide events,
+    /// unread PR blockers (conflicts/CI failures/changes), and merge-ready PR threads — without
+    /// double-counting Failed / PlanReady threads already represented in `attention_items()`.
+    pub fn hub_ribbon_summary(&self, proj: &HqProjection) -> HubRibbonSummary {
+        let focused = norm_env_id(&self.environment.environment_id);
+        let attention = self.attention_items();
+        let mut decision_count = attention.len();
+        let mut decision_has_danger = attention
+            .iter()
+            .any(|item| item.kind == AttentionKind::Failed);
+        let slot_threads: HashSet<(String, String)> = attention
+            .iter()
+            .filter(|item| item.kind != AttentionKind::Workflow)
+            .map(|item| (norm_env_id(item.resolved_env_id(&focused)), item.thread_id.clone()))
+            .collect();
+        let mut ready_count = 0usize;
+        for band in &proj.bands {
+            for ev in &band.custom_events {
+                if ev.level == HqRowLevel::Decide {
+                    decision_count += 1;
+                }
+            }
+            for row in &band.rows {
+                let key = (norm_env_id(&row.env_id), row.thread_id.clone());
+                if row.level == HqRowLevel::Decide {
+                    if !slot_threads.contains(&key) {
+                        decision_count += 1;
+                    }
+                    if matches!(
+                        row.decide_reason,
+                        Some(
+                            HqDecideReason::Failed
+                                | HqDecideReason::ChecksFailed
+                                | HqDecideReason::Conflicting
+                        )
+                    ) {
+                        decision_has_danger = true;
+                    }
+                } else if row.has_ready_pr()
+                    && row.decide_reason.is_none()
+                    && !slot_threads.contains(&key)
+                {
+                    ready_count += 1;
+                }
+            }
+        }
+        HubRibbonSummary {
+            decision_count,
+            decision_has_danger,
+            ready_count,
+        }
+    }
+
+    /// Whether plain read rows in Hub render as compact 1-line rows.
+    pub fn hub_compact_read_rows(&self) -> bool {
+        self.persisted.hub_compact_read_rows
+    }
+
+    /// Toggles compact 1-line read rows in Hub and persists the preference.
+    pub fn toggle_hub_compact_read_rows(&mut self) {
+        self.persisted.hub_compact_read_rows = !self.persisted.hub_compact_read_rows;
+        self.save_persisted();
+        self.master_feed.bump();
     }
 
     /// Hover-frozen slot list that preserves resolved items as inert placeholders while the pointer

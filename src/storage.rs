@@ -546,6 +546,9 @@ pub struct PersistedState {
     /// User-resized width for the docked Hub stream beside an open sheet.
     #[serde(default)]
     pub hub_dock_width: Option<f32>,
+    /// Whether plain read rows in Hub compress to a single compact line (default `true`).
+    #[serde(default = "default_true")]
+    pub hub_compact_read_rows: bool,
     /// GitHub → Hub was set up once, so it isn't offered again by itself.
     #[serde(default)]
     pub github_onboarding_done: bool,
@@ -640,6 +643,7 @@ impl Default for PersistedState {
             master_home_mode: true,
             master_chatbox_size: None,
             hub_dock_width: None,
+            hub_compact_read_rows: true,
             github_onboarding_done: false,
             github_onboarding_dismissed: false,
             github_setup_banner_hidden: false,
@@ -1970,6 +1974,7 @@ mod tests {
             master_home_mode: true,
             master_chatbox_size: Some((460.0, 580.0)),
             hub_dock_width: Some(520.0),
+            hub_compact_read_rows: false,
         };
 
         save_state_to(&path, &state).expect("write private state");
@@ -1984,6 +1989,7 @@ mod tests {
         );
         assert_eq!(loaded.master_chatbox_size, Some((460.0, 580.0)));
         assert_eq!(loaded.hub_dock_width, Some(520.0));
+        assert!(!loaded.hub_compact_read_rows);
         assert_eq!(loaded.pr_thread_memory_version, 2);
         assert!(loaded.github_onboarding_done);
         assert_eq!(loaded.hub_source_routes, state.hub_source_routes);

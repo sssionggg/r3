@@ -44,9 +44,10 @@ rail-shell
     master-home-header
      master-home-title
       master-home-spark
+     master-ambient-needs
+     master-ambient-ready
      master-ambient-working
      master-live-chip/*
-     master-ambient-needs
      master-header-new-work
       label
     master-home-header-div
@@ -570,15 +571,18 @@ rail-shell
              master-home-stream-col
               master-home-stage
                hub-band-anchor
-               hub-from
-                hub-from-item/*
+               hub-filter-bar
+                hub-from
+                 hub-from-item/*
+                hub-filter-controls
+                 hub-read-compact
+                 master-band-mode-feed
+                 master-band-mode-repo
                master-home-scroll-area/*
                 hub-scroll
                  master-stream/*
                   master-band/*
                    master-band-div/*
-                   master-band-mode-feed
-                   master-band-mode-repo
                   master-row/*
                    master-row-hit/*
                     master-row-l1/*
@@ -587,10 +591,8 @@ rail-shell
                       master-row-glyph/*
                       master-row-title/*
                      master-row-meta/*
-                      master-row-pr-ready/*
                     master-row-l2/*
                      master-row-takeaway/*
-                   master-row-div/*
               master-home-composer-div
               master-home-composer-wrap
                master-composer-card
