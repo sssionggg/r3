@@ -2313,10 +2313,7 @@ impl AppState {
             self.navigate_forward_in_window(tx);
             return true;
         }
-        if ev.is_command('n')
-            && !ev.mods.alt
-            && (self.is_master_page_active() || in_popout)
-        {
+        if ev.is_command('n') && !ev.mods.alt {
             if !tx.key_repeat() {
                 self.enter_master_new_work_mode_in(in_popout);
                 self.focus_active_master_composer_in_window(tx);

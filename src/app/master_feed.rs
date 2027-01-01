@@ -4940,6 +4940,20 @@ impl AppState {
     /// - Base HQ canvas (no Slide-Over Sheet open): `MASTER_INPUT_KEY` (`"master-chatbox-input"`).
     /// - Diff / Recap sheets (no composer mounted): blurs composers cleanly.
     pub fn focus_active_master_composer(&mut self) {
+        if self.is_master_new_work_active() {
+            self.composer.focused = false;
+            self.pending_focus_composer = false;
+            self.pending_focus_composer_passes = 0;
+            self.master.input.focused = false;
+            for layer in &mut self.master_feed.sheet_stack {
+                layer.reply_input.focused = false;
+            }
+            self.master_feed.new_work.input.focused = true;
+            if !self.master_feed.new_work.in_popout && !self.needs_connection() {
+                self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
+            }
+            return;
+        }
         if !self.is_master_page_active() && !self.is_master_popout_open() {
             return;
         }
@@ -4998,15 +5012,7 @@ impl AppState {
                 self.composer.focused = false;
                 self.pending_focus_composer = false;
                 self.pending_focus_composer_passes = 0;
-                if matches!(self.master_feed.composer_mode, MasterComposerMode::NewWork(_)) {
-                    self.master.input.focused = false;
-                    self.master_feed.new_work.input.focused = true;
-                    if !self.master_feed.new_work.in_popout
-                        && (self.is_master_page_active() || self.is_master_chatbox_visible())
-                    {
-                        self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
-                    }
-                } else if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open()
+                if self.master_feed.focused_row_key.is_some() && !self.is_master_popout_open()
                 {
                     // Preserve `j`/`k` keyboard triage mode across sheet dismissal: keep the Hub
                     // composer unfocused so subsequent `j`/`k`/`Enter`/`e`/`r` keys continue
@@ -5770,14 +5776,78 @@ impl AppState {
         self.snooze_and_advance_master_sheet(env_id, thread_id, until, label)
     }
 
-    /// Enters Hub's draft-hero-style `+ New work` popup mode (0 Master tokens).
+    /// Restores focus cleanly to whatever surface sits behind the `+ New work` popup (Hub page,
+    /// open Hub Slide-Over Sheet, floating Hub chatbox, Chat composer, or detached Hub popout)
+    /// without changing tabs.
+    pub fn restore_focus_after_master_new_work(&mut self, tx: &mut rune::Tx) {
+        if super::in_popout_window(tx) || self.is_master_page_active() {
+            self.focus_active_master_composer_in_window(tx);
+            return;
+        }
+        if self.is_master_chatbox_visible() {
+            self.master.input.focused = true;
+            self.pending_focus_key = Some(super::MASTER_INPUT_KEY.to_owned());
+            self.apply_pending_layout_effects(tx);
+            return;
+        }
+        if self.is_chat_composer_on_screen() {
+            self.request_focus_composer();
+            self.apply_pending_layout_effects(tx);
+            return;
+        }
+        self.apply_pending_layout_effects(tx);
+    }
+
+    pub fn can_open_master_new_work(&self) -> bool {
+        !self.needs_connection()
+            && (self.can("orchestration:operate")
+                || self
+                    .other_servers
+                    .list()
+                    .iter()
+                    .any(super::OtherServer::can_organize))
+    }
+
+    fn env_has_new_work_target(&self, env_id: &str) -> bool {
+        self.default_project_in_env(env_id).is_some()
+    }
+
+    fn has_any_new_work_target(&self) -> bool {
+        let focused = norm_env_id(&self.environment.environment_id);
+        if self.can_operate_in_env(&focused) && self.env_has_new_work_target(&focused) {
+            return true;
+        }
+        self.other_servers
+            .list()
+            .iter()
+            .any(|srv| srv.can_organize() && self.env_has_new_work_target(&srv.id))
+    }
+
+    /// Enters the global draft-hero-style `+ New work` popup mode (0 Master tokens).
     pub fn enter_master_new_work_mode(&mut self) {
         self.enter_master_new_work_mode_in(false);
     }
 
-    /// Enters Hub's draft-hero-style `+ New work` popup mode targeting either the main window or
-    /// the detached Hub HUD popout window (`in_popout = true`).
+    /// Enters the draft-hero-style `+ New work` popup mode targeting either the main window
+    /// (floating over any active tab or Hub Slide-Over Sheet) or the detached Hub HUD popout
+    /// window (`in_popout = true`).
     pub fn enter_master_new_work_mode_in(&mut self, in_popout: bool) {
+        if !self.can_open_master_new_work() {
+            if self.connection.is_live() {
+                self.set_notice_banner(
+                    "This session is read-only. You need write access to start a thread.",
+                );
+            } else if !in_popout {
+                self.open_modal(ActiveModal::Connect);
+            }
+            return;
+        }
+        if !self.has_any_new_work_target() {
+            if !in_popout && self.can("orchestration:operate") {
+                self.open_modal(ActiveModal::AddProject);
+            }
+            return;
+        }
         self.clear_active_tooltip();
         self.master_feed.focused_row_key = None;
         self.master_feed.working_popover_open = false;
@@ -5788,24 +5858,84 @@ impl AppState {
         self.model_picker_open = false;
         self.model_picker_search.focused = false;
         self.model_picker_permissions_open = false;
-        if self.is_master_model_picker_open() || self.is_master_new_work_model_picker_open() {
-            self.side_chat_model_picker_thread = None;
-        }
+        self.side_chat_model_picker_thread = None;
+        self.composer_stash_menu_open = false;
+        self.project_scope_menu_open = false;
+        self.pr_project_menu_open = false;
+        self.pr_sort_menu_open = false;
+        self.close_pr_merge_menu();
+        self.right_panel_add_menu_open = false;
+        self.sidebar_group_menu = None;
+        self.sidebar_thread_menu = None;
+        self.sidebar_snooze_menu_thread = None;
+        self.draft_hero_project_menu_open = false;
+        self.draft_hero_base_menu_open = false;
+        self.draft_hero_env_menu_open = false;
+        self.thread_card_menu = None;
+        self.new_task.close_menus();
+        self.dismiss_pr_hover_card();
+        self.dismiss_pr_link_hover_card();
         self.end_rename_thread();
         self.end_rename_group();
         self.search_history_open = false;
-        self.close_all_master_sheets();
         self.composer.focused = false;
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
         self.master.input.focused = false;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
+        for edit in self.side_chat_composers.values_mut() {
+            edit.focused = false;
+        }
+        self.search.focused = false;
+        self.pr_search_query.focused = false;
+        self.pr_reply.focused = false;
+        self.pr_comment.focused = false;
+        self.issue_comment.focused = false;
+        self.terminal_focused = false;
         self.master_feed.new_work.close_submenus();
         self.master_feed.new_work.in_popout = in_popout;
 
-        let tagged = self.master.attached_projects.first().cloned();
-        let env_id = tagged
+        let on_hub_surface =
+            in_popout || self.is_master_page_active() || self.is_master_chatbox_visible();
+        let tagged = if on_hub_surface {
+            self.master.attached_projects.first().cloned()
+        } else {
+            None
+        };
+        let focused_env = norm_env_id(&self.environment.environment_id);
+        let preferred_env = tagged
             .as_ref()
             .map(|(e, _, _)| norm_env_id(e))
-            .unwrap_or_else(|| self.home_master_env_id());
+            .unwrap_or_else(|| {
+                if on_hub_surface {
+                    self.home_master_env_id()
+                } else {
+                    focused_env.clone()
+                }
+            });
+        let env_id = if self.can_operate_in_env(&preferred_env)
+            && self.env_has_new_work_target(&preferred_env)
+        {
+            preferred_env
+        } else if self.can_operate_in_env(&focused_env)
+            && self.env_has_new_work_target(&focused_env)
+        {
+            focused_env
+        } else if let Some(other_env) = self
+            .other_servers
+            .list()
+            .iter()
+            .find(|srv| srv.can_organize() && self.env_has_new_work_target(&srv.id))
+            .map(|srv| norm_env_id(&srv.id))
+        {
+            other_env
+        } else {
+            preferred_env
+        };
         let default_proj = tagged
+            .filter(|(e, _, _)| norm_env_id(e) == env_id)
             .map(|(_, pid, _)| pid)
             .or_else(|| self.default_project_in_env(&env_id).map(|p| p.id));
         let no_project =
@@ -5833,7 +5963,8 @@ impl AppState {
         };
         self.master_feed.composer_mode = MasterComposerMode::NewWork(draft);
         self.master_feed.new_work.input.focused = true;
-        if !in_popout && (self.is_master_page_active() || self.is_master_chatbox_visible()) {
+        self.resume_workspace_focus();
+        if !in_popout {
             self.pending_focus_key = Some(super::MASTER_NEW_WORK_INPUT_KEY.to_owned());
         }
         self.ensure_master_new_work_vcs_refs();
@@ -5847,7 +5978,7 @@ impl AppState {
     pub fn is_master_new_work_popup_visible(&self, in_popout: bool) -> bool {
         self.is_master_new_work_active()
             && self.master_feed.new_work.in_popout == in_popout
-            && (in_popout || self.is_master_page_active() || self.is_master_chatbox_visible())
+            && !self.needs_connection()
     }
 
     pub fn is_master_new_work_model_picker_open(&self) -> bool {
@@ -6821,6 +6952,9 @@ impl AppState {
                 self.side_chat_model_picker_thread = None;
                 self.model_picker_search.focused = false;
                 self.model_picker_permissions_open = false;
+            }
+            if !open_after {
+                self.restore_focus_after_master_new_work(tx);
             }
         }
         ok
@@ -8022,6 +8156,9 @@ impl AppState {
         self.mark_custom_hub_event_read(event_id);
         let in_popout = super::in_popout_window(tx);
         self.enter_master_new_work_mode_in(in_popout);
+        if !self.is_master_new_work_active() {
+            return;
+        }
         let target_env = ev
             .env_id
             .as_deref()

@@ -2234,7 +2234,7 @@ pub fn chat_workspace(s: &AppState, stage_w: f32, has_selection_anchor: bool, k:
                     },
                     Some(body),
                     (!has_thread && s.can("orchestration:operate")).then(|| {
-                        Button::new("New thread  ⌘N")
+                        Button::new("New thread")
                             .variant(ButtonVariant::Outline)
                             .on_press(|s: &mut AppState| s.start_new_draft_thread())
                             .build(k)
