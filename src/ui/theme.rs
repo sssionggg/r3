@@ -830,10 +830,9 @@ pub fn thread_attention(
     }
 }
 
-/// Calibrates `rune_kit::Kit` to match T3 Code Electron's exact design tokens
-/// (`packages/shared/src/themePalettes.ts` `T3_CODE_DARK_THEME_COLORS` & `T3_CODE_LIGHT_THEME_COLORS`):
-/// `#0a0a0a` chat canvas, `#000000` sidebar, `#111111` cards/code, `#141414` bubbles,
-/// `#e5e5e5` prose / `#f5f5f5` headings / `#818181` muted, `#346bf1` accent, and crisp `#51a2ff` links.
+/// Calibrates `rune_kit::Kit` for r3's default dark ("Graphite") and light palettes:
+/// dark uses `#16181c` sidebar/chrome, `#1d2026` canvas, `#252931` cards/code, `#2f343f` bubbles,
+/// `#dee2ea` prose / `#f4f6f9` headings / `#bac1cf` muted, `#346bf1` accent, and `#6cb4ff` links.
 pub fn t3_kit(dark: bool) -> Kit {
     thread_local! {
         static KIT_CACHE: RefCell<(Option<Kit>, Option<Kit>)> = const { RefCell::new((None, None)) };
@@ -986,46 +985,46 @@ pub fn segmented_look(k: &Kit) -> SegmentedLook {
 fn build_t3_palette(dark: bool) -> Kit {
     let mut k = if dark {
         let accent = hex("#346bf1").unwrap_or_else(|| oklch(0.571, 0.21, 264.0));
-        let link = hex("#51a2ff").unwrap_or(accent);
+        let link = hex("#6cb4ff").unwrap_or(accent);
         let mut k = Kit::from_palette_focus(
             PaletteSeed {
-                bg: hex("#0a0a0a").unwrap_or(Color::BLACK),
-                fg: hex("#e5e5e5").unwrap_or(Color::WHITE),
+                bg: hex("#1d2026").unwrap_or(Color::BLACK),
+                fg: hex("#dee2ea").unwrap_or(Color::WHITE),
                 accent,
             },
             PaletteFocus::Accent,
         );
-        // High-contrast dark surface ladder: clear separation between sidebar (`#08080a`),
-        // main canvas (`#0f0f13`), cards/composer (`#191920`), raised pills/bubbles (`#24242e`).
-        k.c.page = hex("#0f0f13").unwrap_or(Color::BLACK);
-        k.c.bg_deep = hex("#0f0f13").unwrap_or(Color::BLACK);
-        k.c.bg_base = hex("#08080a").unwrap_or(Color::BLACK);
-        k.c.layer_01 = hex("#191920").unwrap_or(k.c.layer_01);
-        k.c.layer_02 = hex("#24242e").unwrap_or(k.c.layer_02);
-        k.c.layer_03 = hex("#2e2e3a").unwrap_or(k.c.layer_03);
-        k.c.layer_04 = hex("#3a3a48").unwrap_or(k.c.layer_04);
+        // Graphite dark surface ladder: lifted studio-neutral chrome (`#16181c`),
+        // main canvas (`#1d2026`), cards/composer (`#252931`), raised pills/bubbles (`#2f343f`).
+        k.c.page = hex("#1d2026").unwrap_or(Color::BLACK);
+        k.c.bg_deep = hex("#1d2026").unwrap_or(Color::BLACK);
+        k.c.bg_base = hex("#16181c").unwrap_or(Color::BLACK);
+        k.c.layer_01 = hex("#252931").unwrap_or(k.c.layer_01);
+        k.c.layer_02 = hex("#2f343f").unwrap_or(k.c.layer_02);
+        k.c.layer_03 = hex("#383e4b").unwrap_or(k.c.layer_03);
+        k.c.layer_04 = hex("#444b5a").unwrap_or(k.c.layer_04);
         // The kit rings neutral buttons in `border_base`; the fill lifts them off a card.
         k.c.bg_button_neutral = k.c.layer_02;
-        k.c.surface_base = hex("#0f0f13").unwrap_or(k.c.surface_base);
-        k.c.surface_raised = hex("#191920").unwrap_or(k.c.surface_raised);
-        k.c.surface_weak = hex("#24242e").unwrap_or(k.c.surface_weak);
-        k.c.surface_float = hex("#1d1d25").unwrap_or(k.c.surface_float);
+        k.c.surface_base = hex("#1d2026").unwrap_or(k.c.surface_base);
+        k.c.surface_raised = hex("#252931").unwrap_or(k.c.surface_raised);
+        k.c.surface_weak = hex("#2f343f").unwrap_or(k.c.surface_weak);
+        k.c.surface_float = hex("#292d36").unwrap_or(k.c.surface_float);
 
-        // Crisp dark borders with readable separation across panes, cards, and inputs.
-        k.c.border_muted = hex("#22222c").unwrap_or(k.c.border_muted);
-        k.c.border_weak = hex("#2b2b36").unwrap_or(k.c.border_weak);
-        k.c.border_base = hex("#3a3a48").unwrap_or(k.c.border_base);
-        k.c.border_strong = hex("#525264").unwrap_or(k.c.border_strong);
+        // Crisp graphite borders with readable separation across panes, cards, and inputs.
+        k.c.border_muted = hex("#292d36").unwrap_or(k.c.border_muted);
+        k.c.border_weak = hex("#333844").unwrap_or(k.c.border_weak);
+        k.c.border_base = hex("#464d5d").unwrap_or(k.c.border_base);
+        k.c.border_strong = hex("#5e677b").unwrap_or(k.c.border_strong);
         k.c.border_focus = accent;
 
         // Even 4-step dark ink ladder: clear separation across strong / base / muted / faint while
         // every level clears WCAG AA (>= 4.5:1) even on `layer_03`.
-        k.c.text_strong = hex("#ffffff").unwrap_or(k.c.text_strong);
-        k.c.text_base = hex("#e4e4ea").unwrap_or(k.c.text_base);
-        k.c.text_muted = hex("#b8b8c4").unwrap_or(k.c.text_muted);
-        k.c.text_faint = hex("#9696a4").unwrap_or(k.c.text_faint);
+        k.c.text_strong = hex("#f4f6f9").unwrap_or(k.c.text_strong);
+        k.c.text_base = hex("#dee2ea").unwrap_or(k.c.text_base);
+        k.c.text_muted = hex("#bac1cf").unwrap_or(k.c.text_muted);
+        k.c.text_faint = hex("#a2aab9").unwrap_or(k.c.text_faint);
         k.c.text_accent = link;
-        k.c.icon_muted = hex("#a8a8b6").unwrap_or(k.c.icon_muted);
+        k.c.icon_muted = hex("#aeb6c5").unwrap_or(k.c.icon_muted);
         k.c.icon_accent = link;
         k.c.bg_accent = accent;
 
@@ -1039,7 +1038,7 @@ fn build_t3_palette(dark: bool) -> Kit {
         k.c.danger.fg = hex("#f87171").unwrap_or(k.c.danger.fg);
         k.c.info.fg = link;
 
-        // Markdown link & inline code roles matching Electron (`--info-foreground: #51a2ff`, neutral code ink).
+        // Markdown link & inline code roles calibrated for Graphite (`#6cb4ff` links, neutral code ink).
         k.roles.link = Some(link);
         k.roles.code = Some(k.c.text_base);
         k
@@ -2186,7 +2185,7 @@ pub fn destructive_fill(k: &Kit) -> Color {
 }
 
 pub fn selection_fill(k: &Kit) -> Color {
-    k.c.bg_accent.alpha(if is_dark(k) { 0.16 } else { 0.10 })
+    k.c.bg_accent.alpha(if is_dark(k) { 0.18 } else { 0.10 })
 }
 
 /// Neutral structural selection fill for secondary navigation rails, palette scopes, and picker
