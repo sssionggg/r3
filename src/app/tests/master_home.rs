@@ -13670,7 +13670,11 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
     assert!(shows(&rt, "master-row/env-home/t-ready"));
     assert!(shows(&rt, "master-row/env-home/t-live"));
     assert!((info(&rt, "master-row-hit/env-home/t-live").rect[3] - 56.0).abs() < 0.5);
-    assert!(shows_text(&rt, "Running cargo test popovers"));
+    assert!(shows_text(&rt, "Running cargo"));
+    assert!(
+        !shows_text(&rt, "cargo test popovers"),
+        "Hub running row must summarize commands instead of showing exact command invocations"
+    );
     let targets = rt.state.master_triage_targets();
     let order: Vec<&str> = targets.iter().map(|(_, t, _)| t.as_str()).collect();
     assert_eq!(order, vec!["t-read", "t-ready", "t-conflict", "t-live"]);
@@ -13706,7 +13710,7 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
     });
     settle_frames(&mut rt, 2);
     assert!(
-        !shows_text(&rt, "Running cargo test popovers"),
+        !shows_text(&rt, "Running cargo"),
         "completed assistant message must stop running-step scan from leaking older commands"
     );
 
@@ -13728,4 +13732,150 @@ fn hub_option_b_hybrid_deck_sticky_toolbar_compact_read_and_live_steps() {
     assert!((info(&rt, "master-row-hit/env-home/t-read").rect[3] - 56.0).abs() < 0.5);
     assert!(shows_text(&rt, "Release build succeeded on latest origin/main."));
     assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_running_rows_summarize_commands_instead_of_showing_raw_shell_syntax() {
+    use crate::protocol::{
+        CommandExecutionItem, PendingBackgroundTaskSummary, TimelineItem, ToolActivityKind,
+        epoch_ms_now, iso8601_utc_from_epoch_ms,
+    };
+
+    let (mut state, _rx) = live();
+    let now_ms = epoch_ms_now();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+    state.pull_requests.clear();
+    state.timelines.clear();
+    state.master_feed.entries.clear();
+    state.projects.push(ProjectShell {
+        id: "proj-r3".to_owned(),
+        title: "r3".to_owned(),
+        workspace_root: "/tmp/r3".to_owned(),
+        ..Default::default()
+    });
+
+    // 1. Background command task whose `description` is a long raw shell pipeline (no timeline).
+    let mut t_bg_clippy = test_thread("t-bg-clippy", "proj-r3", "Dark mode mocks");
+    t_bg_clippy.status = "running".to_owned();
+    t_bg_clippy.active_run_id = Some("run-1".into());
+    t_bg_clippy.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 60_000).into());
+    t_bg_clippy.pending_background_tasks.push(PendingBackgroundTaskSummary {
+        task_id: "cmd-bg-1".to_owned(),
+        kind: "command".to_owned(),
+        description: Some(
+            "cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --release -- -D warnings && RUNE_VERIFY_MEMO=panic cargo test --locked".to_owned(),
+        ),
+        ..Default::default()
+    });
+
+    // 2. Background command task whose `description` starts with `set -euo pipefail`.
+    let mut t_bg_strict = test_thread("t-bg-strict", "proj-r3", "Pull main and rebuild");
+    t_bg_strict.status = "running".to_owned();
+    t_bg_strict.active_run_id = Some("run-2".into());
+    t_bg_strict.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
+    t_bg_strict.pending_background_tasks.push(PendingBackgroundTaskSummary {
+        task_id: "cmd-bg-2".to_owned(),
+        kind: "command".to_owned(),
+        description: Some("set -euo pipefail\ngit pull origin main\ncargo build --release".to_owned()),
+        ..Default::default()
+    });
+
+    // 3. Background command task with only `set -euo pipefail` (no program yet).
+    let mut t_bg_bare = test_thread("t-bg-bare", "proj-r3", "Strict shell prelude");
+    t_bg_bare.status = "running".to_owned();
+    t_bg_bare.active_run_id = Some("run-3".into());
+    t_bg_bare.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 120_000).into());
+    t_bg_bare.pending_background_tasks.push(PendingBackgroundTaskSummary {
+        task_id: "cmd-bg-3".to_owned(),
+        kind: "command".to_owned(),
+        description: Some("set -euo pipefail".to_owned()),
+        ..Default::default()
+    });
+
+    // 4. Completed command followed by active reasoning must show thinking hint, not raw command.
+    let mut t_reasoning = test_thread("t-reasoning", "proj-r3", "Verify release output");
+    t_reasoning.status = "running".to_owned();
+    t_reasoning.active_run_id = Some("run-4".into());
+    t_reasoning.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 90_000).into());
+    state.timelines.insert(
+        "t-reasoning".to_owned(),
+        vec![
+            TimelineItem::CommandExecution(Box::new(CommandExecutionItem {
+                id: "cmd-done".to_owned(),
+                title: None,
+                command: "set -euo pipefail\ncargo test --locked".to_owned(),
+                description: None,
+                output: None,
+                output_from: None,
+                exit_code: Some(0),
+                running: false,
+                started_at: None,
+                updated_at: None,
+            })),
+            TimelineItem::Reasoning {
+                id: "r-1".to_owned(),
+                text: "**Checking test summary**\nAll checks passed so far.".to_owned(),
+                streaming: true,
+                started_at: None,
+                updated_at: None,
+            },
+        ],
+    );
+
+    // 5. Command tool call with genuine human title and raw command detail must keep only title.
+    let mut t_human = test_thread("t-human", "proj-r3", "Run checks");
+    t_human.status = "running".to_owned();
+    t_human.active_run_id = Some("run-5".into());
+    t_human.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+    state.timelines.insert(
+        "t-human".to_owned(),
+        vec![TimelineItem::ToolCall {
+            id: "tc-cmd".to_owned(),
+            kind: ToolActivityKind::Command,
+            title: "Unit test execution".to_owned(),
+            detail: Some("RUNE_VERIFY_MEMO=panic cargo test --locked".to_owned()),
+            viewed_image_path: None,
+            running: true,
+            started_at: None,
+            updated_at: None,
+        }],
+    );
+
+    // 6. PR watch monitor background task keeps its natural human description.
+    let mut t_watch = test_thread("t-watch", "proj-r3", "Watch PR checks");
+    t_watch.status = "running".to_owned();
+    t_watch.active_run_id = Some("run-6".into());
+    t_watch.activity_run_started_at = Some(iso8601_utc_from_epoch_ms(now_ms - 20_000).into());
+    t_watch.pending_background_tasks.push(PendingBackgroundTaskSummary {
+        task_id: "pull-request-watch:github.com/acme/r3#4104".to_owned(),
+        kind: "monitor".to_owned(),
+        description: Some("Watching pull request #4104".to_owned()),
+        ..Default::default()
+    });
+
+    state.threads.extend([
+        t_bg_clippy,
+        t_bg_strict,
+        t_bg_bare,
+        t_reasoning,
+        t_human,
+        t_watch,
+    ]);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let rt = sized(state, 1440.0, 900.0);
+    assert!(rt.duplicate_keys().is_empty());
+
+    assert!(shows_text(&rt, "Running cargo"));
+    assert!(shows_text(&rt, "Running git"));
+    assert!(shows_text(&rt, "Running command"));
+    assert!(shows_text(&rt, "Checking test summary"));
+    assert!(shows_text(&rt, "Unit test execution"));
+    assert!(shows_text(&rt, "Watching pull request #4104"));
+
+    assert!(!shows_text(&rt, "set -euo pipefail"));
+    assert!(!shows_text(&rt, "cargo clippy --locked"));
+    assert!(!shows_text(&rt, "RUNE_VERIFY_MEMO=panic"));
 }

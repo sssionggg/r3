@@ -3346,14 +3346,13 @@ pub(super) fn render_live_preview_row(
                 &cmd.output_from,
                 &cmd.running,
             );
-            let label = title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(crate::protocol::collapse_single_line)
-                .unwrap_or_else(|| {
-                    let first = command.split_whitespace().next().unwrap_or("command");
-                    format!("Running {first}")
-                });
+            let label = crate::protocol::summarize_command_activity(
+                cmd.description.as_deref(),
+                title.as_deref(),
+                command,
+                *running,
+                "command",
+            );
             let line =
                 live_activity_row(format!("live/{id}"), &ICON_TERMINAL, label.clone(), *running, k);
             if output.is_none() && output_from.is_none() {
