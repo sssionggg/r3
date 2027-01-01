@@ -13,7 +13,8 @@ use crate::protocol::{
     AgentToolsList, ArchivedShellSnapshot, AuthAccessSnapshot, AuthClientSession, AuthPairingLink,
     BrowserNews, BrowserTab, BrowserTabList, CommandOutputFrame, DatabaseStorageStatus, DiffScope,
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GitActionEnd,
-    GuestShareListResult, GuestShareResult, HostPressure, IssueDetail, IssueLinkedThreadsResult,
+    GuestShareListResult, GuestShareResult, HostPressure, HostResourcesSnapshot, IssueDetail,
+    IssueLinkedThreadsResult,
     IssueListResult, LocalSite,
     MergeOutcome, OlderSettledThreadsPage, PeerLinkSummary, ProjectCloneStartResult,
     ProjectCreateNewResult, ProjectEntriesResult, ProjectFileReadResult,
@@ -2090,6 +2091,12 @@ pub(super) fn handle_rpc_success(
                 .map_err(|err| format!("Invalid Wrapped history: {err}"));
             sink.emit(ClientEvent::WrappedHistoryLoaded(result));
         }
+        PendingRpc::HostResources => {
+            let snapshot = serde_json::from_value::<HostResourcesSnapshot>(val)
+                .ok()
+                .map(Box::new);
+            sink.emit(ClientEvent::HostResourcesLoaded(snapshot));
+        }
         PendingRpc::SaveScheduledTask => {
             sink.emit(ClientEvent::ScheduledTaskSaved(Ok(())));
         }
@@ -2431,20 +2438,27 @@ fn handle_server_config_stream_item(session: &mut Session, mut val: Value, sink:
             session.config_received_initial = true;
             save_cached_server_config(&session.environment_id, &expanded);
             emit_server_config_snapshot(session, &expanded, is_initial, sink);
-            session.wire_config_json = Some(expanded);
+            let mut cached = expanded;
+            if let Some(obj) = cached.as_object_mut() {
+                obj.remove("lastEventLoopStall");
+            }
+            session.wire_config_json = Some(cached);
         }
         "snapshotUnchanged" => {
             let rebuilt = session
                 .wire_config_json
                 .as_ref()
                 .and_then(|cached| expand_snapshot_unchanged_config_json(cached, &val));
-            let Some(expanded) = rebuilt else {
+            let Some(mut expanded) = rebuilt else {
                 fallback_full_config_sub(session);
                 return;
             };
             let is_initial = !session.config_received_initial;
             session.config_received_initial = true;
             emit_server_config_snapshot(session, &expanded, is_initial, sink);
+            if let Some(obj) = expanded.as_object_mut() {
+                obj.remove("lastEventLoopStall");
+            }
             session.wire_config_json = Some(expanded);
         }
         "providerStatuses" => {
@@ -2536,7 +2550,7 @@ fn handle_server_config_stream_item(session: &mut Session, mut val: Value, sink:
             if let Some(payload) = val.as_object_mut().and_then(|o| o.remove("payload"))
                 && let Ok(pressure) = serde_json::from_value::<HostPressure>(payload)
             {
-                sink.emit(ClientEvent::HostPressureUpdated(pressure));
+                sink.emit(ClientEvent::HostPressureUpdated(Box::new(pressure)));
             }
         }
         _ => {}

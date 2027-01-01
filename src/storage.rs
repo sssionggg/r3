@@ -15,8 +15,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{
-    CachedThreadPage, IssueEntry, ModelSelection, ProjectShell, PullRequestEntry, ThreadChange,
-    ThreadPlace, ThreadProgress, ThreadShell, strip_transient_server_config_fields,
+    CachedThreadPage, HostPressureDismissal, IssueEntry, ModelSelection, ProjectShell,
+    PullRequestEntry, ThreadChange, ThreadPlace, ThreadProgress, ThreadShell,
+    strip_transient_server_config_fields,
 };
 use crate::t3_connect::{DpopKeyPair, PersistedCloudAccount, RelayEnvironmentRecord};
 
@@ -578,6 +579,9 @@ pub struct PersistedState {
     /// The keys are source names in lowercase.
     #[serde(default, deserialize_with = "known_entries")]
     pub hub_source_routes: Vec<HubSourceRoute>,
+    /// Dismissed host overload / resource pressure warnings (episode or timed hides).
+    #[serde(default, deserialize_with = "known_entries")]
+    pub host_pressure_dismissals: Vec<HostPressureDismissal>,
 }
 
 /// The user's own rule for one source of custom Hub events.
@@ -662,6 +666,7 @@ impl Default for PersistedState {
             github_setup_banner_hidden: false,
             github_onboarding_task_ids: HashMap::new(),
             hub_source_routes: Vec::new(),
+            host_pressure_dismissals: Vec::new(),
         }
     }
 }
@@ -1920,6 +1925,12 @@ mod tests {
             hub_source_routes: vec![HubSourceRoute {
                 source: "github".to_owned(),
                 route: crate::hub_events::HubRoute::Off,
+            }],
+            host_pressure_dismissals: vec![HostPressureDismissal {
+                environment_id: "env-1".to_owned(),
+                kind: crate::protocol::HostPressureKind::Cpu,
+                since: Some(1_000),
+                until: None,
             }],
             saved_environments: vec![SavedEnvironment {
                 id: "env-1".to_owned(),

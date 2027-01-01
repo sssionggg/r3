@@ -2104,6 +2104,12 @@ pub(super) fn sidebar_memo_version_with_data(
     is_dark(k).hash(&mut h);
     width.to_bits().hash(&mut h);
     s.connection.is_live().hash(&mut h);
+    if let Some(hp) = s.host_pressure.as_ref() {
+        1u8.hash(&mut h);
+        hp.hash_for_memo(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     s.can("orchestration:operate").hash(&mut h);
     s.can_organize_threads().hash(&mut h);
     s.search.hash(&mut h);

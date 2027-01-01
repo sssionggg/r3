@@ -23,8 +23,10 @@ use crate::composer_md;
 use crate::custom;
 use crate::local_server::DiscoveredLocalServer;
 use crate::protocol::{
-    BranchCommit, BranchCommits, BrowserTabList, ChatAttachmentSummary, CommandLog, CommandOutputFrame, HostSetup, LocalSite, ModelSelection, PageNews,
-    PendingBackgroundTaskSummary,
+    BranchCommit, BranchCommits, BrowserTabList, ChatAttachmentSummary, CommandLog, CommandOutputFrame,
+    HostDiskSnapshot, HostFreezeNotice, HostPressure, HostPressureAgent, HostPressureSevereSince,
+    HostResourcesSnapshot, HostSetup, LocalSite, MacOsMemoryState, ModelSelection, PageNews,
+    PeerLinkSummary, PendingBackgroundTaskSummary,
     PendingRuntimeRequestSummary, ProjectShell, PullRequestActivity, PullRequestActor, PullRequestCheck,
     PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestDiffResult,
     PullRequestEntry, PullRequestLabel, QueuedRunItem, ReviewVerdict, RunStop, RunStopChange, ServerProviderAuth, TerminalListNews, TerminalSummary, ThreadGroup, ThreadLineage, ThreadPullRequestLink,
@@ -1957,6 +1959,146 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("command-output", setup_command_output),
     ("run-stop", setup_run_stop),
+    ("host-overload", |s| {
+        preview_workspace(s, true);
+        s.environment.environment_id = "env-studio".to_owned();
+        s.environment.label = "Mac Studio".to_owned();
+        s.environment.capabilities.host_pressure = Some(true);
+        s.environment.capabilities.thread_force_stop = Some(true);
+        s.environment.capabilities.thread_handoff_blocked = Some(true);
+        s.environment.capabilities.peer_links = Some(true);
+        s.peer_links = vec![PeerLinkSummary {
+            environment_id: "env-linux".to_owned(),
+            label: "Linux Box".to_owned(),
+            ..Default::default()
+        }];
+        s.active_tab = WorkspaceTab::Chat;
+        s.close_right_panel();
+        s.thread_workspace_card_open = true;
+        s.select_thread("thr-rune-port".to_owned());
+        if let Some(thr) = s.thread_by_id_mut("thr-rune-port") {
+            thr.status = "idle".to_owned();
+            thr.active_run_id = None;
+            thr.pending_background_tasks.clear();
+            thr.handoff_blocked = Some(false);
+        }
+        s.host_pressure = Some(HostPressure {
+            memory: "elevated".to_owned(),
+            cpu: "severe".to_owned(),
+            io: "severe".to_owned(),
+            disk: "none".to_owned(),
+            disk_free_bytes: Some(40_802_189_312),
+            heaviest_agents: vec![
+                HostPressureAgent {
+                    thread_id: Some("thr-rune-port".to_owned()),
+                    agent: "claude".to_owned(),
+                    memory_bytes: 6_442_450_944,
+                    cpu_cores: Some(3.5),
+                },
+                HostPressureAgent {
+                    thread_id: None,
+                    agent: "codex".to_owned(),
+                    memory_bytes: 3_758_096_384,
+                    cpu_cores: Some(1.5),
+                },
+            ],
+            mac_os_memory: MacOsMemoryState::Absent,
+            severe_since: Some(HostPressureSevereSince {
+                cpu: Some(1_000),
+                io: Some(2_000),
+                ..Default::default()
+            }),
+        });
+        s.host_resources.record_loaded(Some(HostResourcesSnapshot {
+            sampled_at: 1000,
+            cpu_utilization: Some(0.94),
+            cpu_count: 10,
+            available_memory_bytes: 3_865_470_566,
+            total_memory_bytes: 34_359_738_368,
+            disk_free_bytes: Some(40_802_189_312),
+            disk_total_bytes: Some(536_870_912_000),
+            disks: Some(vec![HostDiskSnapshot {
+                mount: "/".to_owned(),
+                label: Some("Macintosh HD".to_owned()),
+                free_bytes: 40_802_189_312,
+                total_bytes: 536_870_912_000,
+                is_t3_storage: Some(true),
+                is_wsl_drive: None,
+            }]),
+        }));
+        s.host_pressure_popover_open = true;
+    }),
+    ("host-overload-freeze", |s| {
+        preview_servers(s, true);
+        s.environment.environment_id = "env-studio".to_owned();
+        s.environment.label = "Mac Studio".to_owned();
+        s.environment.capabilities.host_pressure = Some(true);
+        s.environment.capabilities.thread_force_stop = Some(true);
+        s.active_tab = WorkspaceTab::Chat;
+        s.close_right_panel();
+        s.thread_workspace_card_open = true;
+        s.select_thread("thr-rune-port".to_owned());
+        s.host_pressure = Some(HostPressure {
+            memory: "elevated".to_owned(),
+            cpu: "severe".to_owned(),
+            io: "severe".to_owned(),
+            disk: "none".to_owned(),
+            disk_free_bytes: Some(40_802_189_312),
+            heaviest_agents: vec![HostPressureAgent {
+                thread_id: Some("thr-rune-port".to_owned()),
+                agent: "claude".to_owned(),
+                memory_bytes: 6_442_450_944,
+                cpu_cores: Some(3.5),
+            }],
+            mac_os_memory: MacOsMemoryState::Absent,
+            severe_since: Some(HostPressureSevereSince {
+                cpu: Some(1_000),
+                io: Some(2_000),
+                ..Default::default()
+            }),
+        });
+        if let Some(build) = s.other_servers.list_mut().iter_mut().find(|o| o.id == "env-build") {
+            build.live.host_pressure = Some(HostPressure {
+                memory: "severe".to_owned(),
+                cpu: "none".to_owned(),
+                io: "none".to_owned(),
+                disk: "none".to_owned(),
+                disk_free_bytes: None,
+                heaviest_agents: vec![HostPressureAgent {
+                    thread_id: Some("far-runs".to_owned()),
+                    agent: "codex".to_owned(),
+                    memory_bytes: 12_884_901_888,
+                    cpu_cores: Some(1.0),
+                }],
+                mac_os_memory: MacOsMemoryState::Absent,
+                severe_since: Some(HostPressureSevereSince {
+                    memory: Some(1_000),
+                    ..Default::default()
+                }),
+            });
+        }
+        s.host_resources.record_loaded(Some(HostResourcesSnapshot {
+            sampled_at: 1000,
+            cpu_utilization: Some(0.94),
+            cpu_count: 10,
+            available_memory_bytes: 3_865_470_566,
+            total_memory_bytes: 34_359_738_368,
+            disk_free_bytes: Some(40_802_189_312),
+            disk_total_bytes: Some(536_870_912_000),
+            disks: Some(vec![HostDiskSnapshot {
+                mount: "/".to_owned(),
+                label: Some("Macintosh HD".to_owned()),
+                free_bytes: 40_802_189_312,
+                total_bytes: 536_870_912_000,
+                is_t3_storage: Some(true),
+                is_wsl_drive: None,
+            }]),
+        }));
+        s.host_freeze_toast = Some(HostFreezeNotice {
+            title: "Mac Studio froze for 6s".to_owned(),
+            description: "Its CPU is overloaded (load 19 on 8 cores).".to_owned(),
+        });
+    }),
     ("electron-parity-chat", setup_electron_parity_chat),
     ("activity-expanded", |s| {
         setup_electron_parity_chat(s);

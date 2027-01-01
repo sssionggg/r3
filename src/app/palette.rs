@@ -373,6 +373,7 @@ impl AppState {
         }
         self.model_picker_open = false;
         self.usage_bar.popover_open = false;
+        self.host_pressure_popover_open = false;
         if modal != ActiveModal::None {
             // The dialog has the keyboard now, and nothing hands it back while it is open.
             self.composer.focused = false;
@@ -505,6 +506,7 @@ impl AppState {
         self.thread_handoff_dialog = None;
         self.model_picker_open = false;
         self.usage_bar.popover_open = false;
+        self.host_pressure_popover_open = false;
         self.model_picker_permissions_open = false;
         self.composer_stash_menu_open = false;
         self.project_scope_menu_open = false;
@@ -2078,6 +2080,10 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.request_focus_composer();
             }
             s.apply_pending_layout_effects(tx);
+            return true;
+        }
+        if s.host_pressure_popover_open {
+            s.close_host_pressure_popover();
             return true;
         }
         if s.usage_bar.popover_open {

@@ -11,6 +11,7 @@ mod customize;
 mod drafts_kept;
 mod guards;
 mod harness;
+mod host_pressure;
 mod integrity;
 mod item_details;
 mod master_home;
@@ -5516,6 +5517,7 @@ fn protocol_perf_and_electron_features_3_and_4_parity() {
         disk: "none".to_owned(),
         disk_free_bytes: None,
         heaviest_agents: Vec::new(),
+        mac_os_memory: Default::default(),
         severe_since: None,
     });
     state.connect_tab = ConnectModalTab::Ssh;

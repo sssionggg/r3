@@ -195,6 +195,7 @@ pub struct EnvironmentSessionData {
     pub wrapped_loading: bool,
     pub wrapped_error: Option<String>,
     pub host_pressure: Option<HostPressure>,
+    pub host_resources: super::HostResourcesState,
     pub server_clock_offset_ms: Option<i64>,
     pub available_editors: Vec<String>,
     pub preferred_editor: Option<String>,
@@ -392,6 +393,7 @@ impl Default for EnvironmentSessionData {
             wrapped_loading: false,
             wrapped_error: None,
             host_pressure: None,
+            host_resources: super::HostResourcesState::default(),
             server_clock_offset_ms: None,
             available_editors: Vec::new(),
             preferred_editor: None,
@@ -1098,6 +1100,7 @@ impl AppState {
         live.wrapped_loading = std::mem::take(&mut self.wrapped_loading);
         live.wrapped_error = self.wrapped_error.take();
         live.host_pressure = self.host_pressure.take();
+        live.host_resources = std::mem::take(&mut self.host_resources);
         live.server_clock_offset_ms = self.server_clock_offset_ms.take();
         live.available_editors = std::mem::take(&mut self.available_editors);
         live.preferred_editor = self.preferred_editor.take();
@@ -1358,6 +1361,7 @@ impl AppState {
         self.wrapped_loading = live.wrapped_loading;
         self.wrapped_error = live.wrapped_error;
         self.host_pressure = live.host_pressure;
+        self.host_resources = live.host_resources;
         self.server_clock_offset_ms = live.server_clock_offset_ms;
         self.available_editors = live.available_editors;
         self.preferred_editor = live.preferred_editor;

@@ -4859,6 +4859,15 @@ pub(super) fn worker_loop(
                         &sink,
                     );
                 }
+                ClientCommand::GetHostResources => {
+                    request(
+                        session.as_mut(),
+                        ("hostres", "server.getHostResources"),
+                        json!({}),
+                        PendingRpc::HostResources,
+                        &sink,
+                    );
+                }
                 ClientCommand::OpenInEditor { cwd, editor } => {
                     let label = crate::protocol::editor_display_label(&editor).to_owned();
                     call_session_rpc(

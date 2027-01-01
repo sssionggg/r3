@@ -84,6 +84,13 @@ fn version(s: &AppState, it: &ThreadElsewhere<'_>, now_secs: i64, k: &Kit) -> u6
         .map(|b| (b.state.as_str(), b.text.as_str(), b.primary.number))
         .hash(&mut h);
     hash_child_ask(it.ask, &mut h);
+    if let Some((ref agent, ranking)) =
+        s.thread_host_pressure_culprit(Some(&it.server.id), &it.thread.id)
+    {
+        (1u8, ranking, agent.memory_bytes, agent.cpu_cores.map(f64::to_bits)).hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -226,7 +233,13 @@ pub(super) fn elsewhere_card(
                     .font(if stands_out { k.ty.ui_medium } else { k.ty.ui })
                     .color(if live { c.text_base.alpha(0.92) } else { c.text_muted })
                     .truncate(),
-            );
+            )
+            .children(crate::ui::host_pressure::thread_culprit_icon(
+                s,
+                Some(&it.server.id),
+                &thread.id,
+                k,
+            ));
         let badge = s
             .resolved_thread_pr_badge(Some(&it.server.id), thread)
             .map(|badge| {
@@ -366,6 +379,12 @@ pub(super) fn elsewhere_slim_row(
                     .color(c.text_muted)
                     .truncate(),
             )
+            .children(crate::ui::host_pressure::thread_culprit_icon(
+                s,
+                Some(&it.server.id),
+                &it.thread.id,
+                k,
+            ))
             .child(icon(&ICON_MONITOR, 11.0).color(c.text_faint).key("card-env-icon"))
             .child(
                 text(place_name(it.server))

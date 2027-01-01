@@ -7,6 +7,7 @@ mod citations;
 mod diff_scope;
 mod format;
 mod git_action;
+mod host_pressure;
 mod item_detail;
 mod line_notes;
 mod provider_health;
@@ -27,6 +28,7 @@ pub use citations::*;
 pub use diff_scope::*;
 pub use format::*;
 pub use git_action::*;
+pub use host_pressure::*;
 pub use item_detail::*;
 pub use line_notes::*;
 pub use provider_health::*;
@@ -186,73 +188,6 @@ pub struct ServerDirectEndpoint {
     pub kind: String,
     #[serde(default)]
     pub http_base_url: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct HostPressureAgent {
-    #[serde(default)]
-    pub thread_id: Option<String>,
-    #[serde(default)]
-    pub agent: String,
-    #[serde(default)]
-    pub memory_bytes: u64,
-    #[serde(default)]
-    pub cpu_cores: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct HostPressureSevereSince {
-    #[serde(default)]
-    pub memory: Option<u64>,
-    #[serde(default)]
-    pub disk: Option<u64>,
-    #[serde(default)]
-    pub cpu: Option<u64>,
-    #[serde(default)]
-    pub io: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct HostPressure {
-    #[serde(default)]
-    pub memory: String,
-    #[serde(default)]
-    pub cpu: String,
-    #[serde(default)]
-    pub io: String,
-    #[serde(default)]
-    pub disk: String,
-    #[serde(default)]
-    pub disk_free_bytes: Option<u64>,
-    #[serde(default)]
-    pub heaviest_agents: Vec<HostPressureAgent>,
-    #[serde(default)]
-    pub severe_since: Option<HostPressureSevereSince>,
-}
-
-impl HostPressure {
-    pub fn worst_level(&self) -> &str {
-        let levels = [
-            self.memory.as_str(),
-            self.cpu.as_str(),
-            self.io.as_str(),
-            self.disk.as_str(),
-        ];
-        if levels.contains(&"severe") {
-            "severe"
-        } else if levels.contains(&"elevated") {
-            "elevated"
-        } else {
-            "none"
-        }
-    }
-
-    pub fn is_elevated_or_severe(&self) -> bool {
-        self.worst_level() != "none"
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -1269,6 +1204,8 @@ pub struct ServerConfigSnapshot {
     pub shell_thread_families: Option<bool>,
     #[serde(default)]
     pub shell_older_settled: Option<bool>,
+    #[serde(default)]
+    pub last_event_loop_stall: Option<ServerEventLoopStall>,
     #[serde(default)]
     pub settings: Value,
 }

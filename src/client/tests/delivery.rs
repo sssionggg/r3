@@ -59,6 +59,7 @@ const USER_RPC_SUFFIXES: &[&str] = &[
     "scheduledTasks.getWebhookDelivery",
     "orchestration.subscribePromptSuggestion",
     "server.getWrappedHistory",
+    "server.getHostResources",
     "getUsageSummary",
     "getTurnItem",
     "forceStopThread",
@@ -1592,6 +1593,22 @@ fn tier3_upstream_rpcs_round_trip() {
             "tasks": [],
             "spend": { "since": 1796083200000u64, "items": [{ "t": 0, "m": 0, "usd": 3.5 }] }
         })),
+        "server.getHostResources" => Answer::Succeed(json!({
+            "sampledAt": 1796083265000u64,
+            "cpuUtilization": 0.62,
+            "cpuCount": 12,
+            "availableMemoryBytes": 8_589_934_592u64,
+            "totalMemoryBytes": 34_359_738_368u64,
+            "diskFreeBytes": 53_687_091_200u64,
+            "diskTotalBytes": 536_870_912_000u64,
+            "disks": [{
+                "mount": "/",
+                "label": "Macintosh HD",
+                "freeBytes": 53_687_091_200u64,
+                "totalBytes": 536_870_912_000u64,
+                "isT3Storage": true
+            }]
+        })),
         other => panic!("unexpected RPC {other}"),
     });
 
@@ -1694,6 +1711,16 @@ fn tier3_upstream_rpcs_round_trip() {
         _ => None,
     });
     assert_eq!(wrapped_prompts, 1);
+
+    // 5. Live host resources (`server.getHostResources`)
+    client.send(ClientCommand::GetHostResources);
+    let resources = client.wait(|ev| match ev {
+        ClientEvent::HostResourcesLoaded(Some(snap)) => Some((**snap).clone()),
+        _ => None,
+    });
+    assert_eq!(resources.cpu_count, 12);
+    assert_eq!(resources.cpu_utilization, Some(0.62));
+    assert_eq!(resources.disks.as_ref().map(Vec::len), Some(1));
 }
 
 #[test]

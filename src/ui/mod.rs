@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod diff_view;
 pub mod environments_map;
 pub mod files_view;
+pub mod host_pressure;
 pub mod inspector;
 pub(crate) mod issue_view;
 pub(crate) mod line_notes;
@@ -270,7 +271,12 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
                 Placement::Bottom,
             ))
         });
-        return bar.trailing(trailing_group).trailing(server).build(k);
+        let bar = bar.trailing(trailing_group);
+        let bar = match host_pressure::toolbar_warning_button(s, k) {
+            Some(warning) => bar.trailing(warning),
+            None => bar,
+        };
+        return bar.trailing(server).build(k);
     }
 
     let active = s.active_thread();
@@ -729,10 +735,12 @@ fn build_toolbar(s: &AppState, width: f32, inset: f32, k: &Kit) -> El {
         }
     });
 
-    bar.leading(leading_group)
-        .trailing(trailing_group)
-        .trailing(server)
-        .build(k)
+    let bar = bar.leading(leading_group).trailing(trailing_group);
+    let bar = match host_pressure::toolbar_warning_button(s, k) {
+        Some(warning) => bar.trailing(warning),
+        None => bar,
+    };
+    bar.trailing(server).build(k)
 }
 
 fn mount_icon_tooltip(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -1206,6 +1214,41 @@ pub(crate) fn mount_floating_toasts(
                         .on_press(|s: &mut AppState| s.open_modal(ActiveModal::Connect))
                         .build(k)
                         .key("banner-offline-connect"),
+                ),
+        );
+    }
+
+    if let Some(freeze) = s.host_freeze_toast.as_ref() {
+        toasts.push(
+            floating_toast("banner-host-freeze", c.warning.border.alpha(0.75))
+                .w_full()
+                .gap(8.0)
+                .child(
+                    icon(&theme::ICON_ALERT_TRIANGLE, 14.0)
+                        .color(c.warning.fg)
+                        .shrink_by(0.0),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(message(freeze.title.clone()).wrap())
+                        .child(
+                            text(freeze.description.clone())
+                                .shrink()
+                                .min_w(0.0)
+                                .font(theme::meta_font(k))
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    theme::close_icon_btn(22.0, "Dismiss host freeze notice", k)
+                        .key("banner-host-freeze-dismiss")
+                        .tab_stop(k)
+                        .on_press(|s: &mut AppState| s.clear_host_freeze_toast()),
                 ),
         );
     }
@@ -1745,6 +1788,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let show_usage_pill = !rail::is_shown(s)
         && nav_labels
         && usage_bar::usage_pill_data(s, now_secs).is_some();
+    host_pressure::mount_host_pressure_popover(s, &solid, &mut layer);
     usage_bar::mount_usage_bar_popover(s, show_usage_pill, &solid, &mut layer);
     master_home::mount_working_popover(s, &solid, &mut layer);
     master_new_work::mount_master_new_work_popup(s, (win_w, win_h), top_chrome_h, &solid, &mut layer);

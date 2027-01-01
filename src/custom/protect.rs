@@ -110,6 +110,7 @@ const PROTECTED: &[(&str, &str)] = &[
     ("run-stop/*", ASKS),
     ("bg-work-stop/*", ASKS),
     ("handoff-*", ASKS),
+    ("host-pressure-*", "it reports a problem"),
     ("banner-*", "it reports a problem"),
     ("floating-toast-stack", "it reports problems"),
     ("quit-hold-overlay", ASKS),

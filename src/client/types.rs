@@ -16,7 +16,8 @@ use crate::protocol::{
     AuthSessionState, CachedThreadPage, ChatAttachmentSummary, CommandOutputFrame,
     EnvironmentDescriptor,
     FilesystemBrowseErrorInfo, FilesystemBrowseResult, ForceStopOutcome, GuestShareListEntry,
-    GuestShareResult, HostPressure, IssueDetail, IssueLinkedThread, IssueListResult, MergeOutcome,
+    GuestShareResult, HostPressure, HostResourcesSnapshot, IssueDetail, IssueLinkedThread,
+    IssueListResult, MergeOutcome,
     ModelSelection, PeerLinkSummary, ProjectCloneStartResult, ProjectContentMatch,
     ProjectCreateNewResult, ProjectEntry, ProjectShell, PromptSuggestion, ProviderAuthState,
     PullRequestActivity,
@@ -1202,6 +1203,7 @@ pub enum ClientCommand {
     },
     RefreshProviderLimits,
     LoadWrappedHistory,
+    GetHostResources,
     OpenInEditor {
         cwd: String,
         editor: String,
@@ -1323,7 +1325,8 @@ pub enum ClientEvent {
         snapshot: Option<Box<ServerProviderWorkspaceSnapshot>>,
         failed: bool,
     },
-    HostPressureUpdated(HostPressure),
+    HostPressureUpdated(Box<HostPressure>),
+    HostResourcesLoaded(Option<Box<HostResourcesSnapshot>>),
     ServerClockOffsetUpdated(i64),
     IdleThreadSnapshotCached {
         environment_id: String,

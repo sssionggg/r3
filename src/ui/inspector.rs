@@ -981,6 +981,9 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
             if hp.cpu != "none" && !hp.cpu.is_empty() {
                 details.push(format!("CPU {}", hp.cpu));
             }
+            if hp.io != "none" && !hp.io.is_empty() {
+                details.push(format!("I/O {}", hp.io));
+            }
             if hp.disk != "none" && !hp.disk.is_empty() {
                 details.push(format!("disk {}", hp.disk));
             }
@@ -989,6 +992,9 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
             details.push(count_label(hp.heaviest_agents.len(), "busy agent", "busy agents"));
         }
         env_card = env_card.child(kv_row("Load", details.join(" · "), false, k));
+    }
+    if let Some(load) = crate::ui::host_pressure::machine_load_rows(s, "inspector", k) {
+        env_card = env_card.child(col().w_full().pt(4.0).child(load));
     }
     env_card = env_card.child(
         row()

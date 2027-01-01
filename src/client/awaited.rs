@@ -30,6 +30,7 @@ impl PendingRpc {
                 | Self::StatusBarUsage
                 | Self::ProviderLimits
                 | Self::WrappedHistory
+                | Self::HostResources
                 | Self::GetTurnItem { .. }
                 | Self::PeerLinks
                 | Self::ListGuestShares
@@ -207,6 +208,7 @@ impl PendingRpc {
             Self::WrappedHistory => {
                 ClientEvent::WrappedHistoryLoaded(Err(could_not_load("Year in review")))
             }
+            Self::HostResources => ClientEvent::HostResourcesLoaded(None),
             Self::SaveScheduledTask => ClientEvent::ScheduledTaskSaved(Err(failure.say(
                 "The task couldn’t be saved.",
                 "the task wasn’t saved",
