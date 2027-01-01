@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -715,12 +716,14 @@ pub fn default_events_file() -> Option<PathBuf> {
     app_file_path(HUB_EVENTS_FILE)
 }
 
-fn now_epoch_ms() -> i64 {
+fn now_epoch_ms_and_sub_ms_ns() -> (u128, u32) {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .map(|d| (d.as_millis(), d.subsec_nanos() % 1_000_000))
+        .unwrap_or((0, 0))
 }
+
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically writes one spool file into `inbox_dir` for the running (or next) `r3` instance.
 pub fn enqueue_to_inbox(inbox_dir: &Path, inputs: &[CustomEventInput]) -> Result<PathBuf, String> {
@@ -735,8 +738,11 @@ pub fn enqueue_to_inbox(inbox_dir: &Path, inputs: &[CustomEventInput]) -> Result
     for input in inputs {
         validate_input(input)?;
     }
-    let ts = now_epoch_ms().max(0);
-    let file_name = format!("{ts:016}-{}.json", Uuid::new_v4());
+    let (ts_ms, sub_ms_ns) = now_epoch_ms_and_sub_ms_ns();
+    let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    // Keep the 16-digit epoch-ms prefix for compatibility with existing spool files, and add
+    // sub-millisecond nanoseconds + a monotonic counter so rapid back-to-back pushes drain FIFO.
+    let file_name = format!("{ts_ms:016}-{sub_ms_ns:06}-{seq:08}-{}.json", Uuid::new_v4());
     let target = inbox_dir.join(file_name);
     let bytes = serde_json::to_vec(inputs).map_err(|e| format!("failed to encode events: {e}"))?;
     write_private_atomic(&target, &bytes)
@@ -1418,6 +1424,21 @@ Found 2 PR updates:
         assert_eq!(drained[3].action, CustomEventAction::Resolve);
         assert_eq!(drained[4].action, CustomEventAction::Dismiss);
         assert!(drain_inbox(&inbox).is_empty(), "spool drained cleanly");
+
+        // Rapid same-millisecond enqueues must preserve strict FIFO order when drained.
+        for i in 0..20 {
+            let ev = CustomEventInput {
+                title: Some(format!("Rapid {i}")),
+                ..Default::default()
+            };
+            enqueue_to_inbox(&inbox, &[ev]).expect("rapid enqueue");
+        }
+        let rapid: Vec<String> = drain_inbox(&inbox)
+            .into_iter()
+            .filter_map(|e| e.title)
+            .collect();
+        let expected: Vec<String> = (0..20).map(|i| format!("Rapid {i}")).collect();
+        assert_eq!(rapid, expected, "same-millisecond spool writes must drain in FIFO order");
 
         let _ = fs::remove_dir_all(&dir);
     }
