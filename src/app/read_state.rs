@@ -165,6 +165,8 @@ impl AppState {
     }
 
     fn see_thread_at(&mut self, thread_id: &str, opened: bool, min_seen_ms: Option<i64>) {
+        let env_id = self.environment.environment_id.clone();
+        self.preserve_hub_thread_before_visit(&env_id, thread_id);
         let removed_unseen = self.thread_completed_unseen.remove(thread_id);
         let now_wall = crate::protocol::epoch_ms_now();
         let row = self.thread_by_id(thread_id);
@@ -287,6 +289,8 @@ impl AppState {
             self.persisted.thread_last_visited_at.remove(thread_id);
             self.save_persisted();
         }
+        let env_id = self.environment.environment_id.clone();
+        self.revive_dismissed_hub_thread(&env_id, thread_id);
         self.master_feed.bump();
         self.sync_dock_badge();
         self.set_notice_banner(if is_side_chat {

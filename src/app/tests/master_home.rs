@@ -13884,3 +13884,611 @@ fn hub_running_rows_summarize_commands_instead_of_showing_raw_shell_syntax() {
     assert!(!shows_text(&rt, "cargo clippy --locked"));
     assert!(!shows_text(&rt, "RUNE_VERIFY_MEMO=panic"));
 }
+
+#[test]
+fn hub_click_after_clear_or_hide_and_mark_unread_never_vanishes_local_or_remote() {
+    use crate::app::{OtherServer, Reach};
+    use crate::protocol::{ProjectShell, epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    let make_done = |id: &str, title: &str, run_id: &str, age_ms: i64| {
+        let mut t = test_thread(id, "proj-t3code", title);
+        t.latest_run_id = Some(run_id.into());
+        t.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - age_ms).into());
+        t.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - age_ms + 5_000).into());
+        t
+    };
+
+    state.threads.extend([
+        make_done("t-clear-local", "Cleared then marked unread locally", "run-a", 120_000),
+        make_done("t-hide-remote", "Hidden then marked unread remotely", "run-b", 110_000),
+        make_done("t-stays-hidden", "Hidden and never marked unread", "run-c", 100_000),
+    ]);
+
+    let (bridge_remote, _remote_rx) = crate::client::ServerBridge::recording();
+    let mut remote = OtherServer::new("env-remote".to_owned(), "Studio".to_owned());
+    remote.reach = Reach::Live;
+    remote.tracks_visits = true;
+    remote.bridge = Some(bridge_remote);
+    remote.projects = vec![ProjectShell {
+        id: "proj-rem".to_owned(),
+        title: "remote-repo".to_owned(),
+        workspace_root: "/srv/remote-repo".to_owned(),
+        ..Default::default()
+    }];
+    let mut r_thr = test_thread("t-clear-pooled", "proj-rem", "Remote cleared then unread");
+    r_thr.latest_run_id = Some("run-r1".into());
+    r_thr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 90_000).into());
+    r_thr.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 80_000).into());
+    remote.threads.push(r_thr);
+    remote.mark_way_synced();
+    state.persisted.saved_environments.push(crate::storage::SavedEnvironment {
+        id: "env-remote".to_owned(),
+        label: "Studio".to_owned(),
+        base_url: "http://env-remote.example.test".to_owned(),
+        bearer_token: "token-remote".to_owned(),
+        managed_local: false,
+        paired_over_https: false,
+    });
+    state.other_servers.list_mut().push(remote);
+    state.switch_tab(WorkspaceTab::Master);
+
+    // 1. Clear / Hide all four read rows (leaving dismissed tombstones in master_feed.entries).
+    let entry_ids_for = |s: &AppState, env: &str, tid: &str| -> Vec<String> {
+        s.project_hq_stream()
+            .bands
+            .into_iter()
+            .flat_map(|b| b.rows)
+            .find(|r| r.env_id == env && r.thread_id == tid)
+            .expect("row present before clear/hide")
+            .entry_ids
+    };
+    let ids_local = entry_ids_for(&state, "env-home", "t-clear-local");
+    let ids_remote_unread = entry_ids_for(&state, "env-home", "t-hide-remote");
+    let ids_stays_hidden = entry_ids_for(&state, "env-home", "t-stays-hidden");
+    let ids_pooled = entry_ids_for(&state, "env-remote", "t-clear-pooled");
+
+    state.clear_read_master_entries(&ids_local);
+    state.dismiss_master_entries(&ids_remote_unread);
+    state.dismiss_master_entries(&ids_stays_hidden);
+    state.dismiss_master_entries(&ids_pooled);
+
+    // 2. Mark unread: local, simulated remote client `ThreadUpdated`, and pooled remote server.
+    state.mark_thread_unread("t-clear-local");
+    let mut remote_marked = state.thread_by_id("t-hide-remote").unwrap().clone();
+    remote_marked.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 110_001).into());
+    state.apply_event(ClientEvent::ThreadUpdated(Box::new(remote_marked)));
+    assert!(state.mark_thread_unread_elsewhere("env-remote", "t-clear-pooled"));
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    assert!(shows(&rt, "master-row/env-home/t-clear-local"));
+    assert!(shows(&rt, "master-row/env-home/t-hide-remote"));
+    assert!(shows(&rt, "master-row/env-remote/t-clear-pooled"));
+    assert!(!shows(&rt, "master-row/env-home/t-stays-hidden"));
+
+    // 3. Clicking each marked-unread row must keep it visible as Read (never dropping back into
+    //    its earlier Clear/Hide tombstone).
+    for (env, tid) in [
+        ("env-home", "t-clear-local"),
+        ("env-home", "t-hide-remote"),
+        ("env-remote", "t-clear-pooled"),
+    ] {
+        rt.click(&format!("master-row-hit/{env}/{tid}"));
+        settle_frames(&mut rt, 3);
+        assert_eq!(rt.state.master_top_sheet_thread(), Some((env, tid)));
+        assert!(
+            shows(&rt, &format!("master-row/{env}/{tid}")),
+            "clicked row {env}/{tid} must stay visible in Hub feed after clearing unread mark"
+        );
+    }
+
+    // 4. Control: peeking a legitimately hidden thread (e.g. from a chat link) does not un-hide it.
+    rt.update(|s, _| s.master_peek_thread("env-home".to_owned(), "t-stays-hidden".to_owned()));
+    settle_frames(&mut rt, 2);
+    assert!(!shows(&rt, "master-row/env-home/t-stays-hidden"));
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_click_snooze_woken_thread_without_prior_poll_stays_in_place() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    let master_tid = "t-master-woke";
+    let m_thr = test_thread(master_tid, "proj-t3code", "Hub");
+    state.threads.push(m_thr);
+    state
+        .persisted
+        .master_threads
+        .insert("env-home".to_owned(), master_tid.to_owned());
+    state.timelines.insert(
+        master_tid.to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-turn-woke".to_owned(),
+            message_id: "u-turn-woke".to_owned(),
+            text: "Check status".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+            automation: None,
+        }],
+    );
+
+    let wake_ms = now_ms - 5_000;
+    // Thread A: finished before the turn, previously cleared (`dismissed: true`), then woke AFTER
+    // the turn without `poll_snooze_wakes` running first.
+    let mut t_woke = test_thread("t-woke-nopoll", "proj-t3code", "Follow up with billing");
+    t_woke.latest_run_id = Some("run-w1".into());
+    t_woke.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
+    t_woke.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 250_000).into());
+    t_woke.snoozed_until = Some(iso8601_utc_from_epoch_ms(wake_ms).into());
+
+    // Thread B: suppressed automation run that also woke AFTER the turn without `poll_snooze_wakes`.
+    let mut t_sup = test_thread("t-woke-sup", "proj-t3code", "Nightly summary check");
+    t_sup.latest_run_id = Some("run-s1".into());
+    t_sup.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 280_000).into());
+    t_sup.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 240_000).into());
+    t_sup.snoozed_until = Some(iso8601_utc_from_epoch_ms(wake_ms + 1_000).into());
+
+    state.threads.extend([t_woke, t_sup]);
+    state.master_feed.entries.push(MasterFeedEntry {
+        id: "live/env-home/t-woke-nopoll/old".to_owned(),
+        env_id: "env-home".to_owned(),
+        thread_id: "t-woke-nopoll".to_owned(),
+        kind: MasterFeedKind::Finished {
+            run_id: Some("run-w1".to_owned()),
+            count: 1,
+            group_id: None,
+            group_name: None,
+        },
+        happened_ms: now_ms - 300_000,
+        after_master_msg_id: None,
+        disclosed_to_master: true,
+        superseded: false,
+        dismissed: true,
+    });
+    let sup_items = vec![TimelineItem::AssistantMessage {
+        id: "a-sup-1".to_owned(),
+        message_id: "a-sup-1".to_owned(),
+        text: "```r3-hub\n{\"source\":\"audit\",\"title\":\"Nightly check ok\",\"level\":\"receipt\"}\n```"
+            .to_owned(),
+        streaming: false,
+        timestamp: iso8601_utc_from_epoch_ms(now_ms - 280_000),
+        meta: None,
+    }];
+    state.timeline_run_ids.insert(
+        "t-woke-sup".to_owned(),
+        std::collections::HashMap::from([("a-sup-1".to_owned(), "run-s1".to_owned())]),
+    );
+    state.scan_thread_hub_events_in_slice("env-home", "t-woke-sup", &sup_items, false);
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    assert!(shows(&rt, "master-row-woke/env-home/t-woke-nopoll"));
+    assert!(shows(&rt, "master-row-woke/env-home/t-woke-sup"));
+
+    // Clicking each woken row must persist the wake and keep it right in the tail band as Read.
+    rt.click("master-row-hit/env-home/t-woke-nopoll");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-woke-nopoll")));
+    assert!(shows(&rt, "master-row/env-home/t-woke-nopoll"));
+    assert!(rt.find("master-row-woke/env-home/t-woke-nopoll").is_none());
+    let tail_after_a = rt.state.project_hq_stream().bands.pop().expect("tail band");
+    assert_eq!(tail_after_a.band_id, "tail");
+    assert!(
+        tail_after_a
+            .rows
+            .iter()
+            .any(|r| r.thread_id == "t-woke-nopoll" && r.level == HqRowLevel::Read),
+        "clicked woken thread with older dismissed tombstone must stay in tail band as Read"
+    );
+
+    rt.click("master-row-hit/env-home/t-woke-sup");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-woke-sup")));
+    assert!(rt.find("master-row-woke/env-home/t-woke-sup").is_none());
+    assert!(shows(&rt, "master-row/env-home/t-woke-sup"));
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(
+        shows(&rt, "master-row/env-home/t-woke-sup"),
+        "clicked woken suppressed thread must remain visible even after closing its sheet"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_hide_read_keeps_peeked_row_visible_until_closed_or_stepped() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    for (id, title, age) in [
+        ("t-u1", "First unread task", 120_000i64),
+        ("t-u2", "Second unread task", 60_000i64),
+    ] {
+        let mut t = test_thread(id, "proj-t3code", title);
+        t.latest_run_id = Some(format!("run-{id}").into());
+        t.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - age).into());
+        state.threads.push(t);
+    }
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("ev-hide-read".to_owned()),
+            level: CustomEventLevel::Unread,
+            source: Some("Deploys".to_owned()),
+            title: Some("Staging deploy finished".to_owned()),
+            happened_ms: Some(now_ms - 30_000),
+            ..Default::default()
+        }],
+        None,
+    );
+    let ev_id = event_id(&state, "ev-hide-read");
+    state.master_feed.hide_read_rows = true;
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    assert!(shows(&rt, "master-row/env-home/t-u1"));
+    assert!(shows(&rt, "master-row/env-home/t-u2"));
+    assert!(shows(&rt, &format!("master-custom-row/{ev_id}")));
+
+    // Clicking `t-u1` marks it Read, yet keeps it visible & highlighted while its sheet is open
+    // and keeps the sheet's prev/next steppers alive.
+    rt.click("master-row-hit/env-home/t-u1");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-u1")));
+    assert!(
+        shows(&rt, "master-row/env-home/t-u1"),
+        "Hide read must keep the currently peeked thread row visible while its sheet is open"
+    );
+    assert!(rt.find("master-sheet-next").is_some());
+
+    // Clicking `t-u2` switches the sheet: `t-u1` (now read and no longer peeked) hides cleanly,
+    // while `t-u2` stays visible while peeked.
+    rt.click("master-row-hit/env-home/t-u2");
+    settle_frames(&mut rt, 3);
+    assert_eq!(rt.state.master_top_sheet_thread(), Some(("env-home", "t-u2")));
+    assert!(!shows(&rt, "master-row/env-home/t-u1"));
+    assert!(shows(&rt, "master-row/env-home/t-u2"));
+
+    // Closing the sheet hides `t-u2` cleanly as well.
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!shows(&rt, "master-row/env-home/t-u2"));
+
+    // Same invariant for standalone custom event rows under `Hide read`.
+    rt.click(&format!("master-custom-hit/{ev_id}"));
+    settle_frames(&mut rt, 3);
+    assert!(shows(&rt, &format!("master-custom-row/{ev_id}")));
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(!shows(&rt, &format!("master-custom-row/{ev_id}")));
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_click_thread_with_newer_folded_event_keeps_band_and_stays_visible() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = hub_with_a_pr_thread();
+    let now_ms = epoch_ms_now();
+    let master_tid = "t-master-fold";
+    let m_thr = test_thread(master_tid, "proj-api", "Hub");
+    state.threads.push(m_thr);
+    state
+        .persisted
+        .master_threads
+        .insert("env-home".to_owned(), master_tid.to_owned());
+    state.timelines.insert(
+        master_tid.to_owned(),
+        vec![TimelineItem::UserMessage {
+            id: "u-turn-fold".to_owned(),
+            message_id: "u-turn-fold".to_owned(),
+            text: "Any PR updates?".to_owned(),
+            attachments: Vec::new(),
+            timestamp: iso8601_utc_from_epoch_ms(now_ms - 60_000),
+            automation: None,
+        }],
+    );
+
+    // Move `t-pr` itself before the turn, then attach a newer unread folded event after the turn.
+    if let Some(t) = state.thread_by_id_mut("t-pr") {
+        t.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 300_000).into());
+        t.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 250_000).into());
+    }
+    state.master_feed.entries.clear();
+    let ev_ms = now_ms - 10_000;
+    state.push_hub_custom_events(
+        vec![CustomEventInput {
+            key: Some("fold-stay".to_owned()),
+            level: CustomEventLevel::Unread,
+            source: Some("github".to_owned()),
+            title: Some("CI passed on #7".to_owned()),
+            repo: Some("acme/api".to_owned()),
+            pr: Some(7),
+            happened_ms: Some(ev_ms),
+            ..Default::default()
+        }],
+        None,
+    );
+    let fold_id = event_id(&state, "fold-stay");
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    let before_tail = rt.state.project_hq_stream().bands.pop().expect("tail band");
+    assert_eq!(before_tail.band_id, "tail");
+    assert!(before_tail.rows.iter().any(|r| r.thread_id == "t-pr" && r.sort_ms == ev_ms));
+
+    // Clicking the thread marks its folded event read yet must keep `t-pr` in the tail band
+    // at `ev_ms` instead of teleporting it back before the Hub chat turn.
+    rt.click("master-row-hit/env-home/t-pr");
+    settle_frames(&mut rt, 3);
+    let after_tail = rt.state.project_hq_stream().bands.pop().expect("tail band after click");
+    assert_eq!(after_tail.band_id, "tail");
+    assert!(
+        after_tail
+            .rows
+            .iter()
+            .any(|r| r.thread_id == "t-pr" && r.sort_ms == ev_ms && r.level == HqRowLevel::Read),
+        "clicked thread with newer folded event must stay in its chronological band"
+    );
+
+    // Clicking the visible folded sub-row on a compact read thread must keep that sub-row visible.
+    rt.update(|s, _| {
+        s.close_all_master_sheets();
+        if let Some(ev) = s.master_feed.custom_events.iter_mut().find(|e| e.id == fold_id) {
+            ev.read = false;
+        }
+        s.master_feed.bump();
+    });
+    settle_frames(&mut rt, 2);
+    assert!(shows(&rt, &format!("hub-folded/{fold_id}")));
+    rt.click(&format!("hub-folded/{fold_id}"));
+    settle_frames(&mut rt, 3);
+    assert!(
+        shows(&rt, &format!("hub-folded/{fold_id}")),
+        "clicked folded custom event must remain visible while its sheet is open"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_click_does_not_vanish_on_late_timeline_r3_hub_or_stale_pr_refresh() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    // 1. Thread whose timeline hasn't loaded yet; clicking it fetches the timeline, which contains
+    //    an `r3-hub` block that suppresses its generic run row.
+    let mut t_hub = test_thread("t-late-r3hub", "proj-t3code", "Scheduled PR audit");
+    t_hub.latest_run_id = Some("run-audit-1".into());
+    t_hub.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 30_000).into());
+
+    // 2. Thread previously cleared via `Clear N read`, then resurfaced by an active `PrChanged`
+    //    entry (`Conflicting`) that becomes stale when `PullRequestSummaryLoaded` arrives on click.
+    let mut t_pr = test_thread("t-cleared-pr", "proj-t3code", "Fix merge conflict");
+    t_pr.latest_run_id = Some("run-pr-1".into());
+    t_pr.latest_run_completed_at = Some(iso8601_utc_from_epoch_ms(now_ms - 180_000).into());
+    t_pr.last_visited_at = Some(iso8601_utc_from_epoch_ms(now_ms - 170_000).into());
+    t_pr.pull_requests.push(test_pr_link("acme/r3", 505));
+
+    state.threads.extend([t_hub, t_pr]);
+    state.master_feed.entries.extend([
+        MasterFeedEntry {
+            id: "ev-pr-old-cleared".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-cleared-pr".to_owned(),
+            kind: MasterFeedKind::Finished {
+                run_id: Some("run-pr-1".to_owned()),
+                count: 1,
+                group_id: None,
+                group_name: None,
+            },
+            happened_ms: now_ms - 180_000,
+            after_master_msg_id: None,
+            disclosed_to_master: true,
+            superseded: false,
+            dismissed: true,
+        },
+        MasterFeedEntry {
+            id: "ev-pr-conflict".to_owned(),
+            env_id: "env-home".to_owned(),
+            thread_id: "t-cleared-pr".to_owned(),
+            kind: MasterFeedKind::PrChanged {
+                repository: "acme/r3".to_owned(),
+                number: 505,
+                change: PrFlipKind::Conflicting,
+            },
+            happened_ms: now_ms - 20_000,
+            after_master_msg_id: None,
+            disclosed_to_master: false,
+            superseded: false,
+            dismissed: false,
+        },
+    ]);
+    state.pull_requests.push(PullRequestEntry {
+        project_id: "proj-t3code".to_owned(),
+        repository: "acme/r3".to_owned(),
+        number: 505,
+        title: "Fix merge conflict".to_owned(),
+        url: "https://github.com/acme/r3/pull/505".to_owned(),
+        state: "open".to_owned(),
+        mergeability: "conflicting".to_owned(),
+        ..Default::default()
+    });
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1600.0, 900.0);
+    assert!(shows(&rt, "master-row/env-home/t-late-r3hub"));
+    assert!(shows(&rt, "master-row/env-home/t-cleared-pr"));
+
+    // Click `t-late-r3hub`, then deliver its full timeline containing an `r3-hub` block.
+    rt.click("master-row-hit/env-home/t-late-r3hub");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::ThreadTimelineLoaded {
+            thread_id: "t-late-r3hub".to_owned(),
+            items: vec![TimelineItem::AssistantMessage {
+                id: "a-audit-1".to_owned(),
+                message_id: "a-audit-1".to_owned(),
+                text: "Done.\n```r3-hub\n{\"source\":\"audit\",\"title\":\"Audit clean\",\"level\":\"unread\"}\n```"
+                    .to_owned(),
+                streaming: false,
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 30_000),
+                meta: None,
+            }],
+            run_ids: std::collections::HashMap::from([(
+                "a-audit-1".to_owned(),
+                "run-audit-1".to_owned(),
+            )]),
+            history_cursor: None,
+            has_more_history: false,
+        });
+    });
+    settle_frames(&mut rt, 3);
+    assert!(
+        shows(&rt, "master-row/env-home/t-late-r3hub"),
+        "actively peeked thread must not vanish when its timeline loads an r3-hub block"
+    );
+
+    // Click `t-cleared-pr`, then deliver a fresh PR summary showing the conflict resolved.
+    rt.click("master-row-hit/env-home/t-cleared-pr");
+    settle_frames(&mut rt, 3);
+    rt.update(|s, _| {
+        s.apply_event(ClientEvent::PullRequestSummaryLoaded {
+            key: "acme/r3#505".to_owned(),
+            summary: Box::new(PullRequestEntry {
+                project_id: "proj-t3code".to_owned(),
+                repository: "acme/r3".to_owned(),
+                number: 505,
+                title: "Fix merge conflict".to_owned(),
+                url: "https://github.com/acme/r3/pull/505".to_owned(),
+                state: "open".to_owned(),
+                mergeability: "mergeable".to_owned(),
+                ..Default::default()
+            }),
+        });
+    });
+    settle_frames(&mut rt, 3);
+    assert!(
+        shows(&rt, "master-row/env-home/t-cleared-pr"),
+        "clicked thread resurfaced by PrChanged must not vanish when PR refresh supersedes PrChanged"
+    );
+    rt.update(|s, _| s.close_all_master_sheets());
+    settle_frames(&mut rt, 3);
+    assert!(rt.state.master_feed.sheet_stack.is_empty());
+    assert!(shows(&rt, "master-row/env-home/t-cleared-pr"));
+    assert!(rt.duplicate_keys().is_empty());
+}
+
+#[test]
+fn hub_click_upper_row_in_wide_window_stays_in_viewport_after_docked_reflow() {
+    use crate::protocol::{epoch_ms_now, iso8601_utc_from_epoch_ms};
+
+    let (mut state, _rx) = live();
+    state.environment.environment_id = "env-home".to_owned();
+    state.persisted.primary_master_env_id = Some("env-home".to_owned());
+    state.sidebar.set_open(false);
+    state.threads.clear();
+
+    let now_ms = epoch_ms_now();
+    // 10 unread threads before a long Hub chat reply that wraps much taller once docking narrows
+    // the Hub stream from 840px to 440px.
+    for i in 0..10i64 {
+        let tid = format!("t-flow-{i}");
+        let mut t = test_thread(&tid, "proj-t3code", &format!("Task {i}: stabilize feed layout"));
+        t.latest_run_id = Some(format!("run-flow-{i}").into());
+        t.latest_run_completed_at =
+            Some(iso8601_utc_from_epoch_ms(now_ms - 600_000 + i * 10_000).into());
+        state.threads.push(t);
+    }
+
+    let master_tid = "t-master-reflow";
+    let m_thr = test_thread(master_tid, "proj-t3code", "Hub");
+    state.threads.push(m_thr);
+    state
+        .persisted
+        .master_threads
+        .insert("env-home".to_owned(), master_tid.to_owned());
+    let long_reply = "Reviewed all ten active tasks across the workspace and verified layout bounds, \
+        wrapping behavior, toolbar heights, virtual scroll estimates, and docked sheet width transitions. "
+        .repeat(10);
+    state.timelines.insert(
+        master_tid.to_owned(),
+        vec![
+            TimelineItem::UserMessage {
+                id: "u-reflow".to_owned(),
+                message_id: "u-reflow".to_owned(),
+                text: "Summarize everything so far".to_owned(),
+                attachments: Vec::new(),
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 30_000),
+                automation: None,
+            },
+            TimelineItem::AssistantMessage {
+                id: "a-reflow".to_owned(),
+                message_id: "a-reflow".to_owned(),
+                text: long_reply,
+                streaming: false,
+                timestamp: iso8601_utc_from_epoch_ms(now_ms - 25_000),
+                meta: None,
+            },
+        ],
+    );
+    state.switch_tab(WorkspaceTab::Master);
+
+    let mut rt = sized(state, 1440.0, 900.0);
+    settle_frames(&mut rt, 4);
+
+    // Pick the topmost thread row currently fully inside `hub-scroll`'s visible viewport.
+    let vp_before = info(&rt, crate::app::HUB_SCROLL_KEY).rect;
+    let target_tid = (0..10)
+        .map(|i| format!("t-flow-{i}"))
+        .find(|tid| {
+            let key = format!("master-row/env-home/{tid}");
+            rt.find(&key).is_some() && {
+                let r = info(&rt, &key).rect;
+                r[3] > 0.0 && r[1] >= vp_before[1] && r[1] + r[3] <= vp_before[1] + vp_before[3]
+            }
+        })
+        .expect("at least one thread row must be visible inside hub-scroll");
+
+    rt.click(&format!("master-row-hit/env-home/{target_tid}"));
+    settle_frames(&mut rt, 10);
+
+    assert!(shows(&rt, "hub-dock-div"), "wide window must dock the sheet beside the Hub feed");
+    assert_eq!(
+        rt.state.master_top_sheet_thread(),
+        Some(("env-home", target_tid.as_str()))
+    );
+    let row_key = format!("master-row/env-home/{target_tid}");
+    assert!(
+        rt.find(&row_key).is_some(),
+        "clicked row {target_tid} must remain mounted after docked reflow"
+    );
+    let vp_after = info(&rt, crate::app::HUB_SCROLL_KEY).rect;
+    let row_after = info(&rt, &row_key).rect;
+    assert!(
+        row_after[1] >= vp_after[1] - 1.0 && row_after[1] + row_after[3] <= vp_after[1] + vp_after[3] + 1.0,
+        "clicked row {target_tid} must remain inside hub-scroll viewport after docked reflow: row={row_after:?}, vp={vp_after:?}"
+    );
+    assert!(rt.duplicate_keys().is_empty());
+}

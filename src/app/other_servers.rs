@@ -3586,6 +3586,7 @@ impl AppState {
     /// Marks a thread on another server as visited so peeking it from HQ immediately demotes it
     /// to read and syncs the visit timestamp to that server (covering any pending Hub alert).
     pub fn mark_thread_visited_elsewhere(&mut self, server_id: &str, thread_id: &str) {
+        self.preserve_hub_thread_before_visit(server_id, thread_id);
         let min_seen_ms = self.latest_hub_decide_event_ms(server_id, thread_id);
         let now_ms = self.adjusted_epoch_ms();
         let wall_now_ms = crate::protocol::epoch_ms_now();
@@ -3687,6 +3688,7 @@ impl AppState {
             self.persisted.thread_last_visited_at.remove(thread_id);
             self.save_persisted();
         }
+        self.revive_dismissed_hub_thread(&env, thread_id);
         self.master_feed.bump();
         self.sync_dock_badge();
         self.set_notice_banner(if is_side_chat {
