@@ -376,8 +376,24 @@ pub static ICON_WRENCH: Icon = Icon {
 pub static ICON_CODE_EDITOR: Icon = Icon {
     name: "t3-code-editor",
     view: 16.0,
+    body: r#"<path d="M5.2 4.8L2 8L5.2 11.2M10.8 4.8L14 8L10.8 11.2M9.2 3.5L6.8 12.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static ICON_EDITOR_ZED: Icon = Icon {
+    name: "t3-editor-zed",
+    view: 16.0,
     body: r#"<rect x="2.4" y="2.4" width="11.2" height="11.2" rx="1.8" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M5.4 6.2H10.6L5.4 10.4H10.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// Glyph for the workspace card's "Open in ..." primary editor button.
+pub fn editor_icon(editor_id: &str) -> &'static Icon {
+    match editor_id {
+        "file-manager" => &ICON_FOLDER,
+        "zed" => &ICON_EDITOR_ZED,
+        "antigravity" => &ICON_ANTIGRAVITY,
+        _ => &ICON_CODE_EDITOR,
+    }
+}
 
 pub static ICON_DOCK_CARD: Icon = Icon {
     name: "t3-dock-card",
