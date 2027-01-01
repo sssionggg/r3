@@ -1079,11 +1079,47 @@ impl AppState {
         thread_id: Option<&str>,
         tx: &mut Tx,
     ) {
+        self.open_pr_from_master_inner(env_id, repository, number, thread_id, None, tx);
+    }
+
+    pub fn open_pr_from_master_event(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        source_event_id: &str,
+        tx: &mut Tx,
+    ) {
+        self.open_pr_from_master_inner(
+            env_id,
+            repository,
+            number,
+            thread_id,
+            Some(source_event_id),
+            tx,
+        );
+    }
+
+    fn open_pr_from_master_inner(
+        &mut self,
+        env_id: &str,
+        repository: &str,
+        number: u64,
+        thread_id: Option<&str>,
+        source_event_id: Option<&str>,
+        tx: &mut Tx,
+    ) {
         self.master_feed.close_pr_picker();
         let env = norm_env_id(env_id);
         let resolved = self.resolve_master_pr_link(&env, repository, number, thread_id);
         if self.is_master_page_active() {
-            self.push_master_sheet_pr(env, thread_id.map(str::to_owned), resolved);
+            self.push_master_sheet_pr_with_event(
+                env,
+                thread_id.map(str::to_owned),
+                resolved,
+                source_event_id.map(str::to_owned),
+            );
             self.focus_active_master_composer_in_window(tx);
             return;
         }
