@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use super::composer_menu::{AppCommand, ComposerMenu, detect_trigger_in_edit};
 use super::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -13,8 +14,7 @@ use crate::client::{
 };
 use crate::protocol::{
     ChatAttachmentSummary, MAX_FILE_ATTACHMENT_BYTES, MAX_IMAGE_ATTACHMENT_BYTES,
-    ModelSelection, ProjectEntry,
-    ProviderOptionDescriptor, ResolvedThreadPr,
+    ModelSelection, ProviderOptionDescriptor, ResolvedThreadPr,
     ThreadLineage, ThreadShell, TimelineItem, infer_mime_type_for_name, is_supported_image_mime,
     now_iso8601_utc,
 };
@@ -119,72 +119,8 @@ fn write_speech_into_edit(
     (grown.saturating_sub(tail + spoken.len()), tail)
 }
 
-pub(super) fn push_matching_skill_items<'a>(
-    skills: impl IntoIterator<Item = &'a crate::protocol::ServerProviderSkill>,
-    q: &str,
-    as_slash: bool,
-    seen: &mut HashSet<String>,
-    items: &mut Vec<ComposerMenuItem>,
-) {
-    let (skill_query, match_all) = if as_slash {
-        (
-            q.strip_prefix("skill:").unwrap_or(q),
-            q.is_empty() || q == "skill" || "skill".starts_with(q),
-        )
-    } else {
-        (q, q.is_empty())
-    };
-    for skill in skills {
-        if !skill.enabled || skill.user_invocable == Some(false) {
-            continue;
-        }
-        let clean = skill.name.trim().trim_start_matches(['/', '$', ':']);
-        if clean.is_empty() {
-            continue;
-        }
-        let seen_key = if as_slash {
-            format!("skill:{clean}").to_ascii_lowercase()
-        } else {
-            clean.to_ascii_lowercase()
-        };
-        if !seen.insert(seen_key) {
-            continue;
-        }
-        let desc = skill
-            .short_description
-            .clone()
-            .or_else(|| skill.description.clone())
-            .unwrap_or_else(|| skill.path.clone());
-        let display_match = skill
-            .display_name
-            .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains(skill_query));
-        if match_all
-            || clean.to_ascii_lowercase().contains(skill_query)
-            || display_match
-            || desc.to_ascii_lowercase().contains(skill_query)
-        {
-            let (label, insert) = if as_slash {
-                (format!("/skill:{clean}"), format!("/{clean} "))
-            } else {
-                (format!("${clean}"), format!("${clean} "))
-            };
-            items.push(ComposerMenuItem {
-                id: format!("skill/{clean}"),
-                label,
-                description: desc,
-                badge: skill.scope.clone().or_else(|| Some("Skill".to_owned())),
-                action: ComposerMenuAction::InsertText(insert),
-            });
-        }
-    }
-}
-
 /// The most models one message can be sent to at once.
 const MAX_COMPARE_MODELS: usize = 4;
-
-/// The most paths the `@` menu ranks.
-const MAX_PATH_MATCHES: usize = 80;
 
 fn attachment_limit(mime_type: &str) -> u64 {
     if is_supported_image_mime(mime_type) {
@@ -196,91 +132,6 @@ fn attachment_limit(mime_type: &str) -> u64 {
 
 fn over_limit_message(name: &str, limit: u64) -> String {
     format!("`{name}` exceeds the {} limit.", crate::protocol::format_byte_size(limit))
-}
-
-/// The paths that match `query`, those whose file name does first. One with a folder in it is
-/// matched from the start of the path.
-pub(super) fn matching_paths<'a>(entries: &'a [ProjectEntry], query: &str) -> Vec<&'a ProjectEntry> {
-    if query.is_empty() {
-        return entries.iter().take(MAX_PATH_MATCHES).collect();
-    }
-    let mut found: Vec<&ProjectEntry> =
-        entries.iter().filter(|e| contains_ignore_ascii_case(&e.path, query)).collect();
-    found.sort_by_key(|e| {
-        let name = match query.contains('/') {
-            true => &e.path,
-            false => e.path.rsplit('/').next().unwrap_or(&e.path),
-        };
-        let starts = name
-            .as_bytes()
-            .get(..query.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(query.as_bytes()));
-        match (starts, contains_ignore_ascii_case(name, query)) {
-            (true, _) => 0,
-            (false, true) => 1,
-            (false, false) => 2,
-        }
-    });
-    found.truncate(MAX_PATH_MATCHES);
-    found
-}
-
-/// Detects an active composer trigger token (`/`, `$`, `:`, `#`, `@`) at the current caret
-/// position in `edit`, matching `packages/shared/src/composerTrigger.ts`.
-pub(super) fn detect_trigger_in_edit(
-    edit: &TextEdit,
-    dismissed_text: Option<&str>,
-) -> Option<ComposerTrigger> {
-    let text = edit.text.as_str();
-    if text.is_empty() || edit.anchor != edit.focus {
-        return None;
-    }
-    if dismissed_text == Some(text) {
-        return None;
-    }
-    let mut caret = edit.focus.min(text.len());
-    while caret > 0 && !text.is_char_boundary(caret) {
-        caret -= 1;
-    }
-    if crate::composer_md::is_in_code_fence(text, caret) {
-        return None;
-    }
-    let before = &text[..caret];
-    let token_start = before
-        .rfind(|c: char| c.is_whitespace())
-        .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
-        .unwrap_or(0);
-    let token = &before[token_start..];
-    let mut chars = token.chars();
-    let trigger_ch = chars.next()?;
-    let query = chars.as_str();
-    let kind = match trigger_ch {
-        '/' => {
-            // Only match slash commands at the start of the prompt (no paths like `/usr/bin`).
-            if !before[..token_start].trim().is_empty() || query.contains('/') {
-                return None;
-            }
-            ComposerTriggerKind::SlashCommand
-        }
-        '$' | ':' => {
-            // Ignore currency amounts like `$10k` or `$25`.
-            if trigger_ch == '$'
-                && query.chars().next().is_some_and(|c| c.is_ascii_digit())
-            {
-                return None;
-            }
-            ComposerTriggerKind::Skill
-        }
-        '#' => ComposerTriggerKind::PullRequest,
-        '@' => ComposerTriggerKind::Path,
-        _ => return None,
-    };
-    Some(ComposerTrigger {
-        kind,
-        query: query.to_owned(),
-        range_start: token_start,
-        range_end: caret,
-    })
 }
 
 impl AppState {
@@ -1802,7 +1653,7 @@ impl AppState {
             || (on_chat && (self.file_search_query.focused || self.file_editor.focused || self.file_editing))
             || self.is_filtering_branches()
             || self.model_picker_search.focused
-            || self.draft_hero_base_search.focused
+            || self.draft_hero_base.search.focused
             || self.rename_input.focused
             || self.rename_group_input.focused
             || self.renaming_group.is_some()
@@ -1814,7 +1665,7 @@ impl AppState {
                 && (self.master.input.focused || self.master_feed.is_sheet_reply_focused()))
             || (self.is_master_new_work_active()
                 && (self.master_feed.new_work.input.focused
-                    || self.master_feed.new_work.base_search.focused))
+                    || self.master_feed.new_work.base.search.focused))
             || (on_chat && self.side_chat_composers.values().any(|ed| ed.focused))
     }
 
@@ -2773,236 +2624,57 @@ impl AppState {
     }
 
     pub fn composer_menu_items(&self) -> Option<(ComposerTrigger, Vec<ComposerMenuItem>)> {
-        let trigger = self.detect_composer_trigger()?;
-        let q = trigger.query.trim().to_ascii_lowercase();
-        let active_provider = self.active_composer_provider();
-        let active_cwd = self.active_composer_cwd().unwrap_or("");
-
-        let mut items: Vec<ComposerMenuItem> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        match trigger.kind {
+        let mut menu = ComposerMenu::new(self.detect_composer_trigger()?);
+        let provider = self.active_composer_provider();
+        let cwd = self.active_composer_cwd().unwrap_or("");
+        match menu.kind() {
             ComposerTriggerKind::SlashCommand => {
-                // Electron's exact 4 built-in slash commands first (`apps/web/src/composer-logic.ts`):
-                // `/model`, `/side`, `/btw`, `/clear`.
-                let has_active_thread = self.selected_thread.is_some();
-                let core_builtins: &[(&str, &str, bool)] = &[
-                    ("model", "Switch response model for this thread", false),
-                    ("side", "Ask a side question in a new side chat", true),
-                    ("btw", "Same as /side", true),
-                    ("clear", "Start a fresh session; earlier messages stay visible", false),
-                    ("ui", "Change how r3 itself looks and works", true),
+                // Electron's built-in slash commands first (`apps/web/src/composer-logic.ts`), then
+                // the provider's, so ones like `/compact`, `/review` or `/plan` are never shadowed.
+                let core = [
+                    AppCommand::now("model", "Switch response model for this thread"),
+                    AppCommand::with_text("side", "Ask a side question in a new side chat"),
+                    AppCommand::with_text("btw", "Same as /side"),
+                    AppCommand::now("clear", "Start a fresh session; earlier messages stay visible"),
+                    AppCommand::with_text("ui", "Change how r3 itself looks and works"),
                 ];
-                for &(name, desc, inserts_prefix) in core_builtins {
-                    if matches!(name, "side" | "btw") && !has_active_thread {
-                        continue;
-                    }
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        let action = if inserts_prefix {
-                            ComposerMenuAction::InsertText(format!("/{name} "))
-                        } else {
-                            ComposerMenuAction::Builtin(name.to_owned())
-                        };
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: desc.to_owned(),
-                            badge: None,
-                            action,
-                        });
-                    }
-                }
-
-                // Active provider slash commands + workspace snapshot commands (before app shortcuts
-                // so provider-native commands like `/compact`, `/review`, `/plan` are never shadowed).
-                if let Some(prov) = active_provider {
-                    let prov_label = prov.label().to_owned();
-                    for cmd in prov.slash_commands_for_cwd(active_cwd) {
-                        let clean = cmd.name.trim().trim_start_matches('/');
-                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
-                            continue;
-                        }
-                        let desc = cmd
-                            .description
-                            .clone()
-                            .filter(|d| !d.trim().is_empty())
-                            .or_else(|| {
-                                cmd.input
-                                    .as_ref()
-                                    .filter(|i| !i.hint.trim().is_empty())
-                                    .map(|i| format!("Args: {}", i.hint))
-                            })
-                            .unwrap_or_else(|| format!("Run /{clean}"));
-                        if q.is_empty()
-                            || clean.to_ascii_lowercase().contains(&q)
-                            || desc.to_ascii_lowercase().contains(&q)
-                        {
-                            items.push(ComposerMenuItem {
-                                id: format!("prov-cmd/{clean}"),
-                                label: format!("/{clean}"),
-                                description: desc,
-                                badge: Some(prov_label.clone()),
-                                action: ComposerMenuAction::InsertText(format!("/{clean} ")),
-                            });
-                        }
-                    }
-
-                    // User-invocable provider skills also appear in `/` menu as `/skill:<name>` (Electron parity).
-                    push_matching_skill_items(
-                        prov.skills_for_cwd(active_cwd),
-                        &q,
-                        true,
-                        &mut seen,
-                        &mut items,
-                    );
-                }
-
-                // Helpful app-level quick commands (only when not shadowed by provider slash commands).
-                let app_shortcuts: &[(&str, &str)] = &[
-                    ("plan", "Switch active thread to Plan mode"),
-                    ("build", "Switch active thread to Build mode"),
-                    ("diff", "Open workspace Diff in the right panel"),
-                    ("files", "Open workspace Files in the right panel"),
-                    ("terminal", "Toggle the integrated Terminal drawer"),
-                    ("prs", "Open pull requests and issues"),
-                    ("usage", "Open Usage & Cost summary"),
-                    ("settle", "Settle or reopen the active thread"),
-                    ("snooze", "Snooze the active thread for 1 hour"),
-                    ("pin", "Pin or unpin the active thread"),
-                    ("fork", "Fork a new thread from this conversation"),
-                    ("stop", "Stop the active agent turn"),
+                let core = core
+                    .into_iter()
+                    .filter(|c| self.selected_thread.is_some() || !matches!(c.name, "side" | "btw"))
+                    .collect::<Vec<_>>();
+                let shortcuts = [
+                    AppCommand::now("plan", "Switch active thread to Plan mode"),
+                    AppCommand::now("build", "Switch active thread to Build mode"),
+                    AppCommand::now("diff", "Open workspace Diff in the right panel"),
+                    AppCommand::now("files", "Open workspace Files in the right panel"),
+                    AppCommand::now("terminal", "Toggle the integrated Terminal drawer"),
+                    AppCommand::now("prs", "Open pull requests and issues"),
+                    AppCommand::now("usage", "Open Usage & Cost summary"),
+                    AppCommand::now("settle", "Settle or reopen the active thread"),
+                    AppCommand::now("snooze", "Snooze the active thread for 1 hour"),
+                    AppCommand::now("pin", "Pin or unpin the active thread"),
+                    AppCommand::now("fork", "Fork a new thread from this conversation"),
+                    AppCommand::now("stop", "Stop the active agent turn"),
                 ];
-                for (name, desc) in app_shortcuts {
-                    if !seen.insert((*name).to_owned()) {
-                        continue;
-                    }
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: (*desc).to_owned(),
-                            badge: Some("App".to_owned()),
-                            action: ComposerMenuAction::Builtin((*name).to_owned()),
-                        });
-                    }
-                }
+                menu.push_slash_commands(&core, provider, cwd, &shortcuts);
             }
-            ComposerTriggerKind::Skill => {
-                if let Some(prov) = active_provider {
-                    push_matching_skill_items(
-                        prov.skills_for_cwd(active_cwd),
-                        &q,
-                        false,
-                        &mut seen,
-                        &mut items,
-                    );
-                } else {
-                    for prov in &self.providers {
-                        push_matching_skill_items(
-                            prov.skills_for_cwd(active_cwd),
-                            &q,
-                            false,
-                            &mut seen,
-                            &mut items,
-                        );
-                    }
-                }
-            }
-            ComposerTriggerKind::PullRequest => {
-                if let Some(thr) = self.active_thread() {
-                    for pr in thr.active_pull_requests() {
-                        let key = format!("{}#{}", pr.repository, pr.number);
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                        let title = pr
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| format!("Pull Request #{}", pr.number));
-                        let num_str = pr.number.to_string();
-                        if q.is_empty()
-                            || num_str.contains(&q)
-                            || title.to_ascii_lowercase().contains(&q)
-                        {
-                            items.push(ComposerMenuItem {
-                                id: format!("pr/{}", pr.number),
-                                label: format!("#{}", pr.number),
-                                description: title,
-                                badge: pr.state.clone(),
-                                action: ComposerMenuAction::InsertPr(Box::new(pr)),
-                            });
-                        }
-                    }
-                }
-                for entry in &self.pull_requests {
-                    let key = format!("{}#{}", entry.repository, entry.number);
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    let num_str = entry.number.to_string();
-                    if q.is_empty()
-                        || num_str.contains(&q)
-                        || entry.title.to_ascii_lowercase().contains(&q)
-                    {
-                        let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(entry);
-                        items.push(ComposerMenuItem {
-                            id: format!("pr/{}", entry.number),
-                            label: format!("#{}", entry.number),
-                            description: entry.title.clone(),
-                            badge: Some(entry.state.clone()),
-                            action: ComposerMenuAction::InsertPr(Box::new(resolved)),
-                        });
-                    }
-                }
-            }
-            ComposerTriggerKind::Path => {
-                // The paths of another workspace would name files this thread does not have.
-                let entries: &[ProjectEntry] =
-                    if self.has_file_index() { &self.file_entries } else { &[] };
-                for entry in matching_paths(entries, &q) {
-                    items.push(ComposerMenuItem {
-                        id: format!("path/{}", entry.path),
-                        label: format!("@{}", entry.path),
-                        description: if entry.kind == "directory" {
-                            "Folder".to_owned()
-                        } else {
-                            "File".to_owned()
-                        },
-                        badge: None,
-                        action: ComposerMenuAction::InsertText(format!("@{} ", entry.path)),
-                    });
-                }
-            }
+            ComposerTriggerKind::Skill => menu.push_provider_skills(provider, &self.providers, cwd),
+            ComposerTriggerKind::PullRequest => self.push_known_prs(&mut menu),
+            // The paths of another workspace would name files this thread does not have.
+            ComposerTriggerKind::Path if !self.has_file_index() => {}
+            ComposerTriggerKind::Path => menu.push_paths(&self.file_entries),
         }
+        Some(menu.finish())
+    }
 
-        // Paths are in order already, by file name rather than by the folder they start with.
-        if !q.is_empty() && trigger.kind != ComposerTriggerKind::Path {
-            let match_rank = |item: &ComposerMenuItem| -> u8 {
-                let lbl = item.label.to_ascii_lowercase();
-                let bare = lbl.trim_start_matches(['/', '$', ':', '#', '@']);
-                if bare == q {
-                    0
-                } else if bare.starts_with(&q) {
-                    1
-                } else if bare.contains(&q) {
-                    2
-                } else {
-                    3
-                }
-            };
-            items.sort_by_key(|it| match_rank(it));
+    /// The open thread's pull requests, then the others of this server.
+    pub(super) fn push_known_prs(&self, menu: &mut ComposerMenu) {
+        for pr in self.active_thread().map(ThreadShell::active_pull_requests).unwrap_or_default() {
+            menu.push_linked_pr(pr);
         }
-
-        if items.len() > 48 {
-            items.truncate(48);
+        for entry in &self.pull_requests {
+            menu.push_pr_entry(entry);
         }
-        Some((trigger, items))
     }
 
     pub fn is_fresh_session_armed(&self) -> bool {
@@ -3161,29 +2833,14 @@ impl AppState {
             return false;
         }
         let item = &items[idx.min(items.len() - 1)];
-        match &item.action {
-            ComposerMenuAction::Builtin(name) => {
-                self.replace_composer_trigger(&trigger, "");
-                self.execute_composer_builtin(name)
-            }
-            ComposerMenuAction::InsertText(replacement) => {
-                if trigger.kind == ComposerTriggerKind::SlashCommand {
-                    let name = replacement.trim().trim_start_matches('/').to_ascii_lowercase();
-                    self.composer_picked_command = Some((name, item.id.starts_with("builtin/")));
-                }
-                self.replace_composer_trigger(&trigger, replacement);
-                true
-            }
-            ComposerMenuAction::InsertPr(pr) => {
-                let replacement = if !pr.url.is_empty() {
-                    format!("{} ", pr.url)
-                } else {
-                    format!("#{} ", pr.number)
-                };
-                self.replace_composer_trigger(&trigger, &replacement);
-                true
-            }
+        self.replace_composer_trigger(&trigger, &item.inserted_text());
+        if let ComposerMenuAction::Builtin(name) = &item.action {
+            return self.execute_composer_builtin(name);
         }
+        if trigger.kind == ComposerTriggerKind::SlashCommand {
+            self.composer_picked_command = Some(item.slash_command());
+        }
+        true
     }
 
     /// Swaps what the user typed to open the menu for what they picked, leaving the rest of the
@@ -3198,14 +2855,8 @@ impl AppState {
 
     /// Whether the open thread's agent has a command called `name`.
     fn provider_offers_command(&self, name: &str) -> bool {
-        let Some(provider) = self.active_composer_provider() else {
-            return false;
-        };
         let cwd = self.active_composer_cwd().unwrap_or("");
-        provider
-            .slash_commands_for_cwd(cwd)
-            .iter()
-            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+        self.active_composer_provider().is_some_and(|p| p.offers_command(cwd, name))
     }
 
     /// Whether a typed `/name` is the app's to run. The agent's own command of that name goes

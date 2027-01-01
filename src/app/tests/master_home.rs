@@ -317,7 +317,6 @@ fn master_inline_question_and_plan_ready_wire_decode_and_implement() {
                         preview: None,
                     },
                 ],
-                multi_select: false,
                 ..UserInputQuestion::default()
             }],
             status: "pending".to_owned(),
@@ -2100,7 +2099,6 @@ fn open_to_answer_in_hq_slides_native_sheet_and_hides_duplicate_view_thread() {
                             preview: None,
                         },
                     ],
-                    multi_select: false,
                     ..UserInputQuestion::default()
                 },
                 UserInputQuestion {
@@ -2121,7 +2119,6 @@ fn open_to_answer_in_hq_slides_native_sheet_and_hides_duplicate_view_thread() {
                             preview: None,
                         },
                     ],
-                    multi_select: false,
                     ..UserInputQuestion::default()
                 },
             ],
@@ -2278,7 +2275,6 @@ fn remote_multi_question_keeps_view_thread_alongside_open_to_answer() {
                             preview: None,
                         },
                     ],
-                    multi_select: false,
                     ..UserInputQuestion::default()
                 },
                 UserInputQuestion {
@@ -2299,7 +2295,6 @@ fn remote_multi_question_keeps_view_thread_alongside_open_to_answer() {
                             preview: None,
                         },
                     ],
-                    multi_select: false,
                     ..UserInputQuestion::default()
                 },
             ],
@@ -2396,7 +2391,6 @@ fn hq_one_row_per_thread_live_suppression_read_dimming_and_scoped_clear_undo() {
             number: num,
             title: format!("PR #{num}"),
             state: "open".to_owned(),
-            is_draft: false,
             checks_state: Some("passing".to_owned()),
             review_decision: Some(if num == 263 {
                 "changes-requested".to_owned()
@@ -5099,13 +5093,11 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     // 2. First verify an errored project batch does NOT falsely drop open PRs.
     state.apply_event(ClientEvent::PullRequestsLoaded {
         result: PullRequestListResult {
-            entries: Vec::new(),
             errors: vec![PullRequestListProjectError {
                 project_id: "proj-helm".to_owned(),
                 project_title: "deploy-charts".to_owned(),
                 message: "temporary error".to_owned(),
             }],
-            truncated: false,
             ..Default::default()
         },
         merge: true,
@@ -5125,9 +5117,6 @@ fn hub_merged_and_closed_prs_clear_ready_across_startup_warm_cache_last_pr_in_re
     let _ = super::harness::commands(&rx);
     state.apply_event(ClientEvent::PullRequestsLoaded {
         result: PullRequestListResult {
-            entries: Vec::new(),
-            errors: Vec::new(),
-            truncated: false,
             ..Default::default()
         },
         merge: true,
@@ -6215,7 +6204,6 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
                 name: "main".to_owned(),
                 is_default: true,
                 current: true,
-                ..VcsRef::default()
             },
             VcsRef {
                 name: "release/2.0".to_owned(),
@@ -6311,7 +6299,7 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
     assert!(rt.find("master-launch-base-branch-btn").is_some());
     rt.click("master-launch-base-branch-btn");
     settle_frames(&mut rt, 2);
-    assert!(rt.state.master_feed.new_work.base_menu_open);
+    assert!(rt.state.master_feed.new_work.base.open);
     assert!(rt.find("master-launch-base-search").is_some());
     assert!(rt.find("master-launch-base-pr/3892").is_some());
     assert!(rt.find("master-launch-base-opt/release/2.0").is_some());
@@ -6319,7 +6307,7 @@ fn hub_new_work_popup_draft_hero_controls_and_isolated_launch() {
     // Esc closes the base-branch popover WITHOUT closing the New Work popup!
     rt.key(KeyEvent::from(Key::Escape));
     settle_frames(&mut rt, 2);
-    assert!(!rt.state.master_feed.new_work.base_menu_open);
+    assert!(!rt.state.master_feed.new_work.base.open);
     assert!(rt.find("master-launch-popup").is_some());
 
     // Re-open base popover and pick PR #3892 head branch.
@@ -6826,13 +6814,9 @@ fn hub_new_work_popup_supports_all_composer_tagging_triggers_across_envs() {
                 token: rem_token,
                 snapshot: Some(Box::new(ServerProviderWorkspaceSnapshot {
                     cwd: "/srv/remote-api".to_owned(),
-                    fallback_cwd: None,
                     checked_at: now_iso8601_utc(),
-                    slash_commands: Vec::new(),
-                    slash_commands_pending: None,
                     skills: vec![make_skill("remote-deploy", "Deploy remote API")],
-                    models: None,
-                    models_pending: None,
+                    ..Default::default()
                 })),
                 failed: false,
             },
@@ -7073,7 +7057,6 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         title: "Routing losses and hop limits".to_owned(),
         url: "https://github.com/acme/router-api/pull/4082".to_owned(),
         state: "open".to_owned(),
-        is_draft: false,
         checks_state: Some("passing".to_owned()),
         review_decision: Some("changes-requested".to_owned()),
         ..Default::default()
@@ -9183,7 +9166,6 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
                         preview: None,
                     },
                 ],
-                multi_select: false,
                 ..UserInputQuestion::default()
             }],
             status: "pending".to_owned(),
@@ -9288,7 +9270,6 @@ fn needs_you_question_options_stack_and_wrap_without_horizontal_clipping() {
                     value: Some("full-branch".to_owned()),
                     preview: None,
                 }],
-                multi_select: false,
                 ..UserInputQuestion::default()
             }],
             status: "pending".to_owned(),
@@ -9882,7 +9863,6 @@ fn hub_feed_row_glyphs_stay_consistent_across_read_unread_and_custom_rows() {
         title: "Decide thread".to_owned(),
         url: "https://github.com/acme/api/pull/101".to_owned(),
         state: "open".to_owned(),
-        is_draft: false,
         checks_state: Some("passing".to_owned()),
         review_decision: Some("changes-requested".to_owned()),
         ..Default::default()

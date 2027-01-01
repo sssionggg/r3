@@ -793,14 +793,7 @@ impl AppState {
                 state: Some(pr.state.clone()),
                 is_draft: pr.is_draft,
                 title: Some(pr.title.clone()),
-                head_branch: None,
-                base_branch: None,
-                checks_state: None,
-                review_decision: None,
-                mergeability: None,
-                rebase_required: None,
-                additions: None,
-                deletions: None,
+                ..Default::default()
             },
         };
         self.switch_tab(WorkspaceTab::PullRequests);

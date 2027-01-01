@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
 
-
 use rune::{
     Color, Cursor, El, PointerButton, PointerEvent, ScrollSpec, Tx, col, el, icon, row, text,
 };
@@ -8,181 +7,17 @@ use rune_kit::{
     ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
 };
 
-use crate::app::{
-    AppState, ComposerMenuItem, ComposerTrigger,
-    ComposerTriggerKind,
-};
+use crate::app::AppState;
 use crate::protocol::{
     PendingBackgroundTaskSummary, ThreadShell, TimelineItem, collapse_single_line,
     format_work_duration, line_notes_to_plain_text, parse_iso8601_utc_secs,
 };
 use crate::ui::theme::{
     Button, ICON_ALERT, ICON_CHEVRON_DOWN, ICON_CHEVRON_UP, ICON_CIRCLE_DOT_DASHED,
-    ICON_CIRCLE_STOP, ICON_CPU, ICON_FILE,
-    ICON_PEN, ICON_PLAY, ICON_PR, ICON_SHIELD, ICON_SLASH, ICON_SPARK, ICON_STASHED, ICON_STOP,
-    ICON_TERMINAL, ICON_TRASH, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn, group_label,
-    h_rule, icon_tile, is_dark, small_button, thread_state,
+    ICON_CIRCLE_STOP, ICON_CPU, ICON_PEN, ICON_PLAY, ICON_SHIELD, ICON_SPARK, ICON_STASHED,
+    ICON_STOP, ICON_TERMINAL, ICON_TRASH, ICON_ZAP, SCROLL_FADE, TabStop as _, close_icon_btn,
+    group_label, h_rule, icon_tile, is_dark, small_button, thread_state,
 };
-
-
-/// Floating Electron-style autocomplete menu directly above the composer card
-/// (`/` slash commands & skills, `$`/`:` skills, `#` pull requests, `@` workspace files).
-pub(super) fn render_composer_command_menu(
-    s: &AppState,
-    trigger: &ComposerTrigger,
-    items: &[ComposerMenuItem],
-    k: &Kit,
-) -> El {
-    let c = &k.c;
-    let (heading, trigger_icon) = match trigger.kind {
-        ComposerTriggerKind::SlashCommand => ("Commands", &ICON_SLASH),
-        ComposerTriggerKind::Skill => ("Skills", &ICON_SPARK),
-        ComposerTriggerKind::PullRequest => ("Pull requests", &ICON_PR),
-        ComposerTriggerKind::Path => ("Workspace files", &ICON_FILE),
-    };
-    let active_idx = if items.is_empty() {
-        0
-    } else {
-        s.composer_menu_index.min(items.len() - 1)
-    };
-
-    let header = row()
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .gap(6.0)
-        .center_y()
-        .child(icon(trigger_icon, 12.0).color(c.text_faint))
-        .child(text(heading).font(k.ty.small_medium).color(c.text_muted))
-        .child(el().grow(1.0))
-        .child(
-            text("↑↓ Navigate · ↵ Select · Esc")
-                .font(k.ty.small)
-                .color(c.text_faint),
-        );
-
-    let mut list = col()
-        .key("composer-command-list")
-        .w_full()
-        .max_h(240.0)
-        .min_h(0.0)
-        .shrink()
-        .px(6.0)
-        .py(5.0)
-        .gap(2.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .scroll_edge_fade(SCROLL_FADE);
-
-    if items.is_empty() {
-        let empty_text = if trigger.kind == ComposerTriggerKind::Path && !s.has_file_index() {
-            "Loading files…".to_owned()
-        } else if matches!(
-            trigger.kind,
-            ComposerTriggerKind::Skill | ComposerTriggerKind::SlashCommand
-        ) && s.is_active_workspace_skills_scanning()
-        {
-            "Searching workspace skills…".to_owned()
-        } else if trigger.kind == ComposerTriggerKind::Skill && trigger.query.trim().is_empty() {
-            "No skills found. Try / to browse provider commands.".to_owned()
-        } else {
-            format!("No matching {heading}")
-        };
-        list = list.child(
-            row().w_full().px(8.0).py(10.0).child(
-                text(empty_text)
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            ),
-        );
-    } else {
-        for (idx, item) in items.iter().enumerate() {
-            let is_active = idx == active_idx;
-            let show_leading_icon = match trigger.kind {
-                // Electron `ComposerCommandMenu`: slash commands already carry `/` in `item.label`,
-                // so omit a duplicate leading `/` icon (only show icon for skills/PRs/files).
-                ComposerTriggerKind::SlashCommand => false,
-                ComposerTriggerKind::Skill
-                | ComposerTriggerKind::PullRequest
-                | ComposerTriggerKind::Path => true,
-            };
-            let mut row_el = row()
-                .key(format!("composer-cmd/{}", item.id))
-                .role("button")
-                .label(format!("{} — {}", item.label, item.description))
-                .w_full()
-                // As tall as a row with a badge, so every row is the same height.
-                .min_h(29.0)
-                .px(8.0)
-                .gap(8.0)
-                .radius(7.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .a11y_selected(is_active)
-                .hover_fill(c.layer_02)
-                .fill(if is_active {
-                    crate::ui::theme::selection_fill(k)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.composer_menu_accept(idx);
-                    tx.focus("composer-input", false);
-                });
-
-            if show_leading_icon {
-                row_el = row_el.child(icon(trigger_icon, 12.5).color(if is_active {
-                    c.text_base
-                } else {
-                    c.text_faint
-                }));
-            }
-
-            row_el = row_el
-                .child(
-                    text(item.label.clone())
-                        .font(k.ty.small_medium)
-                        .color(if is_active {
-                            c.text_strong
-                        } else {
-                            c.text_base
-                        }),
-                )
-                .child(
-                    text(item.description.clone())
-                        .grow(1.0)
-                        .shrink()
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .truncate(),
-                );
-
-            if let Some(badge) = item.badge.as_deref() {
-                row_el = row_el.child(
-                    row()
-                        .px(6.0)
-                        .py(1.5)
-                        .radius(4.0)
-                        .fill(c.layer_03)
-                        .child(text(badge).font(k.ty.small).color(c.text_muted)),
-                );
-            }
-            list = list.child(row_el);
-        }
-    }
-
-    col()
-        .key("composer-command-menu")
-        .w_full()
-        .radius(12.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .clip_rounded(12.0)
-        .child(header)
-        .child(h_rule(k))
-        .child(list)
-}
 
 // A child summary only includes the request kind. Open the full thread before deciding.
 pub(super) fn render_child_requests(s: &AppState, k: &Kit) -> Option<El> {
@@ -282,6 +117,18 @@ pub(super) fn render_thread_handoff_banner(
     let c = &k.c;
     let can_operate = s.can("orchestration:operate");
     let tid = thread.id.clone();
+    let banner = |mark, tint, words: El| {
+        row()
+            .key(format!("handoff-banner/{}", thread.id))
+            .w_full()
+            .min_h(30.0)
+            .px(12.0)
+            .py(5.0)
+            .center_y()
+            .gap(8.0)
+            .child(icon(mark, 13.0).color(tint))
+            .child(words.grow(1.0).shrink().min_w(0.0).color(c.text_base))
+    };
 
     if thread.awaits_handoff_adoption() {
         let origin = thread
@@ -291,26 +138,15 @@ pub(super) fn render_thread_handoff_banner(
             .filter(|l| !l.trim().is_empty())
             .unwrap_or("a linked machine");
         let adopting = s.adopting_handoff_threads.contains(&thread.id);
-        let mut bar = row()
-            .key(format!("handoff-banner/{}", thread.id))
-            .w_full()
-            .min_h(30.0)
-            .px(12.0)
-            .py(5.0)
-            .center_y()
-            .gap(8.0)
-            .child(icon(&ICON_SHIELD, 13.0).color(c.info.fg))
-            .child(
-                text(format!(
-                    "Moved here over a limited link from {origin}. Make it a normal thread for full access."
-                ))
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .font(k.ty.small)
-                .color(c.text_base)
-                .wrap(),
-            );
+        let mut bar = banner(
+            &ICON_SHIELD,
+            c.info.fg,
+            text(format!(
+                "Moved here over a limited link from {origin}. Make it a normal thread for full access."
+            ))
+            .font(k.ty.small)
+            .wrap(),
+        );
         if can_operate {
             bar = bar.child(
                 small_button(
@@ -338,26 +174,15 @@ pub(super) fn render_thread_handoff_banner(
 
     match state {
         "pending" => {
-            let mut bar = row()
-                .key(format!("handoff-banner/{}", thread.id))
-                .w_full()
-                .min_h(30.0)
-                .px(12.0)
-                .py(5.0)
-                .center_y()
-                .gap(8.0)
-                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
-                .child(
-                    text(format!(
-                        "Moving to {machine} when this turn ends · Sending a message keeps it here."
-                    ))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .font(k.ty.small)
-                    .color(c.text_base)
-                    .truncate(),
-                );
+            let mut bar = banner(
+                &ICON_SPARK,
+                c.info.fg,
+                text(format!(
+                    "Moving to {machine} when this turn ends · Sending a message keeps it here."
+                ))
+                .font(k.ty.small)
+                .truncate(),
+            );
             if can_operate {
                 bar = bar.child(
                     small_button(
@@ -373,44 +198,22 @@ pub(super) fn render_thread_handoff_banner(
             Some(bar)
         }
         "departing" => Some(
-            row()
-                .key(format!("handoff-banner/{}", thread.id))
-                .w_full()
-                .min_h(30.0)
-                .px(12.0)
-                .py(5.0)
-                .center_y()
-                .gap(8.0)
-                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
-                .child(
-                    text(format!("Moving to {machine}…"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                ),
+            banner(
+                &ICON_SPARK,
+                c.info.fg,
+                text(format!("Moving to {machine}…"))
+                    .font(k.ty.small_medium)
+                    .truncate(),
+            ),
         ),
         "departed" => {
-            let mut bar = row()
-                .key(format!("handoff-banner/{}", thread.id))
-                .w_full()
-                .min_h(30.0)
-                .px(12.0)
-                .py(5.0)
-                .center_y()
-                .gap(8.0)
-                .child(icon(&ICON_SPARK, 13.0).color(c.info.fg))
-                .child(
-                    text(format!("Continues on {machine}"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small_medium)
-                        .color(c.text_base)
-                        .truncate(),
-                );
+            let mut bar = banner(
+                &ICON_SPARK,
+                c.info.fg,
+                text(format!("Continues on {machine}"))
+                    .font(k.ty.small_medium)
+                    .truncate(),
+            );
             if let (Some(env_id), Some(remote_tid)) = (
                 handoff.environment_id.clone().filter(|v| !v.is_empty()),
                 handoff.thread_id.clone().filter(|v| !v.is_empty()),
@@ -436,24 +239,13 @@ pub(super) fn render_thread_handoff_banner(
                 .filter(|e| !e.trim().is_empty())
                 .unwrap_or("The move did not complete.");
             let tid_retry = tid.clone();
-            let mut bar = row()
-                .key(format!("handoff-banner/{}", thread.id))
-                .w_full()
-                .min_h(30.0)
-                .px(12.0)
-                .py(5.0)
-                .center_y()
-                .gap(8.0)
-                .child(icon(&ICON_ALERT, 13.0).color(c.danger.fg))
-                .child(
-                    text(format!("Move to {machine} failed · {err}"))
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .font(k.ty.small)
-                        .color(c.text_base)
-                        .truncate(),
-                );
+            let mut bar = banner(
+                &ICON_ALERT,
+                c.danger.fg,
+                text(format!("Move to {machine} failed · {err}"))
+                    .font(k.ty.small)
+                    .truncate(),
+            );
             if can_operate {
                 bar = bar
                     .child(
@@ -585,6 +377,65 @@ pub(crate) fn render_run_stop(s: &AppState, thread_id: &str, k: &Kit) -> Option<
         );
     }
     Some(line)
+}
+
+/// A subagent of the thread, which opens when pressed, with a button to stop it if it still runs.
+/// `key` names it, `look` styles it, and `state` says in a word how it is doing.
+pub(crate) fn subagent_row(
+    s: &AppState,
+    sub: &ThreadShell,
+    key: &str,
+    look: impl FnOnce(El) -> El,
+    glyph: El,
+    (state, state_color): (&'static str, Color),
+    k: &Kit,
+) -> El {
+    let title = if sub.title.trim().is_empty() { "Subagent" } else { sub.title.as_str() };
+    let (id, title_open) = (sub.id.clone(), title.to_owned());
+    let driver = Some(sub.model_selection.provider_label().to_owned());
+    let open = row()
+        .key(format!("{key}/{}", sub.id))
+        .role("button")
+        .label(format!("Inspect subagent: {title}"))
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .px(8.0)
+        .py(5.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.open_subagent_thread(id.clone(), title_open.clone(), driver.clone(), false);
+            s.apply_pending_layout_effects(tx);
+        })
+        .child(glyph)
+        .child(
+            text(title.to_owned())
+                .grow(1.0)
+                .shrink()
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .truncate(),
+        )
+        .child(text(state).font(k.ty.small_medium).color(state_color));
+    let open = look(open);
+    let can_stop = s.can("orchestration:operate")
+        && (sub.is_busy() || sub.is_waiting() || s.is_thread_effectively_busy(&sub.id))
+        && s.can_stop_subagent_child(&sub.id);
+    if !can_stop {
+        return open.w_full();
+    }
+    let stop_id = sub.id.clone();
+    row().w_full().gap(4.0).center_y().child(open).child(
+        IconButton::new(&ICON_STOP)
+            .label("Stop subagent")
+            .control_size(ControlSize::Small)
+            .variant(IconButtonVariant::GhostMuted)
+            .on_press(move |s: &mut AppState| s.stop_subagent_child(&stop_id))
+            .build(k)
+            .key(format!("{key}-stop/{}", sub.id))
+            .shrink_by(0.0),
+    )
 }
 
 pub(super) fn render_activity(s: &AppState, can_operate: bool, k: &Kit) -> Option<El> {
@@ -745,76 +596,18 @@ pub(super) fn render_activity(s: &AppState, can_operate: bool, k: &Kit) -> Optio
         .px(10.0)
         .pb(8.0);
     if !subs.is_empty() {
-        let can_operate = s.can("orchestration:operate");
         let mut list = col().key("subagents-strip").w_full().gap(4.0);
         for sub in subs {
-            let sid = sub.id.clone();
-            let title = if sub.title.trim().is_empty() {
-                "Subagent".to_owned()
-            } else {
-                sub.title.clone()
-            };
-            let title_open = title.clone();
-            let driver_open = Some(sub.model_selection.provider_label().to_owned());
             let (st_label, st_color) = thread_state(sub, k);
-            let can_stop_sub = can_operate
-                && (sub.is_busy() || sub.is_waiting() || s.is_thread_effectively_busy(&sub.id))
-                && s.can_stop_subagent_child(&sub.id);
-            let open_btn = row()
-                .key(format!("subagent-row/{}", sub.id))
-                .role("button")
-                .label(format!("Inspect subagent: {title}"))
-                .tab_stop(k)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .px(8.0)
-                .py(5.0)
-                .gap(8.0)
-                .radius(6.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_03)
-                .fill(c.layer_02.alpha(0.5))
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_subagent_thread(
-                        sid.clone(),
-                        title_open.clone(),
-                        driver_open.clone(),
-                        false,
-                    );
-                    s.apply_pending_layout_effects(tx);
-                })
-                .child(icon(&ICON_CPU, 11.5).color(st_color))
-                .child(
-                    text(title)
-                        .grow(1.0)
-                        .shrink()
-                        .font(k.ty.small)
-                        .color(c.text_base)
-                        .truncate(),
-                )
-                .child(text(st_label).font(k.ty.small_medium).color(st_color));
-            let item_row = if can_stop_sub {
-                let stop_id = sub.id.clone();
-                row()
-                    .w_full()
-                    .gap(4.0)
-                    .center_y()
-                    .child(open_btn)
-                    .child(
-                        IconButton::new(&ICON_STOP)
-                            .label("Stop subagent")
-                            .control_size(ControlSize::Small)
-                            .variant(IconButtonVariant::GhostMuted)
-                            .on_press(move |s: &mut AppState| s.stop_subagent_child(&stop_id))
-                            .build(k)
-                            .key(format!("subagent-row-stop/{}", sub.id))
-                            .shrink_by(0.0),
-                    )
-            } else {
-                open_btn.w_full()
+            let look = |row: El| {
+                row.tab_stop(k)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .hover_fill(c.layer_03)
+                    .fill(c.layer_02.alpha(0.5))
             };
+            let glyph = icon(&ICON_CPU, 11.5).color(st_color);
+            let item_row = subagent_row(s, sub, "subagent-row", look, glyph, (st_label, st_color), k);
             list = list.child(item_row);
         }
         details = details.child(list);

@@ -686,7 +686,7 @@ fn resolve_thread_project(s: &AppState, project_id: &str) -> (String, Option<Str
 }
 
 fn resolve_pr_project(s: &AppState, pr: &PullRequestEntry) -> (String, Option<String>, String, bool) {
-    let (key, label, is_workspace_project) = s.resolved_pr_project(pr);
+    let (key, label, is_workspace_project) = s.resolved_pr_project_in_env("", pr);
     if is_workspace_project {
         (key.clone(), Some(key), label, false)
     } else {

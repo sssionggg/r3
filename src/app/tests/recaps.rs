@@ -310,7 +310,6 @@ fn recaps_wait_for_full_data_then_reveal_and_cache_for_reopen() {
         time_zone: "Asia/Kuala_Lumpur".into(),
         since_day: "2026-12-21".into(),
         until_day: "2026-12-21".into(),
-        buckets: Vec::new(),
         ..Default::default()
     };
     rt.update(|s, _| {

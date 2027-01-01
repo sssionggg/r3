@@ -189,67 +189,57 @@ fn clean_label(raw: &str) -> String {
     }
 }
 
+/// Whether text read one character at a time is inside double quotes or `[...]`/`(...)`/`{...}`.
+#[derive(Default)]
+struct Nesting {
+    in_quote: bool,
+    brackets: u32,
+    parens: u32,
+    braces: u32,
+}
+
+impl Nesting {
+    /// Reads `ch`. True when it is text outside all of them, rather than inside or a delimiter.
+    fn is_outside(&mut self, ch: char) -> bool {
+        match ch {
+            '"' => self.in_quote = !self.in_quote,
+            _ if self.in_quote => {}
+            '[' => self.brackets += 1,
+            ']' => self.brackets = self.brackets.saturating_sub(1),
+            '(' => self.parens += 1,
+            ')' => self.parens = self.parens.saturating_sub(1),
+            '{' => self.braces += 1,
+            '}' => self.braces = self.braces.saturating_sub(1),
+            _ => return self.brackets == 0 && self.parens == 0 && self.braces == 0,
+        }
+        false
+    }
+}
+
 /// Splits `s` on `sep` only when outside double quotes and `[...]`/`(...)`/`{...}` nesting.
 /// When `preserve_html_entities` is true and `sep == ';'`, avoids splitting `&amp;`, `&lt;`, etc.
 fn split_outside_delimiters(s: &str, sep: char, preserve_html_entities: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut in_quote = false;
-    let mut bracket_depth: i32 = 0;
-    let mut paren_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
-
+    let mut nesting = Nesting::default();
     for (i, ch) in s.char_indices() {
-        if ch == '"' {
-            in_quote = !in_quote;
+        if !nesting.is_outside(ch) || ch != sep {
             continue;
         }
-        if in_quote {
-            continue;
-        }
-        match ch {
-            '[' => {
-                bracket_depth += 1;
-                continue;
-            }
-            ']' => {
-                bracket_depth = (bracket_depth - 1).max(0);
-                continue;
-            }
-            '(' => {
-                paren_depth += 1;
-                continue;
-            }
-            ')' => {
-                paren_depth = (paren_depth - 1).max(0);
-                continue;
-            }
-            '{' => {
-                brace_depth += 1;
-                continue;
-            }
-            '}' => {
-                brace_depth = (brace_depth - 1).max(0);
-                continue;
-            }
-            _ => {}
-        }
-        if ch == sep && bracket_depth == 0 && paren_depth == 0 && brace_depth == 0 {
-            if preserve_html_entities && sep == ';' {
-                let prefix = &s[start..i];
-                if let Some(amp_idx) = prefix.rfind('&') {
-                    let entity = &prefix[amp_idx + 1..];
-                    if !entity.is_empty()
-                        && entity.len() <= 10
-                        && entity.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
-                    {
-                        continue;
-                    }
+        if preserve_html_entities && sep == ';' {
+            let prefix = &s[start..i];
+            if let Some(amp_idx) = prefix.rfind('&') {
+                let entity = &prefix[amp_idx + 1..];
+                if !entity.is_empty()
+                    && entity.len() <= 10
+                    && entity.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'#')
+                {
+                    continue;
                 }
             }
-            out.push(&s[start..i]);
-            start = i + ch.len_utf8();
         }
+        out.push(&s[start..i]);
+        start = i + ch.len_utf8();
     }
     out.push(&s[start..]);
     out
@@ -480,47 +470,9 @@ fn match_simple_connector(rest: &str) -> Option<(usize, EdgeStyle, bool, bool)> 
 
 /// Finds the first Mermaid flowchart connector outside brackets/quotes in `line`.
 fn find_next_connector(line: &str) -> Option<EdgeMatch> {
-    let mut bracket_depth: i32 = 0;
-    let mut paren_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
-    let mut in_quote = false;
-
+    let mut nesting = Nesting::default();
     for (i, ch) in line.char_indices() {
-        if ch == '"' {
-            in_quote = !in_quote;
-            continue;
-        }
-        if in_quote {
-            continue;
-        }
-        match ch {
-            '[' => {
-                bracket_depth += 1;
-                continue;
-            }
-            ']' => {
-                bracket_depth = (bracket_depth - 1).max(0);
-                continue;
-            }
-            '(' => {
-                paren_depth += 1;
-                continue;
-            }
-            ')' => {
-                paren_depth = (paren_depth - 1).max(0);
-                continue;
-            }
-            '{' => {
-                brace_depth += 1;
-                continue;
-            }
-            '}' => {
-                brace_depth = (brace_depth - 1).max(0);
-                continue;
-            }
-            _ => {}
-        }
-        if bracket_depth > 0 || paren_depth > 0 || brace_depth > 0 {
+        if !nesting.is_outside(ch) {
             continue;
         }
 

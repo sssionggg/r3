@@ -1358,6 +1358,51 @@ fn script_symbol(icon: &str) -> &'static str {
     }
 }
 
+/// The projects of an environment that a new thread can start in, the `current` one first and then
+/// the pinned ones, and "No project" if the environment has a folder for those threads.
+fn project_menu(s: &AppState, env_id: &str, current: Option<&str>, can_add: bool) -> PopupMenu {
+    let all_projects = s.projects_in_env(env_id);
+    let mut projects: Vec<&crate::protocol::ProjectShell> = all_projects
+        .iter()
+        .filter(|p| !p.id.is_empty() && p.archived_at.is_none())
+        .filter(|p| !s.is_project_scratch_in_env(env_id, p))
+        .collect();
+    let is_current = |p: &crate::protocol::ProjectShell| current == Some(p.id.as_str());
+    projects.sort_by_cached_key(|p| {
+        (!is_current(p), p.pinned_at.is_none(), p.title.to_ascii_lowercase())
+    });
+
+    let mut menu = PopupMenu::new();
+    let mut seen = HashSet::new();
+    for proj in projects {
+        if seen.insert(proj.id.as_str()) {
+            menu = menu.item(
+                PopupItem::new(format!("project:{}", proj.id), &proj.title)
+                    .checked(is_current(proj))
+                    .symbol("folder"),
+            );
+        }
+    }
+    let has_scratch = s.scratch_workspace_root_in_env(env_id).is_some();
+    if has_scratch {
+        if !seen.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.item(
+            PopupItem::new("no-project", "No project")
+                .checked(current.is_none())
+                .symbol("tray"),
+        );
+    }
+    if can_add {
+        if has_scratch || !seen.is_empty() {
+            menu = menu.separator();
+        }
+        menu = menu.item(PopupItem::new("add-project", "Add project…").symbol("plus"));
+    }
+    menu
+}
+
 /// Opens the native project picker menu on the new-thread draft hero canvas.
 pub fn open_draft_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &mut Tx) {
     let Some(thr) = s.active_thread().cloned() else {
@@ -1365,56 +1410,10 @@ pub fn open_draft_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &
     };
     s.clear_active_tooltip();
     s.draft_hero_project_menu_open = true;
-    s.draft_hero_base_menu_open = false;
+    s.draft_hero_base.open = false;
 
-    let is_no_project = s.is_draft_thread_no_project(&thr.id);
-    let mut projects: Vec<&crate::protocol::ProjectShell> = s
-        .projects
-        .iter()
-        .filter(|p| p.archived_at.is_none() && !s.is_project_scratch(p))
-        .collect();
-    projects.sort_by(|a, b| {
-        let a_cur = !is_no_project && a.id == thr.project_id;
-        let b_cur = !is_no_project && b.id == thr.project_id;
-        b_cur
-            .cmp(&a_cur)
-            .then_with(|| b.pinned_at.is_some().cmp(&a.pinned_at.is_some()))
-            .then_with(|| {
-                a.title
-                    .to_ascii_lowercase()
-                    .cmp(&b.title.to_ascii_lowercase())
-            })
-    });
-
-    let mut menu = PopupMenu::new();
-    let mut seen = HashSet::new();
-    for proj in projects {
-        if proj.id.is_empty() || !seen.insert(proj.id.clone()) {
-            continue;
-        }
-        let selected = !is_no_project && proj.id == thr.project_id;
-        menu = menu.item(
-            PopupItem::new(format!("project:{}", proj.id), &proj.title)
-                .checked(selected)
-                .symbol("folder"),
-        );
-    }
-
-    if s.scratch_workspace_root.is_some() {
-        if !seen.is_empty() {
-            menu = menu.separator();
-        }
-        menu = menu.item(
-            PopupItem::new("no-project", "No project")
-                .checked(is_no_project)
-                .symbol("tray"),
-        );
-    }
-
-    menu = menu
-        .separator()
-        .item(PopupItem::new("add-project", "Add project…").symbol("plus"));
-
+    let current = (!s.is_draft_thread_no_project(&thr.id)).then_some(thr.project_id.as_str());
+    let menu = project_menu(s, &s.environment.environment_id, current, true);
     tx.popup_menu(menu, anchor_key, |s: &mut AppState, picked, tx: &mut Tx| {
         s.draft_hero_project_menu_open = false;
         let Some(id) = picked else {
@@ -1444,7 +1443,7 @@ pub fn open_draft_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &
 pub fn open_master_new_work_project_menu(s: &mut AppState, anchor_key: &'static str, tx: &mut Tx) {
     s.clear_active_tooltip();
     s.master_feed.new_work.project_menu_open = true;
-    s.master_feed.new_work.base_menu_open = false;
+    s.master_feed.new_work.base.open = false;
     s.master_feed.new_work.env_menu_open = false;
     if s.is_master_new_work_model_picker_open() {
         s.side_chat_model_picker_thread = None;
@@ -1455,62 +1454,9 @@ pub fn open_master_new_work_project_menu(s: &mut AppState, anchor_key: &'static 
     let target_env = s.master_new_work_env_id();
     let is_focused_env =
         crate::app::master_feed::norm_env_id(&s.environment.environment_id) == target_env;
-    let is_no_project = s.master_new_work_is_no_project();
-    let cur_proj_id = s
-        .master_new_work_project()
-        .map(|p| p.id)
-        .unwrap_or_default();
-
-    let all_projects = s.projects_in_env(&target_env);
-    let mut projects: Vec<&crate::protocol::ProjectShell> = all_projects
-        .iter()
-        .filter(|p| p.archived_at.is_none() && !s.is_project_scratch_in_env(&target_env, p))
-        .collect();
-    projects.sort_by(|a, b| {
-        let a_cur = !is_no_project && a.id == cur_proj_id;
-        let b_cur = !is_no_project && b.id == cur_proj_id;
-        b_cur
-            .cmp(&a_cur)
-            .then_with(|| b.pinned_at.is_some().cmp(&a.pinned_at.is_some()))
-            .then_with(|| {
-                a.title
-                    .to_ascii_lowercase()
-                    .cmp(&b.title.to_ascii_lowercase())
-            })
-    });
-
-    let mut menu = PopupMenu::new();
-    let mut seen = HashSet::new();
-    for proj in projects {
-        if proj.id.is_empty() || !seen.insert(proj.id.clone()) {
-            continue;
-        }
-        let selected = !is_no_project && proj.id == cur_proj_id;
-        menu = menu.item(
-            PopupItem::new(format!("project:{}", proj.id), &proj.title)
-                .checked(selected)
-                .symbol("folder"),
-        );
-    }
-
-    if s.scratch_workspace_root_in_env(&target_env).is_some() {
-        if !seen.is_empty() {
-            menu = menu.separator();
-        }
-        menu = menu.item(
-            PopupItem::new("no-project", "No project")
-                .checked(is_no_project)
-                .symbol("tray"),
-        );
-    }
-
-    if is_focused_env {
-        if !seen.is_empty() || s.scratch_workspace_root_in_env(&target_env).is_some() {
-            menu = menu.separator();
-        }
-        menu = menu.item(PopupItem::new("add-project", "Add project…").symbol("plus"));
-    }
-
+    let current = (!s.master_new_work_is_no_project())
+        .then(|| s.master_new_work_project().map(|p| p.id).unwrap_or_default());
+    let menu = project_menu(s, &target_env, current.as_deref(), is_focused_env);
     tx.popup_menu(menu, anchor_key, |s: &mut AppState, picked, tx: &mut Tx| {
         s.master_feed.new_work.project_menu_open = false;
         let Some(id) = picked else {

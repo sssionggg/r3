@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(dead_code)]
 
 mod activity;
 mod browser;
@@ -53,92 +52,52 @@ pub const ACCESS_TOKEN_TYPE: &str = "urn:ietf:params:oauth:token-type:access_tok
 pub const BOOTSTRAP_TOKEN_TYPE: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct EnvironmentPlatform {
-    #[serde(default)]
     pub os: String,
-    #[serde(default)]
     pub arch: String,
-    #[serde(default)]
     pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct EnvironmentCapabilities {
-    #[serde(default)]
     pub ws_ack_window: Option<u32>,
-    #[serde(default)]
     pub host_pressure: Option<bool>,
-    #[serde(default)]
     pub thread_handoff_blocked: Option<bool>,
-    #[serde(default)]
     pub thread_force_stop: Option<bool>,
-    #[serde(default)]
     pub thread_stop: Option<bool>,
-    #[serde(default)]
     pub thread_visited_tracking: Option<bool>,
-    #[serde(default)]
     pub command_output_streaming: Option<bool>,
-    #[serde(default)]
     pub pull_request_checks: Option<bool>,
-    #[serde(default)]
     pub peer_links: Option<bool>,
-    #[serde(default)]
     pub peer_link_pairing_codes: Option<bool>,
-    #[serde(default)]
     pub link_client_pairing: Option<bool>,
-    #[serde(default)]
     pub link_pairing_for_link: Option<bool>,
-    #[serde(default)]
     pub environment_name: Option<bool>,
-    #[serde(default)]
     pub environment_icon: Option<bool>,
-    #[serde(default)]
     pub usage_limit_sources: Option<bool>,
-    #[serde(default)]
     pub provider_workspace_snapshots_on_demand: Option<bool>,
-    #[serde(default)]
     pub server_browser: Option<bool>,
-    #[serde(default)]
     pub fast_worktree_checkout: Option<bool>,
-    #[serde(default)]
     pub create_worktree_ahead: Option<bool>,
-    #[serde(default)]
     pub thread_workspace_moves: Option<bool>,
-    #[serde(default)]
     pub guest_share_list: Option<bool>,
-    #[serde(default)]
     pub base64_file_transfer: Option<bool>,
-    #[serde(default)]
     pub shell_thread_families: Option<bool>,
-    #[serde(default)]
     pub shell_older_settled: Option<bool>,
-    #[serde(default)]
     pub thread_import: Option<bool>,
-    #[serde(default)]
     pub issue_linked_threads: Option<bool>,
-    #[serde(default)]
     pub server_self_update: Option<String>,
-    #[serde(default)]
     pub server_self_update_progress: Option<bool>,
-    #[serde(default)]
     pub database_storage: Option<bool>,
-    #[serde(default)]
     pub storage_cleanup: Option<bool>,
-    #[serde(default)]
     pub storage_cleanup_run: Option<bool>,
-    #[serde(default)]
     pub agent_mcp_server_updates: Option<bool>,
-    #[serde(default)]
     pub one_time_schedules: Option<bool>,
-    #[serde(default)]
     pub scheduled_task_thread_modes: Option<bool>,
-    #[serde(default)]
     pub scheduled_task_send_mode: Option<bool>,
-    #[serde(default)]
     pub scheduled_task_gate_scripts: Option<bool>,
-    #[serde(default)]
     pub wrapped_history: Option<bool>,
 }
 
@@ -182,11 +141,9 @@ impl EnvironmentDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerDirectEndpoint {
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub http_base_url: String,
 }
 
@@ -219,11 +176,9 @@ pub struct ProviderOptionDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ModelCapabilities {
-    #[serde(default)]
     pub option_descriptors: Vec<ProviderOptionDescriptor>,
-    #[serde(default)]
     pub option_profile_id: Option<String>,
 }
 
@@ -269,24 +224,18 @@ pub struct ServerProviderUsageWindow {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderUsageUnavailable {
-    #[serde(default)]
     pub reason: String,
-    #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderUsageLimits {
-    #[serde(default)]
     pub checked_at: String,
-    #[serde(default)]
     pub windows: Vec<ServerProviderUsageWindow>,
-    #[serde(default)]
     pub zero_spend_cap: Option<bool>,
-    #[serde(default)]
     pub unavailable: Option<ServerProviderUsageUnavailable>,
 }
 
@@ -337,23 +286,15 @@ fn default_true_proto() -> bool {
 pub const PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS: i64 = 5 * 60_000;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderWorkspaceSnapshot {
-    #[serde(default)]
     pub cwd: String,
-    #[serde(default)]
     pub fallback_cwd: Option<String>,
-    #[serde(default)]
     pub checked_at: String,
-    #[serde(default)]
     pub slash_commands: Vec<ServerProviderSlashCommand>,
-    #[serde(default)]
     pub slash_commands_pending: Option<bool>,
-    #[serde(default)]
     pub skills: Vec<ServerProviderSkill>,
-    #[serde(default)]
     pub models: Option<Vec<ServerProviderModel>>,
-    #[serde(default)]
     pub models_pending: Option<bool>,
 }
 
@@ -369,50 +310,36 @@ impl ServerProviderWorkspaceSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderSetup {
-    #[serde(default)]
     pub can_authenticate: bool,
-    #[serde(default)]
     pub can_install: bool,
-    #[serde(default)]
     pub documentation_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderVersionAdvisory {
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub current_version: Option<String>,
-    #[serde(default)]
     pub latest_version: Option<String>,
-    #[serde(default)]
     pub update_command: Option<String>,
-    #[serde(default)]
     pub can_update: bool,
-    #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerProviderUpdateState {
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProviderAuthCredentialField {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub secret: bool,
 }
 
@@ -461,21 +388,14 @@ pub enum ProviderAuthInteraction {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProviderAuthState {
-    #[serde(default)]
     pub instance_id: String,
-    #[serde(default)]
     pub phase: String,
-    #[serde(default)]
     pub flow_id: Option<String>,
-    #[serde(default)]
     pub authorization_url: Option<String>,
-    #[serde(default)]
     pub expires_at: Option<String>,
-    #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
     pub interaction: Option<ProviderAuthInteraction>,
 }
 
@@ -501,21 +421,14 @@ impl ProviderAuthState {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct DatabaseStorageStatus {
-    #[serde(default)]
     pub database_bytes: u64,
-    #[serde(default)]
     pub reclaimable_bytes: u64,
-    #[serde(default)]
     pub incremental_vacuum_enabled: bool,
-    #[serde(default)]
     pub compact_command: String,
-    #[serde(default)]
     pub can_reclaim: Option<bool>,
-    #[serde(default)]
     pub can_reclaim_incremental: Option<bool>,
-    #[serde(default)]
     pub reclaim_failure: Option<String>,
 }
 
@@ -538,94 +451,68 @@ impl DatabaseStorageStatus {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadToolOverrides {
-    #[serde(default)]
     pub mcp_servers: std::collections::BTreeMap<String, bool>,
-    #[serde(default)]
     pub skills: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerNpmRelease {
-    #[serde(default)]
     pub version: String,
-    #[serde(default)]
     pub database_migration: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerSelfUpdateResult {
-    #[serde(default)]
     pub target_version: String,
-    #[serde(default)]
     pub method: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct StorageCleanupCounts {
-    #[serde(default)]
     pub removed: u64,
-    #[serde(default)]
     pub kept: u64,
-    #[serde(default)]
     pub failed: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct StorageCleanupReport {
-    #[serde(default)]
     pub trigger: String,
-    #[serde(default)]
     pub started_at: String,
-    #[serde(default)]
     pub finished_at: String,
-    #[serde(default)]
     pub counts: StorageCleanupCounts,
-    #[serde(default)]
     pub bytes_freed: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AgentToolsMcpServer {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub summary: String,
-    #[serde(default)]
     pub defined_by: String,
-    #[serde(default)]
     pub settings_enabled: bool,
-    #[serde(default)]
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AgentToolsSkill {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub providers: Vec<String>,
-    #[serde(default)]
     pub settings_enabled: bool,
-    #[serde(default)]
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct AgentToolsList {
-    #[serde(default)]
     pub mcp_servers: Vec<AgentToolsMcpServer>,
-    #[serde(default)]
     pub skills: Vec<AgentToolsSkill>,
 }
 
@@ -640,94 +527,66 @@ pub struct ConfiguredMcpServer {
 
 /// Unpersisted predicted next prompt emitted by `orchestration.subscribePromptSuggestion`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PromptSuggestion {
-    #[serde(default)]
     pub run_id: String,
-    #[serde(default)]
     pub text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedModel {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub family: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedPrompt {
-    #[serde(default)]
     pub t: usize,
-    #[serde(default)]
     pub at: u64,
-    #[serde(default)]
     pub f: String,
-    #[serde(default)]
     pub m: Option<usize>,
-    #[serde(default)]
     pub phone: Option<u8>,
-    #[serde(default)]
     pub untyped: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedTask {
-    #[serde(default)]
     pub t: usize,
-    #[serde(default)]
     pub at: u64,
-    #[serde(default)]
     pub from: Option<usize>,
-    #[serde(default)]
     pub to: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedSpendItem {
-    #[serde(default)]
     pub t: usize,
-    #[serde(default)]
     pub m: Option<usize>,
-    #[serde(default)]
     pub d: Option<String>,
-    #[serde(default)]
     pub usd: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedSpend {
-    #[serde(default)]
     pub since: u64,
-    #[serde(default)]
     pub items: Vec<WrappedSpendItem>,
-    #[serde(default)]
     pub by_day: Option<Vec<(usize, u64, f64)>>,
 }
 
 /// Annual activity history returned by `server.getWrappedHistory` (`packages/contracts/src/wrapped.ts`).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WrappedHistory {
-    #[serde(default)]
     pub threads: Vec<String>,
-    #[serde(default)]
     pub models: Vec<WrappedModel>,
-    #[serde(default)]
     pub prompts: Vec<WrappedPrompt>,
-    #[serde(default)]
     pub settled: Vec<(usize, u64)>,
-    #[serde(default)]
     pub turns: Vec<(usize, u64, u64)>,
-    #[serde(default)]
     pub tasks: Vec<WrappedTask>,
-    #[serde(default)]
     pub spend: Option<WrappedSpend>,
 }
 
@@ -1156,6 +1015,12 @@ impl ServerProvider {
         self.supported_runtime_modes.is_empty()
             || self.supported_runtime_modes.iter().any(|m| m == mode)
     }
+
+    pub fn offers_command(&self, cwd: &str, name: &str) -> bool {
+        self.slash_commands_for_cwd(cwd)
+            .iter()
+            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1195,29 +1060,18 @@ impl DefaultModels {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ServerConfigSnapshot {
-    #[serde(default)]
     pub environment: Option<EnvironmentDescriptor>,
-    #[serde(default)]
     pub scratch_workspace_root: Option<String>,
-    #[serde(default)]
     pub new_projects_root: Option<String>,
-    #[serde(default)]
     pub providers: Vec<ServerProvider>,
-    #[serde(default)]
     pub model_capability_profiles: std::collections::HashMap<String, Vec<ProviderOptionDescriptor>>,
-    #[serde(default)]
     pub available_editors: Vec<String>,
-    #[serde(default)]
     pub direct_endpoints: Option<Vec<ServerDirectEndpoint>>,
-    #[serde(default)]
     pub shell_thread_families: Option<bool>,
-    #[serde(default)]
     pub shell_older_settled: Option<bool>,
-    #[serde(default)]
     pub last_event_loop_stall: Option<ServerEventLoopStall>,
-    #[serde(default)]
     pub settings: Value,
 }
 
@@ -1244,20 +1098,16 @@ where
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct FilesystemBrowseEntry {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub full_path: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct FilesystemBrowseResult {
-    #[serde(default)]
     pub parent_path: String,
-    #[serde(default)]
     pub entries: Vec<FilesystemBrowseEntry>,
 }
 
@@ -1282,17 +1132,12 @@ pub struct SourceControlProviderAuth {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SourceControlProviderDiscoveryItem {
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub install_hint: String,
-    #[serde(default)]
     pub auth: SourceControlProviderAuth,
 }
 
@@ -1304,52 +1149,37 @@ pub struct SourceControlDiscoveryResult {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SourceControlRepositoryInfo {
-    #[serde(default)]
     pub provider: String,
-    #[serde(default)]
     pub name_with_owner: String,
-    #[serde(default)]
     pub url: String,
-    #[serde(default)]
     pub ssh_url: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProjectCreateNewResult {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub workspace_root: String,
-    #[serde(default)]
     pub commit_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProjectCloneStartResult {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub cwd: String,
-    #[serde(default)]
     pub remote_url: String,
-    #[serde(default)]
     pub repository: Option<SourceControlRepositoryInfo>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ModelSelection {
-    #[serde(default)]
     pub instance_id: Option<String>,
-    #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
     pub model: String,
-    #[serde(default)]
     pub options: Option<Value>,
 }
 
@@ -1470,11 +1300,9 @@ impl ModelSelection {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct RepositoryIdentity {
-    #[serde(default)]
     pub canonical_key: String,
-    #[serde(default)]
     pub provider: Option<String>,
 }
 
@@ -1528,13 +1356,11 @@ fn deserialize_delegated_from_bool<'de, D: serde::Deserializer<'de>>(
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct LatestVisibleMessage {
-    #[serde(default)]
     pub role: String,
-    #[serde(default, deserialize_with = "deserialize_capped_preview_text")]
+    #[serde(deserialize_with = "deserialize_capped_preview_text")]
     pub text: String,
-    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -1550,17 +1376,12 @@ pub struct PendingRuntimeRequestSummary {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadLineage {
-    #[serde(default)]
     pub parent_thread_id: Option<String>,
-    #[serde(default)]
     pub relationship_to_parent: Option<String>,
-    #[serde(default)]
     pub root_thread_id: Option<String>,
-    #[serde(default)]
     pub side_chat: Option<bool>,
-    #[serde(default)]
     pub workflow_step: Option<bool>,
 }
 
@@ -1591,15 +1412,11 @@ impl ThreadLineage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadLinkOrigin {
-    #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub access: Option<String>,
-    #[serde(default)]
     pub adopted: Option<bool>,
 }
 
@@ -1610,128 +1427,85 @@ impl ThreadLinkOrigin {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadHandoff {
-    #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
     pub handoff_id: Option<String>,
-    #[serde(default)]
     pub environment_id: Option<String>,
-    #[serde(default)]
     pub label: Option<String>,
-    #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
     pub thread_id: Option<String>,
-    #[serde(default)]
     pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadHandoffProjectChoice {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub workspace_root: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadHandoffOption {
-    #[serde(default)]
     pub environment_id: String,
-    #[serde(default)]
     pub label: String,
-    #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
     pub project_selection_required: Option<bool>,
-    #[serde(default)]
     pub project_choices: Vec<ThreadHandoffProjectChoice>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadHandoffOptionsResult {
-    #[serde(default)]
     pub options: Vec<ThreadHandoffOption>,
-    #[serde(default)]
     pub scratch: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadGroup {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub name: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadPullRequestSnapshot {
-    #[serde(default)]
     pub state: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub head_branch: Option<String>,
-    #[serde(default)]
     pub base_branch: Option<String>,
-    #[serde(default)]
     pub is_draft: Option<bool>,
-    #[serde(default)]
     pub additions: Option<usize>,
-    #[serde(default)]
     pub deletions: Option<usize>,
-    #[serde(default)]
     pub changed_files: Option<usize>,
-    #[serde(default)]
     pub review_decision: Option<String>,
-    #[serde(default)]
     pub checks_state: Option<String>,
-    #[serde(default)]
     pub mergeability: Option<String>,
-    #[serde(default)]
     pub rebase_required: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadPullRequestLink {
-    #[serde(default)]
     pub host: String,
-    #[serde(default)]
     pub repository: String,
-    #[serde(default)]
     pub number: u64,
-    #[serde(default)]
     pub url: String,
-    #[serde(default)]
     pub source: String,
-    #[serde(default)]
     pub linked_at: String,
-    #[serde(default)]
     pub snapshot: Option<Box<ThreadPullRequestSnapshot>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadLinkedPullRequest {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub repository: String,
-    #[serde(default)]
     pub number: u64,
-    #[serde(default)]
     pub url: String,
 }
 
@@ -1757,6 +1531,46 @@ pub struct ResolvedThreadPr {
     pub deletions: Option<usize>,
 }
 
+impl ThreadPullRequestLink {
+    /// The pull request as the server saw it last, for a thread of project `project_id`.
+    fn resolved(&self, project_id: &str) -> ResolvedThreadPr {
+        let snap = self.snapshot.as_deref().cloned().unwrap_or_default();
+        ResolvedThreadPr {
+            project_id: project_id.to_owned(),
+            host: (!self.host.is_empty()).then(|| self.host.clone()),
+            repository: self.repository.clone(),
+            number: self.number,
+            url: self.url.clone(),
+            state: snap.state,
+            is_draft: snap.is_draft.unwrap_or(false),
+            title: snap.title,
+            head_branch: snap.head_branch,
+            base_branch: snap.base_branch,
+            checks_state: snap.checks_state,
+            review_decision: snap.review_decision,
+            mergeability: snap.mergeability,
+            rebase_required: snap.rebase_required,
+            additions: snap.additions,
+            deletions: snap.deletions,
+        }
+    }
+}
+
+impl ThreadLinkedPullRequest {
+    /// The pull request, of which only the address is known. It is in the project of the thread,
+    /// `project_id`, if the server doesn't say another one.
+    fn resolved(&self, project_id: &str) -> ResolvedThreadPr {
+        let own_project = Some(self.project_id.as_str()).filter(|id| !id.is_empty());
+        ResolvedThreadPr {
+            project_id: own_project.unwrap_or(project_id).to_owned(),
+            repository: self.repository.clone(),
+            number: self.number,
+            url: self.url.clone(),
+            ..ResolvedThreadPr::default()
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadPrBadge {
     /// Display text: `"{number}"` for 1 PR, `"+{count}"` when multiple PRs are linked.
@@ -1768,62 +1582,42 @@ pub struct ThreadPrBadge {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PendingBackgroundTaskSummary {
-    #[serde(default)]
     pub task_id: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub command: Option<String>,
-    #[serde(default)]
     pub item_id: Option<String>,
-    #[serde(default)]
     pub native_item_id: Option<String>,
-    #[serde(default)]
     pub child_thread_id: Option<String>,
-    #[serde(default)]
     pub awaited: Option<bool>,
-    #[serde(default)]
     pub needs_user_action: Option<bool>,
-    #[serde(default)]
     pub needs_user_action_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadTitleRegeneration {
-    #[serde(default)]
     pub request_id: String,
-    #[serde(default)]
     pub started_at: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct LastThreadTitleRegeneration {
-    #[serde(default)]
     pub request_id: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub message: Option<String>,
-    #[serde(default)]
     pub completed_at: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadGuestShareSummary {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub host: String,
-    #[serde(default)]
     pub expires_at: String,
-    #[serde(default)]
     pub guest_name: Option<String>,
 }
 
@@ -2323,25 +2117,7 @@ impl ThreadShell {
             }) {
                 continue;
             }
-            let snap = link.snapshot.as_ref();
-            out.push(ResolvedThreadPr {
-                project_id: self.project_id.clone(),
-                host: (!link.host.is_empty()).then(|| link.host.clone()),
-                repository: link.repository.clone(),
-                number: link.number,
-                url: link.url.clone(),
-                state: snap.and_then(|s| s.state.clone()),
-                is_draft: snap.and_then(|s| s.is_draft).unwrap_or(false),
-                title: snap.and_then(|s| s.title.clone()),
-                head_branch: snap.and_then(|s| s.head_branch.clone()),
-                base_branch: snap.and_then(|s| s.base_branch.clone()),
-                checks_state: snap.and_then(|s| s.checks_state.clone()),
-                review_decision: snap.and_then(|s| s.review_decision.clone()),
-                mergeability: snap.and_then(|s| s.mergeability.clone()),
-                rebase_required: snap.and_then(|s| s.rebase_required),
-                additions: snap.and_then(|s| s.additions),
-                deletions: snap.and_then(|s| s.deletions),
-            });
+            out.push(link.resolved(&self.project_id));
         }
         if out.is_empty() {
             for fallback in [
@@ -2360,28 +2136,7 @@ impl ThreadShell {
                 {
                     continue;
                 }
-                out.push(ResolvedThreadPr {
-                    project_id: if fallback.project_id.is_empty() {
-                        self.project_id.clone()
-                    } else {
-                        fallback.project_id.clone()
-                    },
-                    host: None,
-                    repository: fallback.repository.clone(),
-                    number: fallback.number,
-                    url: fallback.url.clone(),
-                    state: None,
-                    is_draft: false,
-                    title: None,
-                    head_branch: None,
-                    base_branch: None,
-                    checks_state: None,
-                    review_decision: None,
-                    mergeability: None,
-                    rebase_required: None,
-                    additions: None,
-                    deletions: None,
-                });
+                out.push(fallback.resolved(&self.project_id));
             }
         }
         out
@@ -2436,26 +2191,7 @@ impl ThreadShell {
         }
 
         let (total_count, primary) = if let Some(link) = primary_link {
-            let snap = link.snapshot.as_deref();
-            let primary = ResolvedThreadPr {
-                project_id: self.project_id.clone(),
-                host: (!link.host.is_empty()).then(|| link.host.clone()),
-                repository: link.repository.clone(),
-                number: link.number,
-                url: link.url.clone(),
-                state: snap.and_then(|s| s.state.clone()),
-                is_draft: snap.and_then(|s| s.is_draft).unwrap_or(false),
-                title: snap.and_then(|s| s.title.clone()),
-                head_branch: snap.and_then(|s| s.head_branch.clone()),
-                base_branch: snap.and_then(|s| s.base_branch.clone()),
-                checks_state: snap.and_then(|s| s.checks_state.clone()),
-                review_decision: snap.and_then(|s| s.review_decision.clone()),
-                mergeability: snap.and_then(|s| s.mergeability.clone()),
-                rebase_required: snap.and_then(|s| s.rebase_required),
-                additions: snap.and_then(|s| s.additions),
-                deletions: snap.and_then(|s| s.deletions),
-            };
-            (seen.len(), primary)
+            (seen.len(), link.resolved(&self.project_id))
         } else {
             let mut fallback_primary: Option<&ThreadLinkedPullRequest> = None;
             let mut fallback_nums: [u64; 2] = [0; 2];
@@ -2478,29 +2214,7 @@ impl ThreadShell {
             }
             let fallback = fallback_primary?;
             best_rank = 4; // "open"
-            let primary = ResolvedThreadPr {
-                project_id: if fallback.project_id.is_empty() {
-                    self.project_id.clone()
-                } else {
-                    fallback.project_id.clone()
-                },
-                host: None,
-                repository: fallback.repository.clone(),
-                number: fallback.number,
-                url: fallback.url.clone(),
-                state: None,
-                is_draft: false,
-                title: None,
-                head_branch: None,
-                base_branch: None,
-                checks_state: None,
-                review_decision: None,
-                mergeability: None,
-                rebase_required: None,
-                additions: None,
-                deletions: None,
-            };
-            (count, primary)
+            (count, fallback.resolved(&self.project_id))
         };
 
         let text = if total_count > 1 {
@@ -2520,20 +2234,9 @@ impl ThreadShell {
     /// `max(createdAt, latestUserAuthoredMessageAt ?? latestRunRequestedAt)`.
     /// Deliberately excludes `updatedAt` so active streaming updates never reorder running threads.
     pub fn working_sort_timestamp(&self) -> &str {
-        let send_ts = self
-            .latest_user_authored_message_at
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.latest_run_requested_at
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| {
-                self.latest_user_message_at
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-            });
+        let send_ts = filled(&self.latest_user_authored_message_at)
+            .or_else(|| filled(&self.latest_run_requested_at))
+            .or_else(|| filled(&self.latest_user_message_at));
         match (
             (!self.created_at.is_empty()).then_some(self.created_at.as_str()),
             send_ts,
@@ -2556,41 +2259,25 @@ impl ThreadShell {
             .filter(|u| parse_iso8601_utc_ms(u).is_some_and(|ms| ms <= now_ms));
         [
             (!self.created_at.is_empty()).then_some(self.created_at.as_str()),
-            self.unsettled_at.as_deref().filter(|s| !s.is_empty()),
+            filled(&self.unsettled_at),
             woke_ts,
-            self.latest_run_requested_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
-            self.latest_run_completed_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
+            filled(&self.latest_run_requested_at),
+            filled(&self.latest_run_completed_at),
         ]
         .into_iter()
         .flatten()
         .max()
-        .or_else(|| {
-            self.latest_user_message_at
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        })
+        .or_else(|| filled(&self.latest_user_message_at))
         .unwrap_or(self.updated_at.as_str())
     }
 
     /// Display & settled activity timestamp matching `resolveThreadActivityTimestamp`.
     pub fn display_activity_timestamp(&self) -> &str {
         [
-            self.latest_user_message_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
-            self.latest_run_requested_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
-            self.latest_run_started_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
-            self.latest_run_completed_at
-                .as_deref()
-                .filter(|s| !s.is_empty()),
+            filled(&self.latest_user_message_at),
+            filled(&self.latest_run_requested_at),
+            filled(&self.latest_run_started_at),
+            filled(&self.latest_run_completed_at),
         ]
         .into_iter()
         .flatten()
@@ -2599,10 +2286,7 @@ impl ThreadShell {
     }
 
     pub fn settled_sort_timestamp(&self) -> &str {
-        self.settled_at
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.display_activity_timestamp())
+        filled(&self.settled_at).unwrap_or_else(|| self.display_activity_timestamp())
     }
 
     pub fn is_regenerating_title(&self) -> bool {
@@ -2719,6 +2403,11 @@ impl ThreadShell {
     }
 }
 
+/// A timestamp that may be missing or sent as an empty text.
+fn filled<S: std::ops::Deref<Target = str>>(stamp: &Option<S>) -> Option<&str> {
+    stamp.as_deref().filter(|s| !s.is_empty())
+}
+
 /// Picks the deterministic initial thread to select and preload on connect:
 /// prefers listed, non-archived, non-settled threads ordered by pinned then updatedAt DESC,
 /// falling back to the newest listed non-archived thread.
@@ -2740,55 +2429,41 @@ pub fn pick_initial_thread(threads: &[ThreadShell]) -> Option<&ThreadShell> {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ArchivedShellSnapshot {
-    #[serde(default)]
     pub snapshot_sequence: u64,
-    #[serde(default)]
     pub projects: Vec<ProjectShell>,
-    #[serde(default)]
     pub threads: Vec<ThreadShell>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct OlderSettledCount {
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub count: usize,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct OlderSettledSummary {
-    #[serde(default)]
     pub before: String,
-    #[serde(default)]
     pub as_of_sequence: u64,
-    #[serde(default)]
     pub counts: Vec<OlderSettledCount>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct OlderSettledThreadsPage {
-    #[serde(default)]
     pub snapshot_sequence: u64,
-    #[serde(default)]
     pub threads: Vec<ThreadShell>,
-    #[serde(default)]
     pub counts: Vec<OlderSettledCount>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadServerFindMatch {
-    #[serde(default)]
     pub entry_id: String,
-    #[serde(default)]
     pub run_id: Option<String>,
-    #[serde(default)]
     pub occurrence: usize,
 }
 
@@ -2808,21 +2483,14 @@ pub struct ThreadSearchInThreadResult {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ShellSnapshot {
-    #[serde(default)]
     pub snapshot_sequence: u64,
-    #[serde(default)]
     pub event_log_id: Option<String>,
-    #[serde(default)]
     pub project_identities: Option<String>,
-    #[serde(default)]
     pub projects: Vec<ProjectShell>,
-    #[serde(default)]
     pub threads: Vec<ThreadShell>,
-    #[serde(default)]
     pub archived_threads: Vec<ThreadShell>,
-    #[serde(default)]
     pub older_settled: Option<OlderSettledSummary>,
 }
 
@@ -2935,19 +2603,13 @@ impl CachedThreadPage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadHistoryPage {
-    #[serde(default)]
     pub snapshot_sequence: u64,
-    #[serde(default)]
     pub items: Vec<Value>,
-    #[serde(default)]
     pub next_cursor: Option<String>,
-    #[serde(default)]
     pub has_more_history: bool,
-    #[serde(default)]
     pub messages: Vec<ConversationMessage>,
-    #[serde(default)]
     pub has_earlier_user_message: Option<bool>,
 }
 
@@ -2972,33 +2634,23 @@ pub struct ThreadSearchMatch {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct SearchThreadsResult {
-    #[serde(default)]
     pub matches: Vec<ThreadSearchMatch>,
-    #[serde(default)]
     pub threads: Vec<ThreadShell>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadRunRecord {
-    #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
     pub completed_at: Option<String>,
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub started_at: Option<String>,
-    #[serde(default)]
     pub created_at: Option<String>,
-    #[serde(default)]
     pub user_message_id: Option<String>,
     /// The run ended on tool calls the provider blocked without asking the user.
-    #[serde(default)]
     pub permission_denied: Option<bool>,
 }
 
@@ -3012,21 +2664,14 @@ pub struct QueuedRunItem {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorktreeSetupStage {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub started_at: Option<String>,
-    #[serde(default)]
     pub ended_at: Option<String>,
-    #[serde(default)]
     pub percent: Option<u8>,
-    #[serde(default)]
     pub detail: Option<String>,
-    #[serde(default)]
     pub tail: Vec<String>,
 }
 
@@ -3045,107 +2690,67 @@ impl WorktreeSetupStage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorktreeSetupScript {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub command: String,
-    #[serde(default)]
     pub terminal_id: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorktreeSetupSnapshot {
-    #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
     pub phase: String,
-    #[serde(default)]
     pub started_at: String,
-    #[serde(default)]
     pub ended_at: Option<String>,
-    #[serde(default)]
     pub branch: Option<String>,
-    #[serde(default)]
     pub base_ref: Option<String>,
-    #[serde(default)]
     pub worktree_path: Option<String>,
-    #[serde(default)]
     pub setup_script: Option<WorktreeSetupScript>,
-    #[serde(default)]
     pub stages: Vec<WorktreeSetupStage>,
-    #[serde(default)]
     pub error: Option<String>,
-    #[serde(default)]
     pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ExecutionNodeRecord {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub run_id: Option<String>,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub started_at: Option<String>,
-    #[serde(default)]
     pub completed_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct NativeTaskRef {
-    #[serde(default)]
     pub strength: Option<String>,
-    #[serde(default)]
     pub native_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ProjectedSubagent {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub thread_id: String,
-    #[serde(default)]
     pub run_id: Option<String>,
-    #[serde(default)]
     pub origin: Option<String>,
-    #[serde(default)]
     pub driver: Option<String>,
-    #[serde(default)]
     pub provider_instance_id: Option<String>,
-    #[serde(default)]
     pub child_thread_id: Option<String>,
-    #[serde(default)]
     pub title: Option<String>,
-    #[serde(default)]
     pub prompt: Option<String>,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub progress: Option<String>,
-    #[serde(default)]
     pub result: Option<String>,
-    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
     pub started_at: Option<String>,
-    #[serde(default)]
     pub completed_at: Option<String>,
-    #[serde(default)]
     pub updated_at: Option<String>,
-    #[serde(default)]
     pub parked: Option<bool>,
-    #[serde(default)]
     pub native_task_ref: Option<NativeTaskRef>,
 }
 
@@ -3168,17 +2773,12 @@ impl ProjectedSubagent {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct RuntimeRequestRecord {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub kind: String,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub response_capability: Option<Value>,
-    #[serde(default)]
     pub answers: Option<Value>,
 }
 
@@ -3239,27 +2839,17 @@ pub fn extract_formatted_answers(val: Option<&Value>) -> std::collections::BTree
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadProjection {
-    #[serde(default)]
     pub thread: ThreadRecord,
-    #[serde(default)]
     pub runs: Vec<ThreadRunRecord>,
-    #[serde(default)]
     pub nodes: Vec<ExecutionNodeRecord>,
-    #[serde(default)]
     pub runtime_requests: Vec<Value>,
-    #[serde(default)]
     pub turn_items: Vec<Value>,
-    #[serde(default)]
     pub visible_turn_items: Vec<ProjectedTurnItem>,
-    #[serde(default)]
     pub messages: Vec<ConversationMessage>,
-    #[serde(default)]
     pub checkpoints: Vec<Value>,
-    #[serde(default)]
     pub subagents: Vec<Value>,
-    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -3479,53 +3069,30 @@ impl ThreadProjection {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ThreadRecord {
-    #[serde(default)]
     pub id: String,
-    #[serde(default)]
     pub project_id: String,
-    #[serde(default)]
     pub title: String,
-    #[serde(default)]
     pub branch: Option<String>,
-    #[serde(default)]
     pub worktree_path: Option<String>,
-    #[serde(default)]
     pub runtime_mode: Option<String>,
-    #[serde(default)]
     pub interaction_mode: Option<String>,
-    #[serde(default)]
     pub model_selection: Option<ModelSelection>,
-    #[serde(default)]
     pub lineage: Option<ThreadLineage>,
-    #[serde(default)]
     pub guest_share: Option<ThreadGuestShareSummary>,
-    #[serde(default)]
     pub creation_source: Option<String>,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub last_error: Option<String>,
-    #[serde(default)]
     pub last_error_code: Option<String>,
-    #[serde(default)]
     pub last_result_at: Option<String>,
-    #[serde(default)]
     pub activity_run_status: Option<String>,
-    #[serde(default)]
     pub activity_run_started_at: Option<String>,
-    #[serde(default)]
     pub latest_run_started_at: Option<String>,
-    #[serde(default)]
     pub latest_run_completed_at: Option<String>,
-    #[serde(default)]
     pub created_at: String,
-    #[serde(default)]
     pub updated_at: String,
-    #[serde(default)]
     pub archived_at: Option<String>,
-    #[serde(default)]
     pub deleted_at: Option<String>,
 }
 

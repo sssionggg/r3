@@ -163,7 +163,6 @@ fn enforces_session_scopes_and_redacts_secrets() {
     let legacy = AuthSessionState {
         authenticated: true,
         scopes: Some(vec!["orchestration:operate".to_owned()]),
-        permissions: None,
         ..AuthSessionState::default()
     };
     assert!(legacy.grants_scope("source-control:write"));
@@ -460,7 +459,6 @@ fn a_workflow_question_keeps_everything_it_was_asked_with() {
         run_id: "run-1".to_owned(),
         name: "deploy".to_owned(),
         request,
-        asked_at: String::new(),
     };
     let ask = question(json!({
         "title": "Deploy?",

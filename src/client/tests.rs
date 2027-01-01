@@ -2922,12 +2922,8 @@ fn server_config_direct_endpoints_empty_array_prunes_withdrawn_learned_routes() 
             crate::storage::CatalogRoute {
                 id: "relay".to_owned(),
                 kind: crate::storage::RouteKind::Relay,
-                base_url: None,
-                ssh_target: None,
                 auth: crate::storage::RouteAuth::T3Connect,
-                learned: false,
-                tailscale_network: false,
-                managed_local: false,
+                ..Default::default()
             },
         ],
     }];

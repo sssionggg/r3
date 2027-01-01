@@ -189,9 +189,9 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
         command(&mut rt, 'x', true);
     }
     command(&mut rt, 'g', true);
-    assert!(rt.state.master_feed.new_work.base_menu_open);
+    assert!(rt.state.master_feed.new_work.base.open);
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.master_feed.new_work.base_menu_open);
+    assert!(!rt.state.master_feed.new_work.base.open);
     press(&mut rt, Key::Escape);
     assert!(rt.find("master-launch-popup").is_none());
 
@@ -210,10 +210,10 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
         command(&mut rt, 'x', true);
     }
     command(&mut rt, 'g', true);
-    assert!(rt.state.draft_hero_base_menu_open);
+    assert!(rt.state.draft_hero_base.open);
     assert!(shows(&rt, "draft-hero-base-search"));
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.draft_hero_base_menu_open);
+    assert!(!rt.state.draft_hero_base.open);
 
     // ⇧⌘H opens Connect modal; ⇧⌘E opens and closes the model picker.
     command(&mut rt, 'h', true);

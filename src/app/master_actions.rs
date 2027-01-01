@@ -17,15 +17,14 @@ use uuid::Uuid;
 
 use super::composer_state::derive_title_seed;
 use super::master_feed::{HubFrom, MasterComposerMode, MasterLaunchDraft, norm_env_id};
-use super::requests::QuestionDraft;
 use super::threads::OptimisticThreadSpec;
 use super::{AppState, InFlightLaunch, WorkspaceTab};
 use crate::client::{
     ClientCommand, ComposerKind, LaunchThreadRequest, MessageDraft, RuntimeKey, RuntimeResponse,
 };
 use crate::protocol::{
-    ChatAttachmentSummary, ModelSelection, ThreadGroup, ThreadShell, TimelineItem,
-    is_runtime_request_pending, iso8601_utc_from_epoch_ms, single_line_title,
+    ChatAttachmentSummary, ModelSelection, PullRequestEntry, ThreadGroup, ThreadShell,
+    TimelineItem, is_runtime_request_pending, iso8601_utc_from_epoch_ms, single_line_title,
 };
 
 impl AppState {
@@ -197,23 +196,7 @@ impl AppState {
             if other.live.runtime_requests.sending.contains_key(&key) {
                 return;
             }
-            let entry = other
-                .live
-                .runtime_requests
-                .drafts
-                .entry(key)
-                .or_default()
-                .entry(question_id)
-                .or_insert_with(|| QuestionDraft::Selected(Vec::new()));
-            if multiple && let QuestionDraft::Selected(values) = entry {
-                if let Some(i) = values.iter().position(|v| v == &value) {
-                    values.remove(i);
-                } else {
-                    values.push(value);
-                }
-            } else {
-                *entry = QuestionDraft::Selected(vec![value]);
-            }
+            other.live.runtime_requests.choose(key, question_id, value, multiple);
             self.master_feed.bump();
         }
     }
@@ -359,63 +342,13 @@ impl AppState {
             &mut self.secret_revealed_fields,
             &key.request_id,
         );
-        let mut notice = label;
-        let mut update_items = |items: &mut [TimelineItem]| {
-            for item in items {
-                let status = match item {
-                    TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
-                        &mut req.status
-                    }
-                    TimelineItem::UserInputRequest {
-                        request_id, status, ..
-                    } if request_id == &key.request_id => status,
-                    TimelineItem::SecretRequest(req) if req.id == key.request_id => {
-                        notice = if label == "saved" {
-                            "Secret submitted securely"
-                        } else {
-                            "Secret request declined"
-                        };
-                        &mut req.status
-                    }
-                    TimelineItem::FeedbackRequest { id, status, .. } if id == &key.request_id => {
-                        notice =
-                            if label == "sent" { "Feedback sent" } else { "Feedback declined" };
-                        status
-                    }
-                    TimelineItem::LinkRequest(req) if req.id == key.request_id => {
-                        notice = "Link request declined";
-                        &mut req.status
-                    }
-                    TimelineItem::HandoffRequest { id, status, .. } if id == &key.request_id => {
-                        notice = "Handoff request declined";
-                        status
-                    }
-                    _ => continue,
-                };
-                if is_runtime_request_pending(status) {
-                    *status = label.to_owned();
-                }
-            }
-        };
-        if let Some(items) = other.live.timelines.get_mut(&key.thread_id) {
-            update_items(items.as_mut_slice());
-        }
-        if let Some(page) = other.live.cached_thread_pages.get_mut(&key.thread_id) {
-            let mut next = (**page).clone();
-            update_items(&mut next.items);
-            *page = std::sync::Arc::new(next);
-        }
-        if let Some(thr) = other.threads.iter_mut().find(|t| t.id == key.thread_id)
-            && thr
-                .pending_runtime_request
-                .as_ref()
-                .is_some_and(|r| r.request_id == key.request_id)
-        {
-            thr.pending_runtime_request = None;
-            if thr.status == "waiting" {
-                thr.status = "idle".to_owned();
-            }
-        }
+        let notice = super::requests::settle_request(
+            key,
+            label,
+            other.live.timelines.get_mut(&key.thread_id).map(|items| items.as_mut_slice()),
+            other.live.cached_thread_pages.get_mut(&key.thread_id),
+            other.threads.iter_mut().find(|t| t.id == key.thread_id),
+        );
         self.set_notice_banner(format!("{notice} · {server_label}"));
         self.master_feed.bump();
     }
@@ -972,20 +905,9 @@ impl AppState {
             .focused_row_key
             .as_ref()
             .is_some_and(|(fe, ft)| fe == &env && ft == thread_id);
-        let next_focus = if was_focused {
-            let targets = self.master_triage_targets();
-            targets
-                .iter()
-                .position(|(e, t, _)| e == &env && t == thread_id)
-                .and_then(|idx| {
-                    targets
-                        .get(idx + 1)
-                        .or_else(|| idx.checked_sub(1).and_then(|p| targets.get(p)))
-                })
-                .map(|(e, t, _)| (e.clone(), t.clone()))
-        } else {
-            None
-        };
+        let next_focus = was_focused
+            .then(|| self.next_master_row_focus(&env, thread_id))
+            .flatten();
 
         let ok = if norm_env_id(&self.environment.environment_id) == env {
             let can = self
@@ -1065,17 +987,7 @@ impl AppState {
                 repository: repository.to_owned(),
                 number,
                 url: format!("https://github.com/{repository}/pull/{number}"),
-                state: None,
-                is_draft: false,
-                title: None,
-                head_branch: None,
-                base_branch: None,
-                checks_state: None,
-                review_decision: None,
-                mergeability: None,
-                rebase_required: None,
-                additions: None,
-                deletions: None,
+                ..Default::default()
             }
         }
     }
@@ -1303,6 +1215,18 @@ impl AppState {
             self.other_servers
                 .get(&env)
                 .map(|o| o.threads.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    pub fn pull_requests_in_env(&self, env_id: &str) -> &[PullRequestEntry] {
+        let env = norm_env_id(env_id);
+        if norm_env_id(&self.environment.environment_id) == env {
+            self.pull_requests.as_slice()
+        } else {
+            self.other_servers
+                .get(&env)
+                .map(|o| o.live.pull_requests.as_slice())
                 .unwrap_or(&[])
         }
     }

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 
-use std::hash::{Hash, Hasher};
+
 use std::sync::OnceLock;
 
 use rune::{
@@ -631,6 +631,66 @@ pub(super) fn render_timeline_item_with_footer(
     }
 }
 
+/// What the user wrote, with the parts of replies they quote in between.
+fn user_message_segments(
+    s: &AppState,
+    owner: Option<&str>,
+    id: &str,
+    segments: Vec<UserMessageSegment>,
+    find: Option<&FindTerm>,
+    width: f32,
+    k: &Kit,
+) -> Vec<El> {
+    let mut els = Vec::with_capacity(segments.len());
+    let mut citations = 0usize;
+    for (idx, segment) in segments.into_iter().enumerate() {
+        match segment {
+            UserMessageSegment::Citation(citation) => {
+                els.push(render_user_citation_embed(
+                    s, owner, id, citations, &citation, find, width, k,
+                ));
+                citations += 1;
+            }
+            UserMessageSegment::Text(words) if words.trim().is_empty() => {}
+            UserMessageSegment::Text(words) => {
+                // Text between quotes has code of its own.
+                let key = if idx == 0 { id.to_owned() } else { format!("{id}-s{idx}") };
+                let md_id = MarkdownId { item: id, key: &key };
+                els.push(user_text_or_markdown(s, owner, md_id, None, &words, find, width, k));
+            }
+        }
+    }
+    els
+}
+
+fn copy_user_message_button(s: &AppState, owner: Option<&str>, id: &str, k: &Kit) -> El {
+    let c = &k.c;
+    let copied = s.copied_message_id.as_deref() == Some(id);
+    let owner = owner.map(str::to_owned);
+    let copy_id = id.to_owned();
+    row()
+        .key(format!("msg-copy/{id}"))
+        .role("button")
+        .label("Copy message")
+        .h(18.0)
+        .px(4.0)
+        .gap(3.0)
+        .radius(4.0)
+        .center_y()
+        .cursor(Cursor::Pointer)
+        .hover_fill(c.layer_02)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            if let Some(body) = lookup_timeline_message_text(s, owner.as_deref(), &copy_id) {
+                tx.copy(plain_user_message_text(body));
+                s.mark_message_copied(copy_id.clone());
+            }
+        })
+        .child(
+            icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 11.5)
+                .color(if copied { c.success.fg } else { c.text_faint }),
+        )
+}
+
 /// Renders an inline `t3-citation://v1/...` embed inside a user message bubble, matching
 /// Electron's `AssistantCitationEmbed`: a clickable dark nested quote card showing dimmed
 /// `…prefix` + highlighted quoted excerpt + dimmed `suffix…`, with the optional user comment
@@ -851,7 +911,6 @@ fn render_automation_message_row(
     attachments: &[crate::protocol::ChatAttachmentSummary],
     clock_time: &str,
     is_steered: bool,
-    copied: bool,
     k: &Kit,
 ) -> El {
     let c = &k.c;
@@ -973,49 +1032,8 @@ fn render_automation_message_row(
         } else {
             split_message_with_citations(cleaned)
         };
-        if !segments.is_empty() {
-            let mut cit_idx = 0usize;
-            for (seg_idx, seg) in segments.into_iter().enumerate() {
-                match seg {
-                    UserMessageSegment::Citation(citation) => {
-                        body_col = body_col.child(render_user_citation_embed(
-                            s,
-                            owner,
-                            id,
-                            cit_idx,
-                            &citation,
-                            find.as_ref(),
-                            bubble_md_w,
-                            k,
-                        ));
-                        cit_idx += 1;
-                    }
-                    UserMessageSegment::Text(seg_text) => {
-                        if seg_text.trim().is_empty() {
-                            continue;
-                        }
-                        let md_key = if seg_idx == 0 {
-                            id.to_owned()
-                        } else {
-                            format!("{id}-s{seg_idx}")
-                        };
-                        body_col = body_col.child(user_text_or_markdown(
-                            s,
-                            owner,
-                            MarkdownId {
-                                item: id,
-                                key: &md_key,
-                            },
-                            None,
-                            &seg_text,
-                            find.as_ref(),
-                            bubble_md_w,
-                            k,
-                        ));
-                    }
-                }
-            }
-        }
+        body_col = body_col
+            .children(user_message_segments(s, owner, id, segments, find.as_ref(), bubble_md_w, k));
         if !find_reveals {
             body_col = body_col
                 .max_h(384.0)
@@ -1044,8 +1062,6 @@ fn render_automation_message_row(
     stack = stack.child(bubble);
 
     if expanded {
-        let copy_id = id.to_owned();
-        let copy_owner = owner.map(str::to_owned);
         let mut meta_row = row()
             .key(format!("msg-meta/{id}"))
             .h(18.0)
@@ -1078,30 +1094,7 @@ fn render_automation_message_row(
         if !clock_time.is_empty() {
             meta_row = meta_row.child(text(clock_time.to_owned()).font(k.ty.small).color(c.text_faint));
         }
-        meta_row = meta_row.child(
-            row()
-                .key(format!("msg-copy/{id}"))
-                .role("button")
-                .label("Copy message")
-                .h(18.0)
-                .px(4.0)
-                .gap(3.0)
-                .radius(4.0)
-                .center_y()
-                .cursor(Cursor::Pointer)
-                .hover_fill(c.layer_02)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    if let Some(body) =
-                        lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
-                    {
-                        tx.copy(plain_user_message_text(body));
-                        s.mark_message_copied(copy_id.clone());
-                    }
-                })
-                .child(icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 11.5).color(
-                    if copied { c.success.fg } else { c.text_faint },
-                )),
-        );
+        meta_row = meta_row.child(copy_user_message_button(s, owner, id, k));
         stack = stack.child(meta_row);
     }
 
@@ -1159,7 +1152,6 @@ pub(super) fn render_timeline_item_content(
                     attachments,
                     &clock_time,
                     is_steered,
-                    copied,
                     k,
                 );
             }
@@ -1238,8 +1230,6 @@ pub(super) fn render_timeline_item_content(
             }
 
             // Hover-revealed timestamp + Copy footer (fixed compact height so hover causes zero reflow).
-            let copy_id = id.clone();
-            let copy_owner = owner.clone();
             let mut meta_row = row()
                 .key(format!("msg-meta/{id}"))
                 .h(18.0)
@@ -1251,30 +1241,8 @@ pub(super) fn render_timeline_item_content(
             if !clock_time.is_empty() {
                 meta_row = meta_row.child(text(clock_time).font(k.ty.small).color(c.text_faint));
             }
-            meta_row = meta_row.child(
-                row()
-                    .key(format!("msg-copy/{id}"))
-                    .role("button")
-                    .label("Copy message")
-                    .h(18.0)
-                    .px(4.0)
-                    .gap(3.0)
-                    .radius(4.0)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .hover_fill(c.layer_02)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        if let Some(body) =
-                            lookup_timeline_message_text(s, copy_owner.as_deref(), &copy_id)
-                        {
-                            tx.copy(plain_user_message_text(body));
-                            s.mark_message_copied(copy_id.clone());
-                        }
-                    })
-                    .child(icon(if copied { &ICON_CHECK } else { &ICON_COPY }, 11.5).color(
-                        if copied { c.success.fg } else { c.text_faint },
-                    )),
-            );
+            meta_row =
+                meta_row.child(copy_user_message_button(s, owner.as_deref(), id, k));
 
             if has_bubble_body {
                 let mut bubble = col()
@@ -1302,47 +1270,15 @@ pub(super) fn render_timeline_item_content(
                         k,
                     ));
                 }
-                if !segments.is_empty() {
-                    let mut cit_idx = 0usize;
-                    for (seg_idx, seg) in segments.into_iter().enumerate() {
-                        match seg {
-                            UserMessageSegment::Citation(citation) => {
-                                bubble = bubble.child(render_user_citation_embed(
-                                    s,
-                                    owner.as_deref(),
-                                    id,
-                                    cit_idx,
-                                    &citation,
-                                    find.as_ref(),
-                                    bubble_md_w,
-                                    k,
-                                ));
-                                cit_idx += 1;
-                            }
-                            UserMessageSegment::Text(seg_text) => {
-                                if seg_text.trim().is_empty() {
-                                    continue;
-                                }
-                                // Text between quotes has code of its own.
-                                let md_key = if seg_idx == 0 {
-                                    id.clone()
-                                } else {
-                                    format!("{id}-s{seg_idx}")
-                                };
-                                bubble = bubble.child(user_text_or_markdown(
-                                    s,
-                                    owner.as_deref(),
-                                    MarkdownId { item: id, key: &md_key },
-                                    None,
-                                    &seg_text,
-                                    find.as_ref(),
-                                    bubble_md_w,
-                                    k,
-                                ));
-                            }
-                        }
-                    }
-                }
+                bubble = bubble.children(user_message_segments(
+                    s,
+                    owner.as_deref(),
+                    id,
+                    segments,
+                    find.as_ref(),
+                    bubble_md_w,
+                    k,
+                ));
                 if meta_beside {
                     // Beside the bubble, so the hidden footer leaves no empty line under it.
                     let beside = row().shrink().min_w(0.0).gap(4.0).items_end();
@@ -3699,45 +3635,6 @@ pub(super) fn is_turn_final_assistant(slice: &[TimelineItem], idx: usize) -> boo
             .all(|it| matches!(it, TimelineItem::Checkpoint { .. }))
 }
 
-pub(super) fn append_completed_timeline_slice(
-    mut container: El,
-    s: &AppState,
-    feed: Feed<'_>,
-    slice: &[TimelineItem],
-    k: &Kit,
-) -> El {
-    let mut idx = 0usize;
-    while idx < slice.len() {
-        if slice[idx].is_work_item() {
-            let start = idx;
-            while idx < slice.len() && slice[idx].is_work_item() {
-                idx += 1;
-            }
-            let group_slice: Vec<&TimelineItem> = slice[start..idx].iter().collect();
-            container = container.child(render_completed_work_group(s, feed, &group_slice, k));
-        } else if matches!(slice[idx], TimelineItem::Subagent(_)) {
-            let start = idx;
-            while idx < slice.len() && matches!(slice[idx], TimelineItem::Subagent(_)) {
-                idx += 1;
-            }
-            container =
-                container.child(render_subagent_group(s, feed.thread, &slice[start..idx], k));
-        } else {
-            let show_footer = !matches!(slice[idx], TimelineItem::AssistantMessage { .. })
-                || is_turn_final_assistant(slice, idx);
-            container = container.child(render_timeline_item_with_footer(
-                s,
-                feed,
-                &slice[idx],
-                show_footer,
-                k,
-            ));
-            idx += 1;
-        }
-    }
-    container
-}
-
 /// Shared timeline item/work-group renderer used by embedded Side Chat / Subagent panes,
 /// the docked HQ chatbox drawer, and HQ remote/HUD Slide-Over Peek sheets.
 #[allow(clippy::too_many_arguments)]
@@ -3766,11 +3663,18 @@ pub(crate) fn append_timeline_items_plain(
     let has_active_turn = turn_has_active_work(&items[trailing_start..], thread_busy);
 
     if has_active_turn && !items.is_empty() {
-        container = append_completed_timeline_slice(container, s, feed, &items[..trailing_start], k);
+        container = append_completed_timeline_slice_inner(
+            container,
+            s,
+            feed,
+            &items[..trailing_start],
+            false,
+            k,
+        );
         let active_slice = &items[trailing_start..];
         container = append_active_timeline_slice(container, s, feed, active_slice, k);
     } else {
-        container = append_completed_timeline_slice(container, s, feed, items, k);
+        container = append_completed_timeline_slice_inner(container, s, feed, items, false, k);
     }
     container
 }

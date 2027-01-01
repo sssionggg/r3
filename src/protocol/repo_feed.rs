@@ -8,44 +8,28 @@ use serde_json::Value;
 use super::{PullRequestCheck, VcsBranchChanges, VcsPrSummary, VcsStatus, VcsWorkingTree};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct VcsLocalStatus {
-    #[serde(default)]
     is_repo: bool,
-    #[serde(default)]
     ref_name: Option<String>,
-    #[serde(default)]
     is_default_ref: Option<bool>,
-    #[serde(default)]
     has_working_tree_changes: bool,
-    #[serde(default)]
     working_tree: VcsWorkingTree,
-    #[serde(default)]
     branch_changes: Option<VcsBranchChanges>,
-    #[serde(default)]
     ahead_count: Option<usize>,
-    #[serde(default)]
     behind_count: Option<usize>,
-    #[serde(default)]
     ahead_of_default_count: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct VcsRemoteStatus {
-    #[serde(default)]
     has_upstream: Option<bool>,
-    #[serde(default)]
     ahead_count: Option<usize>,
-    #[serde(default)]
     behind_count: Option<usize>,
-    #[serde(default)]
     ahead_of_default_count: Option<usize>,
-    #[serde(default)]
     branch_changes: Option<VcsBranchChanges>,
-    #[serde(default)]
     pr: Option<VcsPrSummary>,
-    #[serde(default)]
     refs_revision: Option<u64>,
 }
 
@@ -152,15 +136,11 @@ pub struct PullRequestRefresh {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestRefreshScope {
-    #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
     pub project_ids: Option<Vec<String>>,
-    #[serde(default)]
     pub repositories: Option<Vec<RefreshedRepository>>,
-    #[serde(default)]
     pub reference: Option<RefreshedRepository>,
 }
 
@@ -240,14 +220,11 @@ impl PullRequestRefresh {
 
 /// The checks of a pull request, read by themselves while they run.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullRequestChecks {
     /// When the host said so, in milliseconds.
-    #[serde(default)]
     pub observed_at: Option<f64>,
-    #[serde(default)]
     pub state: String,
-    #[serde(default)]
     pub checks: Vec<PullRequestCheck>,
 }
 

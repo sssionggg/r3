@@ -404,11 +404,7 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
     let has_expanded_reasoning = !s.expanded_reasoning.is_empty();
     let has_expanded_todos = !s.expanded_todos.is_empty();
     let has_expanded_auto = !s.expanded_automation_messages.is_empty();
-    let has_steered = !s.steered_message_ids.is_empty();
-    let has_wraps = !s.code_block_wrap_overrides.is_empty();
-    let has_mermaid_src = !s.mermaid_source_blocks.is_empty();
     let copied_code = s.copied_code_block.as_deref();
-    let copied_msg = s.copied_message_id.as_deref();
     let flashed = s.flashed_item.as_ref().map(|(id, _)| id.as_str());
     let mut has_secret_req = false;
 
@@ -491,132 +487,17 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
                         .and_then(|tid| s.scheduled_task_title(tid))
                         .hash(h);
                 }
-                if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
-                    9u8.hash(h);
-                    id.hash(h);
-                }
-                if has_steered
-                    && (s.steered_message_ids.contains(id)
-                        || s.steered_message_ids.contains(message_id))
-                {
-                    10u8.hash(h);
-                    id.hash(h);
-                }
-                if let Some(cb) = copied_code
-                    && (cb.contains(id) || cb.contains(message_id.as_str()))
-                {
-                    11u8.hash(h);
-                    cb.hash(h);
-                }
-                if has_wraps {
-                    let mut wx = 0u64;
-                    for (bk, w) in &s.code_block_wrap_overrides {
-                        if bk.contains(id) || bk.contains(message_id.as_str()) {
-                            let mut wh = H::default();
-                            bk.hash(&mut wh);
-                            w.hash(&mut wh);
-                            wx ^= wh.finish();
-                        }
-                    }
-                    wx.hash(h);
-                }
-                if has_mermaid_src {
-                    let mut mx = 0u64;
-                    for bk in &s.mermaid_source_blocks {
-                        if bk.contains(id) || bk.contains(message_id.as_str()) {
-                            let mut mh = H::default();
-                            bk.hash(&mut mh);
-                            mx ^= mh.finish();
-                        }
-                    }
-                    mx.hash(h);
-                }
+                hash_message_state(s, id, message_id, h);
             }
             TimelineItem::AssistantMessage { message_id, .. } => {
-                if copied_msg == Some(id) || copied_msg == Some(message_id.as_str()) {
-                    9u8.hash(h);
-                    id.hash(h);
-                }
-                if has_steered
-                    && (s.steered_message_ids.contains(id)
-                        || s.steered_message_ids.contains(message_id))
-                {
-                    10u8.hash(h);
-                    id.hash(h);
-                }
-                if let Some(cb) = copied_code
-                    && (cb.contains(id) || cb.contains(message_id.as_str()))
-                {
-                    11u8.hash(h);
-                    cb.hash(h);
-                }
-                if has_wraps {
-                    let mut wx = 0u64;
-                    for (bk, w) in &s.code_block_wrap_overrides {
-                        if bk.contains(id) || bk.contains(message_id.as_str()) {
-                            let mut wh = H::default();
-                            bk.hash(&mut wh);
-                            w.hash(&mut wh);
-                            wx ^= wh.finish();
-                        }
-                    }
-                    wx.hash(h);
-                }
-                if has_mermaid_src {
-                    let mut mx = 0u64;
-                    for bk in &s.mermaid_source_blocks {
-                        if bk.contains(id) || bk.contains(message_id.as_str()) {
-                            let mut mh = H::default();
-                            bk.hash(&mut mh);
-                            mx ^= mh.finish();
-                        }
-                    }
-                    mx.hash(h);
-                }
+                hash_message_state(s, id, message_id, h);
             }
-            TimelineItem::ProposedPlan { .. } => {
-                if copied_msg == Some(id) {
-                    9u8.hash(h);
-                    id.hash(h);
-                }
-                if let Some(cb) = copied_code
-                    && cb.contains(id)
-                {
-                    11u8.hash(h);
-                    cb.hash(h);
-                }
-                if has_wraps {
-                    let mut wx = 0u64;
-                    for (bk, w) in &s.code_block_wrap_overrides {
-                        if bk.contains(id) {
-                            let mut wh = H::default();
-                            bk.hash(&mut wh);
-                            w.hash(&mut wh);
-                            wx ^= wh.finish();
-                        }
-                    }
-                    wx.hash(h);
-                }
-                if has_mermaid_src {
-                    let mut mx = 0u64;
-                    for bk in &s.mermaid_source_blocks {
-                        if bk.contains(id) {
-                            let mut mh = H::default();
-                            bk.hash(&mut mh);
-                            mx ^= mh.finish();
-                        }
-                    }
-                    mx.hash(h);
-                }
-            }
+            TimelineItem::ProposedPlan { .. } => hash_message_state(s, id, id, h),
             TimelineItem::HtmlArtifact { attachment_id, .. } => {
                 if let Some(v) = s.html_views.get(attachment_id) {
                     12u8.hash(h);
                     attachment_id.hash(h);
-                    v.height.to_bits().hash(h);
-                    v.loaded_html.is_some().hash(h);
-                    v.error.as_deref().hash(h);
-                    v.is_native_mounted().hash(h);
+                    hash_html_view(v, h);
                 }
             }
             TimelineItem::SecretRequest(_) => {
@@ -627,35 +508,50 @@ fn hash_turn_scoped_interactive_state<H: Hasher + Default>(
     }
 
     if has_secret_req {
-        hash_unordered(
-            s.secret_inputs.len(),
-            &s.secret_inputs,
-            h,
-            |(sid, edit), sh| {
-                sid.hash(sh);
-                edit.hash(sh);
-            },
-        );
-        hash_unordered(
-            s.secret_field_inputs.len(),
-            &s.secret_field_inputs,
-            h,
-            |((sid, field), edit), sh| {
-                sid.hash(sh);
-                field.hash(sh);
-                edit.hash(sh);
-            },
-        );
-        hash_unordered(
-            s.secret_revealed_fields.len(),
-            &s.secret_revealed_fields,
-            h,
-            |(sid, field), sh| {
-                sid.hash(sh);
-                field.hash(sh);
-            },
-        );
+        hash_secret_inputs(s, h);
     }
+}
+
+/// Hashes what a message shows besides the item itself: whether it was just copied or steered the
+/// agent, and how its code blocks are shown. A block's key has the id of its message in it.
+fn hash_message_state<H: Hasher + Default>(s: &AppState, id: &str, message_id: &str, h: &mut H) {
+    let in_message = |block: &str| block.contains(id) || block.contains(message_id);
+    if s.copied_message_id.as_deref().is_some_and(|copied| copied == id || copied == message_id) {
+        9u8.hash(h);
+        id.hash(h);
+    }
+    if s.steered_message_ids.contains(id) || s.steered_message_ids.contains(message_id) {
+        10u8.hash(h);
+        id.hash(h);
+    }
+    if let Some(block) = s.copied_code_block.as_deref().filter(|block| in_message(block)) {
+        11u8.hash(h);
+        block.hash(h);
+    }
+    let wraps: Vec<_> =
+        s.code_block_wrap_overrides.iter().filter(|(block, _)| in_message(block)).collect();
+    hash_unordered(wraps.len(), wraps, h, |wrap, wh| wrap.hash(wh));
+    let sources: Vec<_> =
+        s.mermaid_source_blocks.iter().filter(|block| in_message(block)).collect();
+    hash_unordered(sources.len(), sources, h, |block, bh| block.hash(bh));
+}
+
+fn hash_html_view<H: Hasher>(view: &crate::webview::InlineHtmlView, h: &mut H) {
+    view.height.to_bits().hash(h);
+    view.loaded_html.is_some().hash(h);
+    view.error.as_deref().hash(h);
+    view.is_native_mounted().hash(h);
+}
+
+/// Hashes what is typed into the fields agents ask secrets with.
+fn hash_secret_inputs<H: Hasher + Default>(s: &AppState, h: &mut H) {
+    hash_unordered(s.secret_inputs.len(), &s.secret_inputs, h, |input, ih| input.hash(ih));
+    hash_unordered(s.secret_field_inputs.len(), &s.secret_field_inputs, h, |input, ih| {
+        input.hash(ih);
+    });
+    hash_unordered(s.secret_revealed_fields.len(), &s.secret_revealed_fields, h, |field, fh| {
+        field.hash(fh);
+    });
 }
 
 pub(super) fn hash_timeline_interactive_state<H: Hasher + Default>(s: &AppState, h: &mut H) {
@@ -696,40 +592,10 @@ pub(super) fn hash_timeline_interactive_state<H: Hasher + Default>(s: &AppState,
         h,
         |(aid, v), vh| {
             aid.hash(vh);
-            v.height.to_bits().hash(vh);
-            v.loaded_html.is_some().hash(vh);
-            v.error.as_deref().hash(vh);
-            v.is_native_mounted().hash(vh);
+            hash_html_view(v, vh);
         },
     );
-    hash_unordered(
-        s.secret_inputs.len(),
-        &s.secret_inputs,
-        h,
-        |(sid, edit), sh| {
-            sid.hash(sh);
-            edit.hash(sh);
-        },
-    );
-    hash_unordered(
-        s.secret_field_inputs.len(),
-        &s.secret_field_inputs,
-        h,
-        |((sid, field), edit), sh| {
-            sid.hash(sh);
-            field.hash(sh);
-            edit.hash(sh);
-        },
-    );
-    hash_unordered(
-        s.secret_revealed_fields.len(),
-        &s.secret_revealed_fields,
-        h,
-        |(sid, field), sh| {
-            sid.hash(sh);
-            field.hash(sh);
-        },
-    );
+    hash_secret_inputs(s, h);
 }
 
 /// Hashes what a subagent's row reads besides the item itself: its record and its thread, which

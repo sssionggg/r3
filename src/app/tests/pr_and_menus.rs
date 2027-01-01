@@ -391,13 +391,11 @@ fn native_popup_menus_cover_workspace_card_and_pr_sort_order() {
             name: "feat/alpha".to_owned(),
             current: true,
             is_default: false,
-            is_remote: Some(false),
         },
         VcsRef {
             name: "main".to_owned(),
             current: false,
             is_default: true,
-            is_remote: Some(false),
         },
     ];
     let mut rt = runtime(state);
@@ -525,7 +523,7 @@ fn pr_and_issues_filters_show_only_tracked_projects_and_allow_forks() {
     state.switch_tab(WorkspaceTab::PullRequests);
 
     assert!(
-        !state.is_pr_catch_all_project_id("proj-t3code"),
+        !state.is_pr_catch_all_project_id_in_env("", "proj-t3code"),
         "forks sharing short repo name `t3code` must not be misclassified as catch-all"
     );
 
@@ -677,7 +675,6 @@ fn new_project_and_unlinked_local_thread_never_inherit_random_linked_pr() {
     state.projects.push(ProjectShell {
         id: "proj-brand-new".to_owned(),
         title: "brand-new".to_owned(),
-        workspace_root: String::new(),
         ..Default::default()
     });
     state.threads.push(test_thread("thr-brand-new", "proj-brand-new", "Fresh thread"));
@@ -795,19 +792,16 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
                 name: "main".to_owned(),
                 current: true,
                 is_default: true,
-                is_remote: Some(false),
             },
             VcsRef {
                 name: "fix/stream-dynamic-snapshot".to_owned(),
                 current: false,
                 is_default: false,
-                is_remote: Some(false),
             },
             VcsRef {
                 name: "perf/batch-byte-search".to_owned(),
                 current: false,
                 is_default: false,
-                is_remote: Some(false),
             },
         ];
     });
@@ -818,7 +812,7 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
 
     // Open searchable base-branch & #PR popover.
     click(&mut rt, "draft-hero-base-branch-btn");
-    assert!(rt.state.draft_hero_base_menu_open);
+    assert!(rt.state.draft_hero_base.open);
     assert!(shows(&rt, "draft-hero-base-search"));
     assert!(shows(&rt, "draft-hero-base-pr/3892"));
 
@@ -827,7 +821,7 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
     assert!(shows(&rt, "draft-hero-base-pr/3892"));
     assert!(!shows(&rt, "draft-hero-base-pr/3841"));
     press(&mut rt, Key::Enter);
-    assert!(!rt.state.draft_hero_base_menu_open);
+    assert!(!rt.state.draft_hero_base.open);
     assert_eq!(
         rt.state.draft_thread_base_ref.get(&draft_id).map(String::as_str),
         Some("fix/stream-dynamic-snapshot")
@@ -838,8 +832,8 @@ fn draft_hero_base_picker_searches_by_pr_number_and_supports_keyboard() {
     type_into_focused(&mut rt, "batch");
     assert!(shows(&rt, "draft-hero-base-opt/perf/batch-byte-search"));
     press(&mut rt, Key::Escape);
-    assert!(!rt.state.draft_hero_base_menu_open);
-    assert!(rt.state.draft_hero_base_search.text.is_empty());
+    assert!(!rt.state.draft_hero_base.open);
+    assert!(rt.state.draft_hero_base.search.text.is_empty());
 
     // When a project has no cached PRs yet, opening the base picker fetches open PRs on demand.
     rt.update(|s, _| s.pull_requests.clear());

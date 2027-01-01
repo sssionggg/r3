@@ -6,7 +6,7 @@
 use rune::{Cursor, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Markdown,
-    Placement, TextArea,
+    Placement,
 };
 
 use crate::app::{AppState, IssueView, open_external_url};
@@ -14,12 +14,12 @@ use crate::protocol::{
     IssueComment, IssueDetail, IssueEntry, IssueLinkedPullRequest, IssueLinkedThread,
     PullRequestActor, format_relative_time, safe_external_url,
 };
+use crate::ui::comment_box::CommentBox;
 use crate::ui::pr_detail_view::{load_error, not_loaded};
 use crate::ui::prs_issues_view::is_closed;
 use crate::ui::theme::{
     AccentBadge as _, Button, ICON_CLOSE, ICON_LINK, ICON_SPARK, TabStop as _, group_label,
-    icon_tooltip, merged_color, meta_font, pr_look, refresh_text_button, small_button,
-    status_label,
+    icon_tooltip, merged_color, pr_look, refresh_text_button, status_label,
 };
 
 /// Below this width the buttons go under the title.
@@ -533,64 +533,18 @@ fn body(s: &AppState, view: &IssueView, text_w: f32, k: &Kit) -> El {
             .is_some_and(|b| b == format!("comment:{}", view.key));
         let busy = s.issue_action_busy.is_some();
         let solid_k = crate::ui::custom::kit::solid(k);
-        let sc = &solid_k.c;
         out = out.child(
-            card(&solid_k)
-                .key("issue-comment-box")
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .px(10.0)
-                        .py(7.0)
-                        .radius(solid_k.radius.md)
-                        .fill(sc.bg_base)
-                        .border(
-                            1.0,
-                            if s.issue_comment.focused {
-                                sc.border_focus
-                            } else {
-                                sc.border_base
-                            },
-                        )
-                        .opacity(if sending { 0.6 } else { 1.0 })
-                        .child(
-                            TextArea::new(&s.issue_comment)
-                                .plain()
-                                .width(None)
-                                .placeholder("Add a comment…")
-                                .auto_grow(2, 8)
-                                .read_only(sending)
-                                .return_inserts_newline(true)
-                                .on_edit(|s: &mut AppState| &mut s.issue_comment)
-                                .on_submit(|s: &mut AppState, _: &mut Tx| s.send_issue_comment())
-                                .build(&solid_k)
-                                .grow(1.0)
-                                .key("issue-comment-input"),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text("⌘↩ to comment")
-                                .grow(1.0)
-                                .font(meta_font(&solid_k))
-                                .color(sc.text_faint),
-                        )
-                        .child(
-                            small_button(
-                                "issue-comment-send",
-                                if sending { "Commenting…" } else { "Comment" },
-                                ButtonVariant::Contrast,
-                            )
-                            .disabled(busy || s.issue_comment.text.trim().is_empty())
-                            .on_press(AppState::send_issue_comment)
-                            .build(&solid_k),
-                        ),
-                ),
+            CommentBox {
+                key: "issue-comment-box",
+                input_key: "issue-comment-input",
+                send_key: "issue-comment-send",
+                edit: &s.issue_comment,
+                edit_of: |s| &mut s.issue_comment,
+                send: AppState::send_issue_comment,
+                is_sending: sending,
+                is_busy: busy,
+            }
+            .view(card(&solid_k).gap(8.0), &solid_k),
         );
     }
     out

@@ -515,6 +515,17 @@ fn is_provider_offered(offered: &HashMap<String, bool>, kind: &str) -> bool {
 // ── AppState integration ────────────────────────────────────────────────────────────────────────────
 
 impl AppState {
+    /// Shows why a project couldn't be added, in the dialog if it is still open.
+    pub(super) fn fail_adding_project(&mut self, err: String) {
+        self.add_project.pending_open_project_id = None;
+        self.add_project.pending_open_for_draft_id = None;
+        if self.active_modal == ActiveModal::AddProject {
+            self.add_project.inline_error = Some(err);
+        } else {
+            self.set_error_banner(err);
+        }
+    }
+
     fn is_add_project_browse_step(&self) -> bool {
         matches!(
             self.add_project.step,

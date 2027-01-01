@@ -607,10 +607,6 @@ pub(super) fn time_left(secs: i64) -> Option<String> {
     })
 }
 
-pub fn format_snooze_wake_label(snoozed_until: &str) -> String {
-    format_snooze_wake_label_at(snoozed_until, epoch_secs_now())
-}
-
 pub fn format_snooze_wake_label_at(snoozed_until: &str, now_secs: i64) -> String {
     let Some(target) = parse_iso8601_utc_secs(snoozed_until) else {
         return "Snoozed".to_owned();

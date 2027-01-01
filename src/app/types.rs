@@ -2064,7 +2064,7 @@ pub struct ParsedFileLink {
     pub end_line: Option<usize>,
 }
 
-fn percent_decode_path(raw: &str) -> String {
+pub(crate) fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

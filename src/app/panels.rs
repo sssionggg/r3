@@ -3,7 +3,6 @@
 use super::customize::UI_REQUEST_FIELD;
 use super::*;
 use std::collections::HashSet;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,28 +13,6 @@ pub(super) const PR_DONE_STALE_SECS: u64 = 300;
 pub(super) const ISSUE_VIEW_STALE_SECS: u64 = 60;
 /// Freshness window for reopening a cached PR detail view without re-hitting GitHub.
 const PR_DETAIL_FRESH_SECS: u64 = 60;
-
-/// Cached O(1) lookup tables for PR project resolution and catch-all detection so PR page renders
-/// stay O(P) instead of rescanning `pull_requests` inside nested loops.
-pub(crate) struct PrProjectIndex {
-    pub(super) catch_all_ids: HashSet<String>,
-    pub(super) has_tracked: bool,
-    pub(super) active_projects: HashMap<String, String>,
-    pub(super) repo_to_project: HashMap<String, (String, String)>,
-    pub(super) short_to_project: HashMap<String, (String, String)>,
-}
-
-/// RAII guard pinning [`PrProjectIndex`] during an immutable UI render pass.
-pub struct PrProjectIndexPin<'a> {
-    app: &'a AppState,
-    prev: bool,
-}
-
-impl Drop for PrProjectIndexPin<'_> {
-    fn drop(&mut self) {
-        self.app.pr_project_index_pinned.set(self.prev);
-    }
-}
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{DiffLine, FileDiff, LineRef, Side, parse as parse_diff};
@@ -141,6 +118,44 @@ impl PrMutableFields<'_> {
             }
             MergeOutcome::AutoMerge => *self.auto_merge_enabled = Some(true),
             MergeOutcome::Merged | MergeOutcome::Requested => {}
+        }
+    }
+}
+
+/// Shows pull requests as merged wherever one server's lists have them: the one with `key`, and
+/// those that `is_merged` picks by repository and number.
+fn mark_prs_merged<'a>(
+    prs: &mut [PullRequestEntry],
+    views: &mut HashMap<String, OpenPullRequestView>,
+    threads: impl Iterator<Item = &'a mut ThreadShell>,
+    key: &str,
+    is_merged: impl Fn(&str, u64) -> bool,
+) {
+    for entry in prs {
+        if entry.key() == key || is_merged(&entry.repository, entry.number) {
+            entry.state = "merged".to_owned();
+            entry.is_draft = false;
+            entry.auto_merge_enabled = Some(false);
+            entry.auto_merge_method = None;
+            entry.merge_queue = None;
+        }
+    }
+    for view in views.values_mut().filter(|v| is_merged(&v.repository, v.number)) {
+        view.fallback_state = Some("merged".to_owned());
+        view.invalidated = true;
+        if let Some(detail) = view.detail.as_mut() {
+            detail.state = "merged".to_owned();
+            detail.is_draft = false;
+            detail.auto_merge_enabled = Some(false);
+            detail.auto_merge_method = None;
+            detail.merge_queue = None;
+        }
+    }
+    for link in threads.flat_map(|thread| &mut thread.pull_requests) {
+        if is_merged(&link.repository, link.number) {
+            let snap = link.snapshot.get_or_insert_with(Default::default);
+            snap.state = Some("merged".to_owned());
+            snap.is_draft = Some(false);
         }
     }
 }
@@ -2198,24 +2213,8 @@ impl AppState {
         self.start_refresh_spin(RefreshTarget::PrPage, false);
         self.pr_page_load_wait = None;
         self.pr_page_load_at = None;
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let focused_included = self.lists_focused_env();
+        let pooled_ids = self.listed_pooled_env_ids(|_| true);
         // On the Issues subtab, refresh Issues directly without wiping server-side PR caches.
         if self.pr_issues_subtab == 1 {
             if focused_included {
@@ -2747,93 +2746,26 @@ impl AppState {
                         detail.state = "merged".to_owned();
                     }
                 }
-                for entry in &mut self.pull_requests {
-                    if entry.key() == key
-                        || (!merged_repo.is_empty()
-                            && entry.repository.eq_ignore_ascii_case(&merged_repo)
-                            && merged_numbers.contains(&entry.number))
-                    {
-                        entry.state = "merged".to_owned();
-                        entry.is_draft = false;
-                        entry.auto_merge_enabled = Some(false);
-                        entry.auto_merge_method = None;
-                        entry.merge_queue = None;
-                    }
-                }
-                if !merged_repo.is_empty() && !merged_numbers.is_empty() {
-                    for view in self.cached_pr_views.values_mut() {
-                        if view.repository.eq_ignore_ascii_case(&merged_repo)
-                            && merged_numbers.contains(&view.number)
-                        {
-                            view.fallback_state = Some("merged".to_owned());
-                            view.invalidated = true;
-                            if let Some(detail) = view.detail.as_mut() {
-                                detail.state = "merged".to_owned();
-                                detail.is_draft = false;
-                                detail.auto_merge_enabled = Some(false);
-                                detail.auto_merge_method = None;
-                                detail.merge_queue = None;
-                            }
-                        }
-                    }
-                    for thr in self.threads.iter_mut().chain(&mut self.archived_threads) {
-                        for link in &mut thr.pull_requests {
-                            if link.repository.eq_ignore_ascii_case(&merged_repo)
-                                && merged_numbers.contains(&link.number)
-                            {
-                                let snap = link.snapshot.get_or_insert_with(Default::default);
-                                snap.state = Some("merged".to_owned());
-                                snap.is_draft = Some(false);
-                            }
-                        }
-                    }
-                }
+                let is_merged = |repo: &str, number: u64| {
+                    !merged_repo.is_empty()
+                        && repo.eq_ignore_ascii_case(&merged_repo)
+                        && merged_numbers.contains(&number)
+                };
+                mark_prs_merged(
+                    &mut self.pull_requests,
+                    &mut self.cached_pr_views,
+                    self.threads.iter_mut().chain(&mut self.archived_threads),
+                    key,
+                    is_merged,
+                );
                 for server in self.other_servers.list_mut() {
-                    for entry in &mut server.live.pull_requests {
-                        if entry.key() == key
-                            || (!merged_repo.is_empty()
-                                && entry.repository.eq_ignore_ascii_case(&merged_repo)
-                                && merged_numbers.contains(&entry.number))
-                        {
-                            entry.state = "merged".to_owned();
-                            entry.is_draft = false;
-                            entry.auto_merge_enabled = Some(false);
-                            entry.auto_merge_method = None;
-                            entry.merge_queue = None;
-                        }
-                    }
-                    if !merged_repo.is_empty() && !merged_numbers.is_empty() {
-                        for view in server.live.cached_pr_views.values_mut() {
-                            if view.repository.eq_ignore_ascii_case(&merged_repo)
-                                && merged_numbers.contains(&view.number)
-                            {
-                                view.fallback_state = Some("merged".to_owned());
-                                view.invalidated = true;
-                                if let Some(detail) = view.detail.as_mut() {
-                                    detail.state = "merged".to_owned();
-                                    detail.is_draft = false;
-                                    detail.auto_merge_enabled = Some(false);
-                                    detail.auto_merge_method = None;
-                                    detail.merge_queue = None;
-                                }
-                            }
-                        }
-                        for thr in server
-                            .threads
-                            .iter_mut()
-                            .chain(&mut server.live.archived_threads)
-                        {
-                            for link in &mut thr.pull_requests {
-                                if link.repository.eq_ignore_ascii_case(&merged_repo)
-                                    && merged_numbers.contains(&link.number)
-                                {
-                                    let snap = link.snapshot.get_or_insert_with(Default::default);
-                                    snap.state = Some("merged".to_owned());
-                                    snap.is_draft = Some(false);
-                                }
-                            }
-                        }
-                    }
+                    mark_prs_merged(
+                        &mut server.live.pull_requests,
+                        &mut server.live.cached_pr_views,
+                        server.threads.iter_mut().chain(&mut server.live.archived_threads),
+                        key,
+                        is_merged,
+                    );
                 }
                 if !merged_repo.is_empty() {
                     for num in &merged_numbers {
@@ -2989,7 +2921,10 @@ impl AppState {
                 updated_at: &mut d.updated_at,
             });
         }
-        for e in &mut self.pull_requests {
+        let servers = self.other_servers.list_mut().iter_mut();
+        let lists = std::iter::once(&mut self.pull_requests)
+            .chain(servers.map(|server| &mut server.live.pull_requests));
+        for e in lists.flatten() {
             let matched = e.key() == key
                 || repo_match.is_some_and(|(repo, num)| {
                     e.number == num && !repo.is_empty() && e.repository.eq_ignore_ascii_case(repo)
@@ -3007,28 +2942,6 @@ impl AppState {
                     updated_at: &mut e.updated_at,
                 });
                 e.merge_queue = mq.map(Box::new);
-            }
-        }
-        for server in self.other_servers.list_mut() {
-            for e in &mut server.live.pull_requests {
-                let matched = e.key() == key
-                    || repo_match.is_some_and(|(repo, num)| {
-                        e.number == num && !repo.is_empty() && e.repository.eq_ignore_ascii_case(repo)
-                    });
-                if matched {
-                    let mut mq = e.merge_queue.as_deref().cloned();
-                    f(&mut PrMutableFields {
-                        state: &mut e.state,
-                        is_draft: &mut e.is_draft,
-                        mergeability: &mut e.mergeability,
-                        rebase_required: &mut e.rebase_required,
-                        auto_merge_enabled: &mut e.auto_merge_enabled,
-                        auto_merge_method: &mut e.auto_merge_method,
-                        merge_queue: &mut mq,
-                        updated_at: &mut e.updated_at,
-                    });
-                    e.merge_queue = mq.map(Box::new);
-                }
             }
         }
     }
@@ -3511,7 +3424,6 @@ impl AppState {
     /// their quoted passage, T3 thread links open the target thread (matching Electron),
     /// GitHub/GitLab PR URLs expand inside the Right Panel, workspace file paths open in the
     /// Files viewer, and all other links open in the OS browser.
-    #[allow(dead_code)]
     pub fn handle_markdown_link(&mut self, url: &str) {
         self.handle_markdown_link_with_mods(url, false);
     }
@@ -3574,17 +3486,7 @@ impl AppState {
                     repository,
                     number,
                     url: trimmed.to_owned(),
-                    state: None,
-                    is_draft: false,
-                    title: None,
-                    head_branch: None,
-                    base_branch: None,
-                    checks_state: None,
-                    review_decision: None,
-                    mergeability: None,
-                    rebase_required: None,
-                    additions: None,
-                    deletions: None,
+                    ..Default::default()
                 }
             };
             let from_thread = self
@@ -4439,10 +4341,7 @@ impl AppState {
             self.refresh_issues_if_stale();
             return;
         }
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         let now = Instant::now();
         let focused_needs_open = focused_included
             && self.connection.is_live()
@@ -4464,24 +4363,12 @@ impl AppState {
             // Startup quiet fetch loaded open PRs < 60 s ago; only fetch merged/closed now.
             self.refresh_focused_pull_requests_opts(false, true, true, true);
         }
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-                    && (!o.live.prs_loaded_once
-                        || o.live
-                            .pr_last_refreshed_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(PR_VIEW_STALE_SECS)))
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_ids = self.listed_pooled_env_ids(|o| {
+            !o.live.prs_loaded_once
+                || o.live
+                    .pr_last_refreshed_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(PR_VIEW_STALE_SECS))
+        });
         for eid in pooled_ids {
             self.refresh_pooled_pull_requests_opts(&eid, true, false, true);
         }
@@ -4494,10 +4381,7 @@ impl AppState {
     /// Loads issues once for any participating live environment that hasn't loaded them yet,
     /// respecting rate-limit backoff and cross-env repository deduplication.
     fn warm_unloaded_issues(&mut self, now: Instant) {
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         if focused_included
             && !self.issues_loaded_once
             && self.connection.is_live()
@@ -4506,22 +4390,10 @@ impl AppState {
         {
             self.refresh_focused_issues();
         }
-        let pooled_unloaded: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-                    && !o.live.issues_loaded_once
-                    && !self.is_issue_env_rate_limited(Some(&o.id), now)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_unloaded = self.listed_pooled_env_ids(|o| {
+            !o.live.issues_loaded_once
+            && !self.is_issue_env_rate_limited(Some(&o.id), now)
+        });
         for eid in pooled_unloaded {
             self.refresh_pooled_issues(&eid);
         }
@@ -4529,10 +4401,7 @@ impl AppState {
 
     pub fn refresh_issues_if_stale(&mut self) {
         let now = Instant::now();
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         if focused_included
             && self.connection.is_live()
             && self.bridge.is_some()
@@ -4544,25 +4413,13 @@ impl AppState {
         {
             self.refresh_focused_issues();
         }
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-                    && !self.is_issue_env_rate_limited(Some(&o.id), now)
-                    && (!o.live.issues_loaded_once
-                        || o.live.issue_last_refreshed_at.is_none_or(|t| {
-                            t.elapsed() >= Duration::from_secs(ISSUE_VIEW_STALE_SECS)
-                        }))
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_ids = self.listed_pooled_env_ids(|o| {
+            !self.is_issue_env_rate_limited(Some(&o.id), now)
+            && (!o.live.issues_loaded_once
+                || o.live.issue_last_refreshed_at.is_none_or(|t| {
+                    t.elapsed() >= Duration::from_secs(ISSUE_VIEW_STALE_SECS)
+                }))
+        });
         for eid in pooled_ids {
             self.refresh_pooled_issues(&eid);
         }
@@ -4570,30 +4427,14 @@ impl AppState {
 
     pub fn refresh_prs_and_issues(&mut self) {
         // Explicit / manual refresh clears rate-limit backoff and forces done PRs so Retry works.
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         if focused_included {
             self.clear_pr_rate_limit(None);
             if self.pr_issues_subtab == 1 {
                 self.clear_issue_rate_limit(None);
             }
         }
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_ids = self.listed_pooled_env_ids(|_| true);
         for eid in &pooled_ids {
             self.clear_pr_rate_limit(Some(eid));
             if self.pr_issues_subtab == 1 {
@@ -4673,27 +4514,11 @@ impl AppState {
         force_done: bool,
         respect_backoff: bool,
     ) {
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         if focused_included {
             self.refresh_focused_pull_requests_opts(true, include_done, force_done, respect_backoff);
         }
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_ids = self.listed_pooled_env_ids(|_| true);
         for eid in pooled_ids {
             self.refresh_pooled_pull_requests_opts(&eid, include_done, force_done, respect_backoff);
         }
@@ -4867,27 +4692,11 @@ impl AppState {
 
     /// Loads the issues that the filters ask for, in place of the ones shown.
     pub fn refresh_issues(&mut self) {
-        let focused_included = self
-            .pr_filter_env_id
-            .as_deref()
-            .is_none_or(|eid| self.is_focused_env(Some(eid)));
+        let focused_included = self.lists_focused_env();
         if focused_included {
             self.refresh_focused_issues();
         }
-        let pooled_ids: Vec<String> = self
-            .other_servers
-            .list()
-            .iter()
-            .filter(|o| {
-                o.reach == super::Reach::Live
-                    && o.bridge.is_some()
-                    && self
-                        .pr_filter_env_id
-                        .as_deref()
-                        .is_none_or(|eid| eid == o.id)
-            })
-            .map(|o| o.id.clone())
-            .collect();
+        let pooled_ids = self.listed_pooled_env_ids(|_| true);
         for eid in pooled_ids {
             self.refresh_pooled_issues(&eid);
         }
@@ -5104,272 +4913,6 @@ impl AppState {
         }
     }
 
-    /// Whether `project` is the scratch folder or an umbrella/home directory containing other
-    /// workspace projects (e.g. `/Users/demo` containing `/Users/demo/r3`), rather than a
-    /// standalone repository project.
-    pub fn is_umbrella_or_scratch_project(&self, project: &ProjectShell) -> bool {
-        if self.is_project_scratch(project) {
-            return true;
-        }
-        let root = project.workspace_root.trim_end_matches(['/', '\\']);
-        if root.is_empty() {
-            return false;
-        }
-        self.projects.iter().any(|other| {
-            other.id != project.id
-                && other.workspace_root.starts_with(root)
-                && matches!(
-                    other.workspace_root.as_bytes().get(root.len()),
-                    Some(b'/' | b'\\')
-                )
-        })
-    }
-
-    /// Whether `project_id` is acting as a catch-all bucket for pull requests across unrelated
-    /// repositories (scratch dir, umbrella parent dir, or a project ID holding >1 distinct repo).
-    pub fn is_pr_catch_all_project_id(&self, project_id: &str) -> bool {
-        let pid = project_id.trim();
-        if pid.is_empty() {
-            return true;
-        }
-        self.with_pr_project_index(|idx| idx.catch_all_ids.contains(pid))
-    }
-
-    /// Whether `r3` is actively tracking at least one non-archived, non-umbrella/scratch workspace
-    /// project for pull requests.
-    pub fn has_tracked_pr_projects(&self) -> bool {
-        self.with_pr_project_index(|idx| idx.has_tracked)
-    }
-
-    /// Active tracked workspace project IDs (capped at 100 matching `PULL_REQUEST_LIST_PROJECT_LIMIT`)
-    /// used to scope global `pullRequests.list` requests away from archived/untracked repos.
-    pub fn tracked_pr_project_ids(&self) -> Vec<String> {
-        self.with_pr_project_index(|idx| {
-            self.projects
-                .iter()
-                .filter(|p| {
-                    p.archived_at.is_none()
-                        && !p.id.trim().is_empty()
-                        && !idx.catch_all_ids.contains(p.id.trim())
-                })
-                .map(|p| p.id.clone())
-                .take(100)
-                .collect()
-        })
-    }
-
-    /// Pins the derived PR project index for the duration of a single immutable UI render pass so
-    /// every `resolved_pr_project` / `is_pr_catch_all_project_id` call resolves in O(1) without
-    /// rehashing `projects` and `pull_requests`.
-    pub fn pin_pr_project_index(&self) -> PrProjectIndexPin<'_> {
-        self.sync_pr_project_index();
-        let prev = self.pr_project_index_pinned.replace(true);
-        PrProjectIndexPin { app: self, prev }
-    }
-
-    fn pr_project_index_fingerprint(&self) -> u64 {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        self.projects.len().hash(&mut h);
-        self.scratch_workspace_root.hash(&mut h);
-        for p in &self.projects {
-            p.id.hash(&mut h);
-            p.title.hash(&mut h);
-            p.workspace_root.hash(&mut h);
-            p.archived_at.is_some().hash(&mut h);
-        }
-        self.pull_requests.len().hash(&mut h);
-        for pr in &self.pull_requests {
-            pr.project_id.hash(&mut h);
-            pr.repository.hash(&mut h);
-        }
-        h.finish()
-    }
-
-    fn build_pr_project_index(&self) -> PrProjectIndex {
-        fn short_repo(repo: &str) -> &str {
-            let trimmed = repo.trim();
-            trimmed
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(trimmed)
-        }
-        let mut catch_all_ids: HashSet<String> = HashSet::new();
-        for p in &self.projects {
-            if self.is_umbrella_or_scratch_project(p) {
-                catch_all_ids.insert(p.id.trim().to_owned());
-            }
-        }
-        let mut first_repo_by_pid: HashMap<&str, &str> = HashMap::new();
-        for pr in &self.pull_requests {
-            let pid = pr.project_id.trim();
-            if pid.is_empty() || catch_all_ids.contains(pid) {
-                continue;
-            }
-            let repo = pr.repository.trim();
-            if repo.is_empty() {
-                continue;
-            }
-            // Compare short repo names (`org/repo` -> `repo`) so forks of one repository
-            // (e.g. `t3tools/t3code` + `pingdotgg/t3code`) never trip catch-all detection,
-            // while multi-repo umbrella folders (`billing-api` + `legacy-svn`) still do.
-            let short = short_repo(repo);
-            match first_repo_by_pid.get(pid) {
-                None => {
-                    first_repo_by_pid.insert(pid, short);
-                }
-                Some(prev) if !prev.eq_ignore_ascii_case(short) => {
-                    catch_all_ids.insert(pid.to_owned());
-                }
-                Some(_) => {}
-            }
-        }
-        let mut active_projects: HashMap<String, String> = HashMap::new();
-        let mut short_to_project: HashMap<String, (String, String)> = HashMap::new();
-        for p in &self.projects {
-            if p.archived_at.is_some() {
-                continue;
-            }
-            let pid = p.id.trim();
-            if pid.is_empty() || catch_all_ids.contains(pid) {
-                continue;
-            }
-            let title = crate::protocol::single_line_title(&p.title);
-            active_projects.insert(pid.to_owned(), title.clone());
-            let title_key = p.title.trim().to_ascii_lowercase();
-            short_to_project
-                .entry(title_key)
-                .or_insert_with(|| (p.id.clone(), title));
-        }
-        let mut repo_to_project: HashMap<String, (String, String)> = HashMap::new();
-        for pr in &self.pull_requests {
-            let pid = pr.project_id.trim();
-            let repo = pr.repository.trim();
-            if pid.is_empty() || repo.is_empty() {
-                continue;
-            }
-            if let Some(title) = active_projects.get(pid) {
-                repo_to_project
-                    .entry(repo.to_ascii_lowercase())
-                    .or_insert_with(|| (pid.to_owned(), title.clone()));
-            }
-        }
-        let has_tracked = !active_projects.is_empty();
-        PrProjectIndex {
-            catch_all_ids,
-            has_tracked,
-            active_projects,
-            repo_to_project,
-            short_to_project,
-        }
-    }
-
-    fn sync_pr_project_index(&self) {
-        let fp = self.pr_project_index_fingerprint();
-        let valid = self
-            .pr_project_index
-            .borrow()
-            .as_ref()
-            .is_some_and(|(cached_fp, _)| *cached_fp == fp);
-        if !valid {
-            let built = self.build_pr_project_index();
-            *self.pr_project_index.borrow_mut() = Some((fp, built));
-        }
-    }
-
-    fn with_pr_project_index<R>(&self, f: impl FnOnce(&PrProjectIndex) -> R) -> R {
-        if !self.pr_project_index_pinned.get() || self.pr_project_index.borrow().is_none() {
-            self.sync_pr_project_index();
-        }
-        let borrow = self.pr_project_index.borrow();
-        let (_, idx) = borrow.as_ref().expect("pr_project_index synced");
-        f(idx)
-    }
-
-    /// Canonical `(filter_key, display_label, is_workspace_project)` for a pull request.
-    ///
-    /// Wire `pr.project_id` is preserved untouched for server RPCs, while UI grouping, filtering,
-    /// labels, and search refuse to treat scratch/umbrella/archived/multi-repo catch-all project
-    /// IDs (such as a `/Users/<user>` home folder) as the PR's project.
-    pub fn resolved_pr_project(&self, pr: &PullRequestEntry) -> (String, String, bool) {
-        let short_repo = |repo: &str| {
-            let trimmed = repo.trim();
-            trimmed
-                .rsplit('/')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(trimmed)
-                .to_owned()
-        };
-        self.with_pr_project_index(|idx| {
-            let pid = pr.project_id.trim();
-            if !pid.is_empty()
-                && let Some(title) = idx.active_projects.get(pid)
-            {
-                return (pid.to_owned(), title.clone(), true);
-            }
-
-            let repo = pr.repository.trim();
-            if !repo.is_empty() {
-                let repo_lower = repo.to_ascii_lowercase();
-                if let Some((mapped_id, title)) = idx.repo_to_project.get(&repo_lower) {
-                    return (mapped_id.clone(), title.clone(), true);
-                }
-                let short = short_repo(repo);
-                if let Some((mapped_id, title)) = idx.short_to_project.get(&short.to_ascii_lowercase())
-                {
-                    return (mapped_id.clone(), title.clone(), true);
-                }
-                return (format!("repo:{repo}"), short, false);
-            }
-
-            if !pr.project_title.trim().is_empty()
-                && !pid.is_empty()
-                && !idx.catch_all_ids.contains(pid)
-            {
-                let label = crate::protocol::single_line_title(&pr.project_title);
-                return (format!("repo:{label}"), label, false);
-            }
-            ("repo:other".to_owned(), "Other".to_owned(), false)
-        })
-    }
-
-    /// Canonical `(filter_key, display_label)` for an issue, avoiding scratch/umbrella catch-alls.
-    pub fn resolved_issue_project(&self, issue: &IssueEntry) -> (String, String) {
-        let pid = issue.project_id.trim();
-        if !pid.is_empty()
-            && !self
-                .project_for(pid)
-                .is_some_and(|p| self.is_umbrella_or_scratch_project(p))
-        {
-            let label = self
-                .project_for(pid)
-                .map(|p| crate::protocol::single_line_title(&p.title))
-                .filter(|t| !t.is_empty())
-                .or_else(|| {
-                    (!issue.project_title.trim().is_empty())
-                        .then(|| crate::protocol::single_line_title(&issue.project_title))
-                })
-                .unwrap_or_else(|| issue.scope.clone());
-            return (pid.to_owned(), label);
-        }
-        let scope = issue.scope.trim();
-        let label = scope
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(scope)
-            .to_owned();
-        (
-            format!("repo:{scope}"),
-            if label.is_empty() {
-                "Other".to_owned()
-            } else {
-                label
-            },
-        )
-    }
-
     /// Open pull requests the user has to act on across all live environments: their own blocked
     /// ones and ones to review, deduplicated by PR identity.
     pub fn prs_requiring_action(&self) -> impl Iterator<Item = (&PullRequestEntry, PrLane)> {
@@ -5523,23 +5066,11 @@ impl AppState {
         })
     }
 
-    pub(super) fn is_eligible_pr_action_thread_pub(t: &ThreadShell) -> bool {
-        Self::is_eligible_pr_action_thread(t)
-    }
-
-    pub(super) fn is_dedicated_pr_action_thread_pub(
-        t: &ThreadShell,
-        pr: &PullRequestEntry,
-        linked: &[&ThreadShell],
-    ) -> bool {
-        Self::is_dedicated_pr_action_thread(t, pr, linked)
-    }
-
-    fn is_eligible_pr_action_thread(t: &ThreadShell) -> bool {
+    pub(super) fn is_eligible_pr_action_thread(t: &ThreadShell) -> bool {
         t.deleted_at.is_none() && !t.is_archived() && !t.is_side_chat()
     }
 
-    fn is_dedicated_pr_action_thread(
+    pub(super) fn is_dedicated_pr_action_thread(
         t: &ThreadShell,
         pr: &PullRequestEntry,
         linked: &[&ThreadShell],
@@ -5573,7 +5104,7 @@ impl AppState {
                                 number: *num,
                                 ..PullRequestEntry::default()
                             });
-                        let linked = self.threads_linked_to_pr(&pr_entry);
+                        let linked = self.threads_linked_to_pr_in_env(None, &pr_entry);
                         Self::is_dedicated_pr_action_thread(thr, &pr_entry, &linked)
                             .then(|| (repo.clone(), *num))
                     })
@@ -5609,108 +5140,6 @@ impl AppState {
                 self.save_persisted();
             }
         }
-    }
-
-    /// Returns ONLY an existing dedicated PR action thread for this pull request:
-    /// 1. Explicitly recorded in `pr_quick_fix_threads` / `persisted.pr_thread_memory` (v2+) when
-    ///    forked or created by the PR magic action button (never a multi-PR parent thread).
-    /// 2. Or a linked single-PR thread forked from another thread on this PR (or titled via
-    ///    `pr_quick_action_thread_title`), so cross-device / post-restart sessions still find it.
-    ///
-    /// Original parent threads that merely authored or mentioned the PR (whether single-PR or
-    /// multi-PR) are intentionally excluded so clicking the PR magic button always forks a clean
-    /// dedicated PR thread, and when nothing needs action the magic button stays hidden until a
-    /// dedicated PR thread exists.
-    pub fn pr_action_thread_for_pr(&self, pr: &PullRequestEntry) -> Option<&ThreadShell> {
-        let linked = self.threads_linked_to_pr(pr);
-        let is_dedicated = |t: &ThreadShell| Self::is_dedicated_pr_action_thread(t, pr, &linked);
-        let key = (pr.repository.to_ascii_lowercase(), pr.number);
-        let remembered = self
-            .pr_quick_fix_threads
-            .get(&key)
-            .and_then(|tid| {
-                self.threads
-                    .iter()
-                    .find(|t| t.id == *tid && Self::is_eligible_pr_action_thread(t))
-            })
-            .filter(|thr| {
-                // v2 only records threads freshly forked/created by the PR magic button; keep
-                // them even if a rebase agent inspected a sibling PR in a stack.
-                self.persisted.pr_thread_memory_version >= 2 || is_dedicated(thr)
-            });
-        // If a remembered dedicated PR thread is actively working/waiting or needs attention,
-        // return it right away; otherwise prefer any actively running dedicated PR thread first.
-        if let Some(thr) = remembered
-            && (thr.is_working_or_waiting() || thr.needs_attention())
-        {
-            return Some(thr);
-        }
-        if let Some(active) = linked
-            .iter()
-            .copied()
-            .find(|t| is_dedicated(t) && (t.is_working_or_waiting() || t.needs_attention()))
-        {
-            return Some(active);
-        }
-        if let Some(thr) = remembered {
-            return Some(thr);
-        }
-        linked
-            .iter()
-            .copied()
-            .find(|t| is_dedicated(t) && !t.is_settled())
-            .or_else(|| linked.iter().copied().find(|t| is_dedicated(t)))
-    }
-
-    /// Alias kept for callers and tests querying the remembered dedicated PR action thread.
-    #[cfg(test)]
-    pub fn remembered_thread_for_pr(&self, pr: &PullRequestEntry) -> Option<&ThreadShell> {
-        self.pr_action_thread_for_pr(pr)
-    }
-
-    /// Finds listed threads associated with a pull request (either via explicit PR link,
-    /// active quick-fix fork link, or matching branch + project).
-    pub fn threads_linked_to_pr(&self, pr: &PullRequestEntry) -> Vec<&ThreadShell> {
-        let quick_fix_tid = (self.persisted.pr_thread_memory_version >= 2)
-            .then(|| {
-                self.pr_quick_fix_threads
-                    .get(&(pr.repository.to_ascii_lowercase(), pr.number))
-                    .map(String::as_str)
-            })
-            .flatten();
-        let mut matched: Vec<&ThreadShell> = self
-            .all_threads_iter()
-            .filter(|t| {
-                if !t.is_listed() {
-                    return false;
-                }
-                if quick_fix_tid == Some(t.id.as_str()) {
-                    return true;
-                }
-                let linked_by_pr = t.active_pull_requests().iter().any(|linked| {
-                    linked.number == pr.number
-                        && ((!pr.repository.is_empty()
-                            && linked.repository.eq_ignore_ascii_case(&pr.repository))
-                            || (!pr.url.is_empty() && linked.url == pr.url)
-                            || (!pr.project_id.is_empty() && linked.project_id == pr.project_id))
-                });
-                if linked_by_pr {
-                    return true;
-                }
-                !pr.head_branch.is_empty()
-                    && t.branch.as_deref() == Some(pr.head_branch.as_str())
-                    && (pr.project_id.is_empty() || t.project_id == pr.project_id)
-            })
-            .collect();
-        matched.sort_by(|a, b| {
-            let a_qf = quick_fix_tid == Some(a.id.as_str());
-            let b_qf = quick_fix_tid == Some(b.id.as_str());
-            b_qf.cmp(&a_qf)
-                .then_with(|| b.is_working_or_waiting().cmp(&a.is_working_or_waiting()))
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        matched
     }
 
     /// Asks again for what the page on screen could not load while the connection was down.
@@ -6086,21 +5515,12 @@ impl AppState {
         }
         let resolved = crate::protocol::ResolvedThreadPr {
             project_id: active_thread.map(|t| t.project_id.clone()).unwrap_or_default(),
-            host: None,
             repository: repo,
             number: pr.number,
             url: pr.url.clone(),
             state: (!pr.state.is_empty()).then(|| pr.state.clone()),
-            is_draft: false,
             title: (!pr.title.is_empty()).then(|| pr.title.clone()),
-            head_branch: None,
-            base_branch: None,
-            checks_state: None,
-            review_decision: None,
-            mergeability: None,
-            rebase_required: None,
-            additions: None,
-            deletions: None,
+            ..Default::default()
         };
         let live = self.resolved_live_thread_pr(active_thread, &resolved);
         if live.state.as_deref().is_some_and(|st| {

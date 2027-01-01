@@ -118,7 +118,6 @@ fn an_older_server_leaves_it_to_the_list_of_branches() {
         name: "trunk".to_owned(),
         current: true,
         is_default: true,
-        is_remote: None,
     }];
     assert!(state.on_default_branch());
 }

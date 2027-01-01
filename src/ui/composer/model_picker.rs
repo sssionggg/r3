@@ -9,7 +9,9 @@ use rune_kit::{
 };
 
 use crate::app::{AppState, RefreshTarget};
-use crate::protocol::{ModelSelection, ProviderOptionDescriptor, ThreadShell};
+use crate::protocol::{
+    ModelSelection, ProviderOptionDescriptor, ServerProvider, ServerProviderModel, ThreadShell,
+};
 use crate::ui::theme::{
     ICON_ALERT, ICON_CHECK, ICON_CHEVRON_DOWN, ICON_CHEVRON_RIGHT, ICON_CHEVRON_UP, ICON_CLOSE,
     CONTROL_H_TOOLBAR, ICON_PLUS, ICON_SEARCH, ICON_SHIELD, ICON_ZAP, SCROLL_FADE, TabStop,
@@ -532,6 +534,28 @@ fn active_provider_rail<'a>(
     }
 }
 
+/// Whether the picker lists a model: when searching, one that has every term in its name or its
+/// provider's, and otherwise one of the provider (or the favorites) picked in the rail.
+fn is_model_listed(
+    s: &AppState,
+    prov: &ServerProvider,
+    model: &ServerProviderModel,
+    query_terms: &[&str],
+    active_rail: &str,
+) -> bool {
+    if !query_terms.is_empty() {
+        return query_terms.iter().all(|term| {
+            [model.name.as_str(), &model.slug, prov.label()]
+                .iter()
+                .any(|name| crate::app::contains_ignore_ascii_case(name, term))
+        });
+    }
+    if active_rail == "favorites" {
+        return s.is_model_favorite(&prov.instance_id, &model.slug);
+    }
+    prov.instance_id == active_rail
+}
+
 fn visible_model_choices(s: &AppState, target_tid: Option<&str>) -> Vec<ModelSelection> {
     let usable_providers: Vec<_> = s
         .providers_for_target(target_tid)
@@ -547,20 +571,7 @@ fn visible_model_choices(s: &AppState, target_tid: Option<&str>) -> Vec<ModelSel
     let mut legacy = Vec::new();
     for prov in &usable_providers {
         for m in &prov.models {
-            if is_searching {
-                let prov_label = prov.label();
-                if !query_terms.iter().all(|term| {
-                    crate::app::contains_ignore_ascii_case(&m.name, term)
-                        || crate::app::contains_ignore_ascii_case(&m.slug, term)
-                        || crate::app::contains_ignore_ascii_case(prov_label, term)
-                }) {
-                    continue;
-                }
-            } else if active_rail == "favorites" {
-                if !s.is_model_favorite(&prov.instance_id, &m.slug) {
-                    continue;
-                }
-            } else if prov.instance_id != active_rail {
+            if !is_model_listed(s, prov, m, &query_terms, active_rail) {
                 continue;
             }
             let sel = ModelSelection::new(&prov.instance_id, &m.slug);
@@ -817,20 +828,7 @@ pub(super) fn render_model_picker_popover(
             .filter(|(health, _)| health.cannot_run())
             .map(|(health, _)| health.label());
         for m in &prov.models {
-            if is_searching {
-                let prov_label = prov.label();
-                if !query_terms.iter().all(|term| {
-                    crate::app::contains_ignore_ascii_case(&m.name, term)
-                        || crate::app::contains_ignore_ascii_case(&m.slug, term)
-                        || crate::app::contains_ignore_ascii_case(prov_label, term)
-                }) {
-                    continue;
-                }
-            } else if active_rail == "favorites" {
-                if !s.is_model_favorite(&prov.instance_id, &m.slug) {
-                    continue;
-                }
-            } else if prov.instance_id != active_rail {
+            if !is_model_listed(s, prov, m, &query_terms, active_rail) {
                 continue;
             }
             let item = RowModel {

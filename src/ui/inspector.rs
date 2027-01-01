@@ -1,15 +1,16 @@
 #![forbid(unsafe_code)]
 
 use rune::{Cursor, El, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextArea, TextInput};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextArea, TextInput};
 
 use crate::app::{
     ActiveModal, AppState, ConnectionState, DeleteTarget, GitAction, RefreshTarget, VcsAction,
     WorkspaceTab,
 };
+use crate::ui::composer::subagent_row;
 use crate::ui::rail::connection_status_look;
 use crate::ui::theme::{
-    Button, ICON_BRANCH, ICON_CHECK, ICON_COMPOSE, ICON_CPU, ICON_DIFF, ICON_SERVER, ICON_STOP,
+    Button, ICON_BRANCH, ICON_CHECK, ICON_COMPOSE, ICON_CPU, ICON_DIFF, ICON_SERVER,
     SCROLL_FADE, compact_host, count_label, diff_stat, field_kit, h_rule, meta_text,
     platform_label, pr_look, pressable, refresh_icon_button, runtime_mode_label, scroll_pane,
     sentence_case, small_button, status_label, status_text, thread_state, toggle,
@@ -825,17 +826,8 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
         // 6. Subagents linked to this thread (Electron ThreadSubagentsPanel / ThreadDetailsPanel parity)
         let subagents = s.child_subagent_threads(active_tid);
         if !subagents.is_empty() {
-            let can_operate = s.can("orchestration:operate");
             let mut sub_col = col().w_full().gap(4.0);
             for sub in subagents {
-                let sid = sub.id.clone();
-                let sub_title = if sub.title.trim().is_empty() {
-                    "Subagent".to_owned()
-                } else {
-                    sub.title.clone()
-                };
-                let sub_title_open = sub_title.clone();
-                let sub_driver_open = Some(sub.model_selection.provider_label().to_owned());
                 let (st_label, st_color) = if sub.pending_runtime_request.is_some() {
                     ("Approval", c.warning.fg)
                 } else if sub.is_busy() {
@@ -845,62 +837,15 @@ pub fn inspector_pane(s: &AppState, k: &Kit) -> El {
                 } else {
                     ("Done", c.success.fg)
                 };
-                let can_stop_sub = can_operate
-                    && (sub.is_busy() || sub.is_waiting() || s.is_thread_effectively_busy(&sub.id))
-                    && s.can_stop_subagent_child(&sub.id);
-                let stop_id = sub.id.clone();
-                let open_row = row()
-                    .key(format!("inspector-subagent/{sid}"))
-                    .role("button")
-                    .label(format!("Inspect subagent: {sub_title}"))
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(6.0)
-                    .radius(k.radius.sm)
-                    .fill(c.layer_01)
-                    .center_y()
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.open_subagent_thread(
-                            sid.clone(),
-                            sub_title_open.clone(),
-                            sub_driver_open.clone(),
-                            false,
-                        );
-                        s.apply_pending_layout_effects(tx);
-                    })
-                    .child(icon(&ICON_CPU, 12.0).color(st_color))
-                    .child(
-                        text(sub_title)
-                            .grow(1.0)
-                            .shrink()
-                            .font(k.ty.small)
-                            .color(c.text_base)
-                            .truncate(),
-                    )
-                    .child(text(st_label).font(k.ty.small_medium).color(st_color));
-                let item_row = if can_stop_sub {
-                    row()
-                        .w_full()
-                        .gap(4.0)
-                        .center_y()
-                        .child(open_row)
-                        .child(
-                            IconButton::new(&ICON_STOP)
-                                .label("Stop subagent")
-                                .control_size(ControlSize::Small)
-                                .variant(IconButtonVariant::GhostMuted)
-                                .on_press(move |s: &mut AppState| s.stop_subagent_child(&stop_id))
-                                .build(k)
-                                .key(format!("inspector-subagent-stop/{}", sub.id))
-                                .shrink_by(0.0),
-                        )
-                } else {
-                    open_row.w_full()
-                };
+                let item_row = subagent_row(
+                    s,
+                    sub,
+                    "inspector-subagent",
+                    |row| row.gap(6.0).radius(k.radius.sm).fill(c.layer_01),
+                    icon(&ICON_CPU, 12.0).color(st_color),
+                    (st_label, st_color),
+                    k,
+                );
                 sub_col = sub_col.child(item_row);
             }
             stack = stack.child(section(section_title("Subagents", k), sub_col));

@@ -208,12 +208,8 @@ pub fn make_relay_route() -> CatalogRoute {
     CatalogRoute {
         id: RELAY_ROUTE_ID.to_owned(),
         kind: RouteKind::Relay,
-        base_url: None,
-        ssh_target: None,
         auth: RouteAuth::T3Connect,
-        learned: false,
-        tailscale_network: false,
-        managed_local: false,
+        ..Default::default()
     }
 }
 

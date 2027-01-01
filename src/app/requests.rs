@@ -3,11 +3,13 @@
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use super::{ActiveModal, AppState, ConnectionState};
 use crate::client::{ClientCommand, RuntimeKey, RuntimeResponse};
 use crate::protocol::{
-    TimelineItem, UserInputQuestion, approval_revision_hash, is_runtime_request_pending,
+    CachedThreadPage, ThreadShell, TimelineItem, UserInputQuestion, approval_revision_hash,
+    is_runtime_request_pending,
 };
 
 #[derive(Default)]
@@ -51,6 +53,32 @@ impl RuntimeRequests {
         self.panel_custom_edits.retain(|(k, _), _| k != key);
         self.question_indices.remove(key);
         self.collapsed_questions.remove(key);
+    }
+
+    /// Chooses an option of a question. With `multiple`, chooses it along with the others, or not
+    /// anymore.
+    pub(super) fn choose(
+        &mut self,
+        key: RuntimeKey,
+        question_id: String,
+        value: String,
+        multiple: bool,
+    ) {
+        let entry = self
+            .drafts
+            .entry(key)
+            .or_default()
+            .entry(question_id)
+            .or_insert_with(|| QuestionDraft::Selected(Vec::new()));
+        if multiple && let QuestionDraft::Selected(values) = entry {
+            if let Some(i) = values.iter().position(|v| v == &value) {
+                values.remove(i);
+            } else {
+                values.push(value);
+            }
+        } else {
+            *entry = QuestionDraft::Selected(vec![value]);
+        }
     }
 
     pub fn editing_answer(&self, thread_id: &str) -> bool {
@@ -291,37 +319,32 @@ impl AppState {
         }
     }
 
-    pub fn select_pending_question_option_by_digit(&mut self, digit: usize) -> bool {
+    /// The question of the composer's panel that a digit key answers, with its option.
+    fn pending_question_option(&self, digit: usize) -> Option<(RuntimeKey, &UserInputQuestion, &str)> {
         if !(1..=9).contains(&digit)
             || self.active_tab != super::WorkspaceTab::Chat
             || !self.is_chat_composer_on_screen()
             || !self.can_respond()
         {
-            return false;
+            return None;
         }
-        let Some((req_key, questions, _, _)) = self.active_pending_user_input() else {
-            return false;
-        };
-        if self.runtime_requests.collapsed_questions.contains(&req_key)
-            || self.runtime_requests.sending.contains_key(&req_key)
+        let (key, questions, _, _) = self.active_pending_user_input()?;
+        if self.runtime_requests.collapsed_questions.contains(&key)
+            || self.runtime_requests.sending.contains_key(&key)
         {
-            return false;
+            return None;
         }
-        let idx = self.active_question_index(&req_key, questions.len());
-        let Some(active_q) = questions.get(idx) else {
+        let question = questions.get(self.active_question_index(&key, questions.len()))?;
+        let option = question.options.get(digit - 1)?;
+        Some((key, question, option.value.as_ref().unwrap_or(&option.label)))
+    }
+
+    pub fn select_pending_question_option_by_digit(&mut self, digit: usize) -> bool {
+        let Some((key, question, value)) = self.pending_question_option(digit) else {
             return false;
         };
-        let Some(opt) = active_q.options.get(digit - 1) else {
-            return false;
-        };
-        let value = opt.value.as_ref().unwrap_or(&opt.label).clone();
-        self.select_pending_question_option(
-            req_key,
-            active_q.id.clone(),
-            value,
-            active_q.multi_select,
-            true,
-        );
+        let (id, value, multiple) = (question.id.clone(), value.to_owned(), question.multi_select);
+        self.select_pending_question_option(key, id, value, multiple, true);
         true
     }
 
@@ -340,29 +363,9 @@ impl AppState {
             return false;
         };
         if tx.key_repeat() {
-            return self.can_select_pending_question_digit(digit);
+            return self.pending_question_option(digit).is_some();
         }
         self.select_pending_question_option_by_digit(digit)
-    }
-
-    fn can_select_pending_question_digit(&self, digit: usize) -> bool {
-        if !(1..=9).contains(&digit)
-            || self.active_tab != super::WorkspaceTab::Chat
-            || !self.is_chat_composer_on_screen()
-            || !self.can_respond()
-        {
-            return false;
-        }
-        let Some((req_key, questions, _, _)) = self.active_pending_user_input() else {
-            return false;
-        };
-        if self.runtime_requests.collapsed_questions.contains(&req_key)
-            || self.runtime_requests.sending.contains_key(&req_key)
-        {
-            return false;
-        }
-        let idx = self.active_question_index(&req_key, questions.len());
-        questions.get(idx).and_then(|q| q.options.get(digit - 1)).is_some()
     }
 
     pub fn advance_or_submit_pending_question(&mut self, key: RuntimeKey) {
@@ -616,22 +619,7 @@ impl AppState {
         if !self.can_respond() || self.runtime_requests.sending.contains_key(&key) {
             return;
         }
-        let entry = self
-            .runtime_requests
-            .drafts
-            .entry(key)
-            .or_default()
-            .entry(question_id)
-            .or_insert_with(|| QuestionDraft::Selected(Vec::new()));
-        if multiple && let QuestionDraft::Selected(values) = entry {
-            if let Some(i) = values.iter().position(|v| v == &value) {
-                values.remove(i);
-            } else {
-                values.push(value);
-            }
-        } else {
-            *entry = QuestionDraft::Selected(vec![value]);
-        }
+        self.runtime_requests.choose(key, question_id, value, multiple);
     }
 
     pub fn submit_answers(&mut self, key: RuntimeKey) {
@@ -1013,80 +1001,81 @@ impl AppState {
         }
         self.runtime_requests.clear_request(key);
         self.clear_secret_inputs(&key.request_id);
-        let mut notice = label;
-        if let Some(items) = self.timelines.get_mut(&key.thread_id) {
-            for item in items {
-                let status = match item {
-                    TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
-                        &mut req.status
-                    }
-                    TimelineItem::UserInputRequest { request_id, status, .. }
-                        if request_id == &key.request_id =>
-                    {
-                        status
-                    }
-                    TimelineItem::SecretRequest(req) if req.id == key.request_id => {
-                        notice = if label == "saved" {
-                            "Secret submitted securely"
-                        } else {
-                            "Secret request declined"
-                        };
-                        &mut req.status
-                    }
-                    TimelineItem::FeedbackRequest { id, status, .. } if id == &key.request_id => {
-                        notice =
-                            if label == "sent" { "Feedback sent" } else { "Feedback declined" };
-                        status
-                    }
-                    TimelineItem::LinkRequest(req) if req.id == key.request_id => {
-                        notice = "Link request declined";
-                        &mut req.status
-                    }
-                    TimelineItem::HandoffRequest { id, status, .. } if id == &key.request_id => {
-                        notice = "Handoff request declined";
-                        status
-                    }
-                    _ => continue,
-                };
-                if is_runtime_request_pending(status) {
-                    *status = label.to_owned();
-                }
-            }
-        }
-        if let Some(page) = self.cached_thread_pages.get_mut(&key.thread_id) {
-            let mut next = (**page).clone();
-            for item in &mut next.items {
-                let status = match item {
-                    TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
-                        &mut req.status
-                    }
-                    TimelineItem::UserInputRequest { request_id, status, .. }
-                        if request_id == &key.request_id =>
-                    {
-                        status
-                    }
-                    _ => continue,
-                };
-                if is_runtime_request_pending(status) {
-                    *status = label.to_owned();
-                }
-            }
-            *page = std::sync::Arc::new(next);
-        }
-        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == key.thread_id)
-            && thread
-                .pending_runtime_request
-                .as_ref()
-                .is_some_and(|r| r.request_id == key.request_id)
-        {
-            thread.pending_runtime_request = None;
-            if thread.status == "waiting" {
-                thread.status = "idle".to_owned();
-            }
-        }
+        let notice = settle_request(
+            key,
+            label,
+            self.timelines.get_mut(&key.thread_id).map(|items| items.as_mut_slice()),
+            self.cached_thread_pages.get_mut(&key.thread_id),
+            self.threads.iter_mut().find(|t| t.id == key.thread_id),
+        );
         self.master_feed.bump();
         self.set_notice_banner(notice);
     }
+}
+
+/// Writes down that a request got its answer, wherever the client has a copy of it, and gives what
+/// to tell the user.
+pub(super) fn settle_request(
+    key: &RuntimeKey,
+    label: &'static str,
+    items: Option<&mut [TimelineItem]>,
+    cached_page: Option<&mut Arc<CachedThreadPage>>,
+    thread: Option<&mut ThreadShell>,
+) -> &'static str {
+    let mut notice = label;
+    let mut settle_items = |items: &mut [TimelineItem]| {
+        for item in items {
+            let status = match item {
+                TimelineItem::ApprovalRequest(req) if req.request_id == key.request_id => {
+                    &mut req.status
+                }
+                TimelineItem::UserInputRequest { request_id, status, .. }
+                    if request_id == &key.request_id =>
+                {
+                    status
+                }
+                TimelineItem::SecretRequest(req) if req.id == key.request_id => {
+                    notice = if label == "saved" {
+                        "Secret submitted securely"
+                    } else {
+                        "Secret request declined"
+                    };
+                    &mut req.status
+                }
+                TimelineItem::FeedbackRequest { id, status, .. } if id == &key.request_id => {
+                    notice = if label == "sent" { "Feedback sent" } else { "Feedback declined" };
+                    status
+                }
+                TimelineItem::LinkRequest(req) if req.id == key.request_id => {
+                    notice = "Link request declined";
+                    &mut req.status
+                }
+                TimelineItem::HandoffRequest { id, status, .. } if id == &key.request_id => {
+                    notice = "Handoff request declined";
+                    status
+                }
+                _ => continue,
+            };
+            if is_runtime_request_pending(status) {
+                *status = label.to_owned();
+            }
+        }
+    };
+    if let Some(items) = items {
+        settle_items(items);
+    }
+    if let Some(page) = cached_page {
+        settle_items(&mut Arc::make_mut(page).items);
+    }
+    if let Some(thread) = thread
+        && thread.pending_runtime_request.as_ref().is_some_and(|r| r.request_id == key.request_id)
+    {
+        thread.pending_runtime_request = None;
+        if thread.status == "waiting" {
+            thread.status = "idle".to_owned();
+        }
+    }
+    notice
 }
 
 /// Maps raw T3 server `SecretRequestError` / runtime reason codes into plain sentences.

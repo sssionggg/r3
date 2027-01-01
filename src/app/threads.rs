@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use super::base_picker::{BasePr, BasePrList, base_pr_matches, base_ref_candidates};
+use super::pr_projects::is_scratch_root;
 use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -13,7 +15,7 @@ use crate::client::{
 use crate::protocol::{
     AuthPairingCredentialResult, ChatAttachmentSummary, ModelSelection, ProjectShell,
     PullRequestEntry, ResolvedThreadPr, ThreadGroup, ThreadLineage, ThreadShell, TimelineItem,
-    now_iso8601_utc,
+    VcsRef, now_iso8601_utc,
 };
 
 pub(super) struct OptimisticThreadSpec {
@@ -47,10 +49,7 @@ impl AppState {
     /// A folder called "scratch" can be an ordinary repository. Only the
     /// server's configured scratch directory can back "No project".
     pub fn is_project_scratch(&self, project: &ProjectShell) -> bool {
-        self.scratch_workspace_root.as_deref().is_some_and(|root| {
-            let root = root.trim_end_matches(['/', '\\']);
-            !root.is_empty() && root == project.workspace_root.trim_end_matches(['/', '\\'])
-        })
+        is_scratch_root(self.scratch_workspace_root.as_deref(), project)
     }
 
     pub(super) fn draft_project(&self, requested: Option<&str>) -> Option<&ProjectShell> {
@@ -375,7 +374,7 @@ impl AppState {
 
     pub fn set_draft_thread_project(&mut self, project_id: Option<String>) {
         self.draft_hero_project_menu_open = false;
-        self.draft_hero_base_menu_open = false;
+        self.draft_hero_base.open = false;
         let Some(tid) = self.selected_thread.clone() else {
             return;
         };
@@ -411,7 +410,7 @@ impl AppState {
     }
 
     pub fn toggle_draft_thread_worktree(&mut self) {
-        self.draft_hero_base_menu_open = false;
+        self.draft_hero_base.open = false;
         let Some(tid) = self.selected_thread.clone() else {
             return;
         };
@@ -442,170 +441,39 @@ impl AppState {
     }
 
     pub fn draft_thread_base_ref_candidates(&self, thread_id: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut push_unique = |val: &str| {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-                out.push(trimmed.to_owned());
-            }
+        let Some(pid) = self.thread_by_id(thread_id).map(|t| t.project_id.as_str()) else {
+            return base_ref_candidates("", &[], std::iter::empty());
         };
-        if let Some(pid) = self.thread_by_id(thread_id).map(|t| t.project_id.clone()) {
-            let cur = self.resolve_worktree_base_ref(&pid, Some(thread_id), None);
-            push_unique(&cur);
-            if self
-                .active_thread()
-                .is_some_and(|t| t.project_id == pid)
-            {
-                for r in &self.vcs_refs {
-                    if r.is_default {
-                        push_unique(&r.name);
-                    }
-                }
-                for r in &self.vcs_refs {
-                    push_unique(&r.name);
-                }
-            }
-            for pr in &self.pull_requests {
-                if pr.project_id == pid {
-                    push_unique(&pr.base_branch);
-                }
-            }
-        }
-        push_unique("main");
-        out
+        let current = self.resolve_worktree_base_ref(pid, Some(thread_id), None);
+        let refs: &[VcsRef] = if self.active_thread().is_some_and(|t| t.project_id == pid) {
+            &self.vcs_refs
+        } else {
+            &[]
+        };
+        let prs = self.pull_requests.iter().filter(|pr| pr.project_id == pid);
+        base_ref_candidates(&current, refs, prs.map(|pr| pr.base_branch.as_str()))
     }
 
-    /// Resolves the best Git `baseRef` for a PR's `head_branch`: prefers an exact local/remote ref
-    /// already present in `vcs_refs`, then `origin/<head_branch>`, otherwise `<head_branch>`.
-    pub fn resolve_pr_head_base_ref(&self, head_branch: &str) -> String {
-        let head = head_branch.trim();
-        if self.vcs_refs.iter().any(|r| r.name == head) {
-            return head.to_owned();
-        }
-        let remote = format!("origin/{head}");
-        if self.vcs_refs.iter().any(|r| r.name == remote) {
-            return remote;
-        }
-        head.to_owned()
-    }
-
-    /// Matching pull requests for the draft thread's project whose `#number`, `title`, or
-    /// `head_branch` matches `query`, returning `(number, title, head_branch, base_ref, state, is_draft)`.
-    pub fn draft_base_pr_matches(
-        &self,
-        thread_id: &str,
-        query: &str,
-    ) -> Vec<(u64, String, String, String, String, bool)> {
-        let Some(pid) = self.thread_by_id(thread_id).map(|t| t.project_id.clone()) else {
+    /// Pull requests of the draft thread's project that `query` finds, to base its worktree on.
+    pub fn draft_base_pr_matches(&self, thread_id: &str, query: &str) -> Vec<BasePr> {
+        let Some(pid) = self.thread_by_id(thread_id).map(|t| t.project_id.as_str()) else {
             return Vec::new();
         };
-        let q_raw = query.trim().to_ascii_lowercase();
-        let q_num = q_raw
-            .strip_prefix("pr")
-            .map(str::trim)
-            .unwrap_or(&q_raw)
-            .trim_start_matches('#')
-            .trim();
-        let num_query_digits = !q_num.is_empty() && q_num.bytes().all(|b| b.is_ascii_digit());
-
-        let mut seen = HashSet::new();
-        let mut matches: Vec<(u8, u64, String, String, String, String, bool)> = Vec::new();
-
-        let mut consider = |number: u64,
-                            title: &str,
-                            head_branch: &str,
-                            state: &str,
-                            is_draft: bool| {
-            let head = head_branch.trim();
-            if number == 0 || head.is_empty() || !seen.insert(number) {
-                return;
-            }
-            let num_s = number.to_string();
-            let rank = if q_raw.is_empty() {
-                if state.eq_ignore_ascii_case("open") && !is_draft {
-                    1
-                } else if state.eq_ignore_ascii_case("open") {
-                    2
-                } else {
-                    return;
-                }
-            } else if num_query_digits && num_s == q_num {
-                0
-            } else if num_query_digits && num_s.starts_with(q_num) {
-                1
-            } else if num_query_digits && num_s.contains(q_num) {
-                2
-            } else if head.to_ascii_lowercase().contains(&q_raw)
-                || title.to_ascii_lowercase().contains(&q_raw)
-                || format!("#{num_s}").contains(&q_raw)
-            {
-                3
-            } else {
-                return;
-            };
-            let base_ref = self.resolve_pr_head_base_ref(head);
-            matches.push((
-                rank,
-                number,
-                title.trim().to_owned(),
-                head.to_owned(),
-                base_ref,
-                state.to_owned(),
-                is_draft,
-            ));
-        };
-
-        for pr in &self.pull_requests {
-            let belongs = pr.project_id == pid || self.resolved_pr_project(pr).0 == pid;
-            if belongs {
-                consider(pr.number, &pr.title, &pr.head_branch, &pr.state, pr.is_draft);
-            }
-        }
-        for thr in &self.threads {
-            if thr.project_id != pid {
-                continue;
-            }
-            for pr in thr.active_pull_requests() {
-                if let Some(head) = pr.head_branch.as_deref() {
-                    consider(
-                        pr.number,
-                        pr.title.as_deref().unwrap_or(""),
-                        head,
-                        pr.state.as_deref().unwrap_or("open"),
-                        pr.is_draft,
-                    );
-                }
-            }
-        }
-
-        matches.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| {
-                    let a_open = a.5.eq_ignore_ascii_case("open");
-                    let b_open = b.5.eq_ignore_ascii_case("open");
-                    b_open.cmp(&a_open)
-                })
-                .then_with(|| b.1.cmp(&a.1))
-        });
-        let cap = if q_raw.is_empty() { 5 } else { 12 };
-        matches
-            .into_iter()
-            .take(cap)
-            .map(|(_, num, title, head, base_ref, state, is_draft)| {
-                (num, title, head, base_ref, state, is_draft)
-            })
-            .collect()
+        base_pr_matches(
+            query,
+            &self.vcs_refs,
+            self.pull_requests
+                .iter()
+                .filter(|pr| pr.project_id == pid || self.resolved_pr_project_in_env("", pr).0 == pid),
+            self.threads.iter().filter(|t| t.project_id == pid),
+            &BasePrList { unsearched: 5, searched: 12, open_first: true },
+        )
     }
 
     pub fn toggle_draft_base_menu(&mut self, tx: &mut Tx) {
         self.clear_active_tooltip();
         self.draft_hero_project_menu_open = false;
-        let next = !self.draft_hero_base_menu_open;
-        self.draft_hero_base_menu_open = next;
-        self.draft_hero_base_search = TextEdit::new("");
-        self.draft_hero_base_cursor = 0;
-        if next {
-            self.draft_hero_base_search.focused = true;
+        if self.draft_hero_base.toggle() {
             tx.focus("draft-hero-base-search", false);
             if self.vcs_refs.is_empty() {
                 self.refresh_vcs();
@@ -615,7 +483,7 @@ impl AppState {
                 && !self
                     .pull_requests
                     .iter()
-                    .any(|pr| pr.project_id == pid || self.resolved_pr_project(pr).0 == pid)
+                    .any(|pr| pr.project_id == pid || self.resolved_pr_project_in_env("", pr).0 == pid)
             {
                 self.send_live(ClientCommand::LoadPullRequests {
                     state: "open".to_owned(),
@@ -635,9 +503,7 @@ impl AppState {
     }
 
     pub fn set_draft_thread_base_ref(&mut self, base_ref: String) {
-        self.draft_hero_base_menu_open = false;
-        self.draft_hero_base_search = TextEdit::new("");
-        self.draft_hero_base_cursor = 0;
+        self.draft_hero_base.close();
         let Some(tid) = self.selected_thread.clone() else {
             return;
         };
@@ -1374,7 +1240,7 @@ impl AppState {
         self.sidebar_snooze_menu_thread = None;
         self.sidebar_thread_menu = None;
         self.draft_hero_project_menu_open = false;
-        self.draft_hero_base_menu_open = false;
+        self.draft_hero_base.open = false;
         self.composer_drop_hover = false;
         self.composer_stash_menu_open = false;
         self.prompt_history_cursor = None;
@@ -1914,18 +1780,12 @@ impl AppState {
             }
             Err(err) => {
                 let msg = self.humanize_server_error(&err);
-                let in_dialog = self
-                    .thread_handoff_dialog
-                    .as_ref()
-                    .is_some_and(|d| d.thread_id == thread_id);
-                if let Some(dialog) = self.thread_handoff_dialog.as_mut()
-                    && dialog.thread_id == thread_id
-                {
-                    dialog.submitting = false;
-                    dialog.error = Some(msg.clone());
-                }
-                if !in_dialog {
-                    self.set_error_banner(msg);
+                match self.thread_handoff_dialog.as_mut().filter(|d| d.thread_id == thread_id) {
+                    Some(dialog) => {
+                        dialog.submitting = false;
+                        dialog.error = Some(msg);
+                    }
+                    None => self.set_error_banner(msg),
                 }
             }
         }
@@ -2150,6 +2010,18 @@ impl AppState {
         }
     }
 
+    /// Shows an error about a thread's guest link in its dialog, or in a banner if that is closed.
+    fn fail_guest_share(&mut self, thread_id: &str, err: &str) {
+        let msg = self.humanize_server_error(err);
+        match self.pending_guest_share.as_mut().filter(|p| p.thread_id == thread_id) {
+            Some(pending) => {
+                pending.creating = false;
+                pending.error = Some(msg);
+            }
+            None => self.set_error_banner(msg),
+        }
+    }
+
     pub(super) fn finish_guest_share_created(
         &mut self,
         thread_id: String,
@@ -2169,22 +2041,7 @@ impl AppState {
                     self.refresh_guest_shares();
                 }
             }
-            Err(err) => {
-                let msg = self.humanize_server_error(&err);
-                let in_dialog = self
-                    .pending_guest_share
-                    .as_ref()
-                    .is_some_and(|p| p.thread_id == thread_id);
-                if let Some(pending) = self.pending_guest_share.as_mut()
-                    && pending.thread_id == thread_id
-                {
-                    pending.creating = false;
-                    pending.error = Some(msg.clone());
-                }
-                if !in_dialog {
-                    self.set_error_banner(msg);
-                }
-            }
+            Err(err) => self.fail_guest_share(&thread_id, &err),
         }
     }
 
@@ -2213,21 +2070,7 @@ impl AppState {
                     self.refresh_guest_shares();
                 }
             }
-            Err(err) => {
-                let msg = self.humanize_server_error(&err);
-                let in_dialog = self
-                    .pending_guest_share
-                    .as_ref()
-                    .is_some_and(|p| p.thread_id == thread_id);
-                if let Some(pending) = self.pending_guest_share.as_mut()
-                    && pending.thread_id == thread_id
-                {
-                    pending.error = Some(msg.clone());
-                }
-                if !in_dialog {
-                    self.set_error_banner(msg);
-                }
-            }
+            Err(err) => self.fail_guest_share(thread_id, &err),
         }
     }
 
@@ -2246,10 +2089,7 @@ impl AppState {
                 if read_only { "READ" } else { "FULL" }
             );
             self.last_created_pairing = Some(AuthPairingCredentialResult {
-                id: format!("pair-{}", Uuid::new_v4()),
                 credential: code,
-                label: (!label.is_empty()).then_some(label),
-                expires_at: "2026-12-18T05:00:00Z".to_owned(),
                 purpose: None,
                 access: None,
             });

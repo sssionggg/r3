@@ -139,38 +139,37 @@ impl CustomEventAction {
 /// Validated, normalized custom Hub event input (from `` ```r3-hub `` blocks, CLI flags,
 /// stdin JSON/JSONL, or spooled inbox files).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CustomEventInput {
-    #[serde(default)]
     pub action: CustomEventAction,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    #[serde(default)]
     pub level: CustomEventLevel,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_thread_row: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub happened_ms: Option<i64>,
 }
 
@@ -272,16 +271,14 @@ impl HubCustomEvent {
 
 /// Persisted container written atomically to `hub-events.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedHubEvents {
-    #[serde(default)]
     pub events: Vec<HubCustomEvent>,
     /// Bounded chronological list of already-scanned `(env_id/thread_id/message_id)` keys so
     /// reconnecting or reopening an older thread never re-ingests dismissed events.
-    #[serde(default)]
     pub processed_messages: Vec<String>,
     /// Latest suppressed run `(env_id, thread_id) -> (run_id, suppressed_ms)` for threads whose
     /// completion emitted Hub custom events with `keep_thread_row == false`.
-    #[serde(default)]
     pub suppressed_runs: Vec<SuppressedThreadRun>,
 }
 

@@ -732,14 +732,7 @@ mod tests {
             status: Some("ready".to_owned()),
             enabled: Some(true),
             installed: Some(true),
-            auth: None,
-            models: Vec::new(),
-            slash_commands: Vec::new(),
-            skills: Vec::new(),
-            workspace_snapshots: Vec::new(),
             workspace_rescanned_at: workspace_rescanned_at.map(str::to_owned),
-            catalog_digest: None,
-            usage_limits: None,
             ..Default::default()
         }
     }

@@ -149,7 +149,6 @@ pub(super) fn pick_popup(rt: &mut Runtime<AppState>, id: &str) {
 }
 
 /// Dismisses the open native `PopupMenu` without picking an item and settles 20 frames.
-#[allow(dead_code)]
 pub(super) fn dismiss_popup(rt: &mut Runtime<AppState>) {
     assert!(
         rt.popup_menu().is_some(),

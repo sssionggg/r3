@@ -428,7 +428,7 @@ impl AppState {
                     && self.pull_requests.is_empty()
                     && !self.is_pr_env_rate_limited(None, std::time::Instant::now())
                 {
-                    let project_ids = self.tracked_pr_project_ids();
+                    let project_ids = self.tracked_pr_project_ids_in_env("");
                     if self.send_live(ClientCommand::LoadPullRequests {
                         state: "open".to_owned(),
                         project_id: None,
@@ -539,9 +539,7 @@ impl AppState {
         self.custom_snooze = None;
         self.new_group_dialog = None;
         self.draft_hero_project_menu_open = false;
-        self.draft_hero_base_menu_open = false;
-        self.draft_hero_base_search = TextEdit::new("");
-        self.draft_hero_base_cursor = 0;
+        self.draft_hero_base.close();
         self.stop_citation_speech_if_active();
         self.citation_editor = None;
         self.new_task.close_menus();
@@ -1868,35 +1866,72 @@ fn active_find_surface(s: &AppState, tx: &Tx) -> FindSurface {
     }
 }
 
-fn handle_master_new_work_popup_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.key == Key::Escape {
-        if s.is_master_new_work_model_picker_open() {
-            s.close_model_picker(tx);
-            return true;
-        }
-        if s.master_feed.new_work.has_open_submenu() {
-            s.master_feed.new_work.close_submenus();
-            s.request_focus_master_new_work_input();
-            s.apply_pending_layout_effects(tx);
-            s.master_feed.bump();
-            return true;
-        }
-        if s.master_new_work_menu_items().is_some() {
-            s.dismiss_master_new_work_menu();
-            return true;
-        }
-        if s.speech_listening && s.dictating_master_new_work() {
-            s.stop_dictation();
-            return true;
-        }
+/// `Esc` in the `+ New work` popup closes the topmost thing that is open in it, and then the popup.
+pub fn step_out_of_master_new_work(s: &mut AppState, tx: &mut Tx) {
+    if s.is_master_new_work_model_picker_open() {
+        s.close_model_picker(tx);
+    } else if s.master_feed.new_work.has_open_submenu() {
+        s.master_feed.new_work.close_submenus();
+        s.request_focus_master_new_work_input();
+        s.apply_pending_layout_effects(tx);
+        s.master_feed.bump();
+    } else if s.master_new_work_menu_items().is_some() {
+        s.dismiss_master_new_work_menu();
+    } else if s.speech_listening && s.dictating_master_new_work() {
+        s.stop_dictation();
+    } else {
         s.reset_master_composer_mode();
         s.restore_focus_after_master_new_work(tx);
-        return true;
     }
-    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift && !ev.mods.alt {
-        if !tx.key_repeat() {
+}
+
+/// The shortcuts of the `+ New work` popup that work wherever the focus is in it.
+pub fn master_new_work_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.alt {
+        return false;
+    }
+    let first = !tx.key_repeat();
+    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.shift {
+        if first {
             s.submit_master_new_work_popup(true, tx);
         }
+        return true;
+    }
+    if !ev.mods.shift {
+        return false;
+    }
+    if ev.is_command('m') || ev.is_command('e') {
+        if first {
+            s.toggle_master_new_work_model_picker();
+            s.apply_pending_layout_effects(tx);
+        }
+    } else if ev.is_command('a') {
+        if first {
+            s.toggle_master_new_work_interaction_mode();
+        }
+    } else if ev.is_command('g') {
+        if first && s.master_new_work_uses_worktree() {
+            s.toggle_master_new_work_base_menu(tx);
+        }
+    } else if ev.is_command('x') {
+        if first {
+            s.toggle_master_new_work_worktree();
+            s.apply_pending_layout_effects(tx);
+        }
+    } else if ev.is_command('d') {
+        let env = s.master_new_work_env_id();
+        if cfg!(target_os = "macos") && first && s.can_operate_in_env(&env) {
+            s.toggle_master_new_work_speech_dictation();
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn handle_master_new_work_popup_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        step_out_of_master_new_work(s, tx);
         return true;
     }
     if ev.is_command('n') && !ev.mods.alt {
@@ -1906,44 +1941,9 @@ fn handle_master_new_work_popup_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx
         }
         return true;
     }
-    if ev.mods.shift && !ev.mods.alt && (ev.is_command('m') || ev.is_command('e')) {
-        if !tx.key_repeat() {
-            s.toggle_master_new_work_model_picker();
-            s.apply_pending_layout_effects(tx);
-        }
-        return true;
-    }
-    if ev.mods.shift && !ev.mods.alt && ev.is_command('a') {
-        if !tx.key_repeat() {
-            s.toggle_master_new_work_interaction_mode();
-        }
-        return true;
-    }
-    if ev.mods.shift && !ev.mods.alt && ev.is_command('g') {
-        if !tx.key_repeat() && s.master_new_work_uses_worktree() {
-            s.toggle_master_new_work_base_menu(tx);
-        }
-        return true;
-    }
-    if ev.mods.shift && !ev.mods.alt && ev.is_command('x') {
-        if !tx.key_repeat() {
-            s.toggle_master_new_work_worktree();
-            s.apply_pending_layout_effects(tx);
-        }
-        return true;
-    }
-    if ev.mods.shift && !ev.mods.alt && ev.is_command('d') {
-        if cfg!(target_os = "macos") && !tx.key_repeat() {
-            let env = s.master_new_work_env_id();
-            if s.can_operate_in_env(&env) {
-                s.toggle_master_new_work_speech_dictation();
-            }
-        }
-        return true;
-    }
     // Claim `⌘W` so it never closes the window or panel behind the popup; let other keys
     // (such as `Tab` focus traversal) fall through to Rune without firing workspace shortcuts.
-    ev.is_command('w')
+    master_new_work_shortcut(s, ev, tx) || ev.is_command('w')
 }
 
 pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2055,7 +2055,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             || s.master_feed.snooze_menu_target.is_some()
             || s.master_feed.context_menu_target.is_some()
             || s.draft_hero_project_menu_open
-            || s.draft_hero_base_menu_open
+            || s.draft_hero_base.open
             || s.new_task.menu_open()
             || s.master.mention_open
             || s.master.switch_menu_open

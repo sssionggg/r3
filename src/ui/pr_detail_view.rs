@@ -16,6 +16,7 @@ use crate::protocol::{
     PullRequestMergeQueueEntry, PullRequestReviewThread, ResolvedThreadPr, ReviewVerdict,
     ThreadShell, auto_merge_badge_label, format_relative_time, parse_iso8601_utc_ms,
 };
+use crate::ui::comment_box::CommentBox;
 use crate::ui::pr_review::{line_comment_card, more_button, reopen_button, review_button};
 use crate::ui::prs_issues_view::{
     PrFacts, PrLane, classify_pr_lane_in_env, folded, make_resolved_pr_link,
@@ -1289,68 +1290,27 @@ pub(crate) fn render_overview(
             let sending = view.action_busy.as_deref() == Some("comment:pr");
             let busy = view.action_busy.is_some();
             body = body.child(
-                col()
-                    .key("pr-comment-box")
-                    .w_full()
-                    .px(12.0)
-                    .py(12.0)
-                    .gap(8.0)
-                    .radius(solid_k.radius.md)
-                    .fill(sc.layer_01)
-                    .border(1.0, sc.border_weak)
-                    .child(
-                        row()
-                            .w_full()
-                            .px(10.0)
-                            .py(7.0)
-                            .radius(solid_k.radius.md)
-                            .fill(sc.bg_base)
-                            .border(
-                                1.0,
-                                if s.pr_comment.focused {
-                                    sc.border_focus
-                                } else {
-                                    sc.border_base
-                                },
-                            )
-                            .opacity(if sending { 0.6 } else { 1.0 })
-                            .child(
-                                TextArea::new(&s.pr_comment)
-                                    .plain()
-                                    .width(None)
-                                    .placeholder("Add a comment…")
-                                    .auto_grow(2, 8)
-                                    .read_only(sending)
-                                    .return_inserts_newline(true)
-                                    .on_edit(|s: &mut AppState| &mut s.pr_comment)
-                                    .on_submit(|s: &mut AppState, _: &mut Tx| s.send_pr_comment())
-                                    .build(&solid_k)
-                                    .grow(1.0)
-                                    .key("pr-comment-input"),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text("⌘↩ to comment")
-                                    .grow(1.0)
-                                    .font(meta_font(&solid_k))
-                                    .color(sc.text_faint),
-                            )
-                            .child(
-                                small_button(
-                                    "pr-comment-send",
-                                    if sending { "Commenting…" } else { "Comment" },
-                                    ButtonVariant::Contrast,
-                                )
-                                .disabled(busy || s.pr_comment.text.trim().is_empty())
-                                .on_press(|s: &mut AppState| s.send_pr_comment())
-                                .build(&solid_k),
-                            ),
-                    ),
+                CommentBox {
+                    key: "pr-comment-box",
+                    input_key: "pr-comment-input",
+                    send_key: "pr-comment-send",
+                    edit: &s.pr_comment,
+                    edit_of: |s| &mut s.pr_comment,
+                    send: AppState::send_pr_comment,
+                    is_sending: sending,
+                    is_busy: busy,
+                }
+                .view(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(12.0)
+                        .gap(8.0)
+                        .radius(solid_k.radius.md)
+                        .fill(sc.layer_01)
+                        .border(1.0, sc.border_weak),
+                    &solid_k,
+                ),
             );
         }
     }
@@ -3155,7 +3115,7 @@ pub(crate) fn message_thread<'a>(
     let env = view.environment_id.as_deref();
     let eid = env.unwrap_or(&s.environment.environment_id);
     let available = |t: &&ThreadShell| t.is_listed() && !t.is_archived() && !t.is_side_chat();
-    s.remembered_thread_for_pr_in_env(env, pr)
+    s.pr_action_thread_for_pr_in_env(env, pr)
         .or_else(|| {
             view.thread_id
                 .as_deref()

@@ -726,11 +726,6 @@ pub fn tomorrow_morning_ms_in_tz(now_ms: u64, tz: &jiff::tz::TimeZone) -> u64 {
     now_ms.saturating_add(24 * HOUR_MS)
 }
 
-/// 9:00 the next local calendar day, the default "Tomorrow" snooze.
-pub fn tomorrow_morning_ms(now_ms: u64) -> u64 {
-    tomorrow_morning_ms_in_tz(now_ms, &jiff::tz::TimeZone::system())
-}
-
 /// Hides the displayed kinds on each target, dropping hides that have expired.
 pub fn hide_host_pressure(
     dismissals: &[HostPressureDismissal],

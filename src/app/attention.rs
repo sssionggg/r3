@@ -139,6 +139,87 @@ fn asked(item: &TimelineItem) -> Option<(AttentionKind, &str, String, String)> {
     is_runtime_request_pending(status).then_some((kind, id.as_str(), what, summary))
 }
 
+/// Whether the conversation has the request that the list of threads says it waits on. Otherwise
+/// what r3 has of it is old.
+fn shows_request_of(slice: &[TimelineItem], thread: &ThreadShell) -> bool {
+    let expected = thread.pending_runtime_request.as_ref().map(|r| r.request_id.as_str());
+    expected.filter(|id| !id.is_empty()).is_none_or(|expected| {
+        slice.iter().any(|item| asked(item).is_some_and(|(_, id, ..)| id == expected))
+    })
+}
+
+/// Adds what the conversation asks, without what the user dismissed.
+fn push_asked_items(
+    slice: &[TimelineItem],
+    thread: &ThreadShell,
+    env_id: Option<&str>,
+    requests: &super::requests::RuntimeRequests,
+    items: &mut Vec<AttentionItem>,
+) {
+    for item in slice {
+        let Some((kind, id, what, summary)) = asked(item) else { continue };
+        let key = RuntimeKey { thread_id: thread.id.clone(), request_id: id.to_owned() };
+        if requests.dismissed.contains(&key) {
+            continue;
+        }
+        items.push(AttentionItem {
+            kind,
+            environment_id: env_id.map(str::to_owned),
+            sending: requests.sending.contains_key(&key),
+            thread_id: key.thread_id,
+            request_id: key.request_id,
+            what,
+            summary,
+        });
+    }
+}
+
+/// A thread that needs the user for something its conversation, as far as r3 has it, doesn't show.
+/// `may_have_failed` is for a failure, which the conversation shows if r3 has it.
+fn unloaded(
+    thread: &ThreadShell,
+    env_id: Option<&str>,
+    may_have_failed: bool,
+) -> Option<AttentionItem> {
+    use AttentionKind as K;
+    let is_idle_in_inbox = !thread.is_busy() && thread.is_in_inbox();
+    let (kind, what, summary) = if let Some(request) = &thread.pending_runtime_request {
+        let what = request_name(request.request_kind.as_deref());
+        (K::Unloaded, what, "Open the thread to see what it asks.".to_owned())
+    } else if thread.waits_on_user_action() {
+        let why = "Something in it needs you before it can go on.";
+        (K::Unloaded, "Waiting for you".to_owned(), why.to_owned())
+    } else if thread.has_unseen_permission_denial() && is_idle_in_inbox {
+        let why = "The provider blocked a tool call and stopped. Open the thread to review.";
+        (K::Unloaded, "Action blocked".to_owned(), why.to_owned())
+    } else if thread.has_actionable_plan() && is_idle_in_inbox {
+        let preview = thread
+            .latest_visible_message
+            .as_deref()
+            .map(|m| first_line(&m.text))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Proposed plan ready for review.".to_owned());
+        (K::PlanReady, "Plan ready".to_owned(), preview)
+    } else if may_have_failed && thread.needs_attention() && thread.is_in_inbox() {
+        let why = first_of([thread.last_error.as_deref()]);
+        let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
+        (K::Failed, "Failed".to_owned(), why)
+    } else {
+        return None;
+    };
+    let request_id = thread.pending_runtime_request.as_ref().map(|r| r.request_id.as_str());
+    let fallback_id = if kind == K::PlanReady { "plan" } else { "thread" };
+    Some(AttentionItem {
+        kind,
+        environment_id: env_id.map(str::to_owned),
+        thread_id: thread.id.clone(),
+        request_id: request_id.filter(|id| !id.is_empty()).unwrap_or(fallback_id).to_owned(),
+        what,
+        summary,
+        sending: false,
+    })
+}
+
 impl AppState {
     /// What waits on the user, in every thread that isn't archived. The latest threads come
     /// first, and failures last.
@@ -157,7 +238,8 @@ impl AppState {
             if items.len() > before {
                 continue;
             }
-            if let Some(item) = self.unloaded(thread) {
+            let may_have_failed = !self.timelines.contains_key(&thread.id);
+            if let Some(item) = unloaded(thread, None, may_have_failed) {
                 if item.kind == AttentionKind::Failed { &mut failed } else { &mut items }.push(item);
             }
         }
@@ -191,61 +273,7 @@ impl AppState {
                 if items.len() > before {
                     continue;
                 }
-                let (kind, what, summary) = if let Some(request) = &thread.pending_runtime_request {
-                    let what = request_name(request.request_kind.as_deref());
-                    (AttentionKind::Unloaded, what, "Open the thread to see what it asks.".to_owned())
-                } else if thread.waits_on_user_action() {
-                    (
-                        AttentionKind::Unloaded,
-                        "Waiting for you".to_owned(),
-                        "Something in it needs you before it can go on.".to_owned(),
-                    )
-                } else if thread.has_unseen_permission_denial()
-                    && !thread.is_busy()
-                    && thread.is_in_inbox()
-                {
-                    (
-                        AttentionKind::Unloaded,
-                        "Action blocked".to_owned(),
-                        "The provider blocked a tool call and stopped. Open the thread to review."
-                            .to_owned(),
-                    )
-                } else if thread.has_actionable_plan() && !thread.is_busy() && thread.is_in_inbox() {
-                    let preview = thread
-                        .latest_visible_message
-                        .as_deref()
-                        .map(|m| first_line(&m.text))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "Proposed plan ready for review.".to_owned());
-                    (AttentionKind::PlanReady, "Plan ready".to_owned(), preview)
-                } else if thread.needs_attention() && thread.is_in_inbox() {
-                    let why = first_of([thread.last_error.as_deref()]);
-                    let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
-                    (AttentionKind::Failed, "Failed".to_owned(), why)
-                } else {
-                    continue;
-                };
-                let request_id = thread
-                    .pending_runtime_request
-                    .as_ref()
-                    .map(|r| r.request_id.clone())
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or_else(|| {
-                        if kind == AttentionKind::PlanReady {
-                            "plan".to_owned()
-                        } else {
-                            "thread".to_owned()
-                        }
-                    });
-                let entry = AttentionItem {
-                    kind,
-                    environment_id: Some(other.id.clone()),
-                    thread_id: thread.id.clone(),
-                    request_id,
-                    what,
-                    summary,
-                    sending: false,
-                };
+                let Some(entry) = unloaded(thread, Some(&other.id), true) else { continue };
                 if entry.kind == AttentionKind::Failed {
                     failed.push(entry);
                 } else {
@@ -275,11 +303,6 @@ impl AppState {
         // shell names a specific pending runtime request id, verify the cached timeline still
         // contains it; if not, the cache is stale and we fall through to `unloaded(thread)`.
         let open = self.is_conversation_open(&thread.id);
-        let shell_req_id = thread
-            .pending_runtime_request
-            .as_ref()
-            .map(|r| r.request_id.as_str())
-            .filter(|id| !id.is_empty());
         if !open && !thread.is_waiting_on_user() {
             return;
         }
@@ -293,29 +316,8 @@ impl AppState {
                     .map(|p| p.items.as_slice())
             })
             .unwrap_or(&[]);
-        if !open
-            && let Some(expected) = shell_req_id
-            && !slice
-                .iter()
-                .any(|item| asked(item).is_some_and(|(_, id, ..)| id == expected))
-        {
-            return;
-        }
-        for item in slice {
-            let Some((kind, id, what, summary)) = asked(item) else { continue };
-            let key = RuntimeKey { thread_id: thread.id.clone(), request_id: id.to_owned() };
-            if self.runtime_requests.dismissed.contains(&key) {
-                continue;
-            }
-            items.push(AttentionItem {
-                kind,
-                environment_id: None,
-                sending: self.runtime_requests.sending.contains_key(&key),
-                thread_id: key.thread_id,
-                request_id: key.request_id,
-                what,
-                summary,
-            });
+        if open || shows_request_of(slice, thread) {
+            push_asked_items(slice, thread, None, &self.runtime_requests, items);
         }
     }
 
@@ -328,11 +330,6 @@ impl AppState {
         if !thread.is_waiting_on_user() || other.live.stale_timeline_threads.contains(&thread.id) {
             return;
         }
-        let shell_req_id = thread
-            .pending_runtime_request
-            .as_ref()
-            .map(|r| r.request_id.as_str())
-            .filter(|id| !id.is_empty());
         let slice = other
             .live
             .timelines
@@ -346,87 +343,9 @@ impl AppState {
                     .map(|p| p.items.as_slice())
             })
             .unwrap_or(&[]);
-        if let Some(expected) = shell_req_id
-            && !slice
-                .iter()
-                .any(|item| asked(item).is_some_and(|(_, id, ..)| id == expected))
-        {
-            return;
+        if shows_request_of(slice, thread) {
+            push_asked_items(slice, thread, Some(&other.id), &other.live.runtime_requests, items);
         }
-        for item in slice {
-            let Some((kind, id, what, summary)) = asked(item) else { continue };
-            let key = RuntimeKey { thread_id: thread.id.clone(), request_id: id.to_owned() };
-            if other.live.runtime_requests.dismissed.contains(&key) {
-                continue;
-            }
-            items.push(AttentionItem {
-                kind,
-                environment_id: Some(other.id.clone()),
-                sending: other.live.runtime_requests.sending.contains_key(&key),
-                thread_id: key.thread_id,
-                request_id: key.request_id,
-                what,
-                summary,
-            });
-        }
-    }
-
-    /// A thread that needs the user for something its conversation, as far as r3 has it,
-    /// doesn't show.
-    fn unloaded(&self, thread: &ThreadShell) -> Option<AttentionItem> {
-        let (kind, what, summary) = if let Some(request) = &thread.pending_runtime_request {
-            let what = request_name(request.request_kind.as_deref());
-            (AttentionKind::Unloaded, what, "Open the thread to see what it asks.".to_owned())
-        } else if thread.waits_on_user_action() {
-            (
-                AttentionKind::Unloaded,
-                "Waiting for you".to_owned(),
-                "Something in it needs you before it can go on.".to_owned(),
-            )
-        } else if thread.has_unseen_permission_denial()
-            && !thread.is_busy()
-            && thread.is_in_inbox()
-        {
-            (
-                AttentionKind::Unloaded,
-                "Action blocked".to_owned(),
-                "The provider blocked a tool call and stopped. Open the thread to review."
-                    .to_owned(),
-            )
-        } else if thread.has_actionable_plan() && !thread.is_busy() && thread.is_in_inbox() {
-            let preview = thread
-                .latest_visible_message
-                .as_deref()
-                .map(|m| first_line(&m.text))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Proposed plan ready for review.".to_owned());
-            (AttentionKind::PlanReady, "Plan ready".to_owned(), preview)
-        } else if thread.needs_attention()
-            && thread.is_in_inbox()
-            && !self.timelines.contains_key(&thread.id)
-        {
-            let why = first_of([thread.last_error.as_deref()]);
-            let why = if why.is_empty() { "The last turn failed.".to_owned() } else { why };
-            (AttentionKind::Failed, "Failed".to_owned(), why)
-        } else {
-            return None;
-        };
-        let request_id = thread.pending_runtime_request.as_ref().map(|r| r.request_id.clone());
-        Some(AttentionItem {
-            kind,
-            environment_id: None,
-            thread_id: thread.id.clone(),
-            request_id: request_id.filter(|id| !id.is_empty()).unwrap_or_else(|| {
-                if kind == AttentionKind::PlanReady {
-                    "plan".to_owned()
-                } else {
-                    "thread".to_owned()
-                }
-            }),
-            what,
-            summary,
-            sending: false,
-        })
     }
 
     /// The project and the thread, or the workflow, that asks.

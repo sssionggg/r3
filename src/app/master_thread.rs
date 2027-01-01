@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use uuid::Uuid;
 
+use super::composer_menu::{AppCommand, ComposerMenu, trigger_at};
 use super::customize::Words;
 use super::threads::OptimisticThreadSpec;
 use super::types::{
@@ -22,7 +23,8 @@ use crate::custom::fences::{MASTER_CONTEXT_CLOSE, MASTER_CONTEXT_OPEN};
 use crate::hub_events::{CustomEventLevel, HubCustomEvent, HubEventProvenance};
 use crate::protocol::{
     ChatAttachmentSummary, ModelSelection, ProjectShell, QueuedRunItem, ServerProvider,
-    ThreadShell, now_iso8601_utc, pick_initial_thread, redact_sensitive_text, single_line_title,
+    ThreadShell, TimelineItem, now_iso8601_utc, pick_initial_thread, redact_sensitive_text,
+    single_line_title,
 };
 
 pub const MASTER_INPUT_KEY: &str = "master-chatbox-input";
@@ -394,7 +396,7 @@ impl AppState {
     }
 
     /// Live timeline slice for the pinned Home Master conversation.
-    pub fn home_master_timeline_slice(&self) -> &[crate::protocol::TimelineItem] {
+    pub fn home_master_timeline_slice(&self) -> &[TimelineItem] {
         let home_env = self.home_master_env_id();
         let Some(tid) = self.home_master_thread_id() else {
             return &[];
@@ -1556,49 +1558,11 @@ impl AppState {
     /// position. (`@` is handled by Master's thread mention picker via `master_at_query`.)
     pub fn detect_master_trigger(&self) -> Option<ComposerTrigger> {
         let text = self.master.input.text.as_str();
-        if text.is_empty() {
-            return None;
-        }
         if self.master.menu_dismissed_text.as_deref() == Some(text) {
             return None;
         }
-        let mut caret = self.master.input.focus.min(text.len());
-        while caret > 0 && !text.is_char_boundary(caret) {
-            caret -= 1;
-        }
-        let before = &text[..caret];
-        let token_start = before
-            .rfind(|c: char| c.is_whitespace())
-            .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
-            .unwrap_or(0);
-        let token = &before[token_start..];
-        let mut chars = token.chars();
-        let trigger_ch = chars.next()?;
-        let query = chars.as_str();
-        let kind = match trigger_ch {
-            '/' => {
-                if !before[..token_start].trim().is_empty() || query.contains('/') {
-                    return None;
-                }
-                ComposerTriggerKind::SlashCommand
-            }
-            '$' | ':' => {
-                if trigger_ch == '$'
-                    && query.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    return None;
-                }
-                ComposerTriggerKind::Skill
-            }
-            '#' => ComposerTriggerKind::PullRequest,
-            _ => return None,
-        };
-        Some(ComposerTrigger {
-            kind,
-            query: query.to_owned(),
-            range_start: token_start,
-            range_end: caret,
-        })
+        trigger_at(text, self.master.input.focus)
+            .filter(|trigger| trigger.kind != ComposerTriggerKind::Path)
     }
 
     pub fn dismiss_master_menu(&mut self) {
@@ -1609,217 +1573,42 @@ impl AppState {
         if self.master.mention_open {
             return None;
         }
-        let trigger = self.detect_master_trigger()?;
-        let q = trigger.query.trim().to_ascii_lowercase();
-        let active_provider = self.master_composer_provider();
-        let active_cwd = self.master_composer_cwd().unwrap_or("");
-
-        let mut items: Vec<ComposerMenuItem> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-
-        match trigger.kind {
+        let mut menu = ComposerMenu::new(self.detect_master_trigger()?);
+        let provider = self.master_composer_provider();
+        let cwd = self.master_composer_cwd().unwrap_or("");
+        match menu.kind() {
             ComposerTriggerKind::SlashCommand => {
                 // `/clear` ALWAYS triggers Master's full reset and can never be shadowed by a
                 // provider `/clear` command.
-                seen.insert("clear".to_owned());
-                let core_builtins: &[(&str, &str, bool)] = &[
-                    ("clear", "Clear Hub and start fresh", false),
-                    ("model", "Switch response model for Hub", false),
-                    ("ui", "Change how r3 itself looks and works", true),
-                    ("hub", "Add a line to Hub, without an agent", true),
+                menu.reserve("clear");
+                let core = [
+                    AppCommand::now("clear", "Clear Hub and start fresh"),
+                    AppCommand::now("model", "Switch response model for Hub"),
+                    AppCommand::with_text("ui", "Change how r3 itself looks and works"),
+                    AppCommand::with_text("hub", "Add a line to Hub, without an agent"),
                 ];
-                for &(name, desc, inserts_prefix) in core_builtins {
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        let action = if inserts_prefix {
-                            ComposerMenuAction::InsertText(format!("/{name} "))
-                        } else {
-                            ComposerMenuAction::Builtin(name.to_owned())
-                        };
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: desc.to_owned(),
-                            badge: None,
-                            action,
-                        });
-                    }
-                }
-
-                if let Some(prov) = active_provider {
-                    let prov_label = prov.label().to_owned();
-                    for cmd in prov.slash_commands_for_cwd(active_cwd) {
-                        let clean = cmd.name.trim().trim_start_matches('/');
-                        if clean.is_empty() || !seen.insert(clean.to_ascii_lowercase()) {
-                            continue;
-                        }
-                        let desc = cmd
-                            .description
-                            .clone()
-                            .filter(|d| !d.trim().is_empty())
-                            .or_else(|| {
-                                cmd.input
-                                    .as_ref()
-                                    .filter(|i| !i.hint.trim().is_empty())
-                                    .map(|i| format!("Args: {}", i.hint))
-                            })
-                            .unwrap_or_else(|| format!("Run /{clean}"));
-                        if q.is_empty()
-                            || clean.to_ascii_lowercase().contains(&q)
-                            || desc.to_ascii_lowercase().contains(&q)
-                        {
-                            items.push(ComposerMenuItem {
-                                id: format!("prov-cmd/{clean}"),
-                                label: format!("/{clean}"),
-                                description: desc,
-                                badge: Some(prov_label.clone()),
-                                action: ComposerMenuAction::InsertText(format!("/{clean} ")),
-                            });
-                        }
-                    }
-
-                    super::composer_state::push_matching_skill_items(
-                        prov.skills_for_cwd(active_cwd),
-                        &q,
-                        true,
-                        &mut seen,
-                        &mut items,
-                    );
-                }
-
-                let app_shortcuts: &[(&str, &str)] = &[
-                    ("plan", "Switch Hub to Plan mode"),
-                    ("build", "Switch Hub to Build mode"),
-                    ("stop", "Stop the active Hub turn"),
-                    ("usage", "Open Usage & Cost summary"),
-                    ("prs", "Open pull requests and issues"),
-                    ("diff", "Open workspace Diff in the right panel"),
-                    ("files", "Open workspace Files in the right panel"),
-                    ("terminal", "Toggle the integrated Terminal drawer"),
+                let shortcuts = [
+                    AppCommand::now("plan", "Switch Hub to Plan mode"),
+                    AppCommand::now("build", "Switch Hub to Build mode"),
+                    AppCommand::now("stop", "Stop the active Hub turn"),
+                    AppCommand::now("usage", "Open Usage & Cost summary"),
+                    AppCommand::now("prs", "Open pull requests and issues"),
+                    AppCommand::now("diff", "Open workspace Diff in the right panel"),
+                    AppCommand::now("files", "Open workspace Files in the right panel"),
+                    AppCommand::now("terminal", "Toggle the integrated Terminal drawer"),
                 ];
-                for &(name, desc) in app_shortcuts {
-                    if !seen.insert(name.to_owned()) {
-                        continue;
-                    }
-                    if q.is_empty()
-                        || name.contains(&q)
-                        || desc.to_ascii_lowercase().contains(&q)
-                    {
-                        items.push(ComposerMenuItem {
-                            id: format!("builtin/{name}"),
-                            label: format!("/{name}"),
-                            description: desc.to_owned(),
-                            badge: Some("App".to_owned()),
-                            action: ComposerMenuAction::Builtin(name.to_owned()),
-                        });
-                    }
-                }
+                menu.push_slash_commands(&core, provider, cwd, &shortcuts);
             }
-            ComposerTriggerKind::Skill => {
-                if let Some(prov) = active_provider {
-                    super::composer_state::push_matching_skill_items(
-                        prov.skills_for_cwd(active_cwd),
-                        &q,
-                        false,
-                        &mut seen,
-                        &mut items,
-                    );
-                } else {
-                    for prov in &self.providers {
-                        super::composer_state::push_matching_skill_items(
-                            prov.skills_for_cwd(active_cwd),
-                            &q,
-                            false,
-                            &mut seen,
-                            &mut items,
-                        );
-                    }
-                }
-            }
-            ComposerTriggerKind::PullRequest => {
-                if let Some(thr) = self.active_thread() {
-                    for pr in thr.active_pull_requests() {
-                        let key = format!("{}#{}", pr.repository, pr.number);
-                        if !seen.insert(key) {
-                            continue;
-                        }
-                        let title = pr
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| format!("Pull Request #{}", pr.number));
-                        let num_str = pr.number.to_string();
-                        if q.is_empty()
-                            || num_str.contains(&q)
-                            || title.to_ascii_lowercase().contains(&q)
-                        {
-                            items.push(ComposerMenuItem {
-                                id: format!("pr/{}", pr.number),
-                                label: format!("#{}", pr.number),
-                                description: title,
-                                badge: pr.state.clone(),
-                                action: ComposerMenuAction::InsertPr(Box::new(pr)),
-                            });
-                        }
-                    }
-                }
-                for entry in &self.pull_requests {
-                    let key = format!("{}#{}", entry.repository, entry.number);
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    let num_str = entry.number.to_string();
-                    if q.is_empty()
-                        || num_str.contains(&q)
-                        || entry.title.to_ascii_lowercase().contains(&q)
-                    {
-                        let resolved = crate::ui::prs_issues_view::make_resolved_pr_link(entry);
-                        items.push(ComposerMenuItem {
-                            id: format!("pr/{}", entry.number),
-                            label: format!("#{}", entry.number),
-                            description: entry.title.clone(),
-                            badge: Some(entry.state.clone()),
-                            action: ComposerMenuAction::InsertPr(Box::new(resolved)),
-                        });
-                    }
-                }
-            }
+            ComposerTriggerKind::Skill => menu.push_provider_skills(provider, &self.providers, cwd),
+            ComposerTriggerKind::PullRequest => self.push_known_prs(&mut menu),
             ComposerTriggerKind::Path => {}
         }
-
-        if !q.is_empty() {
-            let match_rank = |item: &ComposerMenuItem| -> u8 {
-                let lbl = item.label.to_ascii_lowercase();
-                let bare = lbl.trim_start_matches(['/', '$', ':', '#', '@']);
-                if bare == q {
-                    0
-                } else if bare.starts_with(&q) {
-                    1
-                } else if bare.contains(&q) {
-                    2
-                } else {
-                    3
-                }
-            };
-            items.sort_by_key(|it| match_rank(it));
-        }
-
-        if items.len() > 48 {
-            items.truncate(48);
-        }
-        Some((trigger, items))
+        Some(menu.finish())
     }
 
     fn master_provider_offers_command(&self, name: &str) -> bool {
-        let Some(provider) = self.master_composer_provider() else {
-            return false;
-        };
         let cwd = self.master_composer_cwd().unwrap_or("");
-        provider
-            .slash_commands_for_cwd(cwd)
-            .iter()
-            .any(|c| c.name.trim().trim_start_matches('/').eq_ignore_ascii_case(name))
+        self.master_composer_provider().is_some_and(|p| p.offers_command(cwd, name))
     }
 
     fn is_master_app_command(&self, name: &str) -> bool {
@@ -1883,35 +1672,18 @@ impl AppState {
             return false;
         }
         let item = &items[idx.min(items.len() - 1)];
-        match &item.action {
-            ComposerMenuAction::Builtin(name) => {
-                let name = name.clone();
-                if name != "clear" {
-                    self.replace_master_trigger(&trigger, "");
-                }
-                self.execute_master_builtin(&name, tx)
+        if let ComposerMenuAction::Builtin(name) = &item.action {
+            if name != "clear" {
+                self.replace_master_trigger(&trigger, "");
             }
-            ComposerMenuAction::InsertText(replacement) => {
-                if trigger.kind == ComposerTriggerKind::SlashCommand {
-                    let name = replacement.trim().trim_start_matches('/').to_ascii_lowercase();
-                    self.master.picked_command =
-                        Some((name, item.id.starts_with("builtin/")));
-                }
-                self.replace_master_trigger(&trigger, replacement);
-                tx.focus(MASTER_INPUT_KEY, false);
-                true
-            }
-            ComposerMenuAction::InsertPr(pr) => {
-                let replacement = if !pr.url.is_empty() {
-                    format!("{} ", pr.url)
-                } else {
-                    format!("#{} ", pr.number)
-                };
-                self.replace_master_trigger(&trigger, &replacement);
-                tx.focus(MASTER_INPUT_KEY, false);
-                true
-            }
+            return self.execute_master_builtin(name, tx);
         }
+        if trigger.kind == ComposerTriggerKind::SlashCommand {
+            self.master.picked_command = Some(item.slash_command());
+        }
+        self.replace_master_trigger(&trigger, &item.inserted_text());
+        tx.focus(MASTER_INPUT_KEY, false);
+        true
     }
 
     // ---- Prompt History & Queue / Steer ----
@@ -2083,6 +1855,31 @@ impl AppState {
         )
     }
 
+    /// Whether everything attached can be sent to the server. The user is told if not.
+    fn master_attachments_are_ready(&mut self, home_env: &str) -> bool {
+        if self.has_uploading_master_attachments() {
+            self.set_notice_banner("Waiting for attachments to finish uploading…");
+            return false;
+        }
+        if let Some(err) = self.first_failed_master_attachment_error().map(str::to_owned) {
+            self.set_error_banner(format!(
+                "Attachment upload failed ({err}). Retry or remove it before sending."
+            ));
+            return false;
+        }
+        self.verify_master_attachments_for_env(home_env)
+    }
+
+    /// How many messages and how many compactions the Hub's thread has.
+    fn home_master_counts(&self) -> (usize, usize) {
+        let items = self.home_master_timeline_slice();
+        let count = |is_it: fn(&TimelineItem) -> bool| items.iter().filter(|i| is_it(i)).count();
+        let messages = count(|i| {
+            matches!(i, TimelineItem::UserMessage { .. } | TimelineItem::AssistantMessage { .. })
+        });
+        (messages, count(|i| matches!(i, TimelineItem::Compaction { .. })))
+    }
+
     /// Checks that all staged Master composer attachments were uploaded to `dest_env`.
     fn verify_master_attachments_for_env(&mut self, dest_env: &str) -> bool {
         let dest = super::master_feed::norm_env_id(dest_env);
@@ -2124,17 +1921,7 @@ impl AppState {
         {
             return false;
         }
-        if self.has_uploading_master_attachments() {
-            self.set_notice_banner("Waiting for attachments to finish uploading…");
-            return false;
-        }
-        if let Some(err) = self.first_failed_master_attachment_error().map(str::to_owned) {
-            self.set_error_banner(format!(
-                "Attachment upload failed ({err}). Retry or remove it before sending."
-            ));
-            return false;
-        }
-        if !self.verify_master_attachments_for_env(&home_env) {
+        if !self.master_attachments_are_ready(&home_env) {
             return false;
         }
         let Some(master_id) = self.home_master_thread_id().map(str::to_owned) else {
@@ -2611,21 +2398,7 @@ impl AppState {
         }
 
         // Full project/thread snapshot only on first turn or after compaction/clear; delta otherwise.
-        let master_items = self.home_master_timeline_slice();
-        let msg_count = master_items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i,
-                    crate::protocol::TimelineItem::UserMessage { .. }
-                        | crate::protocol::TimelineItem::AssistantMessage { .. }
-                )
-            })
-            .count();
-        let compaction_count = master_items
-            .iter()
-            .filter(|i| matches!(i, crate::protocol::TimelineItem::Compaction { .. }))
-            .count();
+        let (msg_count, compaction_count) = self.home_master_counts();
         let need_full_snapshot = self
             .master_feed
             .last_full_snapshot_msg_count
@@ -3046,17 +2819,7 @@ impl AppState {
             }
             return false;
         }
-        if self.has_uploading_master_attachments() {
-            self.set_notice_banner("Waiting for attachments to finish uploading…");
-            return false;
-        }
-        if let Some(err) = self.first_failed_master_attachment_error().map(str::to_owned) {
-            self.set_error_banner(format!(
-                "Attachment upload failed ({err}). Retry or remove it before sending."
-            ));
-            return false;
-        }
-        if !self.verify_master_attachments_for_env(&home_env) {
+        if !self.master_attachments_are_ready(&home_env) {
             return false;
         }
         if let Some(cmd) = raw_text.strip_prefix('/').map(str::to_ascii_lowercase)
@@ -3418,21 +3181,7 @@ impl AppState {
         } else {
             format!("{ui_enriched}\n\n{context_block}")
         };
-        let master_items = self.home_master_timeline_slice();
-        let msg_count = master_items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i,
-                    crate::protocol::TimelineItem::UserMessage { .. }
-                        | crate::protocol::TimelineItem::AssistantMessage { .. }
-                )
-            })
-            .count();
-        let compaction_count = master_items
-            .iter()
-            .filter(|i| matches!(i, crate::protocol::TimelineItem::Compaction { .. }))
-            .count();
+        let (msg_count, compaction_count) = self.home_master_counts();
 
         let draft = MessageDraft {
             composer: ComposerKind::Master,

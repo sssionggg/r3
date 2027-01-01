@@ -876,6 +876,31 @@ impl AppState {
         dirty
     }
 
+    /// Whether a file attached in the Hub is being uploaded to this server.
+    fn is_hub_attachment_for(&self, local_id: &str, env_id: &str) -> bool {
+        self.master_feed
+            .attachment_envs
+            .get(local_id)
+            .is_some_and(|env| env == &super::master_feed::norm_env_id(env_id))
+    }
+
+    fn set_hub_attachment_status(&mut self, local_id: &str, status: ComposerAttachmentStatus) {
+        let attached = self.master.attachments.iter_mut();
+        if let Some(att) = attached
+            .chain(self.master_feed.new_work.attachments.iter_mut())
+            .chain(
+                self.other_servers
+                    .list_mut()
+                    .iter_mut()
+                    .flat_map(|s| s.live.master.attachments.iter_mut()),
+            )
+            .find(|a| a.local_id == local_id && a.status == ComposerAttachmentStatus::Uploading)
+        {
+            att.status = status;
+        }
+        self.master_feed.bump();
+    }
+
     pub(super) fn hear_other_server(&mut self, id: &str, event: ClientEvent) {
         match event {
             // These are r3's own business, whichever bridge they come from.
@@ -1009,13 +1034,7 @@ impl AppState {
                                 incoming.project_id.clone(),
                             );
                             if seen.insert(key) {
-                                let existing = prior_entries.iter().find(|e| {
-                                    e.number == incoming.number
-                                        && e.repository.eq_ignore_ascii_case(&incoming.repository)
-                                        && (e.project_id == incoming.project_id
-                                            || e.project_id.is_empty()
-                                            || incoming.project_id.is_empty())
-                                });
+                                let existing = prior_entries.iter().find(|e| super::events::is_same_listing(e, &incoming));
                                 let entry_key = incoming.key();
                                 let cached_detail = lookup_cached_detail(&entry_key);
                                 let merged_globally =
@@ -1047,13 +1066,7 @@ impl AppState {
                                     incoming.number,
                                 ));
                             }
-                            let existing_idx = server.live.pull_requests.iter().position(|e| {
-                                e.number == incoming.number
-                                    && e.repository.eq_ignore_ascii_case(&incoming.repository)
-                                    && (e.project_id == incoming.project_id
-                                        || e.project_id.is_empty()
-                                        || incoming.project_id.is_empty())
-                            });
+                            let existing_idx = server.live.pull_requests.iter().position(|e| super::events::is_same_listing(e, &incoming));
                             let existing_clone =
                                 existing_idx.map(|i| server.live.pull_requests[i].clone());
                             let entry_key = incoming.key();
@@ -1108,16 +1121,7 @@ impl AppState {
                             }
                         }
                     }
-                    server.live.pull_requests.sort_by(|a, b| {
-                        match (a.created_at.is_empty(), b.created_at.is_empty()) {
-                            (false, false) => b.created_at.cmp(&a.created_at),
-                            (false, true) => std::cmp::Ordering::Less,
-                            (true, false) => std::cmp::Ordering::Greater,
-                            (true, true) => std::cmp::Ordering::Equal,
-                        }
-                        .then_with(|| b.number.cmp(&a.number))
-                        .then_with(|| a.repository.cmp(&b.repository))
-                    });
+                    server.live.pull_requests.sort_by(super::events::newest_first);
                     list_non_empty = !server.live.pull_requests.is_empty();
                     if let Some(next) = follow_next
                         && let Some(bridge) = server.bridge.as_ref()
@@ -1502,56 +1506,18 @@ impl AppState {
             ClientEvent::AttachmentUploadReady {
                 ref local_id,
                 ref attachment_id,
-            } if self
-                .master_feed
-                .attachment_envs
-                .get(local_id)
-                .is_some_and(|env| env == &super::master_feed::norm_env_id(id)) =>
-            {
-                if let Some(att) = self
-                    .master
-                    .attachments
-                    .iter_mut()
-                    .chain(self.master_feed.new_work.attachments.iter_mut())
-                    .chain(
-                        self.other_servers
-                            .list_mut()
-                            .iter_mut()
-                            .flat_map(|s| s.live.master.attachments.iter_mut()),
-                    )
-                    .find(|a| a.local_id == *local_id && a.status == ComposerAttachmentStatus::Uploading)
-                {
-                    att.status = ComposerAttachmentStatus::Ready(attachment_id.clone());
-                }
-                self.master_feed.bump();
+            } if self.is_hub_attachment_for(local_id, id) => {
+                let status = ComposerAttachmentStatus::Ready(attachment_id.clone());
+                self.set_hub_attachment_status(local_id, status);
                 return;
             }
             ClientEvent::AttachmentUploadFailed {
                 ref local_id,
                 ref error,
-            } if self
-                .master_feed
-                .attachment_envs
-                .get(local_id)
-                .is_some_and(|env| env == &super::master_feed::norm_env_id(id)) =>
-            {
-                if let Some(att) = self
-                    .master
-                    .attachments
-                    .iter_mut()
-                    .chain(self.master_feed.new_work.attachments.iter_mut())
-                    .chain(
-                        self.other_servers
-                            .list_mut()
-                            .iter_mut()
-                            .flat_map(|s| s.live.master.attachments.iter_mut()),
-                    )
-                    .find(|a| a.local_id == *local_id && a.status == ComposerAttachmentStatus::Uploading)
-                {
-                    att.status = ComposerAttachmentStatus::Failed(error.clone());
-                }
+            } if self.is_hub_attachment_for(local_id, id) => {
+                let status = ComposerAttachmentStatus::Failed(error.clone());
+                self.set_hub_attachment_status(local_id, status);
                 self.set_error_banner(format!("Attachment upload failed: {error}"));
-                self.master_feed.bump();
                 return;
             }
             _ => {}
@@ -1593,12 +1559,7 @@ impl AppState {
                 let mk = descriptor.machine_kind().to_owned();
                 let label = descriptor.label.clone();
                 server.live.environment = *descriptor;
-                if let Some(cat) = self
-                    .persisted
-                    .environment_catalog
-                    .iter_mut()
-                    .find(|e| e.environment_id == id)
-                {
+                if let Some(cat) = self.persisted.catalog_entry_mut(id) {
                     cat.machine_kind = Some(mk);
                 }
                 self.remember_server_name(id, &label);
@@ -2171,19 +2132,7 @@ impl AppState {
                         super::master_feed::now_epoch_ms() as u64,
                     );
                 }
-                let hub_scan_items = page
-                    .items
-                    .iter()
-                    .any(|it| {
-                        matches!(
-                            it,
-                            TimelineItem::AssistantMessage {
-                                text,
-                                streaming: false,
-                                ..
-                            } if crate::hub_events::mentions_hub_event(text)
-                        )
-                    })
+                let hub_scan_items = super::events::mentions_hub_events(&page.items)
                     .then(|| page.items.clone());
                 let takeaway_page = std::sync::Arc::clone(&page);
                 let seq = page.snapshot_sequence;
@@ -2434,40 +2383,13 @@ impl AppState {
                 answers,
             } => {
                 if let Some(items) = server.live.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut() {
-                        match item {
-                            TimelineItem::UserInputRequest {
-                                request_id: rid,
-                                status: st,
-                                response_mode: rm,
-                                answered_map,
-                                ..
-                            } if rid == &request_id => {
-                                if response_mode.is_some() {
-                                    *rm = response_mode.clone();
-                                }
-                                match status.as_str() {
-                                    "resolved" => {
-                                        *st = "completed".to_owned();
-                                        if !answers.is_empty() {
-                                            *answered_map = answers.clone();
-                                        }
-                                    }
-                                    other if !other.is_empty() => *st = other.to_owned(),
-                                    _ => {}
-                                }
-                            }
-                            TimelineItem::ApprovalRequest(req) if req.request_id == request_id => {
-                                match status.as_str() {
-                                    "resolved" => req.status = "completed".to_owned(),
-                                    other if !other.is_empty() => req.status = other.to_owned(),
-                                    _ => {}
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    crate::protocol::collapse_answered_question_echo_messages(items);
+                    crate::protocol::apply_runtime_request_update(
+                        items,
+                        &request_id,
+                        &status,
+                        response_mode,
+                        answers,
+                    );
                 } else {
                     server.live.stale_timeline_threads.insert(thread_id);
                 }
