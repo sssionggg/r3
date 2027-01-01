@@ -63,6 +63,7 @@ fn preview_workspace(s: &mut AppState, dark: bool) {
 /// Threads of two more servers in the list, one of which can't be reached.
 fn preview_servers(s: &mut AppState, dark: bool) {
     preview_workspace(s, dark);
+    s.sidebar.set_open(true);
     s.environment.label = "Demo Mac Studio".to_owned();
     let project = |id: &str, title: &str| ProjectShell {
         id: id.to_owned(),
@@ -936,6 +937,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("sidebar-side-chats", |s| {
         preview_setup(s, true);
+        s.sidebar.set_open(true);
         let mut working = side_chat_thread("sc-working-1", "proj-t3code", "thr-rune-port", "Verify PR #115 allocator fix", "running", "2026-12-18T04:01:00Z");
         working.activity_run_started_at = Some("2026-12-18T04:01:00Z".into());
         s.threads.push(working);
@@ -1013,6 +1015,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("chat-electron-parity", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         s.environment.label = "Demo Mac Studio".to_owned();
         s.thread_workspace_card_open = true;
         s.sidebar_hovered_thread = s.lab_active_threads().first().map(|t| t.id.clone());
@@ -1068,6 +1071,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("sidebar-shelves", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         let thread = |id: String, title: String| ThreadShell {
             created_at: "2026-12-18T09:00:00Z".to_owned(),
             ..demo_thread(id, "proj-t3code", title, "", "2026-12-18T09:00:00Z")
@@ -1131,6 +1135,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("thread-context-menu", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         s.environment.label = "Demo Mac Studio".to_owned();
         if let Some(tid) = s
             .lab_active_threads()
@@ -1155,6 +1160,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("pr-hover", |s| {
         preview_setup(s, true);
+        s.sidebar.set_open(true);
         s.environment.label = "Demo Mac Studio".to_owned();
         if let Some(thr) = s.threads.first_mut() {
             thr.worktree_path = Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".into());
@@ -1201,6 +1207,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("sidebar-search", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         s.search = TextEdit::new("spike");
         s.search.focused = true;
         s.pending_focus_key = Some("thread-search".to_owned());
@@ -1437,6 +1444,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("lab-live", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         let grp = ThreadGroup {
             id: "grp-quotes".to_owned(),
             name: "Unify price quote adapters".to_owned(),
@@ -1497,6 +1505,7 @@ pub const SCENES: &[SceneEntry] = &[
     }),
     ("ux-parity", |s| {
         preview_workspace(s, true);
+        s.sidebar.set_open(true);
         s.threads.push(demo_thread("thr-bg-build", "proj-t3code", "Run nightly integration suite", "running", "2026-12-18T16:50:00Z"));
         s.threads.push(demo_thread("thr-bg-bench", "proj-connect", "Profile relay frame latency", "running", "2026-12-18T16:48:00Z"));
         s.working_shelf_open = true;

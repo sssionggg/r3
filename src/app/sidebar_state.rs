@@ -857,10 +857,22 @@ impl AppState {
             return;
         }
         self.show_thread_list();
+        self.pending_focus_key = None;
+        self.pending_focus_composer = false;
+        self.pending_focus_composer_passes = 0;
+        self.composer.focused = false;
+        self.master.input.focused = false;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
+        for edit in self.side_chat_composers.values_mut() {
+            edit.focused = false;
+        }
         self.apply_pending_layout_effects(tx);
         self.pending_focus_composer = false;
         self.pending_focus_composer_passes = 0;
         self.composer.focused = false;
+        self.master.input.focused = false;
         self.search.focused = true;
         tx.focus("thread-search", true);
     }

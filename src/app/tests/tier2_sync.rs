@@ -47,6 +47,7 @@ fn tier2_older_settled_paging_loads_and_updates_shelf_headlessly() {
         }],
     });
     state.settled_shelf_open = true;
+    state.sidebar.set_open(true);
 
     let mut rt = mount(state);
     assert_eq!(rt.state.unloaded_older_settled_count(), 2);

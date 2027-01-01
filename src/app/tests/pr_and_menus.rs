@@ -333,6 +333,14 @@ fn left_rail_divider_mounts_below_toolbar_only_when_sidebar_is_visible() {
     state.active_tab = WorkspaceTab::Chat;
     let mut rt = runtime(state);
 
+    // On fresh start the sidebar is collapsed, so the hairline divider stays hidden.
+    assert!(
+        !shows(&rt, "rail-div"),
+        "rail-div must stay hidden while sidebar starts collapsed"
+    );
+
+    rt.update(|s, _| s.sidebar.set_open(true));
+    settle(&mut rt);
     let rail = rect_of(&rt, "nav-rail").expect("nav-rail rect");
     let div = rect_of(&rt, "rail-div").expect("rail-div mounted when rail + sidebar visible");
     assert!(

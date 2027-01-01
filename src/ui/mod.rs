@@ -1462,7 +1462,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         0.0
     };
     // What the user's own layout puts around the page, which has a margin of its own.
-    let margin = if list_w > 0.0 { 8.0 } else { 16.0 };
+    let left_frame = if list_w > 0.0 { 0.0 } else { 8.0 };
+    let margin = left_frame + 8.0;
     let taken = custom::place::taken(
         s,
         win_w - rail_left - rail_div_w - rail_right - list_w - margin - MIN_STAGE_W,
@@ -1671,7 +1672,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         layer.push(
             row()
                 .key("right-panel-overlay-scrim")
-                .pin(Some(left_w), Some(top_chrome_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
+                .pin(Some(left_w + left_frame), Some(top_chrome_h), Some(8.0 + right_w), Some(8.0 + taken.bottom))
                 .radius(k.radius.lg)
                 .clip_rounded(k.radius.lg)
                 .children((!covers_stage).then(|| {

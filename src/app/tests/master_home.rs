@@ -4069,6 +4069,7 @@ fn hub_stacked_pr_sheet_from_thread_details_pushes_thread_left_and_preserves_jk_
 
     // Standard desktop width (1360x900) with consolidated sidebar open keeps the Slide-Over Sheet
     // undocked so Layer 1 fits Thread Details + peeking strip cleanly.
+    state.sidebar.set_open(true);
     let mut rt = sized(state, 1360.0, 900.0);
     // Enter j/k triage mode and open `t-pr` as Layer 1 via Enter.
     rt.state.master.input.focused = false;
@@ -7372,6 +7373,7 @@ fn hub_sheet_stack_slide_recede_pop_reversal_lateral_and_reduced_motion_choreogr
         });
     }
 
+    state.sidebar.set_open(true);
     let mut rt = sized(state, 1360.0, 900.0);
     let stage_rect = rt.presented("master-home-stage-root").expect("stage rect").0;
     let stage_right = stage_rect[0] + stage_rect[2];
@@ -11566,7 +11568,8 @@ fn hub_decide_rows_mark_read_on_view_keep_pills_and_clear_read_protection() {
     assert!(rt.find("master-row-cta/env-home/t-pr").is_none());
     assert!(rt.find("master-row-takeaway/env-home/t-pr").is_some());
     assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
-    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
+    // In narrow docked mode, secondary PR pills collapse to the worst-first alert pill (`#4087`),
+    // then reappear once the sheet closes and the stream returns to full width.
 
     // Even in the narrow docked stream beside the open sheet, an unread Decide row (`r-pr`)
     // must keep Line 1 left clean of Line 1 metadata and Line 2 preview clear of its `Open #99` CTA.
@@ -11585,6 +11588,8 @@ fn hub_decide_rows_mark_read_on_view_keep_pills_and_clear_read_protection() {
 
     rt.state.close_all_master_sheets();
     settle_frames(&mut rt, 30);
+    assert!(rt.find("master-row-pr/env-home/t-pr/4087").is_some());
+    assert!(rt.find("master-row-pr-ready/env-home/t-pr").is_some());
     let pr_row = rt
         .state
         .project_hq_stream()

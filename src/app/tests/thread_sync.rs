@@ -382,6 +382,8 @@ fn mark_unread_shortcut_toggles_read_state_and_respects_guards() {
     assert_eq!(item.shortcut, Some("⇧⌘U"));
 
     // Sidebar context menu offers "Mark read" with the active shortcut hint.
+    rt.update(|s, _| s.sidebar.set_open(true));
+    harness::settle(&mut rt);
     harness::right_click(&mut rt, &format!("thread/{A}"));
     let menu = rt.popup_menu().expect("thread context menu");
     let mark_item = menu
@@ -504,6 +506,7 @@ fn side_chat_can_be_marked_unread_via_context_menus_and_shortcut() {
     }));
     state.threads.push(side);
     state.collapsed_side_chat_parents.remove(A);
+    state.sidebar.set_open(true);
 
     let mut rt = harness::runtime(state);
     harness::settle(&mut rt);

@@ -562,7 +562,8 @@ fn searches(sent: &Receiver<ClientCommand>) -> usize {
 
 #[test]
 fn a_search_that_failed_says_so_and_is_sent_again() {
-    let (state, sent) = live();
+    let (mut state, sent) = live();
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     rt.update(|s, tx| {
         s.search.focused = true;
@@ -607,6 +608,7 @@ fn a_found_message_is_scrolled_to_and_stands_out_for_a_moment() {
         })
         .collect();
     state.timelines.insert(OTHER.to_owned(), items);
+    state.sidebar.set_open(true);
     let mut rt = runtime(state);
     rt.update(|s, tx| {
         s.search.focused = true;

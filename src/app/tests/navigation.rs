@@ -60,6 +60,9 @@ fn sidebar_shortcuts_restore_focus_and_history_without_accepting_old_matches() {
     state.remember_search_query("backpressure");
     state.remember_search_query("t3code");
     let mut rt = runtime(state);
+    assert!(!rt.state.is_thread_list_visible());
+    command(&mut rt, 'b', false);
+    assert!(rt.state.is_thread_list_visible());
     command(&mut rt, 'b', false);
     assert!(!rt.state.is_thread_list_visible());
     command(&mut rt, 'f', true);
@@ -120,8 +123,9 @@ fn palette_keyboard_scrolls_filters_and_returns_to_the_original_search() {
     assert_eq!(rt.state.active_modal, ActiveModal::CommandPalette);
     assert_eq!(rt.state.palette_query.text, "new thread in");
     assert_eq!(rt.state.palette_scope, PaletteScope::Commands);
+    let sidebar_before = rt.state.is_thread_list_visible();
     command(&mut rt, 'b', false);
-    assert!(rt.state.is_thread_list_visible());
+    assert_eq!(rt.state.is_thread_list_visible(), sidebar_before);
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.active_modal, ActiveModal::None);
     press(&mut rt, Key::Text("ready".into()));
@@ -191,7 +195,9 @@ fn project_picker_keeps_the_selection_visible_and_filters_by_path() {
 
 #[test]
 fn draft_picker_fits_a_small_window_and_returns_keyboard_input_to_the_draft() {
-    let mut rt = runtime(AppState::new_with_fixtures());
+    let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
+    let mut rt = runtime(state);
     rt.click("new-thread-btn");
     settle(&mut rt);
     let tid = rt.state.selected_thread.clone().unwrap();
@@ -271,7 +277,9 @@ fn side_chat_shortcuts_change_only_the_focused_conversation() {
 
 #[test]
 fn slash_navigation_wraps_and_reveals_the_selection_in_a_centered_draft() {
-    let mut rt = runtime(AppState::new_with_fixtures());
+    let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
+    let mut rt = runtime(state);
     rt.click("new-thread-btn");
     settle(&mut rt);
     press(&mut rt, Key::Text("/".into()));
@@ -374,6 +382,7 @@ fn scratch_uses_the_server_folder_and_waits_for_both_the_reply_and_project() {
         state.projects[0].title = "Scratch".into();
         state.projects[0].workspace_root = "/repo/scratch".into();
         state.new_thread_worktree = true;
+        state.sidebar.set_open(true);
         let mut rt = runtime(state);
         rt.click("new-thread-btn");
         settle(&mut rt);
@@ -564,6 +573,7 @@ fn welcome_focuses_the_chosen_sign_in_or_server_address() {
 #[test]
 fn sidebar_selection_wraps_to_offscreen_results_and_bold_keeps_the_list_open() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     for i in 0..55 {
         state.threads.push(test_thread(
             &format!("match-{i}"),
@@ -754,6 +764,8 @@ fn the_pages_are_in_the_top_bar_and_a_rail_is_there_only_when_asked_for() {
         }
         // Selecting a thread from the consolidated Hub sidebar opens Chat while Hub stays active;
         // clicking Hub returns straight to Hub Feed.
+        click(&mut rt, "sidebar-toggle");
+        assert!(rt.state.is_thread_list_visible());
         let tid = rt.state.threads[0].id.clone();
         click(&mut rt, &format!("thread/{tid}"));
         assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
@@ -887,11 +899,15 @@ fn consolidated_hub_unifies_full_width_status_ribbon_sidebar_and_feed() {
     state.switch_tab(WorkspaceTab::Master);
     let mut rt = sized(state, 1360.0, 860.0);
 
-    // 1. On Hub Feed: full-width status ribbon sits above both sidebar and Hub Feed canvas.
-    assert!(shows(&rt, "sidebar-shell") && shows(&rt, "sidebar-toggle"));
-    assert!(shows(&rt, "sidebar-hub-home"));
-    assert!(shows(&rt, "master-home-header"));
+    // 1. On fresh Hub Feed: sidebar starts collapsed; ⌘B opens it in place beneath the full-width
+    //    status ribbon without leaving Hub Feed.
+    assert!(!rt.state.is_thread_list_visible());
+    assert!(shows(&rt, "sidebar-toggle") && shows(&rt, "master-home-header"));
     assert!(!shows(&rt, "nav-threads"));
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(shows(&rt, "sidebar-shell") && shows(&rt, "sidebar-hub-home"));
     let (hdr_x, hdr_y, hdr_w, hdr_h) = rect_of(&rt, "master-home-header").unwrap();
     let (sb_x, sb_y, _, _) = rect_of(&rt, "sidebar-pane").unwrap();
     let (_, feed_y, _, _) = rect_of(&rt, "master-home-workspace").unwrap();
@@ -1285,4 +1301,165 @@ fn usage_limits_burndown_toggles_windows_and_gauge_mode() {
     click(&mut rt, "limits-mode-burndown");
     assert!(shows(&rt, "limit-burndown-canvas/claude-5h"));
     assert!(rt.duplicate_keys().is_empty(), "{:?}", rt.duplicate_keys());
+}
+
+#[test]
+fn fresh_start_hides_sidebar_and_does_not_persist_open_state() {
+    // 1. Fresh state starts with sidebar collapsed (matching inspector) without persisting it.
+    let fresh = AppState::new(false);
+    assert!(!fresh.sidebar.is_open());
+    assert!(!fresh.inspector.is_open());
+    assert_eq!(fresh.sidebar.width(), crate::custom::spec::SIDEBAR_W[1]);
+
+    let mut state = connected();
+    assert!(!state.sidebar.is_open());
+    assert!(!state.is_thread_list_visible());
+    let persisted_before = serde_json::to_string(&state.persisted).unwrap();
+    state.toggle_thread_list();
+    assert!(state.sidebar.is_open());
+    assert_eq!(
+        serde_json::to_string(&state.persisted).unwrap(),
+        persisted_before,
+        "sidebar open/closed state must not persist across restarts"
+    );
+    assert!(
+        !AppState::new(false).sidebar.is_open(),
+        "next fresh launch always starts with sidebar collapsed"
+    );
+
+    // 2. Fresh Hub Feed startup UX: sidebar collapsed, toggle says "Show thread list",
+    //    no floating master-dock-pill, and opening a sheet docks cleanly side by side.
+    let mut hub = connected();
+    hub.switch_tab(WorkspaceTab::Master);
+    let mut hub_rt = sized(hub, 1360.0, 860.0);
+    assert!(!hub_rt.state.is_thread_list_visible());
+    assert_eq!(rect_of(&hub_rt, "sidebar-pane").unwrap().2, 0.0);
+    assert_eq!(
+        info(&hub_rt, "sidebar-toggle").label.as_deref(),
+        Some("Show thread list")
+    );
+    assert!(hub_rt.find("master-dock-pill").is_none());
+    let env_id = hub_rt.state.environment.environment_id.clone();
+    let tid = hub_rt.state.threads[0].id.clone();
+    hub_rt.update(|s, _| s.master_peek_thread(env_id, tid));
+    settle(&mut hub_rt);
+    assert!(shows(&hub_rt, "hub-dock-div"), "collapsed sidebar gives Hub enough room to dock");
+    assert!(!shows(&hub_rt, "master-sheet-dim"));
+
+    // 3. Fresh Chat startup UX: sidebar collapsed, compact Hub orb visible until sidebar opens.
+    let mut chat_rt = sized(connected(), 1360.0, 860.0);
+    assert!(!chat_rt.state.is_thread_list_visible());
+    assert_eq!(rect_of(&chat_rt, "sidebar-pane").unwrap().2, 0.0);
+    assert_eq!(
+        info(&chat_rt, "sidebar-toggle").label.as_deref(),
+        Some("Show thread list")
+    );
+    assert!(chat_rt.find("master-dock-pill").is_some());
+    click(&mut chat_rt, "sidebar-toggle");
+    chat_rt.settle_all();
+    chat_rt.frame(TICK);
+    assert!(chat_rt.state.is_thread_list_visible());
+    assert_eq!(
+        rect_of(&chat_rt, "sidebar-pane").unwrap().2,
+        crate::custom::spec::SIDEBAR_W[1]
+    );
+    assert_eq!(
+        info(&chat_rt, "sidebar-toggle").label.as_deref(),
+        Some("Hide thread list")
+    );
+    assert!(chat_rt.find("master-dock-pill").is_none());
+}
+
+#[test]
+fn collapsed_sidebar_reveals_cleanly_via_toggle_shortcut_palette_search_and_rename() {
+    let mut state = connected();
+    state.switch_tab(WorkspaceTab::Master);
+    state.master.input.focused = true;
+    let mut rt = sized(state, 1360.0, 860.0);
+    assert!(!rt.state.is_thread_list_visible());
+
+    // 1. Toolbar toggle opens and closes in place on Hub Feed.
+    click(&mut rt, "sidebar-toggle");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_thread_list_visible());
+    assert_eq!(
+        info(&rt, "sidebar-toggle").label.as_deref(),
+        Some("Hide thread list")
+    );
+    click(&mut rt, "sidebar-toggle");
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(!rt.state.is_thread_list_visible());
+    assert_eq!(
+        info(&rt, "sidebar-toggle").label.as_deref(),
+        Some("Show thread list")
+    );
+
+    // 2. Command Palette `ToggleSidebar` opens and closes the sidebar cleanly.
+    command(&mut rt, 'k', false);
+    press(&mut rt, Key::Text("> toggle thread list".into()));
+    assert_eq!(rt.state.palette_items()[0].id, "cmd-sidebar");
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(rt.state.is_thread_list_visible());
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+
+    // 3. ⇧⌘F (`focus_thread_search`) from Hub Feed with Hub composer focused reveals sidebar and
+    //    routes typing into thread search rather than the Hub composer.
+    rt.update(|s, tx| {
+        s.master.input.focused = true;
+        tx.focus(crate::app::MASTER_INPUT_KEY, false);
+    });
+    settle(&mut rt);
+    command(&mut rt, 'f', true);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Master);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.state.search.focused);
+    assert!(!rt.state.master.input.focused);
+    press(&mut rt, Key::Text("rune".into()));
+    assert_eq!(rt.state.search.text, "rune");
+    assert!(rt.state.master.input.text.is_empty());
+    press(&mut rt, Key::Escape);
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+
+    // 4. In-place rename reveal from Hub Feed opens the collapsed sidebar and focuses the rename field.
+    let target_id = rt.state.threads[0].id.clone();
+    let original_title = rt.state.threads[0].title.clone();
+    rt.update(|s, tx| {
+        s.master.input.focused = true;
+        tx.focus(crate::app::MASTER_INPUT_KEY, false);
+    });
+    settle(&mut rt);
+    rt.update(|s, _| s.start_rename_thread(target_id.clone(), original_title));
+    settle(&mut rt);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.state.is_renaming_thread(&target_id));
+    assert!(!rt.state.master.input.focused);
+    press(&mut rt, Key::Text("Renamed from Hub".into()));
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        rt.state.thread_by_id(&target_id).unwrap().title,
+        "Renamed from Hub"
+    );
+    assert!(rt.state.master.input.text.is_empty());
+
+    // 5. From Pull Requests with sidebar collapsed, ⌘B and ⇧⌘F switch to Chat and reveal the sidebar.
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    assert!(!rt.state.is_thread_list_visible());
+    command(&mut rt, 'b', false);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_thread_list_visible());
+
+    command(&mut rt, 'b', false);
+    assert!(!rt.state.is_thread_list_visible());
+    rt.update(|s, _| s.switch_tab(WorkspaceTab::PullRequests));
+    settle(&mut rt);
+    command(&mut rt, 'f', true);
+    assert_eq!(rt.state.active_tab, WorkspaceTab::Chat);
+    assert!(rt.state.is_thread_list_visible());
+    assert!(rt.state.search.focused);
 }

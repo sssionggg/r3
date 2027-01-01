@@ -196,6 +196,8 @@ fn composer_queue_steer_edit_stash_and_draft_shortcuts_match_electron() {
     assert!(rt.find("master-launch-popup").is_none());
 
     // Sidebar Compose creates a new draft in the current project; ⇧⌘X toggles Local/Worktree; ⇧⌘G opens base branch menu.
+    rt.update(|s, _| s.sidebar.set_open(true));
+    settle(&mut rt);
     rt.click("new-thread-btn");
     settle(&mut rt);
     assert!(rt.state.is_active_thread_draft_hero());

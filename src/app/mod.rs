@@ -423,7 +423,9 @@ pub struct AppState(terminal_vt: GhosttyTerminal, custom: Custom) {
     pub model_picker_provider: String,
     pub model_picker_show_legacy: bool,
 
-    pub sidebar: PaneState = PaneState::new(SIDEBAR_W[1]).range(SIDEBAR_W[0], SIDEBAR_W[2]),
+    pub sidebar: PaneState = PaneState::new(SIDEBAR_W[1])
+        .range(SIDEBAR_W[0], SIDEBAR_W[2])
+        .collapsed(),
     pub inspector: PaneState = PaneState::new(RIGHT_PANEL_W[1])
         .range(RIGHT_PANEL_W[0], RIGHT_PANEL_W[2])
         .collapsed(),

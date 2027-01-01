@@ -368,6 +368,10 @@ impl AppState {
         self.pending_focus_composer_passes = 0;
         self.pending_focus_key = None;
         self.composer.focused = false;
+        self.master.input.focused = false;
+        for layer in &mut self.master_feed.sheet_stack {
+            layer.reply_input.focused = false;
+        }
         self.rename_field_shown.set(false);
         self.rename_field_polls = 1;
     }

@@ -66,7 +66,9 @@ fn switches_threads_and_submits_prompt_headlessly() {
         system_dark: true,
         scale: 2.0,
     };
-    let mut rt = Runtime::new(AppState::new_with_fixtures(), view, (1320.0, 820.0), env);
+    let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
+    let mut rt = Runtime::new(state, view, (1320.0, 820.0), env);
     rt.frame(0.0);
 
     assert_eq!(rt.state.selected_thread.as_deref(), Some("thr-rune-port"));
@@ -173,7 +175,9 @@ fn opens_modals_and_launches_new_thread() {
         system_dark: true,
         scale: 2.0,
     };
-    let mut rt = Runtime::new(AppState::new_with_fixtures(), view, (1320.0, 820.0), env);
+    let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
+    let mut rt = Runtime::new(state, view, (1320.0, 820.0), env);
     rt.frame(0.0);
 
     let before = rt.state.threads.len();
@@ -500,6 +504,7 @@ fn renders_orphan_threads_and_hides_subagents_in_sidebar() {
 #[test]
 fn lab_sidebar_scopes_projects_groups_threads_and_toggles_shelves() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     // Put two active threads into a shared ThreadGroup to exercise group folding.
     let grp = crate::protocol::ThreadGroup {
         id: "grp-quotes".to_owned(),
@@ -806,6 +811,7 @@ fn timeline_minimap_renders_ticks_and_jumps_between_turns() {
 #[test]
 fn working_shelf_separates_running_threads_to_bottom_and_keeps_done_at_top() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     // Add an unpinned running thread (should land in bottom Working shelf) and a done thread.
     state.threads.push(ThreadShell {
         status: "running".to_owned(),
@@ -1089,6 +1095,7 @@ fn scroll_to_bottom_pill_and_minimap_track_long_turns_deterministically() {
 fn sidebar_hover_settle_snooze_and_reverse_states() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     let target_id = state
         .lab_active_threads()
         .into_iter()
@@ -1438,6 +1445,7 @@ fn working_shelf_order_stays_stable_when_updated_at_streams() {
 fn sidebar_search_history_clock_and_context_search_snippets() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     state.remember_search_query("backpressure");
     state.remember_search_query("metal gpu");
 
@@ -1489,6 +1497,7 @@ fn sidebar_search_history_clock_and_context_search_snippets() {
 fn multi_pr_badge_and_github_pr_detail_drawer() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     let tid = state.threads[0].id.clone();
     state.threads[0].pull_requests.push(crate::protocol::ThreadPullRequestLink {
         snapshot: Some(Box::new(crate::protocol::ThreadPullRequestSnapshot {
@@ -1572,6 +1581,7 @@ fn multi_pr_badge_and_github_pr_detail_drawer() {
 fn pr_badge_hover_card_lists_all_linked_prs_and_opens_clicked_pr() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     let tid = state.threads[0].id.clone();
     state.threads[0].worktree_path =
         Some("/Users/demo/.t3/worktrees/t3code/t3-00000001-0000000000000001".into());
@@ -1608,6 +1618,7 @@ fn pr_badge_hover_card_lists_all_linked_prs_and_opens_clicked_pr() {
 fn sidebar_scrolls_past_many_threads_to_bottom_shelves() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     for i in 0..30 {
         state.threads.push(ThreadShell {
             updated_at: format!("2026-12-18T01:{:02}:00Z", 59 - i),
@@ -1732,6 +1743,7 @@ fn composer_command_popup_filters_navigates_and_executes_commands() {
 fn search_clear_button_done_badge_and_palette_keyboard_navigation() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     let mut rt = mount(state);
 
     // 1. Typing in sidebar search shows explicit working `×` clear button inside the box.
@@ -1790,6 +1802,7 @@ fn search_clear_button_done_badge_and_palette_keyboard_navigation() {
 fn clicking_thread_focuses_composer_and_slash_commands_support_side_btw_clear() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     state.composer.focused = false;
     let mut rt = mount(state);
 
@@ -2744,6 +2757,7 @@ fn virtualized_minimap_tracks_exact_visible_range_scrubs_and_scroll_to_end_focus
 fn sidebar_surfaces_side_chats_nested_under_parent_and_in_working_and_side_chats_shelves() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     // Add 3 side chats across parent threads: 1 Working, 1 idle (read), and 1 unseen Done.
     state.threads.push(ThreadShell {
         lineage: Some(Box::new(test_lineage("thr-rune-port", "side_chat"))),
@@ -3192,6 +3206,7 @@ fn latest_ux_and_github_pr_batch_regressions() {
 fn batch_regressions_side_chat_layout_sticky_shelves_pr_stability_shortcuts_and_clipboard() {
     let mut state = AppState::new(false);
     state.load_preview_fixtures();
+    state.sidebar.set_open(true);
     // Default Thread Details ON.
     assert!(state.thread_workspace_card_open);
 
@@ -5025,6 +5040,7 @@ fn lightbox_commentary_spacing_sidebar_context_menu_draft_hero_and_pr_header_lin
         scale: 2.0,
     };
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     // Minimal valid 1x1 PNG so ImageCache decodes a real bitmap for lightbox testing.
     let png_bytes: Vec<u8> = vec![
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
@@ -7716,7 +7732,9 @@ fn question_form_keeps_each_answer_until_submit_and_retries_with_provider_values
 
 #[test]
 fn narrow_draft_and_thread_toolbar_fit_and_share_status() {
-    let mut rt = mount_sized(scene("draft-long-project"), 940.0, 620.0);
+    let mut state = scene("draft-long-project");
+    state.sidebar.set_open(true);
+    let mut rt = mount_sized(state, 940.0, 620.0);
     let stage = rect_of(&rt, "chat-workspace").unwrap();
     let selector = rect_of(&rt, "draft-hero-project-trigger").unwrap();
     assert!(selector.0 >= stage.0 && selector.0 + selector.2 <= stage.0 + stage.2);
@@ -8873,6 +8891,7 @@ fn subagent_inline_rows_side_pane_hydration_and_live_updates() {
 #[test]
 fn sidebar_pinned_section_header_badge_and_filter_trigger() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     let target_id = state
         .threads
         .iter()
@@ -11283,6 +11302,7 @@ fn thread_context_menu_add_to_group_shows_all_groups_and_surfaces_newly_created_
 #[test]
 fn sidebar_drag_and_drop_moves_thread_into_and_out_of_groups() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     let proj_id = state.projects[0].id.clone();
     state.threads.clear();
 
@@ -11524,6 +11544,7 @@ fn compaction_command_and_compaction_items_render_like_electron_without_user_bub
 #[test]
 fn sidebar_group_drag_supports_cmd_z_undo_redo_and_preserves_composer_undo() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     let project_id = state.projects[0].id.clone();
     state.threads.clear();
 
@@ -11935,6 +11956,7 @@ fn toggling_right_panel_hides_thread_details_even_on_wide_window() {
 #[test]
 fn sidebar_drag_reorders_threads_group_members_whole_groups_and_pins_with_undo() {
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     let proj_id = state.projects[0].id.clone();
     let grp_alpha = crate::protocol::ThreadGroup {
         id: "grp-alpha".to_owned(),

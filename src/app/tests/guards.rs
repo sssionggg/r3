@@ -421,7 +421,9 @@ fn every_way_to_start_a_rename_ends_up_in_its_field() {
     let starts: [Start; 4] = [
         (
             "the row's menu",
-            |_| {},
+            |s| {
+                s.sidebar.set_open(true);
+            },
             |rt| {
                 right_click(rt, &format!("thread/{OTHER}"));
                 pick_popup(rt, "rename");
@@ -450,6 +452,7 @@ fn every_way_to_start_a_rename_ends_up_in_its_field() {
         (
             "the menu, in the classic list",
             |s| {
+                s.sidebar.set_open(true);
                 s.boring_sidebar_enabled = true;
             },
             |rt| {
@@ -471,6 +474,7 @@ fn every_way_to_start_a_rename_ends_up_in_its_field() {
     }
 
     let mut state = AppState::new_with_fixtures();
+    state.sidebar.set_open(true);
     split_group(&mut state);
     let mut rt = runtime(state);
     right_click(&mut rt, "group/active:grp");
@@ -577,6 +581,7 @@ fn a_group_without_a_header_is_not_renamed_out_of_sight() {
 #[test]
 fn double_clicking_a_group_title_renames_it_without_changing_collapse_state() {
     let (mut state, sent) = live();
+    state.sidebar.set_open(true);
     split_group(&mut state);
     let mut rt = runtime(state);
     forget(&sent);
@@ -685,6 +690,7 @@ fn double_clicking_a_group_title_renames_it_without_changing_collapse_state() {
 #[test]
 fn double_clicking_a_group_title_is_blocked_when_read_only() {
     let (mut state, _sent) = live();
+    state.sidebar.set_open(true);
     split_group(&mut state);
     state.auth_session.authenticated = true;
     state.auth_session.permissions = Some(vec![]);
@@ -731,6 +737,7 @@ fn double_clicking_an_expanded_group_at_bottom_of_scrolled_sidebar_renames_it() 
         });
     }
     state.select_thread("thr-pad-00".to_owned());
+    state.sidebar.set_open(true);
 
     let mut rt = sized(state, 1280.0, 620.0);
     let (cx, cy) = rt.find("lab-sidebar-body").expect("sidebar scroll viewport");

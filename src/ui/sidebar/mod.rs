@@ -2465,6 +2465,8 @@ mod tests {
             s.last_working_tick_sec += 1;
             sidebar_memo_version(s, s.sidebar.width(), 800.0, &k) != before
         };
+        assert!(!ticks(&mut s, 10));
+        s.sidebar.set_open(true);
         assert!(ticks(&mut s, 10));
         assert!(!ticks(&mut s, 70));
         s.working_shelf_open = false;
