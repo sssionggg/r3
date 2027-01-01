@@ -2861,6 +2861,7 @@ fn render_thread_row(
                         z_tid.clone(),
                         anchor_press.clone(),
                         false,
+                        false,
                         tx,
                     );
                 })
@@ -6154,6 +6155,7 @@ fn render_top_sheet_contents(
                             z_env.clone(),
                             z_tid.clone(),
                             "master-sheet-snooze".to_owned(),
+                            true,
                             true,
                             tx,
                         );
