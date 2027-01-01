@@ -6655,7 +6655,7 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         "Line 2 preview must have visible width at rest: {rest_takeaway:?}"
     );
 
-    // Hover the unified two-line Decide row so the Line 2 hover dock (Reply / Ask Hub / Snooze / Settle / ×) is mounted.
+    // Hover the unified two-line Decide row so the Line 2 hover dock (Reply / Snooze / Settle / ×) is mounted.
     rt.pointer_move(
         decide_rest_hit[0] + decide_rest_hit[2] * 0.5,
         decide_rest_hit[1] + decide_rest_hit[3] * 0.5,
@@ -6827,10 +6827,16 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
         "opening Open #4082 CTA must mark the Decide row read and hide the CTA"
     );
 
-    // Re-hover `t-decide` so the hover dock is visible, then click Reply, Ask Hub, and Hide.
+    // Re-hover `t-decide` so the hover dock is visible, verify Ask Hub is not in the row dock,
+    // then click Reply and Hide.
     let hit = rect_of(&rt, "master-row-hit/env-home/t-decide");
     rt.pointer_move(hit[0] + 40.0, hit[1] + 10.0);
     settle_frames(&mut rt, 2);
+
+    assert!(
+        rt.find("master-row-ask/env-home/t-decide").is_none(),
+        "thread row hover dock should not show an Ask Hub button"
+    );
 
     rt.click("master-row-reply/env-home/t-decide");
     settle_frames(&mut rt, 2);
@@ -6844,14 +6850,6 @@ fn hub_thread_row_is_clickable_end_to_end_without_dead_gaps() {
     assert_eq!(rt.state.master_top_sheet_thread(), None);
     rt.state.reset_master_composer_mode();
     settle_frames(&mut rt, 1);
-
-    rt.click("master-row-ask/env-home/t-decide");
-    settle_frames(&mut rt, 2);
-    assert_eq!(
-        rt.state.master_top_sheet_thread(),
-        None,
-        "clicking Ask Hub must not peek the thread"
-    );
 
     rt.click("master-row-hide/env-home/t-decide");
     settle_frames(&mut rt, 2);

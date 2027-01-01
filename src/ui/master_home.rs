@@ -2467,7 +2467,7 @@ fn render_row_pr_facts(row_data: &HqThreadRow, thread_title: &str, compact: bool
 /// preview subline aligned under the title so marking a thread read never shrinks text or shifts
 /// row height.
 ///
-/// Hover or `j`/`k` focus reveals the action dock (`Reply · Ask Hub · Snooze · ✓ Settle · ×`) on
+/// Hover or `j`/`k` focus reveals the action dock (`Reply · Snooze · ✓ Settle · ×`) on
 /// Line 2 beside the preview and any Decide CTA so Line 1 title, repo, and PR pills NEVER vanish,
 /// shift, or become unclickable on hover.
 fn render_thread_row(
@@ -2820,9 +2820,6 @@ fn render_thread_row(
         };
         let r_env = env_id.clone();
         let r_tid = thread_id.clone();
-        let a_env = env_id.clone();
-        let a_tid = thread_id.clone();
-        let a_title = title.clone();
         let s_env = env_id.clone();
         let s_tid = thread_id.clone();
         let z_env = env_id.clone();
@@ -2927,17 +2924,6 @@ fn render_thread_row(
                 )
                 .on_press(move |s: &mut AppState| {
                     s.enter_master_reply_mode(r_env.clone(), r_tid.clone());
-                }),
-            )
-            .child(
-                dock_pill(
-                    format!("master-row-ask/{env_id}/{thread_id}"),
-                    if very_narrow { "Ask" } else { "Ask Hub" },
-                    "Ask Hub",
-                    true,
-                )
-                .on_press(move |s: &mut AppState| {
-                    s.ask_master_about_thread(&a_env, &a_tid, a_title.clone());
                 }),
             )
             .children(snooze_pill)
